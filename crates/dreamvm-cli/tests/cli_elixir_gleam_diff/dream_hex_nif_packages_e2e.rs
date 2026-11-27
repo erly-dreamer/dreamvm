@@ -195,8 +195,8 @@ fn dream_runs_real_hex_nif_packages() {
     // DREAM: native NIF shadow for bcrypt/argon2; native crypto for pbkdf2/jose.
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd.arg("elixir").args(&pa).arg("drive.exs");
-    dream_cmd.env("DREAM_OTP_ROOT", &otp);
-    dream_cmd.env("DREAM_ELIXIR_ROOT", &elixir);
+    dream_cmd.env("DREAMVM_OTP_ROOT", &otp);
+    dream_cmd.env("DREAMVM_ELIXIR_ROOT", &elixir);
     dream_cmd.env("RUST_LOG", "off");
     let (ok_dream, dream_out) = run(&mut dream_cmd, &proj, &otp, &elixir);
     let _ = std::fs::remove_dir_all(&proj);

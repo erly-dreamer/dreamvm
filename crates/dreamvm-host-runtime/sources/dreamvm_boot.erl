@@ -12,7 +12,7 @@
 %% handler when `logger` runs, which routes every event into the Rust ring
 %% buffer and `tracing` bridge alongside OTP's own `default` handler. An
 %% `erl`-family tool leaves it out, so its log output is OTP's alone. Both then
-%% start the `dream.toml [boot] start_apps` and `--start` applications in order
+%% start the `dreamvm.toml [boot] start_apps` and `--start` applications in order
 %% with their dependencies.
 %%
 %% Once those applications run, `boot/2` lifts the boot-script JIT suppression

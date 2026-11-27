@@ -33,7 +33,7 @@
 #   SUBSYSTEM_ROWS=all scripts/perf-subsystems.sh  # include ETF phase controls
 #   CPU_SET_S1=0 CPU_SET_S4=0-3 scripts/perf-subsystems.sh
 #   SUBSYSTEM_RAW_DIR=/path/to/raw scripts/perf-subsystems.sh
-#   DREAM_CLI_BIN=/path/dreamvm scripts/perf-subsystems.sh
+#   DREAMVM_BIN=/path/dreamvm scripts/perf-subsystems.sh
 #   SOCK_COUNT=40 ETF_ITERS=2000 ... (per-row size overrides, see below)
 #
 # EXIT STATUS
@@ -46,7 +46,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT_PHYSICAL="$(cd "$ROOT" && pwd -P)"
 cd "$ROOT"
 
-DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
+DREAMVM_BIN="${DREAMVM_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 DEFAULT_SUBSYSTEM_ROWS="socket_recv_binary socket_recv_list tls_record binary_parse zlib_codec etf_roundtrip timer_churn counters_add"
 SUBSYSTEM_ROWS="${SUBSYSTEM_ROWS:-$DEFAULT_SUBSYSTEM_ROWS}"
@@ -85,7 +85,7 @@ COUNTER_PER="${COUNTER_PER:-3000000}"
 CPU_SET_S1="${CPU_SET_S1:-}"
 CPU_SET_S4="${CPU_SET_S4:-}"
 
-[[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
+[[ -x "$DREAMVM_BIN" ]] || { echo "error: DREAM binary not found at $DREAMVM_BIN" >&2; exit 1; }
 [[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 command -v openssl >/dev/null || { echo "error: openssl not available (needed for the TLS row cert)" >&2; exit 1; }
@@ -198,7 +198,7 @@ counter() { # <file> <event-prefix>
 }
 
 dream_eval() { # <s> <expr>
-    run_vm "$1" timeout 120 "$DREAM_CLI_BIN" erl +S "$1" -noshell \
+    run_vm "$1" timeout 120 "$DREAMVM_BIN" erl +S "$1" -noshell \
         -pz "$SUBSYS_EBIN" -eval "$2"
 }
 
@@ -212,7 +212,7 @@ declare -A DBI DBC CBI CBC
 S_LEVELS="1 4"
 echo "boot baselines per +S level (subtracted from same-S rows):"
 for s in $S_LEVELS; do
-    run_counters "$tmp/dboot_$s" "$s" "$DREAM_CLI_BIN" erl +S "$s" -noshell -eval 'halt(0).'
+    run_counters "$tmp/dboot_$s" "$s" "$DREAMVM_BIN" erl +S "$s" -noshell -eval 'halt(0).'
     run_counters "$tmp/cboot_$s" "$s" "$ERL" +S "$s" +sbwt none -noshell -eval 'halt(0).'
     DBI[$s]="$(counter "$tmp/dboot_$s" instructions)"
     DBC[$s]="$(counter "$tmp/dboot_$s" cycles)"
@@ -242,7 +242,7 @@ row() {
         return
     fi
 
-    run_counters "$d_out" "$s" "$DREAM_CLI_BIN" erl +S "$s" -noshell \
+    run_counters "$d_out" "$s" "$DREAMVM_BIN" erl +S "$s" -noshell \
         -pz "$SUBSYS_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: dream perf run failed"; fail=1; return; }
     run_counters "$c_out" "$s" "$ERL" +S "$s" +sbwt none -noshell \

@@ -69,7 +69,7 @@ pub(super) struct BootCacheSelection {
 }
 
 pub(super) fn boot_cache_disabled() -> bool {
-    std::env::var("DREAM_NO_BOOT_CACHE").as_deref() == Ok("1")
+    std::env::var("DREAMVM_NO_BOOT_CACHE").as_deref() == Ok("1")
 }
 
 pub(super) fn current_uid() -> u32 {
@@ -411,8 +411,8 @@ pub(super) fn select_boot_cache(
         return None;
     }
     if args.otp_root.is_some()
-        || std::env::var_os("DREAM_OTP_ROOT").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("DREAM_ELIXIR_ROOT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DREAMVM_OTP_ROOT").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DREAMVM_ELIXIR_ROOT").is_some_and(|v| !v.is_empty())
         || std::env::var_os("ERL_LIBS").is_some_and(|v| !v.is_empty())
     {
         return None;
@@ -444,7 +444,7 @@ pub(super) fn select_boot_cache(
         || config.scheduler.scheduler_percentages.is_some()
         || config.scheduler.max_processes.is_some()
         || std::env::var_os("SCHEDULERS").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("DREAM_SCHEDULERS").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DREAMVM_SCHEDULERS").is_some_and(|v| !v.is_empty())
     {
         return None;
     }
@@ -576,7 +576,10 @@ pub(super) fn select_boot_cache(
         BootCacheProfile::Otp
     };
 
-    let cache_dir = private_cache_subdir("boot-cache")?;
+    let cache_dir = std::env::var_os("DREAMVM_BOOT_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| private_cache_subdir("boot-cache"))?;
     let key = boot_cache_key(profile, bundle, unicode_stdio)?;
     let snap_path = cache_dir.join(format!("{key}.snap"));
     Some(BootCacheSelection {

@@ -151,7 +151,7 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval])
-        .env("DREAM_SCHEDULERS", "1"));
+        .env("DREAMVM_SCHEDULERS", "1"));
     let dream_rows = parse(&actual);
     assert_eq!(
         dream_rows, otp_rows,

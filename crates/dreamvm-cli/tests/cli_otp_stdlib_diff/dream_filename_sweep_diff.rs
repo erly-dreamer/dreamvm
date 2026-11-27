@@ -315,7 +315,7 @@ fn run_battery(
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args)
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     for (k, v) in env {
         cmd.env(k, v);

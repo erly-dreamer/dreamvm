@@ -253,9 +253,9 @@ fn compare_entry(entry: &str, expected: &str) {
         .arg("run")
         .arg(&fixture)
         .arg(format!("{MODULE}:{entry}/0"))
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, WALL);
     assert!(
@@ -312,9 +312,9 @@ fn compare_behavioral(entry: &str, expected: &str) {
         .args(["erl", "+S", "1:1", "-noshell", "-pz"])
         .arg(&directory)
         .args(["-eval", &eval])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, WALL);
     assert!(

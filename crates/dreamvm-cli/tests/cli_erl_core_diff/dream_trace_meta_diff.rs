@@ -22,7 +22,7 @@
 //! 6. Isolation from ordinary process trace flags: disabling ordinary `call`
 //!    tracing on a process leaves its meta patterns active; clearing meta
 //!    patterns leaves ordinary call tracing active.
-//! 7. Multi-scheduler qualification: runs with DREAM_SCHEDULERS=1 and 2.
+//! 7. Multi-scheduler qualification: runs with DREAMVM_SCHEDULERS=1 and 2.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -182,7 +182,7 @@ fn meta_call_tracing_matches_otp() {
         .args(["-noshell", "-pa"])
         .arg(&dir)
         .args(["-eval", "dream_trace_meta_probe:main()."])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let otp_output = run_probe(otp_cmd, Duration::from_secs(20));
     let expected = support::verdicts(&otp_output, " -> ");
@@ -209,8 +209,8 @@ fn meta_call_tracing_matches_otp() {
             .args(["-noshell", "-pa"])
             .arg(&dir)
             .args(["-eval", "dream_trace_meta_probe:main()."])
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_SCHEDULERS", schedulers)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_SCHEDULERS", schedulers)
             .env("RUST_LOG", "off");
         let dream_output = run_probe(dream_cmd, Duration::from_secs(20));
         let dream_verdicts = support::verdicts(&dream_output, " -> ");

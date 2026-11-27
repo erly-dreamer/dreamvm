@@ -179,7 +179,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
     let dream_child_short = format!("dream_child_{}", std::process::id());
     let dream_child = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args([
             "erl",
@@ -204,7 +204,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
     let mut dream_master_cmd = Command::new(support::dream_bin());
     dream_master_cmd
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args([
             "erl",
@@ -266,7 +266,7 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
     let mut master_cmd = Command::new(support::dream_bin());
     master_cmd
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args([
             "erl",
@@ -282,7 +282,7 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
     let child_short = format!("dd_child_{}", std::process::id());
     let child = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args([
             "erl",
@@ -359,7 +359,7 @@ fn erl_master_relays_work_through_a_custom_epmd_module_like_otp() {
         let child_short = format!("epmd_child_{}_{}", std::process::id(), prefix.len());
         let child = Command::new(child_bin)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .current_dir(&directory)
             .args(prefix)

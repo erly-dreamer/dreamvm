@@ -293,7 +293,7 @@ fn dream_ssh_tunnel_and_hostkey_match_otp() {
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream_lines = run_probe(dream_cmd, &probe, "dream").unwrap_or_else(|diag| {
         panic!("DREAM tunnel/host-key probe never produced result lines:\n{diag}")

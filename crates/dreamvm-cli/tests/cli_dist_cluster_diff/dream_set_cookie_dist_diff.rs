@@ -116,8 +116,8 @@ fn explicit_empty_cookie_survives_inline_and_file_startup() {
                     command
                         .args(["-eval", &expression])
                         .env("ERL_EPMD_PORT", epmd_port.to_string())
-                        .env("DREAM_OTP_ROOT", &otp_root)
-                        .env("DREAM_LOG", "off")
+                        .env("DREAMVM_OTP_ROOT", &otp_root)
+                        .env("DREAMVM_LOG", "off")
                         .env("RUST_LOG", "off")
                         .env_remove("ERL_FLAGS")
                         .env_remove("ERL_AFLAGS")
@@ -224,12 +224,12 @@ fn explicit_empty_cookie_authenticates_only_matching_peers() {
                 command
                     .args(["-eval", &expression])
                     .env("ERL_EPMD_PORT", epmd_port.to_string())
-                    .env("DREAM_OTP_ROOT", &otp_root)
-                    .env("DREAM_LOG", "off")
+                    .env("DREAMVM_OTP_ROOT", &otp_root)
+                    .env("DREAMVM_LOG", "off")
                     .env("RUST_LOG", "off")
                     .env_remove("ERL_FLAGS")
                     .env_remove("ERL_AFLAGS")
-                    .env_remove("DREAM_COOKIE")
+                    .env_remove("DREAMVM_COOKIE")
                     .env_remove("ERL_COOKIE")
                     .current_dir(&directory),
                 Duration::from_secs(15),
@@ -257,7 +257,7 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
     let otp_root = support::otp_root().expect("pinned OTP distribution support");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private environment EPMD");
-    for variable in ["DREAM_COOKIE", "ERL_COOKIE"] {
+    for variable in ["DREAMVM_COOKIE", "ERL_COOKIE"] {
         for named in [false, true] {
             let directory = support::tempdir("empty-cookie-environment");
             let name = format!(
@@ -275,12 +275,12 @@ fn explicit_empty_environment_cookie_survives_launcher_startup() {
             let output = support::output_bounded(
                 command
                     .args(["-eval", &expression])
-                    .env_remove("DREAM_COOKIE")
+                    .env_remove("DREAMVM_COOKIE")
                     .env_remove("ERL_COOKIE")
                     .env(variable, "")
                     .env("ERL_EPMD_PORT", epmd_port.to_string())
-                    .env("DREAM_OTP_ROOT", &otp_root)
-                    .env("DREAM_LOG", "off")
+                    .env("DREAMVM_OTP_ROOT", &otp_root)
+                    .env("DREAMVM_LOG", "off")
                     .env("RUST_LOG", "off")
                     .env_remove("ERL_FLAGS")
                     .env_remove("ERL_AFLAGS")
@@ -458,7 +458,7 @@ fn suspended_auth_dial_times_out_then_recovers() {
         };
         command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .args([
                 "+S",
                 "1",
@@ -597,8 +597,8 @@ fn inbound_cookie_changes_match_otp(arm: InboundCookieChange) {
                         &expression,
                     ])
                     .env("ERL_EPMD_PORT", epmd_port.to_string())
-                    .env("DREAM_OTP_ROOT", &otp_root)
-                    .env("DREAM_LOG", "off")
+                    .env("DREAMVM_OTP_ROOT", &otp_root)
+                    .env("DREAMVM_LOG", "off")
                     .env("RUST_LOG", "off")
                     .env_remove("ERL_FLAGS")
                     .env_remove("ERL_AFLAGS")
@@ -707,7 +707,7 @@ fn both_engines(
     let dream = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", otp_root)
+            .env("DREAMVM_OTP_ROOT", otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",

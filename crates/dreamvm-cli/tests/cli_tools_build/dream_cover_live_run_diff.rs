@@ -80,7 +80,7 @@ fn run_escript(bin: &Path, subcommand: bool, otp_root: &Path, cwd: &Path, script
     let out = cmd
         .arg(script)
         .current_dir(cwd)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn escript");

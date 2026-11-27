@@ -3191,8 +3191,8 @@ main(_) ->
         };
         command
             .arg(&*script)
-            .env("DREAM_OTP_ROOT", &otp)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", &otp)
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         let output = support::output_bounded(&mut command, Duration::from_secs(30));
         assert!(

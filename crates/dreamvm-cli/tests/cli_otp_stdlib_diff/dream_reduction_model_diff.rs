@@ -111,7 +111,7 @@ fn run_entry(
     }
     if single_sched {
         if dream {
-            command.env("DREAM_SCHEDULERS", "1");
+            command.env("DREAMVM_SCHEDULERS", "1");
         } else {
             command.args(["+S", "1:1"]);
         }
@@ -121,8 +121,8 @@ fn run_entry(
         .arg(dir)
         .arg("-eval")
         .arg(format!("{module}:{entry}()."))
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
         .expect("run probe");

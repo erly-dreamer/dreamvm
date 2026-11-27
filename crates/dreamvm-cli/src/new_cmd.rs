@@ -17,7 +17,7 @@ use crate::{EXIT_SUCCESS, EXIT_USAGE};
   --elixir  A Mix application and a typed Rust service
   --gleam   A Gleam application and a typed Rust service
 
-The starters include unified `dream.toml` configuration and pre-configured
+The starters include unified `dreamvm.toml` configuration and pre-configured
 Cargo SDK patches so `cargo check` and `cargo test` work out of the box, and
 the `build` command produces one self-contained executable."#
 )]
@@ -171,14 +171,14 @@ fn create_native_project(path: &Path, name: &str) -> Result<(), String> {
         )
         .map_err(|error| format!("cannot seed the project lockfile: {error}"))?;
 
-        write(path.join("dream.toml"), &native_dream_toml(name))?;
+        write(path.join("dreamvm.toml"), &native_dream_toml(name))?;
         write(path.join("Cargo.toml"), &cargo_toml(name))?;
         write(path.join("src/lib.rs"), LIB_RS)?;
         write(path.join("tests/calculator.rs"), &test_rs(name))?;
         write(path.join("README.md"), &readme(name))?;
         write(
             path.join(".gitignore"),
-            "/target/\n/.dreamvm/\n/dream.local.toml\n",
+            "/target/\n/build/\n/.dreamvm/\n/dreamvm.local.toml\n",
         )?;
         Ok(())
     })()
@@ -201,7 +201,7 @@ fn create_erlang_project(path: &Path, name: &str) -> Result<(), String> {
     let app = name.replace('-', "_");
     create_dirs(path, &["src", "native/service/src"])?;
     write(
-        path.join("dream.toml"),
+        path.join("dreamvm.toml"),
         &mixed_dream_toml(&app, "otp", "rebar3"),
     )?;
     write(
@@ -217,7 +217,7 @@ fn create_erlang_project(path: &Path, name: &str) -> Result<(), String> {
     write(path.join("README.md"), &mixed_readme(name, "Erlang"))?;
     write(
         path.join(".gitignore"),
-        "/_build/\n/build/\n/.dreamvm/\n/dream.local.toml\n/native/service/target/\n",
+        "/_build/\n/build/\n/.dreamvm/\n/dreamvm.local.toml\n/native/service/target/\n",
     )
 }
 
@@ -226,7 +226,7 @@ fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
     let module = elixir_module_name(name);
     create_dirs(path, &["lib", "native/service/src", "test"])?;
     write(
-        path.join("dream.toml"),
+        path.join("dreamvm.toml"),
         &mixed_dream_toml(&app, "elixir", "mix"),
     )?;
     write(path.join("mix.exs"), &mix_exs(&app, &module))?;
@@ -241,7 +241,7 @@ fn create_elixir_project(path: &Path, name: &str) -> Result<(), String> {
     )?;
     write(
         path.join(".gitignore"),
-        "/_build/\n/deps/\n/build/\n/.dreamvm/\n/dream.local.toml\n/native/service/target/\n",
+        "/_build/\n/deps/\n/build/\n/.dreamvm/\n/dreamvm.local.toml\n/native/service/target/\n",
     )
 }
 
@@ -249,7 +249,7 @@ fn create_gleam_project(path: &Path, name: &str) -> Result<(), String> {
     let app = name.replace('-', "_");
     create_dirs(path, &["src", "native/service/src"])?;
     write(
-        path.join("dream.toml"),
+        path.join("dreamvm.toml"),
         &mixed_dream_toml(&app, "otp", "gleam"),
     )?;
     write(path.join("gleam.toml"), &gleam_toml(&app))?;
@@ -264,7 +264,7 @@ fn create_gleam_project(path: &Path, name: &str) -> Result<(), String> {
     write(path.join("README.md"), &mixed_readme(name, "Gleam"))?;
     write(
         path.join(".gitignore"),
-        "/build/\n/.dreamvm/\n/dream.local.toml\n/native/service/target/\n",
+        "/build/\n/.dreamvm/\n/dreamvm.local.toml\n/native/service/target/\n",
     )
 }
 
@@ -412,7 +412,7 @@ impl HandleCall<CalculatorCall> for Calculator {
 
 fn native_dream_toml(name: &str) -> String {
     format!(
-        "# dream.toml - Unified project, build, and VM configuration.\n\
+        "# dreamvm.toml - Unified project, build, and VM configuration.\n\
          # Inspect resolved settings anytime: `dreamvm config effective`\n\
          \n\
          [project]\n\
@@ -430,7 +430,7 @@ fn native_dream_toml(name: &str) -> String {
 
 fn mixed_dream_toml(app: &str, runtime: &str, producer: &str) -> String {
     format!(
-        "# dream.toml - Unified project, build, and VM configuration.\n\
+        "# dreamvm.toml - Unified project, build, and VM configuration.\n\
          # Inspect resolved settings anytime: `dreamvm config effective`\n\
          \n\
          [project]\n\
@@ -607,7 +607,7 @@ fn mixed_readme(name: &str, language: &str) -> String {
          {run}\n\
          ```\n\
          \n\
-         `dream.toml` configures the runtime, BEAM producer, Cargo manifest, and VM\n\
+         `dreamvm.toml` configures the runtime, BEAM producer, Cargo manifest, and VM\n\
          settings. The code under `native/service` is linked into the executable and\n\
          registered as `dreamvm_counter`; the {language} module calls it through the\n\
          ordinary `gen_server` protocol.\n\

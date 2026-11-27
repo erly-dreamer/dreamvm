@@ -8,8 +8,8 @@
 //!
 //! Both archive features (`embedded-otp` and `embedded-elixir`) are off by
 //! default. When enabled, `build.rs` packs the pinned installation trees (or
-//! installs prepacked archives supplied via `DREAM_EMBED_OTP_ARCHIVE` and
-//! `DREAM_EMBED_ELIXIR_ARCHIVE`) and records their SHA-256 sidecars.
+//! installs prepacked archives supplied via `DREAMVM_EMBED_OTP_ARCHIVE` and
+//! `DREAMVM_EMBED_ELIXIR_ARCHIVE`) and records their SHA-256 sidecars.
 //! [`embedded_otp`] and [`embedded_elixir`] cache the constructed
 //! [`EmbeddedArchive`] inside process-wide [`std::sync::OnceLock`]s so
 //! repeated VM boots share one parsed ZIP central directory in `O(1)`.
@@ -24,44 +24,45 @@ pub use dreamvm_core_word::FrozenAtomBase;
 
 /// The ZIP compression policy recorded for the embedded OTP archive when
 /// `embedded-otp` is enabled (`"boot-beams-stored"` or `"deflated"`).
-pub const OTP_ZIP_POLICY: Option<&str> = option_env!("DREAM_EMBED_OTP_ZIP_POLICY");
+pub const OTP_ZIP_POLICY: Option<&str> = option_env!("DREAMVM_EMBED_OTP_ZIP_POLICY");
 
 /// The ZIP compression policy recorded for the embedded Elixir archive when
 /// `embedded-elixir` is enabled (`"ebin-stored"` or `"deflated"`).
-pub const ELIXIR_ZIP_POLICY: Option<&str> = option_env!("DREAM_EMBED_ELIXIR_ZIP_POLICY");
+pub const ELIXIR_ZIP_POLICY: Option<&str> = option_env!("DREAMVM_EMBED_ELIXIR_ZIP_POLICY");
 
 /// The provenance of the embedded OTP archive (`"packed-root"` or
 /// `"configured-prepacked"`) when `embedded-otp` is enabled.
-pub const OTP_ZIP_SOURCE: Option<&str> = option_env!("DREAM_EMBED_OTP_ZIP_SOURCE");
+pub const OTP_ZIP_SOURCE: Option<&str> = option_env!("DREAMVM_EMBED_OTP_ZIP_SOURCE");
 
 /// Number of Stored entries in the embedded OTP archive when `embedded-otp` is
 /// enabled.
-pub const OTP_ZIP_STORED_ENTRIES: Option<&str> = option_env!("DREAM_EMBED_OTP_ZIP_STORED_ENTRIES");
+pub const OTP_ZIP_STORED_ENTRIES: Option<&str> =
+    option_env!("DREAMVM_EMBED_OTP_ZIP_STORED_ENTRIES");
 
 /// Total compressed byte size of Stored entries in the embedded OTP archive
 /// when `embedded-otp` is enabled.
 pub const OTP_ZIP_STORED_COMPRESSED_BYTES: Option<&str> =
-    option_env!("DREAM_EMBED_OTP_ZIP_STORED_COMPRESSED_BYTES");
+    option_env!("DREAMVM_EMBED_OTP_ZIP_STORED_COMPRESSED_BYTES");
 
 /// Total uncompressed byte size of Stored entries in the embedded OTP archive
 /// when `embedded-otp` is enabled.
 pub const OTP_ZIP_STORED_UNCOMPRESSED_BYTES: Option<&str> =
-    option_env!("DREAM_EMBED_OTP_ZIP_STORED_UNCOMPRESSED_BYTES");
+    option_env!("DREAMVM_EMBED_OTP_ZIP_STORED_UNCOMPRESSED_BYTES");
 
 /// Number of Deflated entries in the embedded OTP archive when `embedded-otp`
 /// is enabled.
 pub const OTP_ZIP_DEFLATED_ENTRIES: Option<&str> =
-    option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_ENTRIES");
+    option_env!("DREAMVM_EMBED_OTP_ZIP_DEFLATED_ENTRIES");
 
 /// Total compressed byte size of Deflated entries in the embedded OTP archive
 /// when `embedded-otp` is enabled.
 pub const OTP_ZIP_DEFLATED_COMPRESSED_BYTES: Option<&str> =
-    option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_COMPRESSED_BYTES");
+    option_env!("DREAMVM_EMBED_OTP_ZIP_DEFLATED_COMPRESSED_BYTES");
 
 /// Total uncompressed byte size of Deflated entries in the embedded OTP archive
 /// when `embedded-otp` is enabled.
 pub const OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES: Option<&str> =
-    option_env!("DREAM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES");
+    option_env!("DREAMVM_EMBED_OTP_ZIP_DEFLATED_UNCOMPRESSED_BYTES");
 
 #[cfg(feature = "embedded-otp")]
 static EMBEDDED_OTP_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_otp.zip"));

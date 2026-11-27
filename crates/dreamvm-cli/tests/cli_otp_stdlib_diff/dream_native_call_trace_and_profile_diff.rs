@@ -24,7 +24,7 @@
 //!      compiled functions and native BIFs.
 //! 7. Post-deactivation clean state:
 //!    - Disabling tracing stops event delivery and leaves no stray mailbox events.
-//! 8. Multi-scheduler qualification: runs with DREAM_SCHEDULERS=1 and 2.
+//! 8. Multi-scheduler qualification: runs with DREAMVM_SCHEDULERS=1 and 2.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -330,7 +330,7 @@ fn native_call_tracing_and_profiling_matches_otp() {
         .args(["-noshell", "-pa"])
         .arg(&dir)
         .args(["-eval", "dream_native_trace_profile_probe:main()."])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let otp_output = run_probe(otp_cmd, Duration::from_secs(20));
     let expected = support::verdicts(&otp_output, " -> ");
@@ -369,8 +369,8 @@ fn native_call_tracing_and_profiling_matches_otp() {
             .args(["-noshell", "-pa"])
             .arg(&dir)
             .args(["-eval", "dream_native_trace_profile_probe:main()."])
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_SCHEDULERS", schedulers)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_SCHEDULERS", schedulers)
             .env("RUST_LOG", "off");
         let dream_output = run_probe(dream_cmd, Duration::from_secs(20));
         let dream_verdicts = support::verdicts(&dream_output, " -> ");

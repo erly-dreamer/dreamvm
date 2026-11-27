@@ -39,7 +39,7 @@ fn gleam_service_state_and_application_shutdown_match_otp() {
     let native = Command::new("timeout")
         .arg("60s")
         .arg(env!("CARGO_BIN_EXE_dreamvm-gleam-service-example"))
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .output()
         .unwrap();
     assert!(

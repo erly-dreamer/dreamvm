@@ -5,8 +5,8 @@
 //! VM through a typed import, running that same import from the three Rust
 //! process homes, and seeing what each failure looks like on the Rust side.
 //!
-//! OTP and Elixir come from filesystem roots (`DREAM_OTP_ROOT`,
-//! `DREAM_ELIXIR_ROOT`), so the example needs no build step of its own.
+//! OTP and Elixir come from filesystem roots (`DREAMVM_OTP_ROOT`,
+//! `DREAMVM_ELIXIR_ROOT`), so the example needs no build step of its own.
 //!
 //! See the example `README.md` and
 //! `docs/guides/calling-beam-from-rust.md`.
@@ -53,12 +53,12 @@ fn scaled(base: Duration) -> Duration {
 /// they guard has three orders of magnitude of headroom.
 ///
 /// So the default scale tracks the build, which is knowable here, and
-/// `DREAM_EXAMPLE_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
+/// `DREAMVM_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
 /// is not. Raise it on a loaded CI host or a slow machine rather than editing
 /// the constants, so the numbers above keep describing the work instead of the
 /// worst environment anyone has run this in.
 fn timeout_scale() -> f64 {
-    std::env::var("DREAM_EXAMPLE_TIMEOUT_SCALE")
+    std::env::var("DREAMVM_TIMEOUT_SCALE")
         .ok()
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|scale| scale.is_finite() && *scale > 0.0)
@@ -144,8 +144,8 @@ fn required_root(variable: &str) -> Result<PathBuf, io::Error> {
 /// bytecode but has no modules to execute. The library directories are what
 /// make `lists`, `Elixir.String`, and the rest reachable.
 fn vm_config() -> Result<VmConfig, Error> {
-    let otp_root = required_root("DREAM_OTP_ROOT")?;
-    let elixir_root = required_root("DREAM_ELIXIR_ROOT")?;
+    let otp_root = required_root("DREAMVM_OTP_ROOT")?;
+    let elixir_root = required_root("DREAMVM_ELIXIR_ROOT")?;
 
     Ok(VmConfig::new()
         .library_dir(otp_root.join("lib"))

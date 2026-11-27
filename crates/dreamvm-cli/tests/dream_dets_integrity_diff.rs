@@ -67,7 +67,7 @@ fn run(bin: &Path, prefix: &[&str], script: &Path, args: &[&str], otp_root: &Pat
         .args(prefix)
         .arg(script)
         .args(args)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dets integrity driver");

@@ -108,7 +108,7 @@ fn wave4_cli_run_executes_compiled_beam_on_core_interp() {
     assert_eq!(otp_run.code(), 0, "OTP failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+    dream_cmd.env("DREAMVM_OTP_ROOT", otp_dir).args([
         "run",
         &beam_path.to_string_lossy(),
         "wave4_probe:compute/2",
@@ -144,7 +144,7 @@ fn wave4_cli_run_executes_compiled_beam_on_core_jit() {
     assert_eq!(otp_run.code(), 0, "OTP failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+    dream_cmd.env("DREAMVM_OTP_ROOT", otp_dir).args([
         "run",
         "wave4_probe",
         "wave4_probe:compute/2",
@@ -174,7 +174,7 @@ fn wave4_cli_erl_noshell_eval_matches_otp29_on_core_interp() {
     assert_eq!(otp_run.code(), 0, "OTP erl failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+    dream_cmd.env("DREAMVM_OTP_ROOT", otp_dir).args([
         "erl",
         "--",
         "-noshell",
@@ -218,7 +218,7 @@ fn wave4_cli_erl_noshell_eval_and_s_flag_match_otp29_on_core_jit() {
     assert_eq!(otp_run.code(), 0, "OTP erl -s failed: {}", otp_run.stderr);
 
     let mut dream_cmd = Command::new(dream_bin());
-    dream_cmd.env("DREAM_OTP_ROOT", otp_dir).args([
+    dream_cmd.env("DREAMVM_OTP_ROOT", otp_dir).args([
         "erl",
         "--",
         "-noshell",
@@ -267,8 +267,8 @@ fn wave4_cli_elixir_boots_and_compiles_defmodule_on_core_interp() {
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .env("PATH", &path_env)
-        .env("DREAM_OTP_ROOT", otp_dir)
-        .env("DREAM_ELIXIR_ROOT", &ex_dir)
+        .env("DREAMVM_OTP_ROOT", otp_dir)
+        .env("DREAMVM_ELIXIR_ROOT", &ex_dir)
         .args(["elixir", "-e", ELIXIR_EXPR_PROBE, "--", "arg1", "arg2"]);
     let dream_run = run_cmd(dream_cmd, 20);
     assert_eq!(
@@ -308,8 +308,8 @@ fn wave4_cli_elixir_script_executes_on_core_jit() {
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .env("PATH", &path_env)
-        .env("DREAM_OTP_ROOT", otp_dir)
-        .env("DREAM_ELIXIR_ROOT", &ex_dir)
+        .env("DREAMVM_OTP_ROOT", otp_dir)
+        .env("DREAMVM_ELIXIR_ROOT", &ex_dir)
         .arg("elixir")
         .arg(&script_path)
         .args(["jit_a", "jit_b"]);

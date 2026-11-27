@@ -350,7 +350,7 @@ fn dream_logger_handler_runtime_matches_otp() {
             .arg("escript")
             .arg(&script)
             .arg(&dream_dir)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );

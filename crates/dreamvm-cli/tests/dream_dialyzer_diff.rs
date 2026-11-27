@@ -215,7 +215,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
         &plt,
     );
     let mut dream_cmd = Command::new(&bin);
-    dream_cmd.env("DREAM_OTP_ROOT", &otp_root);
+    dream_cmd.env("DREAMVM_OTP_ROOT", &otp_root);
     let (dream_clean, dream_clean_code) = run_dialyzer(dream_cmd, true, &clean, &plt);
     assert_eq!(
         otp_clean_code, 0,
@@ -239,7 +239,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
         &plt,
     );
     let mut dream_cmd_bad = Command::new(&bin);
-    dream_cmd_bad.env("DREAM_OTP_ROOT", &otp_root);
+    dream_cmd_bad.env("DREAMVM_OTP_ROOT", &otp_root);
     let (dream_bad, dream_bad_code) = run_dialyzer(dream_cmd_bad, true, &bad, &plt);
     assert_eq!(
         otp_bad_code, 2,
@@ -273,7 +273,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
         true,
     );
     let mut dream_cmd_def = Command::new(&bin);
-    dream_cmd_def.env("DREAM_OTP_ROOT", &otp_root);
+    dream_cmd_def.env("DREAMVM_OTP_ROOT", &otp_root);
     let (dream_bad_def, dream_bad_def_code) =
         run_dialyzer_indent(dream_cmd_def, true, &bad, &plt, true);
     assert_eq!(
@@ -303,9 +303,9 @@ fn build_erts_plt(
     plt: &Path,
 ) -> i32 {
     let mut cmd = Command::new(dialyzer_bin);
-    // DREAM resolves OTP libs from DREAM_OTP_ROOT when set; OTP's own dialyzer
+    // DREAM resolves OTP libs from DREAMVM_OTP_ROOT when set; OTP's own dialyzer
     // ignores it, so setting it unconditionally is harmless.
-    cmd.env("DREAM_OTP_ROOT", otp_root);
+    cmd.env("DREAMVM_OTP_ROOT", otp_root);
     if subcommand {
         cmd.arg("dialyzer");
     }
@@ -382,7 +382,7 @@ fn dream_built_plt_matches_otp_analysis() {
     );
     // DREAM analyzing against its own DREAM-built PLT.
     let mut dream_analyze = Command::new(&bin);
-    dream_analyze.env("DREAM_OTP_ROOT", &otp_root);
+    dream_analyze.env("DREAMVM_OTP_ROOT", &otp_root);
     let (dream_bad, dream_bad_code) = run_dialyzer(dream_analyze, true, &bad, &dream_plt);
 
     assert_eq!(otp_bad_code, 2, "OTP on DREAM-built PLT: bad module -> 2");
@@ -404,7 +404,7 @@ fn dream_built_plt_matches_otp_analysis() {
         &dream_plt,
     );
     let mut dream_clean_cmd = Command::new(&bin);
-    dream_clean_cmd.env("DREAM_OTP_ROOT", &otp_root);
+    dream_clean_cmd.env("DREAMVM_OTP_ROOT", &otp_root);
     let (dream_clean, dream_clean_code) = run_dialyzer(dream_clean_cmd, true, &clean, &dream_plt);
     assert_eq!(otp_clean_code, 0);
     assert_eq!(dream_clean_code, 0);

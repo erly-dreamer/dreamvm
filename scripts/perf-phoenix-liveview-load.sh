@@ -59,7 +59,7 @@
 #   MODE=fanout scripts/perf-phoenix-liveview-load.sh     # one mode
 #   MODE="pingpong saturation" scripts/perf-phoenix-liveview-load.sh
 #   CLIENTS=32 DURATION_MS=8000 scripts/perf-phoenix-liveview-load.sh
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/perf-phoenix-liveview-load.sh
+#   DREAMVM_BIN=/path/to/dreamvm-cli scripts/perf-phoenix-liveview-load.sh
 #
 # ENV OVERRIDES
 #   MODE         space-separated list of modes, "default" (pingpong saturation
@@ -84,12 +84,12 @@
 #                1. Set SCHEDULERS=32 for the fair full-parallelism gate, or
 #                SCHEDULERS=1 to isolate per-message dispatch cost (both
 #                single-threaded). The header below records the value used.
-#   DREAM_BIN    assembled Phoenix executable path (default: auto-built).
+#   DREAMVM_BIN    assembled Phoenix executable path (default: auto-built).
 #   DREAMVM_PERF_RUNTIME_JSON
 #                absolute output path for a stopped-run scheduler, message,
 #                GC, and code-service report. Requires saturation-only fixed
 #                work and matched +S;
-#                the script builds the observer feature when DREAM_BIN is not
+#                the script builds the observer feature when DREAMVM_BIN is not
 #                supplied and validates the completed JSON before accepting it.
 #   KEEP_TMP     if set, leave the temp dir for inspection.
 #
@@ -203,8 +203,8 @@ OTP_REL="$(mise exec -- erl -noshell -eval \
 TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
 
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN not executable: $DREAM_BIN"
+if [ -n "${DREAMVM_BIN:-}" ]; then
+  [ -x "$DREAMVM_BIN" ] || fail "DREAMVM_BIN not executable: $DREAMVM_BIN"
 else
   note "building assembled Phoenix host..."
   CLI_FEATURE_ARGS=()
@@ -212,11 +212,11 @@ else
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli "${CLI_FEATURE_ARGS[@]}" ) >&2 \
     || fail "release build of dreamvm-cli failed"
   "$TARGET_DIR/release/dreamvm" build \
-    --manifest "$ROOT/acceptance/phoenix-dev.dream.toml" \
+    --manifest "$ROOT/acceptance/phoenix-dev.dreamvm.toml" \
     --locked --output "$TARGET_DIR/release/dreamvm-phoenix-dev" >&2 \
     || fail "assembled Phoenix build failed"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm-phoenix-dev"
-  [ -x "$DREAM_BIN" ] || fail "assembled Phoenix executable not found: $DREAM_BIN"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm-phoenix-dev"
+  [ -x "$DREAMVM_BIN" ] || fail "assembled Phoenix executable not found: $DREAMVM_BIN"
 fi
 
 note "building release ws-load-client..."
@@ -400,19 +400,18 @@ DREAM_PORT="$(free_port)"
 DREAM_SYS="$TMP/dream-sys.config"
 write_sys_config "$DREAM_PORT" "$DREAM_SYS"
 
-# dist-less dream.toml: just the code paths + start_apps (mirrors the harness's
+# dist-less dreamvm.toml: just the code paths + start_apps (mirrors the harness's
 # no-dist single-daemon shape -- the simplest representative serving shape).
-DREAM_TOML="$TMP/dream.toml"
+DREAM_TOML="$TMP/dreamvm.toml"
 {
-  echo "[code]"
-  printf 'paths = ['
+  echo "[project]"
+  printf 'code_paths = ['
   first=1
   for d in "${EBIN_DIRS[@]}"; do
     if [ "$first" -eq 1 ]; then first=0; else printf ', '; fi
     printf '"%s"' "$d"
   done
-  printf ']\n\n'
-  echo "[boot]"
+  printf ']\n'
   echo 'start_apps = ["dream_acceptance"]'
 } > "$DREAM_TOML"
 
@@ -429,7 +428,7 @@ DREAM_OBSERVATION_ENV=()
 [ -n "$RUNTIME_OBSERVATION_JSON" ] \
   && DREAM_OBSERVATION_ENV=("DREAMVM_PERF_RUNTIME_JSON=$RUNTIME_OBSERVATION_JSON")
 env "${DREAM_OBSERVATION_ENV[@]}" \
-  "$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
+  "$DREAMVM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
   "${DREAM_S_ARGS[@]}" \
   > "$TMP/dream.log" 2>&1 &
 DREAM_PID=$!
@@ -1093,7 +1092,7 @@ CBEAM_PID=""
 echo
 echo "=== Phoenix LiveView under load -- DREAM vs C BEAM (Workload class 1) ==="
 echo "  app    : dream_acceptance (real TLS WS; ping/pong + LiveView fan-out)"
-echo "  DREAM  : $DREAM_BIN (assembled Phoenix host)"
+echo "  DREAM  : $DREAMVM_BIN (assembled Phoenix host)"
 echo "  C BEAM : mise OTP $OTP_REL (29.0.1 pinned)"
 echo "  host   : $(uname -sm), $(nproc) CPUs"
 echo "  +S     : ${SCHEDULERS:-<each VM default: erl=ncpu, dream daemon=1 -- MISMATCHED>}"

@@ -413,7 +413,7 @@ fn run_escript(
         .args(prefix_args)
         .arg(script)
         .arg(work_dir)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn qlc escript");

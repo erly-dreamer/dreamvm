@@ -170,7 +170,7 @@ fn dream_default_logger_handler_matches_otp() {
         .arg("-eval")
         .arg(PROBE_EVAL)
         // Keep the boot trace off the probe lines; errors still surface.
-        .env("DREAM_LOG", "error")
+        .env("DREAMVM_LOG", "error")
         .output()
         .expect("spawn dreamvm daemon for the logger boot");
     let dream_text = format!(

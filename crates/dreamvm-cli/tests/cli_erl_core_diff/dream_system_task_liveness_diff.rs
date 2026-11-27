@@ -43,8 +43,8 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
         .arg("run")
         .arg(fixture)
         .arg("system_task_liveness:report/0")
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

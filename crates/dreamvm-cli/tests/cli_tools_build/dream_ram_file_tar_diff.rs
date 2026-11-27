@@ -72,7 +72,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> (String, i32) {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("escript")
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     run_with_timeout(cmd, Duration::from_secs(30))
 }

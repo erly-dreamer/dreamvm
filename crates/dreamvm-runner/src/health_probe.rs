@@ -1,7 +1,7 @@
 //! HTTP health probe server: `/healthz` (liveness) + `/readyz` (readiness).
 //!
 //! Spawned as a tokio task by the daemon when `[health] enabled = true` (or
-//! `DREAM_HEALTH_BIND` is set). Uses a hand-rolled HTTP/1.1 request parser
+//! `DREAMVM_HEALTH_BIND` is set). Uses a hand-rolled HTTP/1.1 request parser
 //! and response writer on top of a tokio `TcpListener` -- two routes, no
 //! need to pull in hyper or axum.
 //!

@@ -182,7 +182,7 @@ fn make_fun_and_distribution_stage_export_stubs_like_pinned_otp() {
 
     let dream = run(Command::new(dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell"])
         .args(["-setcookie", cookie, "-eval"])

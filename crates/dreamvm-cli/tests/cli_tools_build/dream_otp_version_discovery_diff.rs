@@ -27,7 +27,7 @@
 //! resources through the `file` BIF (a packed `.app`/`.boot` reads fine); the
 //! only fix is to pack the `OTP_VERSION` text file too.
 //!
-//! DREAM runs its EMBEDDED OTP here (no `DREAM_OTP_ROOT`): that is the shipped
+//! DREAM runs its EMBEDDED OTP here (no `DREAMVM_OTP_ROOT`): that is the shipped
 //! single-binary path this gap lives on. The oracle is the on-disk pinned OTP.
 //! Both are the same pinned 29.0.5, so all three facts must be byte-identical.
 //!
@@ -98,8 +98,8 @@ fn otp_version_discovery_matches_otp() {
     let otp_out = support::run_bounded(otp_cmd, ORACLE_WALL).combined();
     let otp = relver_lines(&otp_out);
 
-    // DREAM: the shipped single binary's EMBEDDED OTP (no DREAM_OTP_ROOT). This
-    // is the path the gap lives on; DREAM_OTP_ROOT would read the on-disk file
+    // DREAM: the shipped single binary's EMBEDDED OTP (no DREAMVM_OTP_ROOT). This
+    // is the path the gap lives on; DREAMVM_OTP_ROOT would read the on-disk file
     // and mask it.
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
@@ -110,7 +110,7 @@ fn otp_version_discovery_matches_otp() {
         .arg("-s")
         .arg("init")
         .arg("stop")
-        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
         .env("LANG", "C.UTF-8")
         .env("RUST_LOG", "off");
     let dream_out = support::run_bounded(dream_cmd, support::scaled(DREAM_WALL_BASE)).combined();

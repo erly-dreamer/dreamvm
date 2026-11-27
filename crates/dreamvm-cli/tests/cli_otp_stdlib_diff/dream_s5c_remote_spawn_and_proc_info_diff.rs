@@ -134,7 +134,7 @@ impl PeerGuard {
             }
             PeerKind::Dream => {
                 let mut c = Command::new(dream_bin());
-                c.env("DREAM_OTP_ROOT", otp_root)
+                c.env("DREAMVM_OTP_ROOT", otp_root)
                     .env("RUST_LOG", "off")
                     .args(["erl", "-noshell", "-pa"]);
                 c
@@ -259,7 +259,7 @@ fn two_node_remote_spawn_with_boxed_closure_free_var_and_uncaught_error_matches_
     let mut dream_cmd = Command::new(dream_bin());
     dream_cmd
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-pa"])
         .arg(&*code_dir)

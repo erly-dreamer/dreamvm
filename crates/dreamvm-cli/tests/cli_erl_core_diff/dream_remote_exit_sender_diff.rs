@@ -266,7 +266,7 @@ fn remote_exit_signals_name_the_remote_sender_like_otp() {
         "DREAM remote exit probe",
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",

@@ -144,7 +144,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
     let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");

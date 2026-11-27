@@ -109,8 +109,8 @@ fn capture(py: &Path, driver: &Path, otp: &Path, module_dir: &Path, dream: bool)
         .arg(module_dir)
         .args(["-eval", "dream_prim_tty_init_probe:main()."])
         .env("PATH", toolchain_path(otp))
-        .env("DREAM_OTP_ROOT", otp)
-        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAMVM_OTP_ROOT", otp)
+        .env("DREAMVM_SCHEDULERS", "1")
         .env("RUST_LOG", "off");
     let output = support::output_bounded(&mut command, Duration::from_secs(75));
     assert!(

@@ -38,7 +38,7 @@ mod debug_cmd;
 #[doc(hidden)]
 pub mod dev_cmd;
 mod incident_cmd;
-/// Initialize unified `dream.toml` in an existing project directory (`dreamvm init`).
+/// Initialize unified `dreamvm.toml` in an existing project directory (`dreamvm init`).
 pub mod init_cmd;
 mod lint_cmd;
 mod mcp_cmd;
@@ -59,11 +59,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize `dream.toml` in an existing Mix, Gleam, rebar3, or Cargo project.
+    /// Initialize `dreamvm.toml` in an existing Mix, Gleam, rebar3, or Cargo project.
     Init(init_cmd::InitArgs),
     /// Create a native, Erlang, Elixir, or Gleam DREAM project.
     New(new_cmd::NewArgs),
-    /// Build a self-contained DREAM executable from `dream.toml`.
+    /// Build a self-contained DREAM executable from `dreamvm.toml`.
     Build(build_cmd::BuildArgs),
     /// Run the interactive polyglot development loop with live BEAM and Rust hot-reload.
     Dev(dev_cmd::DevArgs),

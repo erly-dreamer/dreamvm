@@ -195,7 +195,7 @@ fn inbound_net_adm_ping_to_scripted_boot_dream_returns_pong() {
             "-boot",
             "no_dot_erlang",
         ])
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

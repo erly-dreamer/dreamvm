@@ -451,7 +451,7 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
     eprint!("done\r\n");
 }
 
-/// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml
+/// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dreamvm.toml
 /// [crashdump] path` / the default `erl_crash.dump`.
 pub(crate) fn write_crashdump_now(
     slogan: &str,

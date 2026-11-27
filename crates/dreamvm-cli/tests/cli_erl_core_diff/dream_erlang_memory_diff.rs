@@ -61,8 +61,8 @@ fn erlang_memory_items_forms_and_errors_match_otp() {
     let mut dream = Command::new(support::dream_bin());
     dream
         .arg("erl")
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     assert_eq!(memory_line(dream), memory_line(otp));
 }

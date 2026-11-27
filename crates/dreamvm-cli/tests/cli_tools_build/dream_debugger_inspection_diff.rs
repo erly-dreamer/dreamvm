@@ -50,8 +50,8 @@ fn compare(entry: &str, enabled: bool) {
             .args(["+S", schedulers, "-noshell", "-pa"])
             .arg(&directory)
             .args(["-s", "debugger_inspection_probe", entry])
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", otp.root())
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         support::run_bounded(command, Duration::from_secs(30))
     };

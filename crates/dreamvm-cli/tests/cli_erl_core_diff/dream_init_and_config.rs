@@ -29,7 +29,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
         .stdout(predicate::str::contains("billing_web"))
         .stdout(predicate::str::contains("runtime = `elixir`"));
 
-    let dream_toml = std::fs::read_to_string(root.join("dream.toml")).unwrap();
+    let dream_toml = std::fs::read_to_string(root.join("dreamvm.toml")).unwrap();
     assert!(
         dream_toml.contains("name = \"billing_web\""),
         "{dream_toml}"
@@ -45,7 +45,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
     );
 
     let gitignore = std::fs::read_to_string(root.join(".gitignore")).unwrap();
-    assert!(gitignore.contains("/dream.local.toml"), "{gitignore}");
+    assert!(gitignore.contains("/dreamvm.local.toml"), "{gitignore}");
     assert!(gitignore.contains("/.dreamvm/"), "{gitignore}");
 
     let cargo_cfg = std::fs::read_to_string(root.join("native/.cargo/config.toml")).unwrap();
@@ -71,13 +71,13 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
         .assert()
         .success();
 
-    // `dreamvm config check` validates the generated `dream.toml`:
+    // `dreamvm config check` validates the generated `dreamvm.toml`:
     dreamvm_cli()
         .args(["config", "check"])
         .arg(root)
         .assert()
         .success()
-        .stdout(predicate::str::contains("ok: dream.toml valid"));
+        .stdout(predicate::str::contains("ok: dreamvm.toml valid"));
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn dreamvm_config_effective_resolves_8_rung_provenance_profiles_targets_and_json
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     std::fs::write(
-        root.join("dream.toml"),
+        root.join("dreamvm.toml"),
         r#"
 [project]
 name = "edge_service"
@@ -110,9 +110,9 @@ runtime_features = ["mobile-aot"]
 "#,
     )
     .unwrap();
-    std::fs::write(root.join("dream.local.toml"), "[vm]\nasync_threads = 6\n").unwrap();
+    std::fs::write(root.join("dreamvm.local.toml"), "[vm]\nasync_threads = 6\n").unwrap();
 
-    // Local inspection (`--profile prod --target aarch64-apple-ios`) includes `dream.local.toml`:
+    // Local inspection (`--profile prod --target aarch64-apple-ios`) includes `dreamvm.local.toml`:
     let out = dreamvm_cli()
         .args([
             "config",
@@ -124,7 +124,7 @@ runtime_features = ["mobile-aot"]
             "--json",
         ])
         .arg(root)
-        .env("DREAM_MAX_MEMORY", "512MiB")
+        .env("DREAMVM_MAX_MEMORY", "512MiB")
         .output()
         .unwrap();
     assert!(
@@ -138,12 +138,12 @@ runtime_features = ["mobile-aot"]
     assert_eq!(json["settings"]["limits.max_memory"]["value"], 536_870_912);
     assert_eq!(
         json["settings"]["limits.max_memory"]["source"],
-        "env:DREAM_MAX_MEMORY"
+        "env:DREAMVM_MAX_MEMORY"
     );
     assert_eq!(json["settings"]["vm.async_threads"]["value"], 6);
     assert_eq!(
         json["settings"]["vm.async_threads"]["source"],
-        "local:dream.local.toml"
+        "local:dreamvm.local.toml"
     );
     assert_eq!(json["settings"]["build.codegen"]["value"], "aot-only");
     assert_eq!(json["settings"]["build.codegen"]["source"], "target:ios");
@@ -152,10 +152,10 @@ runtime_features = ["mobile-aot"]
     assert_eq!(json["settings"]["vm.dirty_io_schedulers"]["value"], 12);
     assert_eq!(
         json["settings"]["vm.dirty_io_schedulers"]["source"],
-        "base:dream.toml"
+        "base:dreamvm.toml"
     );
 
-    // `--locked` omits `dream.local.toml`:
+    // `--locked` omits `dreamvm.local.toml`:
     let locked_out = dreamvm_cli()
         .args(["config", "effective", "--locked", "--json"])
         .arg(root)
@@ -168,11 +168,11 @@ runtime_features = ["mobile-aot"]
         "default"
     );
 
-    // Explicit missing `DREAM_CONFIG` fails loudly instead of silently falling back:
+    // Explicit missing `DREAMVM_CONFIG` fails loudly instead of silently falling back:
     dreamvm_cli()
         .args(["config", "check"])
         .arg(root)
-        .env("DREAM_CONFIG", root.join("missing_operator.toml"))
+        .env("DREAMVM_CONFIG", root.join("missing_operator.toml"))
         .assert()
         .failure()
         .stderr(predicate::str::contains("explicit runtime config"));

@@ -320,7 +320,7 @@ fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -467,8 +467,8 @@ fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
         }
         command
             .env("ERL_EPMD_PORT", port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
-            .env("DREAM_SCHEDULERS", "2")
+            .env("DREAMVM_OTP_ROOT", &otp)
+            .env("DREAMVM_SCHEDULERS", "2")
             .env("RUST_LOG", "off")
             .args(["-noshell", "-setcookie", cookie, "-pa"])
             .arg(fixtures.path())
@@ -570,7 +570,7 @@ fn dist_spawn_request_at_the_process_limit_replies_system_limit_like_otp() {
     let mut dream = Command::new(support::dream_bin());
     dream
         .arg("erl")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = run(dream, "DREAM", "sldrm");
     assert_eq!(

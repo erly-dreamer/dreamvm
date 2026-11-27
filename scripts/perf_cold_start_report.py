@@ -24,9 +24,9 @@ SPOT_INTEGRATED_ROW = (
 SPOT_PROCESS_ROW = "embedded_cli_erl_halt_production_default"
 SPOT_REPETITIONS = 10
 SPOT_SCRUBBED_ENVIRONMENT = (
-    "DREAM_EMBED_OTP_ROOT",
-    "DREAM_EMBED_OTP_ARCHIVE",
-    "DREAM_EMBED_OTP_ZIP_POLICY",
+    "DREAMVM_EMBED_OTP_ROOT",
+    "DREAMVM_EMBED_OTP_ARCHIVE",
+    "DREAMVM_EMBED_OTP_ZIP_POLICY",
 )
 SPOT_BASE_FIELDS = {
     "report_kind",
@@ -303,14 +303,14 @@ def _validate_spot_subject(subject: Any) -> dict[str, Any]:
         "subject command_descriptions",
     )
     expected_commands = {
-        "release_build": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
+        "release_build": f"env {scrub} DREAMVM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
         "integrated": (
-            f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli "
+            f"env {scrub} DREAMVM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli "
             "--bench embedded_cold_start --no-default-features "
             "--features embedded-otp -- " + SPOT_INTEGRATED_ROW
         ),
         "process": (
-            f"env -u DREAM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0)."
+            f"env -u DREAMVM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0)."
         ),
     }
     if commands != expected_commands:

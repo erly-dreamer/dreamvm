@@ -95,8 +95,8 @@ fn run_dream(script: &Path, args: &[&str], otp: &Path, elixir: &Path, ebins: &st
     cmd.arg("elixir")
         .arg(script)
         .args(args)
-        .env("DREAM_OTP_ROOT", otp)
-        .env("DREAM_ELIXIR_ROOT", elixir)
+        .env("DREAMVM_OTP_ROOT", otp)
+        .env("DREAMVM_ELIXIR_ROOT", elixir)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("CRYPTO_EBINS", ebins)
         .env("RUST_LOG", "off");
@@ -443,7 +443,7 @@ fn on_load_hook_may_query_the_code_path_while_loading() {
         .arg("-noshell")
         .arg("-eval")
         .arg("{module,crypto} = code:ensure_loaded(crypto), erlang:halt(43).")
-        .env("DREAM_OTP_ROOT", &otp)
+        .env("DREAMVM_OTP_ROOT", &otp)
         .env("RUST_LOG", "off");
     let run = support::run_bounded(cmd, Duration::from_secs(60));
     assert!(

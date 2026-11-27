@@ -61,8 +61,8 @@ fn system_cmd_arg0_and_non_stdio_ports_match_elixir() {
     dream_command
         .args(["elixir"])
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_command, Duration::from_secs(40));
 

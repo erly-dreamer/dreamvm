@@ -119,8 +119,8 @@ fn assert_purge_arm_matches_otp(
         .arg("-noshell")
         .arg("-eval")
         .arg(&eval)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let actual = support::run_bounded(dream, Duration::from_secs(30));
     assert!(

@@ -29,7 +29,7 @@ use exec::{ProducerCommand, render_command, run_producer_command};
 pub(super) use supervisor::maybe_run_internal_producer_supervisor;
 use tools::{GLEAM_TOOL, REBAR3_TOOL, ResolvedMixTool, resolve_external_tool, resolve_mix_tool};
 
-const PRODUCER_PACKAGE_CACHE_ENV: &str = "DREAM_BUILD_PACKAGE_CACHE";
+const PRODUCER_PACKAGE_CACHE_ENV: &str = "DREAMVM_BUILD_PACKAGE_CACHE";
 
 /// Optional package-object cache shared by all producers in one build.
 ///

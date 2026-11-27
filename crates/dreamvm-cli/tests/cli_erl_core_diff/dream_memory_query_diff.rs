@@ -57,8 +57,8 @@ fn ordinary_run_memory_query_matches_pinned_otp() {
         .arg("run")
         .arg(&fixture)
         .arg("memory_query_parity:run/0")
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let actual = run_ok("ordinary DREAM CLI", dream, WALL);
     assert_eq!(

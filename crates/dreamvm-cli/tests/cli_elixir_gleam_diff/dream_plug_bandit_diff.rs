@@ -141,7 +141,7 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     // Only the DREAM run executes on DREAM's interpreter, so only it takes
     // `scaled`, which carries the debug-vs-release build factor.
     // `timeout_scale` deliberately does NOT cover host load -- that is
-    // `DREAM_TEST_TIMEOUT_SCALE`'s job -- and nothing in this workspace's sweeps
+    // `DREAMVM_TIMEOUT_SCALE`'s job -- and nothing in this workspace's sweeps
     // sets it, so the load factor has to live in the constants for the flat legs
     // regardless.
     const DEPS_GET_TIMEOUT: Duration = Duration::from_secs(45);
@@ -237,8 +237,8 @@ fn dream_plug_bandit_http_cycle_matches_oracle() {
     dream_cmd
         .args(["mix", "run", "driver.exs"])
         .current_dir(&app_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "dev")

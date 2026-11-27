@@ -217,7 +217,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
         .arg(probe_eval)
         // Keep the boot trace quiet so the report lines stand alone; errors
         // still surface on stderr.
-        .env("DREAM_LOG", "error")
+        .env("DREAMVM_LOG", "error")
         .output()
         .expect("spawn dreamvm daemon --start sasl");
     let dream_text = combine(&dream_out);
@@ -334,7 +334,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
         .arg("-noshell")
         .arg("-eval")
         .arg(probe_eval)
-        .env("DREAM_LOG", "error")
+        .env("DREAMVM_LOG", "error")
         .output()
         .expect("spawn dreamvm daemon --start sasl (logger_sasl_compatible)");
     let dream_text = combine(&dream_out);
@@ -563,7 +563,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
         .arg("-eval")
         .arg(probe_eval)
         // Keep DREAM's diagnostic mirror out of the report stream.
-        .env("DREAM_LOG", "error")
+        .env("DREAMVM_LOG", "error")
         .output()
         .expect("spawn dreamvm daemon --start sasl (logger_level info)");
     let dream_text = combine(&dream_out);

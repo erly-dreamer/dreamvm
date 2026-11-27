@@ -163,8 +163,8 @@ fn dream_concurrent_stderr_capture_matches_oracle() {
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["elixir", script.to_str().unwrap()])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_cmd, dream_timeout);

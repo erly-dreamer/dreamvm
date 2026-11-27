@@ -15,7 +15,7 @@ fn with_otp_lazy_loads_an_otp_callee_or_skips() {
         Err(TestVmError::NoOtpRoot) => {
             eprintln!(
                 "SKIP with_otp_lazy_loads_an_otp_callee_or_skips: no OTP \
-                 toolchain (set DREAM_OTP_ROOT or put `erl` on PATH)"
+                 toolchain (set DREAMVM_OTP_ROOT or put `erl` on PATH)"
             );
             return;
         }

@@ -105,8 +105,8 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
         .arg("trivial_SUITE")
         .arg("-logdir")
         .arg(log_dir.path())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");
@@ -232,8 +232,8 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
         .arg(&cfg_path)
         .arg("-logdir")
         .arg(log_dir.path())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");
@@ -357,8 +357,8 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
         .arg(&cfg_path)
         .arg("-logdir")
         .arg(log_dir.path())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");
@@ -472,8 +472,8 @@ fn run_ct_suite(
         .arg(suite)
         .arg("-logdir")
         .arg(log_dir.path())
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");

@@ -33,7 +33,7 @@
 //!
 //! ## Environment
 //!
-//! `DREAM_OTP_ROOT` selects the OTP root as in every other xtask command, and
+//! `DREAMVM_OTP_ROOT` selects the OTP root as in every other xtask command, and
 //! `DREAMVM_BIN` names an already-built `dreamvm` binary; otherwise the command
 //! builds `dreamvm-cli` and runs it from the workspace target directory.
 
@@ -167,7 +167,7 @@ pub fn cmd_bif_gap_sweep() -> Result<(), String> {
         command
             .arg("escript")
             .arg(script)
-            .env("DREAM_OTP_ROOT", otp.root())
+            .env("DREAMVM_OTP_ROOT", otp.root())
             .env("RUST_LOG", "off");
         command
     })?;

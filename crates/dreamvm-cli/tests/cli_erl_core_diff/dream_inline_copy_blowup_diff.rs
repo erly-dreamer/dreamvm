@@ -79,7 +79,7 @@ fn dream_compile(source: &Path, outdir: &Path, extra_env: &[(&str, &str)]) -> (b
     let started = Instant::now();
     let mut child = Command::new("bash")
         .args(["-c", &shell])
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -202,7 +202,7 @@ fn dream_puts_a_shared_value_into_a_large_map() {
     let started = Instant::now();
     let status = Command::new("bash")
         .args(["-c", &shell])
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

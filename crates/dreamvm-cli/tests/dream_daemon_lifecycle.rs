@@ -24,7 +24,7 @@ fn daemon_log_level_initializes_otp_and_application_environment() {
     );
 
     dreamvm_cli()
-        .env_remove("DREAM_LOG_LEVEL")
+        .env_remove("DREAMVM_LOG_LEVEL")
         .args([
             "erl",
             "--sys-config",
@@ -39,7 +39,7 @@ fn daemon_log_level_initializes_otp_and_application_environment() {
         .stdout(predicate::str::contains("LEVEL=warning ENV={ok,warning}"));
 
     dreamvm_cli()
-        .env_remove("DREAM_LOG_LEVEL")
+        .env_remove("DREAMVM_LOG_LEVEL")
         .args([
             "erl",
             "--sys-config",
@@ -56,7 +56,7 @@ fn daemon_log_level_initializes_otp_and_application_environment() {
         .stdout(predicate::str::contains("LEVEL=error ENV={ok,error}"));
 
     dreamvm_cli()
-        .env_remove("DREAM_LOG_LEVEL")
+        .env_remove("DREAMVM_LOG_LEVEL")
         .args([
             "erl",
             "--",
@@ -81,7 +81,7 @@ fn phoenix_build_lib_dir() -> Option<std::path::PathBuf> {
     resolved.is_dir().then_some(resolved)
 }
 
-/// Write a `dream.toml` to a temp file and return its path. The `[code] paths`
+/// Write a `dreamvm.toml` to a temp file and return its path. The `[code] paths`
 /// entry lists all OTP, Elixir, and Phoenix ebin directories so the daemon can
 /// load them on demand.
 fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
@@ -90,7 +90,7 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
         .map(|p| format!("{:?}", p.to_str().unwrap()))
         .collect::<Vec<_>>()
         .join(", ");
-    let contents = format!("[code]\npaths = [{paths_toml}]\n");
+    let contents = format!("[project]\ncode_paths = [{paths_toml}]\n");
     support::tempfile("cli-phase60", ".toml", contents.as_bytes())
 }
 
@@ -365,7 +365,7 @@ fn daemon_start_reports_readiness_after_the_application_starts() {
     let toml = support::tempfile(
         "gated-start",
         ".toml",
-        format!("[code]\npaths = [{:?}]\n", ebin.to_str().unwrap()),
+        format!("[project]\ncode_paths = [{:?}]\n", ebin.to_str().unwrap()),
     );
     let entered = work.join("entered");
 
@@ -934,7 +934,7 @@ fn daemon_sync_nodes_mandatory_timeout_aborts_boot() {
 /// OTP: `erlexec.c` emits `fprintf(stderr, ...)` on unknown `+` flags but
 /// does not abort the node -- DREAM mirrors this with `tracing::warn!`.
 ///
-/// DREAM_STRICT_VM_FLAGS=1 flips this to a hard error (covered by the unit-
+/// DREAMVM_STRICT_VM_FLAGS=1 flips this to a hard error (covered by the unit-
 /// level `report_unrecognized_vm_flags_inner` tests); this test uses the
 /// default lenient mode.
 #[cfg(unix)]
@@ -1017,7 +1017,7 @@ fn kernel_less_named_daemons_connect_to_each_other() {
     );
 }
 
-/// `dream.toml [code] paths` reach OTP's code server, below the command line's `-pa`.
+/// `dreamvm.toml [code] paths` reach OTP's code server, below the command line's `-pa`.
 #[test]
 fn dream_toml_code_paths_reach_the_code_server_below_pa() {
     let beam = dreamvm_test_support::fixtures::fixture_bytes("process_edge_parity_probe");
@@ -1029,7 +1029,11 @@ fn dream_toml_code_paths_reach_the_code_server_below_pa() {
     let config = support::tempfile(
         "code-paths",
         ".toml",
-        format!("[code]\npaths = [{:?}]\n", toml_dir.to_str().unwrap()).as_bytes(),
+        format!(
+            "[project]\ncode_paths = [{:?}]\n",
+            toml_dir.to_str().unwrap()
+        )
+        .as_bytes(),
     );
     let expression = "io:format(\"WHICH=~s~n\", [code:which(process_edge_parity_probe)]), halt(0).";
     let which = |pa: Option<&std::path::Path>| {

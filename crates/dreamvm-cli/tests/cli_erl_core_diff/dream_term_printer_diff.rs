@@ -100,7 +100,7 @@ fn run(dream: bool, otp: &Path, ebin: &Path, expr: &str) -> Output {
         .arg("-eval")
         .arg(format!("{TERMS}{expr}"))
         .current_dir(&cwd)
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off");
     let out = command.output().expect("run term printer probe");
     assert_eq!(

@@ -35,10 +35,10 @@
 # USAGE
 #   scripts/perf-counters.sh                    # default workload set
 #   REPEAT=7 scripts/perf-counters.sh           # more perf-stat repeats
-#   DREAM_CLI_BIN=/path/dreamvm scripts/perf-counters.sh
+#   DREAMVM_BIN=/path/dreamvm scripts/perf-counters.sh
 #
 # ENV OVERRIDES
-#   DREAM_CLI_BIN  DREAM binary (default target/release/dreamvm)
+#   DREAMVM_BIN  DREAM binary (default target/release/dreamvm)
 #   REPEAT         perf stat -r count (default 5)
 #   WORKLOADS      space-separated rows to run (default includes every row)
 #   FIB_N / MUTUAL_N / TAILCHAIN_N / RING_N / RING_K / GENSERVER_N /
@@ -55,7 +55,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
+DREAMVM_BIN="${DREAMVM_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 WORKLOADS="${WORKLOADS:-fib mutual tailchain ring gen_server callext callext_bif}"
 FIXTURES="$ROOT/crates/dreamvm-test-support/fixtures"
@@ -83,7 +83,7 @@ CALLEXT_BIF_N="${CALLEXT_BIF_N:-200000000}"
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
-[[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
+[[ -x "$DREAMVM_BIN" ]] || { echo "error: DREAM binary not found at $DREAMVM_BIN" >&2; exit 1; }
 [[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 
@@ -127,7 +127,7 @@ trap 'rm -rf "$tmp"' EXIT
 # --- boot-only baselines -------------------------------------------------
 # DREAM: run a trivial fixture that returns immediately.
 run_counters "$tmp/dream_boot" \
-    "$DREAM_CLI_BIN" run "$FIXTURES/fib.beam" fib:fib/1 1
+    "$DREAMVM_BIN" run "$FIXTURES/fib.beam" fib:fib/1 1
 # OTP: pinned boot + immediate halt.
 run_counters "$tmp/otp_boot" \
     "$ERL" +S 1:1 +sbwt none -noshell -eval 'erlang:halt(0).'
@@ -159,7 +159,7 @@ row() {
 
     # correctness: one plain run each, compare answers
     local d_ans c_ans
-    d_ans="$("$DREAM_CLI_BIN" run "$@" 2>/dev/null | tail -1)" || d_ans="DREAM-RUN-FAILED"
+    d_ans="$("$DREAMVM_BIN" run "$@" 2>/dev/null | tail -1)" || d_ans="DREAM-RUN-FAILED"
     # Both VMs append the broad fixture directories so a fixture whose module
     # name matches OTP (for example `global`) cannot shadow the runtime's own
     # copy during kernel boot.
@@ -172,7 +172,7 @@ row() {
         return
     fi
 
-    run_counters "$d_out" "$DREAM_CLI_BIN" run "$@" || { echo "$name: dream perf run failed"; fail=1; return; }
+    run_counters "$d_out" "$DREAMVM_BIN" run "$@" || { echo "$name: dream perf run failed"; fail=1; return; }
     run_counters "$c_out" "$ERL" +S 1:1 +sbwt none -noshell -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval \
         "$otp_expr, erlang:halt(0)." || { echo "$name: otp perf run failed"; fail=1; return; }
 

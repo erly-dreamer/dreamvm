@@ -314,8 +314,8 @@ fn escript_command(
         .arg(cert)
         .arg(key)
         .arg(shape)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

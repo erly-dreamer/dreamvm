@@ -22,7 +22,7 @@ fn explicit_root_flag_beats_dream_otp_root_env() {
     let explicit_str = explicit_cli_root.to_str().unwrap();
 
     let mut cmd = Command::new(support::dream_bin());
-    cmd.env("DREAM_OTP_ROOT", &dummy_env_root)
+    cmd.env("DREAMVM_OTP_ROOT", &dummy_env_root)
         .env("DREAM_ROOT", &dummy_env_root)
         .args([
             "erl",
@@ -65,7 +65,7 @@ fn explicit_root_flag_beats_dream_otp_root_env() {
 fn embedded_otp_archive_materializes_real_installation_tree() {
     let mut cmd = Command::new(support::dream_bin());
     cmd.env_remove("DREAM_ROOT")
-        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
         .args([
             "erl",
             "-noshell",

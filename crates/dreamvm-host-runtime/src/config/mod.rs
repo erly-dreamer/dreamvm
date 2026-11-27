@@ -1,8 +1,8 @@
 //! Parse and combine the configuration that builds, runs, and boots a DREAM VM.
 //!
 //! DREAM separates VM and build orchestration from OTP application environment:
-//! - `dream.toml` (with `[profiles.<name>]`, `[targets.<target>]`, `dream.local.toml`, and
-//!   external `--config` / `DREAM_CONFIG`) configures project orchestration, Cargo invocation,
+//! - `dreamvm.toml` (with `[profiles.<name>]`, `[targets.<target>]`, `dreamvm.local.toml`, and
+//!   external `--config` / `DREAMVM_CONFIG`) configures project orchestration, Cargo invocation,
 //!   build codegen/tree-shaking, dev-loop behavior, VM schedulers, memory/table limits,
 //!   distribution, logging, and observability;
 //! - `sys.config` and `.app` files configure the OTP applications running on that VM;
@@ -46,17 +46,17 @@
 //! highest precedence first:
 //!
 //! 1. CLI flags (`--schedulers`, `--log-level`, `--name`, ...).
-//! 2. Recognized environment variables (`DREAM_LOG_LEVEL`, `DREAM_MAX_MEMORY`, `DREAM_NODE`, ...).
-//! 3. External runtime file (`--config <path>` or `DREAM_CONFIG=<path>`).
-//! 4. Local override (`dream.local.toml` in `dev` / `run`; ignored in `build` and `--locked`).
-//! 5. Matching `[targets.<triple_or_family>]` tables in `dream.toml`.
-//! 6. Active `[profiles.<profile>]` table in `dream.toml` (`--profile` > `DREAM_PROFILE` >
+//! 2. Recognized environment variables (`DREAMVM_LOG_LEVEL`, `DREAMVM_MAX_MEMORY`, `DREAMVM_NODE`, ...).
+//! 3. External runtime file (`--config <path>` or `DREAMVM_CONFIG=<path>`).
+//! 4. Local override (`dreamvm.local.toml` in `dev` / `run`; ignored in `build` and `--locked`).
+//! 5. Matching `[targets.<triple_or_family>]` tables in `dreamvm.toml`.
+//! 6. Active `[profiles.<profile>]` table in `dreamvm.toml` (`--profile` > `DREAMVM_PROFILE` >
 //!    subcommand default).
-//! 7. Base tables in `dream.toml`.
+//! 7. Base tables in `dreamvm.toml`.
 //! 8. Built-in VM defaults.
 //!
 //! Unknown keys, malformed human byte/duration strings, partial TLS or rotation policies, and
-//! missing explicit `DREAM_CONFIG` paths fail loudly rather than silently falling back.
+//! missing explicit `DREAMVM_CONFIG` paths fail loudly rather than silently falling back.
 
 #![forbid(unsafe_code)]
 
@@ -77,12 +77,13 @@ pub use unified::{
     BeamBuildSpec, BeamProjectKind, BuildAllocator, BuildCodegen, BuildTable, ByteSize,
     ClusterTopology, ConfigOverlay, ConfigRung, DetectedProjectLayout, DevTable, DistTransport,
     DurationSpec, EffectiveDreamConfig, EffectiveJsonValue, EffectiveSettingEntry, LimitsTable,
-    NodeTable, NodeTlsTable, ObservabilityTable, ProjectApplicationSpec, ProjectRuntime,
-    ProjectTable, ResolvedDreamConfig, RustBuildTool, RustTable, SubcommandKind, TreeShakeMode,
-    UnifiedCliOverrides, UnifiedConfigError, UnifiedCrashdumpTable, UnifiedDreamToml,
-    UnifiedEnvOverrides, UnifiedEpmdMode, UnifiedLoggingTable, UnifiedResolveInputs,
-    VmRuntimeTable, detect_project_layout, generate_starter_dream_toml, host_target_triple,
-    init_dream_toml_in_dir, load_and_resolve_unified, render_starter_dream_toml, resolve_unified,
+    NodeTable, NodeTlsTable, ObservabilityTable, ProjectApplicationSpec, ProjectRoot,
+    ProjectRuntime, ProjectTable, ResolvedDreamConfig, RustBuildTool, RustTable, SubcommandKind,
+    TestSimScenarioSpec, TestTable, ToolchainTable, TreeShakeMode, UnifiedCliOverrides,
+    UnifiedConfigError, UnifiedCrashdumpTable, UnifiedDreamToml, UnifiedEnvOverrides,
+    UnifiedEpmdMode, UnifiedLoggingTable, UnifiedResolveInputs, VmRuntimeTable,
+    detect_project_layout, discover_project_root, generate_starter_dream_toml, host_target_triple,
+    init_dreamvm_toml_in_dir, load_and_resolve_unified, render_starter_dream_toml, resolve_unified,
     target_key_specificity,
 };
 pub use vm_args::{

@@ -70,7 +70,7 @@ fn dreamvm_info_functions_answer_on_the_cli_vm() {
     let out = std::process::Command::new(support::dream_bin())
         .arg("escript")
         .arg(&*script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .stdin(std::process::Stdio::null())
         .output()

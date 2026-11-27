@@ -86,7 +86,7 @@ fn build_script_hash() -> u64 {
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {
-    if std::env::var_os("DREAM_BUILD_VERBOSE").is_none() {
+    if std::env::var_os("DREAMVM_BUILD_VERBOSE").is_none() {
         return;
     }
     if let Ok(meta) = std::fs::metadata(zip) {

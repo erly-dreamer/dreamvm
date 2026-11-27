@@ -97,7 +97,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
             "-e",
             "Process.sleep(900_000)",
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let peer = support::spawn_bounded(&mut b_command);
 
@@ -124,7 +124,7 @@ fn two_dream_elixir_nodes_form_a_cluster() {
     a_command
         .arg("elixir")
         .args(["--name", &a_node, "--cookie", cookie, "-e", &eval])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let a = support::run_bounded(a_command, support::scaled(Duration::from_secs(12)));
     // A connected idle node must not spin. Sample the peer's CPU while it is

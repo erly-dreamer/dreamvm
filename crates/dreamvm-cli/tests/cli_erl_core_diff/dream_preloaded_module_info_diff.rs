@@ -135,7 +135,7 @@ fn preloaded_get_module_info_matches_otp() {
     dream
         .arg("escript")
         .arg(&script_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let actual = support::run_bounded(dream, Duration::from_secs(40));
 

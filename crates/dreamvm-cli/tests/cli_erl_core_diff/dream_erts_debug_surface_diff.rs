@@ -107,8 +107,8 @@ fn compare_module_entry(module: &str, entry: &str, eval: &str) {
         .args(["erl", "-noshell", "-pz"])
         .arg(&directory)
         .args(["-eval", eval])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, WALL);
     assert!(
@@ -193,8 +193,8 @@ fn instructions_and_dirty_scheduler_tests_refuse_on_dream() {
     let mut command = Command::new(support::dream_bin());
     command
         .args(["erl", "-noshell", "-eval", eval])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, WALL);
     assert!(

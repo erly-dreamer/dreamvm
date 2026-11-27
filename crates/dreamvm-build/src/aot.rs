@@ -24,7 +24,7 @@ use dreamvm_core_jit::{
 };
 use dreamvm_core_word::{AtomTable, FrozenAtomBase, scan_beam_iff_atoms};
 
-/// Build-time AOT compilation mode corresponding to `dream.toml` `[build] codegen`.
+/// Build-time AOT compilation mode corresponding to `dreamvm.toml` `[build] codegen`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AotBuildMode {
     /// Open-world `.text` AOT (`--codegen aot` and `--codegen aot-only`), preserving hot-code reload.

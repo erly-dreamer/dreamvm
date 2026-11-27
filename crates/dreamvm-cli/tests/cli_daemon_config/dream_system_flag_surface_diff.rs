@@ -53,8 +53,8 @@ fn compare_entry(entry: &str) {
         .args(["erl", "+S", "2:2", "-noshell", "-pz"])
         .arg(&directory)
         .args(["-eval", &eval])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, WALL);
     assert!(

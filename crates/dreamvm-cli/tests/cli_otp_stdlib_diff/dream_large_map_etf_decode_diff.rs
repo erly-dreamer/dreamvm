@@ -137,8 +137,8 @@ fn original_large_map_argument_decodes_from_the_same_valid_etf() {
             .arg("decode_map")
             .arg(operation)
             .arg(&input)
-            .env("DREAM_OTP_ROOT", &otp)
-            .env("DREAM_SCHEDULERS", "1")
+            .env("DREAMVM_OTP_ROOT", &otp)
+            .env("DREAMVM_SCHEDULERS", "1")
             .env("RUST_LOG", "off"),
     );
     assert_eq!(actual, "DECODED_MAP=1000001\n");
@@ -195,8 +195,8 @@ fn assert_large_map_yielding_schedule_matches_otp(operation: &str) {
             .arg(&observer)
             .arg(operation)
             .arg(&input)
-            .env("DREAM_OTP_ROOT", &otp)
-            .env("DREAM_SCHEDULERS", "1")
+            .env("DREAMVM_OTP_ROOT", &otp)
+            .env("DREAMVM_SCHEDULERS", "1")
             .env("RUST_LOG", "off"),
     );
     assert_eq!(actual, expected);

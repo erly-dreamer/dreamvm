@@ -82,7 +82,7 @@ fn application_master_io_relay_answers_on_both_otp_and_dream() {
         .output()
         .expect("run the pinned OTP probe");
     let dream = Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-eval", RELAY_PROBE])
         .output()
@@ -170,7 +170,7 @@ fn application_master_rereads_user_per_request_on_both_otp_and_dream() {
         .output()
         .expect("run the pinned OTP probe");
     let dream = Command::new(support::dream_bin())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-eval", REREAD_PROBE])
         .output()

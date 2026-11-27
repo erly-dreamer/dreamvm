@@ -6,7 +6,7 @@ use super::*;
 ///
 /// Precedence (highest first):
 /// 1. `--release-root <DIR>` CLI flag.
-/// 2. `DREAM_RELEASE_ROOT` environment variable.
+/// 2. `DREAMVM_RELEASE_ROOT` environment variable.
 /// 3. Auto-detect: walk upward from the running binary's directory looking for
 ///    a `releases/` + `lib/` sibling pair.
 ///
@@ -33,7 +33,7 @@ pub(super) fn resolve_release_layout(
     }
 
     // Step 2: environment variable.
-    if let Ok(root_str) = std::env::var("DREAM_RELEASE_ROOT")
+    if let Ok(root_str) = std::env::var("DREAMVM_RELEASE_ROOT")
         && !root_str.is_empty()
     {
         let root = std::path::PathBuf::from(&root_str);
@@ -41,7 +41,7 @@ pub(super) fn resolve_release_layout(
         if layout.is_none() {
             tracing::warn!(
                 root = %root.display(),
-                "DREAM_RELEASE_ROOT is set but no valid OTP release layout was found there. \
+                "DREAMVM_RELEASE_ROOT is set but no valid OTP release layout was found there. \
                  Falling back to config-only mode."
             );
         }
@@ -336,15 +336,15 @@ pub(super) fn prepend_missing_beam_environment_defaults(
 }
 
 /// Build the resolved [`VmConfig`] from the daemon's flags, environment, any
-/// `dream.toml`, and the forward-compat `vm.args`-style flags.
+/// `dreamvm.toml`, and the forward-compat `vm.args`-style flags.
 ///
 /// Precedence (highest first): explicit `--name`/`--cookie`/`--log-level`
 /// flags, then the projected `vm.args` flags (same CLI rung, explicit wins via
-/// `merge_over`), then environment, then `dream.toml`, then defaults. B2 owns
+/// `merge_over`), then environment, then `dreamvm.toml`, then defaults. B2 owns
 /// the fold; this only assembles the override structs.
 ///
 /// Release layout: when an OTP release tree is detected (via `--release-root`,
-/// `DREAM_RELEASE_ROOT`, or auto-detect), the discovered `sys.config` and
+/// `DREAMVM_RELEASE_ROOT`, or auto-detect), the discovered `sys.config` and
 /// `vm.args` are inserted as *defaults* below any explicit CLI flags. The full
 /// precedence for those two sources is therefore:
 ///
@@ -382,14 +382,14 @@ pub(super) fn resolve_config(
     if is_erlexec && args.config.is_none() {
         // `erl`-family tools (`erl`, `elixir`, `iex`, `mix`, `escript`) own their own
         // application startup and keep OTP's `"notice"` logger level unless overridden
-        // via `--start`, `--config`, `--log-level`, or `DREAM_LOG_LEVEL`.
+        // via `--start`, `--config`, `--log-level`, or `DREAMVM_LOG_LEVEL`.
         file.boot.start_apps.clear();
         file.logging.level = None;
     }
 
     // Validate an explicit `--epmd-address` up front so a typo'd `host:port` is
     // a loud usage error here, not a silent fall-back to the file/default at
-    // resolve time (dream.toml's own `[dist] epmd` is validated by `parse`).
+    // resolve time (dreamvm.toml's own `[dist] epmd` is validated by `parse`).
     if let Some(addr) = &args.epmd_address
         && addr.parse::<SocketAddr>().is_err()
     {
@@ -864,38 +864,6 @@ pub(super) fn collect_vm_args_flags(
     Ok(vm_flags)
 }
 
-/// Returns `true` when raw TOML uses legacy runtime section names (`[dist]`, `[code]`, `[boot]`, etc.)
-/// emitted by legacy test harnesses (`dreamvm-acceptance`), allowing fallback to [`DreamToml::parse`]
-/// while keeping strict `#[serde(deny_unknown_fields)]` typo rejection on both schemas.
-pub(crate) fn raw_toml_uses_legacy_sections(text: &str) -> bool {
-    let Ok(val) = toml::from_str::<toml::Value>(text) else {
-        return false;
-    };
-    let Some(tbl) = val.as_table() else {
-        return false;
-    };
-    const LEGACY_KEYS: &[&str] = &[
-        "node",
-        "cookie",
-        "code",
-        "boot",
-        "dist",
-        "cluster",
-        "scheduler",
-        "security",
-        "health",
-        "crashdump",
-        "native",
-        "release",
-        "heart_command",
-        "dirty_io_schedulers",
-    ];
-    tbl.keys().any(|k| {
-        LEGACY_KEYS.contains(&k.as_str())
-            && !(k == "node" && tbl.get("node").is_some_and(toml::Value::is_table))
-    })
-}
-
 /// Converts a resolved [`dreamvm_host_runtime::config::unified::ResolvedDreamConfig`] into a [`DreamToml`] file-rung
 /// structure so `vm.args`, `RELEASE_*`, `sys.config`, and CLI overrides layer cleanly on top.
 pub(crate) fn unified_resolved_to_dream_toml(
@@ -964,9 +932,9 @@ pub(crate) fn unified_resolved_to_dream_toml(
     dt
 }
 
-/// Load `dream.toml` (honoring `--config`, `DREAM_CONFIG`, `--profile`, `DREAM_PROFILE`,
-/// `[profiles.*]`, `[targets.*]`, and `dream.local.toml`), failing loudly when an explicit
-/// `--config` or `DREAM_CONFIG` path is missing.
+/// Load `dreamvm.toml` (honoring `--config`, `DREAMVM_CONFIG`, `--profile`, `DREAMVM_PROFILE`,
+/// `[profiles.*]`, `[targets.*]`, and `dreamvm.local.toml`), failing loudly when an explicit
+/// `--config` or `DREAMVM_CONFIG` path is missing.
 pub(crate) fn load_dream_toml_for_runtime(
     explicit: Option<&Path>,
     profile: Option<&str>,
@@ -977,31 +945,12 @@ pub(crate) fn load_dream_toml_for_runtime(
         host_target_triple, resolve_unified,
     };
 
-    let env_cfg = std::env::var_os("DREAM_CONFIG")
+    let env_cfg = std::env::var_os("DREAMVM_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let chosen_explicit = explicit.map(Path::to_path_buf).or(env_cfg);
 
-    // If an explicit file was requested and uses legacy runtime sections, parse via DreamToml;
-    // if missing, fail loudly without falling back!
-    if let Some(ref exp_path) = chosen_explicit {
-        let text = std::fs::read_to_string(exp_path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", exp_path.display())))?;
-        if UnifiedDreamToml::parse(&text).is_err() && raw_toml_uses_legacy_sections(&text) {
-            return DreamToml::parse(&text)
-                .map_err(|e| DaemonError::usage(format!("{}: {e}", exp_path.display())));
-        }
-    }
-
-    let base_path = PathBuf::from("dream.toml");
-    if chosen_explicit.is_none() && base_path.is_file() {
-        let text = std::fs::read_to_string(&base_path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", base_path.display())))?;
-        if UnifiedDreamToml::parse(&text).is_err() && raw_toml_uses_legacy_sections(&text) {
-            return DreamToml::parse(&text)
-                .map_err(|e| DaemonError::usage(format!("{}: {e}", base_path.display())));
-        }
-    }
+    let base_path = PathBuf::from("dreamvm.toml");
 
     let u_env =
         UnifiedEnvOverrides::from_process_env().map_err(|e| DaemonError::usage(e.to_string()))?;
@@ -1016,7 +965,7 @@ pub(crate) fn load_dream_toml_for_runtime(
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", base_path.display())))?;
         Some(UnifiedDreamToml::parse(&raw).map_err(|e| {
             DaemonError::usage(format!(
-                "dream.toml parse error ({}): {e}",
+                "dreamvm.toml parse error ({}): {e}",
                 base_path.display()
             ))
         })?)
@@ -1024,14 +973,14 @@ pub(crate) fn load_dream_toml_for_runtime(
         None
     };
 
-    let local_path = PathBuf::from("dream.local.toml");
+    let local_path = PathBuf::from("dreamvm.local.toml");
     let local_file = if subcommand.allows_local_override() && local_path.is_file() {
         let raw = std::fs::read_to_string(&local_path).map_err(|e| {
             DaemonError::usage(format!("cannot read {}: {e}", local_path.display()))
         })?;
         Some(UnifiedDreamToml::parse(&raw).map_err(|e| {
             DaemonError::usage(format!(
-                "dream.toml parse error ({}): {e}",
+                "dreamvm.toml parse error ({}): {e}",
                 local_path.display()
             ))
         })?)
@@ -1044,7 +993,7 @@ pub(crate) fn load_dream_toml_for_runtime(
             .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", rt_path.display())))?;
         let parsed = UnifiedDreamToml::parse(&raw).map_err(|e| {
             DaemonError::usage(format!(
-                "dream.toml parse error ({}): {e}",
+                "dreamvm.toml parse error ({}): {e}",
                 rt_path.display()
             ))
         })?;

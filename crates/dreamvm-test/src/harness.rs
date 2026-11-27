@@ -54,7 +54,7 @@
 //!
 //! Synchronous. Direct and scheduled calls block until the VM returns. The
 //! harness creates no Tokio or async-std runtime. [`init_tracing`] installs a
-//! `tracing` subscriber when `DREAM_LOG` is set, and [`Harness::new`] calls
+//! `tracing` subscriber when `DREAMVM_LOG` is set, and [`Harness::new`] calls
 //! it automatically. The default `runtime` feature provides this VM-driving
 //! API. A leaf oracle test may disable default features to use only the term
 //! parser and oracle schema without pulling the VM and interpreter graph.
@@ -79,8 +79,8 @@ pub use toml::de::Error as OracleParseError;
 
 /// Initialise a `tracing` subscriber for test processes.
 ///
-/// Reads `DREAM_LOG` and installs a human-readable `fmt::layer()` subscriber
-/// when the variable is set. When `DREAM_LOG` is unset this is a no-op, so
+/// Reads `DREAMVM_LOG` and installs a human-readable `fmt::layer()` subscriber
+/// when the variable is set. When `DREAMVM_LOG` is unset this is a no-op, so
 /// the default `cargo test` and `just preflight` runs stay clean.
 ///
 /// Uses a [`OnceLock`] to make the call idempotent: `cargo test` runs multiple
@@ -96,14 +96,14 @@ pub use toml::de::Error as OracleParseError;
 pub fn init_tracing() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        // Only wire a subscriber when DREAM_LOG is set; unset = silent.
-        let Ok(dream_log) = std::env::var("DREAM_LOG") else {
+        // Only wire a subscriber when DREAMVM_LOG is set; unset = silent.
+        let Ok(dream_log) = std::env::var("DREAMVM_LOG") else {
             return;
         };
         let filter = match tracing_subscriber::EnvFilter::try_new(&dream_log) {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("dreamvm-test: invalid DREAM_LOG directive {dream_log:?}: {e}");
+                eprintln!("dreamvm-test: invalid DREAMVM_LOG directive {dream_log:?}: {e}");
                 return;
             }
         };

@@ -222,7 +222,7 @@ fn dream_iex_remsh_matches_reference_iex_against_the_same_target() {
                 .env("PATH", &reference_path)
                 .env("ERL_EPMD_PORT", epmd_port.to_string())
                 .env("REM_SH_EXPECTED_NODE", &target_node)
-                .env("DREAM_SCHEDULERS", "1")
+                .env("DREAMVM_SCHEDULERS", "1")
                 .env("RUST_LOG", "off"),
             Duration::from_secs(75),
         );

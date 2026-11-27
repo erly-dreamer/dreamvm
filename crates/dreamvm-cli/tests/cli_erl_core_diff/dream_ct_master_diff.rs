@@ -143,7 +143,7 @@ fn engine_command(engine: Engine, otp_root: &Path) -> Command {
         Engine::Otp => Command::new(otp_root.join("bin/erl")),
         Engine::Dream => {
             let mut cmd = Command::new(support::dream_bin());
-            cmd.env("DREAM_OTP_ROOT", otp_root).env("RUST_LOG", "off");
+            cmd.env("DREAMVM_OTP_ROOT", otp_root).env("RUST_LOG", "off");
             cmd.arg("erl");
             cmd
         }

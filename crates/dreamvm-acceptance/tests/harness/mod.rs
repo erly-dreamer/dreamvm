@@ -170,7 +170,7 @@ pub fn epmd_available() -> bool {
 
 /// Locate the `dreamvm` binary under test.
 ///
-/// `DREAM_CLI_BIN` names it explicitly (the `just acceptance` recipes point it
+/// `DREAMVM_BIN` names it explicitly (the `just acceptance` recipes point it
 /// at the assembled release binary). Otherwise the binary is found beside the
 /// test executable's Cargo profile directory: the walk up from the test binary
 /// covers both `<profile>/deps/` and `<profile>/build/<crate>/<hash>/out/`, and
@@ -182,11 +182,11 @@ pub fn epmd_available() -> bool {
 /// optional prerequisite, so a run without it must fail rather than report a
 /// green skip.
 pub fn dream_cli_bin() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("DREAM_CLI_BIN") {
+    if let Some(explicit) = std::env::var_os("DREAMVM_BIN") {
         let p = PathBuf::from(explicit);
         assert!(
             p.is_file(),
-            "DREAM_CLI_BIN names {}, which is not a file",
+            "DREAMVM_BIN names {}, which is not a file",
             p.display()
         );
         return p;
@@ -201,7 +201,7 @@ pub fn dream_cli_bin() -> PathBuf {
     found.unwrap_or_else(|| {
         panic!(
             "no `dreamvm` binary beside {}; build it with `cargo build -p dreamvm-cli` \
-             or set DREAM_CLI_BIN",
+             or set DREAMVM_BIN",
             exe.display()
         )
     })
@@ -258,10 +258,10 @@ impl EpmdGuard {
 }
 
 // ---------------------------------------------------------------------------
-// dream.toml writer
+// dreamvm.toml writer
 // ---------------------------------------------------------------------------
 
-/// Write a per-node `dream.toml` carrying the node name, cookie, dist port, and
+/// Write a per-node `dreamvm.toml` carrying the node name, cookie, dist port, and
 /// the `[dist]` mutual-TLS material (this node's cert/key + the shared CA).
 /// Returns the file path. Lives in `dir`, which the caller (the PKI / cluster)
 /// keeps alive for the run.
@@ -298,47 +298,50 @@ fn write_dream_toml(
         .map(|s| format!("\"{s}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut toml = format!(
-        "node = \"{node}\"\n\
+    let mut toml = String::new();
+    if !code_paths.is_empty() || !start_apps.is_empty() {
+        toml.push_str("[project]\n");
+        if !code_paths.is_empty() {
+            toml.push_str("code_paths = [");
+            for (i, p) in code_paths.iter().enumerate() {
+                if i > 0 {
+                    toml.push_str(", ");
+                }
+                toml.push_str(&format!("\"{}\"", p.display()));
+            }
+            toml.push_str("]\n");
+        }
+        if !start_apps.is_empty() {
+            toml.push_str("start_apps = [");
+            for (i, a) in start_apps.iter().enumerate() {
+                if i > 0 {
+                    toml.push_str(", ");
+                }
+                toml.push_str(&format!("\"{a}\""));
+            }
+            toml.push_str("]\n");
+        }
+        toml.push('\n');
+    }
+    toml.push_str(&format!(
+        "[node]\n\
+         name = \"{node}\"\n\
          cookie = \"{COOKIE}\"\n\
-         \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
+         port_range = [{dist_port}, {dist_port}]\n\
          epmd = \"{epmd_addr}\"\n\
-         tls_cert = \"{cert}\"\n\
-         tls_key = \"{key}\"\n\
-         tls_ca = \"{ca}\"\n\
-         tls_verify = \"mutual\"\n\
+         seed_nodes = [{seed_list}]\n\
          \n\
-         [cluster]\n\
-         seed_nodes = [{seed_list}]\n",
+         [node.tls]\n\
+         cert = \"{cert}\"\n\
+         key = \"{key}\"\n\
+         ca = \"{ca}\"\n\
+         verify = \"mutual\"\n",
         cert = cert.display(),
         key = key.display(),
         ca = ca.display(),
-    );
-    if !code_paths.is_empty() {
-        toml.push_str("\n[code]\npaths = [");
-        for (i, p) in code_paths.iter().enumerate() {
-            if i > 0 {
-                toml.push_str(", ");
-            }
-            toml.push_str(&format!("\"{}\"", p.display()));
-        }
-        toml.push_str("]\n");
-    }
-    if !start_apps.is_empty() {
-        toml.push_str("\n[boot]\nstart_apps = [");
-        for (i, a) in start_apps.iter().enumerate() {
-            if i > 0 {
-                toml.push_str(", ");
-            }
-            toml.push_str(&format!("\"{a}\""));
-        }
-        toml.push_str("]\n");
-    }
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
+    ));
+    let mut f = std::fs::File::create(&path).expect("create dreamvm.toml");
+    f.write_all(toml.as_bytes()).expect("write dreamvm.toml");
     path
 }
 
@@ -535,10 +538,10 @@ impl Drop for DaemonGuard {
 // ---------------------------------------------------------------------------
 
 /// A live 3-node DREAM acceptance cluster: a private epmd + three daemons +
-/// the run's PKI + the temp dir holding the generated `dream.toml`s.
+/// the run's PKI + the temp dir holding the generated `dreamvm.toml`s.
 ///
 /// Field/drop order matters: daemons drop (SIGTERM) before the epmd guard
-/// (`-kill`), and the temp dir + PKI outlive both so the `dream.toml` and PEM
+/// (`-kill`), and the temp dir + PKI outlive both so the `dreamvm.toml` and PEM
 /// files exist for the daemons' whole life.
 pub struct Cluster {
     /// The three running daemons, in n1/n2/n3 order.
@@ -563,7 +566,7 @@ impl Cluster {
     }
 }
 
-/// A throwaway directory removed on drop (holds the per-node `dream.toml`s).
+/// A throwaway directory removed on drop (holds the per-node `dreamvm.toml`s).
 pub struct TempDir(tempfile::TempDir);
 
 impl TempDir {
@@ -580,7 +583,7 @@ impl TempDir {
 }
 
 /// Spawn the full 3-node cluster: generate the PKI, start epmd, write per-node
-/// `dream.toml`s, and launch three TLS-dist daemons health-gated on `--check`.
+/// `dreamvm.toml`s, and launch three TLS-dist daemons health-gated on `--check`.
 ///
 /// Returns `None` (the caller self-skips, under the acceptance prerequisite
 /// policy) when `epmd` or `--check` health-gating is unavailable. A missing
@@ -833,10 +836,10 @@ fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<
 /// This shape runs a multi-scheduler (`+S N`) serving daemon and makes its
 /// delivery diagnostics readable. It matches
 /// [`start_single_daemon_no_dist_with_acceptance_app`] except it forces the
-/// scheduler count via `DREAM_SCHEDULERS` and captures the daemon's log into
-/// `<tempdir>/daemon.log` via `DREAM_LOG_FILE` (the `tracing` file sink, opened in
+/// scheduler count via `DREAMVM_SCHEDULERS` and captures the daemon's log into
+/// `<tempdir>/daemon.log` via `DREAMVM_LOG_FILE` (the `tracing` file sink, opened in
 /// Rust). An fd-1 `> log 2>&1` redirect came back EMPTY on this serve-loop path
-/// because the endpoint boot reopens fd 1; `DREAM_LOG_FILE` bypasses fd 1 entirely.
+/// because the endpoint boot reopens fd 1; `DREAMVM_LOG_FILE` bypasses fd 1 entirely.
 pub struct CapturedDaemon {
     /// The daemon and its PKI, owning the temp dir `log_path` lives in.
     pub single: SingleDaemon,
@@ -875,7 +878,7 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
         &pki.https.key_pem,
     );
 
-    // `DREAM_SCHEDULERS` sets the daemon's BEAM-scheduler thread count (release
+    // `DREAMVM_SCHEDULERS` sets the daemon's BEAM-scheduler thread count (release
     // builds honour it directly; see `resolve_scheduler_count`). The saturation
     // gate needs N>1 to exercise the multi-owner runtime. It does not assert the
     // home of any particular serving process.
@@ -888,10 +891,10 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
         .arg("--sys-config")
         .arg(&sys_config)
         .arg("--check")
-        .env("DREAM_SCHEDULERS", &sched)
+        .env("DREAMVM_SCHEDULERS", &sched)
         // The gate scans delivery diagnostics emitted at `info`. Set this for
         // both the `--check` probe and the real launch below.
-        .env("DREAM_LOG", "info")
+        .env("DREAMVM_LOG", "info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -905,10 +908,10 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
         }
     }
 
-    // Capture via `DREAM_LOG_FILE`, not an fd-1 `> log 2>&1` redirect. On the
+    // Capture via `DREAMVM_LOG_FILE`, not an fd-1 `> log 2>&1` redirect. On the
     // serve-loop / `--sys-config` / endpoint boot path the daemon's fd 1 is
     // reopened (embedded-OTP io-tree / discard sink), so a stdout redirect comes
-    // back empty. `DREAM_LOG_FILE`
+    // back empty. `DREAMVM_LOG_FILE`
     // routes the `tracing` fmt layer to a file opened directly in Rust (bypassing
     // fd 1 entirely), so it reliably captures the bridged OTP/Elixir Logger
     // events. The misroute `handle_info` warning and the
@@ -922,11 +925,11 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
         .arg(&toml)
         .arg("--sys-config")
         .arg(&sys_config)
-        .env("DREAM_SCHEDULERS", &sched)
-        // `info` emits Logger misroute events. `DREAM_LOG_FILE` puts them in a
+        .env("DREAMVM_SCHEDULERS", &sched)
+        // `info` emits Logger misroute events. `DREAMVM_LOG_FILE` puts them in a
         // readable file for the gate.
-        .env("DREAM_LOG", "info")
-        .env("DREAM_LOG_FILE", &log_path)
+        .env("DREAMVM_LOG", "info")
+        .env("DREAMVM_LOG_FILE", &log_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -947,32 +950,35 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
     Some(CapturedDaemon { single, log_path })
 }
 
-/// Write a dist-less single-node `dream.toml`: no `node = "..."` line,
+/// Write a dist-less single-node `dreamvm.toml`: no `node = "..."` line,
 /// no `[dist]` section, no `[cluster]` section. Just the code path,
 /// the boot start_apps list, and the bare minimum the daemon needs to
 /// come up dist-less.
 fn write_no_dist_node_toml(dir: &Path, code_paths: &[PathBuf], start_apps: &[&str]) -> PathBuf {
     let path = dir.join("dream-no-dist.toml");
     let mut toml = String::new();
-    if !code_paths.is_empty() {
-        toml.push_str("[code]\npaths = [");
-        for (i, p) in code_paths.iter().enumerate() {
-            if i > 0 {
-                toml.push_str(", ");
+    if !code_paths.is_empty() || !start_apps.is_empty() {
+        toml.push_str("[project]\n");
+        if !code_paths.is_empty() {
+            toml.push_str("code_paths = [");
+            for (i, p) in code_paths.iter().enumerate() {
+                if i > 0 {
+                    toml.push_str(", ");
+                }
+                toml.push_str(&format!("\"{}\"", p.display()));
             }
-            toml.push_str(&format!("\"{}\"", p.display()));
+            toml.push_str("]\n");
         }
-        toml.push_str("]\n");
-    }
-    if !start_apps.is_empty() {
-        toml.push_str("\n[boot]\nstart_apps = [");
-        for (i, a) in start_apps.iter().enumerate() {
-            if i > 0 {
-                toml.push_str(", ");
+        if !start_apps.is_empty() {
+            toml.push_str("start_apps = [");
+            for (i, a) in start_apps.iter().enumerate() {
+                if i > 0 {
+                    toml.push_str(", ");
+                }
+                toml.push_str(&format!("\"{a}\""));
             }
-            toml.push_str(&format!("\"{a}\""));
+            toml.push_str("]\n");
         }
-        toml.push_str("]\n");
     }
     let mut f = std::fs::File::create(&path).expect("create dream-no-dist.toml");
     f.write_all(toml.as_bytes())
@@ -980,7 +986,7 @@ fn write_no_dist_node_toml(dir: &Path, code_paths: &[PathBuf], start_apps: &[&st
     path
 }
 
-/// Write a single-node `dream.toml`: TLS dist material for the node,
+/// Write a single-node `dreamvm.toml`: TLS dist material for the node,
 /// but no seed nodes (the daemon is alone). This is the bisection
 /// shape -- the daemon has its scheduler drive loop running
 /// (run_until_signal goes when a node name is configured) but no
@@ -997,45 +1003,48 @@ fn write_single_node_toml(
 ) -> PathBuf {
     let path = dir.join("dream-single.toml");
     let dist_port = free_port();
-    let mut toml = format!(
-        "node = \"{SINGLE_NODE_NAME}\"\n\
+    let mut toml = String::new();
+    if !code_paths.is_empty() || !start_apps.is_empty() {
+        toml.push_str("[project]\n");
+        if !code_paths.is_empty() {
+            toml.push_str("code_paths = [");
+            for (i, p) in code_paths.iter().enumerate() {
+                if i > 0 {
+                    toml.push_str(", ");
+                }
+                toml.push_str(&format!("\"{}\"", p.display()));
+            }
+            toml.push_str("]\n");
+        }
+        if !start_apps.is_empty() {
+            toml.push_str("start_apps = [");
+            for (i, a) in start_apps.iter().enumerate() {
+                if i > 0 {
+                    toml.push_str(", ");
+                }
+                toml.push_str(&format!("\"{a}\""));
+            }
+            toml.push_str("]\n");
+        }
+        toml.push('\n');
+    }
+    toml.push_str(&format!(
+        "[node]\n\
+         name = \"{SINGLE_NODE_NAME}\"\n\
          cookie = \"{COOKIE}\"\n\
-         \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
+         port_range = [{dist_port}, {dist_port}]\n\
          epmd = \"{epmd_addr}\"\n\
-         tls_cert = \"{cert}\"\n\
-         tls_key = \"{key}\"\n\
-         tls_ca = \"{ca}\"\n\
-         tls_verify = \"mutual\"\n\
+         seed_nodes = []\n\
          \n\
-         [cluster]\n\
-         seed_nodes = []\n",
+         [node.tls]\n\
+         cert = \"{cert}\"\n\
+         key = \"{key}\"\n\
+         ca = \"{ca}\"\n\
+         verify = \"mutual\"\n",
         cert = cert.display(),
         key = key.display(),
         ca = ca.display(),
-    );
-    if !code_paths.is_empty() {
-        toml.push_str("\n[code]\npaths = [");
-        for (i, p) in code_paths.iter().enumerate() {
-            if i > 0 {
-                toml.push_str(", ");
-            }
-            toml.push_str(&format!("\"{}\"", p.display()));
-        }
-        toml.push_str("]\n");
-    }
-    if !start_apps.is_empty() {
-        toml.push_str("\n[boot]\nstart_apps = [");
-        for (i, a) in start_apps.iter().enumerate() {
-            if i > 0 {
-                toml.push_str(", ");
-            }
-            toml.push_str(&format!("\"{a}\""));
-        }
-        toml.push_str("]\n");
-    }
+    ));
     let mut f = std::fs::File::create(&path).expect("create dream-single.toml");
     f.write_all(toml.as_bytes())
         .expect("write dream-single.toml");
@@ -1043,7 +1052,7 @@ fn write_single_node_toml(
 }
 
 /// Spawn a three-node cluster with the Phoenix acceptance app on each node.
-/// Each daemon's `dream.toml` carries the OTP, Elixir,
+/// Each daemon's `dreamvm.toml` carries the OTP, Elixir,
 /// / `dream_acceptance` ebin paths so cross-module calls auto-load the
 /// supervision tree, and a per-node `sys.config` overrides the endpoint
 /// environment to enable an HTTPS listener on a per-node port.
@@ -1258,13 +1267,13 @@ fn acceptance_ebins() -> Option<Vec<PathBuf>> {
     Some(out)
 }
 
-/// Resolve an Elixir installation from `DREAM_ELIXIR_ROOT` or `elixir` on
+/// Resolve an Elixir installation from `DREAMVM_ELIXIR_ROOT` or `elixir` on
 /// `PATH`. An explicitly selected but incomplete root is a configuration error.
 fn discover_elixir_root() -> Option<PathBuf> {
-    if let Some(root) = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from) {
+    if let Some(root) = std::env::var_os("DREAMVM_ELIXIR_ROOT").map(PathBuf::from) {
         assert!(
             root.join("lib/elixir/ebin").is_dir(),
-            "DREAM_ELIXIR_ROOT={} has no lib/elixir/ebin directory",
+            "DREAMVM_ELIXIR_ROOT={} has no lib/elixir/ebin directory",
             root.display()
         );
         return Some(root);

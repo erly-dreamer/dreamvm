@@ -148,7 +148,7 @@ fn gc_trace_info_agrees_with_process_info_like_otp() {
     let dream = run(Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off"));
 
     assert_eq!(

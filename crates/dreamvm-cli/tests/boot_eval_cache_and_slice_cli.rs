@@ -16,8 +16,8 @@ fn run_with_stdin(args: &[&str], cache_home: &Path, input: &[u8]) -> std::proces
     let mut child = Command::new(DREAMVM_BIN)
         .args(args)
         .env("XDG_CACHE_HOME", cache_home)
-        .env_remove("DREAM_NO_BOOT_CACHE")
-        .env_remove("DREAM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -63,8 +63,8 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
         .current_dir(cwd_a.path())
         .env("XDG_CACHE_HOME", cache_home.path())
         .env("S2C1_VAR", "val_one")
-        .env_remove("DREAM_NO_BOOT_CACHE")
-        .env_remove("DREAM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
         .output()
         .expect("run cold miss");
     assert!(
@@ -101,8 +101,8 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
         .current_dir(cwd_b.path())
         .env("XDG_CACHE_HOME", cache_home.path())
         .env("S2C1_VAR", "val_two")
-        .env_remove("DREAM_NO_BOOT_CACHE")
-        .env_remove("DREAM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
         .output()
         .expect("run warm hit");
     assert!(
@@ -121,7 +121,7 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
     let out3 = Command::new(DREAMVM_BIN)
         .args(["elixir", "-e", "System.halt(42)"])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("run after corruption");
     assert_eq!(out3.status.code(), Some(42));
@@ -143,7 +143,7 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
         ])
         .env("XDG_CACHE_HOME", cache_home.path())
         .env("ERL_S2C1", "erl_live")
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("run erl");
     assert_eq!(erl_out.status.code(), Some(7));
@@ -152,14 +152,14 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
         r#"["alpha","beta"]|erl_live"#
     );
 
-    // 5. `DREAM_NO_BOOT_CACHE=1` succeeds in an empty cache dir without writing `.snap`.
+    // 5. `DREAMVM_NO_BOOT_CACHE=1` succeeds in an empty cache dir without writing `.snap`.
     let opt_out_cache = tempfile::tempdir().expect("opt-out cache");
     let no_cache_out = Command::new(DREAMVM_BIN)
         .args(["elixir", "-e", r#"IO.puts("no_boot_cache_ok")"#])
         .env("XDG_CACHE_HOME", opt_out_cache.path())
-        .env("DREAM_NO_BOOT_CACHE", "1")
+        .env("DREAMVM_NO_BOOT_CACHE", "1")
         .output()
-        .expect("run DREAM_NO_BOOT_CACHE=1");
+        .expect("run DREAMVM_NO_BOOT_CACHE=1");
     assert!(no_cache_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&no_cache_out.stdout).trim(),
@@ -174,14 +174,14 @@ fn boot_cache_persists_privately_recovers_from_corruption_and_preserves_cli_pari
 fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
     let cache_home = tempfile::tempdir().expect("temp cache");
 
-    // 1. `DREAM_NO_EVAL_CACHE=1` populates no `.beam` files.
+    // 1. `DREAMVM_NO_EVAL_CACHE=1` populates no `.beam` files.
     let out_no_eval = Command::new(DREAMVM_BIN)
         .args(["elixir", "-e", r#"IO.puts("uncached")"#])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env("DREAM_NO_EVAL_CACHE", "1")
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env("DREAMVM_NO_EVAL_CACHE", "1")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
-        .expect("run DREAM_NO_EVAL_CACHE=1");
+        .expect("run DREAMVM_NO_EVAL_CACHE=1");
     assert!(out_no_eval.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out_no_eval.stdout).trim(),
@@ -194,8 +194,8 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
         let out_cached = Command::new(DREAMVM_BIN)
             .args(["elixir", "-e", r#"IO.puts("cached_eval_ok")"#])
             .env("XDG_CACHE_HOME", cache_home.path())
-            .env_remove("DREAM_NO_EVAL_CACHE")
-            .env_remove("DREAM_NO_BOOT_CACHE")
+            .env_remove("DREAMVM_NO_EVAL_CACHE")
+            .env_remove("DREAMVM_NO_BOOT_CACHE")
             .output()
             .expect("run cached eval");
         assert!(out_cached.status.success());
@@ -215,7 +215,7 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
             "defmodule S2C1Mod do def v, do: 99 end; IO.puts(S2C1Mod.v())",
         ])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
         .output()
         .expect("run defmodule");
     assert!(out_defmod.status.success());
@@ -224,7 +224,7 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
     let out_warn = Command::new(DREAMVM_BIN)
         .args(["elixir", "-e", "fn -> unused = 1; :ok end.()"])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
         .output()
         .expect("run warning");
     assert!(out_warn.status.success());
@@ -233,7 +233,7 @@ fn eval_cache_handles_opt_out_defmodule_warnings_and_syntax_errors() {
     let out_syn = Command::new(DREAMVM_BIN)
         .args(["elixir", "-e", "1 +"])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_EVAL_CACHE")
+        .env_remove("DREAMVM_NO_EVAL_CACHE")
         .output()
         .expect("run syntax error");
     assert_eq!(out_syn.status.code(), Some(1));
@@ -347,7 +347,7 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
     let warm = Command::new(DREAMVM_BIN)
         .args(["erl", "-noshell", "-eval", "halt(0)."])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("warm erl cache");
     assert!(warm.status.success());
@@ -364,7 +364,7 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
             r#"io:format("~p~n", [init:get_plain_arguments()]), halt(0)."#,
         ])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("run pre-extra plain args");
     assert!(plain_out.status.success());
@@ -388,7 +388,7 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
             "foo",
         ])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("run terminal -S");
     assert!(!term_s.status.success());
@@ -411,7 +411,7 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
             r#"io:format("~p|~p~n", [init:get_plain_arguments(), init:get_argument('')]), halt(0)."#,
         ])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("run lone dash");
     assert!(
@@ -441,7 +441,7 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
             "halt(0).",
         ])
         .env("XDG_CACHE_HOME", cache_home.path())
-        .env_remove("DREAM_NO_BOOT_CACHE")
+        .env_remove("DREAMVM_NO_BOOT_CACHE")
         .output()
         .expect("run -home .erlang");
     assert!(home_out.status.success());
@@ -455,8 +455,8 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         let boom = Command::new(DREAMVM_BIN)
             .args(["elixir", "-e", r#"raise "boom""#])
             .env("XDG_CACHE_HOME", cache_home.path())
-            .env_remove("DREAM_NO_BOOT_CACHE")
-            .env_remove("DREAM_NO_EVAL_CACHE")
+            .env_remove("DREAMVM_NO_BOOT_CACHE")
+            .env_remove("DREAMVM_NO_EVAL_CACHE")
             .output()
             .expect("run raise boom");
         assert_eq!(boom.status.code(), Some(1));

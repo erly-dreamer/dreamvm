@@ -2,7 +2,7 @@
 #
 # a0-dispatch-slot-counters.sh -- Gate-2 A0 interleaved counter A/B:
 # slot vs baked native cross-module dispatch (one JIT binary, switched by
-# DREAM_JIT_EXT_DISPATCH), plus an interpreter-caller leg from a no-JIT
+# DREAMVM_JIT_EXT_DISPATCH), plus an interpreter-caller leg from a no-JIT
 # build. The workload is the committed A0 checkpoint fixture chain
 # (jit_slot_drv -> jit_slot_caller -> jit_slot_callee; every boundary a
 # real own-frame cross-module call).
@@ -46,8 +46,8 @@ EVENTS=instructions:u,cycles:u,task-clock:u
 run_one() { # cfg rep
     local cfg="$1" rep="$2" b="$BIN" envs=()
     case "$cfg" in
-        slot)   envs=(DREAM_JIT_EXT_DISPATCH=slot) ;;
-        baked)  envs=(DREAM_JIT_EXT_DISPATCH=baked) ;;
+        slot)   envs=(DREAMVM_JIT_EXT_DISPATCH=slot) ;;
+        baked)  envs=(DREAMVM_JIT_EXT_DISPATCH=baked) ;;
         interp) b="$NOJIT_BIN" ;;
     esac
     taskset -c "$CPUS" perf stat -x, -e "$EVENTS" -o "$OUT/${cfg}_${rep}.csv" -- \
@@ -61,8 +61,8 @@ boot_one() { # tag binary -- boot-only baseline to subtract per binary
 }
 
 echo "== correctness gate (all configs must agree; oracle: pinned OTP) =="
-env DREAM_JIT_EXT_DISPATCH=slot "$BIN" run "$FIX/jit_slot_drv.beam" 'jit_slot_drv:run/1' "$N" --pa "$FIX" | tail -1 > "$OUT/ans_slot"
-env DREAM_JIT_EXT_DISPATCH=baked "$BIN" run "$FIX/jit_slot_drv.beam" 'jit_slot_drv:run/1' "$N" --pa "$FIX" | tail -1 > "$OUT/ans_baked"
+env DREAMVM_JIT_EXT_DISPATCH=slot "$BIN" run "$FIX/jit_slot_drv.beam" 'jit_slot_drv:run/1' "$N" --pa "$FIX" | tail -1 > "$OUT/ans_slot"
+env DREAMVM_JIT_EXT_DISPATCH=baked "$BIN" run "$FIX/jit_slot_drv.beam" 'jit_slot_drv:run/1' "$N" --pa "$FIX" | tail -1 > "$OUT/ans_baked"
 if [[ -n "$NOJIT_BIN" ]]; then
     "$NOJIT_BIN" run "$FIX/jit_slot_drv.beam" 'jit_slot_drv:run/1' "$N" --pa "$FIX" | tail -1 > "$OUT/ans_interp"
 fi

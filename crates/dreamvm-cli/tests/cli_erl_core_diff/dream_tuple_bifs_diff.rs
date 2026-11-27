@@ -50,6 +50,6 @@ fn selected_tuple_bifs_match_pinned_otp() {
     let dream = run(Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")))
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &root));
+        .env("DREAMVM_OTP_ROOT", &root));
     assert_eq!(dream, otp);
 }

@@ -5,7 +5,7 @@
 %% a real, non-inlinable callee entered through its own native frame. Under
 %% the A0 slot scheme each site lowers to an epoch guard + a dispatch-slot
 %% entry load + `call_indirect`; under the pre-A0 baked scheme
-%% (`DREAM_JIT_EXT_DISPATCH=baked`) each site is an epoch guard + a direct
+%% (`DREAMVM_JIT_EXT_DISPATCH=baked`) each site is an epoch guard + a direct
 %% call to the callee's baked FuncId. The same fixture therefore carries the
 %% slot-vs-baked interleaved A/B, and its interp phase is the
 %% caller-stays-interpreted baseline (what the pre-A0 scheme produces whenever

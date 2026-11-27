@@ -168,13 +168,13 @@ fn run_driver(py: &Path, dir: &Path, reference_path: &std::ffi::OsStr) -> String
             .arg(&driver)
             .arg(dream_bin())
             .arg("erl")
-            // `+S 1` / `DREAM_SCHEDULERS=1`: single scheduler so emission is
+            // `+S 1` / `DREAMVM_SCHEDULERS=1`: single scheduler so emission is
             // deterministic and the process listing is stable across the walk.
             .arg("+S")
             .arg("1")
             .env("PATH", reference_path)
             .env("RUST_LOG", "off")
-            .env("DREAM_SCHEDULERS", "1"),
+            .env("DREAMVM_SCHEDULERS", "1"),
         Duration::from_secs(90),
     );
     String::from_utf8_lossy(&out.stdout).into_owned()

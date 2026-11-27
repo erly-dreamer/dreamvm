@@ -162,7 +162,7 @@ fn interactive_dream_erl_connect_node_dials_out() {
             "-boot",
             "no_dot_erlang",
         ])
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .env("ERL_EPMD_PORT", epmd_port.to_string());
     let script = format!(
         "io:format(\"DREAM_CONNECT=~p~n\", [net_kernel:connect_node('{tgt}')]).\n\

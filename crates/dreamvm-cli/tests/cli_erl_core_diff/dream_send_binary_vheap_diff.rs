@@ -87,9 +87,9 @@ fn dream_command(otp: &OtpInstallation, dir: &Path) -> Command {
             "-eval",
             &format!("io:format(\"~w~n\", [{MODULE}:run()]), halt(0)."),
         ])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

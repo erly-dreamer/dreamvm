@@ -72,7 +72,7 @@ fn receive_trace_pattern_compiler_matches_pinned_otp() {
     let dream = run(Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")))
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off"));
     assert_eq!(dream, otp);
 }

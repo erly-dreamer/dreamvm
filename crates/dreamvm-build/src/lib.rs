@@ -41,7 +41,7 @@
 //!
 //! # Related crates
 //!
-//! - `dreamvm-cli` implements `dreamvm build`, parsing the project manifest,
+//! - `dreamvm-cli` implements `dreamvm build`, parsing `dreamvm.toml`,
 //!   driving language compilers, and calling [`pack_application`] for each
 //!   application.
 //! - `dreamvm-core-code` validates embedded application archives at runtime

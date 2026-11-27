@@ -797,7 +797,7 @@ fn parse_schedulers_from_tokens_and_env(tokens: &[String], default_single: bool)
         i += 1;
     }
     if s_spec.is_none() {
-        for var in ["DREAM_SCHEDULERS", "SCHEDULERS"] {
+        for var in ["DREAMVM_SCHEDULERS", "SCHEDULERS"] {
             if let Ok(v) = std::env::var(var)
                 && !v.trim().is_empty()
             {

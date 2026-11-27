@@ -127,7 +127,7 @@ fn policies_are_strict_default_to_the_measured_boot_set_and_keep_a_compact_opt_o
         OtpZipPolicy::BootBeamsStored
     );
     let error = OtpZipPolicy::parse(Some("store-everything".as_ref())).unwrap_err();
-    assert!(error.contains("unknown DREAM_EMBED_OTP_ZIP_POLICY"));
+    assert!(error.contains("unknown DREAMVM_EMBED_OTP_ZIP_POLICY"));
     assert!(OtpZipPolicy::parse(Some("".as_ref())).is_err());
 }
 

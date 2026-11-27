@@ -75,9 +75,9 @@ pub fn dream_path_command(name: &str, path: &std::ffi::OsStr) -> std::process::C
     let mut command = std::process::Command::new(name);
     command
         .env("PATH", path)
-        .env("DREAM_LOG", "warn")
-        .env_remove("DREAM_OTP_ROOT")
-        .env_remove("DREAM_ELIXIR_ROOT");
+        .env("DREAMVM_LOG", "warn")
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT");
     command
 }
 
@@ -155,7 +155,7 @@ pub fn help_mentions_option(help: &str, option: &str) -> bool {
     })
 }
 
-/// Write `contents` to a fresh temp `dream.toml` and return its path.
+/// Write `contents` to a fresh temp `dreamvm.toml` and return its path.
 pub fn dream_toml_file(contents: &str) -> super::TempFile {
     super::tempfile("cli-config", ".toml", contents.as_bytes())
 }

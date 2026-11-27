@@ -136,7 +136,7 @@ fn remote_identities_classify_and_print_like_otp() {
         command.args(prefix);
         command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .args(["-noshell", "-setcookie", cookie, "-pa"])
             .arg(fixtures.path())

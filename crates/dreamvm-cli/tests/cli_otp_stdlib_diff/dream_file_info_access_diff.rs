@@ -39,7 +39,7 @@ fn read_file_info_access_matches_pinned_otp() {
         let output = command
             .args(["-noshell", "-eval", expr])
             .env("PROBE_DIR", &*dir)
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .output()
             .expect("run file_info probe");

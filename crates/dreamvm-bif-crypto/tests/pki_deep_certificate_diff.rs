@@ -52,7 +52,7 @@ fn host_deep_rsa_certificate_matches_full_pinned_otp_value() {
             "malformed certificate rejected"
         );
     }
-    // Use explicit DREAM_OTP_ROOT in qualification to avoid PATH discovery.
+    // Use explicit DREAMVM_OTP_ROOT in qualification to avoid PATH discovery.
     // Its version check reads OTP_VERSION; canonical engine identity is checked
     // INSIDE the same bounded child that authors the complete expected value.
     let otp = OtpInstallation::discover().expect("pinned OTP installation");

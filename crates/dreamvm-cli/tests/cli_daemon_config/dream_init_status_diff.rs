@@ -40,7 +40,7 @@ fn status_line(output: &std::process::Output, who: &str) -> String {
 fn dream_erl(otp_root: &Path) -> Command {
     let mut command = Command::new(dream_bin());
     command
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .arg("erl");
     command
@@ -99,7 +99,7 @@ fn startup_flags_see_the_same_init_status_as_otp() {
     );
     let dream = status_line(
         &Command::new(dream_bin())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .arg("escript")
             .arg(&escript)

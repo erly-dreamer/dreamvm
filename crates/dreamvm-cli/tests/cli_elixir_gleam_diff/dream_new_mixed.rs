@@ -27,8 +27,8 @@ fn generate(kind: &str, name: &str) -> (tempfile::TempDir, PathBuf) {
 fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
     let (_temp, project) = generate("--erlang", "sample-service");
 
-    assert_contains(&project.join("dream.toml"), "kind = \"rebar3\"");
-    assert_contains(&project.join("dream.toml"), "runtime = \"otp\"");
+    assert_contains(&project.join("dreamvm.toml"), "kind = \"rebar3\"");
+    assert_contains(&project.join("dreamvm.toml"), "runtime = \"otp\"");
     assert!(!project.join("dream.build.toml").exists());
     assert_contains(
         &project.join("native/service/Cargo.toml"),
@@ -48,8 +48,8 @@ fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
 fn elixir_starter_is_an_ordinary_mix_and_rust_project() {
     let (_temp, project) = generate("--elixir", "sample-service");
 
-    assert_contains(&project.join("dream.toml"), "kind = \"mix\"");
-    assert_contains(&project.join("dream.toml"), "runtime = \"elixir\"");
+    assert_contains(&project.join("dreamvm.toml"), "kind = \"mix\"");
+    assert_contains(&project.join("dreamvm.toml"), "runtime = \"elixir\"");
     assert!(!project.join("dream.build.toml").exists());
     assert_contains(&project.join("mix.exs"), "SampleService.MixProject");
     assert_contains(
@@ -85,8 +85,8 @@ fn elixir_starter_is_an_ordinary_mix_and_rust_project() {
 fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
     let (_temp, project) = generate("--gleam", "sample-service");
 
-    assert_contains(&project.join("dream.toml"), "kind = \"gleam\"");
-    assert_contains(&project.join("dream.toml"), "runtime = \"otp\"");
+    assert_contains(&project.join("dreamvm.toml"), "kind = \"gleam\"");
+    assert_contains(&project.join("dreamvm.toml"), "runtime = \"otp\"");
     assert!(!project.join("dream.build.toml").exists());
     assert_contains(&project.join("gleam.toml"), "name = \"sample_service\"");
     assert_contains(

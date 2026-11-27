@@ -130,7 +130,7 @@ fn eval_cmd(bin: &Path, prefix: &[&str], ebin: &Path, count: u32, otp_root: &Pat
         .arg(ebin)
         .arg("-eval")
         .arg(format!("evalwedge:run({count})."))
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     cmd
 }
@@ -154,7 +154,7 @@ fn escript_cmd(
     let mut cmd = Command::new(bin);
     cmd.args(prefix)
         .arg(&script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     (cmd, script)
 }

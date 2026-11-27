@@ -141,7 +141,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
         .arg("escript")
         .arg(script)
         .current_dir(script.parent().expect("node probe has a scratch directory"))
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");

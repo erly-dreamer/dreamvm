@@ -194,7 +194,7 @@ jobs:
   # instances -- each on an ephemeral port, never the standard 4369 -- so it
   # is unsuitable for the per-push gate. The suite is behind `--cfg
   # acceptance`, which ordinary `cargo test` never compiles; `just acceptance`
-  # builds the release runtimes and runs it with DREAM_ACCEPTANCE_STRICT=1,
+  # builds the release runtimes and runs it with DREAMVM_ACCEPTANCE_STRICT=1,
   # under which missing prerequisites and reported skips FAIL the job rather
   # than self-skipping green.
   acceptance:
@@ -224,7 +224,7 @@ jobs:
       # helpers: dreamvm-test-support's otp_harness routes `erl`/`epmd`
       # through a versioned `mise exec` when ERLY_OTP_VERSION is set. The
       # cluster harness itself selects differently: it discovers the canonical
-      # OTP installation via DREAM_OTP_ROOT or the `erl` on PATH (pin-checked)
+      # OTP installation via DREAMVM_OTP_ROOT or the `erl` on PATH (pin-checked)
       # and launches that installation's absolute `epmd`. Derive the version
       # from mise.toml rather than hardcoding it: a hardcoded value here once
       # drifted from the pin and resolved a NON-pinned Erlang for the helpers

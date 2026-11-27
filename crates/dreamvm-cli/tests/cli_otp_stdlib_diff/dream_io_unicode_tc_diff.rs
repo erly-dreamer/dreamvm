@@ -34,8 +34,8 @@ fn run_otp(otp_root: &Path, expr: &str) -> Output {
 fn run_dream(otp_root: &Path, expr: &str) -> Output {
     Command::new(support::dream_bin())
         .args(["erl", "-noshell", "-eval", expr])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .env("LC_ALL", "C.UTF-8")
         .env("LANG", "C.UTF-8")
@@ -142,8 +142,8 @@ fn run_dream_bounded(otp_root: &Path, expr: &str, short_name: Option<&str>) -> B
     }
     let mut child = command
         .args(["-eval", expr])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .env("LC_ALL", "C.UTF-8")
         .env("LANG", "C.UTF-8")

@@ -24,8 +24,8 @@ development and reload path. Set the two explicit roots to the installations
 you want the application to use:
 
 ```console
-DREAM_OTP_ROOT="$(mise where erlang)" \
-DREAM_ELIXIR_ROOT="$(mise where elixir)" \
+DREAMVM_OTP_ROOT="$(mise where erlang)" \
+DREAMVM_ELIXIR_ROOT="$(mise where elixir)" \
 cargo run --manifest-path examples/embedded-elixir/Cargo.toml -- owned
 ```
 
@@ -43,8 +43,8 @@ shutdown: Drained
 host can lend its existing runtime instead:
 
 ```console
-DREAM_OTP_ROOT="$(mise where erlang)" \
-DREAM_ELIXIR_ROOT="$(mise where elixir)" \
+DREAMVM_OTP_ROOT="$(mise where erlang)" \
+DREAMVM_ELIXIR_ROOT="$(mise where elixir)" \
 cargo run --manifest-path examples/embedded-elixir/Cargo.toml -- lent
 ```
 
@@ -70,9 +70,9 @@ already scales its deadlines for a debug build. If you are sharing a machine
 with other heavy jobs, buy more headroom without editing anything:
 
 ```console
-DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
-DREAM_OTP_ROOT="$(mise where erlang)" \
-DREAM_ELIXIR_ROOT="$(mise where elixir)" \
+DREAMVM_TIMEOUT_SCALE=10 \
+DREAMVM_OTP_ROOT="$(mise where erlang)" \
+DREAMVM_ELIXIR_ROOT="$(mise where elixir)" \
 cargo run --manifest-path examples/embedded-elixir/Cargo.toml -- owned
 ```
 

@@ -70,8 +70,8 @@ fn command(
         .arg(code_dir)
         .args(["-eval", "dream_code_which_probe:main()."])
         .env("DREAM_WHICH_BYTES", bytes_dir)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

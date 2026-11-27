@@ -114,8 +114,8 @@ fn capture_post_input_hex(
             .env("PATH", reference_path)
             .env("RUST_LOG", "off")
             // Keep redraw timing and output ordering deterministic. OTP ignores
-            // DREAM_SCHEDULERS.
-            .env("DREAM_SCHEDULERS", "1"),
+            // DREAMVM_SCHEDULERS.
+            .env("DREAMVM_SCHEDULERS", "1"),
         Duration::from_secs(60),
     );
     let stdout = String::from_utf8_lossy(&out.stdout);

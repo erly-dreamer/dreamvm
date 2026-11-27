@@ -1,4 +1,4 @@
-//! `DREAM_LOG_FILE` routes the fmt layer's output to a file.
+//! `DREAMVM_LOG_FILE` routes the fmt layer's output to a file.
 //!
 //! `subscriber::init` installs a process-global subscriber and reads
 //! process-global env vars, and the workspace forbids `unsafe` (so no
@@ -8,7 +8,7 @@
 //! streams. Every child is a fresh process, so the global-subscriber
 //! registration and the env vars are fully isolated per test.
 //!
-//! Child mode is selected by `DREAM_LOG_FILE_TEST_CHILD`; the parent runs the
+//! Child mode is selected by `DREAMVM_LOG_FILE_TEST_CHILD`; the parent runs the
 //! same test function name in the child via libtest's `--exact` filter.
 
 #![cfg(feature = "logging")]
@@ -24,10 +24,10 @@ fn child_command(test_name: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().expect("current_exe"));
     cmd.args([test_name, "--exact", "--nocapture"]);
     // Deterministic filter input: the parent environment must not leak
-    // DREAM_LOG / RUST_LOG (or a stray DREAM_LOG_FILE) into the child.
-    cmd.env_remove("DREAM_LOG");
+    // DREAMVM_LOG / RUST_LOG (or a stray DREAMVM_LOG_FILE) into the child.
+    cmd.env_remove("DREAMVM_LOG");
     cmd.env_remove("RUST_LOG");
-    cmd.env_remove("DREAM_LOG_FILE");
+    cmd.env_remove("DREAMVM_LOG_FILE");
     cmd
 }
 
@@ -49,7 +49,7 @@ fn temp_log_path(tag: &str) -> PathBuf {
 
 #[test]
 fn dream_log_file_routes_fmt_output_to_the_file() {
-    if std::env::var_os("DREAM_LOG_FILE_TEST_CHILD").is_some() {
+    if std::env::var_os("DREAMVM_LOG_FILE_TEST_CHILD").is_some() {
         child_emit_probe();
         return;
     }
@@ -61,8 +61,8 @@ fn dream_log_file_routes_fmt_output_to_the_file() {
     std::fs::write(&path, "pre-existing line\n").expect("seed log file");
 
     let output = child_command("dream_log_file_routes_fmt_output_to_the_file")
-        .env("DREAM_LOG_FILE_TEST_CHILD", "1")
-        .env("DREAM_LOG_FILE", &path)
+        .env("DREAMVM_LOG_FILE_TEST_CHILD", "1")
+        .env("DREAMVM_LOG_FILE", &path)
         .output()
         .expect("spawn child test process");
     assert!(
@@ -80,7 +80,7 @@ fn dream_log_file_routes_fmt_output_to_the_file() {
     );
     assert!(
         contents.contains(PROBE),
-        "emitted event must land in the DREAM_LOG_FILE target; got: {contents:?}"
+        "emitted event must land in the DREAMVM_LOG_FILE target; got: {contents:?}"
     );
     // File output is for machines and pagers: no ANSI escapes.
     assert!(
@@ -99,7 +99,7 @@ fn dream_log_file_routes_fmt_output_to_the_file() {
 /// and a 2-file keep, then emit enough events to force at least one roll. The
 /// target path is passed via env so the parent can locate the rolled files.
 fn child_emit_with_rotation() {
-    let path = std::env::var("DREAM_LOG_ROTATE_PATH").expect("rotate path env");
+    let path = std::env::var("DREAMVM_LOG_ROTATE_PATH").expect("rotate path env");
     let target = dreamvm_host_runtime::logging::FileTarget {
         path: PathBuf::from(&path),
         rotation: Some(dreamvm_host_runtime::logging::Rotation {
@@ -122,7 +122,7 @@ fn child_emit_with_rotation() {
 
 #[test]
 fn file_target_rotation_rolls_at_the_byte_cap() {
-    if std::env::var_os("DREAM_LOG_FILE_TEST_CHILD").is_some() {
+    if std::env::var_os("DREAMVM_LOG_FILE_TEST_CHILD").is_some() {
         child_emit_with_rotation();
         return;
     }
@@ -133,8 +133,8 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
     let path = dir.join("vm.log");
 
     let output = child_command("file_target_rotation_rolls_at_the_byte_cap")
-        .env("DREAM_LOG_FILE_TEST_CHILD", "1")
-        .env("DREAM_LOG_ROTATE_PATH", &path)
+        .env("DREAMVM_LOG_FILE_TEST_CHILD", "1")
+        .env("DREAMVM_LOG_ROTATE_PATH", &path)
         .output()
         .expect("spawn child test process");
     assert!(
@@ -172,7 +172,7 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
 
 #[test]
 fn unwritable_dream_log_file_falls_back_to_stderr() {
-    if std::env::var_os("DREAM_LOG_FILE_TEST_CHILD").is_some() {
+    if std::env::var_os("DREAMVM_LOG_FILE_TEST_CHILD").is_some() {
         child_emit_probe();
         return;
     }
@@ -182,8 +182,8 @@ fn unwritable_dream_log_file_falls_back_to_stderr() {
         .join("vm.log");
 
     let output = child_command("unwritable_dream_log_file_falls_back_to_stderr")
-        .env("DREAM_LOG_FILE_TEST_CHILD", "1")
-        .env("DREAM_LOG_FILE", &bad_path)
+        .env("DREAMVM_LOG_FILE_TEST_CHILD", "1")
+        .env("DREAMVM_LOG_FILE", &bad_path)
         .output()
         .expect("spawn child test process");
 
@@ -191,7 +191,7 @@ fn unwritable_dream_log_file_falls_back_to_stderr() {
     // a subscriber (init returns true) and the run succeeds.
     assert!(
         output.status.success(),
-        "child must not crash on an unwritable DREAM_LOG_FILE\nstdout: {}\nstderr: {}",
+        "child must not crash on an unwritable DREAMVM_LOG_FILE\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -209,7 +209,7 @@ fn unwritable_dream_log_file_falls_back_to_stderr() {
         "event must fall back to stderr; got: {stderr:?}"
     );
     assert!(
-        stderr.contains("DREAM_LOG_FILE"),
+        stderr.contains("DREAMVM_LOG_FILE"),
         "fallback must warn the operator on stderr; got: {stderr:?}"
     );
     assert!(!bad_path.exists(), "no file may appear at the bad path");

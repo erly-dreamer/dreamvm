@@ -49,11 +49,11 @@
 #   scripts/soak.sh                 # build (if needed) + run all workloads
 #   SCALE=quick scripts/soak.sh     # fast smoke (small N)
 #   SCALE=full  scripts/soak.sh     # heavier churn (default)
-#   DREAM_BIN=/path/to/dreamvm scripts/soak.sh
+#   DREAMVM_BIN=/path/to/dreamvm scripts/soak.sh
 #
 # ENV OVERRIDES
 #   SCALE      quick | full (default full).
-#   DREAM_BIN  path to a release dreamvm binary (default: build it).
+#   DREAMVM_BIN  path to a release dreamvm binary (default: build it).
 #   FIXTURES   dir holding the committed `.beam` fixtures.
 #   RUN_TIMEOUT maximum seconds for one DREAM invocation (default 300).
 #
@@ -83,16 +83,16 @@ case "$SCALE" in
 esac
 
 # Resolve / build the DREAM release binary.
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN is not executable: $DREAM_BIN"
+if [ -n "${DREAMVM_BIN:-}" ]; then
+  [ -x "$DREAMVM_BIN" ] || fail "DREAMVM_BIN is not executable: $DREAMVM_BIN"
 else
   echo "soak: building release dreamvm-cli (cold build can take a minute)..." >&2
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
     || fail "release build of dreamvm-cli failed"
   TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm"
+  [ -x "$DREAMVM_BIN" ] || fail "built binary not found at $DREAMVM_BIN"
 fi
 
 OTP_REL="$(mise exec -- erl -noshell -eval \
@@ -130,7 +130,7 @@ note_fail() { echo "  RESULT: FAIL -- $*" >&2; FAIL=$((FAIL+1)); }
 run_dream() {
   local beam="$1"; local mfa="$2"; shift 2
   local out; out=$(mktemp)
-  "$DREAM_BIN" run "$beam" "$mfa" "$@" >"$out" 2>&1 &
+  "$DREAMVM_BIN" run "$beam" "$mfa" "$@" >"$out" 2>&1 &
   local pid=$!
   local peak=0
   local deadline=$((SECONDS + RUN_TIMEOUT)) timed_out=0
@@ -162,7 +162,7 @@ run_otp() {
 
 echo
 echo "soak: DREAM VM-core stress and soak loop"
-echo "  bin      : $DREAM_BIN"
+echo "  bin      : $DREAMVM_BIN"
 echo "  erl      : mise OTP $OTP_REL"
 echo "  fixtures : $FIXTURES"
 echo "  scale    : $SCALE"

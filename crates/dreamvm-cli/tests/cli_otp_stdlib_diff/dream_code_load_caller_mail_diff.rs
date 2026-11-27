@@ -38,8 +38,8 @@ fn mail_from_on_load_leaves_the_loading_call_waiting_for_its_answer() {
             let mut command = Command::new(support::dream_bin());
             command
                 .arg("erl")
-                .env("DREAM_OTP_ROOT", otp.root())
-                .env("DREAM_LOG", "off")
+                .env("DREAMVM_OTP_ROOT", otp.root())
+                .env("DREAMVM_LOG", "off")
                 .env("RUST_LOG", "off");
             command
         } else {

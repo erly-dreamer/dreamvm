@@ -1130,10 +1130,10 @@ fn run_corpus_slave_cookie_control(engine: Engine) {
             format!("-setcookie {}", super::run::CORPUS_COOKIE),
         )
         .env("ERL_EPMD_PORT", port.to_string())
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .env("PROGNAME", "erl")
         .env("RUST_LOG", "off")
-        .env_remove("DREAM_COOKIE")
+        .env_remove("DREAMVM_COOKIE")
         .env_remove("ERL_COOKIE")
         .current_dir(work.path());
     let output = crate::run_command_bounded(&mut command, Duration::from_secs(60));

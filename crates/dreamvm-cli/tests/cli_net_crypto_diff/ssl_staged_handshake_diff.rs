@@ -61,7 +61,7 @@ impl Vm {
                 let mut c = Command::new(support::dream_bin());
                 c.arg("escript")
                     .arg(script)
-                    .env("DREAM_OTP_ROOT", otp_root)
+                    .env("DREAMVM_OTP_ROOT", otp_root)
                     .env("RUST_LOG", "off");
                 c
             }

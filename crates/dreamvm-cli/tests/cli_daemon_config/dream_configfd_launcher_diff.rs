@@ -124,7 +124,7 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
         .args(["-eval", "io:format(\"CONFIG_READY~n\"),erlang:halt()."]);
     command
         .env("RUST_LOG", "off")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .current_dir(&directory);
     // A launcher that keeps waiting is part of the contract here: the deadline kills its
@@ -217,7 +217,7 @@ fn file_epmd_value_validation_precedes_init_argument_conflict() {
                 ])
                 .env("ERL_EPMD_PORT", port.to_string())
                 .env("RUST_LOG", "off")
-                .env("DREAM_LOG", "off")
+                .env("DREAMVM_LOG", "off")
                 .current_dir(&directory),
             Duration::from_secs(20),
         );
@@ -544,7 +544,7 @@ fn on_demand_custom_registrar_matches_otp_reference() {
                 .arg(&directory)
                 .args(["-eval", &expression])
                 .env("RUST_LOG", "off")
-                .env("DREAM_LOG", "off")
+                .env("DREAMVM_LOG", "off")
                 .current_dir(&directory),
             Duration::from_secs(20),
         );
@@ -801,7 +801,7 @@ fn sync_startup_uses_real_mandatory_and_optional_peer_readiness() {
                     .arg(&nodes)
                     .args(["-eval", &expression])
                     .env("ERL_EPMD_PORT", port.to_string())
-                    .env("DREAM_LOG", "off")
+                    .env("DREAMVM_LOG", "off")
                     .env("RUST_LOG", "off")
                     .current_dir(&directory),
                 Duration::from_secs(20),
@@ -883,7 +883,7 @@ fn bare_sync_readiness_with_peer(
         .arg(path)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .env("RUST_LOG", "off")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .current_dir(&directory)
         .stdout(std::fs::File::create(directory.join("daemon.stdout")).unwrap())
         .stderr(std::fs::File::create(directory.join("daemon.stderr")).unwrap())
@@ -1101,7 +1101,7 @@ fn original_kernel_child_preserves_structured_sync_failures() {
                 .args(["+S", "2:2", "-noshell", "-eval", expression])
                 .current_dir(&directory)
                 .env("RUST_LOG", "off")
-                .env("DREAM_LOG", "off"),
+                .env("DREAMVM_LOG", "off"),
             Duration::from_secs(15),
         );
         assert!(

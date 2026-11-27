@@ -88,6 +88,7 @@ pub mod snapshot;
 mod snapshot_bifs;
 #[cfg(feature = "runtime-base")]
 mod support_modules;
+pub mod time;
 
 #[cfg(feature = "runtime-base")]
 pub(crate) mod fiber_types {

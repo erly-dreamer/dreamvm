@@ -242,8 +242,8 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", "dream_binary_module_probe:main()."])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
         .expect("run probe");

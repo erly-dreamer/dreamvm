@@ -13,7 +13,7 @@
 //! 1. `-pa` CLI flags (prepended, in given order).
 //! 2. Configured library directories and `ERL_LIBS` (`lib/*/ebin` of each
 //!    entry).
-//! 3. `dream.toml` `[code] paths`.
+//! 3. `dreamvm.toml` `[code] paths`.
 //! 4. The `.boot` / `.script` `{path, [Dir]}` directives.
 //! 5. `-pz` CLI flags (appended, in given order).
 //!
@@ -530,7 +530,7 @@ pub struct CodePathSources {
     /// added (OTP `get_user_lib_dirs_1/1`). The platform path separator is
     /// used, matching OTP.
     pub erl_libs: Option<OsString>,
-    /// `dream.toml` `[code] paths` (each is an `ebin` directory).
+    /// `dreamvm.toml` `[code] paths` (each is an `ebin` directory).
     pub dream_toml_paths: Vec<PathBuf>,
     /// `.boot` / `.script` `{path, [Dir]}` directives (each is an `ebin` dir).
     pub boot_paths: Vec<PathBuf>,
@@ -562,7 +562,7 @@ impl CodePath {
     /// Assemble a code path from the OTP precedence of sources.
     ///
     /// Order: `-pa` ++ programmatic library directories (`*/ebin`) ++
-    /// `ERL_LIBS` (`*/ebin`) ++ `dream.toml` ++ `.boot {path}` ++ `-pz`.
+    /// `ERL_LIBS` (`*/ebin`) ++ `dreamvm.toml` ++ `.boot {path}` ++ `-pz`.
     /// See module docs for the precedence rationale.
     ///
     /// `ERL_LIBS` entries are expanded to their `<app>/ebin` children that
@@ -601,7 +601,7 @@ impl CodePath {
             dirs.extend(expand_erl_libs(libs, &archives));
         }
 
-        // 3. dream.toml [code] paths.
+        // 3. dreamvm.toml [code] paths.
         push_checked(&mut dirs, &sources.dream_toml_paths);
 
         // 4. .boot / .script {path, [Dir]} directives.
@@ -1914,7 +1914,7 @@ mod tests {
         assert_eq!(
             path.get_path(),
             &[pa1, pa2, dt, boot, pz1],
-            "precedence: -pa, then dream.toml, then .boot {{path}}, then -pz"
+            "precedence: -pa, then dreamvm.toml, then .boot {{path}}, then -pz"
         );
     }
 

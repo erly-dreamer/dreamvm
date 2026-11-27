@@ -109,7 +109,7 @@ mod minimal_runner {
 
     #[derive(Subcommand)]
     enum MinimalCommand {
-        /// Validate `dream.toml` or inspect effective 8-rung provenance.
+        /// Validate `dreamvm.toml` or inspect effective 8-rung provenance.
         Config(config_cmd::ConfigArgs),
     }
 
@@ -675,9 +675,9 @@ fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
     }
 
     eprintln!(
-        "dreamvm: no Elixir installation found (DREAM_ELIXIR_ROOT is unset, no \
+        "dreamvm: no Elixir installation found (DREAMVM_ELIXIR_ROOT is unset, no \
          `elixir`/`iex`/`mix` with a lib/elixir/ebin is on PATH, and this build \
-         carries no embedded Elixir). Set DREAM_ELIXIR_ROOT to an Elixir install \
+         carries no embedded Elixir). Set DREAMVM_ELIXIR_ROOT to an Elixir install \
          root."
     );
     Vec::new()
@@ -685,7 +685,7 @@ fn elixir_root_flags(has_embedded_elixir: bool) -> Vec<String> {
 
 #[cfg(feature = "beam-std")]
 fn explicit_env_elixir_root() -> Option<PathBuf> {
-    let root = std::env::var("DREAM_ELIXIR_ROOT").ok()?;
+    let root = std::env::var("DREAMVM_ELIXIR_ROOT").ok()?;
     if root.is_empty() {
         return None;
     }
@@ -694,7 +694,7 @@ fn explicit_env_elixir_root() -> Option<PathBuf> {
         return Some(p);
     }
     eprintln!(
-        "dreamvm: DREAM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
+        "dreamvm: DREAMVM_ELIXIR_ROOT is set but {}/lib/elixir/ebin is not a directory",
         p.display()
     );
     None
@@ -854,10 +854,10 @@ pub enum RunnerCommand {
         /// Append a directory to the code search path (lowest precedence).
         #[arg(long = "pz", value_name = "DIR")]
         pz: Vec<PathBuf>,
-        /// Path to a `dream.toml` config file (overrides `DREAM_CONFIG`).
+        /// Path to a `dreamvm.toml` config file (overrides `DREAMVM_CONFIG`).
         #[arg(long = "config", value_name = "FILE")]
         config: Option<PathBuf>,
-        /// Active profile in `dream.toml` (`[profiles.<NAME>]`; overrides `DREAM_PROFILE`).
+        /// Active profile in `dreamvm.toml` (`[profiles.<NAME>]`; overrides `DREAMVM_PROFILE`).
         #[arg(long = "profile", value_name = "NAME")]
         profile: Option<String>,
         /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
@@ -867,7 +867,7 @@ pub enum RunnerCommand {
         #[arg(long = "slice-reductions", value_name = "N|cooperative")]
         slice_reductions: Option<String>,
     },
-    /// Validate `dream.toml` or inspect effective 8-rung configuration provenance.
+    /// Validate `dreamvm.toml` or inspect effective 8-rung configuration provenance.
     Config(config_cmd::ConfigArgs),
     /// Inspect BEAM structure or metadata linked into this executable.
     Inspect {

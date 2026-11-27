@@ -227,9 +227,9 @@ fn quiet_peer_does_not_park_traps_or_receive_timers() {
     let mut dream = Command::new(dream_bin());
     dream
         .env("PATH", toolchain_path(&otp_root))
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .args([
             "erl",

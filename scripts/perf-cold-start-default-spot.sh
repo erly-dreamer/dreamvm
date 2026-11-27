@@ -14,9 +14,9 @@ DRY_RUN="${PRODUCTION_DEFAULT_SPOT_DRY_RUN:-0}"
 INTEGRATED_ROW="cold_start_integrated/embedded_otp_boot_to_ready_image_disabled"
 PROCESS_ROW="embedded_cli_erl_halt_production_default"
 SPOT_EMBED_ENV=(
-  DREAM_EMBED_OTP_ROOT
-  DREAM_EMBED_OTP_ARCHIVE
-  DREAM_EMBED_OTP_ZIP_POLICY
+  DREAMVM_EMBED_OTP_ROOT
+  DREAMVM_EMBED_OTP_ARCHIVE
+  DREAMVM_EMBED_OTP_ZIP_POLICY
 )
 
 fail() { echo "perf-cold-start: production-default spot: $*" >&2; exit 1; }
@@ -127,7 +127,7 @@ PERF_OUT="$SCRATCH/perf.csv"
 RESOURCES_OUT="$SCRATCH/resources.json"
 
 echo "perf-cold-start: production-default spot: building ordinary release..." >&2
-(cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
+(cd "$ROOT" && DREAMVM_OTP_ROOT="$OTP_ROOT" cargo build --release -p dreamvm-cli) >&2 \
   || fail "release build failed"
 BUILT_DREAM_BIN="$TARGET_DIR/release/dreamvm"
 [ -x "$BUILT_DREAM_BIN" ] || fail "built binary not found at $BUILT_DREAM_BIN"
@@ -137,11 +137,11 @@ SNAPSHOT_DREAM_BIN="$SCRATCH/dreamvm-production"
 BINARY_PROVENANCE_JSON="$(snapshot_cold_start_executable \
   "$BUILT_DREAM_BIN" "$SNAPSHOT_DREAM_BIN")" \
   || fail "cannot snapshot the production executable"
-DREAM_BIN="$(realpath -e "$SNAPSHOT_DREAM_BIN")" \
+DREAMVM_BIN="$(realpath -e "$SNAPSHOT_DREAM_BIN")" \
   || fail "cannot canonicalize the production executable snapshot"
 
 echo "perf-cold-start: production-default spot: running one integrated row..." >&2
-if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
+if ! (cd "$ROOT" && DREAMVM_OTP_ROOT="$OTP_ROOT" \
   cargo bench -p dreamvm-cli --bench embedded_cold_start \
     --no-default-features --features embedded-otp -- \
     "$INTEGRATED_ROW") >"$INTEGRATED_OUT" 2>&1; then
@@ -177,7 +177,7 @@ PYEOF
 )" || fail "cannot collect CPU provenance"
 SUBJECT_JSON="$(python3 - "$GIT_REVISION" "$OTP_ROOT" "$OTP_PIN" "$OTP_RELEASE" \
   "$OTP_VERSION" "$CARGO_VERSION" "$RUSTC_VERSION" "$PERF_VERSION" "$HOST" \
-  "$CPU_PROVENANCE_JSON" "$DREAM_BIN" "$BINARY_PROVENANCE_JSON" "$INTEGRATED_ROW" \
+  "$CPU_PROVENANCE_JSON" "$DREAMVM_BIN" "$BINARY_PROVENANCE_JSON" "$INTEGRATED_ROW" \
   "${SPOT_EMBED_ENV[@]}" <<'PYEOF'
 import json, pathlib, sys
 (git_revision, otp_root, otp_pin, otp_release, otp_version, cargo, rustc,
@@ -209,9 +209,9 @@ subject = {
     "dream_binary_sha256": measured_binary["sha256"],
     "dream_binary_bytes": measured_binary["bytes"],
     "command_descriptions": {
-        "release_build": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
-        "integrated": f"env {scrub} DREAM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp -- {integrated_row}",
-        "process": f"env -u DREAM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0).",
+        "release_build": f"env {scrub} DREAMVM_OTP_ROOT={otp_root} cargo build --release -p dreamvm-cli",
+        "integrated": f"env {scrub} DREAMVM_OTP_ROOT={otp_root} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp -- {integrated_row}",
+        "process": f"env -u DREAMVM_OTP_ROOT {scrub} dreamvm erl -noshell -eval halt(0).",
     },
 }
 print(json.dumps(subject, sort_keys=True, separators=(",", ":")))
@@ -222,17 +222,17 @@ python3 "$REPORT_PY" spot-build --bench-output "$INTEGRATED_OUT" \
   --subject-json "$SUBJECT_JSON" >"$BASE_REPORT" \
   || { cat "$INTEGRATED_OUT" >&2; fail "cannot build spot report"; }
 
-env -u DREAM_OTP_ROOT \
-  DREAM_LOG='dreamvm_code_server::load=trace' DREAM_LOG_FORMAT=json \
-  DREAM_LOG_FILE="$DIAGNOSTIC_LOG" \
-  "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
+env -u DREAMVM_OTP_ROOT \
+  DREAMVM_LOG='dreamvm_code_server::load=trace' DREAMVM_LOG_FORMAT=json \
+  DREAMVM_LOG_FILE="$DIAGNOSTIC_LOG" \
+  "$DREAMVM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
   || fail "production load diagnostic failed"
 python3 "$REPORT_PY" spot-add-diagnostic --report "$BASE_REPORT" \
   --log "$DIAGNOSTIC_LOG" >"$DIAGNOSTIC_REPORT" \
   || fail "cannot add production diagnostic"
 
 run_production() {
-  env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).'
+  env -u DREAMVM_OTP_ROOT "$DREAMVM_BIN" erl -noshell -eval 'halt(0).'
 }
 run_production >/dev/null 2>&1 || fail "production warmup failed"
 
@@ -265,16 +265,16 @@ python3 "$REPORT_PY" spot-add-wall --report "$DIAGNOSTIC_REPORT" \
 
 echo "perf-cold-start: production-default spot: collecting counters/resources..." >&2
 perf stat -x, -r 10 -e 'instructions:u,cycles:u,task-clock:u' -o "$PERF_OUT" -- \
-  env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
+  env -u DREAMVM_OTP_ROOT "$DREAMVM_BIN" erl -noshell -eval 'halt(0).' >/dev/null 2>&1 \
   || fail "production perf stat failed"
-python3 - "$RESOURCES_OUT" "$DREAM_BIN" <<'PYEOF'
+python3 - "$RESOURCES_OUT" "$DREAMVM_BIN" <<'PYEOF'
 import json, os, pathlib, resource, statistics, subprocess, sys, time
 output, binary = sys.argv[1:]
 wall, minor, major = [], [], []
 max_rss = 0
 command = [binary, "erl", "-noshell", "-eval", "halt(0)."]
 environment = dict(os.environ)
-environment.pop("DREAM_OTP_ROOT", None)
+environment.pop("DREAMVM_OTP_ROOT", None)
 for _ in range(10):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic_ns()
@@ -301,7 +301,7 @@ python3 "$REPORT_PY" spot-add-full-evidence --report "$WALL_REPORT" \
   --perf "$PERF_OUT" --resources "$RESOURCES_OUT" >"$EVIDENCE_REPORT" \
   || fail "cannot add production full evidence"
 python3 "$REPORT_PY" spot-add-binary-verification --report "$EVIDENCE_REPORT" \
-  --binary "$DREAM_BIN" >"$FINAL_REPORT" \
+  --binary "$DREAMVM_BIN" >"$FINAL_REPORT" \
   || fail "production executable changed during measurement"
 python3 "$REPORT_PY" spot-validate --report "$FINAL_REPORT" \
   || fail "final spot report failed validation"

@@ -845,6 +845,8 @@ fn cmd_preflight() -> Result<(), String> {
         "--save-stock",
         stock_oracle_cache_str.as_str(),
     ];
+    let ported_nif_bin = workspace_root.join("acceptance/rustler_oracle/dreamvm");
+    let ported_nif_bin_str = ported_nif_bin.to_string_lossy().into_owned();
     let ported_nif_build_args = [
         "run",
         "--quiet",
@@ -854,7 +856,9 @@ fn cmd_preflight() -> Result<(), String> {
         "build",
         "--locked",
         "--manifest",
-        "acceptance/rustler_oracle/dream.toml",
+        "acceptance/rustler_oracle/dreamvm.toml",
+        "--output",
+        ported_nif_bin_str.as_str(),
         "--eject",
         ported_nif_eject_str.as_str(),
     ];
@@ -862,7 +866,7 @@ fn cmd_preflight() -> Result<(), String> {
         "xtask",
         "check-rustler-oracle",
         "--dream-executable",
-        "acceptance/rustler_oracle/dreamvm",
+        ported_nif_bin_str.as_str(),
         "--reuse-stock",
         stock_oracle_cache_str.as_str(),
     ];

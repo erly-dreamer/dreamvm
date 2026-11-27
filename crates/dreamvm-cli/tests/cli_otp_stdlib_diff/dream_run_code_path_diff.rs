@@ -78,7 +78,7 @@ fn dream_probe(otp: &OtpInstallation, flags: &[&str], cwd: &Path) -> String {
         .arg("run")
         .args(flags)
         .args(["run_code_path_probe", "run_code_path_probe:run/0"])
-        .env("DREAM_OTP_ROOT", otp.root());
+        .env("DREAMVM_OTP_ROOT", otp.root());
     stdout_of(command)
 }
 

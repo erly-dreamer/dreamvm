@@ -41,7 +41,7 @@
 //! `#![cfg(acceptance)]` -- same as the other acceptance tests. Run via:
 //!
 //! ```bash
-//! RUSTFLAGS="--cfg acceptance" DREAM_CLI_BIN=... \
+//! RUSTFLAGS="--cfg acceptance" DREAMVM_BIN=... \
 //!   cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --test-threads=1
 //! ```
 #![cfg(acceptance)]

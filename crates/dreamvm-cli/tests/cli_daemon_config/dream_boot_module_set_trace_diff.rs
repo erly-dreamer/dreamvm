@@ -91,8 +91,8 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path, entry:
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", &format!("dream_boot_module_probe:{entry}().")])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

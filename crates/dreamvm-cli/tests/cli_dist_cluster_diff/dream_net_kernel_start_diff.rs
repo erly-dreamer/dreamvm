@@ -158,7 +158,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -213,7 +213,7 @@ fn net_kernel_second_start_reports_already_started() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -302,7 +302,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -393,7 +393,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -507,7 +507,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -584,7 +584,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
         .expect("spawn restartable OTP node");
     let output = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ERL_CRASH_DUMP", &crash_dump)
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "+S", "2:2", "-eval", script])
@@ -636,7 +636,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
     let dormant = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("ERL_CRASH_DUMP", &crash_dump)
             .env("RUST_LOG", "off")
             .args([
@@ -652,7 +652,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
     let static_node = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("ERL_CRASH_DUMP", &crash_dump)
             .env("RUST_LOG", "off")
             .args([
@@ -686,7 +686,7 @@ fn net_kernel_start_then_halt_finishes_cleanly() {
 
     let output = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ERL_CRASH_DUMP", &crash_dump)
         .env("RUST_LOG", "off")
         .args([
@@ -754,7 +754,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
     );
     let dream = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ERL_CRASH_DUMP", &crash_dump)
         .env("RUST_LOG", "off")
         .args([
@@ -806,7 +806,7 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -848,7 +848,7 @@ fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
     let epmd_port = free_port();
     let child = Command::new(support::dream_bin())
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .args([
             "erl",
@@ -912,7 +912,7 @@ fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_o
                 .args(["+S", "2:2", "-noshell", "-eval", expression])
                 .env("ERL_EPMD_PORT", epmd_port.to_string())
                 .env("RUST_LOG", "off")
-                .env("DREAM_LOG", "off"),
+                .env("DREAMVM_LOG", "off"),
             Duration::from_secs(20),
         );
         let text = format!(
@@ -954,7 +954,7 @@ fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -1083,7 +1083,7 @@ fn net_kernel_start_rejects_every_invalid_option_matching_otp() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",
@@ -1182,7 +1182,7 @@ fn assert_ticktime_matches_otp(case: &str, call: &str, expected: &str) {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args(["erl", "-noshell", "+S", "2:2", "-eval", &program])
             .stderr(Stdio::null()),
@@ -1347,7 +1347,7 @@ fn failed_registration_rolls_back_the_original_supervisor_and_can_restart() {
                 .args(["-eval", expression])
                 .env("ERL_EPMD_PORT", port.to_string())
                 .env("RUST_LOG", "off")
-                .env("DREAM_LOG", "off"),
+                .env("DREAMVM_LOG", "off"),
             Duration::from_secs(20),
         );
         let text = format!(
@@ -1399,7 +1399,7 @@ fn assert_tick_intensity_reaches_wire(launch_args: &[&str], program: &str) {
                 program,
             ])
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env_remove("ERL_FLAGS")
             .env_remove("ERL_AFLAGS")
             .stdout(Stdio::piped())

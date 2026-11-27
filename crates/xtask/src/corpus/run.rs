@@ -335,9 +335,9 @@ fn run_suite(
         )
         .envs(needs_distribution.then(|| ("ERL_FLAGS", format!("-setcookie {CORPUS_COOKIE}"))))
         .envs(distribution_home.as_ref().map(|home| ("HOME", home)))
-        .env_remove("DREAM_COOKIE")
+        .env_remove("DREAMVM_COOKIE")
         .env_remove("ERL_COOKIE")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         // Equalise the launcher identity across engines. `erlexec` reads
         // PROGNAME from the environment and falls back to "erl", so OTP's
@@ -1237,7 +1237,7 @@ fn run_elixir_suite(
         .args(["-r", &helper_relative])
         .args(["-e", "ExUnit.configure(trace: true)"])
         .args(["-r", &relative])
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         // Same tmux isolation the Erlang runner takes, for the same reason: an
         // upstream suite that shells out to tmux must not be able to reach the

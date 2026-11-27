@@ -36,7 +36,7 @@ fn run_process_edge_fixture(otp_root: &std::path::Path, dream: bool) -> String {
             "-eval",
             "{_Pid, Ref} = spawn_monitor(fun() -> process_edge_parity_probe:main([]) end), receive {'DOWN', Ref, process, _, normal} -> halt(0); {'DOWN', Ref, process, _, Reason} -> erlang:display({process_edge_probe_failed, Reason}), halt(1) end.",
         ])
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("run committed process-edge probe");
@@ -221,7 +221,7 @@ fn unlink_hides_the_callers_half_before_target_acknowledgement() {
             .args(["+S", "2:2", "-noshell", "-pa"])
             .arg(&directory)
             .args(["-eval", eval])
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .timeout(std::time::Duration::from_secs(30))
             .output()
@@ -268,7 +268,7 @@ fn group_leader_changes_are_acknowledged_across_scheduler_homes() {
             .args(["+S", "2:2", "-noshell", "-pa"])
             .arg(&directory)
             .args(["-eval", eval])
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .timeout(std::time::Duration::from_secs(30))
             .output()

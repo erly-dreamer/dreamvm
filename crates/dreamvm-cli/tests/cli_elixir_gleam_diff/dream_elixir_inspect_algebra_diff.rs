@@ -512,8 +512,8 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
     dream
         .arg("elixir")
         .arg(&script_path)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_ELIXIR_ROOT", elixir_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     // ~36s under a saturated full-workspace sweep left only ~1.7x headroom on

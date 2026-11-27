@@ -160,7 +160,7 @@ fn dream_names_a_local_peer_that_fills_sun_path_as_otp_does() {
     );
 
     let mut dream = Command::new(dream_bin());
-    dream.arg("escript").env("DREAM_OTP_ROOT", &otp_root);
+    dream.arg("escript").env("DREAMVM_OTP_ROOT", &otp_root);
     assert_eq!(
         run(dream, &script),
         otp,

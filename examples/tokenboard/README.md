@@ -31,8 +31,8 @@ export TOKENBOARD_BEAM_ROOT="$HOME/dream-tokenboard-disk/prod"
 export MIX_BUILD_PATH="$TOKENBOARD_BEAM_ROOT"
 export MIX_DEPS_PATH="$HOME/dream-tokenboard-disk/deps"
 (cd examples/tokenboard/beam && MIX_ENV=prod mise exec -- mix deps.get && MIX_ENV=prod mise exec -- mix compile)
-export DREAM_OTP_ROOT="$(mise where erlang)"
-export DREAM_ELIXIR_ROOT="$(mise where elixir)"
+export DREAMVM_OTP_ROOT="$(mise where erlang)"
+export DREAMVM_ELIXIR_ROOT="$(mise where elixir)"
 mise exec -- cargo run --manifest-path examples/tokenboard/Cargo.toml
 ```
 

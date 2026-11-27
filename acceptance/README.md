@@ -8,9 +8,9 @@ PubSub, Presence, JSON endpoints, TLS, and HTTP/2.
 
 - `phoenix_app/` contains the Elixir and Phoenix source and locked Mix
   dependencies.
-- `phoenix.dream.toml` assembles the Elixir runtime and embeds the Phoenix
+- `phoenix.dreamvm.toml` assembles the Elixir runtime and embeds the Phoenix
   application.
-- `phoenix-dev.dream.toml` builds a source-backed runtime for code reload
+- `phoenix-dev.dreamvm.toml` builds a source-backed runtime for code reload
   checks.
 - `rustler_oracle/` contains the shared-source stock-OTP and DREAM Rustler NIF
   conformance corpus (`just rustler-oracle`).

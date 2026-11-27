@@ -156,8 +156,8 @@ fn dream_exunit_assertion_failures_match_oracle() {
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["elixir", script.to_str().unwrap()])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_cmd, dream_timeout);
@@ -323,8 +323,8 @@ fn dream_elixirc_doctest_matches_oracle() {
             dream_ebin.to_str().unwrap(),
             module_src.to_str().unwrap(),
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let dc = support::run_bounded(dream_compile, dream_compile_timeout);
@@ -353,8 +353,8 @@ fn dream_elixirc_doctest_matches_oracle() {
             dream_ebin.to_str().unwrap(),
             runner.to_str().unwrap(),
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_run, dream_run_timeout);

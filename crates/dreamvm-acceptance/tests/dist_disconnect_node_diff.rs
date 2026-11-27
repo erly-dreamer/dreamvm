@@ -94,26 +94,20 @@ fn write_dream_toml(
         .collect::<Vec<_>>()
         .join(", ");
     let toml = format!(
-        "node = \"{node}\"\n\
-         cookie = \"{COOKIE}\"\n\
+        "[project]\n\
+         code_paths = [{code_list}]\n\
+         start_apps = [\"kernel\"]\n\
          \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
+         [node]\n\
+         name = \"{node}\"\n\
+         cookie = \"{COOKIE}\"\n\
+         port_range = [{dist_port}, {dist_port}]\n\
          epmd = \"{epmd_addr}\"\n\
          epmd_mode = \"{epmd_mode}\"\n\
-         \n\
-         [cluster]\n\
-         seed_nodes = [\"{seed}\"]\n\
-         \n\
-         [code]\n\
-         paths = [{code_list}]\n\
-         \n\
-         [boot]\n\
-         start_apps = [\"kernel\"]\n",
+         seed_nodes = [\"{seed}\"]\n",
     );
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
+    let mut f = std::fs::File::create(&path).expect("create dreamvm.toml");
+    f.write_all(toml.as_bytes()).expect("write dreamvm.toml");
     path
 }
 

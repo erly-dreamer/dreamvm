@@ -48,9 +48,9 @@ fn daemon_check_rejects_an_atom_limit_above_the_otp_maximum() {
 
 #[test]
 fn daemon_check_reads_dream_toml_node_into_banner() {
-    // The dream.toml `node` (file rung) reaches the banner when no higher rung
+    // The dreamvm.toml `node` (file rung) reaches the banner when no higher rung
     // overrides it -- proving the daemon drives the full B2 resolve path.
-    let toml = dream_toml_file("node = \"dream_fromfile@127.0.0.1\"\n");
+    let toml = dream_toml_file("[node]\nname = \"dream_fromfile@127.0.0.1\"\n");
     dreamvm_cli()
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
@@ -107,7 +107,7 @@ fn daemon_check_malformed_dream_toml_is_a_usage_error() {
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("dream.toml parse error"));
+        .stderr(predicate::str::contains("dreamvm.toml parse error"));
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn daemon_check_shutdown_time_flag_is_accepted() {
 
 #[test]
 fn daemon_check_accepts_security_cookie_mode_auto_mint() {
-    let toml = dream_toml_file("[security]\ncookie_mode = \"auto_mint\"\n");
+    let toml = dream_toml_file("[node]\ncookie_mode = \"auto_mint\"\n");
     dreamvm_cli()
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
@@ -204,7 +204,7 @@ fn daemon_check_accepts_security_cookie_mode_auto_mint() {
 
 #[test]
 fn daemon_check_accepts_security_cookie_mode_warn_if_missing() {
-    let toml = dream_toml_file("[security]\ncookie_mode = \"warn_if_missing\"\n");
+    let toml = dream_toml_file("[node]\ncookie_mode = \"warn_if_missing\"\n");
     dreamvm_cli()
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
@@ -213,7 +213,7 @@ fn daemon_check_accepts_security_cookie_mode_warn_if_missing() {
 
 #[test]
 fn daemon_check_accepts_security_cookie_mode_fail_if_missing() {
-    let toml = dream_toml_file("[security]\ncookie_mode = \"fail_if_missing\"\n");
+    let toml = dream_toml_file("[node]\ncookie_mode = \"fail_if_missing\"\n");
     dreamvm_cli()
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
@@ -223,7 +223,7 @@ fn daemon_check_accepts_security_cookie_mode_fail_if_missing() {
 #[test]
 fn daemon_check_rejects_unknown_cookie_mode() {
     // An unrecognised cookie_mode is a loud parse-time error (exit 2 / usage).
-    let toml = dream_toml_file("[security]\ncookie_mode = \"launch_missiles\"\n");
+    let toml = dream_toml_file("[node]\ncookie_mode = \"launch_missiles\"\n");
     dreamvm_cli()
         .args(["daemon", "--check", "--config", toml.to_str().unwrap()])
         .assert()
@@ -232,11 +232,11 @@ fn daemon_check_rejects_unknown_cookie_mode() {
 }
 
 // ---------------------------------------------------------------------------
-// Release-directory auto-discovery (`--release-root` / `DREAM_RELEASE_ROOT`)
+// Release-directory auto-discovery (`--release-root` / `DREAMVM_RELEASE_ROOT`)
 //
 // These tests verify that `dreamvm daemon` discovers `sys.config` + `vm.args`
 // from a standard OTP release layout (mix release / rebar3 release) when
-// `--release-root` is given or when `DREAM_RELEASE_ROOT` is set.
+// `--release-root` is given or when `DREAMVM_RELEASE_ROOT` is set.
 //
 // OTP reference:
 // - `erts/etc/common/erlexec.c::get_start_erl_data` -- reads
@@ -394,7 +394,7 @@ fn daemon_check_release_root_missing_start_erl_data_falls_through() {
         .stdout(predicate::str::contains("config OK"));
 }
 
-/// `DREAM_RELEASE_ROOT` env var: daemon discovers the release layout.
+/// `DREAMVM_RELEASE_ROOT` env var: daemon discovers the release layout.
 #[test]
 fn daemon_check_dream_release_root_env_var_discovers_layout() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -402,17 +402,17 @@ fn daemon_check_dream_release_root_env_var_discovers_layout() {
 
     dreamvm_cli()
         .args(["daemon", "--check"])
-        .env("DREAM_RELEASE_ROOT", tmp.path())
+        .env("DREAMVM_RELEASE_ROOT", tmp.path())
         .assert()
         .success()
         .stdout(predicate::str::contains("release layout"))
         .stdout(predicate::str::contains("2.0.0"));
 }
 
-/// `--release-root` takes precedence over `DREAM_RELEASE_ROOT` when both
+/// `--release-root` takes precedence over `DREAMVM_RELEASE_ROOT` when both
 /// are present (autodetect is not reached when the explicit flag is set).
 ///
-/// We verify this by setting DREAM_RELEASE_ROOT to a non-existent path
+/// We verify this by setting DREAMVM_RELEASE_ROOT to a non-existent path
 /// and `--release-root` to a valid release tree; the daemon must succeed,
 /// not fail on the bad env var.
 #[test]
@@ -427,9 +427,9 @@ fn daemon_check_release_root_flag_beats_env_var() {
             "--release-root",
             tmp.path().to_str().unwrap(),
         ])
-        // Set DREAM_RELEASE_ROOT to something that does NOT exist -- if it
+        // Set DREAMVM_RELEASE_ROOT to something that does NOT exist -- if it
         // were consulted first, discovery would fail or fall through.
-        .env("DREAM_RELEASE_ROOT", "/nonexistent/release/root")
+        .env("DREAMVM_RELEASE_ROOT", "/nonexistent/release/root")
         .assert()
         .success()
         .stdout(predicate::str::contains("3.0.0"));

@@ -68,7 +68,7 @@ impl NodeGuard {
     fn start(command: &mut Command, epmd_port: u16) -> Self {
         let child = command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -107,7 +107,7 @@ fn dream_echo_peer(otp_root: &Path, epmd_port: u16, short_name: &str) -> NodeGua
     let mut command = Command::new(dream_bin());
     command
         .env("PATH", toolchain_path(otp_root))
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .args([
             "erl",
             "-noshell",
@@ -124,7 +124,7 @@ fn dream_daemon_echo_peer(otp_root: &Path, epmd_port: u16, short_name: &str) -> 
     let mut command = Command::new(dream_bin());
     command
         .env("PATH", toolchain_path(otp_root))
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .args([
             "daemon",
             "--vm-args",
@@ -243,9 +243,9 @@ fn run_dream_client_eval(otp_root: &Path, epmd_port: u16, eval: &str) -> f64 {
     let mut command = Command::new(dream_bin());
     command
         .env("PATH", toolchain_path(otp_root))
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .args(["erl", "-noshell", "-setcookie", COOKIE])
         .args(["-eval", eval]);
@@ -322,9 +322,9 @@ fn dream_streams_large_messages_to_an_otp_sink_without_a_wait_per_message() {
     let mut command = Command::new(dream_bin());
     command
         .env("PATH", toolchain_path(&otp_root))
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .args([
             "erl",

@@ -1,7 +1,7 @@
 import Config
 
 port =
-  "DREAM_ACCEPTANCE_RELOAD_PORT"
+  "DREAMVM_ACCEPTANCE_RELOAD_PORT"
   |> System.get_env("4000")
   |> String.to_integer()
 

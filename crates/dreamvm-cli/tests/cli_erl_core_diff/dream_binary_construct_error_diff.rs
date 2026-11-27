@@ -114,8 +114,8 @@ fn binary_construct_errors_match_otp() {
     dream
         .arg("elixir")
         .arg(&script_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     // The DREAM half takes about 14 seconds in isolation but has exceeded

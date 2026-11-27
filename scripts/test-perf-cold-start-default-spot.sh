@@ -6,9 +6,9 @@ HARNESS="$ROOT/scripts/perf-cold-start.sh"
 SPOT="$ROOT/scripts/perf-cold-start-default-spot.sh"
 SNAPSHOT_LIB="$ROOT/scripts/perf-cold-start-snapshot.sh"
 
-plan="$(DREAM_EMBED_OTP_ROOT=/hostile/root \
-  DREAM_EMBED_OTP_ARCHIVE=/hostile/archive.zip \
-  DREAM_EMBED_OTP_ZIP_POLICY=deflated \
+plan="$(DREAMVM_EMBED_OTP_ROOT=/hostile/root \
+  DREAMVM_EMBED_OTP_ARCHIVE=/hostile/archive.zip \
+  DREAMVM_EMBED_OTP_ZIP_POLICY=deflated \
   PRODUCTION_DEFAULT_SPOT=1 PRODUCTION_DEFAULT_SPOT_DRY_RUN=1 \
   REPS=10 "$HARNESS")"
 PLAN="$plan" python3 - <<'PYEOF'
@@ -19,9 +19,9 @@ assert plan == {
         "cold_start_integrated/embedded_otp_boot_to_ready_image_disabled"
     ],
     "env_unset": [
-        "DREAM_EMBED_OTP_ROOT",
-        "DREAM_EMBED_OTP_ARCHIVE",
-        "DREAM_EMBED_OTP_ZIP_POLICY",
+        "DREAMVM_EMBED_OTP_ROOT",
+        "DREAMVM_EMBED_OTP_ARCHIVE",
+        "DREAMVM_EMBED_OTP_ZIP_POLICY",
     ],
     "full_evidence": [
         "instructions",
@@ -35,9 +35,9 @@ assert plan == {
     "process_rows": ["embedded_cli_erl_halt_production_default"],
     "repetitions": 10,
     "scrubbed_environment": {
-        "DREAM_EMBED_OTP_ROOT": None,
-        "DREAM_EMBED_OTP_ARCHIVE": None,
-        "DREAM_EMBED_OTP_ZIP_POLICY": None,
+        "DREAMVM_EMBED_OTP_ROOT": None,
+        "DREAMVM_EMBED_OTP_ARCHIVE": None,
+        "DREAMVM_EMBED_OTP_ZIP_POLICY": None,
     },
     "wall_order": "sequential repetitions 1..10",
 }
@@ -70,17 +70,17 @@ current_built = pathlib.Path(os.environ["BUILT"]).read_bytes()
 assert hashlib.sha256(current_built).hexdigest() != measured["sha256"]
 PYEOF
 
-for name in DREAM_EMBED_OTP_ROOT DREAM_EMBED_OTP_ARCHIVE \
-  DREAM_EMBED_OTP_ZIP_POLICY; do
+for name in DREAMVM_EMBED_OTP_ROOT DREAMVM_EMBED_OTP_ARCHIVE \
+  DREAMVM_EMBED_OTP_ZIP_POLICY; do
   rg -q "$name" "$SPOT"
 done
 rg -q 'perf stat -x, -r 10' "$SPOT"
 rg -q 'for repetition in \$\(seq 1 10\)' "$SPOT"
 rg -q 'spot-add-binary-verification' "$SPOT"
 rg -q 'SNAPSHOT_DREAM_BIN="\$SCRATCH/dreamvm-production"' "$SPOT"
-rg -q 'DREAM_BIN="\$\(realpath -e "\$SNAPSHOT_DREAM_BIN"\)"' "$SPOT"
-rg -q -- '--binary "\$DREAM_BIN"' "$SPOT"
-if rg -n '^DREAM_BIN="\$TARGET_DIR/release/dreamvm"' "$SPOT"; then
+rg -q 'DREAMVM_BIN="\$\(realpath -e "\$SNAPSHOT_DREAM_BIN"\)"' "$SPOT"
+rg -q -- '--binary "\$DREAMVM_BIN"' "$SPOT"
+if rg -n '^DREAMVM_BIN="\$TARGET_DIR/release/dreamvm"' "$SPOT"; then
   echo "production commands must not use the mutable top-level release binary" >&2
   exit 1
 fi

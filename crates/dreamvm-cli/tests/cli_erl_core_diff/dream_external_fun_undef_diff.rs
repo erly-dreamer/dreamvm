@@ -154,8 +154,8 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> Com
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", "dream_extfun_probe:main()."])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

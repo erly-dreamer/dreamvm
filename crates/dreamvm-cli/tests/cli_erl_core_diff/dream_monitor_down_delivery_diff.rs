@@ -97,7 +97,7 @@ fn every_local_monitor_delivers_its_down_like_otp() {
         .output()
         .expect("run OTP escript");
     let dream = Command::new(dream_bin())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .arg("escript")
         .arg(&script)
@@ -140,7 +140,7 @@ main(_) ->
 "#,
     );
     let output = Command::new(dream_bin())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .arg("escript")
         .arg(&script)

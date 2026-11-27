@@ -114,8 +114,8 @@ fn command(
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", eval])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

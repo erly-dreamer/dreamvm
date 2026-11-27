@@ -48,9 +48,9 @@ fn dream_command(
         .arg("run")
         .arg(fixture)
         .arg(format!("os_cmd_trap_parity:{function}/0"))
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .env("DREAM_OS_CMD_PROBE_DIR", directory)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

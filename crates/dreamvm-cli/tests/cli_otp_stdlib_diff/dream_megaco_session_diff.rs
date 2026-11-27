@@ -345,7 +345,7 @@ fn dream_megaco_mg_mgc_session_matches_otp() {
         .arg("escript")
         .arg("megaco_session.escript")
         .args([&dr_mgc, &dr_mg])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = run(&mut dream_cmd, &dream_dir);
 

@@ -47,8 +47,8 @@ fn dream_elixir_eval_embedded_newline_matches_system() {
     dream_cmd
         .arg("elixir")
         .args(["-e", EVAL_WITH_NEWLINE])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_cmd, Duration::from_secs(20));
 

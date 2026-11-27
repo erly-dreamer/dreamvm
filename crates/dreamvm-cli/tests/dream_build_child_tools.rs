@@ -10,7 +10,7 @@ use support::{TempDir, dream_bin, elixir_root, tempdir, tool_bin};
 
 fn build_elixir_application() -> (TempDir, PathBuf) {
     let workspace = tempdir("child-tools-build");
-    let manifest = workspace.join("dream.toml");
+    let manifest = workspace.join("dreamvm.toml");
     let output = workspace.join("dist/guide");
     std::fs::write(
         &manifest,
@@ -167,7 +167,7 @@ fn generated_tool(
         .env("MIX_HOME", working_dir.join(".mix"))
         .env("HEX_HOME", working_dir.join(".hex"))
         .env("PATH", empty_path)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_LOG", "warn")
         .timeout(Duration::from_secs(240));
     command
 }

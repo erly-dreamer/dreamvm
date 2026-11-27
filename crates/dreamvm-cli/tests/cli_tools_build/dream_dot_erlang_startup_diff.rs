@@ -55,7 +55,7 @@ fn run_node(bin: &Path, prefix: &[&str], extra: &[&str], home: &Path, otp_root: 
         .args(extra)
         .args(["-eval", EVAL, "-s", "init", "stop"])
         .env("HOME", home)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -154,7 +154,7 @@ fn run_interactive(bin: &Path, prefix: &[&str], home: &Path, otp_root: &Path) ->
         .args(prefix)
         // No `-noshell`: this is the interactive shell path under test.
         .env("HOME", home)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -301,7 +301,7 @@ fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
     let drive = |bin: &Path| -> Option<String> {
         let mut child = Command::new(bin)
             .env("HOME", &home)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -351,7 +351,7 @@ fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
         let out = Command::new(bin)
             .args(["-noshell", "-eval", &expr, "-s", "init", "stop"])
             .env("HOME", &home)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -400,7 +400,7 @@ fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
                 "stop",
             ])
             .env("HOME", &home)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -442,7 +442,7 @@ fn erl_symlink_interactive_without_dot_erlang_does_not_hang() {
     let (_symdir, erl_link) = make_erl_symlink();
     let mut child = Command::new(&erl_link)
         .env("HOME", &home)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

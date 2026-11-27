@@ -233,7 +233,7 @@ fn custom_epmd_module_resolves_dials_like_otp() {
 
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .arg("erl");
     let (dream, dream_err) = run("DREAM resolver probe", dream_cmd, "resolver_drm");
@@ -294,7 +294,7 @@ fn net_kernel_killed_mid_start_releases_its_node_like_otp() {
     );
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .arg("erl");
     let (dream, dream_err) = run("DREAM killed start", dream_cmd);

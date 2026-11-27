@@ -108,8 +108,8 @@ fn command(
         .args(["-eval", eval])
         .current_dir(dir)
         .env("ERL_CRASH_DUMP_SECONDS", "0")
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

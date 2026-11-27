@@ -137,22 +137,22 @@ pub(crate) struct DaemonLaunchState {
 /// Arguments for `dreamvm daemon` and `dreamvm erl`.
 #[derive(Args, Debug, Default)]
 pub struct DaemonArgs {
-    /// Path to a `dream.toml` VM-config file. If omitted, DREAM uses
-    /// `DREAM_CONFIG` when set, else `dream.toml` in the current directory when present.
+    /// Path to a `dreamvm.toml` VM-config file. If omitted, DREAM uses
+    /// `DREAMVM_CONFIG` when set, else `dreamvm.toml` in the current directory when present.
     #[arg(long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
 
-    /// Active profile in `dream.toml` (`[profiles.<NAME>]`; overrides `DREAM_PROFILE`).
+    /// Active profile in `dreamvm.toml` (`[profiles.<NAME>]`; overrides `DREAMVM_PROFILE`).
     #[arg(long = "profile", value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Node name (`name@host`). This overrides `DREAM_NODE`, `dream.toml`, and
+    /// Node name (`name@host`). This overrides `DREAMVM_NODE`, `dreamvm.toml`, and
     /// `-name` or `-sname` in the trailing Erlang flags.
     #[arg(long = "name", value_name = "NODE")]
     pub name: Option<String>,
 
-    /// Distribution cookie. This overrides `DREAM_COOKIE`, `ERL_COOKIE`,
-    /// `dream.toml`, and `-setcookie` in the trailing Erlang flags.
+    /// Distribution cookie. This overrides `DREAMVM_COOKIE`, `ERL_COOKIE`,
+    /// `dreamvm.toml`, and `-setcookie` in the trailing Erlang flags.
     #[arg(long = "cookie", value_name = "COOKIE")]
     pub cookie: Option<String>,
 
@@ -178,7 +178,7 @@ pub struct DaemonArgs {
 
     /// Select an OTP root. A directory uses that on-disk installation. `auto`
     /// discovers the installation through `erl` on PATH. If omitted, DREAM
-    /// uses `DREAM_OTP_ROOT`, then the OTP runtime embedded in this executable.
+    /// uses `DREAMVM_OTP_ROOT`, then the OTP runtime embedded in this executable.
     #[arg(long = "otp-root", value_name = "DIR|auto")]
     pub otp_root: Option<String>,
 
@@ -775,8 +775,8 @@ fn install_fatal_panic_hook(
 mod tests {
     use super::*;
 
-    const CRASHDUMP_HOOK_CHILD_CASE_ENV: &str = "DREAM_RUNNER_TEST_CRASHDUMP_HOOK_CASE";
-    const CRASHDUMP_HOOK_CHILD_TOML_ENV: &str = "DREAM_RUNNER_TEST_CRASHDUMP_HOOK_TOML";
+    const CRASHDUMP_HOOK_CHILD_CASE_ENV: &str = "DREAMVM_RUNNER_TEST_CRASHDUMP_HOOK_CASE";
+    const CRASHDUMP_HOOK_CHILD_TOML_ENV: &str = "DREAMVM_RUNNER_TEST_CRASHDUMP_HOOK_TOML";
 
     fn run_crashdump_hook_probe_subprocess(case: &str, cfg_path: &std::path::Path) {
         let output = std::process::Command::new(std::env::current_exe().expect("current test exe"))
@@ -834,7 +834,7 @@ mod tests {
                 disabled_dump
             ),
         )
-        .expect("write disabled dream.toml");
+        .expect("write disabled dreamvm.toml");
         run_crashdump_hook_probe_subprocess("disabled", &disabled_cfg);
         assert!(
             !disabled_dump.exists(),
@@ -850,7 +850,7 @@ mod tests {
                 enabled_dump
             ),
         )
-        .expect("write enabled dream.toml");
+        .expect("write enabled dreamvm.toml");
         run_crashdump_hook_probe_subprocess("enabled", &enabled_cfg);
         assert!(
             enabled_dump.exists(),

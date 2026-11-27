@@ -326,7 +326,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp: &Path) -> Ve
     let out = Command::new(bin)
         .args(prefix_args)
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off")
         .env("LANG", "C.UTF-8")
         .output()

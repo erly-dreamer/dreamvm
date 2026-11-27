@@ -56,12 +56,12 @@ fn scaled(base: Duration) -> Duration {
 /// same way, and so a slower machine or a larger module has a knob.
 ///
 /// The default tracks the build, which is knowable here, and
-/// `DREAM_EXAMPLE_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
+/// `DREAMVM_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
 /// is not. Raise it rather than editing the constants, so the numbers above
 /// keep describing the work instead of the worst environment anyone has run
 /// this in.
 fn timeout_scale() -> f64 {
-    std::env::var("DREAM_EXAMPLE_TIMEOUT_SCALE")
+    std::env::var("DREAMVM_TIMEOUT_SCALE")
         .ok()
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|scale| scale.is_finite() && *scale > 0.0)
@@ -103,7 +103,7 @@ fn committed_beam_replays_otp_results() -> Result<(), Box<dyn std::error::Error>
 
 #[test]
 fn missing_otp_reports_how_to_supply_it() {
-    const CHILD: &str = "DREAM_INTEROP_TEST_WITHOUT_OTP";
+    const CHILD: &str = "DREAMVM_INTEROP_TEST_WITHOUT_OTP";
 
     if std::env::var_os(CHILD).is_some() {
         let error = match LiveVm::with_otp() {
@@ -111,7 +111,7 @@ fn missing_otp_reports_how_to_supply_it() {
             Err(error) => error,
         };
         assert!(matches!(error, TestVmError::NoOtpRoot));
-        assert!(error.to_string().contains("DREAM_OTP_ROOT"));
+        assert!(error.to_string().contains("DREAMVM_OTP_ROOT"));
         assert!(error.to_string().contains("erl"));
         return;
     }
@@ -121,7 +121,7 @@ fn missing_otp_reports_how_to_supply_it() {
     let output = Command::new(std::env::current_exe().expect("current test executable"))
         .args(["--exact", "missing_otp_reports_how_to_supply_it"])
         .env(CHILD, "1")
-        .env_remove("DREAM_OTP_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
         .env("PATH", "/nonexistent")
         .output()
         .expect("run isolated no-OTP check");

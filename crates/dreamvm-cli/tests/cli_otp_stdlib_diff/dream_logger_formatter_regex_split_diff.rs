@@ -30,7 +30,7 @@
 //!
 //! ## Skips when the reference toolchain is unavailable
 //!
-//! Without OTP on `PATH` or at `DREAM_OTP_ROOT`, the test prints an actionable
+//! Without OTP on `PATH` or at `DREAMVM_OTP_ROOT`, the test prints an actionable
 //! skip reason and exits cleanly.
 
 #[allow(unused_imports)]

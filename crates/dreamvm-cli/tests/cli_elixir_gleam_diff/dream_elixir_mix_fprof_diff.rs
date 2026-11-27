@@ -143,8 +143,8 @@ fn dream_elixir_mix_fprof_matches_otp() {
         .arg("elixir")
         .arg(&script)
         .arg(&dream_scratch)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let actual = run_elixir_probe(dream);

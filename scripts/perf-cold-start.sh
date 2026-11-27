@@ -10,7 +10,7 @@
 # embedded OTP boot; `disk_otp_boot_to_ready` stays comparable to the
 # baseline's disk boot-to-ready row, not to the synthetic one.
 # Binary wall-clock rows explicitly force disk or embedded OTP so ambient
-# `DREAM_OTP_ROOT` cannot silently change the subject. Short-tooling rows
+# `DREAMVM_OTP_ROOT` cannot silently change the subject. Short-tooling rows
 # exercise real Erlang escript, Elixir evaluation, and a warmed
 # dependency-free Gleam run through the same hashed executable. Every row
 # measures the production default once per repetition.
@@ -124,20 +124,20 @@ PYEOF
 # overrides are intentionally unsupported: the embedded row and recorded
 # archive digest must describe the same controlled source root and build tree.
 echo "perf-cold-start: building release dreamvm-cli..." >&2
-(cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
-  DREAM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
+(cd "$ROOT" && DREAMVM_OTP_ROOT="$OTP_ROOT" \
+  DREAMVM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
   cargo build --release -p dreamvm-cli) >&2 \
   || fail "release build of dreamvm-cli failed"
 TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")" \
   || fail "cannot resolve Cargo target directory"
-DREAM_BIN="$TARGET_DIR/release/dreamvm"
-[ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
-DREAM_BIN="$(python3 - "$DREAM_BIN" <<'PYEOF'
+DREAMVM_BIN="$TARGET_DIR/release/dreamvm"
+[ -x "$DREAMVM_BIN" ] || fail "built binary not found at $DREAMVM_BIN"
+DREAMVM_BIN="$(python3 - "$DREAMVM_BIN" <<'PYEOF'
 import pathlib, sys
 print(pathlib.Path(sys.argv[1]).resolve(strict=True))
 PYEOF
-)" || fail "cannot canonicalize DREAM_BIN"
+)" || fail "cannot canonicalize DREAMVM_BIN"
 
 SCRATCH="$(mktemp -d "$TARGET_DIR/perf-cold-start-scratch.XXXXXX")" \
   || fail "cannot create report scratch directory"
@@ -213,20 +213,20 @@ for path in paths:
 print(digest.hexdigest())
 PYEOF
 )" || fail "cannot hash short-tooling fixtures"
-"$DREAM_BIN" link "$COMPAT_DIR" >/dev/null \
+"$DREAMVM_BIN" link "$COMPAT_DIR" >/dev/null \
   || fail "cannot create same-binary compatibility entries"
 
 # Compile the dependency-free Gleam fixture once outside timing. Each measured
 # `gleam run` still performs the real up-to-date build check and launches its
 # Erlang target through the compatibility `erl` entry.
-(cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
+(cd "$GLEAM_PROJECT" && env -u DREAMVM_OTP_ROOT \
   PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" build --no-print-progress) >/dev/null 2>&1 \
   || fail "cannot warm the Gleam short-tooling fixture"
 
 echo
 echo "perf-cold-start: running integrated disk/archive Criterion rows..."
-if ! (cd "$ROOT" && DREAM_OTP_ROOT="$OTP_ROOT" \
-  DREAM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
+if ! (cd "$ROOT" && DREAMVM_OTP_ROOT="$OTP_ROOT" \
+  DREAMVM_EMBED_OTP_ZIP_POLICY="$OTP_ZIP_POLICY" \
   cargo bench -p dreamvm-cli --bench embedded_cold_start \
     --no-default-features --features embedded-otp) \
     >"$INTEGRATED_OUT" 2>&1; then
@@ -288,7 +288,7 @@ PYEOF
 
 SUBJECT_JSON="$(python3 - \
   "$GIT_REVISION" "$GIT_DIRTY" "$OTP_ROOT" "$OTP_PIN" "$OTP_REL" "$OTP_VERSION" \
-  "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAM_BIN" \
+  "$CARGO_VERSION" "$RUSTC_VERSION" "$HOST" "$REPS" "$DREAMVM_BIN" \
   "$OTP_ZIP_POLICY" "$FULL_EVIDENCE" "$GLEAM_BIN" "$GLEAM_VERSION" \
   "$TOOLING_FIXTURE_SHA256" "$REQUIRE_CLEAN" "$CPU_PROVENANCE_JSON" \
   "$PERF_VERSION" <<'PYEOF'
@@ -332,14 +332,14 @@ subject = {
         "warmup": "dependency-free Gleam build once, then one untimed invocation per workload",
     },
     "command_descriptions": {
-        "release_build": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
-        "integrated": f"DREAM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp",
-        "embedded_cli": "env -u DREAM_OTP_ROOT dreamvm erl -noshell -eval halt(0).",
-        "disk_cli": "DREAM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
+        "release_build": f"DREAMVM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo build --release -p dreamvm-cli",
+        "integrated": f"DREAMVM_EMBED_OTP_ZIP_POLICY={otp_zip_policy} cargo bench -p dreamvm-cli --bench embedded_cold_start --no-default-features --features embedded-otp",
+        "embedded_cli": "env -u DREAMVM_OTP_ROOT dreamvm erl -noshell -eval halt(0).",
+        "disk_cli": "DREAMVM_OTP_ROOT=<pinned-root> dreamvm erl -noshell -eval halt(0).",
         "otp_cli": "mise exec -- erl -noshell -eval halt(0).",
-        "erlang_escript_short": "env -u DREAM_OTP_ROOT dreamvm escript <fixture>",
-        "elixir_eval_short": "env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT dreamvm elixir -e IO.write(:ok)",
-        "gleam_run_warm": "env -u DREAM_OTP_ROOT PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
+        "erlang_escript_short": "env -u DREAMVM_OTP_ROOT dreamvm escript <fixture>",
+        "elixir_eval_short": "env -u DREAMVM_OTP_ROOT -u DREAMVM_ELIXIR_ROOT dreamvm elixir -e IO.write(:ok)",
+        "gleam_run_warm": "env -u DREAMVM_OTP_ROOT PATH=<same-binary-compat>:$PATH gleam run --no-print-progress",
     },
 }
 print(json.dumps(subject, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
@@ -406,11 +406,11 @@ measure_wall_single() {
 }
 
 run_embedded_cli() {
-  env -u DREAM_OTP_ROOT "$DREAM_BIN" erl -noshell -eval 'halt(0).'
+  env -u DREAMVM_OTP_ROOT "$DREAMVM_BIN" erl -noshell -eval 'halt(0).'
 }
 
 run_disk_cli() {
-  DREAM_OTP_ROOT="$OTP_ROOT" "$DREAM_BIN" erl -noshell -eval 'halt(0).'
+  DREAMVM_OTP_ROOT="$OTP_ROOT" "$DREAMVM_BIN" erl -noshell -eval 'halt(0).'
 }
 
 run_otp_cli() {
@@ -418,15 +418,15 @@ run_otp_cli() {
 }
 
 run_erlang_short_tool() {
-  env -u DREAM_OTP_ROOT "$DREAM_BIN" escript "$ERLANG_PROBE"
+  env -u DREAMVM_OTP_ROOT "$DREAMVM_BIN" escript "$ERLANG_PROBE"
 }
 
 run_elixir_short_tool() {
-  env -u DREAM_OTP_ROOT -u DREAM_ELIXIR_ROOT "$DREAM_BIN" elixir -e 'IO.write(:ok)'
+  env -u DREAMVM_OTP_ROOT -u DREAMVM_ELIXIR_ROOT "$DREAMVM_BIN" elixir -e 'IO.write(:ok)'
 }
 
 run_gleam_short_tool() {
-  (cd "$GLEAM_PROJECT" && env -u DREAM_OTP_ROOT \
+  (cd "$GLEAM_PROJECT" && env -u DREAMVM_OTP_ROOT \
     PATH="$COMPAT_DIR:$PATH" "$GLEAM_BIN" run --no-print-progress)
 }
 
@@ -463,11 +463,11 @@ if [ "$FULL_EVIDENCE" = 1 ]; then
   RESOURCES_OUT="$SCRATCH/resources.json"
   echo "perf-cold-start: recording optional counters and resources..." >&2
   perf stat -x, -r "$REPS" -e 'instructions:u,cycles:u,task-clock:u' \
-    -o "$PERF_OUT" -- env -u DREAM_OTP_ROOT \
-    "$DREAM_BIN" erl -noshell -eval 'halt(0).' \
+    -o "$PERF_OUT" -- env -u DREAMVM_OTP_ROOT \
+    "$DREAMVM_BIN" erl -noshell -eval 'halt(0).' \
     >/dev/null 2>&1 || fail "perf stat failed"
-  python3 - "$REPS" "$RESOURCES_OUT" env -u DREAM_OTP_ROOT \
-    "$DREAM_BIN" erl -noshell -eval 'halt(0).' <<'PYEOF' \
+  python3 - "$REPS" "$RESOURCES_OUT" env -u DREAMVM_OTP_ROOT \
+    "$DREAMVM_BIN" erl -noshell -eval 'halt(0).' <<'PYEOF' \
     || fail "resource measurement failed"
 import json, resource, statistics, subprocess, sys, time
 repetitions = int(sys.argv[1])
@@ -532,7 +532,7 @@ GLEAM_TOOL_MS="$(report_value gleam_run_warm 3)" \
 
 echo
 echo "perf-cold-start: Class-4 cold-start measurement"
-echo "  DREAM binary : $DREAM_BIN"
+echo "  DREAM binary : $DREAMVM_BIN"
 echo "  OTP input    : $OTP_VERSION ($OTP_ROOT)"
 echo "  ZIP policy   : $OTP_ZIP_POLICY"
 echo "  host         : $HOST, $(nproc) CPUs"

@@ -29,7 +29,7 @@ fn cli_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("dreamvm")
 }
 
-/// Write a minimal plaintext-dist `dream.toml` pinning the node name, cookie,
+/// Write a minimal plaintext-dist `dreamvm.toml` pinning the node name, cookie,
 /// dist port, embedded-EPMD address, and epmd_mode. Returns its path.
 fn write_toml(
     dir: &Path,
@@ -39,19 +39,17 @@ fn write_toml(
     epmd_addr: &str,
     epmd_mode: &str,
 ) -> PathBuf {
-    let path = dir.join("dream.toml");
+    let path = dir.join("dreamvm.toml");
     let toml = format!(
-        "node = \"{node}\"\n\
+        "[node]\n\
+         name = \"{node}\"\n\
          cookie = \"{cookie}\"\n\
-         \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
+         port_range = [{dist_port}, {dist_port}]\n\
          epmd = \"{epmd_addr}\"\n\
          epmd_mode = \"{epmd_mode}\"\n",
     );
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
+    let mut f = std::fs::File::create(&path).expect("create dreamvm.toml");
+    f.write_all(toml.as_bytes()).expect("write dreamvm.toml");
     path
 }
 

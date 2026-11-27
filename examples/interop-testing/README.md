@@ -57,11 +57,11 @@ for that. If you are sharing a machine with other heavy jobs, buy more headroom
 without editing anything:
 
 ```console
-DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
+DREAMVM_TIMEOUT_SCALE=10 \
 mise exec -- cargo test --manifest-path examples/interop-testing/Cargo.toml
 ```
 
-`LiveVm::with_otp()` first checks `DREAM_OTP_ROOT`, then asks the `erl` on
+`LiveVm::with_otp()` first checks `DREAMVM_OTP_ROOT`, then asks the `erl` on
 `PATH` for its OTP root. It uses the compiler modules from that tree inside
 DREAM; it does not invoke `erlc`. The committed factorial test uses `Vm::new()`
 and needs no installed OTP at runtime.

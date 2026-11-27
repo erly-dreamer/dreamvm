@@ -26,9 +26,9 @@
 //! committed fixture and oracle provenance record that version. This crate
 //! locates an installation of that toolchain without assuming a package
 //! manager or a contributor's home directory: [`OtpInstallation::discover`]
-//! checks `DREAM_OTP_ROOT`, then asks the `erl` on `PATH` for
+//! checks `DREAMVM_OTP_ROOT`, then asks the `erl` on `PATH` for
 //! `code:root_dir()`; [`ElixirInstallation::discover`] checks
-//! `DREAM_ELIXIR_ROOT`, then resolves the `elixir` executable on `PATH`.
+//! `DREAMVM_ELIXIR_ROOT`, then resolves the `elixir` executable on `PATH`.
 //!
 //! # Identity is checked, not assumed
 //!
@@ -145,7 +145,7 @@ pub struct ElixirInstallation {
 }
 
 impl ElixirInstallation {
-    /// Find an Elixir installation from `DREAM_ELIXIR_ROOT` or `elixir` on
+    /// Find an Elixir installation from `DREAMVM_ELIXIR_ROOT` or `elixir` on
     /// `PATH`.
     ///
     /// The PATH probe resolves the real `elixir` executable and derives the
@@ -158,7 +158,7 @@ impl ElixirInstallation {
     /// identifies an on-disk Elixir root.
     pub fn discover() -> Result<Self, ElixirToolchainError> {
         discover_elixir_with_env(
-            std::env::var_os("DREAM_ELIXIR_ROOT"),
+            std::env::var_os("DREAMVM_ELIXIR_ROOT"),
             std::env::var_os("PATH"),
         )
     }
@@ -218,9 +218,9 @@ impl ElixirInstallation {
 }
 
 impl OtpInstallation {
-    /// Find an OTP installation from `DREAM_OTP_ROOT` or the `erl` on `PATH`.
+    /// Find an OTP installation from `DREAMVM_OTP_ROOT` or the `erl` on `PATH`.
     ///
-    /// An invalid `DREAM_OTP_ROOT` does not hide a usable `erl`; both failures
+    /// An invalid `DREAMVM_OTP_ROOT` does not hide a usable `erl`; both failures
     /// are retained in the final diagnostic when discovery fails.
     ///
     /// # Errors
@@ -231,7 +231,10 @@ impl OtpInstallation {
     /// before it is returned. A present-but-wrong release is a hard error, not
     /// a reason to skip: see [`OtpToolchainError::is_absent`].
     pub fn discover() -> Result<Self, OtpToolchainError> {
-        discover_otp_with_env(std::env::var_os("DREAM_OTP_ROOT"), std::env::var_os("PATH"))
+        discover_otp_with_env(
+            std::env::var_os("DREAMVM_OTP_ROOT"),
+            std::env::var_os("PATH"),
+        )
     }
 
     /// Select a known OTP root without reading environment variables or PATH.
@@ -442,10 +445,10 @@ pub enum OtpToolchainError {
     /// Neither configured discovery source identified a usable root.
     #[error(
         "no usable OTP installation found ({environment_detail}; querying `erl` on PATH failed: \
-         {erl_error}); set DREAM_OTP_ROOT=<path> or put the `mise.toml`-pinned `erl` on PATH",
+         {erl_error}); set DREAMVM_OTP_ROOT=<path> or put the `mise.toml`-pinned `erl` on PATH",
         environment_detail = environment_root.as_ref().map_or_else(
-            || "DREAM_OTP_ROOT is unset".to_owned(),
-            |root| format!("DREAM_OTP_ROOT={} is not a directory", root.display()),
+            || "DREAMVM_OTP_ROOT is unset".to_owned(),
+            |root| format!("DREAMVM_OTP_ROOT={} is not a directory", root.display()),
         )
     )]
     Discovery {
@@ -512,7 +515,7 @@ pub enum OtpToolchainError {
     #[error(
         "OTP root {} is release {found}, but this workspace pins {PINNED_OTP_VERSION}; a \
          differential against a different release proves nothing. Run `mise install`, or set \
-         DREAM_OTP_ROOT to the pinned installation",
+         DREAMVM_OTP_ROOT to the pinned installation",
         root.display()
     )]
     VersionMismatch {
@@ -556,11 +559,11 @@ pub enum ElixirToolchainError {
     /// Neither configured discovery source identified a usable root.
     #[error(
         "no usable Elixir installation found ({environment_detail}; querying `elixir` on PATH \
-         failed: {elixir_error}); set DREAM_ELIXIR_ROOT=<path> or put the `mise.toml`-pinned \
+         failed: {elixir_error}); set DREAMVM_ELIXIR_ROOT=<path> or put the `mise.toml`-pinned \
          `elixir` on PATH",
         environment_detail = environment_root.as_ref().map_or_else(
-            || "DREAM_ELIXIR_ROOT is unset".to_owned(),
-            |root| format!("DREAM_ELIXIR_ROOT={} is not a directory", root.display()),
+            || "DREAMVM_ELIXIR_ROOT is unset".to_owned(),
+            |root| format!("DREAMVM_ELIXIR_ROOT={} is not a directory", root.display()),
         )
     )]
     Discovery {
@@ -1329,7 +1332,7 @@ mod tests {
             .expect("cached OTP root hits without re-reading OTP_VERSION");
         assert_eq!(cached_first, discovered_first);
 
-        // Changing DREAM_OTP_ROOT bypasses the previous cache key cleanly.
+        // Changing DREAMVM_OTP_ROOT bypasses the previous cache key cleanly.
         let discovered_second =
             discover_otp_with_env(Some(second.path().as_os_str().to_owned()), None)
                 .expect("second OTP root discovers under its own key");
@@ -1365,7 +1368,7 @@ mod tests {
                 .expect("cached Elixir root hits");
         assert_eq!(cached_first, discovered_first);
 
-        // Changing DREAM_ELIXIR_ROOT resolves the new root cleanly.
+        // Changing DREAMVM_ELIXIR_ROOT resolves the new root cleanly.
         let discovered_second =
             discover_elixir_with_env(Some(second.path().as_os_str().to_owned()), None)
                 .expect("second Elixir root discovers");

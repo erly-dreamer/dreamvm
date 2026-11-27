@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use harness::run_command_with_input;
 
-const MARKER_ENV: &str = "DREAM_ACCEPTANCE_TIMEOUT_MARKER";
-const CAPTURE_ENV: &str = "DREAM_ACCEPTANCE_CAPTURE_OUTPUT";
+const MARKER_ENV: &str = "DREAMVM_ACCEPTANCE_TIMEOUT_MARKER";
+const CAPTURE_ENV: &str = "DREAMVM_ACCEPTANCE_CAPTURE_OUTPUT";
 
 #[test]
 fn captured_child_writes_both_streams() {

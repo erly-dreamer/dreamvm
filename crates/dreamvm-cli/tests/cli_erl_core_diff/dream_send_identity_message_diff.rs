@@ -39,9 +39,9 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
         .arg("run")
         .arg(fixture)
         .arg("send_identity_message_sizes:run/0")
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }
@@ -123,9 +123,9 @@ fn run_send_copy_probe(function: &str) -> (Vec<String>, Vec<String>) {
         .arg("run")
         .arg(fixture)
         .arg(format!("send_identity_message_sizes:{function}/0"))
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream, WALL);
     assert!(
@@ -193,8 +193,8 @@ fn send_copy_reductions_scale_monotonically_with_large_copied_messages() {
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .args(["erl", "-noshell", "-eval", eval])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
         .env("RUST_LOG", "off");
     let (dream_small, dream_large) = run(dream_cmd);
     assert!(

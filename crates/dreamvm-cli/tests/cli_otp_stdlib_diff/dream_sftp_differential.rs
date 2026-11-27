@@ -301,7 +301,7 @@ fn dream_sftp_matches_otp_end_to_end() {
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream_lines = run_probe(dream_cmd, &probe, "dream")
         .unwrap_or_else(|diag| panic!("DREAM sftp probe never produced result lines:\n{diag}"));

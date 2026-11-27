@@ -77,7 +77,7 @@ shutdown: Drained
 #[test]
 fn the_walkthrough_prints_what_the_readme_promises() {
     let otp_root = installed_root(
-        "DREAM_OTP_ROOT",
+        "DREAMVM_OTP_ROOT",
         "erl",
         &[
             "-noshell",
@@ -88,14 +88,14 @@ fn the_walkthrough_prints_what_the_readme_promises() {
         ],
     );
     let elixir_root = installed_root(
-        "DREAM_ELIXIR_ROOT",
+        "DREAMVM_ELIXIR_ROOT",
         "elixir",
         &["-e", "IO.puts(:code.lib_dir(:elixir))"],
     );
 
     let output = Command::new(env!("CARGO_BIN_EXE_dreamvm-calling-beam-example"))
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .output()
         .expect("run the calling-beam example");
 

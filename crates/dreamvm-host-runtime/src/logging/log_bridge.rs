@@ -123,7 +123,7 @@ pub fn event_for(record: &Record, context: Vec<(String, String)>) -> LogEvent {
 
 /// Code-generator crates narrate every function they compile at `info`; the IR
 /// of each function is 17 to 28 KiB on stderr per run. Only their warnings and
-/// errors are diagnostics. `DREAM_JIT_DUMP_DIR` writes the IR to files on
+/// errors are diagnostics. `DREAMVM_JIT_DUMP_DIR` writes the IR to files on
 /// request.
 fn is_code_generator_narration(target: &str, level: LogLevel) -> bool {
     level > LogLevel::Warn && (target.starts_with("cranelift") || target.starts_with("regalloc"))

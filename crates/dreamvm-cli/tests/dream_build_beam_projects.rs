@@ -217,7 +217,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     let build_host_path = host_path_with_beam_tool_traps(&workspace, &tools);
     let tool_cache = workspace.join("producer-tool-cache");
 
-    let manifest = workspace.join("dream.toml");
+    let manifest = workspace.join("dreamvm.toml");
     let output = workspace.join("dist/dreamvm");
     std::fs::write(
         &manifest,
@@ -235,7 +235,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
         .args(["--output"])
         .arg(&output)
         .env("PATH", build_host_path)
-        .env("DREAM_BUILD_TOOL_CACHE", &tool_cache)
+        .env("DREAMVM_BUILD_TOOL_CACHE", &tool_cache)
         .timeout(Duration::from_secs(1800));
     let built = build.output().expect("assemble release executable");
     assert!(

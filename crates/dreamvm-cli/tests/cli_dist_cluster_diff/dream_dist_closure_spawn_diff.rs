@@ -53,7 +53,7 @@ impl PeerGuard {
             }
             PeerEngine::Dream => {
                 let mut c = Command::new(dream_bin());
-                c.env("DREAM_OTP_ROOT", otp_root)
+                c.env("DREAMVM_OTP_ROOT", otp_root)
                     .env("RUST_LOG", "off")
                     .args(["erl", "-noshell", "-pz"]);
                 c
@@ -190,7 +190,7 @@ fn remote_captured_closure_spawn_matches_otp_between_dream_and_otp() {
     let dream = run_leg(
         Command::new(dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args(["erl", "-noshell", "-pz"])
             .arg(fixtures_dir())
@@ -264,7 +264,7 @@ fn remote_captured_closure_spawn_and_dynamic_local_identity_match_otp_on_dream_m
     let dream = run_leg(
         Command::new(dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args(["erl", "-noshell", "-pz"])
             .arg(fixtures_dir())

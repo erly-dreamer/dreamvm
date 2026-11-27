@@ -35,7 +35,7 @@ pub(super) enum EvalCachePlan {
 }
 
 pub(super) fn eval_cache_disabled() -> bool {
-    std::env::var("DREAM_NO_EVAL_CACHE").as_deref() == Ok("1")
+    std::env::var("DREAMVM_NO_EVAL_CACHE").as_deref() == Ok("1")
 }
 
 pub(super) fn eval_cache_key(otp_sha256: &str, elixir_sha256: &str, expr: &str) -> String {

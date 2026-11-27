@@ -29,7 +29,7 @@ fn raw_file_table_diagnostics_match_pinned_otp() {
         command
             .arg(&script)
             .current_dir(&dir)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off");
         let output = support::output_bounded(&mut command, Duration::from_secs(15));
         let text = format!(

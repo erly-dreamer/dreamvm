@@ -348,7 +348,7 @@ fn run_battery(
     cmd.args(prefix_args)
         .arg(script)
         .env("DREAM_MACRO_FILE", macro_file)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     let out = cmd.output().expect("spawn escript battery");
     String::from_utf8_lossy(&out.stdout)

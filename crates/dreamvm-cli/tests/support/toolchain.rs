@@ -9,13 +9,13 @@ use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 /// (after one SKIP line) when no OTP is installed.
 ///
 /// A selected-but-wrong installation panics rather than skips: a wrong
-/// release, DREAM answering as the oracle, or a bad `DREAM_OTP_ROOT`. A test
+/// release, DREAM answering as the oracle, or a bad `DREAMVM_OTP_ROOT`. A test
 /// that must run (rather than skip) calls `.expect(..)` on the result; there
 /// is one policy and "required" is the caller's.
 pub fn canonical_otp() -> Option<OtpInstallation> {
-    let otp = match std::env::var_os("DREAM_OTP_ROOT") {
+    let otp = match std::env::var_os("DREAMVM_OTP_ROOT") {
         Some(root) => OtpInstallation::from_root(root)
-            .unwrap_or_else(|error| panic!("invalid DREAM_OTP_ROOT: {error}")),
+            .unwrap_or_else(|error| panic!("invalid DREAMVM_OTP_ROOT: {error}")),
         None => match OtpInstallation::discover() {
             Ok(otp) => otp,
             Err(error) if error.is_absent() => {
@@ -91,8 +91,8 @@ pub fn run_erl_eval(
         .args(["-noshell", "-pa"])
         .arg(code_dir)
         .args(["-eval", eval])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     for (key, value) in env {
         command.env(key, value);
@@ -143,9 +143,9 @@ pub fn assert_erl_eval_matches_otp(
 
 /// Discover the Elixir installation used by an optional differential test.
 pub fn elixir_root() -> Option<PathBuf> {
-    let installation = if let Some(root) = std::env::var_os("DREAM_ELIXIR_ROOT") {
+    let installation = if let Some(root) = std::env::var_os("DREAMVM_ELIXIR_ROOT") {
         ElixirInstallation::from_root(root)
-            .unwrap_or_else(|error| panic!("invalid DREAM_ELIXIR_ROOT: {error}"))
+            .unwrap_or_else(|error| panic!("invalid DREAMVM_ELIXIR_ROOT: {error}"))
     } else {
         match ElixirInstallation::discover() {
             Ok(installation) => installation,
@@ -253,14 +253,14 @@ pub fn run_otp_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String 
 }
 
 /// Run `dreamvm escript <script> <args...>` against the given OTP root
-/// (DREAM consumes the OTP stdlib `.beam`s from `DREAM_OTP_ROOT`), returning
+/// (DREAM consumes the OTP stdlib `.beam`s from `DREAMVM_OTP_ROOT`), returning
 /// combined stdout+stderr.
 pub fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String {
     let out = Command::new(dream_bin())
         .arg("escript")
         .arg(script)
         .args(args)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");

@@ -770,7 +770,7 @@ pub(super) fn erlexec_man_index(tokens: &[String]) -> Option<usize> {
 /// its containing directory.
 #[cfg(unix)]
 pub(super) fn erlexec_man_root() -> PathBuf {
-    for name in ["ERL_ROOTDIR", "ROOTDIR", "DREAM_RELEASE_ROOT"] {
+    for name in ["ERL_ROOTDIR", "ROOTDIR", "DREAMVM_RELEASE_ROOT"] {
         if let Some(root) = std::env::var_os(name).filter(|value| !value.is_empty()) {
             return PathBuf::from(root);
         }
@@ -1033,7 +1033,7 @@ pub(super) fn record_compat_flag_gap(tool: &str, flag: &str) {
         "compat flag not yet supported"
     );
 
-    if let Some(path) = std::env::var_os("DREAM_COMPAT_REPORT") {
+    if let Some(path) = std::env::var_os("DREAMVM_COMPAT_REPORT") {
         let line = format!("tool={tool}\tflag={flag}\tsupport=raise-not-yet\n");
         if let Err(e) = std::fs::OpenOptions::new()
             .create(true)

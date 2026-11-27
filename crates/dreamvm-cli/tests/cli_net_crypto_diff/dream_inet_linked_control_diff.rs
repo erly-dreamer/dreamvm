@@ -210,9 +210,9 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args)
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("LANG", "C.UTF-8");
     let run = support::run_bounded(cmd, WALL);
     assert!(

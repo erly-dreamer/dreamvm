@@ -139,7 +139,7 @@ mod process {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let otp_root =
-        std::env::var_os("DREAM_OTP_ROOT").ok_or("set DREAM_OTP_ROOT to `mise where erlang`")?;
+        std::env::var_os("DREAMVM_OTP_ROOT").ok_or("set DREAMVM_OTP_ROOT to `mise where erlang`")?;
     let vm = Vm::start_blocking(
         VmConfig::new()
             .library_dir(std::path::PathBuf::from(otp_root).join("lib"))

@@ -27,7 +27,7 @@ fn build(profile: &str, application: bool) -> (tempfile::TempDir, PathBuf) {
         .prefix(&format!("dream-runtime-profile-{profile}-"))
         .tempdir()
         .expect("runtime profile project");
-    let manifest = project.path().join("dream.toml");
+    let manifest = project.path().join("dreamvm.toml");
     let output = project.path().join("dist/dreamvm");
     let application = application.then(|| {
         format!(
@@ -95,9 +95,9 @@ fn assert_generated_runtime_loads_its_archives(binary: &Path, arguments: &[&str]
         .env("PATH", clean.path())
         .env("HOME", clean.path())
         .env("ERL_LIBS", "")
-        .env("DREAM_LOG", "dreamvm_code_server::load=trace")
-        .env("DREAM_LOG_FORMAT", "json")
-        .env("DREAM_LOG_FILE", &log)
+        .env("DREAMVM_LOG", "dreamvm_code_server::load=trace")
+        .env("DREAMVM_LOG_FORMAT", "json")
+        .env("DREAMVM_LOG_FILE", &log)
         .output()
         .unwrap();
     assert!(

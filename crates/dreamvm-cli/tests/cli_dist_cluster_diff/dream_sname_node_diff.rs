@@ -53,7 +53,7 @@ fn assert_longnames_matches_otp(otp_root: &Path, name_args: &[&str], expected: &
         .arg("erl")
         .args(name_args)
         .args(["-noshell", "-eval", LONGNAMES_EVAL])
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .stderr(Stdio::null());
     let dream_out = stdout_of(&mut dream);
 
@@ -95,7 +95,7 @@ fn net_kernel_live_ticktime_change_matches_otp() {
             "-eval",
             TICKTIME_EVAL,
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .stderr(Stdio::null());
     let dream_out = stdout_of(&mut dream);
 
@@ -144,7 +144,7 @@ fn sname_bare_erl_appends_hostname_matching_otp() {
                 "-eval",
                 NODE_EVAL,
             ])
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .stderr(Stdio::null()),
     );
 
@@ -192,7 +192,7 @@ fn sname_escript_header_appends_hostname_matching_otp() {
         Command::new(support::dream_bin())
             .arg("escript")
             .arg(&script)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .stderr(Stdio::null()),
     );
@@ -251,7 +251,7 @@ fn sname_explicit_host_passes_through_unchanged() {
                 "-eval",
                 NODE_EVAL,
             ])
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .stderr(Stdio::null()),
     );
 
@@ -288,7 +288,7 @@ fn no_name_flag_stays_nonode_nohost() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .args(["erl", "-noshell", "-eval", NODE_EVAL])
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .stderr(Stdio::null()),
     );
 
@@ -330,7 +330,7 @@ fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
                 .arg("erl")
                 .args(flags)
                 .args(["-noshell", "-eval", NODE_EVAL])
-                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAMVM_OTP_ROOT", &otp_root)
                 .stderr(Stdio::null()),
         );
 
@@ -373,7 +373,7 @@ fn args_file_preserves_name_and_sname_values_matching_otp() {
                     "-eval",
                     NODE_EVAL,
                 ])
-                .env("DREAM_OTP_ROOT", &otp_root)
+                .env("DREAMVM_OTP_ROOT", &otp_root)
                 .stderr(Stdio::null()),
         );
 
@@ -524,7 +524,7 @@ fn bare_name_outcome(
     // A refused boot writes `erl_crash.dump` into the CWD; keep it out of the
     // worktree.
     .current_dir(etc_dir)
-    .env("DREAM_OTP_ROOT", otp_root)
+    .env("DREAMVM_OTP_ROOT", otp_root)
     .stderr(Stdio::null());
     let out = cmd.output().expect("spawn failed");
     let node = String::from_utf8_lossy(&out.stdout)

@@ -454,7 +454,7 @@ fn run_core_node_inner(
     }
     // Kernel starts `net_sup` only from the `-name` / `-sname` init flag
     // (`erl_distribution:start_link/0`), so a name configured another way
-    // (`--name`, `DREAM_NODE`, `dream.toml`) reaches it as that flag. Its
+    // (`--name`, `DREAMVM_NODE`, `dreamvm.toml`) reaches it as that flag. Its
     // `net_kernel` then exists while `kernel_config` waits for `sync_nodes_*`.
     if let Some(node) = &config.node
         && !init_flag_groups(&boot_args)
@@ -470,7 +470,7 @@ fn run_core_node_inner(
         insert_before_start_flags(&mut boot_args, &[flag.to_owned(), node.clone()]);
     }
     // DREAM's own settings reach OTP as boot arguments. An explicit DREAM log level
-    // (`--log-level`, `DREAM_LOG_LEVEL`, `dream.toml`) overrides OTP's sources the way a
+    // (`--log-level`, `DREAMVM_LOG_LEVEL`, `dreamvm.toml`) overrides OTP's sources the way a
     // command-line `-kernel logger_level` overrides `-config`.
     if otp_level.as_deref().unwrap_or("notice") != config.logging.level {
         insert_before_start_flags(
@@ -483,7 +483,7 @@ fn run_core_node_inner(
         );
     }
     // DREAM's boot extensions run after OTP's boot script, before the command line's own
-    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dream.toml [boot]
+    // `-s`, `-run` and `-eval` instructions: `dreamvm_boot` starts the `dreamvm.toml [boot]
     // start_apps` and `--start` applications, and for `dreamvm daemon` adds the
     // `dream_ring_buffer` logger handler. An `erl`-family tool's log output stays OTP's.
     let mut flag = vec![
@@ -494,7 +494,7 @@ fn run_core_node_inner(
     flag.extend(start_apps.iter().cloned());
     insert_before_start_flags(&mut boot_args, &flag);
     // OTP's `auth` reads the cookie from `-setcookie` (`auth:init_cookie/0`), so a
-    // cookie configured another way (`DREAM_COOKIE`, `ERL_COOKIE`, `dream.toml`)
+    // cookie configured another way (`DREAMVM_COOKIE`, `ERL_COOKIE`, `dreamvm.toml`)
     // reaches it as that flag.
     if let Some(cookie) = &config.cookie
         && !init_flag_groups(&boot_args)
@@ -788,8 +788,9 @@ fn build_core_daemon_code_path(
             .as_deref()
             .filter(|r| Path::new(r).join("bin").is_dir() || Path::new(r).join("lib").is_dir())
     });
-    let configured_otp_source =
-        explicit_root.is_some() || std::env::var_os("DREAM_OTP_ROOT").is_some() || bundle.has_otp();
+    let configured_otp_source = explicit_root.is_some()
+        || std::env::var_os("DREAMVM_OTP_ROOT").is_some()
+        || bundle.has_otp();
 
     let otp_source = if configured_otp_source {
         Some(resolve_otp_source(args, bundle)?)
@@ -1122,7 +1123,7 @@ fn assemble_core_init_args(
 
 /// `init:boot/1` arguments for `dreamvm run`, which boots OTP without a shell or `.erlang`,
 /// or `None` without an OTP runtime to boot. Its code path reaches OTP's code server as
-/// `erl -pa`/`-pz` would put it: `pa` first, in order, then `dream.toml [code] paths` and
+/// `erl -pa`/`-pz` would put it: `pa` first, in order, then `dreamvm.toml [code] paths` and
 /// the bundled ebins, then OTP, then `pz`. The last start instruction runs the entry
 /// function where `init` runs `-run` and `-eval` (`dreamvm_boot:run_entry/0`).
 pub(crate) fn run_boot_args(
@@ -1170,7 +1171,7 @@ pub(crate) fn run_boot_args(
     Some(boot_args)
 }
 
-/// The `-pa` groups that put `dream.toml [code] paths` and an assembled executable's
+/// The `-pa` groups that put `dreamvm.toml [code] paths` and an assembled executable's
 /// bundled application ebins on OTP's code server path, below the command line's own
 /// paths and above OTP. `init` puts the last `-pa` group first (`init:path_flags/1`),
 /// so these lead the boot arguments: the bundled ebins, and an `elixir` profile's
@@ -1362,13 +1363,13 @@ pub(super) fn resolve_otp_source_opt(
         )));
     }
 
-    if let Ok(root) = std::env::var("DREAM_OTP_ROOT") {
+    if let Ok(root) = std::env::var("DREAMVM_OTP_ROOT") {
         let p = PathBuf::from(&root);
         if p.is_dir() {
             return Ok(OtpSource::OnDisk(p));
         }
         return Err(DaemonError::usage(format!(
-            "DREAM_OTP_ROOT is set but is not a directory: {root}"
+            "DREAMVM_OTP_ROOT is set but is not a directory: {root}"
         )));
     }
 
@@ -1377,7 +1378,7 @@ pub(super) fn resolve_otp_source_opt(
     }
 
     Err(DaemonError::usage(
-        "this build has no embedded OTP; set DREAM_OTP_ROOT=<path>, pass \
+        "this build has no embedded OTP; set DREAMVM_OTP_ROOT=<path>, pass \
          --otp-root <path>, or pass --otp-root auto to discover an OTP install \
          via the `erl` on PATH"
             .to_string(),
@@ -1493,10 +1494,10 @@ pub(super) fn resolve_scheduler_counts_with_percentages(
 ) -> Result<SchedulerCounts, DaemonError> {
     const DEBUG_TEST_PIN: usize = 2;
 
-    let env_count = std::env::var("DREAM_SCHEDULERS")
+    let env_count = std::env::var("DREAMVM_SCHEDULERS")
         .ok()
         .and_then(|v| v.trim().parse::<i32>().ok());
-    let no_test_pin = std::env::var_os("DREAM_SCHEDULERS_NO_TEST_PIN").is_some();
+    let no_test_pin = std::env::var_os("DREAMVM_SCHEDULERS_NO_TEST_PIN").is_some();
     let host_default = if cfg!(debug_assertions)
         && !no_test_pin
         && scheduler_count.is_none()

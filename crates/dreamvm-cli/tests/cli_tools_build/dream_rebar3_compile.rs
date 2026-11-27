@@ -228,8 +228,8 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .arg("eunit")
         .current_dir(&project)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream = command_output_with_timeout_drained(
         dream_eunit,
@@ -313,8 +313,8 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         .arg("eunit")
         .current_dir(&project)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_fail = command_output_with_timeout_drained(
         dream_fail,
@@ -445,8 +445,8 @@ fn dream_runs_rebar3_new_app_and_lib_like_beam() {
         .args(["new", "app", "sample_app"])
         .current_dir(&dream_tmp)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_res =
         command_output_with_timeout_drained(dream_new_app, dream_timeout, "DREAM rebar3 new app");
@@ -494,8 +494,8 @@ fn dream_runs_rebar3_new_app_and_lib_like_beam() {
         .args(["new", "lib", "sample_lib"])
         .current_dir(&dream_tmp)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_lib_res =
         command_output_with_timeout_drained(dream_new_lib, dream_timeout, "DREAM rebar3 new lib");
@@ -611,8 +611,8 @@ fn dream_runs_rebar3_ct_pass_and_fail_plus_cover_and_xref_on_gizmo_like_beam() {
         .args(["ct", "--suite", "test/gizmo_pass_SUITE.erl", "--cover"])
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_ct_res =
         command_output_with_timeout_drained(dream_ct, dream_timeout, "DREAM rebar3 ct pass");
@@ -649,8 +649,8 @@ fn dream_runs_rebar3_ct_pass_and_fail_plus_cover_and_xref_on_gizmo_like_beam() {
         .arg("cover")
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_cover_res =
         command_output_with_timeout_drained(dream_cover, dream_timeout, "DREAM rebar3 cover");
@@ -691,8 +691,8 @@ fn dream_runs_rebar3_ct_pass_and_fail_plus_cover_and_xref_on_gizmo_like_beam() {
         .arg("xref")
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_xref_res =
         command_output_with_timeout_drained(dream_xref, dream_timeout, "DREAM rebar3 xref");
@@ -736,8 +736,8 @@ fn dream_runs_rebar3_ct_pass_and_fail_plus_cover_and_xref_on_gizmo_like_beam() {
         .args(["ct", "--suite", "test/gizmo_fail_SUITE.erl"])
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_fail_res =
         command_output_with_timeout_drained(dream_fail, dream_timeout, "DREAM rebar3 ct fail");
@@ -850,8 +850,8 @@ fn dream_runs_rebar3_release_construction_and_boot_like_beam() {
         .arg("release")
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_rel_res =
         command_output_with_timeout_drained(dream_rel, dream_timeout, "DREAM rebar3 release");
@@ -900,8 +900,8 @@ fn dream_runs_rebar3_release_construction_and_boot_like_beam() {
             "io:format(\"RELEASE_BOOT_SUCCESS~n\"), init:stop().",
         ])
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn");
     let dream_boot_res = command_output_with_timeout_drained(
         dream_boot,
         dream_timeout,
@@ -1072,8 +1072,8 @@ fn dream_runs_rebar3_locked_hex_dependency_like_beam() {
         .arg("compile")
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("HEX_HOME", &hex_home)
         .env("HEX_OFFLINE", "1")
         .env("REBAR_CACHE_DIR", &cache_dir);
@@ -1240,8 +1240,8 @@ finally:
         .arg("shell")
         .current_dir(&dream_dir)
         .env("PATH", &dream_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_LOG", "warn")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_LOG", "warn")
         .env("REBAR_OFFLINE", "1");
     let dream_res =
         command_output_with_timeout_drained(dream_cmd, timeout, "DREAM rebar3 shell over PTY");

@@ -51,8 +51,8 @@ fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String
         .env("RUST_LOG", "off");
     // K-A chunk 6: scheduler-counter-sensitive suite -- pin the dream VM to a
     // single scheduler so the N=cores default does not perturb the counters
-    // (DREAM_SCHEDULERS outranks the debug test-pin; OTP escript ignores it).
-    cmd.env("DREAM_SCHEDULERS", "1");
+    // (DREAMVM_SCHEDULERS outranks the debug test-pin; OTP escript ignores it).
+    cmd.env("DREAMVM_SCHEDULERS", "1");
     let out = cmd.output().expect("spawn escript");
     assert!(
         out.status.success(),
@@ -835,10 +835,10 @@ fn dream_etop_text_columns_and_sort_match_otp() {
     dream_mem_cmd
         .arg("escript")
         .arg(&mem_script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
-        .env("DREAM_SCHEDULERS", "1");
+        .env("DREAMVM_SCHEDULERS", "1");
     // DREAM's etop:start/{1,2} currently BLOCKS (a runtime divergence from
     // OTP, which returns after spawning the periodic-output process); the
     // escript never reaches timer:sleep/halt, so the runner must kill it.
@@ -862,10 +862,10 @@ fn dream_etop_text_columns_and_sort_match_otp() {
     dream_reds_cmd
         .arg("escript")
         .arg(&reds_script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
-        .env("DREAM_SCHEDULERS", "1");
+        .env("DREAMVM_SCHEDULERS", "1");
     let dream_reds = run_until_complete_report(dream_reds_cmd, Duration::from_secs(60));
     check_etop_output("DREAM sort=reductions", &dream_reds, "Reds");
 }

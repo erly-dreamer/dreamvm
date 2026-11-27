@@ -57,8 +57,8 @@ fn emulator_flags_select_the_same_vm_settings_as_otp() {
         dream
             .arg("erl")
             .args(flags)
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         assert_eq!(
             settings(dream),

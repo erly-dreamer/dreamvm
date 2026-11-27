@@ -15,7 +15,7 @@
 //! ```text
 //! just acceptance-fixtures   # once
 //! cargo build --release -p dreamvm-cli
-//! DREAM_CLI_BIN=$HOME/dream-<slot>-disk/release/dreamvm \
+//! DREAMVM_BIN=$HOME/dream-<slot>-disk/release/dreamvm \
 //!   RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance \
 //!   --test serving_saturation_pinned -- --nocapture --test-threads=1
 //! ```
@@ -164,13 +164,13 @@ fn serving_saturation_pinned_has_no_stall_or_misroute() {
 
     // Non-vacuous-log guard: the gate's correctness assertions are only meaningful
     // if the daemon actually logged at `info` (the harness sets
-    // `DREAM_LOG=info`). An empty or info-suppressed log would let the
+    // `DREAMVM_LOG=info`). An empty or info-suppressed log would let the
     // `misroutes == 0` assertion pass while proving nothing.
     assert!(
         !log.trim().is_empty(),
         "vacuous gate: the captured daemon log is EMPTY; delivery diagnostics are \
          `info`-level, so an empty log means logging was suppressed and \
-         the gate proves nothing. Ensure the harness launches with DREAM_LOG=info."
+         the gate proves nothing. Ensure the harness launches with DREAMVM_LOG=info."
     );
 }
 

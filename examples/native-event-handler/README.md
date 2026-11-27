@@ -20,7 +20,7 @@ supplies its callback functions as linked Rust `#[bif]` declarations under
 the handler.
 
 ```console
-DREAM_OTP_ROOT="$(mise where erlang)" \
+DREAMVM_OTP_ROOT="$(mise where erlang)" \
 cargo run --manifest-path examples/native-event-handler/Cargo.toml
 ```
 

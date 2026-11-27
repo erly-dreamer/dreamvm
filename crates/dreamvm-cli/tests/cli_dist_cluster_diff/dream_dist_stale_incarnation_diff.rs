@@ -88,7 +88,7 @@ fn node_command(binary: &Path, dream: bool, otp: &Path, epmd_port: u16) -> Comma
     }
     command
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off")
         .stdin(Stdio::null());
     command

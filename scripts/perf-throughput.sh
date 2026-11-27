@@ -42,12 +42,12 @@
 # USAGE
 #   scripts/perf-throughput.sh            # build (if needed) + measure
 #   REPS=11 scripts/perf-throughput.sh    # more reps for a tighter median
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/perf-throughput.sh
+#   DREAMVM_BIN=/path/to/dreamvm-cli scripts/perf-throughput.sh
 #
 # ENV OVERRIDES
 #   REPS      timed runs per workload per VM (default 7; median reported).
 #   WARMUP    warm-up runs discarded before timing (default 1).
-#   DREAM_BIN path to the release `dreamvm-cli` binary (default: build it).
+#   DREAMVM_BIN path to the release `dreamvm-cli` binary (default: build it).
 #   FIXTURES  dir holding the committed `.beam` fixtures.
 #   BAR       the pass/fail ratio (default 1.5, the v0.6 reference from ADR 0019;
 #             ADR 0023 sets the current parity goal).
@@ -86,16 +86,16 @@ OTP_REL="$(mise exec -- erl -noshell -eval \
 [ -d "$FIXTURES" ] || fail "fixtures dir not found: $FIXTURES"
 
 # Resolve / build the DREAM release binary.
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN is not executable: $DREAM_BIN"
+if [ -n "${DREAMVM_BIN:-}" ]; then
+  [ -x "$DREAMVM_BIN" ] || fail "DREAMVM_BIN is not executable: $DREAMVM_BIN"
 else
   echo "perf-throughput: building release dreamvm-cli (this can take a minute)..." >&2
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
     || fail "release build of dreamvm-cli failed"
   TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm"
+  [ -x "$DREAMVM_BIN" ] || fail "built binary not found at $DREAMVM_BIN"
 fi
 
 # ---------------------------------------------------------------------------
@@ -141,7 +141,7 @@ ns_to_ms() { awk -v ns="$1" 'BEGIN { printf "%.2f", ns / 1000000.0 }'; }
 # erl floor: measured for reporting (C-raw column) but NOT subtracted from
 #   erl compute -- erl runners use erlang:monotonic_time in-process instead.
 # ---------------------------------------------------------------------------
-dream_floor_cmd() { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' 0; }
+dream_floor_cmd() { "$DREAMVM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' 0; }
 erl_floor_cmd()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval 'io:format("~p",[ok]), halt().'; }
 
 echo "perf-throughput: measuring VM start-up floors..." >&2
@@ -190,7 +190,7 @@ TAILCHAIN_N=100000000          # jit_tailchain:run/1; 2-function mutual TAIL cyc
 CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per iteration (S7)
 CALLEXT_BIF_N=5000000          # callext_bif_loop:run/2; BIF call_ext (erlang:++/2) per iteration
 
-dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
+dream_ring()  { "$DREAMVM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
 erl_ring()    { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = ring:run($RING_N, $RING_K),
@@ -198,7 +198,7 @@ erl_ring()    { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
   halt()."; }
 
-dream_sieve() { "$DREAM_BIN" run "$FIXTURES/sieve.beam" 'sieve:run/1' "$SIEVE_N" \
+dream_sieve() { "$DREAMVM_BIN" run "$FIXTURES/sieve.beam" 'sieve:run/1' "$SIEVE_N" \
                   | tr -d '\n ' | awk -F',' '{ print NF }'; }
 erl_sieve()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
@@ -212,7 +212,7 @@ erl_sieve()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 # ~4ms floor in one call -- identical MFA, identical args, identical result on
 # both VMs. We compare the DIGIT COUNT of the result (fact(50000) has ~213k
 # digits): a compact equality check that still depends on the full computation.
-dream_fact()  { "$DREAM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' "$FACT_BIG" \
+dream_fact()  { "$DREAMVM_BIN" run "$FIXTURES/factorial.beam" 'factorial:fact/1' "$FACT_BIG" \
                   | awk '{ print length($0) }'; }   # digit-count of fact(FACT_BIG)
 erl_fact()    { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
@@ -226,7 +226,7 @@ erl_fact()    { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 # with the same arg and return the integer directly; we compare the integer
 # verbatim (no digit-count trick needed -- it is a plain small integer).
 # Isolates function-call / recursion cost without the bignum confound.
-dream_fib()   { "$DREAM_BIN" run "$FIXTURES/fib.beam" 'fib:fib/1' "$FIB_N"; }
+dream_fib()   { "$DREAMVM_BIN" run "$FIXTURES/fib.beam" 'fib:fib/1' "$FIB_N"; }
 erl_fib()     { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = fib:fib($FIB_N),
@@ -241,7 +241,7 @@ erl_fib()     { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 # kernel modules keep precedence over the flat directory's deliberately
 # colliding probes. The
 # result is the integer GENSERVER_N on both VMs; compared verbatim.
-dream_genserver() { "$DREAM_BIN" run "$FIXTURES/ping_pong_bench.beam" \
+dream_genserver() { "$DREAMVM_BIN" run "$FIXTURES/ping_pong_bench.beam" \
                       'ping_pong_bench:run/1' "$GENSERVER_N" \
                       --pz "$FIXTURES" --pz "$FIXTURES/otp"; }
 erl_genserver()   { mise exec -- erl -noshell \
@@ -256,7 +256,7 @@ erl_genserver()   { mise exec -- erl -noshell \
 # recursion (mf/mg call each other AND themselves). Exponential call volume,
 # bounded depth (~N), so mf(32) clears DREAM's ~4ms floor safely. Isolates the
 # S3d native mutual-recursion lever. Result is a plain fixnum (mf(32)=2178309).
-dream_mutual() { "$DREAM_BIN" run "$FIXTURES/rec_mutual.beam" 'rec_mutual:mf/1' "$MUTUAL_N"; }
+dream_mutual() { "$DREAMVM_BIN" run "$FIXTURES/rec_mutual.beam" 'rec_mutual:mf/1' "$MUTUAL_N"; }
 erl_mutual()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = rec_mutual:mf($MUTUAL_N),
@@ -270,7 +270,7 @@ erl_mutual()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 # over CallOnly edges, budget-checked native tail calls with burst-unwind),
 # distinct from the S3b self-tail loop. run(N)=N; a tight tail cycle with zero
 # frame growth, so a large N is stack-safe and clears the floor.
-dream_tailchain() { "$DREAM_BIN" run "$FIXTURES/jit_tailchain.beam" 'jit_tailchain:run/1' "$TAILCHAIN_N"; }
+dream_tailchain() { "$DREAMVM_BIN" run "$FIXTURES/jit_tailchain.beam" 'jit_tailchain:run/1' "$TAILCHAIN_N"; }
 erl_tailchain()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = jit_tailchain:run($TAILCHAIN_N),
@@ -285,7 +285,7 @@ erl_tailchain()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 # landed 2026-07-08; the 2026-07-10 epoch-inline profile shows jit_run_2_1 at
 # 66% with no per-iteration shim) -- this row now measures native cross-module
 # call quality plus the scheduler region re-entry seam.
-dream_callext() { "$DREAM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a:run/2' \
+dream_callext() { "$DREAMVM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a:run/2' \
                     "$CALLEXT_N" 0 --pz "$FIXTURES"; }
 erl_callext()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
@@ -301,7 +301,7 @@ erl_callext()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
 # verifies and charges the source before re-entering generated code. This row
 # measures that repeated boundary as well as the loop, not per-call BifTable
 # resolution or list copying.
-dream_callext_bif() { "$DREAM_BIN" run "$FIXTURES/callext_bif_loop.beam" \
+dream_callext_bif() { "$DREAMVM_BIN" run "$FIXTURES/callext_bif_loop.beam" \
                         'callext_bif_loop:run/2' "$CALLEXT_BIF_N" "[0]"; }
 erl_callext_bif()   { mise exec -- erl -noshell -pz "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
@@ -430,7 +430,7 @@ run_workload() {
 # ---------------------------------------------------------------------------
 echo
 echo "perf-throughput: DREAM-vs-C-BEAM wall-clock oracle"
-echo "  bin        : $DREAM_BIN (release)"
+echo "  bin        : $DREAMVM_BIN (release)"
 echo "  erl        : mise OTP $OTP_REL"
 echo "  fixtures   : $FIXTURES"
 echo "  reps       : $REPS timed (median), $WARMUP warm-up; bar = ${BAR}x (on COMPUTE)"

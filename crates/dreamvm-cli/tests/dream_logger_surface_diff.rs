@@ -451,8 +451,8 @@ fn dream_logger_surface_matches_otp() {
             .arg("escript")
             .arg(&script)
             .env("TZ", "UTC")
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );
@@ -600,8 +600,8 @@ fn dream_logger_formatter_edges_match_otp() {
             .arg("escript")
             .arg(&script)
             .env("TZ", "UTC")
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );

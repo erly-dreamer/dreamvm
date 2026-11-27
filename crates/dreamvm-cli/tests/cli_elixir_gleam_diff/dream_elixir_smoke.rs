@@ -119,8 +119,8 @@ fn dream_elixir_eval_matches_system() {
     dream_cmd
         .arg("elixir")
         .args(["-e", "IO.puts(:ok)"])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("RUST_LOG", "off");
     let dream = run_bounded(dream_cmd, Duration::from_secs(20));
 
@@ -158,8 +158,8 @@ fn dream_elixir_reads_piped_standard_input_like_system() {
     dream_cmd
         .arg("elixir")
         .args(["-e", expression])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("RUST_LOG", "off");
     let dream = run_bounded_with_stdin(dream_cmd, input, Duration::from_secs(20));
 
@@ -194,7 +194,7 @@ fn dream_erl_reads_a_piped_term_like_otp() {
     dream_cmd
         .arg("erl")
         .args(["-noshell", "-eval", expression])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = run_bounded_with_stdin(dream_cmd, input, Duration::from_secs(20));
 

@@ -215,8 +215,8 @@ fn erl_command(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path, entry:
         .arg(dir)
         .arg("-eval")
         .arg(format!("dream_hibernate_bif_probe:{entry}()."))
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

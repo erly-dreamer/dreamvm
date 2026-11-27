@@ -38,7 +38,7 @@ fn safe_decode_export_entries_match_pinned_otp() {
     let mut cmd = Command::new(dream_bin());
     cmd.arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let run = run_bounded(cmd, DREAM_BUDGET);
     let dream = format!("{}{}", run.stdout, run.stderr);

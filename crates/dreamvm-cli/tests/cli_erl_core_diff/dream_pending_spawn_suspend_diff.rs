@@ -45,9 +45,9 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path) -> Command {
         .arg("run")
         .arg(fixture)
         .arg("pending_spawn_suspend:run/0")
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

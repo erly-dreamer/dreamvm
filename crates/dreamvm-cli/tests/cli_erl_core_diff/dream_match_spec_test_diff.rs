@@ -82,7 +82,7 @@ fn match_spec_test_matches_otp() {
     let mut dream = Command::new(support::dream_bin());
     dream
         .arg("erl")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = run_probe(dream, &dir);
     assert_same(&otp, &dream);

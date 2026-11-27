@@ -243,7 +243,7 @@ fn scripted_effects_match_otp() {
         .output()
         .expect("run OTP");
     let dream = Command::new(dream_bin())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .arg("erl")
         .args(["-noshell", "+S", "1", "-pa"])

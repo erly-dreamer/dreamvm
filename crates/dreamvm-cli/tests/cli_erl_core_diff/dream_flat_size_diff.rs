@@ -111,8 +111,8 @@ fn flat_copied_sizes_obey_immediate_compound_and_monotonic_invariants() {
             .args(["+S", "1", "-noshell", "-pa"])
             .arg(&directory)
             .args(["-s", "debugger_inspection_probe", "flat_sizes"])
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", otp.root())
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         support::run_bounded(command, Duration::from_secs(30))
     };
@@ -178,8 +178,8 @@ fn flat_size_scales_monotonically_and_linearly_on_lists_tuples_and_maps() {
         };
         command
             .args(["+S", "1", "-noshell", "-eval", eval])
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", otp.root())
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         support::run_bounded(command, Duration::from_secs(30))
     };
@@ -235,8 +235,8 @@ fn flat_size_hamt_high_local_port_keys_ignore_port_table_limit() {
             .args([
                 "erl", "+S", "1", "+Q", port_limit, "-noshell", "-eval", eval,
             ])
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", otp.root())
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         support::run_bounded(command, Duration::from_secs(30))
     };

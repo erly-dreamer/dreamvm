@@ -1,13 +1,13 @@
-//! `dreamvm init`: Non-destructively initialize `dream.toml` in an existing Mix, Phoenix, Gleam,
+//! `dreamvm init`: Non-destructively initialize `dreamvm.toml` in an existing Mix, Phoenix, Gleam,
 //! rebar3, or Cargo project directory, materialize `.cargo/config.toml` SDK `[patch]` entries so
-//! `rust-analyzer` and `cargo check` work immediately, and append `/dream.local.toml` to `.gitignore`.
+//! `rust-analyzer` and `cargo check` work immediately, and append `/dreamvm.local.toml` to `.gitignore`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
 use dreamvm_host_runtime::config::unified::{
-    UnifiedConfigError, detect_project_layout, init_dream_toml_in_dir,
+    UnifiedConfigError, detect_project_layout, init_dreamvm_toml_in_dir,
 };
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -23,7 +23,7 @@ pub struct InitArgs {
     #[arg(short = 'y', long = "yes")]
     pub yes: bool,
 
-    /// Overwrite an existing `dream.toml`.
+    /// Overwrite an existing `dreamvm.toml`.
     #[arg(long)]
     pub force: bool,
 }
@@ -38,7 +38,7 @@ pub fn run(args: InitArgs) -> ExitCode {
     }
 
     let layout = detect_project_layout(&root);
-    let dream_toml_path = match init_dream_toml_in_dir(&root, args.force) {
+    let dream_toml_path = match init_dreamvm_toml_in_dir(&root, args.force) {
         Ok(path) => path,
         Err(UnifiedConfigError::AlreadyExists(path)) => {
             eprintln!(
@@ -62,7 +62,7 @@ pub fn run(args: InitArgs) -> ExitCode {
     }
 
     println!(
-        "Initialized unified `dream.toml` for `{}` (runtime = `{}`) at {}",
+        "Initialized unified `dreamvm.toml` for `{}` (runtime = `{}`) at {}",
         layout.name,
         layout.runtime.as_str(),
         dream_toml_path.display()

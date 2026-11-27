@@ -352,7 +352,7 @@ test: _guard-cargo-target
 # Builds the release
 # `dreamvm-cli` first. Like the criterion benches, this is a measurement tool,
 # not a gate -- it spawns an external OTP toolchain and takes tens of seconds.
-# Env knobs: REPS (median over N, default 7), WARMUP, BAR, DREAM_BIN, FIXTURES.
+# Env knobs: REPS (median over N, default 7), WARMUP, BAR, DREAMVM_BIN, FIXTURES.
 # See scripts/perf-throughput.sh header.
 perf-throughput: _guard-cargo-target
     bash scripts/perf-throughput.sh
@@ -438,14 +438,14 @@ prune-worktrees-dry: _guard-cargo-target
 # and takes substantially longer than the normal edit loop.
 _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dream.toml --locked --eject "$target_dir/acceptance-phoenix" --output "$target_dir/release/dreamvm-phoenix"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dreamvm.toml --locked --eject "$target_dir/acceptance-phoenix" --output "$target_dir/release/dreamvm-phoenix"
 
 # Prepare the source-backed Phoenix development runtime. Unlike the release
 # acceptance path above, this executable deliberately omits the Phoenix bundle
 # and loads the freshly compiled Mix tree from `[code].paths`.
 _acceptance-dev-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dream.toml --locked --eject "$target_dir/acceptance-phoenix-dev" --output "$target_dir/release/dreamvm-phoenix-dev"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dreamvm.toml --locked --eject "$target_dir/acceptance-phoenix-dev" --output "$target_dir/release/dreamvm-phoenix-dev"
     # Recompile the acceptance app's prod ebin so the harness never boots a
     # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
     # `mix compile` is fast when up-to-date and needs no network). Without it,
@@ -462,20 +462,20 @@ _acceptance-dev-runtime: _guard-cargo-target
 # Example:
 #   just acceptance-test phoenix_features
 acceptance-test test filter="": _acceptance-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "$test" {{ if filter != "" { "\"$filter\"" } else { "" } }} -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAMVM_ACCEPTANCE_STRICT=1 DREAMVM_ACCEPTANCE_APP_SOURCE=bundle DREAMVM_BIN="$target_dir/release/dreamvm-phoenix" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "$test" {{ if filter != "" { "\"$filter\"" } else { "" } }} -- --test-threads=1 --nocapture
 
 # Run one Phoenix test against loose Mix output for a shorter Elixir source
 # edit loop. Release acceptance uses `acceptance-test` and the embedded bundle.
 acceptance-test-dev test filter="": _acceptance-dev-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "$test" {{ if filter != "" { "\"$filter\"" } else { "" } }} -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAMVM_ACCEPTANCE_STRICT=1 DREAMVM_ACCEPTANCE_APP_SOURCE=filesystem DREAMVM_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "$test" {{ if filter != "" { "\"$filter\"" } else { "" } }} -- --test-threads=1 --nocapture
 
 acceptance: _acceptance-runtime _acceptance-dev-runtime
-    DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
+    DREAMVM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
 
 # Prove that Phoenix.CodeReloader recompiles changed Elixir through the
 # assembled application's Mix command before serving the next request.
 acceptance-phoenix-reload: _acceptance-dev-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test phoenix_code_reload -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAMVM_ACCEPTANCE_STRICT=1 DREAMVM_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test phoenix_code_reload -- --test-threads=1 --nocapture
 
 _acceptance-suite:
     #!/usr/bin/env bash
@@ -491,8 +491,8 @@ _acceptance-suite:
     # `target_dir` is resolved ONCE here instead of per line: it shells out to
     # `cargo metadata`, and fourteen lines were each paying for it.
     export target_dir="$(bash scripts/cargo-target-dir.sh)"
-    export DREAM_BUILD_SCRATCH_DIR="$target_dir/dreamvm-build-scratch"
-    sweep_step "phoenix code reload" 'DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_code_reload --no-fail-fast -- --show-output --test-threads=1'
+    export DREAMVM_BUILD_SCRATCH_DIR="$target_dir/dreamvm-build-scratch"
+    sweep_step "phoenix code reload" 'DREAMVM_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_code_reload --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "cluster" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "multi-peer remote monitor" 'cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "channels" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels --no-fail-fast -- --show-output --test-threads=1'

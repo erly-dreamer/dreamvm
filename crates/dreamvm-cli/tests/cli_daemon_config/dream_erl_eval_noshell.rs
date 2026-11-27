@@ -115,7 +115,7 @@ fn erl_noshell_s_init_stop_exits_0() {
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
-    // Pin DREAM_OTP_ROOT to the disk OTP: this test asserts -s DISPATCH
+    // Pin DREAMVM_OTP_ROOT to the disk OTP: this test asserts -s DISPATCH
     // behavior, not embedded-OTP boot speed. The embedded default boots in
     // ~12s (a separately-tracked startup-perf bug), which would trip the 10s
     // dispatch deadline below. The disk path boots in ~1s.
@@ -135,7 +135,7 @@ fn erl_noshell_s_init_stop_exits_0() {
     let mut stderr = tempfile::tempfile().expect("stderr capture");
     let mut child = Command::new(&erl_path)
         .args(["-noshell", "-s", "init", "stop"])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .stdout(Stdio::from(
             stdout.try_clone().expect("clone stdout capture"),
         ))
@@ -191,7 +191,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    // Pin DREAM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
+    // Pin DREAMVM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
     // tests -run dispatch, not embedded boot speed (~12s, tracked separately).
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
@@ -207,7 +207,7 @@ fn dream_erl_noshell_run_init_stop_exits_0() {
     let mut stderr = tempfile::tempfile().expect("stderr capture");
     let mut child = Command::new(&bin)
         .args(["erl", "--", "-noshell", "-run", "init", "stop"])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .stdout(Stdio::from(
             stdout.try_clone().expect("clone stdout capture"),
         ))
@@ -300,7 +300,7 @@ fn dream_erl_eval_init_stop_badarg_reports_init_frame() {
 
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
-    dream.args(&dream_args).env("DREAM_LOG", "warn");
+    dream.args(&dream_args).env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(30),
@@ -1054,7 +1054,7 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
-    // Pin DREAM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
+    // Pin DREAMVM_OTP_ROOT to the disk OTP (see erl_noshell_s_init_stop_exits_0):
     // tests -args_file -noshell visibility + dispatch, not embedded boot speed
     // (~12s, tracked separately) which would trip the 10s deadline.
     let Some(otp_root) = support::otp_root() else {
@@ -1081,7 +1081,7 @@ fn dream_erl_args_file_noshell_in_file_suppresses_shell_and_exits_0() {
             "init",
             "stop",
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

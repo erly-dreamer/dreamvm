@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
-//! Unified `dream.toml` schema, `[profiles.<name>]` & `[targets.<target>]` overlays,
+//! Unified `dreamvm.toml` schema, `[profiles.<name>]` & `[targets.<target>]` overlays,
 //! deterministic 8-rung precedence resolution with per-field provenance, effective JSON/table
 //! formatting (`dreamvm config {check,effective}`), and starter generation (`dreamvm init`).
 //!
 //! Rust crate dependencies live exclusively in `Cargo.toml` and `Cargo.lock`; BEAM package
 //! dependencies live in `mix.exs`, `gleam.toml`, or `rebar.config`. The `[rust]` section of
-//! `dream.toml` configures only how DREAM invokes Cargo.
+//! `dreamvm.toml` configures only how DREAM invokes Cargo.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -525,7 +525,7 @@ impl ClusterTopology {
 }
 
 // ---------------------------------------------------------------------------
-// Raw `#[serde(deny_unknown_fields)]` unified `dream.toml` tables
+// Raw `#[serde(deny_unknown_fields)]` unified `dreamvm.toml` tables
 // ---------------------------------------------------------------------------
 
 /// `[project.beam]` or `[[project.beam_projects]]` build-tool specification.
@@ -534,7 +534,7 @@ impl ClusterTopology {
 pub struct BeamBuildSpec {
     /// `"mix"`, `"gleam"`, or `"rebar3"`.
     pub kind: BeamProjectKind,
-    /// Optional project directory relative to `dream.toml` (defaults to `.`).
+    /// Optional project directory relative to `dreamvm.toml` (defaults to `.`).
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// Optional explicit manifest path when non-root.
@@ -564,7 +564,7 @@ pub struct ProjectApplicationSpec {
     pub path: PathBuf,
 }
 
-/// `[project]` section of unified `dream.toml`.
+/// `[project]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectTable {
@@ -574,6 +574,9 @@ pub struct ProjectTable {
     /// Runtime boot tier (`"none" | "minimal" | "otp" | "elixir"`).
     #[serde(default)]
     pub runtime: Option<ProjectRuntime>,
+    /// Optional default entrypoint (`"my_app:main/0"` MFA or `"mix phx.server"`).
+    #[serde(default)]
+    pub entry: Option<String>,
     /// Single BEAM build-tool integration (`{ kind = "mix" | "gleam" | "rebar3" }`).
     #[serde(default)]
     pub beam: Option<BeamBuildSpec>,
@@ -591,7 +594,7 @@ pub struct ProjectTable {
     pub code_paths: Option<Vec<PathBuf>>,
 }
 
-/// `[rust]` section of unified `dream.toml`: strictly Cargo invocation orchestration
+/// `[rust]` section of unified `dreamvm.toml`: strictly Cargo invocation orchestration
 /// (`Cargo.toml` and `Cargo.lock` own 100% of Rust crate dependencies).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -599,6 +602,9 @@ pub struct RustTable {
     /// Path to `Cargo.toml` (auto-discovered at `./Cargo.toml` or `./native/Cargo.toml` when unset).
     #[serde(default)]
     pub manifest: Option<PathBuf>,
+    /// Optional Cargo binary target name when a workspace defines multiple binaries.
+    #[serde(default)]
+    pub bin: Option<String>,
     /// Optional subset of Cargo workspace member packages to link.
     #[serde(default)]
     pub packages: Option<Vec<String>>,
@@ -622,10 +628,13 @@ pub struct RustTable {
     pub companion_modules: Option<Vec<String>>,
 }
 
-/// `[build]` section of unified `dream.toml`.
+/// `[build]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildTable {
+    /// Optional default output path for `dreamvm build` (default `"build/<project.name>"`).
+    #[serde(default)]
+    pub output: Option<PathBuf>,
     /// Codegen strategy (`"jit" | "aot" | "aot-only" | "aot-closed"`).
     #[serde(default)]
     pub codegen: Option<BuildCodegen>,
@@ -649,7 +658,54 @@ pub struct BuildTable {
     pub target: Option<String>,
 }
 
-/// `[dev]` section of unified `dream.toml`.
+/// `[toolchain]` section of unified `dreamvm.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolchainTable {
+    /// Optional filesystem OTP installation root (overridden by `DREAMVM_OTP_ROOT`).
+    #[serde(default)]
+    pub otp_root: Option<PathBuf>,
+    /// Optional filesystem Elixir installation root (overridden by `DREAMVM_ELIXIR_ROOT`).
+    #[serde(default)]
+    pub elixir_root: Option<PathBuf>,
+}
+
+/// One `[[test.sim]]` simulation scenario entry in unified `dreamvm.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestSimScenarioSpec {
+    /// BEAM module name implementing the simulation entrypoint.
+    pub module: String,
+    /// Optional entry function name (defaults to CLI default when omitted).
+    #[serde(default)]
+    pub function: Option<String>,
+    /// Optional number of seeds to run (`>= 1`).
+    #[serde(default)]
+    pub seeds: Option<u64>,
+    /// Optional simulated node count (`>= 1`).
+    #[serde(default)]
+    pub nodes: Option<usize>,
+    /// Optional schedulers per simulated node (`1..=1024`).
+    #[serde(default)]
+    pub schedulers: Option<usize>,
+    /// Optional maximum simulation turns (`>= 1`).
+    #[serde(default)]
+    pub max_turns: Option<u64>,
+    /// Optional comma-separated chaos fault classes (e.g. `"net,vfs"`).
+    #[serde(default)]
+    pub chaos: Option<String>,
+}
+
+/// `[test]` section of unified `dreamvm.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestTable {
+    /// Optional default simulation scenarios executed by `dreamvm test --sim`.
+    #[serde(default)]
+    pub sim: Option<Vec<TestSimScenarioSpec>>,
+}
+
+/// `[dev]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevTable {
@@ -670,7 +726,7 @@ pub struct DevTable {
     pub strict_reload_types: Option<bool>,
 }
 
-/// `[vm]` section of unified `dream.toml`.
+/// `[vm]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmRuntimeTable {
@@ -694,7 +750,7 @@ pub struct VmRuntimeTable {
     pub slice_reductions: Option<SlicePolicyConfig>,
 }
 
-/// `[limits]` section of unified `dream.toml`.
+/// `[limits]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsTable {
@@ -736,7 +792,7 @@ pub struct NodeTlsTable {
     pub verify: Option<String>,
 }
 
-/// `[node]` section of unified `dream.toml`.
+/// `[node]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeTable {
@@ -778,7 +834,7 @@ pub struct NodeTable {
     pub tls: Option<NodeTlsTable>,
 }
 
-/// `[logging]` section of unified `dream.toml`.
+/// `[logging]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnifiedLoggingTable {
@@ -820,7 +876,7 @@ pub struct UnifiedCrashdumpTable {
     pub timeout: Option<DurationSpec>,
 }
 
-/// `[observability]` section of unified `dream.toml`.
+/// `[observability]` section of unified `dreamvm.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservabilityTable {
@@ -869,9 +925,15 @@ pub struct ConfigOverlay {
     /// `[observability]` overrides.
     #[serde(default)]
     pub observability: ObservabilityTable,
+    /// `[toolchain]` overrides.
+    #[serde(default)]
+    pub toolchain: ToolchainTable,
+    /// `[test]` overrides.
+    #[serde(default)]
+    pub test: TestTable,
 }
 
-/// Parsed unified `dream.toml` document (`#[serde(deny_unknown_fields)]`).
+/// Parsed unified `dreamvm.toml` document (`#[serde(deny_unknown_fields)]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnifiedDreamToml {
@@ -902,6 +964,12 @@ pub struct UnifiedDreamToml {
     /// `[observability]` section.
     #[serde(default)]
     pub observability: ObservabilityTable,
+    /// `[toolchain]` section.
+    #[serde(default)]
+    pub toolchain: ToolchainTable,
+    /// `[test]` section (`[[test.sim]]`).
+    #[serde(default)]
+    pub test: TestTable,
     /// Named deployment/environment profiles (`[profiles.<name>]`).
     #[serde(default)]
     pub profiles: BTreeMap<String, ConfigOverlay>,
@@ -910,13 +978,13 @@ pub struct UnifiedDreamToml {
     pub targets: BTreeMap<String, ConfigOverlay>,
 }
 
-/// Typed errors produced while parsing, loading, initializing, or validating unified `dream.toml`.
+/// Typed errors produced while parsing, loading, initializing, or validating unified `dreamvm.toml`.
 #[derive(Debug, thiserror::Error)]
 pub enum UnifiedConfigError {
     /// Underlying TOML syntax or `deny_unknown_fields` schema error.
-    #[error("invalid dream.toml: {0}")]
+    #[error("invalid dreamvm.toml: {0}")]
     Toml(#[from] toml::de::Error),
-    /// Explicitly configured `--config` / `DREAM_CONFIG` file is missing or unreadable.
+    /// Explicitly configured `--config` / `DREAMVM_CONFIG` file is missing or unreadable.
     #[error("explicit runtime config `{path}` could not be read: {source}")]
     MissingExplicitConfig {
         /// Configured path.
@@ -932,7 +1000,7 @@ pub enum UnifiedConfigError {
         /// Underlying I/O error.
         source: io::Error,
     },
-    /// `dreamvm init` refused to overwrite an existing `dream.toml` without `--force`.
+    /// `dreamvm init` refused to overwrite an existing `dreamvm.toml` without `--force`.
     #[error("`{0}` already exists (pass `--force` to overwrite)")]
     AlreadyExists(PathBuf),
     /// `[project]` set both `beam` and `[[project.applications]]` simultaneously.
@@ -959,7 +1027,7 @@ pub enum UnifiedConfigError {
 }
 
 impl UnifiedDreamToml {
-    /// Parse and validate a unified `dream.toml` text document.
+    /// Parse and validate a unified `dreamvm.toml` text document.
     ///
     /// # Errors
     ///
@@ -984,6 +1052,8 @@ impl UnifiedDreamToml {
             node: self.node.clone(),
             logging: self.logging.clone(),
             observability: self.observability.clone(),
+            toolchain: self.toolchain.clone(),
+            test: self.test.clone(),
         }
     }
 
@@ -1063,6 +1133,101 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
             value: name.clone(),
             expected: "a non-empty project name",
         });
+    }
+    if let Some(entry) = &ov.project.entry
+        && entry.trim().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "project.entry".to_owned(),
+            value: entry.clone(),
+            expected: "a non-empty MFA or Mix task entrypoint",
+        });
+    }
+    if let Some(bin) = &ov.rust.bin
+        && bin.trim().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "rust.bin".to_owned(),
+            value: bin.clone(),
+            expected: "a non-empty Cargo binary target name",
+        });
+    }
+    if let Some(output) = &ov.build.output
+        && output.as_os_str().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "build.output".to_owned(),
+            value: String::new(),
+            expected: "a non-empty output path",
+        });
+    }
+    if let Some(otp_root) = &ov.toolchain.otp_root
+        && otp_root.as_os_str().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "toolchain.otp_root".to_owned(),
+            value: String::new(),
+            expected: "a non-empty OTP root directory path",
+        });
+    }
+    if let Some(elixir_root) = &ov.toolchain.elixir_root
+        && elixir_root.as_os_str().is_empty()
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "toolchain.elixir_root".to_owned(),
+            value: String::new(),
+            expected: "a non-empty Elixir root directory path",
+        });
+    }
+    if let Some(scenarios) = &ov.test.sim {
+        for scenario in scenarios {
+            if scenario.module.trim().is_empty() {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "test.sim.module".to_owned(),
+                    value: scenario.module.clone(),
+                    expected: "a non-empty BEAM module name",
+                });
+            }
+            if let Some(func) = &scenario.function
+                && func.trim().is_empty()
+            {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "test.sim.function".to_owned(),
+                    value: func.clone(),
+                    expected: "a non-empty function name",
+                });
+            }
+            if scenario.seeds == Some(0) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "test.sim.seeds".to_owned(),
+                    value: "0".to_owned(),
+                    expected: "at least 1 seed",
+                });
+            }
+            if scenario.nodes == Some(0) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "test.sim.nodes".to_owned(),
+                    value: "0".to_owned(),
+                    expected: "at least 1 node",
+                });
+            }
+            if let Some(scheds) = scenario.schedulers
+                && !(1..=MAX_SCHEDULER_THREADS).contains(&scheds)
+            {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "test.sim.schedulers".to_owned(),
+                    value: scheds.to_string(),
+                    expected: "1..=1024",
+                });
+            }
+            if scenario.max_turns == Some(0) {
+                return Err(UnifiedConfigError::InvalidSetting {
+                    field: "test.sim.max_turns".to_owned(),
+                    value: "0".to_owned(),
+                    expected: "at least 1 turn",
+                });
+            }
+        }
     }
     if ov.project.beam.is_some()
         && ov
@@ -1290,24 +1455,24 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
 // Subcommand defaults, target-family matching, CLI & Env rungs
 // ---------------------------------------------------------------------------
 
-/// CLI workflow context determining the default profile and `dream.local.toml` eligibility.
+/// CLI workflow context determining the default profile and `dreamvm.local.toml` eligibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubcommandKind {
-    /// `dreamvm dev`: defaults to `"dev"` profile, loads `dream.local.toml`.
+    /// `dreamvm dev`: defaults to `"dev"` profile, loads `dreamvm.local.toml`.
     #[default]
     Dev,
-    /// `dreamvm run`: defaults to `"dev"` profile, loads `dream.local.toml`.
+    /// `dreamvm run`: defaults to `"dev"` profile, loads `dreamvm.local.toml`.
     Run,
-    /// `dreamvm test`: defaults to `"test"` profile, loads `dream.local.toml`.
+    /// `dreamvm test`: defaults to `"test"` profile, loads `dreamvm.local.toml`.
     Test,
-    /// `dreamvm build`: defaults to `"prod"` profile, **never** loads `dream.local.toml`.
+    /// `dreamvm build`: defaults to `"prod"` profile, **never** loads `dreamvm.local.toml`.
     Build,
-    /// `dreamvm daemon`: defaults to `"prod"` profile, loads `dream.local.toml` unless `--locked`.
+    /// `dreamvm daemon`: defaults to `"prod"` profile, loads `dreamvm.local.toml` unless `--locked`.
     Daemon,
 }
 
 impl SubcommandKind {
-    /// Built-in profile name selected when neither `--profile` nor `DREAM_PROFILE` is set.
+    /// Built-in profile name selected when neither `--profile` nor `DREAMVM_PROFILE` is set.
     #[must_use]
     pub const fn default_profile(self) -> &'static str {
         match self {
@@ -1317,7 +1482,7 @@ impl SubcommandKind {
         }
     }
 
-    /// Whether `dream.local.toml` may participate (when `--locked` is false).
+    /// Whether `dreamvm.local.toml` may participate (when `--locked` is false).
     #[must_use]
     pub const fn allows_local_override(self) -> bool {
         !matches!(self, Self::Build)
@@ -1392,17 +1557,17 @@ pub fn target_key_specificity(key: &str, active_target: &str) -> Option<u8> {
 pub enum ConfigRung {
     /// Rung 1: CLI flags (`--schedulers`, `--log-level`, `--name`, ...).
     Cli,
-    /// Rung 2: Specific environment variable (`DREAM_LOG_LEVEL`, `DREAM_MAX_MEMORY`, ...).
+    /// Rung 2: Specific environment variable (`DREAMVM_LOG_LEVEL`, `DREAMVM_MAX_MEMORY`, ...).
     Env(&'static str),
-    /// Rung 3: External operator file (`--config <path>` or `DREAM_CONFIG=<path>`).
+    /// Rung 3: External operator file (`--config <path>` or `DREAMVM_CONFIG=<path>`).
     RuntimeFile(PathBuf),
-    /// Rung 4: Local developer override (`dream.local.toml`, skipped in `build` / `--locked`).
+    /// Rung 4: Local developer override (`dreamvm.local.toml`, skipped in `build` / `--locked`).
     LocalFile,
-    /// Rung 5: Matching `[targets.<key>]` overlay in `dream.toml`.
+    /// Rung 5: Matching `[targets.<key>]` overlay in `dreamvm.toml`.
     Target(String),
-    /// Rung 6: Active `[profiles.<name>]` overlay in `dream.toml`.
+    /// Rung 6: Active `[profiles.<name>]` overlay in `dreamvm.toml`.
     Profile(String),
-    /// Rung 7: Base tables in `dream.toml`.
+    /// Rung 7: Base tables in `dreamvm.toml`.
     BaseFile,
     /// Rung 8: Built-in VM default.
     Default,
@@ -1422,10 +1587,10 @@ impl ConfigRung {
                     format!("runtime-file:{}", p.display())
                 }
             }
-            Self::LocalFile => "local:dream.local.toml".to_owned(),
+            Self::LocalFile => "local:dreamvm.local.toml".to_owned(),
             Self::Target(t) => format!("target:{t}"),
             Self::Profile(p) => format!("profile:{p}"),
-            Self::BaseFile => "base:dream.toml".to_owned(),
+            Self::BaseFile => "base:dreamvm.toml".to_owned(),
             Self::Default => "default".to_owned(),
         }
     }
@@ -1446,7 +1611,7 @@ pub struct UnifiedCliOverrides {
     pub target: Option<String>,
     /// `--config <path>` external operator config path.
     pub config_path: Option<PathBuf>,
-    /// `--locked` reproducible mode (ignores `dream.local.toml`).
+    /// `--locked` reproducible mode (ignores `dreamvm.local.toml`).
     pub locked: bool,
     /// `--schedulers <n>`.
     pub schedulers: Option<usize>,
@@ -1493,56 +1658,66 @@ pub struct UnifiedCliOverrides {
 /// Rung 2: Recognized `DREAM_*` / `ERL_*` / `RELEASE_*` environment variables with source var names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnifiedEnvOverrides {
-    /// `DREAM_PROFILE`.
+    /// `DREAMVM_PROFILE`.
     pub profile: Option<String>,
-    /// `DREAM_TARGET`.
+    /// `DREAMVM_TARGET`.
     pub target: Option<String>,
-    /// `DREAM_CONFIG`.
+    /// `DREAMVM_CONFIG`.
     pub config_path: Option<PathBuf>,
-    /// `DREAM_SCHEDULERS`.
+    /// `DREAMVM_SCHEDULERS`.
     pub schedulers: Option<(usize, &'static str)>,
-    /// `DREAM_DIRTY_CPU_SCHEDULERS`.
+    /// `DREAMVM_DIRTY_CPU_SCHEDULERS`.
     pub dirty_cpu_schedulers: Option<(usize, &'static str)>,
-    /// `DREAM_DIRTY_IO_SCHEDULERS`.
+    /// `DREAMVM_DIRTY_IO_SCHEDULERS`.
     pub dirty_io_schedulers: Option<(usize, &'static str)>,
-    /// `DREAM_ASYNC_THREADS`.
+    /// `DREAMVM_ASYNC_THREADS`.
     pub async_threads: Option<(usize, &'static str)>,
-    /// `DREAM_MAX_MEMORY`.
+    /// `DREAMVM_MAX_MEMORY`.
     pub max_memory: Option<(ByteSize, &'static str)>,
-    /// `DREAM_MAX_PROCESSES`.
+    /// `DREAMVM_MAX_PROCESSES`.
     pub max_processes: Option<(usize, &'static str)>,
-    /// `DREAM_MAX_ATOMS`.
+    /// `DREAMVM_MAX_ATOMS`.
     pub max_atoms: Option<(usize, &'static str)>,
-    /// `DREAM_MAX_ETS_TABLES`.
+    /// `DREAMVM_MAX_ETS_TABLES`.
     pub max_ets_tables: Option<(usize, &'static str)>,
-    /// `DREAM_MAX_PORTS`.
+    /// `DREAMVM_MAX_PORTS`.
     pub max_ports: Option<(usize, &'static str)>,
-    /// `DREAM_NODE` / `RELEASE_NODE` (or disabled by `RELEASE_DISTRIBUTION=none`).
+    /// `DREAMVM_NODE` / `RELEASE_NODE` (or disabled by `RELEASE_DISTRIBUTION=none`).
     pub node_name: Option<(Option<String>, &'static str)>,
-    /// `DREAM_COOKIE` / `RELEASE_COOKIE`.
+    /// `DREAMVM_COOKIE` / `RELEASE_COOKIE`.
     pub cookie: Option<(String, &'static str)>,
-    /// `DREAM_COOKIE_MODE`.
+    /// `DREAMVM_COOKIE_MODE`.
     pub cookie_mode: Option<(CookieMode, &'static str)>,
-    /// `DREAM_EPMD_MODE`.
+    /// `DREAMVM_EPMD_MODE`.
     pub epmd_mode: Option<(UnifiedEpmdMode, &'static str)>,
-    /// `DREAM_EPMD_ADDRESS`.
+    /// `DREAMVM_EPMD_ADDRESS`.
     pub epmd: Option<(SocketAddr, &'static str)>,
     /// `ERL_DIST_PORT`.
     pub erl_dist_port: Option<(u16, &'static str)>,
-    /// `DREAM_LOG_LEVEL`.
+    /// `DREAMVM_LOG_LEVEL`.
     pub log_level: Option<(String, &'static str)>,
-    /// `DREAM_LOG_FORMAT`.
+    /// `DREAMVM_LOG_FORMAT`.
     pub log_format: Option<(String, &'static str)>,
-    /// `DREAM_LOG_FILE`.
+    /// `DREAMVM_LOG_FILE`.
     pub log_file: Option<(PathBuf, &'static str)>,
-    /// `DREAM_HEALTH_BIND`.
+    /// `DREAMVM_HEALTH_BIND`.
     pub health_bind: Option<(SocketAddr, &'static str)>,
     /// `ERL_CRASH_DUMP`.
     pub crashdump_path: Option<(PathBuf, &'static str)>,
     /// `ERL_CRASH_DUMP_SECONDS`.
     pub crashdump_timeout: Option<(DurationSpec, &'static str)>,
-    /// `DREAM_SLICE_REDUCTIONS`.
+    /// `DREAMVM_SLICE_REDUCTIONS`.
     pub slice_reductions: Option<(SlicePolicyConfig, &'static str)>,
+    /// `DREAMVM_TLS_CERT`.
+    pub tls_cert: Option<(PathBuf, &'static str)>,
+    /// `DREAMVM_TLS_KEY`.
+    pub tls_key: Option<(PathBuf, &'static str)>,
+    /// `DREAMVM_TLS_CA`.
+    pub tls_ca: Option<(PathBuf, &'static str)>,
+    /// `DREAMVM_OTP_ROOT`.
+    pub otp_root: Option<(PathBuf, &'static str)>,
+    /// `DREAMVM_ELIXIR_ROOT`.
+    pub elixir_root: Option<(PathBuf, &'static str)>,
 }
 
 impl UnifiedEnvOverrides {
@@ -1602,54 +1777,58 @@ impl UnifiedEnvOverrides {
                 Ok(Some((n, var)))
             };
 
-        let profile = text("DREAM_PROFILE")?;
-        let target = text("DREAM_TARGET")?;
-        let config_path = text("DREAM_CONFIG")?.map(PathBuf::from);
+        let profile = text("DREAMVM_PROFILE")?;
+        let target = text("DREAMVM_TARGET")?;
+        let config_path = text("DREAMVM_CONFIG")?.map(PathBuf::from);
 
         let schedulers =
-            parse_bounded_usize("DREAM_SCHEDULERS", 1, MAX_SCHEDULER_THREADS, "1..=1024")?;
+            parse_bounded_usize("DREAMVM_SCHEDULERS", 1, MAX_SCHEDULER_THREADS, "1..=1024")?;
         let dirty_cpu_schedulers = parse_bounded_usize(
-            "DREAM_DIRTY_CPU_SCHEDULERS",
+            "DREAMVM_DIRTY_CPU_SCHEDULERS",
             1,
             MAX_SCHEDULER_THREADS,
             "1..=1024",
         )?;
         let dirty_io_schedulers = parse_bounded_usize(
-            "DREAM_DIRTY_IO_SCHEDULERS",
+            "DREAMVM_DIRTY_IO_SCHEDULERS",
             1,
             MAX_SCHEDULER_THREADS,
             "1..=1024",
         )?;
-        let async_threads =
-            parse_bounded_usize("DREAM_ASYNC_THREADS", 1, MAX_SCHEDULER_THREADS, "1..=1024")?;
+        let async_threads = parse_bounded_usize(
+            "DREAMVM_ASYNC_THREADS",
+            1,
+            MAX_SCHEDULER_THREADS,
+            "1..=1024",
+        )?;
 
-        let max_memory = if let Some(raw) = text("DREAM_MAX_MEMORY")? {
+        let max_memory = if let Some(raw) = text("DREAMVM_MAX_MEMORY")? {
             let bs = ByteSize::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
-                field: "DREAM_MAX_MEMORY".to_owned(),
+                field: "DREAMVM_MAX_MEMORY".to_owned(),
                 value: raw,
                 expected: "a byte integer or human unit such as \"2GiB\"",
             })?;
-            Some((bs, "DREAM_MAX_MEMORY"))
+            Some((bs, "DREAMVM_MAX_MEMORY"))
         } else {
             None
         };
 
         let max_processes = parse_bounded_usize(
-            "DREAM_MAX_PROCESSES",
+            "DREAMVM_MAX_PROCESSES",
             MIN_PROCESS_LIMIT,
             MAX_PROCESS_LIMIT,
             "1024..=134217727",
         )?;
         let max_atoms = parse_bounded_usize(
-            "DREAM_MAX_ATOMS",
+            "DREAMVM_MAX_ATOMS",
             MIN_ATOM_LIMIT,
             MAX_ATOM_LIMIT,
             "8192..=2147483647",
         )?;
         let max_ets_tables =
-            parse_bounded_usize("DREAM_MAX_ETS_TABLES", 1, MAX_ETS_LIMIT, "1..=2147483647")?;
+            parse_bounded_usize("DREAMVM_MAX_ETS_TABLES", 1, MAX_ETS_LIMIT, "1..=2147483647")?;
         let max_ports = parse_bounded_usize(
-            "DREAM_MAX_PORTS",
+            "DREAMVM_MAX_PORTS",
             MIN_PORT_LIMIT,
             MAX_PORT_LIMIT,
             "1024..=134217727",
@@ -1664,50 +1843,80 @@ impl UnifiedEnvOverrides {
         let release_dist = text("RELEASE_DISTRIBUTION")?;
         let node_name = if release_dist.as_deref() == Some("none") {
             Some((None, "RELEASE_DISTRIBUTION"))
-        } else if let Some(n) = text("DREAM_NODE")? {
-            Some((Some(subst_from_lookup(&n)), "DREAM_NODE"))
+        } else if let Some(n) = text("DREAMVM_NODE")? {
+            Some((Some(subst_from_lookup(&n)), "DREAMVM_NODE"))
         } else {
             text("RELEASE_NODE")?.map(|n| (Some(subst_from_lookup(&n)), "RELEASE_NODE"))
         };
 
-        let cookie = if let Some(c) = text("DREAM_COOKIE")? {
-            Some((subst_from_lookup(&c), "DREAM_COOKIE"))
+        let cookie = if let Some(raw_os) = get("DREAMVM_COOKIE") {
+            let raw = raw_os
+                .into_string()
+                .map_err(|bad| UnifiedConfigError::InvalidSetting {
+                    field: "DREAMVM_COOKIE".to_owned(),
+                    value: bad.to_string_lossy().into_owned(),
+                    expected: "valid UTF-8 text",
+                })?;
+            Some((subst_from_lookup(&raw), "DREAMVM_COOKIE"))
+        } else if let Some(c) = text("RELEASE_COOKIE")? {
+            Some((subst_from_lookup(&c), "RELEASE_COOKIE"))
         } else {
-            text("RELEASE_COOKIE")?.map(|c| (subst_from_lookup(&c), "RELEASE_COOKIE"))
+            text("ERL_COOKIE")?.map(|c| (subst_from_lookup(&c), "ERL_COOKIE"))
         };
 
-        let cookie_mode = if let Some(raw) = text("DREAM_COOKIE_MODE")? {
+        let cookie_mode = if let Some(raw) = text("DREAMVM_COOKIE_MODE")? {
             let mode = CookieMode::parse_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
-                field: "DREAM_COOKIE_MODE".to_owned(),
+                field: "DREAMVM_COOKIE_MODE".to_owned(),
                 value: raw,
                 expected: "auto_mint, warn_if_missing, or fail_if_missing",
             })?;
-            Some((mode, "DREAM_COOKIE_MODE"))
+            Some((mode, "DREAMVM_COOKIE_MODE"))
         } else {
             None
         };
 
-        let epmd_mode = if let Some(raw) = text("DREAM_EPMD_MODE")? {
+        let epmd_mode = if let Some(raw) = text("DREAMVM_EPMD_MODE")? {
             let mode =
                 UnifiedEpmdMode::parse_mode(&raw).ok_or(UnifiedConfigError::InvalidSetting {
-                    field: "DREAM_EPMD_MODE".to_owned(),
+                    field: "DREAMVM_EPMD_MODE".to_owned(),
                     value: raw,
                     expected: "auto, embedded, external, private, or none",
                 })?;
-            Some((mode, "DREAM_EPMD_MODE"))
+            Some((mode, "DREAMVM_EPMD_MODE"))
         } else {
             None
         };
 
-        let epmd = if let Some(raw) = text("DREAM_EPMD_ADDRESS")? {
+        let epmd = if let Some(raw) = text("DREAMVM_EPMD_ADDRESS")? {
             let addr =
                 raw.parse::<SocketAddr>()
                     .map_err(|_| UnifiedConfigError::InvalidSetting {
-                        field: "DREAM_EPMD_ADDRESS".to_owned(),
+                        field: "DREAMVM_EPMD_ADDRESS".to_owned(),
                         value: raw,
                         expected: "a host:port socket address",
                     })?;
-            Some((addr, "DREAM_EPMD_ADDRESS"))
+            Some((addr, "DREAMVM_EPMD_ADDRESS"))
+        } else if let Some(raw_port) = text("DREAMVM_EPMD_PORT")? {
+            let port = raw_port.parse::<u16>().ok().filter(|&p| p > 0).ok_or(
+                UnifiedConfigError::InvalidSetting {
+                    field: "DREAMVM_EPMD_PORT".to_owned(),
+                    value: raw_port,
+                    expected: "a TCP port in 1..=65535",
+                },
+            )?;
+            let host = text("ERL_EPMD_ADDRESS")?;
+            let ip: IpAddr =
+                match host.as_deref() {
+                    Some(raw_host) => raw_host.parse::<IpAddr>().map_err(|_| {
+                        UnifiedConfigError::InvalidSetting {
+                            field: "ERL_EPMD_ADDRESS".to_owned(),
+                            value: raw_host.to_owned(),
+                            expected: "an IPv4 or IPv6 address",
+                        }
+                    })?,
+                    None => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                };
+            Some((SocketAddr::new(ip, port), "DREAMVM_EPMD_PORT"))
         } else {
             None
         };
@@ -1725,43 +1934,43 @@ impl UnifiedEnvOverrides {
             None
         };
 
-        let log_level = if let Some(raw) = text("DREAM_LOG_LEVEL")? {
+        let log_level = if let Some(raw) = text("DREAMVM_LOG_LEVEL")? {
             if !VALID_LOG_LEVELS.contains(&raw.as_str()) {
                 return Err(UnifiedConfigError::InvalidSetting {
-                    field: "DREAM_LOG_LEVEL".to_owned(),
+                    field: "DREAMVM_LOG_LEVEL".to_owned(),
                     value: raw,
                     expected: "an OTP log level (emergency..debug, all, or none)",
                 });
             }
-            Some((raw, "DREAM_LOG_LEVEL"))
+            Some((raw, "DREAMVM_LOG_LEVEL"))
         } else {
             None
         };
 
-        let log_format = if let Some(raw) = text("DREAM_LOG_FORMAT")? {
+        let log_format = if let Some(raw) = text("DREAMVM_LOG_FORMAT")? {
             if !matches!(raw.as_str(), "text" | "json") {
                 return Err(UnifiedConfigError::InvalidSetting {
-                    field: "DREAM_LOG_FORMAT".to_owned(),
+                    field: "DREAMVM_LOG_FORMAT".to_owned(),
                     value: raw,
                     expected: "\"text\" or \"json\"",
                 });
             }
-            Some((raw, "DREAM_LOG_FORMAT"))
+            Some((raw, "DREAMVM_LOG_FORMAT"))
         } else {
             None
         };
 
-        let log_file = text("DREAM_LOG_FILE")?.map(|p| (PathBuf::from(p), "DREAM_LOG_FILE"));
+        let log_file = text("DREAMVM_LOG_FILE")?.map(|p| (PathBuf::from(p), "DREAMVM_LOG_FILE"));
 
-        let health_bind = if let Some(raw) = text("DREAM_HEALTH_BIND")? {
+        let health_bind = if let Some(raw) = text("DREAMVM_HEALTH_BIND")? {
             let addr =
                 raw.parse::<SocketAddr>()
                     .map_err(|_| UnifiedConfigError::InvalidSetting {
-                        field: "DREAM_HEALTH_BIND".to_owned(),
+                        field: "DREAMVM_HEALTH_BIND".to_owned(),
                         value: raw,
                         expected: "a host:port socket address",
                     })?;
-            Some((addr, "DREAM_HEALTH_BIND"))
+            Some((addr, "DREAMVM_HEALTH_BIND"))
         } else {
             None
         };
@@ -1782,17 +1991,24 @@ impl UnifiedEnvOverrides {
         } else {
             None
         };
-        let slice_reductions = if let Some(raw) = text("DREAM_SLICE_REDUCTIONS")? {
+        let slice_reductions = if let Some(raw) = text("DREAMVM_SLICE_REDUCTIONS")? {
             let policy =
                 SlicePolicyConfig::parse(&raw).map_err(|_| UnifiedConfigError::InvalidSetting {
-                    field: "DREAM_SLICE_REDUCTIONS".to_owned(),
+                    field: "DREAMVM_SLICE_REDUCTIONS".to_owned(),
                     value: raw,
                     expected: "an integer >= 1 or \"cooperative\"",
                 })?;
-            Some((policy, "DREAM_SLICE_REDUCTIONS"))
+            Some((policy, "DREAMVM_SLICE_REDUCTIONS"))
         } else {
             None
         };
+
+        let tls_cert = text("DREAMVM_TLS_CERT")?.map(|p| (PathBuf::from(p), "DREAMVM_TLS_CERT"));
+        let tls_key = text("DREAMVM_TLS_KEY")?.map(|p| (PathBuf::from(p), "DREAMVM_TLS_KEY"));
+        let tls_ca = text("DREAMVM_TLS_CA")?.map(|p| (PathBuf::from(p), "DREAMVM_TLS_CA"));
+        let otp_root = text("DREAMVM_OTP_ROOT")?.map(|p| (PathBuf::from(p), "DREAMVM_OTP_ROOT"));
+        let elixir_root =
+            text("DREAMVM_ELIXIR_ROOT")?.map(|p| (PathBuf::from(p), "DREAMVM_ELIXIR_ROOT"));
 
         Ok(Self {
             profile,
@@ -1820,6 +2036,11 @@ impl UnifiedEnvOverrides {
             crashdump_path,
             crashdump_timeout,
             slice_reductions,
+            tls_cert,
+            tls_key,
+            tls_ca,
+            otp_root,
+            elixir_root,
         })
     }
 }
@@ -1836,6 +2057,8 @@ pub struct EffectiveDreamConfig {
     pub project_name: Option<String>,
     /// Runtime boot tier (`"none" | "minimal" | "otp" | "elixir"`).
     pub runtime: ProjectRuntime,
+    /// Optional default entrypoint (`"my_app:main/0"` or `"mix phx.server"`).
+    pub project_entry: Option<String>,
     /// BEAM build-tool spec (`mix` / `gleam` / `rebar3`).
     pub beam: Option<BeamBuildSpec>,
     /// Ordered BEAM build-tool producers (`[[project.beam_projects]]` or `[project.beam]`).
@@ -1850,6 +2073,8 @@ pub struct EffectiveDreamConfig {
     // [rust]
     /// Cargo manifest path (`None` = auto-discover).
     pub rust_manifest: Option<PathBuf>,
+    /// Optional Cargo binary target name when a workspace defines multiple binaries.
+    pub rust_bin: Option<String>,
     /// Cargo package filter (`empty` = all SDK/Rustler workspace members).
     pub rust_packages: Vec<String>,
     /// Cargo `--features` list.
@@ -1866,6 +2091,8 @@ pub struct EffectiveDreamConfig {
     pub rust_companion_modules: Vec<String>,
 
     // [build]
+    /// Optional default output path for `dreamvm build`.
+    pub build_output: Option<PathBuf>,
     /// Codegen mode (`jit` / `aot` / `aot-only` / `aot-closed`).
     pub codegen: BuildCodegen,
     /// Emit `.rodata` prevalidated boot snapshot.
@@ -1972,6 +2199,16 @@ pub struct EffectiveDreamConfig {
     pub shadow_stack_on_crash: bool,
     /// Crashdump configuration.
     pub crashdump: CrashdumpConfig,
+
+    // [toolchain]
+    /// Optional filesystem OTP installation root.
+    pub toolchain_otp_root: Option<PathBuf>,
+    /// Optional filesystem Elixir installation root.
+    pub toolchain_elixir_root: Option<PathBuf>,
+
+    // [test]
+    /// Optional default simulation scenarios (`[[test.sim]]`).
+    pub test_sim: Vec<TestSimScenarioSpec>,
 }
 
 /// JSON value representation for deterministic `dreamvm config effective --json` output.
@@ -2051,9 +2288,9 @@ pub struct EffectiveSettingEntry {
 /// Result of resolving all 8 configuration rungs (`dreamvm config effective`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDreamConfig {
-    /// Active profile name (`--profile` > `DREAM_PROFILE` > subcommand default).
+    /// Active profile name (`--profile` > `DREAMVM_PROFILE` > subcommand default).
     pub active_profile: String,
-    /// Active target triple (`--target` > `DREAM_TARGET` > `build.target` > host target).
+    /// Active target triple (`--target` > `DREAMVM_TARGET` > `build.target` > host target).
     pub active_target: String,
     /// Concrete effective configuration.
     pub effective: EffectiveDreamConfig,
@@ -2220,13 +2457,13 @@ pub struct UnifiedResolveInputs {
     pub cli: UnifiedCliOverrides,
     /// Rung 2: Environment variables.
     pub env: UnifiedEnvOverrides,
-    /// Rung 3: Optional external operator runtime config (`--config` / `DREAM_CONFIG`).
+    /// Rung 3: Optional external operator runtime config (`--config` / `DREAMVM_CONFIG`).
     pub runtime_file: Option<(PathBuf, UnifiedDreamToml)>,
-    /// Rung 4: Optional local developer override (`dream.local.toml`).
+    /// Rung 4: Optional local developer override (`dreamvm.local.toml`).
     pub local_file: Option<UnifiedDreamToml>,
-    /// Rungs 5–7: Base `dream.toml` (with its `[profiles.*]` and `[targets.*]` sections).
+    /// Rungs 5–7: Base `dreamvm.toml` (with its `[profiles.*]` and `[targets.*]` sections).
     pub base_file: Option<UnifiedDreamToml>,
-    /// Host target triple fallback when no `--target` / `DREAM_TARGET` / `build.target` is set.
+    /// Host target triple fallback when no `--target` / `DREAMVM_TARGET` / `build.target` is set.
     pub host_target: Option<String>,
 }
 
@@ -2347,10 +2584,10 @@ pub fn resolve_unified(
 
     // Build ordered file layers from highest precedence (Rung 3) down to lowest (Rung 7):
     // 3. External runtime file: matching [targets] > active [profiles] > base tables
-    // 4. dream.local.toml (when allowed): matching [targets] > active [profiles] > base tables
-    // 5. Base dream.toml matching [targets.<target>]
-    // 6. Base dream.toml active [profiles.<profile>]
-    // 7. Base dream.toml base tables
+    // 4. dreamvm.local.toml (when allowed): matching [targets] > active [profiles] > base tables
+    // 5. Base dreamvm.toml matching [targets.<target>]
+    // 6. Base dreamvm.toml active [profiles.<profile>]
+    // 7. Base dreamvm.toml base tables
     let mut layers: Vec<ScopedLayer<'_>> = Vec::new();
 
     if let Some((rt_path, rt_doc)) = &inputs.runtime_file {
@@ -2442,6 +2679,13 @@ pub fn resolve_unified(
         |o| o.project.runtime,
         ProjectRuntime::Otp,
     );
+    let (project_entry, r_proj_entry) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.project.entry.clone().map(Some),
+        None,
+    );
     let (beam, r_beam) = pick_layered(
         None,
         None,
@@ -2491,6 +2735,8 @@ pub fn resolve_unified(
         |o| o.rust.manifest.clone().map(Some),
         None,
     );
+    let (rust_bin, r_rust_bin) =
+        pick_layered(None, None, &layers, |o| o.rust.bin.clone().map(Some), None);
     let (rust_packages, r_rust_packages) =
         pick_layered(None, None, &layers, |o| o.rust.packages.clone(), Vec::new());
     let (rust_features, r_rust_features) =
@@ -2527,6 +2773,13 @@ pub fn resolve_unified(
     );
 
     // -- [build] --
+    let (build_output, r_build_output) = pick_layered(
+        None,
+        None,
+        &layers,
+        |o| o.build.output.clone().map(Some),
+        None,
+    );
     let (codegen, r_codegen) = pick_layered(
         cli.codegen,
         None,
@@ -2782,21 +3035,21 @@ pub fn resolve_unified(
 
     let (tls_cert, _) = pick_layered(
         None,
-        None,
+        env.tls_cert.clone().map(|(p, v)| (Some(p), v)),
         &layers,
         |o| o.node.tls.as_ref().and_then(|t| t.cert.clone()).map(Some),
         None,
     );
     let (tls_key, _) = pick_layered(
         None,
-        None,
+        env.tls_key.clone().map(|(p, v)| (Some(p), v)),
         &layers,
         |o| o.node.tls.as_ref().and_then(|t| t.key.clone()).map(Some),
         None,
     );
     let (tls_ca, _) = pick_layered(
         None,
-        None,
+        env.tls_ca.clone().map(|(p, v)| (Some(p), v)),
         &layers,
         |o| o.node.tls.as_ref().and_then(|t| t.ca.clone()).map(Some),
         None,
@@ -2965,15 +3218,36 @@ pub fn resolve_unified(
     let dump_seconds = cd_timeout.map(|d| d.as_millis() / 1_000);
     let effective_cd_enabled = cd_enabled && dump_seconds != Some(0);
 
+    // -- [toolchain] --
+    let (toolchain_otp_root, r_toolchain_otp) = pick_layered(
+        None,
+        env.otp_root.clone().map(|(p, v)| (Some(p), v)),
+        &layers,
+        |o| o.toolchain.otp_root.clone().map(Some),
+        None,
+    );
+    let (toolchain_elixir_root, r_toolchain_elixir) = pick_layered(
+        None,
+        env.elixir_root.clone().map(|(p, v)| (Some(p), v)),
+        &layers,
+        |o| o.toolchain.elixir_root.clone().map(Some),
+        None,
+    );
+
+    // -- [test] --
+    let (test_sim, _) = pick_layered(None, None, &layers, |o| o.test.sim.clone(), Vec::new());
+
     let effective = EffectiveDreamConfig {
         project_name: project_name.clone(),
         runtime,
+        project_entry: project_entry.clone(),
         beam: beam.clone(),
         beam_projects,
         applications,
         start_apps: start_apps.clone(),
         code_paths: code_paths.clone(),
         rust_manifest: rust_manifest.clone(),
+        rust_bin: rust_bin.clone(),
         rust_packages: rust_packages.clone(),
         rust_features: rust_features.clone(),
         rust_default_features,
@@ -2981,6 +3255,7 @@ pub fn resolve_unified(
         rust_build_tool,
         rust_rustflags: rust_rustflags.clone(),
         rust_companion_modules: rust_companion_modules.clone(),
+        build_output: build_output.clone(),
         codegen,
         snapshot,
         shake,
@@ -3033,6 +3308,9 @@ pub fn resolve_unified(
             dump_seconds,
             format: cd_format,
         },
+        toolchain_otp_root: toolchain_otp_root.clone(),
+        toolchain_elixir_root: toolchain_elixir_root.clone(),
+        test_sim,
     };
 
     let opt_str_entry =
@@ -3071,6 +3349,7 @@ pub fn resolve_unified(
     let entries = vec![
         opt_str_entry("project.name", project_name, r_proj_name),
         str_entry("project.runtime", runtime.as_str(), r_runtime),
+        opt_str_entry("project.entry", project_entry, r_proj_entry),
         opt_str_entry(
             "project.beam.kind",
             beam.map(|b| b.kind.as_str().to_owned()),
@@ -3087,6 +3366,7 @@ pub fn resolve_unified(
             rust_manifest.map(|p| p.display().to_string()),
             r_rust_manifest,
         ),
+        opt_str_entry("rust.bin", rust_bin, r_rust_bin),
         list_entry("rust.packages", rust_packages, r_rust_packages),
         list_entry("rust.features", rust_features, r_rust_features),
         bool_entry(
@@ -3101,6 +3381,11 @@ pub fn resolve_unified(
             "rust.companion_modules",
             rust_companion_modules,
             r_companions,
+        ),
+        opt_str_entry(
+            "build.output",
+            build_output.map(|p| p.display().to_string()),
+            r_build_output,
         ),
         str_entry("build.codegen", codegen.as_str(), r_codegen),
         bool_entry("build.snapshot", snapshot, r_snapshot),
@@ -3266,6 +3551,16 @@ pub fn resolve_unified(
             cd_timeout.map(|d| d.to_string()),
             r_cd_timeout,
         ),
+        opt_str_entry(
+            "toolchain.otp_root",
+            toolchain_otp_root.map(|p| p.display().to_string()),
+            r_toolchain_otp,
+        ),
+        opt_str_entry(
+            "toolchain.elixir_root",
+            toolchain_elixir_root.map(|p| p.display().to_string()),
+            r_toolchain_elixir,
+        ),
     ];
 
     Ok(ResolvedDreamConfig {
@@ -3276,7 +3571,64 @@ pub fn resolve_unified(
     })
 }
 
-/// Load `dream.toml`, optional `dream.local.toml`, and optional `--config` / `DREAM_CONFIG` from
+/// Discovered `dreamvm.toml` project root from an upward directory walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRoot {
+    /// Directory containing `dreamvm.toml`.
+    pub root_dir: PathBuf,
+    /// Full path to `<root_dir>/dreamvm.toml`.
+    pub manifest_path: PathBuf,
+}
+
+/// Walk upward from `start_dir` looking strictly for `dreamvm.toml`, stopping
+/// after checking the first directory containing `.git` (or the filesystem root).
+///
+/// Only `dreamvm.toml` is checked; other filenames are ignored.
+///
+/// # Errors
+///
+/// Returns [`UnifiedConfigError::Io`] if `start_dir` is relative and the current
+/// working directory cannot be read.
+pub fn discover_project_root(start_dir: &Path) -> Result<Option<ProjectRoot>, UnifiedConfigError> {
+    let abs_start = if start_dir.is_absolute() {
+        start_dir.to_path_buf()
+    } else {
+        let cwd = std::env::current_dir().map_err(|source| UnifiedConfigError::Io {
+            path: start_dir.to_path_buf(),
+            source,
+        })?;
+        cwd.join(start_dir)
+    };
+    let mut current = if abs_start.is_file() {
+        abs_start
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(abs_start)
+    } else {
+        abs_start
+    };
+    loop {
+        let manifest_path = current.join("dreamvm.toml");
+        if manifest_path.is_file() {
+            return Ok(Some(ProjectRoot {
+                root_dir: current,
+                manifest_path,
+            }));
+        }
+        if current.join(".git").exists() {
+            return Ok(None);
+        }
+        let Some(parent) = current.parent() else {
+            return Ok(None);
+        };
+        if parent == current {
+            return Ok(None);
+        }
+        current = parent.to_path_buf();
+    }
+}
+
+/// Load `dreamvm.toml`, optional `dreamvm.local.toml`, and optional `--config` / `DREAMVM_CONFIG` from
 /// `project_dir`, failing loudly if an explicit runtime config is missing, then resolve all 8 rungs.
 ///
 /// # Errors
@@ -3289,7 +3641,7 @@ pub fn load_and_resolve_unified(
     cli: &UnifiedCliOverrides,
     env: &UnifiedEnvOverrides,
 ) -> Result<ResolvedDreamConfig, UnifiedConfigError> {
-    let base_path = project_dir.join("dream.toml");
+    let base_path = project_dir.join("dreamvm.toml");
     let base_file = if base_path.exists() {
         let raw = std::fs::read_to_string(&base_path).map_err(|source| UnifiedConfigError::Io {
             path: base_path,
@@ -3301,7 +3653,7 @@ pub fn load_and_resolve_unified(
     };
 
     let local_file = if subcommand.allows_local_override() && !cli.locked {
-        let local_path = project_dir.join("dream.local.toml");
+        let local_path = project_dir.join("dreamvm.local.toml");
         if local_path.exists() {
             let raw =
                 std::fs::read_to_string(&local_path).map_err(|source| UnifiedConfigError::Io {
@@ -3341,7 +3693,7 @@ pub fn load_and_resolve_unified(
 }
 
 // ---------------------------------------------------------------------------
-// `dreamvm init` Project Auto-Detection & Starter `dream.toml` Generator
+// `dreamvm init` Project Auto-Detection & Starter `dreamvm.toml` Generator
 // ---------------------------------------------------------------------------
 
 /// Discovered project layout in an existing directory for `dreamvm init`.
@@ -3454,13 +3806,13 @@ pub fn detect_project_layout(project_root: &Path) -> DetectedProjectLayout {
     }
 }
 
-/// Render a clean, self-documenting unified `dream.toml` starter for `layout`.
+/// Render a clean, self-documenting unified `dreamvm.toml` starter for `layout`.
 #[must_use]
 pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# dream.toml — Project orchestration, dev workflow, profiles, and VM runtime configuration."
+        "# dreamvm.toml - Project orchestration, dev workflow, profiles, and VM runtime configuration."
     );
     let _ = writeln!(
         out,
@@ -3523,25 +3875,26 @@ pub fn render_starter_dream_toml(layout: &DetectedProjectLayout) -> String {
     out
 }
 
-/// Auto-detect manifests in `project_root` and render a starter `dream.toml`.
+/// Auto-detect manifests in `project_root` and render a starter `dreamvm.toml`.
 #[must_use]
 pub fn generate_starter_dream_toml(project_root: &Path) -> String {
     let layout = detect_project_layout(project_root);
     render_starter_dream_toml(&layout)
 }
 
-/// Non-destructively initialize `dream.toml` in `project_root` (refusing to overwrite an existing
-/// `dream.toml` unless `force == true`) and ensure `/dream.local.toml` is listed in `.gitignore`.
+/// Non-destructively initialize `dreamvm.toml` in `project_root` (refusing to overwrite an existing
+/// `dreamvm.toml` unless `force == true`) and ensure `/dreamvm.local.toml`, `/.dreamvm/`, and
+/// `/build/` are listed in `.gitignore`.
 ///
 /// # Errors
 ///
-/// Returns [`UnifiedConfigError::AlreadyExists`] if `dream.toml` already exists and `force` is
+/// Returns [`UnifiedConfigError::AlreadyExists`] if `dreamvm.toml` already exists and `force` is
 /// `false`, or [`UnifiedConfigError::Io`] on filesystem errors.
-pub fn init_dream_toml_in_dir(
+pub fn init_dreamvm_toml_in_dir(
     project_root: &Path,
     force: bool,
 ) -> Result<PathBuf, UnifiedConfigError> {
-    let target_path = project_root.join("dream.toml");
+    let target_path = project_root.join("dreamvm.toml");
     if target_path.exists() && !force {
         return Err(UnifiedConfigError::AlreadyExists(target_path));
     }
@@ -3561,15 +3914,26 @@ pub fn init_dream_toml_in_dir(
     } else {
         String::new()
     };
-    let already_ignored = existing
-        .lines()
-        .any(|line| matches!(line.trim(), "/dream.local.toml" | "dream.local.toml"));
-    if !already_ignored {
-        let mut updated = existing;
-        if !updated.is_empty() && !updated.ends_with('\n') {
+    let mut updated = existing;
+    let mut changed = false;
+    for (canonical, alt) in [
+        ("/dreamvm.local.toml", "dreamvm.local.toml"),
+        ("/.dreamvm/", ".dreamvm/"),
+        ("/build/", "build/"),
+    ] {
+        let already_ignored = updated
+            .lines()
+            .any(|line| matches!(line.trim(), trimmed if trimmed == canonical || trimmed == alt));
+        if !already_ignored {
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(canonical);
             updated.push('\n');
+            changed = true;
         }
-        updated.push_str("/dream.local.toml\n");
+    }
+    if changed {
         std::fs::write(&gitignore_path, updated).map_err(|source| UnifiedConfigError::Io {
             path: gitignore_path,
             source,
@@ -3687,7 +4051,7 @@ mod tests {
         let runtime = UnifiedDreamToml::parse(runtime_toml).unwrap();
 
         let env = UnifiedEnvOverrides::from_lookup(|k| match k {
-            "DREAM_MAX_MEMORY" => Some(OsString::from("2GiB")),
+            "DREAMVM_MAX_MEMORY" => Some(OsString::from("2GiB")),
             _ => None,
         })
         .unwrap();
@@ -3718,14 +4082,14 @@ mod tests {
             Some(&ConfigRung::Cli)
         );
 
-        // Rung 2: Env (`DREAM_MAX_MEMORY`)
+        // Rung 2: Env (`DREAMVM_MAX_MEMORY`)
         assert_eq!(
             resolved.effective.max_memory,
             Some(ByteSize(2 * 1024 * 1024 * 1024))
         );
         assert_eq!(
             resolved.provenance_of("limits.max_memory"),
-            Some(&ConfigRung::Env("DREAM_MAX_MEMORY"))
+            Some(&ConfigRung::Env("DREAMVM_MAX_MEMORY"))
         );
 
         // Rung 3: RuntimeFile (`/etc/dream/runtime.toml`)
@@ -3737,7 +4101,7 @@ mod tests {
             )))
         );
 
-        // Rung 4: LocalFile (`dream.local.toml`)
+        // Rung 4: LocalFile (`dreamvm.local.toml`)
         assert_eq!(resolved.effective.async_threads, 6);
         assert_eq!(
             resolved.provenance_of("vm.async_threads"),
@@ -3768,7 +4132,7 @@ mod tests {
             Some(&ConfigRung::Profile("prod".to_owned()))
         );
 
-        // Rung 7: Base (`dream.toml`)
+        // Rung 7: Base (`dreamvm.toml`)
         assert_eq!(resolved.effective.dirty_io_schedulers, 12);
         assert_eq!(
             resolved.provenance_of("vm.dirty_io_schedulers"),
@@ -3784,14 +4148,14 @@ mod tests {
 
         // Verify table, JSON, and `to_vm_config` bridge!
         let table = resolved.format_table();
-        assert!(table.contains("env:DREAM_MAX_MEMORY"));
+        assert!(table.contains("env:DREAMVM_MAX_MEMORY"));
         assert!(table.contains("target:ios"));
         assert!(table.contains("profile:prod"));
 
         let json = resolved.format_json();
         assert!(json.contains("\"profile\": \"prod\""));
         assert!(json.contains(
-            "\"limits.max_memory\": { \"value\": 2147483648, \"source\": \"env:DREAM_MAX_MEMORY\" }"
+            "\"limits.max_memory\": { \"value\": 2147483648, \"source\": \"env:DREAMVM_MAX_MEMORY\" }"
         ));
 
         let vm_cfg = resolved.to_vm_config(&VmFlags::default());
@@ -3801,16 +4165,16 @@ mod tests {
     }
 
     #[test]
-    fn build_and_locked_modes_ignore_dream_local_toml_and_missing_dream_config_fails_loudly() {
+    fn build_and_locked_modes_ignore_dreamvm_local_toml_and_missing_dreamvm_config_fails_loudly() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("dream.toml"), "[vm]\nasync_threads = 4\n").unwrap();
+        std::fs::write(tmp.path().join("dreamvm.toml"), "[vm]\nasync_threads = 4\n").unwrap();
         std::fs::write(
-            tmp.path().join("dream.local.toml"),
+            tmp.path().join("dreamvm.local.toml"),
             "[vm]\nasync_threads = 12\n",
         )
         .unwrap();
 
-        // `dev` loads `dream.local.toml`:
+        // `dev` loads `dreamvm.local.toml`:
         let dev = load_and_resolve_unified(
             tmp.path(),
             SubcommandKind::Dev,
@@ -3823,8 +4187,12 @@ mod tests {
             dev.provenance_of("vm.async_threads"),
             Some(&ConfigRung::LocalFile)
         );
+        assert_eq!(
+            dev.provenance_of("vm.async_threads").unwrap().label(),
+            "local:dreamvm.local.toml"
+        );
 
-        // `build` ignores `dream.local.toml`:
+        // `build` ignores `dreamvm.local.toml`:
         let build = load_and_resolve_unified(
             tmp.path(),
             SubcommandKind::Build,
@@ -3837,8 +4205,12 @@ mod tests {
             build.provenance_of("vm.async_threads"),
             Some(&ConfigRung::BaseFile)
         );
+        assert_eq!(
+            build.provenance_of("vm.async_threads").unwrap().label(),
+            "base:dreamvm.toml"
+        );
 
-        // Explicit missing `DREAM_CONFIG` fails loudly instead of silently falling back:
+        // Explicit missing `DREAMVM_CONFIG` fails loudly instead of silently falling back:
         let missing_env = UnifiedEnvOverrides {
             config_path: Some(tmp.path().join("does_not_exist.toml")),
             ..Default::default()
@@ -3871,12 +4243,12 @@ mod tests {
         )
         .unwrap();
 
-        let created = init_dream_toml_in_dir(mix_dir.path(), false).unwrap();
-        assert_eq!(created, mix_dir.path().join("dream.toml"));
+        let created = init_dreamvm_toml_in_dir(mix_dir.path(), false).unwrap();
+        assert_eq!(created, mix_dir.path().join("dreamvm.toml"));
 
         // Second `init` without `force` refuses to overwrite!
         assert!(matches!(
-            init_dream_toml_in_dir(mix_dir.path(), false),
+            init_dreamvm_toml_in_dir(mix_dir.path(), false),
             Err(UnifiedConfigError::AlreadyExists(_))
         ));
 
@@ -3894,25 +4266,158 @@ mod tests {
         );
 
         let gitignore = std::fs::read_to_string(mix_dir.path().join(".gitignore")).unwrap();
-        assert!(gitignore.contains("/dream.local.toml"));
+        assert!(gitignore.contains("/dreamvm.local.toml"));
+        assert!(gitignore.contains("/.dreamvm/"));
+        assert!(gitignore.contains("/build/"));
+    }
+
+    #[test]
+    fn discover_project_root_walks_up_strictly_for_dreamvm_toml_and_stops_at_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let repo = outer.join("repo");
+        let nested = repo.join("apps").join("worker");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(outer.join("dreamvm.toml"), "[project]\nname = \"outer\"\n").unwrap();
+        // `.git` at `repo` blocks inheriting `outer/dreamvm.toml`.
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        // A legacy `dream.toml` inside `repo` is ignored completely.
+        std::fs::write(repo.join("dream.toml"), "[project]\nname = \"legacy\"\n").unwrap();
+
+        assert_eq!(discover_project_root(&nested).unwrap(), None);
+
+        // Placing `dreamvm.toml` inside `repo` is discovered from `nested`.
+        let manifest = repo.join("dreamvm.toml");
+        std::fs::write(&manifest, "[project]\nname = \"repo\"\n").unwrap();
+        let found = discover_project_root(&nested).unwrap().unwrap();
+        assert_eq!(found.root_dir, repo);
+        assert_eq!(found.manifest_path, manifest);
+    }
+
+    #[test]
+    fn new_schema_fields_and_env_overrides_resolve_cleanly() {
+        let doc = UnifiedDreamToml::parse(
+            r#"
+            [project]
+            name = "orders"
+            runtime = "elixir"
+            entry = "Elixir.Orders:main/0"
+
+            [rust]
+            bin = "orders-server"
+
+            [build]
+            output = "build/orders-bin"
+
+            [toolchain]
+            otp_root = "/opt/otp"
+            elixir_root = "/opt/elixir"
+
+            [[test.sim]]
+            module = "orders_sim"
+            function = "sim_entry"
+            seeds = 50
+            nodes = 3
+            schedulers = 2
+            max_turns = 10000
+            chaos = "net,vfs"
+            "#,
+        )
+        .unwrap();
+
+        let env = UnifiedEnvOverrides::from_lookup(|k| match k {
+            "DREAMVM_COOKIE" => Some(OsString::from("")),
+            "RELEASE_COOKIE" => Some(OsString::from("ignored-release-cookie")),
+            "DREAMVM_EPMD_PORT" => Some(OsString::from("14369")),
+            "DREAMVM_TLS_CERT" => Some(OsString::from("/etc/tls/cert.pem")),
+            "DREAMVM_TLS_KEY" => Some(OsString::from("/etc/tls/key.pem")),
+            "DREAMVM_TLS_CA" => Some(OsString::from("/etc/tls/ca.pem")),
+            "DREAMVM_OTP_ROOT" => Some(OsString::from("/env/otp")),
+            _ => None,
+        })
+        .unwrap();
+
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(doc),
+            env,
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(
+            resolved.effective.project_entry.as_deref(),
+            Some("Elixir.Orders:main/0")
+        );
+        assert_eq!(
+            resolved.effective.rust_bin.as_deref(),
+            Some("orders-server")
+        );
+        assert_eq!(
+            resolved.effective.build_output.as_deref(),
+            Some(Path::new("build/orders-bin"))
+        );
+        assert_eq!(
+            resolved.effective.toolchain_otp_root.as_deref(),
+            Some(Path::new("/env/otp"))
+        );
+        assert_eq!(
+            resolved.provenance_of("toolchain.otp_root"),
+            Some(&ConfigRung::Env("DREAMVM_OTP_ROOT"))
+        );
+        assert_eq!(
+            resolved.effective.toolchain_elixir_root.as_deref(),
+            Some(Path::new("/opt/elixir"))
+        );
+        assert_eq!(resolved.effective.test_sim.len(), 1);
+        assert_eq!(resolved.effective.test_sim[0].module, "orders_sim");
+        assert_eq!(
+            resolved.effective.test_sim[0].function.as_deref(),
+            Some("sim_entry")
+        );
+        assert_eq!(resolved.effective.test_sim[0].seeds, Some(50));
+        assert_eq!(resolved.effective.test_sim[0].nodes, Some(3));
+        assert_eq!(resolved.effective.test_sim[0].schedulers, Some(2));
+        assert_eq!(resolved.effective.test_sim[0].max_turns, Some(10_000));
+        assert_eq!(
+            resolved.effective.test_sim[0].chaos.as_deref(),
+            Some("net,vfs")
+        );
+        // Explicit empty DREAMVM_COOKIE="" beats RELEASE_COOKIE.
+        assert_eq!(resolved.effective.cookie.as_deref(), Some(""));
+        assert_eq!(
+            resolved.provenance_of("node.cookie"),
+            Some(&ConfigRung::Env("DREAMVM_COOKIE"))
+        );
+        assert_eq!(
+            resolved.effective.epmd,
+            Some("127.0.0.1:14369".parse().unwrap())
+        );
+        assert_eq!(
+            resolved.provenance_of("node.epmd"),
+            Some(&ConfigRung::Env("DREAMVM_EPMD_PORT"))
+        );
+        let tls = resolved.effective.node_tls.as_ref().unwrap();
+        assert_eq!(tls.cert, Path::new("/etc/tls/cert.pem"));
+        assert_eq!(tls.key, Path::new("/etc/tls/key.pem"));
+        assert_eq!(tls.ca, Path::new("/etc/tls/ca.pem"));
     }
 
     #[test]
     fn from_lookup_interpolates_vars_solely_through_caller_closure() {
         let vars: BTreeMap<&str, &str> = BTreeMap::from([
-            ("DREAM_NODE", "edge@${POD_IP}"),
+            ("DREAMVM_NODE", "edge@${POD_IP}"),
             ("POD_IP", "10.42.0.9"),
-            ("DREAM_COOKIE", "ck-${CLUSTER_ENV}-${UNSET_VAR}"),
+            ("DREAMVM_COOKIE", "ck-${CLUSTER_ENV}-${UNSET_VAR}"),
             ("CLUSTER_ENV", "staging"),
         ]);
         let env = UnifiedEnvOverrides::from_lookup(|k| vars.get(k).map(OsString::from)).unwrap();
         assert_eq!(
             env.node_name,
-            Some((Some("edge@10.42.0.9".to_owned()), "DREAM_NODE"))
+            Some((Some("edge@10.42.0.9".to_owned()), "DREAMVM_NODE"))
         );
         assert_eq!(
             env.cookie,
-            Some(("ck-staging-${UNSET_VAR}".to_owned(), "DREAM_COOKIE"))
+            Some(("ck-staging-${UNSET_VAR}".to_owned(), "DREAMVM_COOKIE"))
         );
     }
 
@@ -4020,7 +4525,7 @@ mod tests {
 
         // Env overrides file; CLI overrides env.
         let env = UnifiedEnvOverrides::from_lookup(|k| {
-            (k == "DREAM_SLICE_REDUCTIONS").then(|| OsString::from("2500"))
+            (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("2500"))
         })
         .unwrap();
         let res_env = resolve_unified(&UnifiedResolveInputs {
@@ -4035,7 +4540,7 @@ mod tests {
         );
         assert_eq!(
             res_env.provenance_of("vm.slice_reductions"),
-            Some(&ConfigRung::Env("DREAM_SLICE_REDUCTIONS"))
+            Some(&ConfigRung::Env("DREAMVM_SLICE_REDUCTIONS"))
         );
 
         // Reject 0 and unknown strings.
@@ -4043,7 +4548,7 @@ mod tests {
         assert!(UnifiedDreamToml::parse("[vm]\nslice_reductions = \"fast\"\n").is_err());
         assert!(
             UnifiedEnvOverrides::from_lookup(|k| {
-                (k == "DREAM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
+                (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
             })
             .is_err()
         );

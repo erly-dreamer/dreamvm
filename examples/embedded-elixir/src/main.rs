@@ -4,8 +4,8 @@
 //! `GenServer.call/2`, and recompiling it replaces the live code without
 //! restarting the VM or the service.
 //!
-//! OTP and Elixir come from filesystem roots (`DREAM_OTP_ROOT`,
-//! `DREAM_ELIXIR_ROOT`); the `owned` and `lent` modes show DREAM creating its
+//! OTP and Elixir come from filesystem roots (`DREAMVM_OTP_ROOT`,
+//! `DREAMVM_ELIXIR_ROOT`); the `owned` and `lent` modes show DREAM creating its
 //! own Tokio runtime versus borrowing the host's handle.
 //!
 //! See the example `README.md` and `docs/reference/rust-sdk/embedding.md`.
@@ -65,12 +65,12 @@ fn scaled(base: Duration) -> Duration {
 /// two effects multiply.
 ///
 /// So the default scale tracks the build, which is knowable here, and
-/// `DREAM_EXAMPLE_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
+/// `DREAMVM_TIMEOUT_SCALE` (a positive multiplier) covers the load, which
 /// is not. Raise it on a loaded CI host or a slow machine rather than editing
 /// the constants, so the numbers above keep describing the work instead of the
 /// worst environment anyone has run this in.
 fn timeout_scale() -> f64 {
-    std::env::var("DREAM_EXAMPLE_TIMEOUT_SCALE")
+    std::env::var("DREAMVM_TIMEOUT_SCALE")
         .ok()
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|scale| scale.is_finite() && *scale > 0.0)
@@ -187,8 +187,8 @@ fn required_root(variable: &str) -> Result<PathBuf, io::Error> {
 }
 
 fn elixir_config() -> Result<VmConfig, Error> {
-    let otp_root = required_root("DREAM_OTP_ROOT")?;
-    let elixir_root = required_root("DREAM_ELIXIR_ROOT")?;
+    let otp_root = required_root("DREAMVM_OTP_ROOT")?;
+    let elixir_root = required_root("DREAMVM_ELIXIR_ROOT")?;
 
     // Filesystem libraries are the development path: recompiling a module
     // changes the live VM without rebuilding the Rust executable. Production

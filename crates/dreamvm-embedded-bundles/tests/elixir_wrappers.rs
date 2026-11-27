@@ -257,10 +257,10 @@ IO.puts("ELIXIR_WRAPPERS_OK")
     let install = match ElixirInstallation::discover() {
         Ok(install) => install,
         Err(ElixirToolchainError::Discovery { .. })
-            if std::env::var_os("DREAM_EMBED_ELIXIR_ARCHIVE").is_some() =>
+            if std::env::var_os("DREAMVM_EMBED_ELIXIR_ARCHIVE").is_some() =>
         {
             eprintln!(
-                "skipping live elixir wrapper execution: DREAM_EMBED_ELIXIR_ARCHIVE is set and no Elixir installation is present"
+                "skipping live elixir wrapper execution: DREAMVM_EMBED_ELIXIR_ARCHIVE is set and no Elixir installation is present"
             );
             return;
         }

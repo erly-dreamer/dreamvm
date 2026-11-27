@@ -165,7 +165,7 @@ fn run_typer(bin: &Path, prefix_args: &[&str], plt: &Path, src: &Path, otp_root:
         .arg("--plt")
         .arg(plt)
         .arg(src)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn typer");
@@ -291,7 +291,7 @@ fn run_format_driver(
         .arg(script)
         .arg(dir)
         .arg(plt)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn format-warning escript");

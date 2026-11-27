@@ -263,7 +263,7 @@ fn run_slave_differential(context: &str, tag: &str, start_call: fn(&str, &str) -
         .arg("erl")
         .env("ERL_EPMD_PORT", &epmd_port)
         .env("PATH", &path)
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .args([
             "-setcookie",
             cookie,

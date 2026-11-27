@@ -169,9 +169,9 @@ fn dream_command(otp: &OtpInstallation, dir: &Path, module: &str, entry: &str) -
             .arg(format!("{module}:{entry}/0"));
     }
     command
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

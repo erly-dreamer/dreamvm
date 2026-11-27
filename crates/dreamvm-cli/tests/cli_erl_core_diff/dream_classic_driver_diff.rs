@@ -257,8 +257,8 @@ fn run_probe(source: &str, dream: bool) -> Output {
     };
     command
         .arg(&*script)
-        .env("DREAM_OTP_ROOT", otp)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     support::output_bounded(&mut command, Duration::from_secs(30))
 }
@@ -650,8 +650,8 @@ fn run_descriptor_fixture(function: &str, dream: bool) -> Output {
             "init",
             "stop",
         ])
-        .env("DREAM_OTP_ROOT", otp)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     support::output_bounded(&mut command, Duration::from_secs(30))
 }

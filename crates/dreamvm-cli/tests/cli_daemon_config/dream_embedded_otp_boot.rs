@@ -6,7 +6,7 @@
 //!
 //! `dreamvm erl -noshell -eval ...` observes the embedded `erlang` wrapper as
 //! preloaded and executes it when:
-//!   - `DREAM_OTP_ROOT` is UNSET, and
+//!   - `DREAMVM_OTP_ROOT` is UNSET, and
 //!   - no working `erl` is on PATH (so the legacy mise/system discovery has
 //!     nothing to find), and
 //!   - no `--otp-root` is passed.
@@ -29,7 +29,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-/// Run the embedded boot with a sanitised environment (no `DREAM_OTP_ROOT`, a
+/// Run the embedded boot with a sanitised environment (no `DREAMVM_OTP_ROOT`, a
 /// PATH that carries no `erl`) and return the combined stdout/stderr + status.
 fn run_embedded_boot(bin: &std::path::Path) -> (String, std::process::ExitStatus) {
     let out = Command::new(bin)
@@ -42,7 +42,7 @@ fn run_embedded_boot(bin: &std::path::Path) -> (String, std::process::ExitStatus
                erlang:garbage_collect(self())}]),halt(0).",
         )
         // A clean env: keep only HOME/TERM, force a PATH with no `erl`, and make
-        // sure DREAM_OTP_ROOT / DREAM_EMBED_OTP_ROOT cannot leak in.
+        // sure DREAMVM_OTP_ROOT / DREAMVM_EMBED_OTP_ROOT cannot leak in.
         .env_clear()
         .env(
             "HOME",
@@ -108,9 +108,9 @@ Compressed=iolist_to_binary(zlib:compress(<<"boot-image">>)),
 io:format("~0p~n",[{Meta,Closure,Stack,is_list(Cwd),byte_size(Compressed)}]),halt(0)."#;
     let mut command = Command::new(bin);
     no_disk_otp_env(&mut command)
-        .env("DREAM_LOG", "dreamvm_code_server::load=trace")
-        .env("DREAM_LOG_FORMAT", "json")
-        .env("DREAM_LOG_FILE", log)
+        .env("DREAMVM_LOG", "dreamvm_code_server::load=trace")
+        .env("DREAMVM_LOG_FORMAT", "json")
+        .env("DREAMVM_LOG_FILE", log)
         .args(["erl", "-noshell", "-eval", eval]);
     command.output().expect("spawn embedded raw-archive boot")
 }
@@ -160,7 +160,7 @@ fn embedded_raw_archive_boot_records_module_loads() {
     );
 }
 
-/// Apply the sanitised, no-disk-OTP environment to `cmd` (no `DREAM_OTP_ROOT`,
+/// Apply the sanitised, no-disk-OTP environment to `cmd` (no `DREAMVM_OTP_ROOT`,
 /// a PATH with no `erl`), so the embedded set is the only OTP source.
 fn no_disk_otp_env(cmd: &mut Command) -> &mut Command {
     cmd.env_clear()

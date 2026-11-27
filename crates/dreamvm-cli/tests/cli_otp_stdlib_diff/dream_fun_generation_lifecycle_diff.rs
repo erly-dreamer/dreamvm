@@ -87,7 +87,7 @@ fn eval_dream(otp_root: &Path, expression: &str) -> Transcript {
         .arg(&fixtures)
         .arg("-eval")
         .arg(expression)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("run DREAM fun-lifecycle probe");

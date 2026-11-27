@@ -301,7 +301,7 @@ fn check_file_driver(driver: &str, expected: &[&str]) {
         command
             .arg(&script)
             .arg(&path)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("ERL_FLAGS", "+S 2:2")
             .env("RUST_LOG", "off");
         let output = support::output_bounded(&mut command, std::time::Duration::from_secs(30));
@@ -632,7 +632,7 @@ fn session_process_domains_apply_across_homes_and_keep_future_defaults_distinct(
         }
         let output = command
             .arg(&script)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .timeout(std::time::Duration::from_secs(30))
             .output()
@@ -773,7 +773,7 @@ fn exact_port_all_flag_removal_matches_otp_without_enabling_new_events() {
         }
         let output = command
             .arg(&script)
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .timeout(std::time::Duration::from_secs(30))
             .output()

@@ -226,7 +226,7 @@ fn collections_charge_bounded_reductions_and_hibernate_compacts_and_wakes() {
             .args(["-noshell", "-pa"])
             .arg(&*dir)
             .args(["-eval", &eval])
-            .env("DREAM_SCHEDULERS", "1")
+            .env("DREAMVM_SCHEDULERS", "1")
             .env("RUST_LOG", "off"),
         wall,
     );

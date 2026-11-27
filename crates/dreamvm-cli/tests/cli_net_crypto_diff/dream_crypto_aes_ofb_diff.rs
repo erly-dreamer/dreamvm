@@ -75,8 +75,8 @@ fn dream_cipher_table_and_aes_ofb_rejection_match_pinned_otp() {
         .arg("run")
         .arg(&fixture)
         .arg(format!("{MODULE}:run/0"))
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(command, wall);
     assert!(

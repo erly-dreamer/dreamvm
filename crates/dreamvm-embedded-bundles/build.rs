@@ -5,15 +5,15 @@
 //!   - `embedded-otp`: the pinned OTP `lib/` tree (`.beam`, `.app`, `.boot`),
 //!     written to `$OUT_DIR/embedded_otp.zip`. The exact no-dot boot BEAM set is
 //!     Stored by default after measurement; every other entry remains Deflated,
-//!     and `DREAM_EMBED_OTP_ZIP_POLICY=deflated` selects the compact opt-out.
+//!     and `DREAMVM_EMBED_OTP_ZIP_POLICY=deflated` selects the compact opt-out.
 //!   - `embedded-elixir`: the pinned Elixir stdlib
 //!     (`lib/{elixir,eex,ex_unit,iex,logger,mix}/ebin` plus each app's `priv`),
 //!     written to `$OUT_DIR/embedded_elixir.zip`.
 //!
 //! The crate includes each archive with `include_bytes!` so consumers can boot
-//! with no OTP install on disk and no `DREAM_OTP_ROOT` set, and run
+//! with no OTP install on disk and no `DREAMVM_OTP_ROOT` set, and run
 //! `elixir`, `iex`, or `mix` with no Elixir install on disk and no
-//! `DREAM_ELIXIR_ROOT` set. Elixir ships as a set of OTP applications under
+//! `DREAMVM_ELIXIR_ROOT` set. Elixir ships as a set of OTP applications under
 //! the same `lib/<app>/ebin` layout, so the Elixir archive reuses the OTP
 //! packer verbatim; it differs only in source root, the `mise.toml` pin it
 //! guards against, and the virtual root it is served under.
@@ -61,6 +61,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../licenses/elixir");
     println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=DREAMVM_BUILD_VERBOSE");
 
     embed_otp();
     embed_elixir();
@@ -100,24 +101,24 @@ const ELIXIR: EmbedConfig = EmbedConfig {
 
 /// Pack the OTP tree when `embedded-otp` is on, else write a placeholder.
 fn embed_otp() {
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ARCHIVE");
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ZIP_POLICY");
-    println!("cargo:rerun-if-env-changed=DREAM_OTP_ROOT");
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_OTP_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_OTP_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_OTP_ZIP_POLICY");
+    println!("cargo:rerun-if-env-changed=DREAMVM_OTP_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_OTP_ROOT");
 
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_OTP").is_none() {
         write_placeholder(&OTP);
         return;
     }
 
-    let requested_policy = std::env::var_os("DREAM_EMBED_OTP_ZIP_POLICY")
+    let requested_policy = std::env::var_os("DREAMVM_EMBED_OTP_ZIP_POLICY")
         .as_deref()
         .map(|value| {
             OtpZipPolicy::parse(Some(value))
                 .unwrap_or_else(|error| panic!("dreamvm-embedded-bundles: {error}"))
         });
 
-    if let Some(path) = configured_archive("DREAM_EMBED_OTP_ARCHIVE") {
+    if let Some(path) = configured_archive("DREAMVM_EMBED_OTP_ARCHIVE") {
         install_archive(&OTP, &path, requested_policy);
         return;
     }
@@ -128,7 +129,7 @@ fn embed_otp() {
         Some(r) => r,
         None => panic!(
             "dreamvm-embedded-bundles: the `embedded-otp` feature is ON but no OTP install \
-             was found at build time. Set DREAM_OTP_ROOT (or DREAM_EMBED_OTP_ROOT) \
+             was found at build time. Set DREAMVM_OTP_ROOT (or DREAMVM_EMBED_OTP_ROOT) \
              to an OTP install root, or ensure a working `erl` is on PATH. \
              To build without embedding OTP, disable the `embedded-otp` feature."
         ),
@@ -143,7 +144,7 @@ fn embed_otp() {
             "dreamvm-embedded-bundles: embedded OTP version mismatch: mise.toml pins \
              erlang = \"{pinned}\" but the OTP root at {root} reports \"{version}\". \
              A wrong-version embedded OTP will not match the differential oracle. \
-             Point DREAM_OTP_ROOT / DREAM_EMBED_OTP_ROOT at the pinned {pinned} \
+             Point DREAMVM_OTP_ROOT / DREAMVM_EMBED_OTP_ROOT at the pinned {pinned} \
              install (run `mise install`), or bump mise.toml deliberately.",
             root = root.display()
         ),
@@ -162,24 +163,24 @@ fn embed_otp() {
 /// OTP's, so the only differences are discovery, the version source, and the
 /// pin (whose mise `-otp-<major>` suffix is stripped before comparing).
 fn embed_elixir() {
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ARCHIVE");
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ZIP_POLICY");
-    println!("cargo:rerun-if-env-changed=DREAM_ELIXIR_ROOT");
-    println!("cargo:rerun-if-env-changed=DREAM_EMBED_ELIXIR_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_ELIXIR_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_ELIXIR_ZIP_POLICY");
+    println!("cargo:rerun-if-env-changed=DREAMVM_ELIXIR_ROOT");
+    println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_ELIXIR_ROOT");
 
     if std::env::var_os("CARGO_FEATURE_EMBEDDED_ELIXIR").is_none() {
         write_placeholder(&ELIXIR);
         return;
     }
 
-    let requested_policy = std::env::var_os("DREAM_EMBED_ELIXIR_ZIP_POLICY")
+    let requested_policy = std::env::var_os("DREAMVM_EMBED_ELIXIR_ZIP_POLICY")
         .as_deref()
         .map(|value| {
             ElixirZipPolicy::parse(Some(value))
                 .unwrap_or_else(|error| panic!("dreamvm-embedded-bundles: {error}"))
         });
 
-    if let Some(path) = configured_archive("DREAM_EMBED_ELIXIR_ARCHIVE") {
+    if let Some(path) = configured_archive("DREAMVM_EMBED_ELIXIR_ARCHIVE") {
         install_elixir_archive(&ELIXIR, &path, requested_policy);
         return;
     }
@@ -190,8 +191,8 @@ fn embed_elixir() {
         Some(r) => r,
         None => panic!(
             "dreamvm-embedded-bundles: the `embedded-elixir` feature is ON but no Elixir \
-             install was found at build time. Set DREAM_ELIXIR_ROOT (or \
-             DREAM_EMBED_ELIXIR_ROOT) to an Elixir install root, or ensure \
+             install was found at build time. Set DREAMVM_ELIXIR_ROOT (or \
+             DREAMVM_EMBED_ELIXIR_ROOT) to an Elixir install root, or ensure \
              `elixir`/`iex`/`mix` is on PATH. To build without embedding Elixir, \
              disable the `embedded-elixir` feature."
         ),
@@ -203,8 +204,8 @@ fn embed_elixir() {
             "dreamvm-embedded-bundles: embedded Elixir version mismatch: mise.toml pins \
              elixir = \"{pinned}\" (normalized) but the Elixir root at {root} \
              reports \"{version}\". A wrong-version embedded Elixir will not match \
-             the differential oracle. Point DREAM_ELIXIR_ROOT / \
-             DREAM_EMBED_ELIXIR_ROOT at the pinned {pinned} install (run \
+             the differential oracle. Point DREAMVM_ELIXIR_ROOT / \
+             DREAMVM_EMBED_ELIXIR_ROOT at the pinned {pinned} install (run \
              `mise install`), or bump mise.toml deliberately.",
             root = root.display()
         ),
@@ -317,7 +318,7 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
         && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
     {
         println!(
-            "cargo:rustc-env=DREAM_EMBED_ELIXIR_ZIP_POLICY={}",
+            "cargo:rustc-env=DREAMVM_EMBED_ELIXIR_ZIP_POLICY={}",
             policy.as_str()
         );
         return;
@@ -356,7 +357,7 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
         emit_size_note(cfg.kind, &zip_out);
     }
     println!(
-        "cargo:rustc-env=DREAM_EMBED_ELIXIR_ZIP_POLICY={}",
+        "cargo:rustc-env=DREAMVM_EMBED_ELIXIR_ZIP_POLICY={}",
         actual_policy.as_str()
     );
     write_if_changed(&stamp_out, want_stamp.as_bytes());
@@ -393,7 +394,7 @@ fn install_elixir_archive(
         && req != actual
     {
         panic!(
-            "dreamvm-embedded-bundles: DREAM_EMBED_ELIXIR_ZIP_POLICY {} conflicts with configured archive {} ({})",
+            "dreamvm-embedded-bundles: DREAMVM_EMBED_ELIXIR_ZIP_POLICY {} conflicts with configured archive {} ({})",
             req.as_str(),
             source.display(),
             actual.as_str()
@@ -406,7 +407,7 @@ fn install_elixir_archive(
         emit_size_note(cfg.kind, &output);
     }
     println!(
-        "cargo:rustc-env=DREAM_EMBED_ELIXIR_ZIP_POLICY={}",
+        "cargo:rustc-env=DREAMVM_EMBED_ELIXIR_ZIP_POLICY={}",
         actual.as_str()
     );
     let _ = std::fs::remove_file(&stamp_out);
@@ -477,7 +478,7 @@ fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<Ot
         });
         build_support::resolve_configured_policy(requested_policy, actual).unwrap_or_else(|error| {
             panic!(
-                "dreamvm-embedded-bundles: DREAM_EMBED_OTP_ZIP_POLICY conflicts with configured archive {}: {error}",
+                "dreamvm-embedded-bundles: DREAMVM_EMBED_OTP_ZIP_POLICY conflicts with configured archive {}: {error}",
                 source.display()
             )
         })
@@ -582,7 +583,7 @@ fn embed_frozen_atoms() {
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {
-    if std::env::var_os("DREAM_BUILD_VERBOSE").is_none() {
+    if std::env::var_os("DREAMVM_BUILD_VERBOSE").is_none() {
         return;
     }
     if let Ok(meta) = std::fs::metadata(zip) {
@@ -594,7 +595,7 @@ fn emit_size_note(kind: &str, zip: &Path) {
 }
 
 fn emit_policy_note(kind: &str, policy: OtpZipPolicy, stats: build_support::ArchiveStats) {
-    if std::env::var_os("DREAM_BUILD_VERBOSE").is_none() {
+    if std::env::var_os("DREAMVM_BUILD_VERBOSE").is_none() {
         return;
     }
     println!(
@@ -702,14 +703,14 @@ fn emit_method_env(method: &str, stats: build_support::MethodStats) {
 }
 
 fn emit_otp_rustc_env(name: &str, value: &str) {
-    println!("cargo:rustc-env=DREAM_EMBED_OTP_ZIP_{name}={value}");
+    println!("cargo:rustc-env=DREAMVM_EMBED_OTP_ZIP_{name}={value}");
 }
 
 /// Resolve the OTP root at build time, mirroring (a subset of) the runtime
 /// `discover_otp_root` precedence: explicit env first, else query the `erl` on
 /// PATH for `code:root_dir()`.
 fn discover_otp_root() -> Option<PathBuf> {
-    for key in ["DREAM_EMBED_OTP_ROOT", "DREAM_OTP_ROOT"] {
+    for key in ["DREAMVM_EMBED_OTP_ROOT", "DREAMVM_OTP_ROOT"] {
         if let Some(v) = std::env::var_os(key) {
             let p = PathBuf::from(v);
             if p.is_dir() {
@@ -740,7 +741,7 @@ fn discover_otp_root() -> Option<PathBuf> {
 /// first, else `elixir`/`iex`/`mix` on PATH resolved to its real path and walked
 /// up two levels (`<root>/bin/elixir` -> `<root>`).
 fn discover_elixir_root() -> Option<PathBuf> {
-    for key in ["DREAM_EMBED_ELIXIR_ROOT", "DREAM_ELIXIR_ROOT"] {
+    for key in ["DREAMVM_EMBED_ELIXIR_ROOT", "DREAMVM_ELIXIR_ROOT"] {
         if let Some(v) = std::env::var_os(key) {
             let p = PathBuf::from(v);
             if p.join("lib").join("elixir").join("ebin").is_dir() {

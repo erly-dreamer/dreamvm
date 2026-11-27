@@ -41,11 +41,11 @@
 #   scripts/soak-dist.sh                  # build (if needed) + soak (40 rounds)
 #   ROUNDS=80 scripts/soak-dist.sh        # heavier
 #   ROUNDS=10 scripts/soak-dist.sh        # quick smoke
-#   DREAM_BIN=/path/to/dreamvm scripts/soak-dist.sh
+#   DREAMVM_BIN=/path/to/dreamvm scripts/soak-dist.sh
 #
 # ENV OVERRIDES
 #   ROUNDS        churn rounds (default 40).
-#   DREAM_BIN     prebuilt release dreamvm binary (default: build it).
+#   DREAMVM_BIN     prebuilt release dreamvm binary (default: build it).
 #   COOKIE        shared dist cookie (default distsoakcookie).
 #   LEAK_FACTOR   end-RSS / baseline-RSS ceiling (default 2.0).
 #   BOOT_WAIT     seconds to let the cluster form before churn (default 8).
@@ -85,16 +85,16 @@ mapfile -t EBINS < <(find "$OTP_ROOT/lib" -maxdepth 2 -type d -name ebin | sort)
 [ "${#EBINS[@]}" -gt 0 ] || skip "no OTP ebin dirs under $OTP_ROOT/lib"
 
 # Resolve / build the DREAM release binary.
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN is not executable: $DREAM_BIN"
+if [ -n "${DREAMVM_BIN:-}" ]; then
+  [ -x "$DREAMVM_BIN" ] || fail "DREAMVM_BIN is not executable: $DREAMVM_BIN"
 else
   echo "soak-dist: building release dreamvm-cli (cold build can take a minute)..." >&2
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
     || fail "release build of dreamvm-cli failed"
   TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm"
+  [ -x "$DREAMVM_BIN" ] || fail "built binary not found at $DREAMVM_BIN"
 fi
 
 # Scratch dir on the ON-DISK home fs (NOT /tmp tmpfs -- daemon working dirs +
@@ -131,7 +131,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# write_toml IDX NODE DIST_PORT SEED -> path to the per-node dream.toml.
+# write_toml IDX NODE DIST_PORT SEED -> path to the per-node dreamvm.toml.
 write_toml() {
   local idx="$1" node="$2" port="$3" seed="$4"
   local path="$WORK/dream-n$idx.toml"
@@ -141,23 +141,17 @@ write_toml() {
     if [ "$first" = 1 ]; then code_list="\"$e\""; first=0; else code_list="$code_list, \"$e\""; fi
   done
   cat >"$path" <<EOF
-node = "$node"
-cookie = "$COOKIE"
+[project]
+code_paths = [$code_list]
+start_apps = ["kernel", "stdlib"]
 
-[dist]
-port_min = $port
-port_max = $port
+[node]
+name = "$node"
+cookie = "$COOKIE"
+port_range = [$port, $port]
 epmd = "$EPMD_ADDR"
 epmd_mode = "auto"
-
-[cluster]
 seed_nodes = ["$seed"]
-
-[code]
-paths = [$code_list]
-
-[boot]
-start_apps = ["kernel", "stdlib"]
 EOF
   echo "$path"
 }
@@ -170,7 +164,7 @@ alive() { kill -0 "$1" 2>/dev/null; }
 
 echo
 echo "soak-dist: DREAM 2-node distribution-churn soak"
-echo "  bin     : $DREAM_BIN"
+echo "  bin     : $DREAMVM_BIN"
 echo "  nodes   : $N1 (:$PORT1)  $N2 (:$PORT2)"
 echo "  epmd    : embedded $EPMD_ADDR (epmd_mode=auto)"
 echo "  code    : ${#EBINS[@]} OTP ebin dir(s) on the daemon path"
@@ -182,10 +176,10 @@ TOML1="$(write_toml 1 "$N1" "$PORT1" "$N2")"
 TOML2="$(write_toml 2 "$N2" "$PORT2" "$N1")"
 
 # Start n1 (binds the embedded EPMD), stagger, then n2 (registers against it).
-"$DREAM_BIN" daemon --config "$TOML1" >"$WORK/n1.log" 2>&1 &
+"$DREAMVM_BIN" daemon --config "$TOML1" >"$WORK/n1.log" 2>&1 &
 D1_PID=$!
 sleep 2
-"$DREAM_BIN" daemon --config "$TOML2" >"$WORK/n2.log" 2>&1 &
+"$DREAMVM_BIN" daemon --config "$TOML2" >"$WORK/n2.log" 2>&1 &
 D2_PID=$!
 
 # Wait for both to register + form the cluster.
@@ -203,7 +197,7 @@ fi
 # run_converge -> echoes converged|divergent|unreachable.
 run_converge() {
   local out
-  out="$("$DREAM_BIN" cluster global-converge "$N1" "$N2" \
+  out="$("$DREAMVM_BIN" cluster global-converge "$N1" "$N2" \
     --name "distsoak_probe@127.0.0.1" --cookie "$COOKIE" \
     --epmd-address "$EPMD_ADDR" --timeout-ms 8000 2>/dev/null)"
   if echo "$out" | grep -q converged; then echo converged
@@ -220,7 +214,7 @@ run_converge() {
 # whereis + register + sync + read RPC churn) is the authoritative reachability
 # driver. ping=pang here is a probe-resolution limitation, not a cluster fault.
 run_ping() {
-  ERL_EPMD_PORT="$EPMD_PORT" "$DREAM_BIN" cluster ping "$N2" \
+  ERL_EPMD_PORT="$EPMD_PORT" "$DREAMVM_BIN" cluster ping "$N2" \
     --name "distsoak_ping@127.0.0.1" --cookie "$COOKIE" 2>/dev/null | grep -q '^pong$'
 }
 

@@ -83,13 +83,13 @@ Mix fixtures and point the harness at the debug CLI.
 mise exec -- just acceptance-fixtures
 mise exec -- cargo build -p dreamvm-cli
 target_dir=$(mise exec -- bash scripts/cargo-target-dir.sh)
-DREAM_CLI_BIN="$target_dir/debug/dreamvm" DREAM_ACCEPTANCE_STRICT=1 \
+DREAMVM_BIN="$target_dir/debug/dreamvm" DREAMVM_ACCEPTANCE_STRICT=1 \
   RUSTFLAGS="--cfg acceptance" RUST_MIN_STACK=16777216 \
   mise exec -- cargo test -p dreamvm-acceptance --test liveview_deep_wire -- --test-threads=1
 ```
 
 For a test that needs an assembled runtime, set `cargo_profile = "dev"`
-in the build manifest's `[rust]` table and point `DREAM_CLI_BIN` at that build.
+in the build manifest's `[rust]` table and point `DREAMVM_BIN` at that build.
 
 Use `just --list` for the maintained examples and narrower checks. The
 [`justfile`](justfile) is the authority on what each recipe runs.

@@ -40,8 +40,8 @@ own. From the repository root:
 
 ```console
 mise install
-DREAM_OTP_ROOT="$(mise where erlang)" \
-DREAM_ELIXIR_ROOT="$(mise where elixir)" \
+DREAMVM_OTP_ROOT="$(mise where erlang)" \
+DREAMVM_ELIXIR_ROOT="$(mise where elixir)" \
 cargo run --manifest-path examples/calling-beam/Cargo.toml
 ```
 
@@ -90,7 +90,7 @@ scales its deadlines for a debug build. If you are sharing a machine with other
 heavy jobs, buy more headroom without editing anything:
 
 ```console
-DREAM_EXAMPLE_TIMEOUT_SCALE=10 \
+DREAMVM_TIMEOUT_SCALE=10 \
 mise exec -- cargo run --manifest-path examples/calling-beam/Cargo.toml
 ```
 

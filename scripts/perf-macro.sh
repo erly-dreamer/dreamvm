@@ -40,12 +40,12 @@
 #
 # USAGE
 #   scripts/perf-macro.sh
-#   ROUNDS=5 DREAM_CLI_BIN=/path/to/dreamvm scripts/perf-macro.sh
+#   ROUNDS=5 DREAMVM_BIN=/path/to/dreamvm scripts/perf-macro.sh
 #
 # ENV OVERRIDES
 #   ROUNDS        paired rounds per workload (default 3).
 #   SCHEDULERS    schedulers and schedulers-online for both VMs (default 1).
-#   DREAM_CLI_BIN path to the release `dreamvm` binary (default: the active
+#   DREAMVM_BIN path to the release `dreamvm` binary (default: the active
 #                 worktree target directory's `release/dreamvm`).
 #   FIXTURE_ROOT  path to the plug_bandit fixture (default:
 #                 crates/dreamvm-cli/tests/fixtures/plug_bandit).
@@ -81,8 +81,8 @@ ELIXIR_BIN="$ELIXIR_ROOT/bin"
 [ -x "$ELIXIR_BIN/elixir" ] || fail "mise Elixir installation is missing: $ELIXIR_ROOT (run 'mise install')"
 
 DEFAULT_TARGET_DIR="$(cd "$ROOT" && bash scripts/cargo-target-dir.sh)"
-DREAM_BIN="${DREAM_CLI_BIN:-$DEFAULT_TARGET_DIR/release/dreamvm}"
-[ -x "$DREAM_BIN" ] || fail "DREAM binary not found/executable: $DREAM_BIN (set DREAM_CLI_BIN or run 'cargo build --release -p dreamvm-cli')"
+DREAMVM_BIN="${DREAMVM_BIN:-$DEFAULT_TARGET_DIR/release/dreamvm}"
+[ -x "$DREAMVM_BIN" ] || fail "DREAM binary not found/executable: $DREAMVM_BIN (set DREAMVM_BIN or run 'cargo build --release -p dreamvm-cli')"
 
 [ -d "$FIXTURE_ROOT" ] || fail "plug_bandit fixture not found: $FIXTURE_ROOT"
 
@@ -150,9 +150,9 @@ mix_dream() {
   shift
   (
     cd "$dir"
-    DREAM_OTP_ROOT="$OTP_ROOT" DREAM_ELIXIR_ROOT="$ELIXIR_ROOT" \
+    DREAMVM_OTP_ROOT="$OTP_ROOT" DREAMVM_ELIXIR_ROOT="$ELIXIR_ROOT" \
       ELIXIR_ERL_OPTIONS="$VM_OPTIONS" HEX_OFFLINE=1 MIX_ENV=dev \
-      "$DREAM_BIN" mix "$@"
+      "$DREAMVM_BIN" mix "$@"
   )
 }
 
@@ -301,7 +301,7 @@ run_boot_sample() {
   case "$subject" in
     dream)
       time_command "$label" "$log" env ERL_FLAGS="+S ${SCHEDULERS}:${SCHEDULERS}" \
-        "$DREAM_BIN" run "$FACTORIAL_BEAM" 'factorial:fact/1' 0
+        "$DREAMVM_BIN" run "$FACTORIAL_BEAM" 'factorial:fact/1' 0
       ;;
     oracle)
       time_command "$label" "$log" env ERL_FLAGS="+S ${SCHEDULERS}:${SCHEDULERS}" \
@@ -362,7 +362,7 @@ read -r ORACLE_BOOT_MIN ORACLE_BOOT_MED <<<"$(min_median "${ORACLE_BOOT_SAMPLES[
 # ---------------------------------------------------------------------------
 echo
 echo "perf-macro: macro-workload wall-clock sampler (no PASS/FAIL performance bar)"
-echo "  DREAM bin  : $DREAM_BIN"
+echo "  DREAM bin  : $DREAMVM_BIN"
 echo "  OTP root   : $OTP_ROOT"
 echo "  Elixir root: $ELIXIR_ROOT"
 echo "  fixture    : $FIXTURE_ROOT"

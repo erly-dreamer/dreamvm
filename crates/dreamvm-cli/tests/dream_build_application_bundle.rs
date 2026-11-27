@@ -22,7 +22,7 @@ fn fixture_root(name: &str) -> PathBuf {
 #[ignore = "assembles a release executable; run in the strict acceptance lane"]
 fn assembled_binary_runs_bundled_application_without_loose_files() {
     let project = tempdir("application-bundle-build");
-    let manifest = project.join("dream.toml");
+    let manifest = project.join("dreamvm.toml");
     let output = project.join("dist/dreamvm");
     std::fs::write(
         &manifest,
@@ -66,10 +66,10 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             "Info = dreamvm:build_info(), [AppA, AppB] = maps:get(applications, Info), io:format(\"PROFILE=~s~n\", [maps:get(runtime_profile, Info)]), io:format(\"BUNDLE_SHA=~s~n\", [maps:get(application_bundle_sha256, Info)]), io:format(\"APPS=~s:~s:~B,~s:~s:~B~n\", [maps:get(name, AppA), maps:get(version, AppA), byte_size(maps:get(sha256, AppA)), maps:get(name, AppB), maps:get(version, AppB), byte_size(maps:get(sha256, AppB))]), case catch bundle_probe:probe() of {'EXIT', Reason} -> io:format(\"PROBE_ERROR=~p~n\", [Reason]), halt(1); Result -> io:format(\"RESULT=~p~n\", [Result]), halt(0) end.",
         ])
         .current_dir(&clean)
-        .env_remove("DREAM_OTP_ROOT")
-        .env_remove("DREAM_EMBED_OTP_ROOT")
-        .env_remove("DREAM_ELIXIR_ROOT")
-        .env_remove("DREAM_EMBED_ELIXIR_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_EMBED_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env_remove("DREAMVM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
         .env("HOME", &home)
@@ -150,10 +150,10 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
             ),
         ])
         .current_dir(&clean)
-        .env_remove("DREAM_OTP_ROOT")
-        .env_remove("DREAM_EMBED_OTP_ROOT")
-        .env_remove("DREAM_ELIXIR_ROOT")
-        .env_remove("DREAM_EMBED_ELIXIR_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_EMBED_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env_remove("DREAMVM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
         .env("HOME", &home)
@@ -178,10 +178,10 @@ fn assembled_binary_runs_bundled_application_without_loose_files() {
     peer_runtime
         .args(["erl", "-noshell", "-eval", peer_eval])
         .current_dir(&clean)
-        .env_remove("DREAM_OTP_ROOT")
-        .env_remove("DREAM_EMBED_OTP_ROOT")
-        .env_remove("DREAM_ELIXIR_ROOT")
-        .env_remove("DREAM_EMBED_ELIXIR_ROOT")
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_EMBED_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env_remove("DREAMVM_EMBED_ELIXIR_ROOT")
         .env("ERL_LIBS", "")
         .env("PATH", &clean)
         .env("HOME", &home)

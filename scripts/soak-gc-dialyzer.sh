@@ -26,12 +26,12 @@
 # USAGE
 #   scripts/soak-gc-dialyzer.sh                # build (if needed) + soak
 #   ROUNDS=200 scripts/soak-gc-dialyzer.sh     # heavier round count
-#   DREAM_BIN=/path/to/dreamvm scripts/soak-gc-dialyzer.sh
+#   DREAMVM_BIN=/path/to/dreamvm scripts/soak-gc-dialyzer.sh
 #
 # ENV OVERRIDES
 #   ROUNDS     repetitions of each fixture (default 60).
 #   LADDER     via_wrapper table sizes swept (default "500 1000 2000 4000").
-#   DREAM_BIN  prebuilt release dreamvm binary (default: build it).
+#   DREAMVM_BIN  prebuilt release dreamvm binary (default: build it).
 #   RUN_TIMEOUT maximum seconds for one DREAM invocation (default 300).
 #
 # EXIT STATUS
@@ -68,15 +68,15 @@ KERNEL_EBIN="$(find "$OTP_ROOT/lib" -maxdepth 1 -type d -name 'kernel-*' 2>/dev/
 [ -d "$STDLIB_EBIN" ] || skip "OTP stdlib ebin not found under $OTP_ROOT (run 'mise install')"
 
 # Resolve / build the DREAM release binary.
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN is not executable: $DREAM_BIN"
+if [ -n "${DREAMVM_BIN:-}" ]; then
+  [ -x "$DREAMVM_BIN" ] || fail "DREAMVM_BIN is not executable: $DREAMVM_BIN"
 else
   echo "soak-gc-dialyzer: building release dreamvm-cli..." >&2
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 || fail "release build failed"
   TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
-  [ -x "$DREAM_BIN" ] || fail "built binary not found at $DREAM_BIN"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm"
+  [ -x "$DREAMVM_BIN" ] || fail "built binary not found at $DREAMVM_BIN"
 fi
 
 PASS=0; FAIL=0
@@ -88,7 +88,7 @@ note_fail() { echo "  RESULT: FAIL -- $*" >&2; FAIL=$((FAIL+1)); }
 dream_run() {
   local beam="$1" mfa="$2"; shift 2
   local out; out=$(mktemp)
-  "$DREAM_BIN" run --pa "$STDLIB_EBIN" --pa "$KERNEL_EBIN" "$beam" "$mfa" "$@" >"$out" 2>&1 &
+  "$DREAMVM_BIN" run --pa "$STDLIB_EBIN" --pa "$KERNEL_EBIN" "$beam" "$mfa" "$@" >"$out" 2>&1 &
   local pid=$! peak=0 rss
   local deadline=$((SECONDS + RUN_TIMEOUT)) timed_out=0
   while kill -0 "$pid" 2>/dev/null; do
@@ -125,7 +125,7 @@ otp_run() {
 
 echo
 echo "soak-gc-dialyzer: callback-heavy ETS fold soak"
-echo "  bin     : $DREAM_BIN"
+echo "  bin     : $DREAMVM_BIN"
 echo "  stdlib  : $STDLIB_EBIN"
 echo "  rounds  : $ROUNDS per fixture   ladder: $LADDER"
 echo

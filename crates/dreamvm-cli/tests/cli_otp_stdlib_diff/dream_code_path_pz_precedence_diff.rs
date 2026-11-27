@@ -82,7 +82,7 @@ fn dream_erl(flags: &[&str], eval: &str) -> (String, i32) {
         .args(&args)
         .stdin(Stdio::null())
         .env("RUST_LOG", "off")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .output()
         .expect("spawn dreamvm erl");
     (

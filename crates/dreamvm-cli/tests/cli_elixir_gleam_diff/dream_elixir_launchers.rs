@@ -40,9 +40,9 @@ fn dream_elixir_e_preserves_string_literals() {
     let mut dream = std::process::Command::new(&bin);
     dream
         .args(["elixir", "-e", expr])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(45),
@@ -70,7 +70,7 @@ fn dream_elixir_e_preserves_string_literals() {
 }
 
 /// A compat-tool launcher (`elixir`/`iex`/`mix`/`escript`) must keep stdout
-/// pristine BY DEFAULT -- without a `DREAM_LOG` override. `dreamvm elixir -e
+/// pristine BY DEFAULT -- without a `DREAMVM_LOG` override. `dreamvm elixir -e
 /// 'IO.puts(:ok)'` must print exactly `ok\n` on stdout, never the daemon's
 /// `INFO dreamvm_cli::daemon_cmd: ...` boot lines.
 ///
@@ -79,7 +79,7 @@ fn dream_elixir_e_preserves_string_literals() {
 /// to `warn` ONLY for the interactive shell (`args.shell`); launchers fell
 /// through to the config default (`info`), so the demoted notes were emitted
 /// -- onto stdout, the program's output contract. The other elixir `-e` tests
-/// set `DREAM_LOG=warn`, which masked this; this test deliberately does NOT.
+/// set `DREAMVM_LOG=warn`, which masked this; this test deliberately does NOT.
 #[cfg(unix)]
 #[test]
 fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
@@ -93,12 +93,12 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
 
     let bin = assert_cmd::cargo::cargo_bin("dreamvm");
     let mut dream = std::process::Command::new(&bin);
-    // Deliberately NO `DREAM_LOG` env: this pins the default launcher contract.
+    // Deliberately NO `DREAMVM_LOG` env: this pins the default launcher contract.
     dream
         .args(["elixir", "-e", "IO.puts(:ok)"])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env_remove("DREAM_LOG");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env_remove("DREAMVM_LOG");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(45),
@@ -138,9 +138,9 @@ fn dream_elixir_runs_exs_file_through_parallel_checker() {
     dream
         .arg("elixir")
         .arg(script.as_os_str())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(45),
@@ -177,9 +177,9 @@ fn dream_elixir_file_touch_creates_file() {
     let mut dream = std::process::Command::new(&bin);
     dream
         .args(["elixir", "-e", &expr])
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(45),
@@ -244,9 +244,9 @@ fn dream_mix_compile_fresh_project_succeeds() {
         .arg("mix")
         .arg("compile")
         .current_dir(&project_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     // Scaled for the same reason the cold `mix test` below is: this is the same
     // Mix compile pipeline on the same interpreter, measured at 3.0s release
     // against 31.8s debug, and it stretched to 85s inside a saturated
@@ -347,9 +347,9 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
         // Exercise the stock CLI's embedded-runtime shim shape: no host OTP or
         // Elixir roots, with the compat directory first on PATH. A generated
         // binary assembly is covered by the separate application tests.
-        .env_remove("DREAM_OTP_ROOT")
-        .env_remove("DREAM_ELIXIR_ROOT")
-        .env("DREAM_LOG", "warn")
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env("DREAMVM_LOG", "warn")
         .env("PATH", path)
         .env("MIX_HOME", tmp.path().join("mix-home"))
         .env("HEX_HOME", tmp.path().join("hex-home"));
@@ -543,9 +543,9 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         .arg("--seed")
         .arg("0")
         .current_dir(&project_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(dream_mix, dream_timeout, "DREAM mix test (green)");
     assert!(
         dream.status.success(),
@@ -627,9 +627,9 @@ fn dream_mix_test_exunit_suite_matches_otp() {
         .arg("--seed")
         .arg("0")
         .current_dir(&project_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream_fail =
         command_output_with_timeout(dream_fail, dream_timeout, "DREAM mix test (failing)");
     assert!(
@@ -677,9 +677,9 @@ fn dream_iex_version_exits_and_prints_banner() {
     dream
         .args(["iex", "--version"])
         .stdin(std::process::Stdio::null())
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(45),
@@ -728,9 +728,9 @@ fn compare_elixir_cohort_path_override(emulator_path: bool) {
         .arg("elixir")
         .args(&flags)
         .args(["-e", expression])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_ELIXIR_ROOT", elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", elixir_root)
+        .env("DREAMVM_LOG", "warn");
     let dream = command_output_with_timeout(
         dream,
         std::time::Duration::from_secs(45),
@@ -774,9 +774,9 @@ fn compare_elixir_startup_modules(expression: &str, expected_prefix: &str) {
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
     command
         .args(["elixir", "-e", expression])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     for name in [
         "ELIXIR_ERL_OPTIONS",
         "ERL_AFLAGS",
@@ -845,9 +845,9 @@ fn elixir_cli_resolves_logger_and_stdlib_from_dream_elixir_root() {
     let mut candidate = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
     candidate
         .args(["elixir", "-e", expression])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
-        .env("DREAM_LOG", "warn");
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_LOG", "warn");
     for name in [
         "ELIXIR_ERL_OPTIONS",
         "ERL_AFLAGS",

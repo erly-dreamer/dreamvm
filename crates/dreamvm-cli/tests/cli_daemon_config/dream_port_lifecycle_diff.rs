@@ -87,7 +87,7 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: impl AsRef<[u8]>) 
     dream_cmd
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_cmd, Duration::from_secs(40));
 

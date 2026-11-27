@@ -31,7 +31,7 @@ fn assembled_binary_runs_a_locked_mix_application_graph_without_build_inputs() {
     let project = workspace.join("source");
     support::copy_tree(&fixture_root(), &project, &[]);
     write_ambient_mix_state(&project);
-    let manifest = workspace.join("dream.toml");
+    let manifest = workspace.join("dreamvm.toml");
     let output = workspace.join("dist/dreamvm");
     std::fs::write(
         &manifest,

@@ -25,7 +25,7 @@ defmodule DreamAcceptance.MixProject do
   end
 
   defp elixirc_paths do
-    case System.get_env("DREAM_ACCEPTANCE_RELOAD_SOURCE") do
+    case System.get_env("DREAMVM_ACCEPTANCE_RELOAD_SOURCE") do
       nil -> ["lib"]
       path -> ["lib", path]
     end

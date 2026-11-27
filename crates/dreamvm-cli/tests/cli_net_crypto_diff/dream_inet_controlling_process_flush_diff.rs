@@ -403,7 +403,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     let dream_out = Command::new(dream_bin())
         .arg("escript")
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");

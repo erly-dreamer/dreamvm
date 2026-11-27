@@ -3,13 +3,13 @@
 //!
 //! The JIT lowers a whole module into one Cranelift function, so its compile
 //! cost grows faster than the module's instruction count. This measurement
-//! compiles each `.beam` named in `DREAM_JIT_CURVE_BEAMS` (`:`-separated) and
+//! compiles each `.beam` named in `DREAMVM_JIT_CURVE_BEAMS` (`:`-separated) and
 //! prints `CURVE <module> <instructions> <milliseconds>`. Run it in release
-//! under `perf stat -e instructions:u`, once with `DREAM_JIT_CURVE_COMPILE=0`
+//! under `perf stat -e instructions:u`, once with `DREAMVM_JIT_CURVE_COMPILE=0`
 //! to subtract loading, to get a load-stable cost per module:
 //!
 //! ```text
-//! DREAM_JIT_CURVE_BEAMS=<path>.beam DREAM_JIT_CURVE_COMPILE=1 \
+//! DREAMVM_JIT_CURVE_BEAMS=<path>.beam DREAMVM_JIT_CURVE_COMPILE=1 \
 //!   perf stat -x, -e instructions:u cargo nextest run --release \
 //!   -p dreamvm-core-jit --test compile_size_curve --run-ignored all
 //! ```
@@ -21,12 +21,12 @@ use dreamvm_core_jit::compiler::JitCompiler;
 use dreamvm_core_word::AtomTable;
 
 #[test]
-#[ignore = "measurement: run on demand with DREAM_JIT_CURVE_BEAMS"]
+#[ignore = "measurement: run on demand with DREAMVM_JIT_CURVE_BEAMS"]
 fn compile_cost_by_module_size() {
-    let Some(paths) = std::env::var_os("DREAM_JIT_CURVE_BEAMS") else {
+    let Some(paths) = std::env::var_os("DREAMVM_JIT_CURVE_BEAMS") else {
         return;
     };
-    let compile = std::env::var("DREAM_JIT_CURVE_COMPILE").map_or(true, |v| v != "0");
+    let compile = std::env::var("DREAMVM_JIT_CURVE_COMPILE").map_or(true, |v| v != "0");
     let atoms = AtomTable::with_bootstrap();
     let compiler = JitCompiler::new_host(false).expect("host Cranelift");
     for path in std::env::split_paths(&paths) {

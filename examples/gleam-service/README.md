@@ -29,7 +29,7 @@ end it without `terminate`, again as in OTP.
 From the repository root, with the pinned Gleam and Erlang tools installed:
 
 ```console
-export DREAM_OTP_ROOT="$(mise where erlang)"
+export DREAMVM_OTP_ROOT="$(mise where erlang)"
 cargo run --manifest-path examples/gleam-service/Cargo.toml
 ```
 
@@ -44,7 +44,7 @@ Rust state drops: 1
 
 `build.rs` compiles the real Gleam client and OTP application callbacks, then
 packages their BEAM files as embedded application bundles. The executable
-still reads OTP libraries from `DREAM_OTP_ROOT`; it does not invoke a compiler
+still reads OTP libraries from `DREAMVM_OTP_ROOT`; it does not invoke a compiler
 at runtime.
 
 The Rust constructor borrows decoded initialization data and returns a normal

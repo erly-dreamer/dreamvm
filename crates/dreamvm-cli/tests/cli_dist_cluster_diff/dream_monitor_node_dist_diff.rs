@@ -293,7 +293,7 @@ fn monitor_node_on_a_live_connection_matches_otp() {
         "DREAM node-monitor probe",
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .args([
                 "erl",

@@ -3,7 +3,7 @@
 //! Mints a single CA plus the leaf certificates the cluster needs:
 //!
 //! - one **dist cert** per node, used for `-proto_dist inet_tls` node-to-node
-//!   TLS, wired into each node's `dream.toml [dist]`;
+//!   TLS, wired into each node's `dreamvm.toml [dist]`;
 //! - one **client-facing HTTPS cert**, used by the LiveView-over-HTTPS leg (the
 //!   Phoenix endpoint's `https:` keyfile/certfile) and by the harness's own TLS
 //!   client when it connects to a node's client-facing port.
@@ -39,7 +39,7 @@ pub struct LeafFiles {
 pub struct ClusterPki {
     _dir: tempfile::TempDir,
     /// PEM path of the CA certificate -- the single trust anchor every leaf
-    /// chains to. Wired into each node's `dream.toml [dist] tls_ca`.
+    /// chains to. Wired into each node's `dreamvm.toml [dist] tls_ca`.
     pub ca_pem: PathBuf,
     /// Per-node dist leaves, indexed parallel to the node list (n1, n2, n3).
     pub node_dist: Vec<LeafFiles>,

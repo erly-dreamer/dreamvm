@@ -237,9 +237,9 @@ class ProductionDefaultSpotTests(unittest.TestCase):
         self.assertEqual(
             report["subject"]["scrubbed_environment"],
             {
-                "DREAM_EMBED_OTP_ROOT": None,
-                "DREAM_EMBED_OTP_ARCHIVE": None,
-                "DREAM_EMBED_OTP_ZIP_POLICY": None,
+                "DREAMVM_EMBED_OTP_ROOT": None,
+                "DREAMVM_EMBED_OTP_ARCHIVE": None,
+                "DREAMVM_EMBED_OTP_ZIP_POLICY": None,
             },
         )
         self.assertEqual(
@@ -258,7 +258,7 @@ class ProductionDefaultSpotTests(unittest.TestCase):
 
     def test_embed_inputs_and_disk_resolution_cannot_enter_the_spot(self) -> None:
         subject_payload = json.loads(self.fixture("subject.json"))
-        subject_payload["scrubbed_environment"]["DREAM_EMBED_OTP_ZIP_POLICY"] = "deflated"
+        subject_payload["scrubbed_environment"]["DREAMVM_EMBED_OTP_ZIP_POLICY"] = "deflated"
         with self.assertRaisesRegex(ReportError, "every embedded input as scrubbed"):
             build_spot_report([self.fixture("criterion.txt")], subject_payload)
 

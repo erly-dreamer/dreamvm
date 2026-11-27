@@ -1,4 +1,4 @@
-//! `dreamvm config`: validate `dream.toml` and inspect effective 8-rung provenance.
+//! `dreamvm config`: validate `dreamvm.toml` and inspect effective 8-rung provenance.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,42 +21,42 @@ pub struct ConfigArgs {
 /// Subcommands under `dreamvm config`.
 #[derive(Subcommand, Debug)]
 pub enum ConfigSubcommand {
-    /// Parse and validate `dream.toml`, profiles, targets, and environment overrides without booting the VM.
+    /// Parse and validate `dreamvm.toml`, profiles, targets, and environment overrides without booting the VM.
     Check {
-        /// Project directory containing `dream.toml` (defaults to `.`).
+        /// Project directory containing `dreamvm.toml` (defaults to `.`).
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Explicit operator runtime config file (overrides `DREAM_CONFIG`).
+        /// Explicit operator runtime config file (overrides `DREAMVM_CONFIG`).
         #[arg(long = "config", value_name = "FILE")]
         config: Option<PathBuf>,
-        /// Active profile name (overrides `DREAM_PROFILE`).
+        /// Active profile name (overrides `DREAMVM_PROFILE`).
         #[arg(long = "profile", value_name = "NAME")]
         profile: Option<String>,
         /// Target triple or family for `[targets.<target>]` resolution.
         #[arg(long = "target", value_name = "TRIPLE")]
         target: Option<String>,
-        /// Ignore `dream.local.toml` as in CI and `--locked` builds.
+        /// Ignore `dreamvm.local.toml` as in CI and `--locked` builds.
         #[arg(long = "locked")]
         locked: bool,
     },
     /// Resolve and print every configuration setting alongside its winning 8-rung provenance source.
     ///
     /// Resolution uses the daemon policy: the default profile is `prod`
-    /// unless `--profile` or `DREAM_PROFILE` selects another.
+    /// unless `--profile` or `DREAMVM_PROFILE` selects another.
     Effective {
-        /// Project directory containing `dream.toml` (defaults to `.`).
+        /// Project directory containing `dreamvm.toml` (defaults to `.`).
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Explicit operator runtime config file (overrides `DREAM_CONFIG`).
+        /// Explicit operator runtime config file (overrides `DREAMVM_CONFIG`).
         #[arg(long = "config", value_name = "FILE")]
         config: Option<PathBuf>,
-        /// Active profile name (overrides `DREAM_PROFILE`).
+        /// Active profile name (overrides `DREAMVM_PROFILE`).
         #[arg(long = "profile", value_name = "NAME")]
         profile: Option<String>,
         /// Target triple or family for `[targets.<target>]` resolution.
         #[arg(long = "target", value_name = "TRIPLE")]
         target: Option<String>,
-        /// Ignore `dream.local.toml` as in CI and `--locked` builds.
+        /// Ignore `dreamvm.local.toml` as in CI and `--locked` builds.
         #[arg(long = "locked")]
         locked: bool,
         /// Emit structured JSON output instead of a human-readable table.
@@ -82,10 +82,10 @@ pub fn run(args: ConfigArgs) -> ExitCode {
                     return ExitCode::from(EXIT_USAGE);
                 }
             };
-            let base_toml = path.join("dream.toml");
+            let base_toml = path.join("dreamvm.toml");
             if config.is_none() && env.config_path.is_none() && !base_toml.is_file() {
                 eprintln!(
-                    "error: no dream.toml found in {} (run `dreamvm init` to initialize one)",
+                    "error: no dreamvm.toml found in {} (run `dreamvm init` to initialize one)",
                     path.display()
                 );
                 return ExitCode::from(EXIT_USAGE);
@@ -101,7 +101,7 @@ pub fn run(args: ConfigArgs) -> ExitCode {
                 Ok(res) => {
                     let proj = res.effective.project_name.as_deref().unwrap_or("<unnamed>");
                     println!(
-                        "ok: dream.toml valid (project={proj}, runtime={}, profile={}, target={})",
+                        "ok: dreamvm.toml valid (project={proj}, runtime={}, profile={}, target={})",
                         res.effective.runtime.as_str(),
                         res.active_profile,
                         res.active_target

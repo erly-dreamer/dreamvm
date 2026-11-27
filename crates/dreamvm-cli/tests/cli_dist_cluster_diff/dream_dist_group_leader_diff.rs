@@ -187,7 +187,7 @@ fn remote_group_leaders_route_output_and_reports_like_otp() {
         command.args(prefix);
         let target_out = command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .args(["+P", "1024", "-noshell", "-setcookie", cookie])
             .args(["-eval", &target_eval(target, &requester_node)])

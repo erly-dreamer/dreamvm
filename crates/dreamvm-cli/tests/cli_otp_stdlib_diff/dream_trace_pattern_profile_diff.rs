@@ -37,7 +37,7 @@ fn run_probe(otp_root: &Path, code_path: &Path, dream: bool) -> String {
         .args(["-noshell", "-pa"])
         .arg(code_path)
         .args(["-s", "dream_trace_pattern_profile_probe", "main"])
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     run_wall_bounded(command, Duration::from_secs(if dream { 60 } else { 30 }))
 }

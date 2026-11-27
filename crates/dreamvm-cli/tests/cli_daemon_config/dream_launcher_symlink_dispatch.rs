@@ -24,7 +24,7 @@ fn erl_symlink_otp_compat_dispatch_accepts_plus_b_noshell() {
     // `dreamvm daemon: ...` progress/shutdown notes must NOT leak there (OTP's
     // own `erl` emits none of them). The clean exit-0 above already proves the
     // orderly shutdown; this asserts the boot did not pollute stdout. (The
-    // notes remain recoverable on the operator's terms via `DREAM_LOG=info`.)
+    // notes remain recoverable on the operator's terms via `DREAMVM_LOG=info`.)
     assert!(
         !stdout.contains("dreamvm daemon"),
         "erl +B -noshell stdout must carry no daemon chatter (OTP-faithful \
@@ -117,9 +117,9 @@ fn symlink_and_pinned_elixir(
     dream
         .args(args)
         .current_dir(tmp.path())
-        .env("DREAM_OTP_ROOT", &otp)
+        .env("DREAMVM_OTP_ROOT", &otp)
         .env("RUST_LOG", "off")
-        .env("DREAM_LOG", "off");
+        .env("DREAMVM_LOG", "off");
     let mut pinned = std::process::Command::new(elixir.join("bin").join(name));
     pinned.args(args).current_dir(tmp.path()).env("PATH", path);
     Some((

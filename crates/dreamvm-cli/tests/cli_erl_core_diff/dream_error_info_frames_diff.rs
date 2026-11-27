@@ -48,9 +48,9 @@ fn dream_command(otp: &OtpInstallation, fixture: &Path, schedulers: &str) -> Com
         .arg("run")
         .arg(fixture)
         .arg("error_info_frames:run/0")
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", schedulers)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", schedulers)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

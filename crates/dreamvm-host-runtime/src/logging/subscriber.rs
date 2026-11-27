@@ -6,12 +6,12 @@
 //! is already set (e.g. the operator installed their own, or `init` was already
 //! called), it is a no-op and returns `false` rather than panicking.
 //!
-//! The env filter honours `DREAM_LOG` first, then `RUST_LOG`, then falls back
-//! to the supplied default directive. `DREAM_LOG` is the DREAM-specific knob so
+//! The env filter honours `DREAMVM_LOG` first, then `RUST_LOG`, then falls back
+//! to the supplied default directive. `DREAMVM_LOG` is the DREAM-specific knob so
 //! an operator can tune VM log verbosity without disturbing an embedding
 //! application's `RUST_LOG`.
 //!
-//! `DREAM_LOG_FILE=<path>` routes the fmt layer to a file instead of the
+//! `DREAMVM_LOG_FILE=<path>` routes the fmt layer to a file instead of the
 //! default stderr (the file target also disables ANSI escapes). The file is
 //! opened append-or-create, the same stance as OTP's `logger_std_h` file
 //! handler (default modes `[raw,append,delayed_write]`), so a restart does not
@@ -58,7 +58,7 @@ pub struct Rotation {
 /// A resolved file target for the tracing fmt layer.
 ///
 /// Built by `dreamvm-cli` from the resolved `VmConfig` (the env >
-/// `dream.toml` > default fold lives in `dreamvm-config`). `rotation = None`
+/// `dreamvm.toml` > default fold lives in `dreamvm-config`). `rotation = None`
 /// is an unbounded single append file;
 /// `Some(_)` arms size-based rolling.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,7 +72,7 @@ pub struct FileTarget {
 /// Initialise the global `tracing` subscriber with no explicit file target.
 ///
 /// Convenience wrapper over [`init_with_target`] that resolves the file target
-/// from `DREAM_LOG_FILE` alone (no `dream.toml` rung). Callers that have a
+/// from `DREAMVM_LOG_FILE` alone (no `dreamvm.toml` rung). Callers that have a
 /// resolved `VmConfig` should use [`init_with_target`] so the `[logging] file`
 /// rung is honoured.
 pub fn init(format: Format, default_directive: &str) -> bool {
@@ -83,10 +83,10 @@ pub fn init(format: Format, default_directive: &str) -> bool {
 ///
 /// - `format` selects text or JSON output.
 /// - `default_directive` is the env-filter directive used when neither
-///   `DREAM_LOG` nor `RUST_LOG` is set (e.g. `"info"`).
+///   `DREAMVM_LOG` nor `RUST_LOG` is set (e.g. `"info"`).
 /// - `file` is the resolved file target (built by the CLI from `VmConfig`,
-///   which folds `DREAM_LOG_FILE` > `dream.toml [logging] file` > stderr).
-///   `None` falls back to reading `DREAM_LOG_FILE` directly so callers without
+///   which folds `DREAMVM_LOG_FILE` > `dreamvm.toml [logging] file` > stderr).
+///   `None` falls back to reading `DREAMVM_LOG_FILE` directly so callers without
 ///   a resolved config (and the legacy env-only path) still route to a file.
 ///   An unwritable path warns and falls back to stderr (degrade, never crash).
 ///   When the target carries a rotation policy, the file is size-rolled.
@@ -109,7 +109,7 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
         // contract (an `escript`/`-eval` result, a compat-tool's emitted bytes),
         // and VM/error logs must never pollute it. This mirrors OTP, which sends
         // its progress + error logs to stderr (the tty / `standard_error`), never
-        // the program's stdout. `DREAM_LOG_FILE` / `[logging] file` still redirect
+        // the program's stdout. `DREAMVM_LOG_FILE` / `[logging] file` still redirect
         // to a file; only the no-file default moved off stdout.
         None => BoxMakeWriter::new(std::io::stderr),
     };
@@ -156,13 +156,13 @@ fn open_writer(target: &FileTarget) -> BoxMakeWriter {
     }
 }
 
-/// Resolve `DREAM_LOG_FILE` into an unrotated file target, if configured.
+/// Resolve `DREAMVM_LOG_FILE` into an unrotated file target, if configured.
 ///
 /// Unset or empty: `None` (stderr default). The env rung never carries rotation
-/// (rotation is a `dream.toml`-only deployment knob), so the legacy
-/// `DREAM_LOG_FILE` quick-knob stays an unbounded single file, unchanged.
+/// (rotation is a `dreamvm.toml`-only deployment knob), so the legacy
+/// `DREAMVM_LOG_FILE` quick-knob stays an unbounded single file, unchanged.
 fn file_target_from_env() -> Option<FileTarget> {
-    let path = std::env::var_os("DREAM_LOG_FILE")?;
+    let path = std::env::var_os("DREAMVM_LOG_FILE")?;
     if path.is_empty() {
         return None;
     }
@@ -185,7 +185,7 @@ fn open_log_file(path: &Path) -> Option<Arc<File>> {
             // The subscriber is not installed yet, so eprintln! is the only
             // channel that reliably reaches the operator here.
             eprintln!(
-                "dreamvm: DREAM_LOG_FILE={} is not writable ({e}); logging to stderr instead",
+                "dreamvm: DREAMVM_LOG_FILE={} is not writable ({e}); logging to stderr instead",
                 path.display()
             );
             None
@@ -193,9 +193,9 @@ fn open_log_file(path: &Path) -> Option<Arc<File>> {
     }
 }
 
-/// Build the env filter: `DREAM_LOG` > `RUST_LOG` > `default_directive`.
+/// Build the env filter: `DREAMVM_LOG` > `RUST_LOG` > `default_directive`.
 fn build_filter(default_directive: &str) -> EnvFilter {
-    if let Ok(dream_log) = std::env::var("DREAM_LOG")
+    if let Ok(dream_log) = std::env::var("DREAMVM_LOG")
         && let Ok(f) = EnvFilter::try_new(&dream_log)
     {
         return f;
@@ -214,7 +214,7 @@ fn build_filter(default_directive: &str) -> EnvFilter {
 /// backend logs the full CLIF body at INFO for every compiled function. That
 /// is diagnostic compiler chatter, not an operator notice, and it pollutes
 /// `dreamvm run` stderr and cold-run timing. Keep the default quiet while leaving
-/// `DREAM_LOG` / `RUST_LOG` explicit overrides untouched.
+/// `DREAMVM_LOG` / `RUST_LOG` explicit overrides untouched.
 fn default_filter_directive(directive: &str) -> String {
     let lower = directive.to_ascii_lowercase();
     if lower == "off" || lower.contains("cranelift_jit::backend") {
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn build_filter_falls_back_to_default_when_env_unset() {
-        // With no DREAM_LOG / RUST_LOG, the default directive applies. We can
+        // With no DREAMVM_LOG / RUST_LOG, the default directive applies. We can
         // only assert it constructs without panicking; EnvFilter has no public
         // accessor for the parsed directives.
         let _ = build_filter("warn");
@@ -341,7 +341,7 @@ mod tests {
 
     // `open_log_file` is tested directly with explicit paths (the crate's
     // pattern for env-sensitive code: factor the env read out so the logic
-    // is testable without mutating process-global env). The DREAM_LOG_FILE
+    // is testable without mutating process-global env). The DREAMVM_LOG_FILE
     // env plumbing itself is covered end-to-end by
     // `tests/log_file_target.rs`, which re-execs the test binary with the
     // env set on the child `Command`.

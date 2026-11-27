@@ -343,7 +343,7 @@ fn dream_logger_internals_match_otp() {
             .arg("escript")
             .arg(&script)
             .arg(&dream_work)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off"),
         "dreamvm escript",
     );

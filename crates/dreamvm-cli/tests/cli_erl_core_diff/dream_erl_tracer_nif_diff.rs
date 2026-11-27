@@ -68,7 +68,7 @@ fn erl_tracer_nifs_match_pinned_otp() {
         };
         let output = command
             .args(["-noshell", "-eval", &expr])
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .output()
             .expect("run erl_tracer probe");

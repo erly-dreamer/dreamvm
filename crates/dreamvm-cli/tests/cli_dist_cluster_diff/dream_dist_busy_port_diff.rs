@@ -152,7 +152,7 @@ fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
     };
     let mut sender = command
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off")
         .args([
             "+zdbbl",

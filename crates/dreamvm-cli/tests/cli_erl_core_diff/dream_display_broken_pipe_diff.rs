@@ -185,8 +185,8 @@ fn dream_command(otp: &OtpInstallation, script: &Path) -> Command {
     command
         .arg("escript")
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

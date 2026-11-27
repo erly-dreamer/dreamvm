@@ -27,7 +27,7 @@ fn run(dream: bool, otp: &Path, cwd: &Path, expr: &str, envs: &[(&str, &str)]) -
     command
         .args(["-noshell", "-boot", "no_dot_erlang", "-eval", expr])
         .current_dir(cwd)
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off")
         .env_remove("ERL_CRASH_DUMP")
         .env_remove("ERL_CRASH_DUMP_SECONDS")

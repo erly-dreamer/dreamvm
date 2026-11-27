@@ -193,7 +193,7 @@ fn run_driver(
         .args(prefix_args)
         .arg(script)
         .arg(dir)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dialyzer escript");

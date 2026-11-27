@@ -113,7 +113,7 @@ fn run(command: &Path, prefix: &[&str], script: &Path, otp_root: &Path) -> Vec<S
     let output = Command::new(command)
         .args(prefix)
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("run UDP ancillary probe");

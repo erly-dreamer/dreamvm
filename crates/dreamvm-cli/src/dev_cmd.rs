@@ -4,7 +4,7 @@
 //!
 //! Supports both:
 //! - **Topology A (BEAM-Outer):** `mix.exs` (Elixir / Phoenix), `gleam.toml` (Gleam 1.19+),
-//!   `rebar.config` (Erlang), or `dream.toml`, running a persistent in-process `VmIsolate`
+//!   `rebar.config` (Erlang), or `dreamvm.toml`, running a persistent in-process `VmIsolate`
 //!   with zero-config `:erlang.load_nif/2` Rustler `cdylib` interception, `.ex`/`.heex`/`.erl`/`.gleam`
 //!   recompilation, 3-rung `config/*.exs` sandbox diffing, and live `deps` hot-mounting.
 //! - **Topology B (Rust-Outer):** Cargo binary crates (`src/main.rs`) embedding `dreamvm`,
@@ -89,14 +89,14 @@ pub enum BeamBuildTool {
     Gleam,
     /// Erlang rebar3 (`rebar.config`).
     Rebar3,
-    /// Standalone `dream.toml`.
+    /// Standalone `dreamvm.toml`.
     DreamManifest,
 }
 
 /// Auto-detected project topology for `dreamvm dev`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevTopology {
-    /// BEAM owns the outer entrypoint (`mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`).
+    /// BEAM owns the outer entrypoint (`mix.exs`, `gleam.toml`, `rebar.config`, `dreamvm.toml`).
     BeamOuter {
         /// Project root directory.
         root: PathBuf,
@@ -118,7 +118,7 @@ pub enum DevTopology {
 ///
 /// # Errors
 ///
-/// Returns a human-readable error if no Mix, Gleam, rebar3, `dream.toml`, or Cargo binary
+/// Returns a human-readable error if no Mix, Gleam, rebar3, `dreamvm.toml`, or Cargo binary
 /// project is found in `project_dir`.
 pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String> {
     let root = project_dir
@@ -130,7 +130,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     let mix_exs = root.join("mix.exs");
     let gleam_toml = root.join("gleam.toml");
     let rebar_cfg = root.join("rebar.config");
-    let dream_manifest = root.join("dream.toml");
+    let dream_manifest = root.join("dreamvm.toml");
 
     if mix_exs.is_file() {
         let src = std::fs::read_to_string(&mix_exs).unwrap_or_default();
@@ -169,7 +169,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     }
 
     Err(format!(
-        "no `mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`, or Rust binary `Cargo.toml` found in {}",
+        "no `mix.exs`, `gleam.toml`, `rebar.config`, `dreamvm.toml`, or Rust binary `Cargo.toml` found in {}",
         root.display()
     ))
 }
@@ -3010,7 +3010,7 @@ fn sync_companion_modules_to_dev_ebin(
     root: &Path,
     leaves: &[DiscoveredLeafCrate],
 ) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(root.join("dream.toml")).ok()?;
+    let raw = std::fs::read_to_string(root.join("dreamvm.toml")).ok()?;
     let doc = dreamvm_host_runtime::config::UnifiedDreamToml::parse(&raw).ok()?;
     let resolved = dreamvm_host_runtime::config::resolve_unified(
         &dreamvm_host_runtime::config::UnifiedResolveInputs {

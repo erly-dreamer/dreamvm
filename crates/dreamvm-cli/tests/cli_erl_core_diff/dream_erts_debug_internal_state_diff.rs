@@ -155,8 +155,8 @@ impl Probe {
             .args(["-noshell", "-pa"])
             .arg(&*self.dir)
             .args(["-eval", &format!("dream_internal_state_probe:{entry}().")])
-            .env("DREAM_OTP_ROOT", &self.otp_root)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", &self.otp_root)
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         support::run_bounded(command, WALL)
     }

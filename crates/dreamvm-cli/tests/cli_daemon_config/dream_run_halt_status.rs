@@ -27,8 +27,8 @@ fn compare_halt(function: &str, status: i32) {
         .arg("run")
         .arg(fixture)
         .arg(format!("standalone_entry_status:{function}/0"))
-        .env("DREAM_OTP_ROOT", otp)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream, Duration::from_secs(10));
     assert!(
@@ -83,7 +83,7 @@ fn standalone_integer_process_exit_is_not_a_halt_status() {
             "standalone_entry_status",
         ))
         .arg("standalone_entry_status:integer_exit/0")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let result = support::run_bounded(command, Duration::from_secs(10));
     assert!(!result.timed_out, "{}", result.combined());

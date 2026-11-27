@@ -299,8 +299,8 @@ fn erl_command(
         .arg(code_path)
         .args(["-run", probe, "main"])
         .arg(probe_arg)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

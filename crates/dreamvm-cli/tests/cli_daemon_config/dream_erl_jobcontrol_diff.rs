@@ -63,7 +63,7 @@
 //! driver (forking with a controlling terminal needs `unsafe` in Rust, which
 //! this crate forbids per ADR 0009; the driver uses an available Python 3
 //! interpreter), a
-//! `+S 1` / `DREAM_SCHEDULERS=1` single-scheduler pin so emission is
+//! `+S 1` / `DREAMVM_SCHEDULERS=1` single-scheduler pin so emission is
 //! deterministic, paced keystrokes, and hard wall-clock caps so a wedged shell
 //! cannot hang the test. Skips when `/dev/ptmx`, python3, or the pinned OTP is
 //! unavailable.
@@ -136,14 +136,14 @@ fn run_driver(
             .arg(&driver)
             .arg(&target)
             // `+S 1`: single scheduler so emission is timing-deterministic. OTP
-            // honours `+S`; DREAM honours `DREAM_SCHEDULERS` (set below), which
+            // honours `+S`; DREAM honours `DREAMVM_SCHEDULERS` (set below), which
             // outranks the flag -- pin both so neither VM's N=cores default perturbs
             // the byte stream.
             .arg("+S")
             .arg("1")
             .env("PATH", toolchain_path(otp_root))
             .env("RUST_LOG", "off")
-            .env("DREAM_SCHEDULERS", "1"),
+            .env("DREAMVM_SCHEDULERS", "1"),
         backstop,
     );
     String::from_utf8_lossy(&out.stdout).into_owned()

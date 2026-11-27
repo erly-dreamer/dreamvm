@@ -44,7 +44,7 @@ fn rust_callbacks_match_stock_otp_event_handler_ownership() {
     let native = Command::new("timeout")
         .arg("60s")
         .arg(env!("CARGO_BIN_EXE_dreamvm-native-event-handler-example"))
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .output()
         .unwrap();
     assert_eq!(observations(&native), EXPECTED);

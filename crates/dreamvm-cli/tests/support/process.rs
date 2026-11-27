@@ -51,7 +51,7 @@ pub fn scaled(base: std::time::Duration) -> std::time::Duration {
 /// Load is the second multiplier and the one this cannot know: the same cold
 /// `mix test` measured 33s alone and 85s inside a saturated whole-workspace
 /// run. So the build is handled here, where it is knowable, and
-/// `DREAM_TEST_TIMEOUT_SCALE` (a positive multiplier) covers the host. Raise it
+/// `DREAMVM_TIMEOUT_SCALE` (a positive multiplier) covers the host. Raise it
 /// on a loaded CI runner rather than editing the constants, so the numbers keep
 /// describing the work instead of the worst environment anyone has run them in.
 ///
@@ -62,7 +62,7 @@ pub fn scaled(base: std::time::Duration) -> std::time::Duration {
 /// that shell out to the pinned OTP toolchain take flat constants because
 /// DREAM's build profile does not touch them.
 pub fn timeout_scale() -> f64 {
-    std::env::var("DREAM_TEST_TIMEOUT_SCALE")
+    std::env::var("DREAMVM_TIMEOUT_SCALE")
         .ok()
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|scale| scale.is_finite() && *scale > 0.0)

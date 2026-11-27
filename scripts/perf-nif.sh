@@ -48,7 +48,7 @@
 # USAGE
 #   scripts/perf-nif.sh
 #   REPEAT=7 scripts/perf-nif.sh
-#   DREAM_CLI_BIN=/path/dreamvm scripts/perf-nif.sh
+#   DREAMVM_BIN=/path/dreamvm scripts/perf-nif.sh
 #   HASH_ITERS=400 ZSTD_ITERS=200 ... (per-row size overrides, see below)
 #   JIFFY_EBIN=/path/to/jiffy/ebin scripts/perf-nif.sh
 #
@@ -61,7 +61,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
+DREAMVM_BIN="${DREAMVM_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 
 # Resolve the pinned OTP install through mise (see perf-subsystems.sh); a
@@ -91,7 +91,7 @@ JIFFY_ITERS="${JIFFY_ITERS:-1500}"
 ZSTD_SIZE="${ZSTD_SIZE:-1048576}"    # zstd payload bytes (compress+decompress)
 ZSTD_ITERS="${ZSTD_ITERS:-800}"
 
-[[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
+[[ -x "$DREAMVM_BIN" ]] || { echo "error: DREAM binary not found at $DREAMVM_BIN" >&2; exit 1; }
 [[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
 [[ -x "$ERLC" ]] || { echo "error: pinned mise erlc not found at $ERLC; run 'mise install'" >&2; exit 1; }
 [[ -f "$RIG_SRC" ]] || { echo "error: rig source not found at $RIG_SRC" >&2; exit 1; }
@@ -136,7 +136,7 @@ declare -A DBI DBC CBI CBC
 S_LEVELS="1"
 echo "boot baselines per +S level (subtracted from same-S rows):"
 for s in $S_LEVELS; do
-    run_counters "$tmp/dboot_$s" "$DREAM_CLI_BIN" erl +S "$s" -noshell -eval 'halt(0).'
+    run_counters "$tmp/dboot_$s" "$DREAMVM_BIN" erl +S "$s" -noshell -eval 'halt(0).'
     run_counters "$tmp/cboot_$s" "$ERL" +S "$s" +sbwt none -noshell -eval 'halt(0).'
     DBI[$s]="$(counter "$tmp/dboot_$s" instructions)"
     DBC[$s]="$(counter "$tmp/dboot_$s" cycles)"
@@ -159,7 +159,7 @@ row() {
     local d_out="$tmp/${name}_d" c_out="$tmp/${name}_c"
 
     local d_ans c_ans
-    d_ans="$(timeout 180 "$DREAM_CLI_BIN" erl +S "$s" -noshell -pa "$BEAMDIR" -eval "$expr" 2>/dev/null | tail -1)" || d_ans="DREAM-RUN-FAILED"
+    d_ans="$(timeout 180 "$DREAMVM_BIN" erl +S "$s" -noshell -pa "$BEAMDIR" -eval "$expr" 2>/dev/null | tail -1)" || d_ans="DREAM-RUN-FAILED"
     c_ans="$(timeout 180 "$ERL" +S "$s" +sbwt none -noshell -pa "$BEAMDIR" $otp_pa -eval "$expr" 2>/dev/null | tail -1)" || c_ans="OTP-RUN-FAILED"
     if [[ -z "$d_ans" || "$d_ans" != "$c_ans" ]]; then
         echo "$name @ +S$s: CORRECTNESS MISMATCH dream='$d_ans' otp='$c_ans' -- row skipped"
@@ -167,7 +167,7 @@ row() {
         return
     fi
 
-    run_counters "$d_out" "$DREAM_CLI_BIN" erl +S "$s" -noshell -pa "$BEAMDIR" -eval "$expr" \
+    run_counters "$d_out" "$DREAMVM_BIN" erl +S "$s" -noshell -pa "$BEAMDIR" -eval "$expr" \
         || { echo "$name @ +S$s: dream perf run failed"; fail=1; return; }
     run_counters "$c_out" "$ERL" +S "$s" +sbwt none -noshell -pa "$BEAMDIR" $otp_pa -eval "$expr" \
         || { echo "$name @ +S$s: otp perf run failed"; fail=1; return; }

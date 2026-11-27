@@ -130,7 +130,7 @@ fn start_interactive_noshell_raw_matches_otp() {
     dream_cmd
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = res_lines(&run_capped(dream_cmd, Duration::from_secs(60)));
 
@@ -201,7 +201,7 @@ fn start_interactive_zero_arity_matches_otp() {
     dream_cmd
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = res_lines(&run_capped(dream_cmd, Duration::from_secs(60)));
 
@@ -267,7 +267,7 @@ fn init_send_does_not_raise_badarg() {
     dream_cmd
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = res_lines(&run_capped(dream_cmd, Duration::from_secs(30)));
 
@@ -331,7 +331,7 @@ fn etop_text_report_reaches_output_like_otp() {
     dream_cmd
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream_out = run_capped(dream_cmd, Duration::from_secs(30));
     assert!(

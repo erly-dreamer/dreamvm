@@ -119,7 +119,7 @@ fn run_dream_in(
     cmd.arg("escript")
         .arg(script)
         .args(args)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     if let Some(d) = cwd {
         cmd.current_dir(d);

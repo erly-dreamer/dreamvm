@@ -6,7 +6,7 @@
 //!      binary and puts it somewhere").
 //!   2. Run `<tmp>/dreamvm link` to create the compat symlinks.
 //!   3. Invoke the binary THROUGH those symlinks with no disk OTP reachable
-//!      (`DREAM_OTP_ROOT` unset, `PATH` containing no real `erl`). The only OTP
+//!      (`DREAMVM_OTP_ROOT` unset, `PATH` containing no real `erl`). The only OTP
 //!      source is the blob embedded in the binary at build time.
 //!   4. Assert that `erl`, `erlc`, and `escript` all work -- boot from the
 //!      embedded OTP and dispatch correctly by symlink basename.
@@ -21,12 +21,12 @@
 //! ## Why `#[ignore]`
 //!
 //! This test spawns the real `dreamvm` binary (which needs to be built with
-//! `DREAM_EMBED_OTP_ROOT` set so the OTP set is actually embedded), copies it,
+//! `DREAMVM_EMBED_OTP_ROOT` set so the OTP set is actually embedded), copies it,
 //! and runs it multiple times. It is acceptance-tier: heavy (a full erlc +
 //! escript run on top of an erl boot), slow (~15-30s), and requires the
 //! `embedded-otp` feature (default ON). Run via:
 //!
-//!   DREAM_EMBED_OTP_ROOT=/home/devuser/.local/share/mise/installs/erlang/29.0.5 \
+//!   DREAMVM_EMBED_OTP_ROOT=/home/devuser/.local/share/mise/installs/erlang/29.0.5 \
 //!     cargo test -p dreamvm-cli -- --ignored dreamvm_link_copy_anywhere
 //!
 //! or via `just acceptance`.
@@ -61,7 +61,7 @@ fn no_disk_otp_env(cmd: &mut Command) -> &mut Command {
             std::env::var("HOME").unwrap_or_else(|_| "/root".into()),
         )
         .env("TERM", "dumb")
-        // /usr/bin:/bin intentionally has no Erlang install; DREAM_OTP_ROOT is
+        // /usr/bin:/bin intentionally has no Erlang install; DREAMVM_OTP_ROOT is
         // unset (env_clear) so the embedded blob is the only OTP source.
         .env("PATH", "/usr/bin:/bin")
 }
@@ -113,7 +113,7 @@ fn run_cmd(cmd: &mut Command) -> (String, std::process::ExitStatus) {
 ///   (d) `<tmp>/erlc <tiny.erl>` writes a `.beam`.
 ///   (e) `<tmp>/escript <tiny.escript>` prints "ESCRIPT_OK".
 #[test]
-#[ignore = "acceptance-tier: spawns the real binary, requires embedded-otp feature + DREAM_EMBED_OTP_ROOT at build time; run via `cargo test -- --ignored` or `just acceptance`"]
+#[ignore = "acceptance-tier: spawns the real binary, requires embedded-otp feature + DREAMVM_EMBED_OTP_ROOT at build time; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dreamvm_link_copy_anywhere_embedded_otp() {
     let bin = test_binary();
     assert!(bin.is_file(), "test binary missing: {}", bin.display());
@@ -123,7 +123,7 @@ fn dreamvm_link_copy_anywhere_embedded_otp() {
     if !binary_has_embedded_otp(&bin) {
         eprintln!(
             "skip: dreamvm_link_copy_anywhere_embedded_otp -- binary was built \
-             without the embedded-otp feature (build with DREAM_EMBED_OTP_ROOT set \
+             without the embedded-otp feature (build with DREAMVM_EMBED_OTP_ROOT set \
              and the default features)."
         );
         return;

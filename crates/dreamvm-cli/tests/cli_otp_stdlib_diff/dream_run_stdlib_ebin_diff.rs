@@ -4,7 +4,7 @@
 //! ## The gap this locks down
 //!
 //! `dreamvm run <mod> <mfa>` used to build its default code path from
-//! `--pa`/`--pz`/`ERL_LIBS`/`dream.toml` only. It never put the OTP stdlib /
+//! `--pa`/`--pz`/`ERL_LIBS`/`dreamvm.toml` only. It never put the OTP stdlib /
 //! kernel `ebin` dirs on the path, so a module that called a *pure-Erlang*
 //! stdlib function -- one with no native BIF, e.g. `lists:foldl/3` or
 //! `string:uppercase/1` -- raised `undef` unless the user passed
@@ -13,7 +13,7 @@
 //!
 //! `run` now reuses the daemon/`erl` OTP resolution
 //! (`daemon_cmd::augment_run_code_path_with_otp_libs`, honouring
-//! `DREAM_OTP_ROOT` + the embedded set) to append the stdlib/kernel ebins to the
+//! `DREAMVM_OTP_ROOT` + the embedded set) to append the stdlib/kernel ebins to the
 //! default path, so those calls resolve with no `--pa`.
 //!
 //! Note the native higher-order BIFs (`lists:sort/2`, `usort/2`, `merge/3`,

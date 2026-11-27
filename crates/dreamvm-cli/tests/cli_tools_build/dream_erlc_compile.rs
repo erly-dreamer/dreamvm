@@ -66,7 +66,7 @@ fn dream_erlc_compiles_real_source_with_otp_equivalent_behaviour() {
         .arg("-o")
         .arg(&dream_out)
         .arg(&src)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .status()
         .expect("spawn dreamvm erlc");

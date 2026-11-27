@@ -152,8 +152,8 @@ fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", "dream_trace_ctx_probe:main()."])
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
         .expect("run probe");
@@ -250,7 +250,7 @@ fn scalar_match_consumers_match_pinned_otp() {
                 "-eval",
                 "io:format(\"~0p~n\", [{binary_match_admission:scalar_match_probe(), bin_match:scalar_external(<<1:32,2:32>>, 4)}]), halt(0).",
             ])
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off");
         let output = support::run_bounded(command, Duration::from_secs(45));
         assert!(

@@ -183,7 +183,7 @@ impl Run {
 fn required_otp_root() -> PathBuf {
     let otp = support::canonical_otp().expect(
         "halt-semantics coverage requires the mise.toml-pinned OTP `erl` on PATH or a \
-         valid DREAM_OTP_ROOT; run `mise install`",
+         valid DREAMVM_OTP_ROOT; run `mise install`",
     );
     otp.executable("epmd")
         .unwrap_or_else(|error| panic!("invalid selected OTP installation: {error}"));
@@ -207,7 +207,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> Run {
     command
         .arg("escript")
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env_remove("ERL_FLAGS")
         .env_remove("ERL_AFLAGS")
         .env_remove("ERL_ZFLAGS")

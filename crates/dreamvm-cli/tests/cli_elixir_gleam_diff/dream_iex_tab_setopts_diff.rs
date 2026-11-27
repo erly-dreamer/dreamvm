@@ -52,12 +52,12 @@ fn run_escript(bin: &Path, subcommand: bool, otp_root: &Path, script: &Path) -> 
     }
     let out = cmd
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         // K-A chunk 6: byte-exact iex/PTY-shaped diff -- pin the dream VM to a
         // single scheduler so the N=cores default does not perturb timing or
-        // ordering (DREAM_SCHEDULERS outranks the debug test-pin; OTP ignores it).
-        .env("DREAM_SCHEDULERS", "1")
+        // ordering (DREAMVM_SCHEDULERS outranks the debug test-pin; OTP ignores it).
+        .env("DREAMVM_SCHEDULERS", "1")
         .output()
         .expect("spawn escript");
     String::from_utf8_lossy(&out.stdout).into_owned()

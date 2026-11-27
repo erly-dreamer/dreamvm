@@ -80,7 +80,7 @@ fn code_purge_after_delete_returns_like_otp() {
         .arg("-noshell")
         .arg("-eval")
         .arg(&eval)
-        .env("DREAM_EMBED_OTP_ROOT", &otp_root)
+        .env("DREAMVM_EMBED_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let actual = support::run_bounded(dream, Duration::from_secs(40));
     assert!(

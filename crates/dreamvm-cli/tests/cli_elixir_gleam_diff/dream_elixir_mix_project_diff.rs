@@ -131,8 +131,8 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
     dream_cmd
         .args(["mix", "test", "--seed", "0"])
         .current_dir(&dream_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("MIX_ENV", "test")
         .env("RUST_LOG", "off");
@@ -231,8 +231,8 @@ fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
             let mut cmd = Command::new(support::dream_bin());
             cmd.args(["mix", "run", "--no-compile", "--no-start", "-e", probe])
                 .current_dir(project)
-                .env("DREAM_OTP_ROOT", &otp_root)
-                .env("DREAM_ELIXIR_ROOT", &elixir_root)
+                .env("DREAMVM_OTP_ROOT", &otp_root)
+                .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
                 .env("ELIXIR_ERL_OPTIONS", "+fnu")
                 .env("RUST_LOG", "off");
             support::run_bounded(cmd, dream_timeout)
@@ -442,8 +442,8 @@ fn assert_dep_mix_suite_matches_oracle(fixture_name: &str, scratch_prefix: &str)
     dream_cmd
         .args(["mix", "test", "--seed", "0"])
         .current_dir(&dream_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("HEX_OFFLINE", "1")
         .env("MIX_ENV", "test")

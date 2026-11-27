@@ -496,8 +496,8 @@ fn check_runtime_profile(bundle: &dreamvm_core_code::RuntimeBundle) -> Check {
 }
 
 fn check_runtime_overrides() -> Check {
-    let otp = std::env::var_os("DREAM_OTP_ROOT").map(PathBuf::from);
-    let elixir = std::env::var_os("DREAM_ELIXIR_ROOT").map(PathBuf::from);
+    let otp = std::env::var_os("DREAMVM_OTP_ROOT").map(PathBuf::from);
+    let elixir = std::env::var_os("DREAMVM_ELIXIR_ROOT").map(PathBuf::from);
     check_runtime_override_paths(otp.as_deref(), elixir.as_deref())
 }
 
@@ -527,7 +527,7 @@ fn check_runtime_override_paths(
             return Check::fail(
                 "runtime overrides",
                 format!(
-                    "DREAM_OTP_ROOT={} has no lib/*/ebin runtime tree",
+                    "DREAMVM_OTP_ROOT={} has no lib/*/ebin runtime tree",
                     root.display()
                 ),
             );
@@ -543,7 +543,7 @@ fn check_runtime_override_paths(
             return Check::fail(
                 "runtime overrides",
                 format!(
-                    "DREAM_ELIXIR_ROOT={} has no lib/elixir/ebin runtime tree",
+                    "DREAMVM_ELIXIR_ROOT={} has no lib/elixir/ebin runtime tree",
                     root.display()
                 ),
             );
@@ -699,7 +699,7 @@ fn check_epmd(addr_str: &str) -> Check {
 /// Check an existing DREAM-resolvable cookie, or confirm one can be created.
 ///
 /// DREAM falls back to OTP's two-tier cookie search when no cookie is supplied
-/// via `--cookie` / `DREAM_COOKIE` / `dream.toml`: first `$HOME/.erlang.cookie`,
+/// via `--cookie` / `DREAMVM_COOKIE` / `dreamvm.toml`: first `$HOME/.erlang.cookie`,
 /// then the XDG path (`$XDG_CONFIG_HOME/erlang/.erlang.cookie`, falling back to
 /// `$HOME/.config/erlang/.erlang.cookie`). The daemon resolves through
 /// `erly_epmd::cookie::read_default()`; the doctor probe must accept exactly the same
@@ -1030,7 +1030,7 @@ mod tests {
 
         let invalid = check_runtime_override_paths(Some(&temp.path().join("missing")), None);
         assert!(!invalid.pass);
-        assert!(invalid.reason.contains("DREAM_OTP_ROOT"));
+        assert!(invalid.reason.contains("DREAMVM_OTP_ROOT"));
     }
 
     #[test]

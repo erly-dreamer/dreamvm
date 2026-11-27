@@ -355,7 +355,7 @@ fn dream_diameter_peer_session_matches_otp() {
         .arg("escript")
         .arg("diameter_peer.escript")
         .arg(&dream_port)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = run(&mut dream_cmd, &dream_dir);
 

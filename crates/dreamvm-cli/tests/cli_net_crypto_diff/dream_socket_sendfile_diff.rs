@@ -290,7 +290,7 @@ fn run_driver(
         Command::new(bin)
             .args(prefix_args)
             .arg(script)
-            .env("DREAM_OTP_ROOT", otp_root)
+            .env("DREAMVM_OTP_ROOT", otp_root)
             .env("RUST_LOG", "off"),
         limit,
     );

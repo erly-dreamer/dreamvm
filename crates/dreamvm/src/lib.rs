@@ -903,6 +903,13 @@ pub mod dev {
     };
 }
 
+pub mod time {
+    //! Deadline scaling helpers for debug-vs-release execution.
+    //!
+    //! **Stability: experimental.**
+    pub use dreamvm_host_runtime::time::{DEFAULT_DEBUG_TIMEOUT_SCALE, scaled_deadline};
+}
+
 pub mod introspection {
     //! Typed views of DREAM process and memory state, plus on-demand `Inspect` rendering.
     //!

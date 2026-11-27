@@ -37,7 +37,7 @@ fn run_eval(otp_root: &Path, dir: &Path, eval: &str) -> (String, String) {
         .args(["-noshell", "-pa"])
         .arg(dir)
         .args(["-eval", eval])
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("run dreamvm erl");

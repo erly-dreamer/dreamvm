@@ -183,7 +183,7 @@ fn erl_man_fallback_uses_the_executable_install_root() {
         .env("PATH", path)
         .env_remove("ERL_ROOTDIR")
         .env_remove("ROOTDIR")
-        .env_remove("DREAM_RELEASE_ROOT")
+        .env_remove("DREAMVM_RELEASE_ROOT")
         .output()
         .expect("run fallback-root probe");
 

@@ -128,7 +128,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     let dream = run(Command::new(dream_bin())
         .arg("escript")
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off"));
     (otp, dream)
 }

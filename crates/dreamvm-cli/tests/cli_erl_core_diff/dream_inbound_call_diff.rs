@@ -88,7 +88,7 @@ fn otp_initiated_calls_into_the_node_under_test_match_otp() {
         command.args(prefix);
         let mut target = command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .args(["-noshell", "-sname", name, "-setcookie", cookie])
             .args(["-eval", &target_eval(&ready)])

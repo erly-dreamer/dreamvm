@@ -49,7 +49,7 @@ fn run_nesting_fixture(otp_root: &std::path::Path, dream: bool, entry: &str) -> 
         .args(["-noshell", "-pa"])
         .arg(&directory)
         .args(["-eval", &eval])
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("run committed match-spec nesting probe");

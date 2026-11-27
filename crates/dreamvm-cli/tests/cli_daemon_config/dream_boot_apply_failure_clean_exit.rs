@@ -14,7 +14,7 @@
 //! generic fatal-boot path, so the contract pinned here holds for ANY boot-apply
 //! failure. (The original vehicle was a disk-absent `elixir` module; it stopped
 //! triggering once Elixir was EMBEDDED in the binary -- the blob serves `elixir`
-//! regardless of `DREAM_ELIXIR_ROOT`/PATH, so the apply succeeded -- hence the
+//! regardless of `DREAMVM_ELIXIR_ROOT`/PATH, so the apply succeeded -- hence the
 //! switch to a genuinely-missing module.)
 //!
 //! The two regressions this guards (both observed before the fix):
@@ -45,7 +45,7 @@ fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
     // blob), so `dreamvm_boot_driver:handle_apply` hits `undef` and reports a
     // fatal boot-apply failure. The prior trigger -- a disk-absent `elixir`
     // module -- stopped working once Elixir was EMBEDDED in the binary (the blob
-    // serves `elixir` regardless of DREAM_ELIXIR_ROOT/PATH, so the apply
+    // serves `elixir` regardless of DREAMVM_ELIXIR_ROOT/PATH, so the apply
     // succeeded and exited 0). The contract pinned here is generic to ANY fatal
     // boot-apply, so the trigger just has to be truly missing.
     let args = [
@@ -70,7 +70,7 @@ fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
         .args(args)
         .current_dir(&*scratch)
         .env("ERL_CRASH_DUMP_SECONDS", "0")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
 
     let out = cmd.output().expect("spawn dreamvm erl");

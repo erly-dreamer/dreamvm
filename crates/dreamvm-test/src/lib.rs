@@ -124,9 +124,9 @@
 //! # Runtime stance and limitations
 //!
 //! [`Vm::new`] and [`LiveVm::new`] have no OTP code path. The `with_otp`
-//! constructors discover an OTP installation from `DREAM_OTP_ROOT` or `erl` on
+//! constructors discover an OTP installation from `DREAMVM_OTP_ROOT` or `erl` on
 //! `PATH`; [`Vm::with_otp_root`] and [`LiveVm::with_otp_root`] select one
-//! explicitly. The `with_elixir` constructors also use `DREAM_ELIXIR_ROOT` or
+//! explicitly. The `with_elixir` constructors also use `DREAMVM_ELIXIR_ROOT` or
 //! `elixir` on `PATH`; [`Vm::with_elixir_roots`] and
 //! [`LiveVm::with_elixir_roots`] accept both installations explicitly. These
 //! modes make modules available; [`Vm::start_application`] starts an
@@ -312,10 +312,10 @@ pub enum TestVmError {
     #[error("the VM scheduler has stopped")]
     SchedulerStopped,
 
-    /// [`Vm::with_otp`] found no OTP install: `DREAM_OTP_ROOT` is unset and no
+    /// [`Vm::with_otp`] found no OTP install: `DREAMVM_OTP_ROOT` is unset and no
     /// usable `erl` answered `code:root_dir()` on `PATH`.
     #[error(
-        "no OTP installation found: set DREAM_OTP_ROOT=<path> to an OTP root, \
+        "no OTP installation found: set DREAMVM_OTP_ROOT=<path> to an OTP root, \
          or put a working `erl` on PATH"
     )]
     NoOtpRoot,
@@ -334,10 +334,10 @@ pub enum TestVmError {
         root: PathBuf,
     },
 
-    /// [`Vm::with_elixir`] found no Elixir install: `DREAM_ELIXIR_ROOT` is
+    /// [`Vm::with_elixir`] found no Elixir install: `DREAMVM_ELIXIR_ROOT` is
     /// unset and no usable `elixir` answered on `PATH`.
     #[error(
-        "no Elixir installation found: set DREAM_ELIXIR_ROOT=<path> to an Elixir \
+        "no Elixir installation found: set DREAMVM_ELIXIR_ROOT=<path> to an Elixir \
          root, or put a working `elixir` on PATH"
     )]
     NoElixirRoot,
@@ -438,7 +438,7 @@ impl Vm {
     ///
     /// The OTP root is discovered in this order:
     ///
-    /// 1. the `DREAM_OTP_ROOT` environment variable (an on-disk OTP root), then
+    /// 1. the `DREAMVM_OTP_ROOT` environment variable (an on-disk OTP root), then
     /// 2. the `erl` on `PATH`, queried for `code:root_dir()`.
     ///
     /// # Errors
@@ -498,7 +498,7 @@ impl Vm {
 
     /// Create a VM whose code path can resolve installed OTP and Elixir modules.
     ///
-    /// The Elixir root is resolved from `DREAM_ELIXIR_ROOT` (an Elixir install
+    /// The Elixir root is resolved from `DREAMVM_ELIXIR_ROOT` (an Elixir install
     /// root containing `lib/elixir/ebin`), then from the `elixir` on `PATH` by
     /// querying `:code.lib_dir(:elixir)`.
     ///
@@ -1403,7 +1403,7 @@ pub fn replay(
 
 /// Find the OTP installation used by the test facade.
 ///
-/// Discovery checks `DREAM_OTP_ROOT` first, then asks the `erl` on `PATH` for
+/// Discovery checks `DREAMVM_OTP_ROOT` first, then asks the `erl` on `PATH` for
 /// `code:root_dir()`. This is useful when a test needs an OTP resource that is
 /// outside [`Vm`]'s code-loading surface, such as an application data file or
 /// a reference-tool executable.
@@ -1421,7 +1421,7 @@ pub fn otp_root() -> Result<PathBuf, TestVmError> {
 
 /// Find the Elixir installation used by the test facade.
 ///
-/// Discovery checks `DREAM_ELIXIR_ROOT` (an Elixir install root containing
+/// Discovery checks `DREAMVM_ELIXIR_ROOT` (an Elixir install root containing
 /// `lib/elixir/ebin`) first, then asks the `elixir` on `PATH` for
 /// `:code.lib_dir(:elixir)`. Pass the result, with [`otp_root`], to
 /// [`Vm::with_elixir_roots`] or [`LiveVm::with_elixir_roots`] to pin both

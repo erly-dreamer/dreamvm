@@ -131,7 +131,7 @@ fn pid_text_agrees_with_the_peer_like_otp() {
         command.args(prefix);
         command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .args(["-noshell", "-setcookie", cookie, "-eval", &eval(name)]);
         lines.push(pid_text_line(command, who));

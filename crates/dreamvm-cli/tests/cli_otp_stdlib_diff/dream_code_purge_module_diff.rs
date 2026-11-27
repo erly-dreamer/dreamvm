@@ -64,7 +64,7 @@ fn run(dream: bool, otp: &std::path::Path, dir: &std::path::Path) -> String {
         .arg(dir)
         .args(["-run", "dream_purge_module_probe", "main"])
         .arg(dir)
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .env("RUST_LOG", "off")
         .output()
         .expect("run purge_module probe");

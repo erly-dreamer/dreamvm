@@ -543,7 +543,7 @@ fn supported_ledger() -> Vec<LedgerItem> {
         LedgerItem {
             id: "same-source-assembly",
             summary: "Rustler 0.37.4 crates can be linked through the source shim without rewriting their high-level NIF declarations.",
-            guidance: "Depend on `rustler` in the native crate's Cargo.toml so `dreamvm build` patches it via `dream.toml`.",
+            guidance: "Depend on `rustler` in the native crate's Cargo.toml so `dreamvm build` patches it via `dreamvm.toml`.",
         },
         LedgerItem {
             id: "safe-codecs-and-derives",

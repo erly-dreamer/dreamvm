@@ -59,7 +59,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
     let otp = OtpInstallation::discover().unwrap_or_else(|error| {
         panic!(
             "embedded_cold_start requires the mise.toml-pinned OTP root through \
-             DREAM_OTP_ROOT: {error}"
+             DREAMVM_OTP_ROOT: {error}"
         )
     });
     let disk_ebins = otp

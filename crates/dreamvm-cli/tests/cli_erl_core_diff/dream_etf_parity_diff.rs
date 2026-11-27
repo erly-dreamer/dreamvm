@@ -93,7 +93,7 @@ fn native_name_encoding_unset_locale_matches_otp() {
     let dream_raw = Command::new(dream_bin())
         .arg("escript")
         .arg(&*script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .env_remove("LC_ALL")
         .env_remove("LC_CTYPE")

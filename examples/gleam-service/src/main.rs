@@ -161,8 +161,8 @@ fn run(otp: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let otp = PathBuf::from(
-        std::env::var_os("DREAM_OTP_ROOT")
-            .ok_or("set DREAM_OTP_ROOT to the pinned OTP installation")?,
+        std::env::var_os("DREAMVM_OTP_ROOT")
+            .ok_or("set DREAMVM_OTP_ROOT to the pinned OTP installation")?,
     );
     run(otp)
 }

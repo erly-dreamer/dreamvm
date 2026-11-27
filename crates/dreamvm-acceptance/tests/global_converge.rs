@@ -197,7 +197,7 @@ fn global_cluster_survives_dist_churn_and_converges_when_gap_closes() {
 /// not DREAM's churn survival. The count is reported for visibility only.
 ///
 /// Tunable via env so the breaking point can be searched without recompiling:
-/// `DREAM_CHURN_CONCURRENCY`, `DREAM_CHURN_ROUNDS_PER`. The committed defaults
+/// `DREAMVM_CHURN_CONCURRENCY`, `DREAMVM_CHURN_ROUNDS_PER`. The committed defaults
 /// (8 concurrent x 4 rounds = 32 overlapping probe connections, vs the serial
 /// gate's 6 sequential) keep CI fast (~20s) while locking in a meaningfully
 /// heavier intensity. The survival property was validated by hand far past the
@@ -217,11 +217,11 @@ fn global_cluster_survives_concurrent_dist_churn() {
     let n1 = "ccn1@127.0.0.1";
     let n2 = "ccn2@127.0.0.1";
 
-    let concurrency: usize = std::env::var("DREAM_CHURN_CONCURRENCY")
+    let concurrency: usize = std::env::var("DREAMVM_CHURN_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8);
-    let rounds_per: usize = std::env::var("DREAM_CHURN_ROUNDS_PER")
+    let rounds_per: usize = std::env::var("DREAMVM_CHURN_ROUNDS_PER")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);

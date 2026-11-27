@@ -21,7 +21,7 @@ pub struct CheckArgs {
     /// Run cross-module static spec and behaviour verification over compiled `.beam` artifacts.
     #[arg(long = "specs")]
     pub specs: bool,
-    /// Optional `dream.toml` manifest path used to locate BEAM application roots.
+    /// Optional `dreamvm.toml` manifest path used to locate BEAM application roots.
     #[arg(
         long = "manifest-path",
         visible_alias = "manifest",
@@ -178,7 +178,7 @@ fn resolve_check_roots(args: &CheckArgs) -> Result<Vec<PathBuf>, String> {
             Some(p.clone())
         }
         None => {
-            let default = PathBuf::from("dream.toml");
+            let default = PathBuf::from("dreamvm.toml");
             default.is_file().then_some(default)
         }
     };

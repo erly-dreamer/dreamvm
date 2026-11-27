@@ -37,7 +37,7 @@ fn run_both(otp_root: &Path, schedulers: &str) -> (String, String) {
     let dream = run(Command::new(dream_bin())
         .arg("erl")
         .args(args)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off"));
     (otp, dream)
 }

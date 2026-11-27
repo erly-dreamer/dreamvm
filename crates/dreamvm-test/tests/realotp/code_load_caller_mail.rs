@@ -21,7 +21,7 @@ fn mail_from_on_load_leaves_the_loading_call_waiting_for_its_answer() {
     let mut vm = match Vm::with_otp() {
         Ok(vm) => vm,
         Err(TestVmError::NoOtpRoot) => {
-            eprintln!("SKIP: no OTP toolchain (set DREAM_OTP_ROOT or put `erl` on PATH)");
+            eprintln!("SKIP: no OTP toolchain (set DREAMVM_OTP_ROOT or put `erl` on PATH)");
             return;
         }
         Err(e) => panic!("unexpected error resolving OTP: {e}"),

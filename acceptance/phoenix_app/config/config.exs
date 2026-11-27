@@ -15,8 +15,8 @@ config :dream_acceptance, DreamAcceptanceWeb.Endpoint,
   #   ip: {127, 0, 0, 1},
   #   port: 4001,
   #   cipher_suite: :strong,
-  #   keyfile: System.get_env("DREAM_ACCEPTANCE_KEYFILE"),
-  #   certfile: System.get_env("DREAM_ACCEPTANCE_CERTFILE")
+  #   keyfile: System.get_env("DREAMVM_ACCEPTANCE_KEYFILE"),
+  #   certfile: System.get_env("DREAMVM_ACCEPTANCE_CERTFILE")
   # ],
   secret_key_base: String.duplicate("acceptance-default-secret-not-for-production", 2),
   pubsub_server: DreamAcceptance.PubSub,

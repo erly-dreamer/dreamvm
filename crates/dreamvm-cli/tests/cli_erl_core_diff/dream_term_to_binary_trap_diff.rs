@@ -134,7 +134,7 @@ fn large_etf_codecs_yield_fairly_and_match_otp_output() {
             .args(["-noshell", "-pa"])
             .arg(&*dir)
             .args(["-eval", &eval])
-            .env("DREAM_SCHEDULERS", "1")
+            .env("DREAMVM_SCHEDULERS", "1")
             .env("RUST_LOG", "off"),
         wall,
     );

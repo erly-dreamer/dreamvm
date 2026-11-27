@@ -43,8 +43,8 @@ fn installed_root(variable: &str, command: &str, arguments: &[&str]) -> PathBuf 
 fn run(mode: &str, otp_root: &Path, elixir_root: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dreamvm-embedded-elixir-example"))
         .arg(mode)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_ELIXIR_ROOT", elixir_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", elixir_root)
         .output()
         .unwrap_or_else(|error| panic!("run the {mode} runtime example: {error}"))
 }
@@ -52,7 +52,7 @@ fn run(mode: &str, otp_root: &Path, elixir_root: &Path) -> Output {
 #[test]
 fn elixir_reload_calls_rust_with_owned_and_lent_runtimes() {
     let otp_root = installed_root(
-        "DREAM_OTP_ROOT",
+        "DREAMVM_OTP_ROOT",
         "erl",
         &[
             "-noshell",
@@ -63,7 +63,7 @@ fn elixir_reload_calls_rust_with_owned_and_lent_runtimes() {
         ],
     );
     let elixir_root = installed_root(
-        "DREAM_ELIXIR_ROOT",
+        "DREAMVM_ELIXIR_ROOT",
         "elixir",
         &["-e", "IO.write(:code.lib_dir(:elixir))"],
     );

@@ -141,7 +141,7 @@ fn run(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args)
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     let out = cmd.output().expect("spawn pretty-wrap escript");
     parse_blocks(&String::from_utf8_lossy(&out.stdout))

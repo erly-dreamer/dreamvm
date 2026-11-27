@@ -183,7 +183,7 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
     assert!(help.contains("gleam export erlang-shipment"));
     assert!(help.contains("--scratch-dir <DIR>"));
     assert!(help.contains("--locked"));
-    assert!(help.contains("DREAM_BUILD_SCRATCH_DIR"));
+    assert!(help.contains("DREAMVM_BUILD_SCRATCH_DIR"));
     assert!(help_words.contains("Omitted rebar3 and Gleam tools use the versions pinned by DREAM"));
     assert!(
         help_words
@@ -205,7 +205,7 @@ fn beam_project_tool_selection_and_runtime_boundary_are_documented() {
 #[test]
 fn locked_build_requires_a_committed_cargo_lock_for_rust_projects() {
     let project = tempfile::tempdir().expect("temporary project");
-    let manifest = project.path().join("dream.toml");
+    let manifest = project.path().join("dreamvm.toml");
     std::fs::create_dir_all(project.path().join("native/src")).expect("create native src");
     std::fs::write(
         project.path().join("native/Cargo.toml"),

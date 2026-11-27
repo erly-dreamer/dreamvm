@@ -48,7 +48,7 @@ pub(super) fn resolve_tool(
     })
 }
 
-pub(super) const PRODUCER_TOOL_CACHE_ENV: &str = "DREAM_BUILD_TOOL_CACHE";
+pub(super) const PRODUCER_TOOL_CACHE_ENV: &str = "DREAMVM_BUILD_TOOL_CACHE";
 static CACHE_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]

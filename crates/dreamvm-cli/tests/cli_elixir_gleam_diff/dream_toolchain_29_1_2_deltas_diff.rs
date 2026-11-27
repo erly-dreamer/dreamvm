@@ -156,8 +156,8 @@ IO.puts("REGEX=#{inspect({all_names, has_safe_run_system_limit})}")
     dream_cmd
         .arg("elixir")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("LANG", "C.UTF-8")
         .env("RUST_LOG", "off")
         .stdin(Stdio::null());
@@ -229,7 +229,7 @@ fn gleam_1_19_2_abstr_self_hosted_compile_forms_preserves_execution_and_stacktra
         .arg("build")
         .current_dir(&proj)
         .env("PATH", &build_path)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .stdin(Stdio::null());
     let built = output_bounded(&mut build_cmd, BOUND);

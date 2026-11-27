@@ -18,7 +18,7 @@
 %%
 %% Run under the nightly `-Zsanitizer=address` binary:
 %%   ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
-%%     DREAM_OTP_ROOT=<mise-otp> DREAM_BIN=<asan-dreamvm> \
+%%     DREAMVM_OTP_ROOT=<mise-otp> DREAMVM_BIN=<asan-dreamvm> \
 %%     <asan-dreamvm> escript scripts/perf-rigs/trace_config_uaf.escript
 %% Exit 0 + "trace_config_uaf: all 5 sites survived" = clean; any ASan abort or a
 %% non-zero exit = a live arc-A static-store UAF.

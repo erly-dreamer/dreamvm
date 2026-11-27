@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
-//! `dream.toml` parsing and layered VM configuration.
+//! `dreamvm.toml` parsing and layered VM configuration.
 //!
-//! `dream.toml` is DREAM's single-file front door for the VM's own knobs
+//! `dreamvm.toml` is DREAM's single-file front door for the VM's own knobs
 //! (node name, cookie, code paths, logging, scheduler/dist settings). OTP's
 //! launcher has no equivalent single file; it spreads related knobs across
-//! `vm.args`, `sys.config`, and `-args_file`. `dream.toml` configures the VM;
+//! `vm.args`, `sys.config`, and `-args_file`. `dreamvm.toml` configures the VM;
 //! `sys.config` configures the applications running on the VM.
 //!
 //! ## Precedence
 //!
-//! Highest wins: **CLI flags > environment variables > `dream.toml` >
+//! Highest wins: **CLI flags > environment variables > `dreamvm.toml` >
 //! built-in defaults.** Each field resolves independently (a node name from a
 //! CLI flag does not force the cookie to also come from the CLI). [`resolve`]
 //! implements this as a per-field first-`Some` fold over `[cli, env, file]`,
@@ -28,7 +28,7 @@ use serde::de::{self, Deserializer, Visitor};
 /// Default preemption slice reduction budget per scheduler turn (`4000`).
 pub const DEFAULT_SLICE_REDUCTIONS: u32 = 4_000;
 
-/// Preemption slice policy resolved from `[vm] slice_reductions`, `DREAM_SLICE_REDUCTIONS`,
+/// Preemption slice policy resolved from `[vm] slice_reductions`, `DREAMVM_SLICE_REDUCTIONS`,
 /// or `--slice-reductions`.
 ///
 /// Accepts either a positive integer (`>= 1`, e.g. `4000`) or `"cooperative"`.
@@ -135,10 +135,10 @@ impl<'de> Deserialize<'de> for SlicePolicyConfig {
 // ---------------------------------------------------------------------------
 
 /// How the daemon handles a missing `~/.erlang.cookie` when no cookie is
-/// configured via `--cookie` / `DREAM_COOKIE` / `dream.toml cookie`.
+/// configured via `--cookie` / `DREAMVM_COOKIE` / `dreamvm.toml cookie`.
 ///
-/// Controlled by `dream.toml [security] cookie_mode` (file rung) and the
-/// `DREAM_COOKIE_MODE` environment variable (env rung, beats the file).
+/// Controlled by `dreamvm.toml [security] cookie_mode` (file rung) and the
+/// `DREAMVM_COOKIE_MODE` environment variable (env rung, beats the file).
 ///
 /// | Mode              | Missing-cookie behaviour                           |
 /// |-------------------|----------------------------------------------------|
@@ -165,8 +165,8 @@ pub enum CookieMode {
 }
 
 impl CookieMode {
-    /// Parse a `cookie_mode` string as it appears in `dream.toml` or
-    /// `DREAM_COOKIE_MODE`. Returns `None` for an unrecognised value.
+    /// Parse a `cookie_mode` string as it appears in `dreamvm.toml` or
+    /// `DREAMVM_COOKIE_MODE`. Returns `None` for an unrecognised value.
     pub fn parse_mode(s: &str) -> Option<Self> {
         match s {
             "auto_mint" => Some(Self::AutoMint),
@@ -192,8 +192,8 @@ impl CookieMode {
 
 /// How the daemon sources its EPMD (Erlang Port Mapper Daemon).
 ///
-/// Controlled by `dream.toml [dist] epmd_mode` (file rung) and the
-/// `DREAM_EPMD_MODE` environment variable (env rung, beats the file).
+/// Controlled by `dreamvm.toml [dist] epmd_mode` (file rung) and the
+/// `DREAMVM_EPMD_MODE` environment variable (env rung, beats the file).
 ///
 /// | Mode       | Behaviour                                                   |
 /// |------------|-------------------------------------------------------------|
@@ -223,8 +223,8 @@ pub enum EpmdMode {
 }
 
 impl EpmdMode {
-    /// Parse an `epmd_mode` string as it appears in `dream.toml` or
-    /// `DREAM_EPMD_MODE`. Returns `None` for an unrecognised value.
+    /// Parse an `epmd_mode` string as it appears in `dreamvm.toml` or
+    /// `DREAMVM_EPMD_MODE`. Returns `None` for an unrecognised value.
     pub fn parse_mode(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),
@@ -244,8 +244,8 @@ impl EpmdMode {
     }
 }
 
-/// Security-related configuration resolved from `dream.toml [security]` and
-/// the `DREAM_COOKIE_MODE` environment variable.
+/// Security-related configuration resolved from `dreamvm.toml [security]` and
+/// the `DREAMVM_COOKIE_MODE` environment variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SecurityConfig {
     /// How to handle a missing `~/.erlang.cookie`. Default: `AutoMint`.
@@ -276,12 +276,12 @@ pub struct NativeConfig {
 /// so that the standard k8s downward-API pattern works out of the box:
 ///
 /// ```toml
-/// # dream.toml
+/// # dreamvm.toml
 /// node = "myapp-${POD_IP}@myapp.example.com"
 /// ```
 ///
 /// ```sh
-/// DREAM_NODE="myapp-${POD_IP}@myapp.example.com"  # also works
+/// DREAMVM_NODE="myapp-${POD_IP}@myapp.example.com"  # also works
 /// ```
 ///
 /// OTP's `relx` / mix-release `RELEASE_NODE` uses a similar `${VAR}` expansion
@@ -506,17 +506,17 @@ pub fn bare_name_host_part(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VmConfig {
     /// The Erlang node name (`-name` / `-sname` in `vm.args`; `node` in
-    /// `dream.toml`). `None` means a non-distributed node (`nonode@nohost`).
+    /// `dreamvm.toml`). `None` means a non-distributed node (`nonode@nohost`).
     pub node: Option<String>,
     /// Whether a bare [`Self::node`] uses OTP's short-name or long-name host
     /// qualification.
     pub node_name_mode: NodeNameMode,
-    /// The distribution cookie (`-setcookie`; `cookie` in `dream.toml`).
+    /// The distribution cookie (`-setcookie`; `cookie` in `dreamvm.toml`).
     /// `None` means use the `~/.erlang.cookie` default at dist start.
     pub cookie: Option<String>,
     /// File-level code-path directories (`[code] paths`). These feed the same
     /// `dreamvm-code-server` resolver the CLI fills from `-pa`, `-pz`, and
-    /// `ERL_LIBS`. `dream.toml` sits below those flags and above the
+    /// `ERL_LIBS`. `dreamvm.toml` sits below those flags and above the
     /// `.boot` `{path,...}` entries in the code-path order.
     pub code_paths: Vec<PathBuf>,
     /// Logging configuration consumed by `dreamvm-logging::configure`.
@@ -533,7 +533,7 @@ pub struct VmConfig {
     pub boot: BootConfig,
     /// The `HEART_COMMAND` value, when present in the environment.
     pub heart_command: Option<String>,
-    /// HTTP health probe configuration (`[health]` table + `DREAM_HEALTH_BIND`
+    /// HTTP health probe configuration (`[health]` table + `DREAMVM_HEALTH_BIND`
     /// env var). When `enabled = true`, the daemon binds a minimal HTTP listener
     /// that serves:
     ///
@@ -619,18 +619,18 @@ pub struct LoggingConfig {
     /// Output format: `"text"` (default) or `"json"`.
     ///
     /// `"json"` selects `tracing_subscriber::fmt::layer().json()` output for
-    /// structured log shipping. Controlled by `DREAM_LOG_FORMAT=json` (env
-    /// rung) or `dream.toml [logging] format = "json"` (file rung). The
+    /// structured log shipping. Controlled by `DREAMVM_LOG_FORMAT=json` (env
+    /// rung) or `dreamvm.toml [logging] format = "json"` (file rung). The
     /// `tracing-subscriber` JSON feature is compiled in unconditionally.
     pub format: String,
     /// File target for the `tracing` subscriber. `None` (the default) routes
     /// output to stderr. `Some(path)` routes the fmt layer to that file
-    /// (append-or-create, no ANSI), the same target `DREAM_LOG_FILE` selects.
+    /// (append-or-create, no ANSI), the same target `DREAMVM_LOG_FILE` selects.
     ///
-    /// Precedence: `DREAM_LOG_FILE` (env rung) > `dream.toml [logging] file`
-    /// (file rung) > `None` (stderr). The env rung mirrors `DREAM_LOG` /
-    /// `DREAM_LOG_FORMAT`: an operator can route the VM log to a file
-    /// without disturbing a `dream.toml`.
+    /// Precedence: `DREAMVM_LOG_FILE` (env rung) > `dreamvm.toml [logging] file`
+    /// (file rung) > `None` (stderr). The env rung mirrors `DREAMVM_LOG` /
+    /// `DREAMVM_LOG_FORMAT`: an operator can route the VM log to a file
+    /// without disturbing a `dreamvm.toml`.
     pub file: Option<PathBuf>,
     /// Optional size-based rotation for the file target. `None` (the default)
     /// means an unbounded single file, the historical behaviour, fine for
@@ -664,7 +664,7 @@ pub struct LogRotation {
 /// The format in which a crashdump is written to disk.
 ///
 /// Controlled by `--crashdump-format` on the `daemon` subcommand, or by
-/// `dream.toml [crashdump] format` (the file rung). Absent: `both`.
+/// `dreamvm.toml [crashdump] format` (the file rung). Absent: `both`.
 ///
 /// | Variant | Files written                                             |
 /// |---------|-----------------------------------------------------------|
@@ -678,7 +678,7 @@ pub struct LogRotation {
 ///
 /// ## Text path derivation
 ///
-/// The CBOR path is resolved from `ERL_CRASH_DUMP` / `dream.toml
+/// The CBOR path is resolved from `ERL_CRASH_DUMP` / `dreamvm.toml
 /// [crashdump] path` / the built-in default `erl_crash.dump`. The OTP text
 /// path is always `erl_crash.dump` in the same directory as the CBOR file
 /// (or in the cwd when using the built-in default). When `format = text`,
@@ -696,7 +696,7 @@ pub enum CrashdumpFormat {
 }
 
 impl CrashdumpFormat {
-    /// Parse a `format` string as used in `dream.toml` or `--crashdump-format`.
+    /// Parse a `format` string as used in `dreamvm.toml` or `--crashdump-format`.
     /// Returns `None` for an unrecognised value.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -806,7 +806,7 @@ impl SchedulerBindType {
 /// Scheduler knobs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SchedulerConfig {
-    /// Number of scheduler threads requested by `dream.toml`. `None` uses the
+    /// Number of scheduler threads requested by `dreamvm.toml`. `None` uses the
     /// host-derived default.
     pub schedulers: Option<usize>,
 
@@ -898,7 +898,7 @@ pub struct DistConfig {
     pub epmd: Option<SocketAddr>,
     /// Whether the daemon embeds its own EPMD daemon, uses an external one, or
     /// auto-detects (the default). See [`EpmdMode`]. Resolved from
-    /// `[dist] epmd_mode` (file), `DREAM_EPMD_MODE` (env), and the
+    /// `[dist] epmd_mode` (file), `DREAMVM_EPMD_MODE` (env), and the
     /// `--epmd-mode` CLI flag. Ignored in the `ERL_DIST_PORT` bypass path,
     /// which skips EPMD entirely.
     pub epmd_mode: EpmdMode,
@@ -937,7 +937,7 @@ impl DistConfig {
 
 /// Cluster-formation knobs.
 ///
-/// `dream.toml`'s `[cluster]` table. Today it carries the seed-node list the
+/// `dreamvm.toml`'s `[cluster]` table. Today it carries the seed-node list the
 /// daemon dials on boot (and reconnects to on drop) to form the dist mesh --
 /// the distributed-Elixir / `libcluster` static-seed pattern, and the BEAM
 /// analogue of `-kernel sync_nodes_optional`/`sync_nodes_mandatory`. An empty
@@ -1067,8 +1067,8 @@ pub struct ReleaseConfig {
 /// probes. Disabled by default to avoid surprising users who are not running
 /// under k8s.
 ///
-/// Configured via `dream.toml [health]` or the `DREAM_HEALTH_BIND`
-/// environment variable. `DREAM_HEALTH_BIND` implies `enabled = true`; it
+/// Configured via `dreamvm.toml [health]` or the `DREAMVM_HEALTH_BIND`
+/// environment variable. `DREAMVM_HEALTH_BIND` implies `enabled = true`; it
 /// is the preferred k8s deployment knob (set via a pod `env:` field).
 ///
 /// Default bind address when enabled: `127.0.0.1:9090`.
@@ -1467,7 +1467,7 @@ fn parse_warning_mode(suffix: &str) -> Option<FilenameWarningMode> {
     }
 }
 
-/// Verify posture for TLS distribution, parsed from `dream.toml`
+/// Verify posture for TLS distribution, parsed from `dreamvm.toml`
 /// (`[dist] tls_verify`). Mirrors `dreamvm_cluster::PeerVerifyMode` as
 /// plain config data, without depending on that crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1525,10 +1525,10 @@ impl Default for CrashdumpConfig {
 }
 
 // ---------------------------------------------------------------------------
-// dream.toml (the file-level source, all fields optional)
+// dreamvm.toml (the file-level source, all fields optional)
 // ---------------------------------------------------------------------------
 
-/// The parsed `dream.toml` file. Every field is optional: an absent field
+/// The parsed `dreamvm.toml` file. Every field is optional: an absent field
 /// contributes nothing to the precedence fold (it does not override a
 /// higher-precedence source, and it falls through to a lower one).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -1576,7 +1576,7 @@ pub struct NativeTable {
 /// bind = "127.0.0.1:9090"
 /// ```
 ///
-/// Alternatively set `DREAM_HEALTH_BIND=127.0.0.1:9090` at the env rung (no
+/// Alternatively set `DREAMVM_HEALTH_BIND=127.0.0.1:9090` at the env rung (no
 /// file entry required; the env var implies enabled).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1607,10 +1607,10 @@ pub struct SecurityTable {
     ///
     /// Controls what happens when the daemon needs a cookie and
     /// `~/.erlang.cookie` is absent (no explicit cookie from `--cookie`,
-    /// `DREAM_COOKIE`, or the top-level `cookie` key).
+    /// `DREAMVM_COOKIE`, or the top-level `cookie` key).
     ///
-    /// `None` means the key was not present in `dream.toml`; the resolver
-    /// falls back to the env rung (`DREAM_COOKIE_MODE`), then the built-in
+    /// `None` means the key was not present in `dreamvm.toml`; the resolver
+    /// falls back to the env rung (`DREAMVM_COOKIE_MODE`), then the built-in
     /// default (`auto_mint`).
     pub cookie_mode: Option<String>,
 }
@@ -1638,7 +1638,7 @@ pub struct CodeTable {
 /// level = "info"
 /// format = "json"
 /// # Route the Rust-side tracing log to a file (append-or-create). The env
-/// # rung `DREAM_LOG_FILE` overrides this. Absent: stderr.
+/// # rung `DREAMVM_LOG_FILE` overrides this. Absent: stderr.
 /// file = "/var/log/dream/vm.log"
 /// # Optional size-based rotation (OTP logger_std_h knob names). Both must be
 /// # > 0 to arm rotation. Omit both for an unbounded single file.
@@ -1655,7 +1655,7 @@ pub struct LoggingTable {
     /// `format = "json"`, structured JSON output for log shippers.
     pub format: Option<String>,
     /// `file = "/var/log/dream/vm.log"`, route the tracing log to a file.
-    /// The env rung `DREAM_LOG_FILE` takes precedence over this.
+    /// The env rung `DREAMVM_LOG_FILE` takes precedence over this.
     pub file: Option<PathBuf>,
     /// `max_no_bytes = 10485760`, roll the file once it reaches this size.
     /// Only armed when both this and `max_no_files` are `> 0`.
@@ -1721,39 +1721,39 @@ pub struct DistTable {
     pub epmd_mode: Option<String>,
 }
 
-/// Error parsing a `dream.toml`.
+/// Error parsing a `dreamvm.toml`.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// The TOML did not parse, or carried an unknown key / wrong type.
-    #[error("dream.toml parse error: {0}")]
+    #[error("dreamvm.toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
     /// `[logging] level` was not an OTP logger level.
     #[error(
-        "dream.toml [logging]: level must be one of emergency, alert, critical, error, warning, notice, info, debug, all, or none; got {0:?}"
+        "dreamvm.toml [logging]: level must be one of emergency, alert, critical, error, warning, notice, info, debug, all, or none; got {0:?}"
     )]
     BadLogLevel(String),
     /// `[logging] format` was neither `text` nor `json`.
-    #[error("dream.toml [logging]: format must be \"text\" or \"json\", got {0:?}")]
+    #[error("dreamvm.toml [logging]: format must be \"text\" or \"json\", got {0:?}")]
     BadLogFormat(String),
     /// `[logging] ring_capacity` was zero or above 1048576.
-    #[error("dream.toml [logging]: ring_capacity must be an integer from 1 to 1048576")]
+    #[error("dreamvm.toml [logging]: ring_capacity must be an integer from 1 to 1048576")]
     BadRingCapacity,
     /// The log rotation policy was incomplete or contained a zero value.
     #[error(
-        "dream.toml [logging]: max_no_bytes and max_no_files must both be set to values greater than zero"
+        "dreamvm.toml [logging]: max_no_bytes and max_no_files must both be set to values greater than zero"
     )]
     BadLogRotation,
     /// `[crashdump] format` was not a supported output format.
-    #[error("dream.toml [crashdump]: format must be \"text\", \"cbor\", or \"both\", got {0:?}")]
+    #[error("dreamvm.toml [crashdump]: format must be \"text\", \"cbor\", or \"both\", got {0:?}")]
     BadCrashdumpFormat(String),
     /// `[health] bind` did not parse as a socket address.
-    #[error("dream.toml [health]: bind must be a \"host:port\" address, got {0:?}")]
+    #[error("dreamvm.toml [health]: bind must be a \"host:port\" address, got {0:?}")]
     BadHealthAddress(String),
     /// `[scheduler] schedulers` was outside DREAM's supported range.
-    #[error("dream.toml [scheduler]: schedulers must be between 1 and 1024, got {0}")]
+    #[error("dreamvm.toml [scheduler]: schedulers must be between 1 and 1024, got {0}")]
     BadSchedulerCount(usize),
     /// `[scheduler] max_processes` was outside OTP's supported range.
-    #[error("dream.toml [scheduler]: max_processes must be between 1024 and 134217727, got {0}")]
+    #[error("dreamvm.toml [scheduler]: max_processes must be between 1024 and 134217727, got {0}")]
     BadProcessLimit(u64),
     /// A recognized environment variable contained an invalid value.
     #[error("{variable} must be {expected}, got {value:?}")]
@@ -1777,29 +1777,29 @@ pub enum ConfigError {
     },
     /// `[dist] port_min`/`port_max` were not a valid range
     /// (`min` present without `max` or vice-versa, or `min > max`).
-    #[error("dream.toml [dist]: port_min/port_max must both be set with min <= max")]
+    #[error("dreamvm.toml [dist]: port_min/port_max must both be set with min <= max")]
     BadPortRange,
     /// A `[dist]` TLS section was partially specified: the cert/key/CA are
     /// all-or-nothing (a half-configured TLS posture would leave the node
     /// listening plaintext while believing it was secured; fail loud).
     #[error(
-        "dream.toml [dist]: TLS requires tls_cert, tls_key, and tls_ca to all be set (or none)"
+        "dreamvm.toml [dist]: TLS requires tls_cert, tls_key, and tls_ca to all be set (or none)"
     )]
     IncompleteTls,
     /// `[dist] tls_verify` was neither `mutual` nor `server`.
-    #[error("dream.toml [dist]: tls_verify must be \"mutual\" or \"server\", got {0:?}")]
+    #[error("dreamvm.toml [dist]: tls_verify must be \"mutual\" or \"server\", got {0:?}")]
     BadTlsVerify(String),
     /// `[dist] epmd` did not parse as a `host:port` socket address.
-    #[error("dream.toml [dist]: epmd must be a \"host:port\" address, got {0:?}")]
+    #[error("dreamvm.toml [dist]: epmd must be a \"host:port\" address, got {0:?}")]
     BadEpmdAddress(String),
     /// `[dist] epmd_mode` was not one of the recognised variants.
     #[error(
-        "dream.toml [dist]: epmd_mode must be \"auto\", \"embedded\", or \"external\", got {0:?}"
+        "dreamvm.toml [dist]: epmd_mode must be \"auto\", \"embedded\", or \"external\", got {0:?}"
     )]
     BadEpmdMode(String),
     /// `[security] cookie_mode` was not one of the recognised variants.
     #[error(
-        "dream.toml [security]: cookie_mode must be \
+        "dreamvm.toml [security]: cookie_mode must be \
          \"auto_mint\", \"warn_if_missing\", or \"fail_if_missing\", got {0:?}"
     )]
     BadCookieMode(String),
@@ -1807,14 +1807,14 @@ pub enum ConfigError {
     #[error("-mode must be \"interactive\", \"embedded\", or \"minimal\", got {0:?}")]
     BadBootMode(String),
     /// A `+`-prefixed vm.args / erl flag was not recognised, and
-    /// `DREAM_STRICT_VM_FLAGS=1` is set.
+    /// `DREAMVM_STRICT_VM_FLAGS=1` is set.
     ///
     /// In normal (non-strict) mode the flag is logged at WARN and ignored.
-    /// In strict mode (`DREAM_STRICT_VM_FLAGS=1`) this error is returned so
+    /// In strict mode (`DREAMVM_STRICT_VM_FLAGS=1`) this error is returned so
     /// the operator catches typos before the node starts.
     #[error(
         "unrecognised vm.args +flag: {0:?} \
-         (hint: set DREAM_STRICT_VM_FLAGS=1 to turn any unrecognised flag into an error)"
+         (hint: set DREAMVM_STRICT_VM_FLAGS=1 to turn any unrecognised flag into an error)"
     )]
     UnrecognizedVmFlag(String),
     /// Both `-epmd_module Mod` and `-kernel epmd_module Mod` were given.
@@ -1831,12 +1831,12 @@ pub enum ConfigError {
     #[error("invalid_parameter_value: kernel epmd_module must be an atom, got {0}")]
     InvalidEpmdModule(String),
     /// A `[native.verified_against]` entry had a blank package or version.
-    #[error("dream.toml [native.verified_against]: {0}")]
+    #[error("dreamvm.toml [native.verified_against]: {0}")]
     BadVerifiedAgainst(String),
 }
 
 impl DreamToml {
-    /// Parse a `dream.toml` from its file bytes.
+    /// Parse a `dreamvm.toml` from its file bytes.
     ///
     /// Sans-io: the caller reads the file; this validates the shape. Unknown
     /// keys are rejected (`deny_unknown_fields`) so a typo'd knob is a loud
@@ -2011,24 +2011,24 @@ fn parse_tls_verify(s: &str) -> Option<DistTlsVerify> {
 // ---------------------------------------------------------------------------
 
 /// Overrides drawn from process environment variables. Precedence rung 2
-/// (above `dream.toml`, below CLI flags). Each field is `None` when its
+/// (above `dreamvm.toml`, below CLI flags). Each field is `None` when its
 /// variable is unset, so it does not override the file or the default.
 ///
 /// The variable names mirror the OTP / `erl` conventions where one exists
 /// (`RELX_REPLACE_OS_VARS`-style `DREAM_*` names otherwise).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvOverrides {
-    /// `DREAM_NODE` -> node name.
+    /// `DREAMVM_NODE` -> node name.
     pub node: Option<String>,
-    /// `ERL_COOKIE` / `DREAM_COOKIE` -> cookie.
+    /// `ERL_COOKIE` / `DREAMVM_COOKIE` -> cookie.
     pub cookie: Option<String>,
-    /// `DREAM_LOG_LEVEL` -> primary log level.
+    /// `DREAMVM_LOG_LEVEL` -> primary log level.
     pub log_level: Option<String>,
     /// `ERL_CRASH_DUMP` -> crashdump output path.
     ///
     /// OTP standard: when set, crash dumps are written to this path instead
     /// of the default `erl_crash.dump` in the current working directory.
-    /// `dream.toml [crashdump] path` is the file-level rung; this env var
+    /// `dreamvm.toml [crashdump] path` is the file-level rung; this env var
     /// sits at the environment rung (below CLI, above file).
     pub erl_crash_dump: Option<PathBuf>,
     /// `ERL_CRASH_DUMP_SECONDS` -> timeout budget (seconds) for crashdump write.
@@ -2038,16 +2038,16 @@ pub struct EnvOverrides {
     /// skipped entirely (OTP semantics). Default (env unset) maps to `None`
     /// here, which the daemon interprets as uncapped (no timeout).
     pub erl_crash_dump_seconds: Option<u64>,
-    /// `DREAM_LOG_FORMAT` -> output format override (`"text"` or `"json"`).
+    /// `DREAMVM_LOG_FORMAT` -> output format override (`"text"` or `"json"`).
     ///
-    /// Sits at the env rung (above `dream.toml [logging] format`, below any
+    /// Sits at the env rung (above `dreamvm.toml [logging] format`, below any
     /// future CLI `--log-format` flag). [`Self::from_env`] reports an
     /// unrecognized value.
     pub log_format: Option<String>,
-    /// `DREAM_LOG_FILE` -> route the tracing log to this file path.
+    /// `DREAMVM_LOG_FILE` -> route the tracing log to this file path.
     ///
-    /// Sits at the env rung (above `dream.toml [logging] file`). Mirrors
-    /// `DREAM_LOG` / `DREAM_LOG_FORMAT`: an operator quick-knob that overrides
+    /// Sits at the env rung (above `dreamvm.toml [logging] file`). Mirrors
+    /// `DREAMVM_LOG` / `DREAMVM_LOG_FORMAT`: an operator quick-knob that overrides
     /// the file-level config. Unset / empty -> `None` (stderr, or the file
     /// rung if it supplies one).
     pub log_file: Option<PathBuf>,
@@ -2056,7 +2056,7 @@ pub struct EnvOverrides {
     /// OTP reads these to locate the EPMD daemon. `ERL_EPMD_ADDRESS` sets the
     /// single raw IPv4 or IPv6 address (default `127.0.0.1`);
     /// `ERL_EPMD_PORT` sets the port independently (default 4369). When present,
-    /// the resolved `host:port` overrides `dream.toml [dist] epmd` at the
+    /// the resolved `host:port` overrides `dreamvm.toml [dist] epmd` at the
     /// environment rung.
     pub epmd_address: Option<String>,
     /// `ERL_DIST_PORT` -> bypass EPMD and use this port for distribution.
@@ -2080,32 +2080,32 @@ pub struct EnvOverrides {
     pub release_distribution: Option<String>,
     /// `HEART_COMMAND`, the command used by an eventual heart watchdog.
     pub heart_command: Option<String>,
-    /// `DREAM_HEALTH_BIND` -> health probe bind address.
+    /// `DREAMVM_HEALTH_BIND` -> health probe bind address.
     ///
     /// A `host:port` string. When set, the health probe listener is enabled
     /// on the specified address (implies `enabled = true`). Takes precedence
-    /// over `dream.toml [health] bind` at the environment rung.
+    /// over `dreamvm.toml [health] bind` at the environment rung.
     ///
     /// Kubernetes pattern: set via pod `env:` field so each pod binds the
-    /// probe on a known address without needing a per-pod `dream.toml`.
+    /// probe on a known address without needing a per-pod `dreamvm.toml`.
     ///
     /// ```sh
-    /// DREAM_HEALTH_BIND=0.0.0.0:9090
+    /// DREAMVM_HEALTH_BIND=0.0.0.0:9090
     /// ```
     pub health_bind: Option<String>,
 
-    /// `DREAM_COOKIE_MODE` -> cookie-missing behaviour override.
+    /// `DREAMVM_COOKIE_MODE` -> cookie-missing behaviour override.
     ///
     /// Accepted values: `"auto_mint"` (default), `"warn_if_missing"`,
-    /// `"fail_if_missing"`. Sits at the env rung (above `dream.toml
+    /// `"fail_if_missing"`. Sits at the env rung (above `dreamvm.toml
     /// [security] cookie_mode`, below any future CLI flag). [`Self::from_env`]
     /// reports an unrecognized value.
     pub cookie_mode: Option<CookieMode>,
 
-    /// `DREAM_EPMD_MODE`, embedded / external / auto EPMD policy.
+    /// `DREAMVM_EPMD_MODE`, embedded / external / auto EPMD policy.
     ///
     /// Accepted values: `"auto"` (default), `"embedded"`, `"external"`. Sits
-    /// at the env rung (above `dream.toml [dist] epmd_mode`, below the
+    /// at the env rung (above `dreamvm.toml [dist] epmd_mode`, below the
     /// `--epmd-mode` CLI flag). [`Self::from_env`] reports an unrecognized
     /// value.
     pub epmd_mode: Option<EpmdMode>,
@@ -2117,8 +2117,14 @@ pub struct EnvOverrides {
     pub release_tmp: Option<String>,
     /// `RELEASE_PROG`, the release launcher name.
     pub release_prog: Option<String>,
-    /// `DREAM_SLICE_REDUCTIONS` -> preemption slice reductions (`>= 1` or `"cooperative"`).
+    /// `DREAMVM_SLICE_REDUCTIONS` -> preemption slice reductions (`>= 1` or `"cooperative"`).
     pub slice_reductions: Option<SlicePolicyConfig>,
+    /// `DREAMVM_TLS_CERT` -> distribution TLS certificate file path.
+    pub tls_cert: Option<PathBuf>,
+    /// `DREAMVM_TLS_KEY` -> distribution TLS private key file path.
+    pub tls_key: Option<PathBuf>,
+    /// `DREAMVM_TLS_CA` -> distribution TLS CA bundle file path.
+    pub tls_ca: Option<PathBuf>,
 }
 
 impl EnvOverrides {
@@ -2131,15 +2137,15 @@ impl EnvOverrides {
     /// # Errors
     ///
     /// Returns [`ConfigError::BadEnvironmentValue`] naming the offending
-    /// variable when: a set variable is not valid UTF-8; `DREAM_LOG_LEVEL`
-    /// is not an OTP logger level; `DREAM_LOG_FORMAT` is not `text` or
+    /// variable when: a set variable is not valid UTF-8; `DREAMVM_LOG_LEVEL`
+    /// is not an OTP logger level; `DREAMVM_LOG_FORMAT` is not `text` or
     /// `json`; `ERL_CRASH_DUMP_SECONDS`, `ERL_DIST_PORT`, or
     /// `ERL_EPMD_PORT` does not parse as the expected integer type;
     /// `ERL_EPMD_ADDRESS` is not a single raw IPv4 or IPv6 address;
     /// `RELEASE_DISTRIBUTION` is not `name`, `sname`, or `none`;
-    /// `DREAM_HEALTH_BIND` does not parse as a `host:port` socket address;
-    /// or `DREAM_COOKIE_MODE` /
-    /// `DREAM_EPMD_MODE` does not match a recognized mode name.
+    /// `DREAMVM_HEALTH_BIND` does not parse as a `host:port` socket address;
+    /// or `DREAMVM_COOKIE_MODE` /
+    /// `DREAMVM_EPMD_MODE` does not match a recognized mode name.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_env_with(|name| std::env::var_os(name))
     }
@@ -2148,10 +2154,10 @@ impl EnvOverrides {
     where
         F: Fn(&str) -> Option<OsString>,
     {
-        let node = env_text(&get, "DREAM_NODE")?
+        let node = env_text(&get, "DREAMVM_NODE")?
             .map(|value| substitute_env_vars(&value))
             .filter(|value| !value.is_empty());
-        let cookie = ["DREAM_COOKIE", "ERL_COOKIE"]
+        let cookie = ["DREAMVM_COOKIE", "ERL_COOKIE"]
             .into_iter()
             .find_map(|name| get(name).map(|value| (name, value)))
             .map(|(name, value)| {
@@ -2160,26 +2166,26 @@ impl EnvOverrides {
                     .map_err(|value| bad_env(name, &value.to_string_lossy(), "valid UTF-8 text"))
             })
             .transpose()?;
-        let log_level = env_text(&get, "DREAM_LOG_LEVEL")?;
+        let log_level = env_text(&get, "DREAMVM_LOG_LEVEL")?;
         if let Some(value) = &log_level
             && !is_log_level(value)
         {
             return Err(bad_env(
-                "DREAM_LOG_LEVEL",
+                "DREAMVM_LOG_LEVEL",
                 value,
                 "an OTP logger level (emergency through debug, all, or none)",
             ));
         }
 
-        let log_format = env_text(&get, "DREAM_LOG_FORMAT")?;
+        let log_format = env_text(&get, "DREAMVM_LOG_FORMAT")?;
         if let Some(value) = &log_format
             && !is_log_format(value)
         {
-            return Err(bad_env("DREAM_LOG_FORMAT", value, "text or json"));
+            return Err(bad_env("DREAMVM_LOG_FORMAT", value, "text or json"));
         }
 
         let erl_crash_dump = env_os(&get, "ERL_CRASH_DUMP").map(PathBuf::from);
-        let log_file = env_os(&get, "DREAM_LOG_FILE").map(PathBuf::from);
+        let log_file = env_os(&get, "DREAMVM_LOG_FILE").map(PathBuf::from);
         let erl_crash_dump_seconds = parse_env_number::<u64, _>(
             &get,
             "ERL_CRASH_DUMP_SECONDS",
@@ -2188,22 +2194,41 @@ impl EnvOverrides {
         let erl_dist_port =
             parse_env_number::<u16, _>(&get, "ERL_DIST_PORT", "a TCP port from 0 to 65535")?;
 
-        let epmd_host = env_text(&get, "ERL_EPMD_ADDRESS")?;
-        let epmd_port =
-            parse_env_number::<u16, _>(&get, "ERL_EPMD_PORT", "a TCP port from 0 to 65535")?;
-        let epmd_address = if epmd_host.is_some() || epmd_port.is_some() {
-            let host = epmd_host.as_deref().unwrap_or("127.0.0.1");
-            let port = epmd_port.unwrap_or(4369);
-            let ip = host.parse::<IpAddr>().map_err(|_| {
-                bad_env(
-                    "ERL_EPMD_ADDRESS",
-                    host,
-                    "an IPv4 or IPv6 address; use ERL_EPMD_PORT for the port",
-                )
-            })?;
-            Some(SocketAddr::new(ip, port).to_string())
+        let epmd_address = if let Some(raw) = env_text(&get, "DREAMVM_EPMD_ADDRESS")? {
+            raw.parse::<SocketAddr>()
+                .map_err(|_| bad_env("DREAMVM_EPMD_ADDRESS", &raw, "a host:port socket address"))?;
+            Some(raw)
         } else {
-            None
+            let epmd_host = env_text(&get, "ERL_EPMD_ADDRESS")?;
+            let dreamvm_epmd_port = parse_env_number::<u16, _>(
+                &get,
+                "DREAMVM_EPMD_PORT",
+                "a TCP port from 1 to 65535",
+            )?;
+            if dreamvm_epmd_port == Some(0) {
+                return Err(bad_env(
+                    "DREAMVM_EPMD_PORT",
+                    "0",
+                    "a TCP port from 1 to 65535",
+                ));
+            }
+            let erl_epmd_port =
+                parse_env_number::<u16, _>(&get, "ERL_EPMD_PORT", "a TCP port from 0 to 65535")?;
+            let epmd_port = dreamvm_epmd_port.or(erl_epmd_port);
+            if epmd_host.is_some() || epmd_port.is_some() {
+                let host = epmd_host.as_deref().unwrap_or("127.0.0.1");
+                let port = epmd_port.unwrap_or(4369);
+                let ip = host.parse::<IpAddr>().map_err(|_| {
+                    bad_env(
+                        "ERL_EPMD_ADDRESS",
+                        host,
+                        "an IPv4 or IPv6 address; use DREAMVM_EPMD_PORT or ERL_EPMD_PORT for the port",
+                    )
+                })?;
+                Some(SocketAddr::new(ip, port).to_string())
+            } else {
+                None
+            }
         };
 
         let release_distribution = env_text(&get, "RELEASE_DISTRIBUTION")?;
@@ -2217,12 +2242,12 @@ impl EnvOverrides {
             ));
         }
 
-        let health_bind = env_text(&get, "DREAM_HEALTH_BIND")?;
+        let health_bind = env_text(&get, "DREAMVM_HEALTH_BIND")?;
         if let Some(value) = &health_bind
             && value.parse::<SocketAddr>().is_err()
         {
             return Err(bad_env(
-                "DREAM_HEALTH_BIND",
+                "DREAMVM_HEALTH_BIND",
                 value,
                 "a host:port socket address",
             ));
@@ -2230,13 +2255,13 @@ impl EnvOverrides {
 
         let cookie_mode = parse_env_choice(
             &get,
-            "DREAM_COOKIE_MODE",
+            "DREAMVM_COOKIE_MODE",
             "auto_mint, warn_if_missing, or fail_if_missing",
             CookieMode::parse_mode,
         )?;
         let epmd_mode = parse_env_choice(
             &get,
-            "DREAM_EPMD_MODE",
+            "DREAMVM_EPMD_MODE",
             "auto, embedded, or external",
             EpmdMode::parse_mode,
         )?;
@@ -2245,17 +2270,21 @@ impl EnvOverrides {
         let release_root = env_text(&get, "RELEASE_ROOT")?;
         let release_tmp = env_text(&get, "RELEASE_TMP")?;
         let release_prog = env_text(&get, "RELEASE_PROG")?;
-        let slice_reductions = env_text(&get, "DREAM_SLICE_REDUCTIONS")?
+        let slice_reductions = env_text(&get, "DREAMVM_SLICE_REDUCTIONS")?
             .map(|value| {
                 SlicePolicyConfig::parse(&value).map_err(|_| {
                     bad_env(
-                        "DREAM_SLICE_REDUCTIONS",
+                        "DREAMVM_SLICE_REDUCTIONS",
                         &value,
                         "an integer >= 1 or \"cooperative\"",
                     )
                 })
             })
             .transpose()?;
+
+        let tls_cert = env_os(&get, "DREAMVM_TLS_CERT").map(PathBuf::from);
+        let tls_key = env_os(&get, "DREAMVM_TLS_KEY").map(PathBuf::from);
+        let tls_ca = env_os(&get, "DREAMVM_TLS_CA").map(PathBuf::from);
 
         Ok(EnvOverrides {
             node,
@@ -2277,6 +2306,9 @@ impl EnvOverrides {
             release_tmp,
             release_prog,
             slice_reductions,
+            tls_cert,
+            tls_key,
+            tls_ca,
         })
     }
 }
@@ -2349,7 +2381,7 @@ fn bad_env(variable: &'static str, value: &str, expected: &'static str) -> Confi
 ///
 /// Code paths are split out: `-pa`/`-pz` feed `dreamvm-code-server` directly
 /// (D1's resolver) and are NOT folded into [`VmConfig::code_paths`], which
-/// carries only the `dream.toml [code] paths` file-level rung.
+/// carries only the `dreamvm.toml [code] paths` file-level rung.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliOverrides {
     /// `--name` / `--sname` -> node name.
@@ -2364,12 +2396,12 @@ pub struct CliOverrides {
     /// `--log-level` -> primary log level.
     pub log_level: Option<String>,
     /// `--epmd-address`, the EPMD daemon `host:port`. Highest precedence;
-    /// beats the `dream.toml [dist] epmd`. A bad value is dropped at resolve
+    /// beats the `dreamvm.toml [dist] epmd`. A bad value is dropped at resolve
     /// time (the file value, then the default, then takes over); the CLI
     /// layer surfaces the parse error before it reaches here.
     pub epmd_address: Option<String>,
     /// `--epmd-mode` -> embedded / external / auto EPMD policy. Highest
-    /// precedence; beats `DREAM_EPMD_MODE` and `dream.toml [dist] epmd_mode`.
+    /// precedence; beats `DREAMVM_EPMD_MODE` and `dreamvm.toml [dist] epmd_mode`.
     /// `None` means the flag was absent. An unrecognised value surfaces as a
     /// usage error in the CLI layer before it reaches here.
     pub epmd_mode: Option<EpmdMode>,
@@ -2384,16 +2416,16 @@ pub struct CliOverrides {
     /// `init_args` strings at dispatch time.
     pub boot_mode: Option<BootMode>,
     /// `--healthz-addr <host:port>` -> health probe bind address. Highest
-    /// precedence for the health probe (beats `DREAM_HEALTH_BIND` and
-    /// `dream.toml [health] bind`). `None` means the flag was absent.
+    /// precedence for the health probe (beats `DREAMVM_HEALTH_BIND` and
+    /// `dreamvm.toml [health] bind`). `None` means the flag was absent.
     /// When set, the health probe is implicitly enabled.
     pub health_bind: Option<String>,
     /// `--crashdump-format text|cbor|both` -> the on-disk format(s) to emit.
-    /// Highest precedence; beats `dream.toml [crashdump] format` and the
+    /// Highest precedence; beats `dreamvm.toml [crashdump] format` and the
     /// built-in default (`both`). `None` means the flag was absent.
     pub crashdump_format: Option<CrashdumpFormat>,
     /// `--slice-reductions <N|cooperative>` -> scheduler preemption slice policy.
-    /// Highest precedence; beats `DREAM_SLICE_REDUCTIONS`, `dream.toml [vm] slice_reductions`,
+    /// Highest precedence; beats `DREAMVM_SLICE_REDUCTIONS`, `dreamvm.toml [vm] slice_reductions`,
     /// and the built-in default (`4000`).
     pub slice_reductions: Option<SlicePolicyConfig>,
 }
@@ -2443,19 +2475,19 @@ pub fn resolve(
     //
     // ${VAR} substitution is applied to each source's node string before the
     // first-Some fold so all three rungs support the k8s downward-API pattern.
-    // The env rung's DREAM_NODE is already substituted in EnvOverrides::from_env;
+    // The env rung's DREAMVM_NODE is already substituted in EnvOverrides::from_env;
     // the CLI and file rungs are substituted here at resolve time (sans-io:
     // DreamToml::parse does not read env vars).
     //
     // RELEASE_DISTRIBUTION=none disables distribution at the environment rung:
-    // it beats DREAM_NODE and dream.toml, but an explicit CLI node still wins.
+    // it beats DREAMVM_NODE and dreamvm.toml, but an explicit CLI node still wins.
     // The "name" and "sname" release values also select the hostname
     // qualification applied when the resolved node name is bare.
     let cli_node = subst_opt(cli.node.clone());
     let file_node = subst_opt(file.node.clone());
     // Each arm resolves the node and the domain its SOURCE selected, if any.
     // `None` means the source named a node without choosing an OTP flag form
-    // (`dream.toml`'s `node`, `DREAM_NODE`, or a CLI node that carried no
+    // (`dreamvm.toml`'s `node`, `DREAMVM_NODE`, or a CLI node that carried no
     // `-name`/`-sname`); the name itself then gets to decide before the default
     // applies. Sources that DID choose keep winning, unchanged.
     let (node, selected_mode) = match (&cli_node, env.release_distribution.as_deref()) {
@@ -2474,7 +2506,7 @@ pub fn resolve(
     // An unselected domain is derived from the resolved name, because a dotted
     // host part has only one domain OTP will run it under (see
     // `name_domain_forced_by`). Without this, `node = "n@127.0.0.1"` in
-    // `dream.toml` resolved to `shortnames` while the node ran a long name, and
+    // `dreamvm.toml` resolved to `shortnames` while the node ran a long name, and
     // `net_kernel:longnames/0` then contradicted the name in use -- which OTP
     // code reads and acts on. `peer:start/1` is the sharpest case: `name_arg/3`
     // (`lib/stdlib/src/peer.erl`) takes `net_kernel:longnames()` when the caller
@@ -2486,7 +2518,7 @@ pub fn resolve(
         .unwrap_or(defaults.node_name_mode);
     let cookie = first_some([&cli.cookie, &env.cookie, &file.cookie]).or(defaults.cookie);
 
-    // Code paths come only from dream.toml (the file-level rung of ADR 0010);
+    // Code paths come only from dreamvm.toml (the file-level rung of ADR 0010);
     // the CLI/env code-path rungs (-pa/-pz/ERL_LIBS) go straight to the
     // code-server resolver, not through VmConfig.
     let code_paths = file.code.paths.clone();
@@ -2501,7 +2533,7 @@ pub fn resolve(
         .logging
         .ring_capacity
         .unwrap_or(defaults.logging.ring_capacity);
-    // Log format: env rung (`DREAM_LOG_FORMAT`) > file rung (`[logging] format`).
+    // Log format: env rung (`DREAMVM_LOG_FORMAT`) > file rung (`[logging] format`).
     // Accepted values: "text" (default), "json". DreamToml::parse validates
     // the file rung. EnvOverrides::from_env validates the environment rung.
     let log_format = pick(
@@ -2509,10 +2541,10 @@ pub fn resolve(
         [&None::<String>, &env.log_format, &file.logging.format],
         defaults.logging.format,
     );
-    // Log file target: env rung (`DREAM_LOG_FILE`) > file rung (`[logging]
-    // file`) > default (None = stderr). Mirrors `DREAM_LOG_FORMAT`. There is
+    // Log file target: env rung (`DREAMVM_LOG_FILE`) > file rung (`[logging]
+    // file`) > default (None = stderr). Mirrors `DREAMVM_LOG_FORMAT`. There is
     // no CLI rung yet (an operator routing to a file does it via env or
-    // dream.toml, consistent with `DREAM_LOG`).
+    // dreamvm.toml, consistent with `DREAMVM_LOG`).
     let log_file = env
         .log_file
         .clone()
@@ -2522,7 +2554,7 @@ pub fn resolve(
     // `max_no_files`): it is a deployment-tuning value, not an operator
     // runtime switch (the same stance ring_capacity takes). Both knobs must be
     // present and `> 0` to arm rotation. DreamToml::parse rejects partial and
-    // zero-valued policies. A file target may come from DREAM_LOG_FILE, so the
+    // zero-valued policies. A file target may come from DREAMVM_LOG_FILE, so the
     // policy is resolved independently from the target.
     let rotation = match (file.logging.max_no_bytes, file.logging.max_no_files) {
         (Some(bytes), Some(files)) if bytes > 0 && files > 0 => Some(LogRotation {
@@ -2564,7 +2596,7 @@ pub fn resolve(
     };
 
     // Scheduler knobs: vm_flags takes highest precedence (CLI rung), then the
-    // dream.toml file rung. The signed `+S` values are retained until daemon
+    // dreamvm.toml file rung. The signed `+S` values are retained until daemon
     // startup, where the host-relative zero and negative forms can be resolved.
     let file_scheduler_count = file.scheduler.schedulers.map(|n| n as i32);
     let scheduler = SchedulerConfig {
@@ -2608,14 +2640,14 @@ pub fn resolve(
             .unwrap_or(defaults.scheduler.slice_reductions),
     };
 
-    // TLS material comes only from dream.toml (no CLI/env rung -- PEM paths are
+    // TLS material comes only from dreamvm.toml (no CLI/env rung -- PEM paths are
     // a deployment-file concern). `parse` already validated the all-or-nothing
     // shape and the verify-posture string, so the triple is either all present
     // (with a known verify posture) or all absent here.
     let dist_tls = match (
-        file.dist.tls_cert.clone(),
-        file.dist.tls_key.clone(),
-        file.dist.tls_ca.clone(),
+        env.tls_cert.clone().or_else(|| file.dist.tls_cert.clone()),
+        env.tls_key.clone().or_else(|| file.dist.tls_key.clone()),
+        env.tls_ca.clone().or_else(|| file.dist.tls_ca.clone()),
     ) {
         (Some(cert), Some(key), Some(ca)) => Some(DistTlsParams {
             cert,
@@ -2643,7 +2675,7 @@ pub fn resolve(
         .or_else(|| file.dist.epmd.as_deref().and_then(parse_epmd_address))
         .or(defaults.dist.epmd);
 
-    // EPMD mode precedence: CLI > env (DREAM_EPMD_MODE) > file
+    // EPMD mode precedence: CLI > env (DREAMVM_EPMD_MODE) > file
     // (`[dist] epmd_mode`) > default (Auto). The file value is validated in
     // `parse`; the environment reader and CLI report their own invalid values.
     let epmd_mode = cli
@@ -2667,10 +2699,10 @@ pub fn resolve(
         epmd_mode,
         // ERL_DIST_PORT bypasses EPMD entirely; env-rung only (no CLI/file
         // equivalent -- use --listen-port for a CLI pin, or port_range in
-        // dream.toml for a file pin).
+        // dreamvm.toml for a file pin).
         erl_dist_port: env.erl_dist_port.or(defaults.dist.erl_dist_port),
         // epmd_module is a vm.args-only knob (`-epmd_module` / `-kernel
-        // epmd_module`) with no dream.toml / env / CLI-flag rung, so it does not
+        // epmd_module`) with no dreamvm.toml / env / CLI-flag rung, so it does not
         // flow through this precedence fold. The boot path projects it from the
         // parsed `VmArgs` via `resolve_epmd_module` and deposits the result
         // here -- the same split `report_unrecognized_vm_flags` uses. Default
@@ -2678,7 +2710,7 @@ pub fn resolve(
         epmd_module: defaults.dist.epmd_module.clone(),
     };
 
-    // Seed nodes come only from dream.toml (a deployment-topology concern, like
+    // Seed nodes come only from dreamvm.toml (a deployment-topology concern, like
     // the code paths and TLS material -- no CLI/env rung).
     let cluster = ClusterConfig {
         seed_nodes: file.cluster.seed_nodes.clone(),
@@ -2689,18 +2721,18 @@ pub fn resolve(
     // ADR 0012: the `controller` knob is gone; OTP path is the only path.
     //
     // boot_mode: cli rung only (the `-mode` flag from erl_flags / vm.args).
-    // There is no dream.toml knob or env-var equivalent -- this is a
+    // There is no dreamvm.toml knob or env-var equivalent -- this is a
     // release-script flag, not an operator file-config knob. Default: Interactive.
     let boot = BootConfig {
         start_apps: file.boot.start_apps.clone(),
         boot_mode: cli.boot_mode.unwrap_or_default(),
     };
 
-    // Health probe: cli rung (`--healthz-addr`) > env rung (`DREAM_HEALTH_BIND`)
+    // Health probe: cli rung (`--healthz-addr`) > env rung (`DREAMVM_HEALTH_BIND`)
     // > file rung (`[health] enabled` or `[health] bind`).
     //
     // Bind-address precedence (highest first):
-    //   cli (--healthz-addr) > env (DREAM_HEALTH_BIND) > file ([health] bind)
+    //   cli (--healthz-addr) > env (DREAMVM_HEALTH_BIND) > file ([health] bind)
     //   > default (127.0.0.1:9090)
     //
     // Any valid address source implicitly enables the probe. The file and
@@ -2713,7 +2745,7 @@ pub fn resolve(
         let env_bind: Option<SocketAddr> = env.health_bind.as_deref().and_then(|s| s.parse().ok());
         let file_bind: Option<SocketAddr> =
             file.health.bind.as_deref().and_then(|s| s.parse().ok());
-        // Enabled when any of: --healthz-addr set, DREAM_HEALTH_BIND set,
+        // Enabled when any of: --healthz-addr set, DREAMVM_HEALTH_BIND set,
         // [health] bind set, or [health] enabled = true.
         let enabled = cli_bind.is_some()
             || env_bind.is_some()
@@ -3292,7 +3324,7 @@ mod tests {
     /// outright (`lists:member($., Host) -> {error,short}`), which surfaces as
     /// `Can't set short node name!` and `{error, badarg}`.
     ///
-    /// Before this, `node = "n@127.0.0.1"` in `dream.toml` resolved to
+    /// Before this, `node = "n@127.0.0.1"` in `dreamvm.toml` resolved to
     /// `shortnames` while the node ran a long name, so `net_kernel:longnames/0`
     /// contradicted the name actually in use. OTP code reads that answer and
     /// acts on it: `peer:start/1`'s `name_arg/3` takes it when the caller passes
@@ -3527,7 +3559,7 @@ mod tests {
         assert_eq!(cfg.logging.ring_capacity, 1024);
     }
 
-    // -- [logging] file target + rotation (DREAM_LOG_FILE residuals) ----------
+    // -- [logging] file target + rotation (DREAMVM_LOG_FILE residuals) ----------
 
     #[test]
     fn log_file_resolves_from_the_file_rung() {
@@ -3548,7 +3580,7 @@ mod tests {
 
     #[test]
     fn dream_log_file_env_beats_the_file_rung() {
-        // env > file, mirroring DREAM_LOG / DREAM_LOG_FORMAT precedence.
+        // env > file, mirroring DREAMVM_LOG / DREAMVM_LOG_FORMAT precedence.
         let file = DreamToml::parse("[logging]\nfile = \"/etc/dream/file.log\"\n").unwrap();
         let env = EnvOverrides {
             log_file: Some(PathBuf::from("/run/dream/env.log")),
@@ -3766,7 +3798,7 @@ mod tests {
     #[test]
     fn release_distribution_none_forces_non_distributed() {
         // RELEASE_DISTRIBUTION=none must suppress the node name even when
-        // DREAM_NODE is set -- the mix release script explicitly opted out of
+        // DREAMVM_NODE is set -- the mix release script explicitly opted out of
         // distribution.
         let env = EnvOverrides {
             node: Some("mynode@host".to_owned()),
@@ -3895,7 +3927,7 @@ mod tests {
             &DreamToml::default(),
             &VmFlags::default(),
         );
-        assert!(cfg.health.enabled, "DREAM_HEALTH_BIND implies enabled");
+        assert!(cfg.health.enabled, "DREAMVM_HEALTH_BIND implies enabled");
         assert_eq!(
             cfg.health.bind,
             Some("127.0.0.1:9091".parse::<SocketAddr>().unwrap())
@@ -3914,7 +3946,7 @@ mod tests {
         assert_eq!(
             cfg.health.bind,
             Some("0.0.0.0:9091".parse::<SocketAddr>().unwrap()),
-            "env DREAM_HEALTH_BIND must beat the file bind"
+            "env DREAMVM_HEALTH_BIND must beat the file bind"
         );
     }
 
@@ -3955,7 +3987,7 @@ mod tests {
         assert_eq!(
             cfg.health.bind,
             Some("127.0.0.1:9999".parse::<SocketAddr>().unwrap()),
-            "--healthz-addr (CLI) must beat DREAM_HEALTH_BIND and [health] bind"
+            "--healthz-addr (CLI) must beat DREAMVM_HEALTH_BIND and [health] bind"
         );
     }
 
@@ -4146,7 +4178,7 @@ mod tests {
 
     #[test]
     fn health_malformed_env_bind_falls_back_to_file_bind() {
-        // A malformed DREAM_HEALTH_BIND must not crash the daemon; it is
+        // A malformed DREAMVM_HEALTH_BIND must not crash the daemon; it is
         // silently dropped and the file bind (or default) is used instead.
         let file = DreamToml::parse("[health]\nenabled = true\nbind = \"127.0.0.1:9090\"\n")
             .expect("parses");
@@ -4189,7 +4221,7 @@ mod tests {
         ] {
             let mut values = BTreeMap::new();
             if let Some(value) = primary {
-                values.insert("DREAM_COOKIE", OsString::from(value));
+                values.insert("DREAMVM_COOKIE", OsString::from(value));
             }
             if let Some(value) = fallback {
                 values.insert("ERL_COOKIE", OsString::from(value));
@@ -4219,22 +4251,22 @@ mod tests {
 
     #[test]
     fn environment_reader_rejects_malformed_recognized_values() {
-        let values = BTreeMap::from([("DREAM_LOG_FORMAT", OsString::from("yaml"))]);
+        let values = BTreeMap::from([("DREAMVM_LOG_FORMAT", OsString::from("yaml"))]);
         let error = EnvOverrides::from_env_with(|name| values.get(name).cloned()).unwrap_err();
         assert!(matches!(
             error,
             ConfigError::BadEnvironmentValue {
-                variable: "DREAM_LOG_FORMAT",
+                variable: "DREAMVM_LOG_FORMAT",
                 ..
             }
         ));
 
-        let values = BTreeMap::from([("DREAM_HEALTH_BIND", OsString::from("missing-port"))]);
+        let values = BTreeMap::from([("DREAMVM_HEALTH_BIND", OsString::from("missing-port"))]);
         let error = EnvOverrides::from_env_with(|name| values.get(name).cloned()).unwrap_err();
         assert!(matches!(
             error,
             ConfigError::BadEnvironmentValue {
-                variable: "DREAM_HEALTH_BIND",
+                variable: "DREAMVM_HEALTH_BIND",
                 ..
             }
         ));
@@ -4422,7 +4454,7 @@ mod tests {
 
     #[test]
     fn vm_flags_beats_dream_toml_for_max_processes() {
-        // vm.args +P (CLI rung) wins over dream.toml [scheduler] max_processes.
+        // vm.args +P (CLI rung) wins over dreamvm.toml [scheduler] max_processes.
         let file = DreamToml::parse("[scheduler]\nmax_processes = 131072\n").expect("parses");
         let flags = VmFlags {
             max_processes: Some(524_288),
@@ -4513,7 +4545,7 @@ mod tests {
         );
 
         let env = EnvOverrides::from_env_with(|k| {
-            (k == "DREAM_SLICE_REDUCTIONS").then(|| OsString::from("cooperative"))
+            (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("cooperative"))
         })
         .unwrap();
         let cfg = resolve(

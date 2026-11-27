@@ -43,8 +43,8 @@ fn run(
         .arg(fixture_dir)
         .args(["-eval", eval])
         .current_dir(cwd)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

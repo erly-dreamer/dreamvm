@@ -44,7 +44,7 @@ fn run(
     };
     command
         .env("ERL_EPMD_PORT", epmd.to_string())
-        .env("DREAM_OTP_ROOT", otp)
+        .env("DREAMVM_OTP_ROOT", otp)
         .args([
             "+S",
             "2",

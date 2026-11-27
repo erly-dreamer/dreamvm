@@ -32,7 +32,7 @@ fn launcher(otp: &Path, dream: bool) -> Command {
     command.args(["+S", "1"]);
     command
         .env_remove("DREAM_ROOT")
-        .env_remove("DREAM_OTP_ROOT");
+        .env_remove("DREAMVM_OTP_ROOT");
     command
 }
 
@@ -58,7 +58,7 @@ fn named_boot_keeps_public_flags_and_resolver_domain() {
                 expression,
             ])
             .env("ERL_INET_ETC_DIR", &etc)
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         outputs.push(String::from_utf8(output.stdout).unwrap());
     }
     assert_eq!(
@@ -84,7 +84,7 @@ fn named_boot_uses_the_original_supervised_kernel_child() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{true,true,{error,not_allowed}}"
@@ -109,7 +109,7 @@ fn kernel_state_reports_the_original_startup_origin() {
             }
             let output = run(command
                 .args(["-noshell", "-boot", "no_dot_erlang", "-eval", expression])
-                .env("DREAM_OTP_ROOT", &otp));
+                .env("DREAMVM_OTP_ROOT", &otp));
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).trim(),
                 if named {
@@ -141,7 +141,7 @@ fn named_auth_and_bif_queries_share_cookie_updates() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{cookie_one,cookie_two,peer_one,peer_two,''}"
@@ -179,7 +179,7 @@ fn named_auth_commits_original_cookie_seed_and_sync() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{promoted_cookie,promoted_cookie,'',promoted_cookie,next_default}"
@@ -208,7 +208,7 @@ fn named_auth_restart_reinitializes_original_cookie_inputs() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{changed_cookie,{nocookie,nocookie},original_cookie,initial_cookie,original_cookie}"
@@ -244,7 +244,7 @@ fn named_auth_reloads_original_cookie_file_on_restart() {
             ])
             .env("HOME", &home)
             .env_remove("ERL_COOKIE")
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{original_cookie,nocookie,replacement_cookie}"
@@ -280,7 +280,7 @@ fn failed_auth_initialization_retires_original_cookie_owner() {
             ])
             .env("HOME", &home)
             .env_remove("ERL_COOKIE")
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         let stdout = String::from_utf8(output.stdout).unwrap();
         let results: Vec<_> = stdout
             .lines()
@@ -309,7 +309,7 @@ fn supervised_auth_preserves_original_linked_exit_policy() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             stdout.lines().map(str::trim).collect::<Vec<_>>(),
@@ -353,7 +353,7 @@ fn auth_retains_recognized_raw_cookie_terms() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{raw_auth,true,true}"
@@ -387,7 +387,7 @@ fn registered_init_argument_queries_keep_original_mailbox_order() {
                 "plain_alpha",
                 "plain_beta",
             ])
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env_remove("ERL_FLAGS")
             .env_remove("ERL_AFLAGS"));
         assert_eq!(
@@ -422,7 +422,7 @@ fn original_init_pid_answers_queries_after_name_removal() {
                 "plain_alpha",
                 "plain_beta",
             ])
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env_remove("ERL_FLAGS")
             .env_remove("ERL_AFLAGS"));
         assert_eq!(
@@ -470,7 +470,7 @@ fn native_cookie_read_waits_for_original_auth_initialization() {
             .arg(&*scratch)
             .args(["-eval", "auth_initialization_order:run()."])
             .env("HOME", &home)
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env_remove("ERL_FLAGS")
             .env_remove("ERL_AFLAGS"));
         assert_eq!(
@@ -508,7 +508,7 @@ fn accepted_auth_cookie_write_survives_waiting_caller_death() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{auth_caller_death,true}"
@@ -541,7 +541,7 @@ fn auth_handles_original_legacy_reply_envelopes() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{legacy_auth,true,initial_cookie}"
@@ -584,7 +584,7 @@ fn auth_legacy_failure_retains_its_real_state_and_error_spine() {
                 "-eval",
                 expression,
             ])
-            .env("DREAM_OTP_ROOT", &otp));
+            .env("DREAMVM_OTP_ROOT", &otp));
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "{auth_legacy_state,true}"
@@ -652,7 +652,7 @@ fn boot_script_starts_selected_custom_user_once() {
                     "-eval",
                     "timer:sleep(100),erlang:display(boot_evaluated),halt().",
                 ])
-                .env("DREAM_OTP_ROOT", &otp)
+                .env("DREAMVM_OTP_ROOT", &otp)
                 .env("DREAM_BOOT_USER_LOG", &log));
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout).trim(),

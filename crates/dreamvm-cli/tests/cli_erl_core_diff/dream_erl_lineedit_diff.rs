@@ -35,7 +35,7 @@
 //! driver (forking with a controlling terminal needs `unsafe` in Rust, which
 //! this crate forbids per ADR 0009; the driver uses an available Python 3
 //! interpreter), a
-//! `+S 1` single-scheduler pin plus `DREAM_SCHEDULERS=1` so redraw timing is
+//! `+S 1` single-scheduler pin plus `DREAMVM_SCHEDULERS=1` so redraw timing is
 //! deterministic, keystrokes paced one at a time so each redraw flushes before
 //! the next key, and hard wall-clock caps so a wedged shell cannot hang the test.
 //! Skips when `/dev/ptmx`, python3, or the pinned OTP is unavailable.
@@ -158,14 +158,14 @@ fn capture_edits(
             .arg(driver)
             .arg(&target)
             // `+S 1`: single scheduler so redraw emission is timing-deterministic.
-            // OTP honours `+S`; DREAM honours `DREAM_SCHEDULERS` (set below), which
+            // OTP honours `+S`; DREAM honours `DREAMVM_SCHEDULERS` (set below), which
             // outranks the flag -- pin both so neither VM's N=cores default can
             // perturb the byte stream.
             .arg("+S")
             .arg("1")
             .env("PATH", toolchain_path(otp_root))
             .env("RUST_LOG", "off")
-            .env("DREAM_SCHEDULERS", "1")
+            .env("DREAMVM_SCHEDULERS", "1")
             // Pin a generated UTF-8 locale for BOTH VMs so `setlocale(LC_CTYPE,"")`
             // resolves identically (the inherited LANG may name an ungenerated
             // locale that silently falls back to "C"). With UTF-8 active, libc

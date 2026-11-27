@@ -23,7 +23,7 @@
 //! unconsolidated beam), so the divergence was silent until you queried
 //! `consolidated?/1` or relied on a tool that does.
 //!
-//! The fix makes `resolve_dream_root` consult `$DREAM_OTP_ROOT` (the
+//! The fix makes `resolve_dream_root` consult `$DREAMVM_OTP_ROOT` (the
 //! authoritative OTP install root the launcher already resolves) before the
 //! fragile code-path heuristic, so `code:root_dir/0` / `code:lib_dir/0` point at
 //! the OTP install exactly like C BEAM. With the lib dir correct, the
@@ -174,8 +174,8 @@ fn dream_protocol_consolidation_matches_otp() {
     d_run
         .args(["mix", "run", probe_rel])
         .current_dir(&dream_dir)
-        .env("DREAM_OTP_ROOT", &otp_root)
-        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(d_run, Duration::from_secs(120));

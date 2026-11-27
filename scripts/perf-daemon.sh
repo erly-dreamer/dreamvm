@@ -27,7 +27,7 @@
 # USAGE
 #   scripts/perf-daemon.sh                      # default rows, S in {1,2,4}
 #   S_LEVELS="1 4 8" scripts/perf-daemon.sh
-#   REPEAT=7 DREAM_CLI_BIN=/path/dreamvm scripts/perf-daemon.sh
+#   REPEAT=7 DREAMVM_BIN=/path/dreamvm scripts/perf-daemon.sh
 #
 # EXIT STATUS
 #   0 all rows ran with matching answers; 1 a mismatch or failed run
@@ -38,7 +38,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
+DREAMVM_BIN="${DREAMVM_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
 FIXTURES="$ROOT/crates/dreamvm-test-support/fixtures"
 S_LEVELS="${S_LEVELS:-1 2 4}"
@@ -58,7 +58,7 @@ ERL="$MISE_OTP/bin/erl"
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
-[[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
+[[ -x "$DREAMVM_BIN" ]] || { echo "error: DREAM binary not found at $DREAMVM_BIN" >&2; exit 1; }
 [[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
 command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
 
@@ -81,7 +81,7 @@ counter() {
 }
 
 dream_eval() { # <s> <expr>
-    "$DREAM_CLI_BIN" erl +S "$1" -noshell -pa "$BENCH_EBIN" \
+    "$DREAMVM_BIN" erl +S "$1" -noshell -pa "$BENCH_EBIN" \
         -eval "$2"
 }
 
@@ -114,7 +114,7 @@ declare -A DBI DBC CBI CBC
 echo "boot baselines per +S level (subtracted from same-S rows):"
 for s in $S_LEVELS; do
     run_counters "$tmp/dboot_$s" \
-        "$DREAM_CLI_BIN" erl +S "$s" -noshell -eval 'erlang:halt(0).'
+        "$DREAMVM_BIN" erl +S "$s" -noshell -eval 'erlang:halt(0).'
     run_counters "$tmp/cboot_$s" \
         "$ERL" +S "$s" +sbwt none -noshell -eval 'erlang:halt(0).'
     DBI[$s]="$(counter "$tmp/dboot_$s" instructions)"
@@ -144,7 +144,7 @@ row() {
         return
     fi
 
-    run_counters "$d_out" "$DREAM_CLI_BIN" erl +S "$s" -noshell \
+    run_counters "$d_out" "$DREAMVM_BIN" erl +S "$s" -noshell \
         -pa "$BENCH_EBIN" -eval "$expr" \
         || { echo "$name @ +S$s: dream perf run failed"; fail=1; return; }
     run_counters "$c_out" "$ERL" +S "$s" +sbwt none -noshell \

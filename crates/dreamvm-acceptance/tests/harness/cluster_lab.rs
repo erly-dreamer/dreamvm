@@ -83,7 +83,7 @@ pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
 pub use super::dream_cli_bin;
 
 // ---------------------------------------------------------------------------
-// Throwaway temp dir (per-node dream.toml / sys.config), removed on drop.
+// Throwaway temp dir (per-node dreamvm.toml / sys.config), removed on drop.
 // ---------------------------------------------------------------------------
 
 struct TempDir(tempfile::TempDir);
@@ -114,7 +114,7 @@ struct DaemonGuard {
     name: String,
     /// The `dreamvm` binary, kept so a restart re-spawns the same way.
     bin: PathBuf,
-    /// The node's `dream.toml` path (the dist port is pinned in it).
+    /// The node's `dreamvm.toml` path (the dist port is pinned in it).
     toml: PathBuf,
     /// The node's optional `sys.config` path (passed via `--sys-config`).
     sys_config: Option<PathBuf>,
@@ -392,7 +392,7 @@ impl NodeSpec {
 /// A live multi-daemon DREAM cluster with a generic RPC control plane.
 ///
 /// Field/drop order matters: the daemons (which SIGTERM on drop) come before
-/// the temp dir, so the `dream.toml` / `sys.config` files outlive the daemons'
+/// the temp dir, so the `dreamvm.toml` / `sys.config` files outlive the daemons'
 /// whole life. The embedded EPMD lives inside the first daemon (`epmd_mode =
 /// "auto"`), so dropping the daemons drops the EPMD -- there is no separate
 /// EPMD process to tear down for the DREAM-DREAM shape.
@@ -1119,7 +1119,7 @@ pub enum ProbeOutcome {
 // Distribution-only configuration writers
 // ---------------------------------------------------------------------------
 
-/// Write a per-node `dream.toml`: node name, cookie, dist port, the shared
+/// Write a per-node `dreamvm.toml`: node name, cookie, dist port, the shared
 /// embedded-EPMD address (`epmd_mode = "auto"`), code path, seed nodes, and
 /// `[boot] start_apps`. The node-name suffix tags the file so a multi-node
 /// boot writes distinct files.
@@ -1152,26 +1152,20 @@ fn write_dream_toml(
         .collect::<Vec<_>>()
         .join(", ");
     let toml = format!(
-        "node = \"{node}\"\n\
-         cookie = \"{COOKIE}\"\n\
+        "[project]\n\
+         code_paths = [{code_list}]\n\
+         start_apps = [{app_list}]\n\
          \n\
-         [dist]\n\
-         port_min = {dist_port}\n\
-         port_max = {dist_port}\n\
+         [node]\n\
+         name = \"{node}\"\n\
+         cookie = \"{COOKIE}\"\n\
+         port_range = [{dist_port}, {dist_port}]\n\
          epmd = \"{epmd_addr}\"\n\
          epmd_mode = \"{epmd_mode}\"\n\
-         \n\
-         [cluster]\n\
-         seed_nodes = [{seed_list}]\n\
-         \n\
-         [code]\n\
-         paths = [{code_list}]\n\
-         \n\
-         [boot]\n\
-         start_apps = [{app_list}]\n",
+         seed_nodes = [{seed_list}]\n",
     );
-    let mut f = std::fs::File::create(&path).expect("create dream.toml");
-    f.write_all(toml.as_bytes()).expect("write dream.toml");
+    let mut f = std::fs::File::create(&path).expect("create dreamvm.toml");
+    f.write_all(toml.as_bytes()).expect("write dreamvm.toml");
     path
 }
 

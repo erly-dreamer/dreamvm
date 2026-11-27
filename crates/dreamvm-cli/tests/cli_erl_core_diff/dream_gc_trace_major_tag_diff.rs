@@ -125,7 +125,7 @@ fn gc_trace_tags_name_explicit_minor_major_and_fullsweep_after_zero() {
     let dream = run(Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off"));
 
     assert_eq!(

@@ -53,7 +53,7 @@ fn local_fun_order_and_entry_identity_match_pinned_otp() {
     let mut dream = Command::new(dream_bin());
     dream
         .arg("erl")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream = run(dream);
 

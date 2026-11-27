@@ -80,7 +80,7 @@ fn write_probe(source: &Path, generation: &str) {
     let module = format!(
         r#"defmodule DreamAcceptance.ReloadProbe do
   def snapshot do
-    %{{generation: "{generation}", resource: File.read!(System.fetch_env!("DREAM_ACCEPTANCE_RELOAD_RESOURCE")) |> String.trim()}}
+    %{{generation: "{generation}", resource: File.read!(System.fetch_env!("DREAMVM_ACCEPTANCE_RELOAD_RESOURCE")) |> String.trim()}}
   end
 end
 "#
@@ -93,9 +93,9 @@ fn run_host_mix(project: &Path, temporary: &Path, args: &[&str]) {
         .current_dir(project)
         .env("MIX_ENV", "dev")
         .env("MIX_BUILD_PATH", temporary.join("build"))
-        .env("DREAM_ACCEPTANCE_RELOAD_SOURCE", temporary.join("source"))
+        .env("DREAMVM_ACCEPTANCE_RELOAD_SOURCE", temporary.join("source"))
         .env(
-            "DREAM_ACCEPTANCE_RELOAD_RESOURCE",
+            "DREAMVM_ACCEPTANCE_RELOAD_RESOURCE",
             temporary.join("resource.txt"),
         )
         .env("ERL_FLAGS", "+S 4:4")
@@ -143,12 +143,12 @@ fn start_server(
         .current_dir(project)
         .env("MIX_ENV", "dev")
         .env("MIX_BUILD_PATH", temporary.join("build"))
-        .env("DREAM_ACCEPTANCE_RELOAD_SOURCE", temporary.join("source"))
+        .env("DREAMVM_ACCEPTANCE_RELOAD_SOURCE", temporary.join("source"))
         .env(
-            "DREAM_ACCEPTANCE_RELOAD_RESOURCE",
+            "DREAMVM_ACCEPTANCE_RELOAD_RESOURCE",
             temporary.join("resource.txt"),
         )
-        .env("DREAM_ACCEPTANCE_RELOAD_PORT", port.to_string())
+        .env("DREAMVM_ACCEPTANCE_RELOAD_PORT", port.to_string())
         .env("HOME", temporary.join("home"))
         .env("MIX_HOME", mix_home)
         .env("XDG_CACHE_HOME", temporary.join("cache"))

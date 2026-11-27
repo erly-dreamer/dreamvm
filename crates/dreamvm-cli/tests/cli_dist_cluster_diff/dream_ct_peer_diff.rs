@@ -161,7 +161,7 @@ fn peer_start_link_child_survives_its_origin_like_otp() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .env("PATH", dream_path_env())
             .args([
@@ -284,7 +284,7 @@ fn peer_registers_the_same_kernel_processes_as_otp() {
     let dream_out = stdout_of(
         Command::new(support::dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_OTP_ROOT", &otp_root)
             .env("RUST_LOG", "off")
             .env("PATH", dream_path_env())
             .args([

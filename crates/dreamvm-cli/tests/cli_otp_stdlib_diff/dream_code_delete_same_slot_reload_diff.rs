@@ -92,7 +92,7 @@ fn code_delete_same_slot_reload_dispatches_new_version_like_otp() {
         .arg("escript")
         .arg("probe.escript")
         .current_dir(scratch.path())
-        .env("DREAM_EMBED_OTP_ROOT", &otp_root)
+        .env("DREAMVM_EMBED_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let actual = support::run_bounded(dream, Duration::from_secs(40));
     assert!(
@@ -151,8 +151,8 @@ io:format("CPC_SELF=~p~n", [cpc_self_probe:run(V2)]), halt()."#;
         command
             .args(["-noshell", "-eval", eval])
             .current_dir(&scratch)
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_OTP_ROOT", &otp_root)
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off");
         let output = support::run_bounded(command, Duration::from_secs(25));
         assert!(

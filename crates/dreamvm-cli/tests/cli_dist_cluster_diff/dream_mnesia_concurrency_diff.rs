@@ -204,7 +204,7 @@ fn run_driver(
     let mut cmd = Command::new(bin);
     cmd.args(prefix_args)
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -266,7 +266,7 @@ fn dream_mnesia_concurrency_matches_otp() {
 }
 
 /// Contended multi-writer transactions serialize byte-identically to OTP under
-/// multiple schedulers (pinned via `DREAM_SCHEDULERS=2`): `N` transactions each
+/// multiple schedulers (pinned via `DREAMVM_SCHEDULERS=2`): `N` transactions each
 /// increment one write-locked key, so a correct VM commits all `N`
 /// (`workers_done == N`, final value `N`).
 ///
@@ -307,7 +307,7 @@ fn dream_mnesia_contended_txn_multi_scheduler_matches_otp() {
         &["escript"],
         &script,
         &otp_root,
-        &[("DREAM_SCHEDULERS", "2")],
+        &[("DREAMVM_SCHEDULERS", "2")],
     );
 
     assert_eq!(

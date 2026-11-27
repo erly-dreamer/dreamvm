@@ -138,7 +138,7 @@ fn monitor_nodes_info_and_local_lifecycle_match_otp() {
         command.args(prefix);
         command
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAMVM_OTP_ROOT", &otp)
             .env("RUST_LOG", "off")
             .args(["-noshell", "-setcookie", cookie])
             .args(["-eval", &program(name, &peer)]);

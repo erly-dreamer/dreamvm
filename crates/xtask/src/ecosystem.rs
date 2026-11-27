@@ -431,7 +431,7 @@ fn run_gleeunit(
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", &cache)
             .env("PATH", &path)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()
             .map_err(|e| format!("running {} under {engine}: {e}", package.name))?;
@@ -618,7 +618,7 @@ fn cross_exunit_mix(
             .current_dir(&project)
             .env("MIX_ENV", "test")
             .env("MIX_BUILD_ROOT", build_root(compile_engine))
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()
             .map_err(|error| {
@@ -729,7 +729,7 @@ fn cross_gleeunit(
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", &cache)
             .env("PATH", path)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()
             .map_err(|e| format!("building {} under {engine}: {e}", package.name))?;
@@ -789,7 +789,7 @@ fn cross_gleeunit(
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", &cache)
             .env("PATH", run_path)
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()
             .map_err(|e| {
@@ -897,7 +897,7 @@ fn run_exunit_mix(
             .current_dir(&project)
             .env("MIX_ENV", "test")
             .env("MIX_BUILD_ROOT", build_root(engine))
-            .env("DREAM_LOG", "off")
+            .env("DREAMVM_LOG", "off")
             .env("RUST_LOG", "off")
             .output()
             .map_err(|error| format!("running {} under {engine}: {error}", package.name))?;
@@ -1104,7 +1104,7 @@ pub(crate) fn run_package_file(
         .current_dir(project)
         .env("MIX_ENV", "test")
         .env("MIX_BUILD_ROOT", build_root(compile_engine))
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
         .map_err(|error| {
@@ -1198,7 +1198,7 @@ pub(crate) fn compile_package(
         .current_dir(project)
         .env("MIX_ENV", "test")
         .env("MIX_BUILD_ROOT", build_root(engine))
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
         .output()
         .map_err(|error| format!("compiling {} under {engine}: {error}", package.name))?;

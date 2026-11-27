@@ -185,7 +185,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
         .arg("start")
         .env("PATH", format!("{}:{system_path}", dream_path.display()))
         .env("RELEASE_DISTRIBUTION", "none")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let dream_output =
@@ -212,7 +212,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
         .arg("daemon")
         .env("PATH", format!("{}:{system_path}", dream_path.display()))
         .env("RELEASE_DISTRIBUTION", "none")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
     let launch = daemon.output().expect("launch generated release daemon");
@@ -487,7 +487,7 @@ fn boot_on_dream_with_env<'a>(
         .arg("embedded")
         .arg("-mode")
         .arg("embedded")
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     for (name, value) in environment {
         cmd.env(name, value);

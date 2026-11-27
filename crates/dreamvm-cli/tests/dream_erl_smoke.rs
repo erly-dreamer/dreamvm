@@ -309,7 +309,7 @@ fn dream_erl_prints_otp_banner_on_boot() {
 /// operator-facing chatter -- code-path counts, lazy-load notes, app-start
 /// progress, the non-distributed note, halt/shutdown notices -- reaches the
 /// terminal. Those lines are demoted to `tracing` in shell mode (recoverable
-/// via `DREAM_LOG=info`); non-shell daemon mode keeps them verbatim.
+/// via `DREAMVM_LOG=info`); non-shell daemon mode keeps them verbatim.
 ///
 /// The boot is driven through `q().` so the captured output covers the whole
 /// lifecycle: boot chatter AND the halt/shutdown chatter both stay off the tty.
@@ -401,7 +401,7 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
 /// terminal even in `dreamvm erl` shell mode.  The fix routes it through
 /// `daemon_enote!` -- the same macro used for `HaltRequested` -- so the
 /// tracing subscriber's `warn`-level default in shell mode suppresses it
-/// (recoverable via `DREAM_LOG=info`).  OTP's `erl` prints nothing of the
+/// (recoverable via `DREAMVM_LOG=info`).  OTP's `erl` prints nothing of the
 /// sort to the interactive tty.
 ///
 /// ## Why no direct red-before-green trigger
@@ -778,7 +778,7 @@ fn dream_erlc_resolves_named_boot_and_runs_boot_script() {
     let child = Command::new(&bin)
         .arg("erlc")
         .arg(&src)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .current_dir(scratch.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

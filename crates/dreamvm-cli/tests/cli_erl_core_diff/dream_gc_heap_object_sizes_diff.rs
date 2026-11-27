@@ -146,9 +146,9 @@ fn collected_and_promoted_objects_scale_linearly_and_reclaim() {
         .args(["erl", "+S", "1:1", "-noshell", "-pz"])
         .arg(&*dir)
         .args(["-eval", &eval])
-        .env("DREAM_OTP_ROOT", otp.root())
-        .env("DREAM_SCHEDULERS", "1")
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp.root())
+        .env("DREAMVM_SCHEDULERS", "1")
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     let dream = support::run_bounded(dream_cmd, WALL);
     assert!(

@@ -396,7 +396,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
         ])
         .env("ERL_EPMD_PORT", actual_port.to_string())
         .env("HOME", &oracle_home)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .output()
         .expect("run DREAM erl with a custom EPMD command");
     stop_epmd(actual_port);
@@ -439,7 +439,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
         .current_dir(&make_project)
         .args(make_args)
         .env("HOME", &make_home)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .output()
         .expect("run DREAM erl -make");
     let actual_beam = std::fs::read(make_project.join("alpha.beam"))
@@ -473,7 +473,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
         .current_dir(&make_project)
         .args(["-compile", "beta.erl"])
         .env("HOME", &make_home)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .output()
         .expect("run DREAM erl -compile");
     let actual_beam = std::fs::read(make_project.join("beta.beam"))
@@ -521,7 +521,7 @@ fn compatibility_launchers_match_the_pinned_tools() {
         .current_dir(&make_project)
         .args(terminal_args)
         .env("HOME", &make_home)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .output()
         .expect("run DREAM erl -S");
     assert_eq!(
@@ -1018,8 +1018,8 @@ IO.puts("DREAM_SELF_MIX_CHILD_OK")
         .env_remove("HOME")
         .env("MIX_HOME", isolated_home.path().join("mix"))
         .env("HEX_HOME", isolated_home.path().join("hex"))
-        .env_remove("DREAM_OTP_ROOT")
-        .env_remove("DREAM_ELIXIR_ROOT");
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_ELIXIR_ROOT");
     let output = command_output_with_timeout(
         command,
         std::time::Duration::from_secs(60),

@@ -65,7 +65,7 @@ fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .arg(script)
         .args(args)
         // DREAM consumes OTP's escript.beam from the install tree.
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");

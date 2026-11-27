@@ -85,7 +85,7 @@ fn run_dream(otp_root: &Path, locale: &str, expr: &str) -> Vec<u8> {
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .env("LC_ALL", locale)
         .env("LANG", locale)

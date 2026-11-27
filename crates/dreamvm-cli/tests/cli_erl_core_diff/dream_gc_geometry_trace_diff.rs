@@ -137,7 +137,7 @@ fn churning_processes_follow_structural_gc_trace_invariants() {
     let dream = run(Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off"));
 
     assert_eq!(

@@ -157,7 +157,7 @@ main(_) ->
     escript_cmd
         .arg("escript")
         .arg(&*script)
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .env("RUST_LOG", "off")
         .stdin(Stdio::null());
     let vm_out = output_bounded(&mut escript_cmd, Duration::from_secs(15));

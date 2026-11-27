@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Build-time companion `.beam` stub synthesis for pure-Rust `#[bif]` modules
-//! (`[rust] companion_modules` in `dream.toml`).
+//! (`[rust] companion_modules` in `dreamvm.toml`).
 //!
 //! Wraps [`erly_beam::stub_synth`] and validates every synthesized `.beam`
 //! container through [`crate::archive::validate_beam_bytes`] so Mix,

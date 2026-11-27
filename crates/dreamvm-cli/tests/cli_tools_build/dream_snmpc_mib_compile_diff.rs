@@ -95,7 +95,7 @@ fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> Run {
         .arg("escript")
         .arg(script)
         .args(args)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm escript");

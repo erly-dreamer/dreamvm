@@ -48,13 +48,13 @@ fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String)
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd.arg("erl");
     if single_sched {
-        dream_cmd.env("DREAM_SCHEDULERS", "1");
+        dream_cmd.env("DREAMVM_SCHEDULERS", "1");
     }
     let dream = dream_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", eval])
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("run dreamvm erl");

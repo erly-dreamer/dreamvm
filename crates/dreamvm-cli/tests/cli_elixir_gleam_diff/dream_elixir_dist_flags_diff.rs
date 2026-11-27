@@ -42,7 +42,7 @@ fn dream_elixir(otp_root: &Path, args: &[&str]) -> support::Run {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .args(args)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
     support::run_bounded(cmd, Duration::from_secs(40))
 }
@@ -181,7 +181,7 @@ fn iex_sname_flag_starts_distributed_node() {
             "-e",
             DIST_EVAL,
         ])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -242,7 +242,7 @@ fn elixir_erl_options_env_is_spliced_into_erl_flags() {
     let mut cmd = Command::new(support::dream_bin());
     cmd.arg("elixir")
         .args(["--cookie", "dreamck", "-e", DIST_EVAL])
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .env("ELIXIR_ERL_OPTIONS", format!("-name {node}"));
     let run = support::run_bounded(cmd, Duration::from_secs(40));

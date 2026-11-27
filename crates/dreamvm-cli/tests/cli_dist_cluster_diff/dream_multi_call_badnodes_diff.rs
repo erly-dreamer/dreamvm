@@ -273,7 +273,7 @@ fn multi_call_terminates_and_monitor_classifies_nodes_like_otp() {
         .arg("escript")
         .arg(&script)
         .env("ERL_EPMD_PORT", epmd_port.to_string())
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off"));
     drop(epmd);
 

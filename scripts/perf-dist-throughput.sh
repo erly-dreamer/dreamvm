@@ -91,7 +91,7 @@
 #   scripts/perf-dist-throughput.sh                 # build + measure
 #   COUNT_SMALL=2000 scripts/perf-dist-throughput.sh
 #   MEM_CAP=2G TIME_CAP=120 scripts/perf-dist-throughput.sh
-#   DREAM_BIN=/path/to/dreamvm-cli STORM_BIN=/path/to/dist_storm \
+#   DREAMVM_BIN=/path/to/dreamvm-cli STORM_BIN=/path/to/dist_storm \
 #     scripts/perf-dist-throughput.sh
 #   SKIP_CBEAM=1 scripts/perf-dist-throughput.sh    # DREAM-only (no erl ratio)
 #
@@ -103,7 +103,7 @@
 #   DEADLINE                                 driver global deadline secs (default 120).
 #   FORMATION_N3=1                           also measure 3-node formation.
 #   SKIP_CBEAM=1                             skip the erl leg (DREAM-only).
-#   DREAM_BIN / STORM_BIN                    prebuilt binaries (else built).
+#   DREAMVM_BIN / STORM_BIN                    prebuilt binaries (else built).
 #   COOKIE                                   shared cookie (default perfdistcookie).
 #
 # EXIT STATUS
@@ -252,14 +252,14 @@ fi
 TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/null \
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])" 2>/dev/null)"
 
-if [ -z "${DREAM_BIN:-}" ]; then
+if [ -z "${DREAMVM_BIN:-}" ]; then
   note "building release dreamvm-cli + dist_storm example..."
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli \
       && cargo build --release -p dreamvm-cli --example dist_storm ) >&2 \
     || fail "release build failed"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm"
 fi
-[ -x "$DREAM_BIN" ] || skip "dreamvm-cli binary not found at $DREAM_BIN"
+[ -x "$DREAMVM_BIN" ] || skip "dreamvm-cli binary not found at $DREAMVM_BIN"
 
 if [ -z "${STORM_BIN:-}" ]; then
   STORM_BIN="$TARGET_DIR/release/examples/dist_storm"
@@ -293,7 +293,7 @@ note "private epmd on 127.0.0.1:$EPMD_PORT"
 #   config) so the plaintext prober/driver handshakes (matches probe.rs's note).
 start_daemon() {
   local name="$1" port="$2"
-  guard_bg "daemon-$name" "$DREAM_BIN" daemon \
+  guard_bg "daemon-$name" "$DREAMVM_BIN" daemon \
     --name "$name" --cookie "$COOKIE" \
     --epmd-address "127.0.0.1:$EPMD_PORT" \
     --listen-port "$port"
@@ -304,7 +304,7 @@ start_daemon() {
 wait_ping() {
   local peer="$1" deadline=$(( SECONDS + 30 ))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if "$DREAM_BIN" cluster ping "$peer" \
+    if "$DREAMVM_BIN" cluster ping "$peer" \
         --name "dream_wait@127.0.0.1" --cookie "$COOKIE" 2>/dev/null \
         | grep -q '^pong$'; then
       return 0
@@ -479,7 +479,7 @@ fi
 # ---- report ---------------------------------------------------------------
 echo
 echo "perf-dist: DREAM-vs-C-BEAM distribution-throughput oracle"
-echo "  dream bin  : $DREAM_BIN (release)"
+echo "  dream bin  : $DREAMVM_BIN (release)"
 echo "  driver     : $STORM_BIN (DREAM dist client) vs erl rpc loop (C-BEAM baseline)"
 echo "  responder  : $ERL_NODE (C-BEAM, runs rex) -- identical for both drivers"
 echo "  guard      : $GUARD_KIND (MemoryMax=$MEM_CAP, RuntimeMaxSec=${TIME_CAP}s, deadline=${DEADLINE}s)"

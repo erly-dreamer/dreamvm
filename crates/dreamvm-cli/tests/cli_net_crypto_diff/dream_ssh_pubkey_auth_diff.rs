@@ -222,7 +222,7 @@ fn assert_pubkey_auth_matches(ktype: &str) {
     let mut dream_cmd = Command::new(support::dream_bin());
     dream_cmd
         .arg("escript")
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off");
     let dream_line = run_probe(dream_cmd, &probe, &dr_sys, &dr_user, "dream");
     assert_eq!(

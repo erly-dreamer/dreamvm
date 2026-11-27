@@ -194,7 +194,7 @@ fn dist_up_before_eval_mfas_run() {
             "-eval",
         ])
         .arg(probe_expr(&tgt))
-        .env("DREAM_OTP_ROOT", otp.root())
+        .env("DREAMVM_OTP_ROOT", otp.root())
         .env("ERL_EPMD_PORT", epmd_port.to_string());
     let Some(out) = run_capture(dream_cmd, Duration::from_secs(40)) else {
         // No output within budget: the node never ran the eval (env), not a

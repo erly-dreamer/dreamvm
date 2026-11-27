@@ -78,7 +78,7 @@
 #   SCHED_LIST="1" scripts/perf-app-latency.sh   # just the +S1 gate
 #   CLIENTS=64 DURATION_MS=10000 scripts/perf-app-latency.sh
 #   PERF=1 scripts/perf-app-latency.sh           # opt-in perf record (if perf exists)
-#   DREAM_BIN=/path/to/dreamvm-cli scripts/perf-app-latency.sh
+#   DREAMVM_BIN=/path/to/dreamvm-cli scripts/perf-app-latency.sh
 #
 # ENV OVERRIDES
 #   SCHED_LIST   space-separated matched +S counts to run (default "1 4 32").
@@ -100,7 +100,7 @@
 #                probers (default applatencycookie). Both legs use the SAME cookie.
 #   PERF         if set AND `perf` exists, wrap the DREAM daemon in `perf record`;
 #                else a printed note ("this host has no perf").
-#   DREAM_BIN    assembled Phoenix executable path (default: auto-built).
+#   DREAMVM_BIN    assembled Phoenix executable path (default: auto-built).
 #   KEEP_TMP     if set, leave the temp dir for inspection.
 #
 # EXIT STATUS
@@ -208,18 +208,18 @@ TARGET_DIR="$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 2>/dev/n
   | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
 [ -n "$TARGET_DIR" ] || fail "could not resolve cargo target_directory"
 
-if [ -n "${DREAM_BIN:-}" ]; then
-  [ -x "$DREAM_BIN" ] || fail "DREAM_BIN not executable: $DREAM_BIN"
+if [ -n "${DREAMVM_BIN:-}" ]; then
+  [ -x "$DREAMVM_BIN" ] || fail "DREAMVM_BIN not executable: $DREAMVM_BIN"
 else
   note "building assembled Phoenix host ..."
   ( cd "$ROOT" && cargo build --release -p dreamvm-cli ) >&2 \
     || fail "release build of dreamvm-cli failed"
   "$TARGET_DIR/release/dreamvm" build \
-    --manifest "$ROOT/acceptance/phoenix-dev.dream.toml" \
+    --manifest "$ROOT/acceptance/phoenix-dev.dreamvm.toml" \
     --locked --output "$TARGET_DIR/release/dreamvm-phoenix-dev" >&2 \
     || fail "assembled Phoenix build failed"
-  DREAM_BIN="$TARGET_DIR/release/dreamvm-phoenix-dev"
-  [ -x "$DREAM_BIN" ] || fail "assembled Phoenix executable not found: $DREAM_BIN"
+  DREAMVM_BIN="$TARGET_DIR/release/dreamvm-phoenix-dev"
+  [ -x "$DREAMVM_BIN" ] || fail "assembled Phoenix executable not found: $DREAMVM_BIN"
 fi
 
 if [ -x "$TARGET_DIR/release/ws-load-client" ]; then
@@ -400,15 +400,14 @@ for d in "${EBIN_DIRS[@]}"; do PA_ARGS+=( -pa "$d" ); done
 write_dream_toml() {
   local out="$1"
   {
-    echo "[code]"
-    printf 'paths = ['
+    echo "[project]"
+    printf 'code_paths = ['
     local first=1
     for d in "${EBIN_DIRS[@]}"; do
       if [ "$first" -eq 1 ]; then first=0; else printf ', '; fi
       printf '"%s"' "$d"
     done
-    printf ']\n\n'
-    echo "[boot]"
+    printf ']\n'
     echo 'start_apps = ["dream_acceptance"]'
   } > "$out"
 }
@@ -438,7 +437,7 @@ write_dream_toml() {
 # garbage_collection only; DREAM has no scheduler_wall_time system_flag.
 dream_stat() {
   local node="$1" key="$2"
-  "$DREAM_BIN" cluster rpc "$node" erlang statistics --arg "$key" \
+  "$DREAMVM_BIN" cluster rpc "$node" erlang statistics --arg "$key" \
     --name "dream_attr@127.0.0.1" --cookie "$COOKIE" \
     --epmd-address "$EPMD_ADDR" --timeout-ms 15000 2>/dev/null
 }
@@ -544,7 +543,7 @@ echo "================================================================"
 echo " application-latency AGGREGATE application perf gate -- DREAM vs C BEAM"
 echo "================================================================"
 echo "  app     : dream_acceptance (real TLS WS + HTTP /api/work; mixed basket)"
-echo "  DREAM   : $DREAM_BIN (assembled Phoenix host)"
+echo "  DREAM   : $DREAMVM_BIN (assembled Phoenix host)"
 echo "  C BEAM  : mise OTP ${OTP_REL:-?} (29.0.1 pinned)"
 echo "  host    : $(uname -sm), $(nproc) CPUs"
 echo "  basket  : weights=$MIX_WEIGHTS seed=$MIX_SEED  (pingpong/fanout/presence/http gating; saturation=0, isolated diagnostic)"
@@ -580,17 +579,17 @@ for N in $SCHED_LIST; do
 
   # Per-pass live-VM node names (named so the attribution probers can dial the
   # RUNNING workload VM over the private EPMD).
-  DREAM_NODE="dream_wl_s${N}@127.0.0.1"
+  DREAMVM_NODE="dream_wl_s${N}@127.0.0.1"
   CBEAM_NODE="cbeam_wl_s${N}@127.0.0.1"
 
   # ---- LEG A: DREAM daemon at +S N ----
   DREAM_PORT="$(free_port)"
   DREAM_SYS="$PASS_DIR/dream-sys.config"; write_sys_config "$DREAM_PORT" "$DREAM_SYS"
-  DREAM_TOML="$PASS_DIR/dream.toml"; write_dream_toml "$DREAM_TOML"
-  note "booting DREAM daemon (+S $N) as $DREAM_NODE on HTTPS port $DREAM_PORT ..."
+  DREAM_TOML="$PASS_DIR/dreamvm.toml"; write_dream_toml "$DREAM_TOML"
+  note "booting DREAM daemon (+S $N) as $DREAMVM_NODE on HTTPS port $DREAM_PORT ..."
   guard_run "$PASS_DIR/dream.log" \
-    "${PERF_PREFIX[@]}" "$DREAM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
-    --name "$DREAM_NODE" --cookie "$COOKIE" --epmd-address "$EPMD_ADDR" \
+    "${PERF_PREFIX[@]}" "$DREAMVM_BIN" daemon --config "$DREAM_TOML" --sys-config "$DREAM_SYS" \
+    --name "$DREAMVM_NODE" --cookie "$COOKIE" --epmd-address "$EPMD_ADDR" \
     -- +S "$N"
   DREAM_PID="$GUARD_PID"
   if ! wait_port "$DREAM_PORT" 90 "$DREAM_PID"; then
@@ -601,9 +600,9 @@ for N in $SCHED_LIST; do
   note "DREAM up; snapshotting attribution + driving mixed basket ..."
   # Live-VM attribution: BEFORE snapshot, drive load, AFTER snapshot. The deltas
   # bracket exactly the load window on the process that served it.
-  snapshot dream "$DREAM_NODE" "$PASS_DIR/dream-attr-before.json"
+  snapshot dream "$DREAMVM_NODE" "$PASS_DIR/dream-attr-before.json"
   run_mixed_against "$DREAM_PORT" "$PASS_DIR/dream-mixed.txt"
-  snapshot dream "$DREAM_NODE" "$PASS_DIR/dream-attr-after.json"
+  snapshot dream "$DREAMVM_NODE" "$PASS_DIR/dream-attr-after.json"
   stop_daemon_bounded "$DREAM_PID" 30 "$PASS_DIR/dream.log"
   DREAM_PID=""
 

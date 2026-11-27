@@ -1,4 +1,4 @@
-//! `dreamvm run` and `dreamvm inspect` against committed `.beam` fixtures, including the code search path and `dream.toml` inputs.
+//! `dreamvm run` and `dreamvm inspect` against committed `.beam` fixtures, including the code search path and `dreamvm.toml` inputs.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -59,13 +59,13 @@ fn run_arith_add_exits_0_and_prints_7() {
 }
 
 // ---------------------------------------------------------------------------
-// `run` subcommand: run-path tracing subscriber (DREAM_LOG_FILE residuals)
+// `run` subcommand: run-path tracing subscriber (DREAMVM_LOG_FILE residuals)
 // ---------------------------------------------------------------------------
 
 /// `dreamvm run` must install a tracing subscriber so Rust-side `tracing` events
 /// go somewhere. Before the fix only the daemon path called
-/// `dreamvm_host_runtime::logging::init`, so `DREAM_LOG` / `DREAM_LOG_FILE` were ignored on
-/// the run path entirely. With the subscriber installed and `DREAM_LOG_FILE`
+/// `dreamvm_host_runtime::logging::init`, so `DREAMVM_LOG` / `DREAMVM_LOG_FILE` were ignored on
+/// the run path entirely. With the subscriber installed and `DREAMVM_LOG_FILE`
 /// set, the VM's trace events land in the file (which only exists because the
 /// run path opened it).
 #[test]
@@ -81,14 +81,14 @@ fn run_path_installs_tracing_subscriber_and_routes_to_dream_log_file() {
             "5",
         ])
         // trace level guarantees the interpreter emits events during the run.
-        .env("DREAM_LOG", "trace")
-        .env("DREAM_LOG_FILE", &log)
+        .env("DREAMVM_LOG", "trace")
+        .env("DREAMVM_LOG_FILE", &log)
         .assert()
         .success();
 
     assert!(
         log.exists(),
-        "run path must open DREAM_LOG_FILE (proves the subscriber was installed)"
+        "run path must open DREAMVM_LOG_FILE (proves the subscriber was installed)"
     );
     let contents = std::fs::read_to_string(&log).expect("read log file");
     assert!(
@@ -376,11 +376,14 @@ fn run_explicit_file_still_works_with_pa_present() {
 
 #[test]
 fn dream_toml_code_paths_resolve_a_bare_module() {
-    // `factorial` lives only in the ebin dir; the dream.toml [code] paths point
+    // `factorial` lives only in the ebin dir; the dreamvm.toml [code] paths point
     // the resolver at it (no -pa flag). Proves the file-level code-path rung
     // feeds the same code-server resolver.
     let ebin = ebin_dir_with("factorial", "factorial");
-    let toml = dream_toml_file(&format!("[code]\npaths = [{:?}]\n", ebin.to_str().unwrap()));
+    let toml = dream_toml_file(&format!(
+        "[project]\ncode_paths = [{:?}]\n",
+        ebin.to_str().unwrap()
+    ));
     dreamvm_cli()
         .args([
             "run",
@@ -429,5 +432,5 @@ fn malformed_dream_toml_is_a_usage_error() {
         ])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("dream.toml parse error"));
+        .stderr(predicate::str::contains("dreamvm.toml parse error"));
 }

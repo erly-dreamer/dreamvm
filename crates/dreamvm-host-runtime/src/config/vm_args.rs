@@ -4,7 +4,7 @@
 //! `vm.args` is OTP's release-time argument file: the lines in it are exactly
 //! the flags `erl` would otherwise take on its command line (`erl -args_file
 //! vm.args`). For DREAM it is the OTP-release-compatibility front door to the
-//! same VM knobs `dream.toml` and the CLI flags configure.
+//! same VM knobs `dreamvm.toml` and the CLI flags configure.
 //!
 //! Because `vm.args` is the command line, its entries feed the precedence
 //! chain at the CLI rung: a `-name` in `vm.args` is as authoritative as a
@@ -136,7 +136,7 @@ impl CliOverrides {
             // the daemon's `--epmd-address` is the explicit CLI rung.
             epmd_address: None,
             // No `vm.args` flag projects to the EPMD mode; the daemon's
-            // `--epmd-mode` is the explicit CLI rung (and `DREAM_EPMD_MODE` the
+            // `--epmd-mode` is the explicit CLI rung (and `DREAMVM_EPMD_MODE` the
             // env rung).
             epmd_mode: None,
             boot_mode,
@@ -680,9 +680,9 @@ fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> 
 /// Each unknown flag is logged at `WARN` via `tracing`. The VM keeps starting;
 /// typos are visible without killing an existing deployment.
 ///
-/// # Strict mode (`DREAM_STRICT_VM_FLAGS=1`)
+/// # Strict mode (`DREAMVM_STRICT_VM_FLAGS=1`)
 ///
-/// When the `DREAM_STRICT_VM_FLAGS` environment variable is set to `1`, the
+/// When the `DREAMVM_STRICT_VM_FLAGS` environment variable is set to `1`, the
 /// first unknown flag short-circuits with [`ConfigError::UnrecognizedVmFlag`].
 /// Use this in CI or pre-flight checks where a typo must be a hard failure.
 ///
@@ -694,11 +694,11 @@ fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> 
 /// # Errors
 ///
 /// Returns [`ConfigError::UnrecognizedVmFlag`] naming the first entry in
-/// `unknown` when `DREAM_STRICT_VM_FLAGS=1` is set in the process
+/// `unknown` when `DREAMVM_STRICT_VM_FLAGS=1` is set in the process
 /// environment. Otherwise every unknown flag is logged and this always
 /// returns `Ok(())`.
 pub fn report_unrecognized_vm_flags(unknown: &[String]) -> Result<(), ConfigError> {
-    let strict = std::env::var("DREAM_STRICT_VM_FLAGS")
+    let strict = std::env::var("DREAMVM_STRICT_VM_FLAGS")
         .map(|v| v == "1")
         .unwrap_or(false);
     report_unrecognized_vm_flags_inner(unknown, strict)
@@ -715,7 +715,7 @@ fn report_unrecognized_vm_flags_inner(unknown: &[String], strict: bool) -> Resul
         tracing::warn!(
             flag = %name,
             "unrecognised +flag in vm.args; flag accepted and ignored \
-             (set DREAM_STRICT_VM_FLAGS=1 to treat as an error)"
+             (set DREAMVM_STRICT_VM_FLAGS=1 to treat as an error)"
         );
     }
     Ok(())
@@ -1849,7 +1849,7 @@ mod tests {
     fn plus_c_bad_or_missing_value_pushes_to_unknown() {
         // A `+C bogus` typo (or no value) is rejected -- OTP aborts with
         // "Invalid time warp mode"; DREAM downgrades to the unknown-flag warning
-        // (a hard error under DREAM_STRICT_VM_FLAGS), consistent with +pc / +W.
+        // (a hard error under DREAMVM_STRICT_VM_FLAGS), consistent with +pc / +W.
         for input in ["+C bogus\n", "+C\n"] {
             let args = parse(input);
             let (flags, unknown) = parse_vm_flags(&args);

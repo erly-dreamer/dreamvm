@@ -262,7 +262,7 @@ fn run_dream_client(otp_root: &Path, script: &Path, port: u16, user_dir: &Path) 
         .arg(script)
         .arg(port.to_string())
         .arg(user_dir)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm ssh client escript");
@@ -348,7 +348,7 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
     let out = Command::new(support::dream_bin())
         .arg("escript")
         .arg(&script)
-        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm offer escript");

@@ -25,7 +25,7 @@ impl OtpZipPolicy {
             Some(value) if value == "deflated" => Ok(Self::Deflated),
             Some(value) if value == "boot-beams-stored" => Ok(Self::BootBeamsStored),
             Some(value) => Err(format!(
-                "unknown DREAM_EMBED_OTP_ZIP_POLICY {value:?}; expected \"deflated\" or \"boot-beams-stored\""
+                "unknown DREAMVM_EMBED_OTP_ZIP_POLICY {value:?}; expected \"deflated\" or \"boot-beams-stored\""
             )),
         }
     }
@@ -41,7 +41,7 @@ impl OtpZipPolicy {
 /// The source-tree packing policy for the embedded Elixir ZIP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ElixirZipPolicy {
-    /// Compress every archive entry (`DREAM_EMBED_ELIXIR_ZIP_POLICY=deflated`).
+    /// Compress every archive entry (`DREAMVM_EMBED_ELIXIR_ZIP_POLICY=deflated`).
     Deflated,
     /// Store all `lib/*/ebin/*.{beam,app}` entries uncompressed for zero-copy startup.
     EbinStored,
@@ -56,7 +56,7 @@ impl ElixirZipPolicy {
             Some(value) if value == "deflated" => Ok(Self::Deflated),
             Some(value) if value == "ebin-stored" => Ok(Self::EbinStored),
             Some(value) => Err(format!(
-                "unknown DREAM_EMBED_ELIXIR_ZIP_POLICY {value:?}; expected \"deflated\" or \"ebin-stored\""
+                "unknown DREAMVM_EMBED_ELIXIR_ZIP_POLICY {value:?}; expected \"deflated\" or \"ebin-stored\""
             )),
         }
     }

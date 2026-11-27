@@ -7,7 +7,7 @@
 use std::fmt::Display;
 
 /// Environment variable used by the release acceptance recipe.
-pub const STRICT_ENV: &str = "DREAM_ACCEPTANCE_STRICT";
+pub const STRICT_ENV: &str = "DREAMVM_ACCEPTANCE_STRICT";
 
 /// Whether acceptance prerequisites are required for this run.
 pub fn strict() -> bool {

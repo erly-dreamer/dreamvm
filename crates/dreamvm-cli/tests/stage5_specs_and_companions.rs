@@ -201,7 +201,7 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
     )
     .unwrap();
     fs::write(
-        tmp.join("dream.toml"),
+        tmp.join("dreamvm.toml"),
         "[project]\nruntime = \"minimal\"\n[rust]\nmanifest = \"rust_bifs/Cargo.toml\"\ncompanion_modules = [\"native_calc\"]\n",
     )
     .unwrap();

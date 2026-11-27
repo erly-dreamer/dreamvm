@@ -209,8 +209,8 @@ fn escript_command(script: &Path, dream: bool, otp_root: &Path) -> Command {
     };
     command
         .arg(script)
-        .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_LOG", "off")
+        .env("DREAMVM_OTP_ROOT", otp_root)
+        .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off");
     command
 }

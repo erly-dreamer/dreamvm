@@ -1,6 +1,6 @@
-//! Assemble a self-contained DREAM executable from unified `dream.toml`.
+//! Assemble a self-contained DREAM executable from unified `dreamvm.toml`.
 //!
-//! `dream.toml` selects `none`, `minimal`, `otp`, or `elixir` runtime contents,
+//! `dreamvm.toml` selects `none`, `minimal`, `otp`, or `elixir` runtime contents,
 //! optional BEAM project producers (`mix`, `rebar3`, `gleam`) or explicit OTP
 //! application trees, and `[rust]` Cargo invocation settings while `Cargo.toml`
 //! and `Cargo.lock` own 100% of the Rust dependency graph. `dreamvm build`
@@ -47,10 +47,10 @@ pub(crate) const MAX_APPLICATION_BUNDLE_FILES: usize = 65_536;
 const DEFAULT_PRODUCER_TIMEOUT_SECONDS: u64 = 30 * 60;
 
 // ---------------------------------------------------------------------------
-// Unified build plan resolved from `dream.toml`
+// Unified build plan resolved from `dreamvm.toml`
 // ---------------------------------------------------------------------------
 
-/// Resolved build plan derived from unified `dream.toml` (`SubcommandKind::Build`).
+/// Resolved build plan derived from unified `dreamvm.toml` (`SubcommandKind::Build`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BuildManifest {
     /// Runtime contents selected for the generated executable.
@@ -136,7 +136,7 @@ pub(crate) enum BeamProjectSection {
 /// One production Mix project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MixProjectSection {
-    /// Project directory containing `mix.exs`, relative to `dream.toml`.
+    /// Project directory containing `mix.exs`, relative to `dreamvm.toml`.
     pub project: PathBuf,
     /// Optional Mix executable override.
     pub tool: Option<PathBuf>,
@@ -147,7 +147,7 @@ pub(crate) struct MixProjectSection {
 /// One rebar3 project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Rebar3ProjectSection {
-    /// Project directory containing `rebar.config`, relative to `dream.toml`.
+    /// Project directory containing `rebar.config`, relative to `dreamvm.toml`.
     pub project: PathBuf,
     /// Optional rebar3 executable override.
     pub tool: Option<PathBuf>,
@@ -160,7 +160,7 @@ pub(crate) struct Rebar3ProjectSection {
 /// One Gleam project exported for the Erlang target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GleamProjectSection {
-    /// Project directory containing `gleam.toml`, relative to `dream.toml`.
+    /// Project directory containing `gleam.toml`, relative to `dreamvm.toml`.
     pub project: PathBuf,
     /// Optional Gleam executable override.
     pub tool: Option<PathBuf>,
@@ -176,11 +176,11 @@ pub(crate) struct RuntimeSection {
     /// Pre-warm the assembled bundle at build time and embed a `64 B`-aligned `.rodata`
     /// `PrevalidatedBootImage`.
     pub snapshot: bool,
-    /// Whether `snapshot` was explicitly set via `--snapshot` or `dream.toml` rather than default.
+    /// Whether `snapshot` was explicitly set via `--snapshot` or `dreamvm.toml` rather than default.
     pub snapshot_explicit: bool,
 }
 
-/// Runtime boot tier selected in `dream.toml` (`[project] runtime`).
+/// Runtime boot tier selected in `dreamvm.toml` (`[project] runtime`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManifestRuntimeProfile {
     /// Pure-Rust actor runtime with no bundled BEAM archives.
@@ -220,7 +220,7 @@ pub(crate) struct ApplicationSection {
     pub name: String,
     /// Application version used in its virtual library directory (populated from `.app` if empty).
     pub version: String,
-    /// Directory containing `ebin/` and optional `priv/`, relative to `dream.toml` unless absolute.
+    /// Directory containing `ebin/` and optional `priv/`, relative to `dreamvm.toml` unless absolute.
     pub path: PathBuf,
 }
 
@@ -366,17 +366,17 @@ fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
 /// A `dreamvm build` failure.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BuildError {
-    /// Unified `dream.toml` parse or schema validation error.
-    #[error("dream.toml configuration error: {0}")]
+    /// Unified `dreamvm.toml` parse or schema validation error.
+    #[error("dreamvm.toml configuration error: {0}")]
     Config(#[from] UnifiedConfigError),
     /// A `[rust]` or discovered Cargo package entry is invalid.
-    #[error("dream.toml [rust]: {0}")]
+    #[error("dreamvm.toml [rust]: {0}")]
     BadEntry(String),
     /// An assembled OTP application declaration or tree is invalid.
-    #[error("dream.toml [[project.applications]]: {0}")]
+    #[error("dreamvm.toml [[project.applications]]: {0}")]
     BadApplication(String),
     /// A declared build producer could not create a normalized application graph.
-    #[error("dream.toml [project.beam]: {0}")]
+    #[error("dreamvm.toml [project.beam]: {0}")]
     BadProducer(String),
     /// The build environment forces `panic = "abort"`.
     #[error(
@@ -388,7 +388,7 @@ pub(crate) enum BuildError {
 }
 
 impl BuildManifest {
-    /// Parse and resolve unified `dream.toml` with default `SubcommandKind::Build` inputs.
+    /// Parse and resolve unified `dreamvm.toml` with default `SubcommandKind::Build` inputs.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn parse(text: &str) -> Result<Self, BuildError> {
         Self::parse_with_overrides(
@@ -399,7 +399,7 @@ impl BuildManifest {
         )
     }
 
-    /// Parse and resolve unified `dream.toml` under `SubcommandKind::Build` (`dream.local.toml` is
+    /// Parse and resolve unified `dreamvm.toml` under `SubcommandKind::Build` (`dreamvm.local.toml` is
     /// never loaded into build artifacts).
     pub fn parse_with_overrides(
         text: &str,
@@ -1322,12 +1322,12 @@ fn materialize_runtime_archives_from(
         ManifestRuntimeProfile::Otp | ManifestRuntimeProfile::Elixir
     ) {
         config.push_str(
-            "DREAM_EMBED_OTP_ARCHIVE = { value = \".dreamvm/runtime/otp.zip\", relative = true, force = true }\n",
+            "DREAMVM_EMBED_OTP_ARCHIVE = { value = \".dreamvm/runtime/otp.zip\", relative = true, force = true }\n",
         );
     }
     if profile == ManifestRuntimeProfile::Elixir {
         config.push_str(
-            "DREAM_EMBED_ELIXIR_ARCHIVE = { value = \".dreamvm/runtime/elixir.zip\", relative = true, force = true }\n",
+            "DREAMVM_EMBED_ELIXIR_ARCHIVE = { value = \".dreamvm/runtime/elixir.zip\", relative = true, force = true }\n",
         );
     }
     write_bytes_if_changed(&cargo_dir.join("config.toml"), config.as_bytes())
@@ -1449,13 +1449,13 @@ fn materialize_cached_runtime_archives_from(
     );
     if let Some(otp_path) = otp_cached_path {
         config.push_str(&format!(
-            "DREAM_EMBED_OTP_ARCHIVE = {{ value = {}, force = true }}\n",
+            "DREAMVM_EMBED_OTP_ARCHIVE = {{ value = {}, force = true }}\n",
             toml_string(&otp_path.display().to_string())
         ));
     }
     if let Some(elixir_path) = elixir_cached_path {
         config.push_str(&format!(
-            "DREAM_EMBED_ELIXIR_ARCHIVE = {{ value = {}, force = true }}\n",
+            "DREAMVM_EMBED_ELIXIR_ARCHIVE = {{ value = {}, force = true }}\n",
             toml_string(&elixir_path.display().to_string())
         ));
     }
@@ -1608,7 +1608,7 @@ fn generate_cargo_toml_with_source_prefix(
     };
     format!(
         "# GENERATED by `dreamvm build` -- do not edit.\n\
-         # Regenerate from dream.toml.\n\
+         # Regenerate from dreamvm.toml.\n\
          [workspace]\n\
          exclude = [\".dreamvm/source/dreamvm\"]\n\
          \n\
@@ -1635,7 +1635,7 @@ fn generate_cargo_toml_with_source_prefix(
 }
 
 fn generate_static_build_rs() -> &'static str {
-    "//! GENERATED by `dreamvm build`. Regenerate from dream.toml.\nfn main() {}\n"
+    "//! GENERATED by `dreamvm build`. Regenerate from dreamvm.toml.\nfn main() {}\n"
 }
 
 /// Generate `src/main.rs` for the thin assembled runner crate: the
@@ -1729,7 +1729,7 @@ pub(crate) fn generate_main_rs(
 
     format!(
         "//! GENERATED by `dreamvm build` -- do not edit.\n\
-         //! Regenerate from dream.toml.\n\
+         //! Regenerate from dreamvm.toml.\n\
          #![deny(unsafe_code)]\n\
          \n\
          {uses}\n\
@@ -1782,11 +1782,11 @@ standard Erlang and Elixir commands used by those producers. Other programs
 started by project tasks must be on the build-host PATH. The resulting
 executable contains the produced OTP applications, not the producer tools."#)]
 pub struct BuildArgs {
-    /// Unified configuration manifest. Default: `dream.toml` in the current
+    /// Unified configuration manifest. Default: `dreamvm.toml` in the current
     /// directory.
-    #[arg(long = "manifest", value_name = "FILE", default_value = "dream.toml")]
+    #[arg(long = "manifest", value_name = "FILE", default_value = "dreamvm.toml")]
     manifest: PathBuf,
-    /// Active `[profiles.<NAME>]` overlay (defaults to `DREAM_PROFILE` or `"prod"`).
+    /// Active `[profiles.<NAME>]` overlay (defaults to `DREAMVM_PROFILE` or `"prod"`).
     #[arg(long = "profile", value_name = "NAME")]
     profile: Option<String>,
     /// Override `[build] codegen` (`jit`, `aot`, `aot-only`, or `aot-closed`).
@@ -1800,11 +1800,11 @@ pub struct BuildArgs {
     #[arg(long = "eject", value_name = "DIR")]
     eject: Option<PathBuf>,
     /// Parent directory for the self-cleaning generated build workspace.
-    /// Overrides DREAM_BUILD_SCRATCH_DIR and the user cache directory.
+    /// Overrides DREAMVM_BUILD_SCRATCH_DIR and the user cache directory.
     #[arg(long = "scratch-dir", value_name = "DIR", conflicts_with = "eject")]
     scratch_dir: Option<PathBuf>,
     /// Persistent package-object cache shared by BEAM project producers.
-    /// Overrides DREAM_BUILD_PACKAGE_CACHE.
+    /// Overrides DREAMVM_BUILD_PACKAGE_CACHE.
     #[arg(long = "package-cache", value_name = "DIR")]
     package_cache: Option<PathBuf>,
     /// Copy the assembled release binary to FILE. By default DREAM uses the
@@ -3311,7 +3311,7 @@ fn locate_native_sources(crate_dir: &Path, manifest: &BuildManifest) -> Vec<(Str
     result
 }
 
-const BUILD_SCRATCH_ENV: &str = "DREAM_BUILD_SCRATCH_DIR";
+const BUILD_SCRATCH_ENV: &str = "DREAMVM_BUILD_SCRATCH_DIR";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildScratchSource {
@@ -4137,7 +4137,7 @@ mod tests {
 
     #[test]
     fn default_output_keeps_the_targets_executable_suffix() {
-        let manifest = Path::new("/workspace/app/dream.toml");
+        let manifest = Path::new("/workspace/app/dreamvm.toml");
         assert_eq!(
             default_output_path(manifest, Path::new("target/release/dreamvm")),
             Path::new("/workspace/app/dreamvm")
@@ -4151,7 +4151,10 @@ mod tests {
             Path::new("/workspace/app/dreamvm.wasm")
         );
         assert_eq!(
-            default_output_path(Path::new("dream.toml"), Path::new("target/release/dreamvm")),
+            default_output_path(
+                Path::new("dreamvm.toml"),
+                Path::new("target/release/dreamvm")
+            ),
             Path::new("dreamvm")
         );
     }
@@ -4829,8 +4832,8 @@ mod tests {
             b"exact-elixir-archive"
         );
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
-        assert!(config.contains("DREAM_EMBED_OTP_ARCHIVE"));
-        assert!(config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
+        assert!(config.contains("DREAMVM_EMBED_OTP_ARCHIVE"));
+        assert!(config.contains("DREAMVM_EMBED_ELIXIR_ARCHIVE"));
         assert_eq!(config.matches("relative = true").count(), 2);
         assert_eq!(config.matches("force = true").count(), 2);
         assert_eq!(
@@ -4853,8 +4856,8 @@ mod tests {
         assert!(!temp.path().join(".dreamvm/runtime/otp.zip").exists());
         assert!(!temp.path().join(".dreamvm/runtime/elixir.zip").exists());
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
-        assert!(!config.contains("DREAM_EMBED_OTP_ARCHIVE"));
-        assert!(!config.contains("DREAM_EMBED_ELIXIR_ARCHIVE"));
+        assert!(!config.contains("DREAMVM_EMBED_OTP_ARCHIVE"));
+        assert!(!config.contains("DREAMVM_EMBED_ELIXIR_ARCHIVE"));
     }
 
     #[test]
@@ -4958,13 +4961,13 @@ mod tests {
             .args(["check", "--offline"])
             .current_dir(&copied)
             .env("CARGO_TARGET_DIR", target)
-            .env("DREAM_OTP_ROOT", copied.join("missing-otp-root"))
+            .env("DREAMVM_OTP_ROOT", copied.join("missing-otp-root"))
             .env(
-                "DREAM_EMBED_OTP_ROOT",
+                "DREAMVM_EMBED_OTP_ROOT",
                 copied.join("missing-embed-otp-root"),
             )
             .env(
-                "DREAM_EMBED_OTP_ARCHIVE",
+                "DREAMVM_EMBED_OTP_ARCHIVE",
                 copied.join("wrong-ambient-otp.zip"),
             )
             .output()

@@ -62,7 +62,7 @@ fn run_dream(otp_root: &Path, w_mode: Option<&str>) -> String {
         .arg("-noshell")
         .arg("-eval")
         .arg(WARN_PROBE)
-        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dreamvm erl");

@@ -190,7 +190,7 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
             .arg("-noshell")
             .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .env("DREAM_SCHEDULERS", "1")
+            .env("DREAMVM_SCHEDULERS", "1")
             .env("RUST_LOG", "off")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -354,7 +354,7 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
                 .env("PATH", &reference_path)
                 .env("ERL_EPMD_PORT", epmd_port.to_string())
                 .env("REM_SH_EXPECTED_NODE", &target_node)
-                .env("DREAM_SCHEDULERS", "1")
+                .env("DREAMVM_SCHEDULERS", "1")
                 .env("RUST_LOG", "off"),
             Duration::from_secs(75),
         );

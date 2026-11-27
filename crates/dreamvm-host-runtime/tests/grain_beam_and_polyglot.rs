@@ -86,7 +86,7 @@ fn compile_elixir_file(
     let elixir = match ElixirInstallation::discover() {
         Ok(inst) => inst,
         Err(ElixirToolchainError::Discovery { .. })
-            if std::env::var_os("DREAM_EMBED_ELIXIR_ARCHIVE").is_some() =>
+            if std::env::var_os("DREAMVM_EMBED_ELIXIR_ARCHIVE").is_some() =>
         {
             return None;
         }
