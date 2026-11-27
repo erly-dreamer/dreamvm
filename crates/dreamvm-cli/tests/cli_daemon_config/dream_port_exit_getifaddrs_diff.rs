@@ -210,9 +210,12 @@ main(_) ->
     Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
 
     %% --- port_close/1 delivers {'EXIT', Port, normal} to a trapping owner ---
+    %% `cat` reads the port pipe, so it exits at the EOF port_close sends. A
+    %% child that ignored stdin would outlive the VM: the pinned OTP starts
+    %% each port child in its own session, beyond the test's process-group
+    %% kill, still holding the stderr it inherited.
     process_flag(trap_exit, true),
-    P1 = open_port({spawn_executable, "/bin/sleep"},
-                   [{args, ["30"]}, hide, binary]),
+    P1 = open_port({spawn_executable, "/bin/cat"}, [hide, binary]),
     catch erlang:port_close(P1),
     %% The receive pattern pins From == P1 (a port), so a wrong-typed or
     %% missing From fails the match and times out -- the original bug.
@@ -222,8 +225,7 @@ main(_) ->
 
     %% --- port_close/1 to a non-trapping owner is silently absorbed ---
     process_flag(trap_exit, false),
-    P2 = open_port({spawn_executable, "/bin/sleep"},
-                   [{args, ["30"]}, hide, binary]),
+    P2 = open_port({spawn_executable, "/bin/cat"}, [hide, binary]),
     catch erlang:port_close(P2),
     R2 = receive Any -> {unexpected, Any} after 1000 -> no_message end,
     Pr("pc_notrap_msg", R2),

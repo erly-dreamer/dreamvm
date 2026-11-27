@@ -76,8 +76,12 @@ run_all(LocalShort, PeerNode) ->
 
     %% 5. CLI-level `parent` (`init` vs spawned child), port `monitors` on `OtherPid`, and `save_calls`.
     InitParent = erlang:process_info(whereis(init), parent),
+    %% `cat` exits at the EOF the VM's exit sends down the port pipe. A child
+    %% that ignored stdin would outlive the VM: the pinned OTP starts each port
+    %% child in its own session, beyond the test's process-group kill, still
+    %% holding the stderr it inherited.
     PortHolder = erlang:spawn(fun() ->
-        P = erlang:open_port({spawn_executable, os:find_executable("sh")}, [{args, ["-c", "sleep 5"]}]),
+        P = erlang:open_port({spawn_executable, "/bin/cat"}, [binary]),
         _PRef = erlang:monitor(port, P),
         Self ! {port_ready, P},
         receive
