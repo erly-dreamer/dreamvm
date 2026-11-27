@@ -1,166 +1,136 @@
 # Guides
 
-These pages walk through building with DREAM, from a first Rust service to a
-deployed BEAM application.
+These guides walk through building, testing, and operating applications with
+DREAM, from a first typed Rust service to mixed Elixir, Erlang, Gleam, and Rust
+binaries.
 
-If you are still deciding whether DREAM fits your problem, read
-[Why DREAM](../concepts/why-dream.md) first. If you want the ideas rather than
-the steps, the [concepts index](../concepts/README.md) explains the process
-model, the codec, and the interop choices. Unfamiliar terms are defined in the
-[glossary](../reference/glossary.md).
+For a quick tour of every capability with runnable excerpts, start at the
+[features overview](../features.md). For core mental models, see the
+[concepts index](../concepts/README.md), and check the
+[glossary](../reference/glossary.md) whenever a BEAM or Rust term is unfamiliar.
 
-## Two tracks
+## Pick a track
 
-The full list below is a catalogue. If you would rather be handed an order,
-take the track that matches what you already know. Five pages each, and they
-converge.
-
-**You know Rust, and BEAM is new.** Start at
-[Coming from Rust](coming-from-rust.md) for the vocabulary, then
-[your first DREAM service](getting-started.md),
-[messages and terms](messages-and-terms.md),
-[process homes](process-homes.md), and
-[supervision](supervision.md).
-
-**You know Erlang, Elixir, or Gleam, and Rust is new.** Start at
-[Coming from Erlang or Elixir](coming-from-beam.md), then use the
-[Elixir](elixir-with-rust.md), [Erlang](erlang-with-rust.md), or
-[Gleam](gleam-with-rust.md) guide for BEAM assembly and Rust interop. Continue
-with [typed imports](imports.md) and [application assembly](assembly.md).
+- **You know Rust, and BEAM is new:** start at
+  [Coming from Rust](coming-from-rust.md) for the vocabulary bridge, then work
+  through [your first DREAM service](getting-started.md),
+  [messages and terms](messages-and-terms.md),
+  [process homes](process-homes.md), and [supervision](supervision.md).
+- **You know Elixir, Erlang, or Gleam, and Rust is new:** start at
+  [Coming from Erlang, Elixir, or Gleam](coming-from-beam.md), pick your
+  language page ([Elixir](elixir-with-rust.md),
+  [Erlang](erlang-with-rust.md), or [Gleam](gleam-with-rust.md)), then read
+  [calling Rust from BEAM](calling-rust-from-beam.md) and
+  [application assembly](assembly.md).
+- **You want standalone BEAM parsers or wire codecs in pure Rust:** jump to
+  [Standalone `erly-*` crates](standalone-erly-crates.md).
 
 ## Start here
 
-- [Install DREAM](install.md): clone the source, install the pinned toolchains,
-  build `dreamvm`, put it on `PATH`, and check your setup with `dreamvm doctor`.
-- [Your first DREAM service](getting-started.md): define a typed protocol,
-  implement a gen server in Rust, start the VM, and call it. Start here if you
-  have not written DREAM code before.
-- [Configuring DREAM with `dream.toml`](configuration.md): initialize unified
-  project, build, profile, target, and VM configuration with `dreamvm init` and
-  inspect effective provenance.
-- [The `dreamvm` CLI](dreamvm-cli.md): create, build, run, and diagnose
-  projects, and use DREAM as a drop-in `erl`, `mix`, or `iex`.
+- [Install DREAM](install.md): install pinned toolchains with `mise`, build
+  `dreamvm` from source and add it to `PATH`, create `erl`/`iex`/`mix` toolchain
+  launchers with `dreamvm link`, and verify with `dreamvm doctor`.
+- [Your first DREAM service](getting-started.md): build, run, and test a typed
+  token-bucket rate limiter (`01-rust-rate-limiter`) with `dreamvm.toml`,
+  `dreamvm run`, and `dreamvm test`.
 - [Interactive development and hot reload](dev-workflow-and-hot-reload.md):
-  reload Elixir, Erlang, Gleam, Rustler NIFs, `dreamvm` services,
-  `config/*.exs`, and dependencies live with `dreamvm dev`.
-- [Troubleshooting](troubleshooting.md) when a build, an assembly, or a first
-  run does not work, and [known limitations](../reference/known-limitations.md)
-  before evaluating a deployment.
+  reload Elixir, Erlang, Gleam, LiveView templates, `config/*.exs`, Rustler
+  NIFs, and `dreamvm` services live with `dreamvm dev`.
+- [Configuration reference (`dreamvm.toml`)](../reference/configuration.md) and
+  [`dreamvm` CLI reference](../reference/dreamvm-cli.md): quick-start patterns,
+  schema tables, subcommands, and `DREAMVM_*` environment variables.
+- [Troubleshooting](troubleshooting.md) and
+  [known limitations](../reference/known-limitations.md): common build,
+  manifest, startup, and interop issues.
 
-## Cross the Rust and BEAM boundary
-
-These pages explain how the boundary works in each direction, at the level you
-need before choosing an API. Most applications use both directions, and the two
-share the same terms, pids, and processes.
-
-- [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir, or
-  Gleam functions from Rust and get typed values back.
-- [Call Rust from BEAM code](calling-rust-from-beam.md): link Rust application
-  functions, move a hot BEAM path to Rust, and activate supported Rustler
-  wrappers.
-- [Typed imports](imports.md): declare stable, checked Rust signatures for the
-  BEAM functions you call often.
-- [Native functions](native-functions.md): write `#[bif]` and `#[bif(typed)]`
-  functions with typed arguments, dirty scheduling, native resources, and OTP
-  behaviour callbacks.
-
-## Build processes and protocols
+## Build processes, protocols, and grains
 
 - [Messages and terms](messages-and-terms.md): map Rust structs and enums onto
-  BEAM maps, tuples, and atoms with `Encode` and `Decode`.
-- [Messaging](messaging.md): calls, casts, plain sends, replies, and how a
-  typed receive handles messages that do not match your protocol.
-- [Process homes](process-homes.md): choose between async, thread, and fiber
-  processes, and understand what each one may and may not block.
-- [Environment and suspension](env-and-suspend.md): reach VM services from a
-  handler, and move long or blocking work off the scheduler.
-- [Errors and process lifecycle](errors-and-lifecycle.md): panics, exit
-  reasons, links, monitors, trapped exits, and graceful shutdown.
-- [Supervision](supervision.md): restart policies, child specs, registered
-  names, and dynamic children for native Rust processes.
+  BEAM maps, tuples, binaries (`Bytes`), and atoms with `Encode`, `Decode`, and
+  `Request`.
+- [Messaging](messaging.md): calls, casts, info messages, `Delivery<T>`,
+  registered names, buffering early messages until a worker is ready, draining
+  mailboxes on shutdown, and sending deferred `ReplyTo` replies.
+- [Process homes](process-homes.md): choose between `Async`, `Thread`, and
+  `Fiber` homes, reach VM services through `ServiceContext`, and follow
+  scheduler yield rules.
+- [Errors and process lifecycle](errors-and-lifecycle.md): panic containment,
+  `ProcessExit`, links, monitors, `trap_exit`, and graceful `Vm::stop`.
+- [Supervision](supervision.md): `SupervisorSpec`, `Child::service` and
+  `Child::process`, crash recovery behind registered names, and runtime child
+  management.
 - [Durable virtual actors (grains)](durable-grains.md): build keyed stateful
-  entities in Rust, Elixir, or Erlang that wake on demand, survive crashes with
-  deterministic side-effect replay, and run durable reminders.
-- [Shared state](shared-state.md): where data lives when processes share no
-  memory (owner processes, ETS, `persistent_term`, and what Rust can reach).
-- [OTP applications](otp-applications.md): the runtime unit that `--start`,
-  `[[project.applications]]`, and `#[app_env]` all refer to.
-- [Rust process recipes](cookbook.md): focused process, messaging, and
-  embedding patterns.
+  entities in Rust (`GrainSpec`), Elixir (`use DreamVM.Grain`), or Erlang
+  (`-behaviour(dreamvm_grain)`) with request deduplication, recording external
+  side effects once across replays, durable reminders, and evolving persisted
+  grain state across versions.
+- [Shared state](shared-state.md): owner processes, ETS and `persistent_term`
+  via typed imports, and atomic shared Rust memory.
 
-## Add Rust to a BEAM project
+## Combine Rust, Elixir, Erlang, and Gleam
 
-- [Elixir with Rust](elixir-with-rust.md): run Elixir from a Rust host,
-  assemble a Mix application, and link Rust functions or services.
-- [Erlang with Rust](erlang-with-rust.md): call Erlang from Rust, assemble a
-  rebar3 application, and start Rust services from Erlang.
-- [Gleam with Rust](gleam-with-rust.md): package Gleam BEAM code, call it from
-  Rust, and supervise Rust services from Gleam.
-- [Phoenix and LiveView](phoenix-liveview.md): write a typed Rust LiveView or
-  run the Elixir Phoenix acceptance application.
-- [Migrating Rustler NIFs](migrating-nifs.md): choose between DREAM-native
-  functions and the Rustler 0.37.4 shim, compare against a stock OTP oracle,
-  and author custom tracer NIFs.
-
-## Add BEAM to a Rust project
-
-- [Embedding DREAM](embedding.md): keep your `main()`, your CLI, and your Tokio
-  runtime, and run the VM inside your application.
+- [Elixir with Rust](elixir-with-rust.md): supervise Rust services with
+  `DreamVM.Native.spawn_link/2,3`, build Elixir grains, and mount Rust
+  LiveViews.
+- [Erlang with Rust](erlang-with-rust.md): supervise Rust workers with
+  `dreamvm_native:spawn_link/2,3`, verify `-spec` contracts, and simulate
+  `rebar3` clusters.
+- [Gleam with Rust](gleam-with-rust.md): exchange `#[term(tuple)]` records and
+  supervise Rust workers from Gleam and `gleam_otp`.
+- [Call BEAM code from Rust](calling-beam-from-rust.md): call Erlang, Elixir,
+  and Gleam functions with `#[beam_module]` / `#[import]`, `Node::eval`, and
+  `apply`.
+- [Call Rust from BEAM code](calling-rust-from-beam.md): write `#[bif(typed)]`
+  functions, offload work to `dirty_cpu` / `dirty_io`, and declare
+  `companion_modules`.
+- [Migrating Rustler NIFs](migrating-nifs.md): compile existing Rustler `0.37.4`
+  crates statically into DREAM and compare against stock OTP.
+- [Phoenix and LiveView](phoenix-liveview.md): write typed Rust LiveViews
+  (`dreamvm-liveview`) with `DreamVM.LiveView.Adapter`, `heex!`, `heex_svg!`,
+  and `HostProtocol`.
+- [Embedding DREAM](embedding.md): embed `Vm` inside a Rust binary that owns
+  `main()` and Tokio, using `VmConfig::from_project()` or `RuntimeBundle`.
 - [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md): evaluate
-  compiled Erlang or Elixir rules synchronously on the calling thread with
-  strict capability, fuel, atom, and memory bounds and zero Tokio dependency.
-- [Application assembly](assembly.md): describe a mixed application in unified
-  `dream.toml` and assemble it into one standalone executable with JIT, AOT,
-  or tree-shaking.
+  compiled Erlang or Elixir rules synchronously on the calling Rust thread with
+  capability allowlists, reduction fuel, memory caps, and audit sinks.
+- [Standalone `erly-*` crates](standalone-erly-crates.md): parse `.beam`
+  containers, ETF payloads, crashdumps, and distribution frames in pure Rust
+  without starting a VM.
 
-## Test
+## Test, package, and operate
 
-- [Test from Rust](testing-from-rust.md): Rust `#[test]` functions that run
-  real BEAM code, control time, and stand up a hermetic in-process cluster with
-  deterministic node failure and network faults.
-- [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
-  Common Test, and Gleam suites on DREAM with pinned OTP comparisons.
-- [Deterministic simulation](deterministic-simulation.md): run multi-node
-  clusters on one thread with virtual time, fault injection, automatic
-  counterexample shrinking, and `dreamvm test --sim`.
-- [Acceptance testing](acceptance-testing.md): full-stack tests that build a
-  real executable and drive it from outside.
-
-## Ship and operate
-
-- [Deployment](deployment.md): run a long-lived node, package a Mix release,
-  and check installation health.
+- [Test from Rust](testing-from-rust.md): test actors, BEAM modules, virtual
+  time, and clusters with `dreamvm-test` (`Vm`, `LiveVm`, `SimVm`, `SimCluster`,
+  `TestCluster`, and `OtpOracle`).
+- [Test from BEAM](testing-from-beam.md): run ExUnit, EUnit, Common Test, Gleam
+  suites, OTP differential checks, and full-stack acceptance suites.
+- [Deterministic simulation](deterministic-simulation.md): test multi-node
+  clusters on one thread with virtual time, `dreamvm_sim` fault injection, and
+  `.sim.cbor` counterexample replay (`dreamvm test --sim`).
+- [Application assembly](assembly.md): package Rust and Mix, `rebar3`, or Gleam
+  projects from `dreamvm.toml` into `build/<name>` with JIT, AOT, `.rodata`
+  boot snapshots, and tree-shaking.
 - [Distributed clusters](distributed-clusters.md): node names, cookies, EPMD,
-  distributed applications, Mnesia, and the clustered registries `pg` and
-  `global`.
-- [Observability](observability.md): logging, flight rings, wait profiles,
-  native state inspection, tiered CBOR snapshots, and health probes.
-- [Debugging across BEAM and Rust](debugging.md): tail-call history, stitched
-  multi-language stacktraces, copy-on-write breakpoints, DAP time-travel, and
-  `dreamvm mcp`.
-- [Performance and scheduling](performance.md): reductions, process-home
-  tradeoffs, message shape, and how to benchmark accurately.
-- [Troubleshooting](troubleshooting.md): build, assembly, and first-run
-  failures.
+  `NamedVm`, `VmCluster`, `pg`, `global`, and Mnesia.
+- [Observability](observability.md): logging, `FlightRing`, `dreamvm top`,
+  `dreamvm inspect crashdump`, `#[derive(Inspect)]`, and health probes.
+- [Debugging across BEAM and Rust](debugging.md): preserved tail-call crash
+  history, unified multi-language stacktraces, per-process breakpoints,
+  time-travel replay (`dreamvm debug`), and live agent triage (`dreamvm mcp`).
+- [Performance and scheduling](performance.md): adaptive BIF reductions,
+  process-home trade-offs, message batching, and release benchmarking.
 
-Each of these hands off to a longer operator reference:
-[deployment](../reference/operations/deployment.md),
+For production operations and runtime contracts, continue to
+[operations deployment](../reference/operations/deployment.md),
 [Mix releases](../reference/operations/mix-releases.md),
-[observability](../reference/operations/observability.md),
+[operator observability](../reference/operations/observability.md),
 [VM tuning](../reference/operations/vm-tuning.md),
-[profiling](../reference/operations/profiling.md), and the
-[diagnostic runbook](../reference/operations/diagnostics.md). The
-[reference index](../reference/README.md) lists them all.
+[profiling](../reference/operations/profiling.md), the
+[diagnostic runbook](../reference/operations/diagnostics.md), and the
+[Rust SDK reference index](../reference/rust-sdk/README.md).
 
-## Worked examples
+## Runnable examples
 
-The runnable examples under [`examples/`](../../examples/) name the checked
-behavior they teach, and [`acceptance/rustler_oracle/`](../../acceptance/rustler_oracle/)
-provides shared-source Rustler verification on both stock OTP and DREAM. The
-[project README](../../README.md) routes by outcome.
-
-For exact commands and configuration fields, continue to the
-[reference index](../reference/README.md). Each guide above has a matching
-contract page under [`reference/rust-sdk/`](../reference/rust-sdk/README.md)
-that specifies errors and edge cases in full; the
-[concepts index](../concepts/README.md) pairs them up.
+Every directory under [`examples/`](../../examples/README.md) (`01-rust-rate-limiter`
+through `14-standalone-erly-inspector`) carries a `dreamvm.toml` manifest and
+runs out of the box with `dreamvm run` and `dreamvm test`.

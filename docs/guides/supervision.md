@@ -1,354 +1,263 @@
-# Supervision: let it crash, in Rust
+# Supervision: automatic recovery in Rust
 
-A supervisor is a process whose only job is starting other processes and
-deciding what to do when they die. It is the piece that turns "this process
-crashed" from an outage into a restart, and DREAM gives native Rust processes
-the same one Erlang has, with no BEAM code required.
+A supervisor is an actor whose sole responsibility is starting child processes
+and restarting them from clean initial state when they fail. DREAM provides
+OTP-style supervision trees (`SupervisorSpec` and `Child`, both included in
+`dreamvm::prelude::*`) for pure-Rust actors as well as mixed Rust and BEAM
+applications.
 
-This guide builds a supervisor with one worker, crashes the worker on purpose,
-and watches a replacement take over. The runnable version is the
-[native-supervision example](../../examples/native-supervision/).
-
-The examples share this protocol: a `Run` call answered with `Completed`.
-
-```rust
-use dreamvm::prelude::*;
-
-#[derive(Encode, Decode, Request)]
-#[term(tuple)]
-#[reply(Completed)]
-struct Run {
-    value: i64,
-}
-
-#[derive(Debug, Encode, Decode)]
-#[term(tuple)]
-struct Completed {
-    value: i64,
-}
-```
+For a complete multi-file project demonstrating crash recovery behind a
+registered name, `ProcessSummary` inspection, and dynamic child management, see
+[`examples/02-rust-supervised-workers/`](../../examples/02-rust-supervised-workers/).
 
 ## Start a supervisor
 
-Supervisor types live in `dreamvm::process` rather than the prelude:
+`SupervisorSpec` configures the restart strategy and bounded restart rate
+(`intensity`):
+
+```rust,no_run
+use dreamvm::prelude::*;
+use std::time::Duration;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = Vm::start_blocking(VmConfig::new())?;
+    let node = vm.node();
+
+    let supervisor = node.spawn_supervisor_blocking(
+        SupervisorSpec::new()
+            .named(atom("webhook_supervisor"))
+            .intensity(3, Duration::from_secs(60)),
+    )?;
+    let _ = supervisor;
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    Ok(())
+}
+```
+
+- **Restart intensity (`intensity(3, 60s)`):** allows up to 3 transient crashes
+  within 60 seconds so brief upstream glitches heal automatically, while
+  escalating and shutting down the subtree if a persistent bug causes a tight
+  crash loop (default: 1 restart per 5 seconds).
+- **Strategies (`SupervisorStrategy`):** `OneForOne` (default) restarts only the
+  crashed child; `OneForAll` restarts all children together; `RestForOne`
+  restarts the crashed child and any children started after it.
+- **Validation:** `SupervisorSpec::validate` (also run automatically on spawn)
+  rejects invalid trees such as duplicate child IDs or zero-duration windows
+  with `SpecError` before starting any child.
+
+## Supervise a `TypedGenServer` with `Child::service`
+
+A supervisor requires a repeatable factory rather than a single preconstructed
+value so every restart begins with fresh state. Wrap `ServiceSpec::typed` in
+`Child::service`:
+
+```rust,no_run
+use dreamvm::prelude::*;
+use dreamvm::process::{RestartType, Shutdown};
+use std::time::Duration;
+
+struct WebhookWorker {
+    delivered: u64,
+}
+
+impl TypedGenServer for WebhookWorker {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+fn build_tree() -> SupervisorSpec {
+    let worker = Child::service(
+        // Child ID inside the supervisor (used by terminate_child / delete_child):
+        atom("primary_webhook_worker"),
+        // Process registration name used by callers:
+        ServiceSpec::typed(|| WebhookWorker { delivered: 0 })
+            .registered(atom("webhook_worker")),
+    )
+    .restart(RestartType::Transient)
+    .shutdown(Shutdown::Timeout(Duration::from_secs(5)));
+
+    SupervisorSpec::new()
+        .named(atom("webhook_supervisor"))
+        .intensity(3, Duration::from_secs(60))
+        .child(worker)
+}
+```
+
+Keep factory closures fast and non-blocking because they run on a scheduler
+thread during startup and restarts; use `ServiceSpec::typed_async` when
+initialization awaits async setup, or `ServiceSpec::hibernating_typed` (and
+`ServiceSpec::hibernating_gen_server` for `raw::GenServer`) when idle workers
+should compact into a dormant state.
+
+Note on `Shutdown::Timeout`: when stopping a `TypedGenServer`, DREAM invokes
+`TypedGenServer::terminate` on the `shutdown` exit signal when
+`TypedGenServer::trap_exit` returns `true`; otherwise the service stops
+immediately and drops its state struct.
+
+## Supervise a receive-loop worker with `Child::process`
+
+For `ProcessSpec` homes (`async_task`, `thread`, or `fiber`), `Child::process`
+takes a closure returning a fresh `ProcessSpec` on each start and restart:
+
+```rust,no_run
+use dreamvm::prelude::*;
+use dreamvm::process::{RestartType, Shutdown};
+use std::time::Duration;
+
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct DeliverBatch {
+    count: u64,
+    corrupt: bool,
+}
+
+fn webhook_child() -> Child {
+    Child::process(atom("webhook_worker"), || {
+        ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            while let Some(delivery) = ctx.recv::<DeliverBatch>().await {
+                if let Delivery::Call { msg, from } = delivery {
+                    if msg.corrupt {
+                        return Err(ProcessExit::stop(atom("corrupt_payload")));
+                    }
+                    let _ = ctx.reply(from, msg.count);
+                }
+            }
+            Ok(())
+        })
+        .registered(atom("webhook_worker"))
+        .init_timeout(Duration::from_secs(1))
+    })
+    .restart(RestartType::Transient)
+    .shutdown(Shutdown::Timeout(Duration::from_secs(5)))
+}
+```
+
+Key child options:
+
+- **`RestartType`:** `Permanent` (default) restarts on any exit; `Transient`
+  leaves atom `normal` (`Ok(())`) and atom `shutdown` exits stopped and restarts
+  abnormal exits such as `ProcessExit::stop` or panics (note that Rust
+  `SupervisorSpec` currently also restarts on tuple `{shutdown, Detail}` exit
+  reasons, whereas Erlang's `supervisor` treats `{shutdown, Detail}` as a normal
+  stop); `Temporary` never restarts.
+- **`Shutdown`:** `Timeout(duration)` gives the child a grace period before
+  killing it; `BrutalKill` kills immediately; `Infinity` waits without a cap
+  (standard for nested `Child::supervisor` subtrees).
+- **`.init_timeout(...)`:** bounds how long the child may take to reach
+  `ctx.ready()` or its first `recv`.
+
+## Survive crashes behind a registered name
+
+Addressing a worker by `atom("webhook_worker")` through `Node::call` insulates
+callers from individual process crashes. When a corrupt payload triggers
+`Err(ProcessExit::stop(...))`, that in-flight call returns `CallError::ServerDown`,
+the supervisor spawns a new worker PID under `"webhook_worker"`, and subsequent
+calls route to the fresh replacement automatically:
+
+```rust,no_run
+# use dreamvm::prelude::*;
+# use std::time::Duration;
+# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(u64)]
+# struct DeliverBatch { count: u64, corrupt: bool }
+fn send_after_recovery(node: &Node) -> Result<u64, Box<dyn std::error::Error>> {
+    let delivered = node.call_blocking(
+        atom("webhook_worker"),
+        DeliverBatch { count: 10, corrupt: false },
+        Duration::from_secs(2),
+    )?;
+    Ok(delivered)
+}
+```
+
+## Add, restart, and remove children at runtime
+
+`SupervisorHandle` manages dynamic children while the tree is running, matching
+OTP's `supervisor` operations (`start_child`, `terminate_child`,
+`restart_child`, `delete_child`, `children`, and `count_children`):
 
 ```rust
 use dreamvm::prelude::*;
-use dreamvm::process::SupervisorSpec;
-use std::time::Duration;
+use dreamvm::process::{AsyncProcessSpec, SupervisorHandle};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let vm = Vm::start_blocking(VmConfig::new())?;
-let node = vm.node().clone();
-
-let supervisor = node.spawn_supervisor_blocking(
-    SupervisorSpec::new()
-        .named(atom("job_supervisor"))
-        .intensity(3, Duration::from_secs(60)),
-)?;
-# Ok(()) }
-```
-
-`intensity(3, 60s)` is the restart budget: more than three restarts within
-sixty seconds and the supervisor gives up, stops its children, and exits.
-Without `intensity`, a supervisor allows OTP's default of one restart in five
-seconds.
-
-That limit is the point, not a safety valve. Restarting works because it clears
-transient bad state; a process that keeps dying is not suffering from transient
-bad state, and retrying forever would hide a real failure behind an infinite
-loop. Exceeding the intensity hands the problem to whoever supervises the
-supervisor.
-
-The default strategy is `SupervisorStrategy::OneForOne`: restart only the
-child that failed. `OneForAll` stops every surviving child and restarts them
-all, and `RestForOne` restarts the failed child plus every child started after
-it. These are OTP's strategies with OTP's semantics. OTP's retired
-`simple_one_for_one` is deliberately absent; add and remove children through
-the running supervisor handle instead.
-
-`SupervisorSpec::auto_shutdown` and `Child::significant` follow OTP's
-`auto_shutdown` rules for children whose exit should stop the supervisor. A
-spec OTP's `supervisor` would reject, such as a duplicate child id, a zero
-restart period, or a permanent significant child, returns a `SpecError` before
-anything starts. `SupervisorSpec::validate` runs the same checks on their own.
-
-## Define a child
-
-A child specification pairs an identifier with a factory closure. The
-supervisor calls the factory to start the child and calls it again for every
-restart, which is how a restarted process gets clean state.
-
-```rust
-# use dreamvm::prelude::*;
-# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
-# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
-use dreamvm::process::{Child, RestartType, Shutdown};
-use std::time::Duration;
-
-# fn main() {
-let worker = Child::process(atom("job_worker"), || {
+fn tenant_worker() -> AsyncProcessSpec {
     ProcessSpec::async_task(|mut ctx| async move {
         ctx.ready();
-        while let Some(delivery) = ctx.recv::<Run>().await {
-            if let Delivery::Call { msg, from } = delivery {
-                let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-
-                // Crash on purpose, to watch the restart.
-                return Err(ProcessExit::stop(atom("simulated_failure")));
-            }
-        }
+        // Stay alive waiting for messages until terminated by the supervisor.
+        while ctx.recv::<NoMessage>().await.is_some() {}
         Ok(())
     })
-    .registered(atom("job_worker"))
-    .init_timeout(Duration::from_secs(1))
-})
-.restart(RestartType::Transient)
-.shutdown(Shutdown::Timeout(Duration::from_secs(5)));
-# let _ = worker;
+}
+
+async fn manage_dynamic_worker(
+    supervisor: &SupervisorHandle,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let id = atom("tenant_burst_worker");
+    let first = supervisor
+        .start_child(Child::process(id.clone(), tenant_worker))
+        .await?;
+
+    let active = supervisor.children().await?;
+    let counts = supervisor.count_children().await?;
+    assert_eq!(counts.active, 1);
+
+    supervisor.terminate_child(id.clone()).await?;
+    let restarted = supervisor.restart_child(id.clone()).await?;
+    assert_ne!(first.pid(), restarted.pid());
+
+    supervisor.terminate_child(id.clone()).await?;
+    supervisor.delete_child(id).await?;
+    assert_eq!(supervisor.count_children().await?.specs, 0);
+    let _ = active;
+    Ok(())
+}
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+#     let vm = Vm::start(VmConfig::new()).await?;
+#     let supervisor = vm.node().spawn_supervisor(SupervisorSpec::new()).await?;
+#     manage_dynamic_worker(&supervisor).await?;
+#     assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+#     Ok(())
 # }
 ```
 
-The pieces:
+Every method above also provides a `_blocking` counterpart.
 
-- **`Child::process`**: a worker child. The atom is the child's identifier
-  within the supervisor, used later to terminate or delete it.
-  `Child::service` supervises a `ServiceSpec`, and `Child::supervisor` nests
-  another `SupervisorSpec`.
-- **`.registered(...)`**: registers the process under a name so callers can
-  reach it without holding a pid.
-- **`.init_timeout(...)`**: how long the child has to acknowledge
-  initialization with `ctx.ready()` or its first receive. A process that hangs
-  during start-up fails the start instead of looking healthy.
-- **`RestartType::Transient`**: restart after an abnormal exit, leave it dead
-  after a normal one. `Permanent`, the default, always restarts; `Temporary`
-  never does. These are OTP's restart types.
-- **`Shutdown::Timeout(...)`**: how long the child gets to clean up when the
-  supervisor stops it, before it is killed. `Shutdown::BrutalKill` kills at
-  once, and `Shutdown::Infinity` waits, as OTP does for nested supervisors.
-  The supervisor stops a child with the exit signal `shutdown`. As with a
-  gen_server, a typed service runs `TypedGenServer::terminate` on that signal
-  only when its `TypedGenServer::trap_exit` returns `true`; otherwise the
-  signal ends it at once and its state just drops.
-
-## Start it and call it
-
-```rust
-# use dreamvm::prelude::*;
-# use dreamvm::process::{Child, RestartType, SupervisorSpec};
-# use std::time::Duration;
-# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
-# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
-# fn job_worker() -> Child {
-#     Child::process(atom("job_worker"), || {
-#         ProcessSpec::async_task(|mut ctx| async move {
-#             ctx.ready();
-#             while let Some(delivery) = ctx.recv::<Run>().await {
-#                 if let Delivery::Call { msg, from } = delivery {
-#                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-#                     return Err(ProcessExit::stop(atom("simulated_failure")));
-#                 }
-#             }
-#             Ok(())
-#         })
-#         .registered(atom("job_worker"))
-#         .init_timeout(Duration::from_secs(1))
-#     })
-#     .restart(RestartType::Transient)
-# }
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
-# let node = vm.node().clone();
-# let supervisor = node.spawn_supervisor_blocking(SupervisorSpec::new())?;
-# let worker = job_worker();
-let first_worker = supervisor.start_child_blocking(worker)?;
-
-let first = node.call_blocking(atom("job_worker"), Run { value: 21 }, Duration::from_secs(2))?;
-# assert_eq!(first.value, 42);
-# let _ = first_worker;
-# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
-# Ok(()) }
-```
-
-The process starts, registers `job_worker`, and acknowledges that it is ready
-before `start_child_blocking` returns. Callers then reach it by name.
-
-## Survive the crash
-
-The body above returns `Err(ProcessExit::stop(...))` right after answering its
-first call, so the worker dies as soon as it has done one unit of work.
-
-Because the child is `Transient` and the exit was abnormal, the supervisor
-calls the factory again. The replacement process gets a new pid, fresh state,
-and the same registered name:
-
-```rust
-# use dreamvm::prelude::*;
-# use dreamvm::process::{Child, RestartType, SupervisorSpec};
-# use std::time::Duration;
-# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
-# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
-# fn job_worker() -> Child {
-#     Child::process(atom("job_worker"), || {
-#         ProcessSpec::async_task(|mut ctx| async move {
-#             ctx.ready();
-#             while let Some(delivery) = ctx.recv::<Run>().await {
-#                 if let Delivery::Call { msg, from } = delivery {
-#                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-#                     return Err(ProcessExit::stop(atom("simulated_failure")));
-#                 }
-#             }
-#             Ok(())
-#         })
-#         .registered(atom("job_worker"))
-#         .init_timeout(Duration::from_secs(1))
-#     })
-#     .restart(RestartType::Transient)
-# }
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
-# let node = vm.node().clone();
-# let supervisor = node.spawn_supervisor_blocking(SupervisorSpec::new().child(job_worker()))?;
-# let crashed = node.whereis("job_worker").expect("worker registered").pid();
-# let first = node.call_blocking(atom("job_worker"), Run { value: 21 }, Duration::from_secs(2))?;
-# while node.whereis("job_worker").is_none_or(|h| h.pid() == crashed) {
-#     std::thread::sleep(Duration::from_millis(5));
-# }
-# let _ = supervisor;
-// Resolves to the replacement.
-let after_restart =
-    node.call_blocking(atom("job_worker"), Run { value: 11 }, Duration::from_secs(2))?;
-# assert_eq!((first.value, after_restart.value), (42, 22));
-# Ok(()) }
-```
-
-Nothing changes at the call site. This is the payoff of registering a name:
-the node resolves the name on each call, so the caller never learns that the
-process it talked to a moment ago no longer exists. A call that arrives while
-the replacement is still starting can fail with `CallError::ServerDown`; retry
-it, as you would against an Erlang tree.
-
-## Keep resources with the service
+## Tie shared resources to a service's lifecycle
 
 `ServiceInitContext::resource_owner()` and `ServiceContext::resource_owner()`
-lend the service's owner capability. Pass it to `Resource::new_owned` when
-creating a resource during initialization or a callback, so a resource type
-that implements `OnOwnerDown` learns when that service exits.
+provide a `ResourceOwner` token for `Resource::new_owned`. When that service
+exits, DREAM runs the resource's `OnOwnerDown` hook with the exiting `Pid`,
+while existing `Resource<T>` handles keep the underlying Rust allocation safe
+until the last reference drops.
 
-The resource's `OnOwnerDown` hook runs for that service's pid when it exits.
-Existing Rust references keep the value alive after that notification; its
-destructor runs when the last reference is dropped. A restarted service has a
-new pid and a new owner capability, even when callers keep using the same name.
+## Supervise Rust services from OTP (`Erlang`, `Elixir`, and `Gleam`)
 
-## Pause a raw service for inspection
-
-Raw `gen_server` services, started with `ServiceSpec::gen_server`, answer OTP's
-`sys` requests. From another process in the same VM:
+When an Erlang, Elixir, or Gleam application owns the root supervision tree,
+register your Rust factory with `dreamvm::register_service!` and start it in an
+OTP child spec via `dreamvm_native:spawn_link/2,3` (or Elixir
+`DreamVM.Native.spawn_link/2,3`):
 
 ```erlang
-try
-    ok = sys:suspend(ServicePid, 2000),
-    sys:get_status(ServicePid, 2000)
-after
-    sys:resume(ServicePid, 2000)
-end.
+#{
+    id => webhook_worker,
+    start => {dreamvm_native, spawn_link, [webhook_worker, {init, 0}, webhook_worker]}
+}
 ```
 
-While suspended, ordinary calls, casts, and info messages wait in the service's
-mailbox and run in arrival order after `sys:resume`. Typed services do not
-answer `sys` requests, so a `sys` call to one waits until its timeout. See the
-`dreamvm::process::raw` module for the status shape.
-
-## Manage children at runtime
-
-Children can be stopped, restarted, and removed by their identifier:
-
-```rust
-# use dreamvm::prelude::*;
-# use dreamvm::process::{Child, RestartType, SupervisorSpec};
-# use std::time::Duration;
-# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(Completed)] struct Run { value: i64 }
-# #[derive(Debug, Encode, Decode)] #[term(tuple)] struct Completed { value: i64 }
-# fn job_worker() -> Child {
-#     Child::process(atom("job_worker"), || {
-#         ProcessSpec::async_task(|mut ctx| async move {
-#             ctx.ready();
-#             while let Some(delivery) = ctx.recv::<Run>().await {
-#                 if let Delivery::Call { msg, from } = delivery {
-#                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-#                     return Err(ProcessExit::stop(atom("simulated_failure")));
-#                 }
-#             }
-#             Ok(())
-#         })
-#         .registered(atom("job_worker"))
-#         .init_timeout(Duration::from_secs(1))
-#     })
-#     .restart(RestartType::Transient)
-# }
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
-# let supervisor = vm.node().spawn_supervisor_blocking(SupervisorSpec::new().child(job_worker()))?;
-// Stop the process and keep its specification for a later restart.
-supervisor.terminate_child_blocking(atom("job_worker"))?;
-let restarted = supervisor.restart_child_blocking(atom("job_worker"))?;
-
-// Stop it again and drop the specification entirely.
-supervisor.terminate_child_blocking(atom("job_worker"))?;
-supervisor.delete_child_blocking(atom("job_worker"))?;
-
-let counts = supervisor.count_children_blocking()?;
-# let _ = (restarted, counts);
-# Ok(()) }
-```
-
-These follow OTP's `supervisor:start_child/2`, `terminate_child/2`,
-`restart_child/2`, `delete_child/2`, `which_children/1` (`children_blocking`),
-and `count_children/1`. Each returns `SupervisorOperationError` with the same
-cases OTP reports: `NotFound`, `Running`, `AlreadyPresent`, `AlreadyStarted`
-(which carries the running child's process, like OTP's
-`{error, {already_started, Pid}}`), and `InvalidChild` for a `significant`
-child the supervisor's `auto_shutdown` does not allow. As in OTP,
-`children_blocking` lists the most recently started child first.
-
-## Shut down
-
-```rust
-# use dreamvm::prelude::*;
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
-let shutdown = vm.stop_blocking();
-assert_eq!(shutdown, ShutdownOutcome::Drained);
-# Ok(()) }
-```
-
-Stopping the VM stops supervisors, which stop their children in reverse start
-order according to each child's `Shutdown` policy. `Drained` confirms every
-process exited on its own rather than being abandoned at a deadline.
-
-## Supervision from BEAM code
-
-A Rust service registered with `register_service!` can be started from an
-ordinary Erlang or Elixir supervision tree. `dreamvm_native:spawn_link(Type,
-Arguments, Name)` decodes `Arguments` into the service's init type, starts it
-linked to the caller, and returns `{ok, Pid}` once it is initialized, so it
-fits an OTP child spec's `start` entry:
-
-```erlang
-#{id => counter,
-  start => {dreamvm_native, spawn_link, [counter, {init, 0}, counter]}}
-```
-
-From the BEAM side the service is a `gen_server`, started as `proc_lib`
-starts one: it shares the caller's group leader and records `'$ancestors'`
-and `'$initial_call'`. When it stops with a reason other than `normal`,
-`shutdown` or `{shutdown, _}`, the logger receives `proc_lib`'s crash report,
-as for a crashed Erlang worker. See [Elixir with Rust](elixir-with-rust.md)
-and [Erlang with Rust](erlang-with-rust.md).
+The spawned Rust service links to the OTP supervisor, records `'$ancestors'` and
+`'$initial_call'`, and emits standard `proc_lib` crash reports on abnormal
+exits. See [Elixir with Rust](elixir-with-rust.md),
+[Erlang with Rust](erlang-with-rust.md), and
+[Gleam with Rust](gleam-with-rust.md).
 
 ## What to read next
 
-- [Errors and process lifecycle](errors-and-lifecycle.md): the exit reasons
-  restart policies react to.
-- [Native supervision example](../../examples/native-supervision/): this guide
-  as a checked program.
+- [`02-rust-supervised-workers`](../../examples/02-rust-supervised-workers/):
+  runnable webhook supervisor and crash-recovery walkthrough.
+- [Errors and process lifecycle](errors-and-lifecycle.md): `ProcessExit`, links,
+  monitors, and `ShutdownOutcome`.
+- [Observability](observability.md): inspecting live supervised actors with
+  `ProcessHandle::summary`, `#[derive(Inspect)]`, and `dreamvm top`.

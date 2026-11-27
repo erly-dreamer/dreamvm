@@ -1,339 +1,293 @@
 # Your first DREAM service
 
-By the end of this guide you will have a Rust program that starts the DREAM
-virtual machine, runs a stateful Rust process inside it, and talks to that
-process over a typed protocol. No Erlang or Elixir is involved: DREAM's process
-model works on its own, and this is the smallest useful way to see it.
+In this guide you will build, run, and test a stateful Rust rate-limiter service
+on DREAM. Each rate limiter runs as a lightweight actor with its own process ID
+(`Pid`) and sequential message queue (`mailbox`), updating its credit balance
+directly without mutexes while borrowing your application's Tokio runtime.
 
-The finished program is committed as the
-[native-counter example](../../examples/native-counter/), which has a test that
-runs on every build.
+The multi-file version of this project lives in
+[`examples/01-rust-rate-limiter/`](../../examples/01-rust-rate-limiter/).
 
 ## What you will build
 
-A counter service that owns a number and accepts three messages:
+An API gateway tracks prepaid request credits per workspace where quota checks
+return an immediate allow/deny reply and billing webhooks grant burst credits
+asynchronously:
 
-- `Increment`: a call that adds a number and replies with the new total.
-- `Get`: a call that replies with the current total.
-- `Add`: a cast (fire-and-forget) that adds a number and never replies.
+- `CheckQuota`: a synchronous **call** (`handle_call`) that deducts credits and
+  replies with `QuotaDecision::Allowed { remaining }` or
+  `QuotaDecision::Exhausted { available }`.
+- `GrantBurstCredits`: an asynchronous **cast** (`handle_cast`) that adds burst
+  credits and returns as soon as the message is queued.
 
-The distinction between a call and a cast is the same one Erlang's `gen_server`
-makes. A call blocks the caller until a reply arrives; a cast returns as soon
-as the message is queued.
+In BEAM and DREAM terminology, a **call** waits for a typed reply within an
+explicit `Duration` timeout, while a **cast** queues a fire-and-forget update.
 
 ## Prerequisites
 
-- The Rust toolchain pinned in `rust-toolchain.toml` (currently 1.100.0).
-- A DREAM source checkout or Git dependency. See the
-  [installation guide](install.md).
+- Rust `1.100.0` (pinned in `rust-toolchain.toml`) and the `dreamvm` CLI on
+  `PATH`. See [Install DREAM](install.md).
 
-## Create the project
+## Option 1: Run the repository example directly
 
-The CLI scaffolds a native-only project:
+If you want to run the finished example inside your DREAM checkout right away:
 
 ```console
-dreamvm new --native my-counter
-cd my-counter
+cd examples/01-rust-rate-limiter
+dreamvm run
+dreamvm test
 ```
 
-To start from an ordinary `cargo new my-counter` instead, point at your DREAM
-checkout (until the crates are published to crates.io) and choose one of the
-`dreamvm` compilation profiles (`actors` for pure-Rust local services,
-`actors` + `cluster` for pure-Rust distributed actors, `beam-core` for minimal
-embedded BEAM, or default `full`):
+## Option 2: Build the project from scratch
+
+To build the service in a new directory beside your `dreamvm/` checkout, create
+the project folder:
+
+```console
+mkdir -p rust-rate-limiter/src
+cd rust-rate-limiter
+```
+
+### 1. Write `Cargo.toml` and `dreamvm.toml`
+
+Create `Cargo.toml`, selecting the pure-Rust `actors` profile on `dreamvm`:
 
 ```toml
+[package]
+name = "rust-rate-limiter"
+version = "0.1.0"
+edition = "2024"
+
 [dependencies]
 dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, features = ["actors"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Turning off default features and asking only for `actors` gives you the
-process model without the BEAM engine: pids, mailboxes, links, monitors,
-supervision, and async and thread process homes (add `fiber` for coroutine
-fibers). Use `beam-core` or default `full` when the application also needs to
-load Erlang or Elixir code.
+Create `dreamvm.toml` beside `Cargo.toml` so `dreamvm run`, `dreamvm test`, and
+`dreamvm build` work with zero flags:
 
-## Define the protocol
+```toml
+[project]
+name = "rust-rate-limiter"
+runtime = "none"
 
-Rust and BEAM code exchange ordinary BEAM terms, so a Rust type that crosses a
-process boundary has to say how it maps onto one. The `Encode` and `Decode`
-derives do that, and `Request` links a request type to the type it replies
-with.
+[rust]
+manifest = "Cargo.toml"
+```
+
+Keep Cargo feature selection (`features = ["actors"]`) in `Cargo.toml`; see the
+[features overview](../features.md) for all four compilation profiles. (When
+starting future projects, `dreamvm new --native <dir>` scaffolds this layout
+for you.)
+
+### 2. Write `src/main.rs`
+
+Paste the complete program below into `src/main.rs`:
 
 ```rust
 use dreamvm::prelude::*;
+use std::time::Duration;
 
+// 1. Typed protocol: messages derive Encode + Decode, and Request + #[reply(...)]
+// pairs CheckQuota with QuotaDecision at compile time.
 #[derive(Clone, Debug, Decode, Encode, Request)]
-#[term(tuple)]
-#[reply(Count)]
-struct Increment {
-    by: u64,
+#[reply(QuotaDecision)]
+pub struct CheckQuota {
+    pub cost: u64,
 }
 
-#[derive(Clone, Debug, Decode, Encode, Request)]
-#[term(tuple)]
-#[reply(CurrentCount)]
-struct Get;
+#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
+pub enum QuotaDecision {
+    Allowed { remaining: u64 },
+    Exhausted { available: u64 },
+}
 
 #[derive(Clone, Debug, Decode, Encode)]
-#[term(tuple)]
-struct Add {
-    by: u64,
+pub struct GrantBurstCredits {
+    pub credits: u64,
 }
 
-#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-#[term(tuple)]
-struct CurrentCount {
-    value: u64,
+// 2. Actor state and TypedGenServer callbacks: messages run one turn at a time
+// per actor, so handlers mutate &mut self directly without a Mutex.
+pub struct RateLimiter {
+    available_credits: u64,
 }
 
-#[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-#[term(tuple)]
-struct Count {
-    value: u64,
+impl RateLimiter {
+    pub fn new(initial_credits: u64) -> Self {
+        Self {
+            available_credits: initial_credits,
+        }
+    }
 }
-```
 
-`#[reply(Count)]` is what makes
-`counter.call_blocking(Increment { by: 42 }, timeout)` return
-`Result<Count, CallError>`, whose success value is statically `Count`. The
-compiler knows the pairing, so there is no downcast and no runtime type check
-at the call site.
-
-`#[term(tuple)]` chooses the BEAM representation. A named struct encodes as a
-map by default; `tuple` makes it a tagged tuple such as `{increment, 42}`,
-which is the shape Erlang code usually pattern-matches on. Nothing here
-requires BEAM code to exist (the representation only matters once a message
-crosses into one), and choosing it up front costs nothing.
-
-## Implement the service
-
-The state is a single number:
-
-```rust
-struct Counter {
-    value: u64,
-}
-```
-
-`TypedGenServer` declares which messages the service handles. `Calls` lists the
-request types, `Cast` names the single cast type, and `Info` covers plain
-messages with no OTP envelope (`NoMessage` says this service does not expect
-any).
-
-```rust
-# use dreamvm::prelude::*;
-# #[derive(Clone, Debug, Decode, Encode, Request)]
-# #[term(tuple)]
-# #[reply(Count)]
-# struct Increment { by: u64 }
-# #[derive(Clone, Debug, Decode, Encode, Request)]
-# #[term(tuple)]
-# #[reply(CurrentCount)]
-# struct Get;
-# #[derive(Clone, Debug, Decode, Encode)]
-# #[term(tuple)]
-# struct Add { by: u64 }
-# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-# #[term(tuple)]
-# struct CurrentCount { value: u64 }
-# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-# #[term(tuple)]
-# struct Count { value: u64 }
-# struct Counter { value: u64 }
-# impl HandleCall<Increment> for Counter {
-#     fn handle_call(&mut self, request: Increment, _: &mut ServiceContext<'_>) -> TypedCallReply<Count, Self> {
-#         TypedCallReply::Reply(Count { value: request.by })
-#     }
-# }
-# impl HandleCall<Get> for Counter {
-#     fn handle_call(&mut self, _: Get, _: &mut ServiceContext<'_>) -> TypedCallReply<CurrentCount, Self> {
-#         TypedCallReply::Reply(CurrentCount { value: self.value })
-#     }
-# }
-impl TypedGenServer for Counter {
-    type Calls = calls![Increment, Get];
-    type Cast = Add;
+impl TypedGenServer for RateLimiter {
+    type Calls = calls![CheckQuota];
+    type Cast = GrantBurstCredits;
     type Info = NoMessage;
 
-    fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        self.value += message.by;
+    fn handle_cast(
+        &mut self,
+        msg: GrantBurstCredits,
+        _ctx: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
+        self.available_credits = self.available_credits.saturating_add(msg.credits);
         TypedAction::Continue
     }
 }
-```
 
-Each call type gets its own `HandleCall` impl, so the reply type is checked per
-request rather than per service:
-
-```rust
-# use dreamvm::prelude::*;
-# #[derive(Clone, Debug, Decode, Encode, Request)]
-# #[term(tuple)]
-# #[reply(Count)]
-# struct Increment { by: u64 }
-# #[derive(Clone, Debug, Decode, Encode, Request)]
-# #[term(tuple)]
-# #[reply(CurrentCount)]
-# struct Get;
-# #[derive(Clone, Debug, Decode, Encode)]
-# #[term(tuple)]
-# struct Add { by: u64 }
-# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-# #[term(tuple)]
-# struct CurrentCount { value: u64 }
-# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-# #[term(tuple)]
-# struct Count { value: u64 }
-# struct Counter { value: u64 }
-# impl TypedGenServer for Counter {
-#     type Calls = calls![Increment, Get];
-#     type Cast = Add;
-#     type Info = NoMessage;
-#     fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-#         self.value += message.by;
-#         TypedAction::Continue
-#     }
-# }
-impl HandleCall<Increment> for Counter {
+impl HandleCall<CheckQuota> for RateLimiter {
     fn handle_call(
         &mut self,
-        request: Increment,
-        _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Count, Self> {
-        self.value += request.by;
-        TypedCallReply::Reply(Count { value: self.value })
+        req: CheckQuota,
+        _ctx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<QuotaDecision, Self> {
+        if self.available_credits >= req.cost {
+            self.available_credits -= req.cost;
+            TypedCallReply::Reply(QuotaDecision::Allowed {
+                remaining: self.available_credits,
+            })
+        } else {
+            TypedCallReply::Reply(QuotaDecision::Exhausted {
+                available: self.available_credits,
+            })
+        }
     }
 }
 
-impl HandleCall<Get> for Counter {
-    fn handle_call(
-        &mut self,
-        _request: Get,
-        _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<CurrentCount, Self> {
-        TypedCallReply::Reply(CurrentCount { value: self.value })
-    }
-}
-```
-
-Handlers take `&mut self`, so the state is plain owned Rust data with no locks
-around it. Only one message is handled at a time, which is what makes that
-safe.
-
-A call whose request matches none of the listed types stops the service with
-`{bad_call, Request}`, as an Erlang `gen_server` without a matching
-`handle_call` clause crashes. A cast or plain message that does not decode as
-`Cast` or `Info` is dropped.
-
-## Start the VM and talk to it
-
-```rust
-# use dreamvm::prelude::*;
-# #[derive(Clone, Debug, Decode, Encode, Request)]
-# #[term(tuple)]
-# #[reply(Count)]
-# struct Increment { by: u64 }
-# #[derive(Clone, Debug, Decode, Encode, Request)]
-# #[term(tuple)]
-# #[reply(CurrentCount)]
-# struct Get;
-# #[derive(Clone, Debug, Decode, Encode)]
-# #[term(tuple)]
-# struct Add { by: u64 }
-# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-# #[term(tuple)]
-# struct CurrentCount { value: u64 }
-# #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
-# #[term(tuple)]
-# struct Count { value: u64 }
-# struct Counter { value: u64 }
-# impl TypedGenServer for Counter {
-#     type Calls = calls![Increment, Get];
-#     type Cast = Add;
-#     type Info = NoMessage;
-#     fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-#         self.value += message.by;
-#         TypedAction::Continue
-#     }
-# }
-# impl HandleCall<Increment> for Counter {
-#     fn handle_call(&mut self, request: Increment, _: &mut ServiceContext<'_>) -> TypedCallReply<Count, Self> {
-#         self.value += request.by;
-#         TypedCallReply::Reply(Count { value: self.value })
-#     }
-# }
-# impl HandleCall<Get> for Counter {
-#     fn handle_call(&mut self, _: Get, _: &mut ServiceContext<'_>) -> TypedCallReply<CurrentCount, Self> {
-#         TypedCallReply::Reply(CurrentCount { value: self.value })
-#     }
-# }
-use std::time::Duration;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vm = Vm::start_blocking(VmConfig::new())?;
+// 3. Lend the host Tokio runtime to Vm::start, exercise call + cast, and drain.
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = VmConfig::new().tokio_handle(tokio::runtime::Handle::current());
+    let vm = Vm::start(config).await?;
     let node = vm.node();
 
-    let counter = node.spawn_service_blocking(ServiceSpec::typed(|| Counter { value: 0 }))?;
+    let limiter = node
+        .spawn_service(ServiceSpec::typed(|| RateLimiter::new(5)))
+        .await?;
 
-    let incremented = counter.call_blocking(Increment { by: 42 }, Duration::from_secs(2))?;
-    println!("after increment: {}", incremented.value);
+    let first = limiter
+        .call(CheckQuota { cost: 4 }, Duration::from_secs(2))
+        .await?;
+    println!("first check: {first:?}");
+    assert_eq!(first, QuotaDecision::Allowed { remaining: 1 });
 
-    counter.cast_blocking(Add { by: 8 })?;
+    let denied = limiter
+        .call(CheckQuota { cost: 4 }, Duration::from_secs(2))
+        .await?;
+    println!("second check: {denied:?}");
+    assert_eq!(denied, QuotaDecision::Exhausted { available: 1 });
 
-    let current = counter.call_blocking(Get, Duration::from_secs(2))?;
-    println!("current count: {}", current.value);
+    limiter.cast(GrantBurstCredits { credits: 5 }).await?;
 
-    if vm.stop_blocking() != ShutdownOutcome::Drained {
-        return Err("DREAM stopped without a clean drain".into());
-    }
+    let after_refill = limiter
+        .call(CheckQuota { cost: 4 }, Duration::from_secs(2))
+        .await?;
+    println!("after burst credits: {after_refill:?}");
+    assert_eq!(after_refill, QuotaDecision::Allowed { remaining: 2 });
+
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exhausts_and_replenishes_credits() {
+        let config = VmConfig::new().tokio_handle(tokio::runtime::Handle::current());
+        let vm = Vm::start(config).await.expect("VM starts");
+        let limiter = vm
+            .node()
+            .spawn_service(ServiceSpec::typed(|| RateLimiter::new(3)))
+            .await
+            .expect("service starts");
+
+        assert_eq!(
+            limiter
+                .call(CheckQuota { cost: 3 }, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            QuotaDecision::Allowed { remaining: 0 }
+        );
+        assert_eq!(
+            limiter
+                .call(CheckQuota { cost: 1 }, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            QuotaDecision::Exhausted { available: 0 }
+        );
+
+        limiter
+            .cast(GrantBurstCredits { credits: 4 })
+            .await
+            .unwrap();
+        assert_eq!(
+            limiter
+                .call(CheckQuota { cost: 2 }, Duration::from_secs(2))
+                .await
+                .unwrap(),
+            QuotaDecision::Allowed { remaining: 2 }
+        );
+
+        assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
+    }
 }
 ```
 
-Running it prints:
+### 3. Run and test your new project
 
-```text
-after increment: 42
-current count: 50
+From inside `rust-rate-limiter/`, run the binary and its unit test:
+
+```console
+dreamvm run
+dreamvm test
 ```
 
-- **Every call carries a timeout.** The service could crash, be busy, or live
-  on a node that has gone away, so `call_blocking` takes an explicit
-  `Duration`.
-- **`spawn_service_blocking` takes a factory.** The closure runs again on every
-  supervised restart, which is what lets a restarted process start from clean
-  state.
-- **`stop_blocking` reports what happened.** `ShutdownOutcome::Drained` means
-  every process exited on its own; the other outcomes tell you the VM had to
-  give up waiting. Checking it turns a silent partial shutdown into a visible
-  one.
+Standard Cargo commands run the exact same binary and test suite:
 
-## What you just did
+```console
+cargo run
+cargo test
+```
 
-The counter ran as a real process. It has a pid, a mailbox, and the same
-isolation an Erlang process has: if a handler panics, DREAM converts the unwind
-into an exit signal, that one process dies, and the rest of the VM keeps
-running. Put it under a supervisor and it comes back automatically.
+## How the pieces fit together
 
-The handle returned by `spawn_service_blocking` remembers which VM owns the
-process, so a handle from one VM cannot be used to reach a same-numbered pid in
-another. Call `pid()` on it when a protocol needs the plain BEAM pid.
+- **Compile-time request/reply pairing:** `#[reply(QuotaDecision)]` makes
+  `limiter.call(CheckQuota { cost: 4 }, timeout)` return
+  `Result<QuotaDecision, CallError>` directly without runtime downcasting. Named
+  structs encode as BEAM maps by default (or positional tuples with
+  `#[term(tuple)]`).
+- **Multiple call types:** `calls![CheckQuota, OtherCall]` lists every request
+  type the service answers over the OTP `$gen_call` envelope, each with its own
+  `HandleCall<R>` impl. When a `$gen_call` payload cannot decode into any listed
+  request type, DREAM's typed service dispatcher stops the service with
+  `{bad_call, Request}` (the typed-service counterpart to an unmatched
+  `handle_call/3` exiting an Erlang `gen_server` with `function_clause`), while
+  unmatched casts or info messages are ignored by default.
+- **Explicit call timeouts:** Every `call` takes a `Duration` because a target
+  actor may be busy, crashed, or located on a remote node.
+- **Repeatable factories and clean drain:** `Vm` owns runtime threads and
+  graceful shutdown (`ShutdownOutcome::Drained`), while `vm.node()` is a
+  cloneable handle. `ServiceSpec::typed` takes a closure (`|| RateLimiter::new(5)`)
+  so a supervisor can invoke it again to start a fresh replacement after a
+  crash. (For synchronous `fn main()`, use `Vm::start_blocking(VmConfig::new())?`,
+  `spawn_service_blocking`, `call_blocking`, `cast_blocking`, and
+  `stop_blocking`.)
 
 ## What to read next
 
-- [Messages and terms](messages-and-terms.md): the full mapping between Rust
-  types and BEAM terms.
-- [Supervision](supervision.md): restart policies for the service you just
-  wrote.
-- [Process homes](process-homes.md): when async is the wrong home and a thread
-  or fiber is the right one.
-- [Elixir with Rust](elixir-with-rust.md): calling this service from a Mix
-  application.
-- [Configuring DREAM with `dream.toml`](configuration.md): unified project,
-  profile, target, and runtime configuration (`dreamvm init` and
-  `dreamvm config effective`).
-- [Application assembly](assembly.md): assembling lean `dreamvm-runner`
-  executables with JIT, AOT, or tree-shaking and running `dreamvm daemon`.
-- [Unified `dream.toml` reference](../reference/configuration.md): every
-  schema field, precedence rung, feature preset, and environment variable.
+- [Supervision](supervision.md) and
+  [`02-rust-supervised-workers`](../../examples/02-rust-supervised-workers/):
+  automatic crash recovery behind a registered name.
+- [Process homes](process-homes.md) and
+  [`03-rust-process-homes`](../../examples/03-rust-process-homes/): mixing
+  `Async` I/O, bounded `Thread` pools, and sequential `Fiber` workflows.
+- [Messages and terms](messages-and-terms.md): maps vs. tuples, `Bytes`, enums,
+  and `OwnedTerm`.
+- [Durable virtual actors](durable-grains.md) and
+  [`04-rust-durable-grains`](../../examples/04-rust-durable-grains/): waking
+  keyed entities on demand backed by a write-ahead log.
+- [Configuration reference (`dreamvm.toml`)](../reference/configuration.md) and
+  [Application assembly](assembly.md): packaging projects into `build/<name>`.

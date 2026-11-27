@@ -1,96 +1,84 @@
 # Use Erlang and Rust with DREAM
 
-DREAM runs Erlang modules directly, embeds Erlang inside Rust binaries, and
-assembles rebar3 applications alongside linked Rust crates into one standalone
-executable. Erlang code can call Rust directly through `#[bif]` functions or
-supported Rustler NIFs, and can start and supervise Rust services through
-`dreamvm_native:spawn_link/2,3`.
+DREAM runs Erlang/OTP 29 applications and `rebar3` projects while letting Erlang
+and Rust share processes, supervision trees, virtual actors, and deterministic
+simulation in one binary. Erlang callers invoke statically linked Rust functions
+or supervise Rust services without C NIF memory hazards.
 
-## Package a rebar3 project with `dream.toml`
-
-Add a unified `dream.toml` at your rebar3 project root (or run `dreamvm init`
-to generate one):
-
-```toml
-[project]
-name = "catalog"
-runtime = "otp"
-beam = { kind = "rebar3", project = "services/catalog" }
-start_apps = ["catalog"]
-
-[rust]
-manifest = "native/Cargo.toml"
-companion_modules = ["catalog_native"]
-```
-
-Build and run the assembled executable:
-
-```console
-dreamvm build --locked --output dist/catalog
-./dist/catalog daemon --start catalog
-```
-
-`dreamvm build` invokes rebar3, bundles the resolved OTP application graph and
-`priv` assets, links your Rust crates, and synthesizes companion `.beam` stubs
-for modules listed in `[rust] companion_modules` so `code:which/1` and
-`erlang:function_exported/3` find them like ordinary BEAM modules. See
-[Application assembly](assembly.md) and
-[Configuring DREAM with `dream.toml`](configuration.md).
-
-## Call Erlang from Rust
-
-[Calling BEAM](../../examples/calling-beam/) shows typed imports and dynamic
-calls from Rust into a loaded Erlang module.
-[Embedded rules](../../examples/embedded-rules/) compiles and packages Erlang
-source from a Rust build and calls back into a linked Rust `#[bif]` helper. See
-[Call BEAM code from Rust](calling-beam-from-rust.md) and
-[Typed imports](imports.md) for the full Rust-to-BEAM call patterns.
-
-## Call Rust functions from Erlang
-
-Link a Rust crate defining `#[bif]` or `#[bif(typed)]` callbacks (or supported
-Rustler 0.37.4 NIFs) and call them as ordinary `Module:Function(Args)` calls
-from Erlang:
-
-```erlang
-{ok, Fee} = order_rules:service_fee(1000, gold).
-```
-
-Use `#[bif]` for short bounded operations, `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
-for bounded heavy CPU or blocking I/O helpers, and a Rust service when Rust
-needs owned state, a mailbox, or async tasks. See
-[Call Rust from BEAM code](calling-rust-from-beam.md) and
-[Native functions](native-functions.md).
+For assembling a `rebar3` + Rust project into `build/<name>` with
+`dreamvm.toml`, see [Application assembly](assembly.md) and the
+[configuration reference](../reference/configuration.md).
 
 ## Start a compiled Rust service from Erlang
 
-Register a service factory in Rust with `dreamvm::register_service!` and start
-it from an Erlang process or OTP supervisor with `dreamvm_native:spawn_link/2,3`:
+Register a service constructor in Rust with `dreamvm::register_service!` and
+attach it to an OTP supervisor (or call it directly) with
+`dreamvm_native:spawn_link/2,3`:
 
 ```erlang
-{ok, Pid} = dreamvm_native:spawn_link(my_worker_factory, {init, 0}, my_worker),
-{ok, Reply} = gen_server:call(my_worker, {compute, 42}).
+ChildSpec = #{
+    id => catalog_worker,
+    start => {dreamvm_native, spawn_link, [catalog_worker, {init, 0}, catalog_worker]}
+},
+{ok, _Pid} = supervisor:start_child(my_sup, ChildSpec),
+{ok, Reply} = gen_server:call(catalog_worker, {lookup, <<"sku-42">>}).
 ```
 
-`spawn_link/3` takes `(Type, Arguments, Name)`. The two-argument form uses
-`Type` as the registered name. Arguments remain Erlang terms, including nested
-resources and closures; the factory decides which arguments it accepts. The
-child links to the caller, and `{ok, Pid}` is returned after initialization and
-readiness. Initialization and admission failures return `{error, Reason}`. An
-occupied name returns `{error, {already_started, Owner}}`; an unknown factory
-type raises `{unknown_native_type, Type, KnownTypes}`.
+`dreamvm_native:spawn_link(Type, InitArg, RegisteredName)` (and the 2-argument
+form using `Type` as the registered name) decodes `InitArg`, links the child to
+its caller, and returns `{ok, Pid}` once initialized or `{error, Reason}` on
+admission or decode failure. See [Supervision](supervision.md) for lifecycle and
+`trap_exit` details.
 
-From Rust, you can also start supervised services directly through `Node`,
-`ServiceSpec`, and `SupervisorSpec`; see [Supervision](supervision.md).
+On the Rust side, add `#[term(tuple)]` on `#[derive(Encode, Decode)]` structs
+when matching positional Erlang tuples such as `{lookup, Sku}`, or implement
+`dreamvm::process::raw::GenServer` when porting an Erlang `gen_server` that
+exchanges arbitrary terms, `{continue, Term}`, receive timeouts, and `sys`
+status messages directly.
 
-## Develop and compare with OTP
+## Call between Erlang and Rust
 
-Run `dreamvm dev` inside your rebar3 project to watch `.erl` and Rust files
-together with live code reload; see
-[Interactive development and hot reload](dev-workflow-and-hot-reload.md).
+- **Erlang calling Rust:** mark short functions with
+  `#[bif(module = "catalog_native", typed)]` (or add `schedule = "dirty_cpu"` /
+  `"dirty_io"` for heavier bounded work) and list `"catalog_native"` in
+  `dreamvm.toml` under `[rust] companion_modules` so `code:which/1` and
+  `erlang:function_exported/3` discover the module. See
+  [Call Rust from BEAM code](calling-rust-from-beam.md).
+- **Rust calling Erlang:** declare `#[beam_module("lists")]` or evaluate
+  sandboxed tenant `.erl` rules synchronously on the calling Rust thread with
+  `ScriptSandbox`. See [Call BEAM code from Rust](calling-beam-from-rust.md),
+  [Run untrusted BEAM scripts in `ScriptSandbox`](script-sandbox.md), and
+  [`05-sandboxed-tenant-rules`](../../examples/05-sandboxed-tenant-rules/).
 
-To verify BEAM compatibility, run the same compiled `.beam` files and inputs on
-both DREAM and the `mise.toml`-pinned C BEAM. See
-[Test from BEAM](testing-from-beam.md) and
-[Test from Rust](testing-from-rust.md) for EUnit, Common Test, and differential
-oracle workflows.
+## Durable grains in Erlang
+
+Implement `-behaviour(dreamvm_grain)` (`activate/2`, `handle_call/3`, and
+optional `handle_cast/2`, `handle_reminder/2`, `passivate/1`, `upcast/2`,
+`merge/3`) and register the module with `dreamvm_grain:register_type/1,2`.
+Callers address grains by `{Module, Key}` through `dreamvm_grain:call/2,3` and
+record replayable side-effect receipts with `dreamvm_grain:effect/2`. See
+[Durable virtual actors](durable-grains.md).
+
+## `rebar3` workflow, spec checks, and simulation
+
+Inside any `rebar3` project carrying `dreamvm.toml`, run `dreamvm dev` to live
+reload `.erl` and Rust sources together, and verify `-spec` and `-behaviour`
+contracts across BEAM and companion Rust modules:
+
+```console
+dreamvm check --specs
+dreamvm test
+dreamvm test --sim
+```
+
+`dreamvm test --sim` runs a multi-node Erlang cluster on a single deterministic
+thread where seeded schedules control message delivery, `dreamvm_sim` injects
+network splits and disk errors, and virtual timers advance without wall-clock
+sleeps. When a seed triggers a failure, DREAM searches for a smaller failing
+schedule and writes a `.sim.cbor` reproducer recording the deterministic
+schedule and failure digest; `dreamvm test --sim --replay` loads the project's
+compiled BEAM code alongside that trace to replay the failure with the matching
+scenario code and runtime. See
+[Deterministic simulation](deterministic-simulation.md),
+[`12-deterministic-sim-and-chaos`](../../examples/12-deterministic-sim-and-chaos/),
+and [Test from BEAM](testing-from-beam.md).

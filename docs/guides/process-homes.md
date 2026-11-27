@@ -1,20 +1,15 @@
 # Process homes: choosing where Rust code runs
 
-An Erlang process has exactly one execution model. A DREAM native process has
-three, called *process homes*, because Rust code arrives with different needs:
-some of it is async, some of it blocks, and some of it reads best as
-straight-line code. The home decides which OS resource the process occupies and
-what "yielding" means for it. To the rest of the VM all three look the same: a
-pid with a mailbox that can be linked, monitored, named, and supervised.
+Every native Rust actor in DREAM has a `Pid`, a mailbox, links, monitors, and
+supervision support, while running in one of three execution contexts called
+**process homes**: `Async`, `Thread`, or `Fiber`. Choosing the home that matches
+how your code waits keeps VM schedulers responsive under load.
 
-Picking the wrong home is the most common way to hurt a DREAM application's
-latency, so it is worth understanding all three before you need the second one.
-The runnable comparison is the
-[process-homes example](../../examples/process-homes/), which runs one typed
-protocol across all three.
+For a runnable pipeline combining all three homes with bounded thread admission
+and linked exit recovery, see
+[`examples/03-rust-process-homes/`](../../examples/03-rust-process-homes/).
 
-The examples below share this protocol: a `Job` call whose reply is a
-`JobResult`.
+The snippets below share a minimal request/reply protocol:
 
 ```rust
 use dreamvm::prelude::*;
@@ -33,14 +28,22 @@ struct JobResult {
 }
 ```
 
-## Async: the default
+## Quick comparison
 
-An async process runs as a Tokio future on the VM's runtime. Create one with
-`ProcessSpec::async_task`; typed services run the same way.
+| Home | Constructor | Context type | Best fit | Yield rule |
+| --- | --- | --- | --- | --- |
+| **Async** (default) | `ProcessSpec::async_task` or `ServiceSpec::typed` | `AsyncCtx` / `&mut ServiceContext<'_>` | Network I/O, high actor counts, stateful services | Polled on a VM scheduler thread in a Tokio context; suspend with `.await` and never block synchronously |
+| **Thread** | `ProcessSpec::thread` | `ThreadCtx` | Heavy synchronous CPU work, blocking C FFI, synchronous libraries | Owns a dedicated OS thread bounded by `VmConfig::thread_ceiling` |
+| **Fiber** | `ProcessSpec::fiber` (`fiber` feature) | `&mut Fiber<'_>` | Sequential multi-step workflows that read clearest without `async` | Yield through `Fiber` methods (`recv`, `call`, `sleep`); never call blocking OS sleeps or I/O |
 
-Use async processes for services, I/O, network calls, and work that spends
-most of its time awaiting. The body must not block its thread, because a
-blocked Tokio worker stalls every other future sharing it.
+## Async: the default home
+
+`ProcessSpec::async_task` (and `TypedGenServer`) polls the actor's future on a
+DREAM scheduler thread inside an active Tokio runtime context. Start here for
+services, database or HTTP clients, and actors that spend most of their lifetime
+awaiting messages or async I/O. While the future is suspended at `.await`, the
+scheduler thread runs other actors; synchronous blocking inside a poll step
+stalls the scheduler thread directly.
 
 ```rust
 # use dreamvm::prelude::*;
@@ -58,21 +61,37 @@ let async_proc = node.spawn_process_blocking(ProcessSpec::async_task(|mut ctx| a
     }
     Ok(())
 }))?;
+# let _ = async_proc;
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 # Ok(()) }
 ```
 
-Start here unless you have a reason not to.
+When an existing Tokio task needs a temporary `Pid` and mailbox to exchange
+messages or borrow local `!Send` data without spawning a separate actor, pass an
+`async |ctx|` closure to `Node::with_process`:
 
-## Thread: when the work blocks
+```rust
+# use dreamvm::prelude::*;
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let vm = Vm::start(VmConfig::new()).await?;
+# let node = vm.node();
+let scoped_pid = node.with_process(async |ctx| ctx.self_pid()).await?;
+# let _ = scoped_pid;
+# assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
+# Ok(()) }
+```
 
-A thread process owns a dedicated OS thread. That makes blocking safe:
-CPU-heavy computation, blocking FFI, and libraries that cannot run under an
-async runtime all belong here. Create it with `ProcessSpec::thread`.
+## Thread: bounded OS threads for blocking work
 
-Thread processes are deliberately scarce. `VmConfig::thread_ceiling(n)` bounds
-how many may exist, and a spawn past the ceiling fails immediately with
-`SpawnError::ThreadPoolSaturated`. An explicit admission limit is more useful
-than discovering the limit as thread exhaustion under load.
+`ProcessSpec::thread` assigns the actor an OS thread from an admission-bounded
+pool so synchronous compression, PDF parsing, or blocking FFI libraries can run
+without stalling VM schedulers.
+
+Configure `VmConfig::thread_ceiling(n)` to cap concurrent `Thread` actors
+(`Async` and `Fiber` actors consume zero thread permits). Spawning past the
+ceiling returns `SpawnError::ThreadPoolSaturated { ceiling }` immediately so
+overload surfaces as an explicit backpressure error:
 
 ```rust
 # use dreamvm::prelude::*;
@@ -80,101 +99,119 @@ than discovering the limit as thread exhaustion under load.
 # struct Job { input: i64 }
 # #[derive(Encode, Decode)] #[term(tuple)] struct JobResult { value: i64 }
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
-# let node = vm.node();
+let vm = Vm::start_blocking(VmConfig::new().thread_ceiling(4))?;
+let node = vm.node();
+
 let thread_proc = node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
     ctx.ready();
     while let Some(delivery) = ctx.recv::<Job>() {
         if let Delivery::Call { msg, from } = delivery {
-            // Blocking here is fine: this thread belongs to the process.
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(10));
             let _ = ctx.reply(from, JobResult { value: msg.input * 2 });
         }
     }
     Ok(())
 }))?;
+# let _ = thread_proc;
+# assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 # Ok(()) }
 ```
 
-`ctx.recv()` has no `.await` here; the thread home offers the same operations
-in blocking form.
+## Fiber: sequential workflows on coroutine stacks
 
-## Fiber: Erlang-shaped control flow
+Enabled by the `fiber` Cargo feature (included in `full`), `ProcessSpec::fiber`
+runs on a VM scheduler thread with a dedicated coroutine stack. Calls to
+`fiber.recv`, `fiber.recv_timeout`, `fiber.call`, and `fiber.sleep` park the
+fiber's stack and return the scheduler thread to other actors immediately:
 
-A fiber runs on a DREAM scheduler thread with its own coroutine stack. It looks
-like blocking code and reads like an Erlang process: receive, compute, call,
-receive. Parking a fiber frees the scheduler thread to run other work instead
-of holding an OS thread idle.
+```rust,no_run
+use dreamvm::prelude::*;
+use std::time::Duration;
 
-Use a fiber when the logic is a sequence of steps with waits in between, and an
-async state machine would obscure it, or when you want Erlang-style message
-handling without `async`/`await` spreading through your call graph.
+#[derive(Encode, Decode, Request)]
+#[term(tuple)]
+#[reply(JobResult)]
+struct Job {
+    input: i64,
+}
 
-```rust
-# use dreamvm::prelude::*;
-# use std::time::Duration;
-# #[derive(Encode, Decode, Request)] #[term(tuple)] #[reply(JobResult)]
-# struct Job { input: i64 }
-# #[derive(Encode, Decode)] #[term(tuple)] struct JobResult { value: i64 }
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-# let vm = Vm::start_blocking(VmConfig::new())?;
-# let node = vm.node();
-# let doubler = node.spawn_process_blocking(ProcessSpec::fiber(|_| Ok(())))?;
-# let doubler = doubler.pid();
-let fiber_proc = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-    // These look blocking, but they park the fiber and leave the
-    // scheduler thread free.
-    if let Delivery::Call { msg, from } = fiber.recv::<Job>() {
-        let doubled = fiber
-            .call(doubler, Job { input: msg.input }, Duration::from_secs(1))
-            .map_err(|error| ProcessExit::stop(error.to_string()))?;
-        let _ = fiber.reply(from, doubled);
-    }
-    Ok(())
-}))?;
-# Ok(()) }
+#[derive(Encode, Decode)]
+#[term(tuple)]
+struct JobResult {
+    value: i64,
+}
+
+fn spawn_coordinator(
+    node: &Node,
+    hasher_pid: Pid,
+) -> Result<ProcessHandle, Box<dyn std::error::Error>> {
+    let coordinator = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        if let Delivery::Call { msg, from } = fiber.recv::<Job>() {
+            let result = fiber
+                .call(hasher_pid, Job { input: msg.input }, Duration::from_secs(1))
+                .map_err(|_| ProcessExit::stop(atom("upstream_failed")))?;
+            let _ = fiber.reply(from, result);
+        }
+        Ok(())
+    }))?;
+    Ok(coordinator)
+}
 ```
 
-Only `Fiber` methods yield. `std::thread::sleep`, a synchronous file read, or a
-blocking mutex inside a fiber blocks the whole scheduler thread and every
-process queued on it. The home gives you a sequential *style*, not permission
-to block. A fiber body returns `Err(ProcessExit)` to exit with a reason.
+### Fiber versus async suspension rules
 
-## Keep the calling process when entering BEAM
+`Async` and `Fiber` both run on VM scheduler threads and yield differently:
 
-Async and fiber processes can run an exported BEAM function under their own
-pid, mailbox, and process dictionary with `apply`, or `apply_caught` to get a
-BEAM exception back as a value. Generated `#[import(process)]` wrappers decode
-the result for you: Async uses `function(&mut ctx).await`, Thread uses
-`function_blocking(&mut ctx)`, and Fiber uses `function_fiber(fiber)`. These
-calls have no per-call timeout because they belong to the original process.
+- In **`Async`**, `.await` suspends the future (using Tokio's reactor for
+  timers and async I/O) and returns the scheduler thread to other ready actors
+  until woken. Never call blocking OS sleeps or synchronous I/O inside an
+  `Async` body, because its poll step runs on a VM scheduler thread.
+- In **`Fiber`**, **only `Fiber` methods yield**. Calling `std::thread::sleep`,
+  blocking file I/O, or a contended `std::sync::Mutex` inside a fiber blocks the
+  underlying VM scheduler thread and delays every actor sharing it. Move
+  blocking calls to a `Thread` actor (or a `dirty_cpu` / `dirty_io` typed BIF
+  when called from BEAM) and let the `Async` or `Fiber` actor await the reply.
 
-Plain `#[import]` and `Node::eval` instead create an isolated BEAM caller with an
-explicit deadline. See [Call BEAM code from Rust](calling-beam-from-rust.md)
-for complete examples.
+## Reaching VM services from `ServiceContext`
 
-## Choosing
+Inside `TypedGenServer` (`HandleCall` and `handle_cast`), DREAM passes
+`&mut ServiceContext<'_>`. Every method on `ServiceContext` queues an effect and
+returns immediately without suspending:
 
-| Home | Use it when | Cost |
-| --- | --- | --- |
-| **Async** (default) | I/O, services, high process counts | Shares Tokio workers; must not block |
-| **Thread** | Blocking FFI, heavy CPU work | One OS thread each; bounded by `thread_ceiling` |
-| **Fiber** | Sequential logic with waits, Erlang-style receive | Fixed stack; only `Fiber` methods yield |
+- `self_pid()` and `node()`: inspect this actor's `Pid` or clone the `Node`
+  handle.
+- `send(...)` and `send_self(...)`: enqueue a message to another destination or
+  this actor's own mailbox.
+- `start_timer(...)` and `send_after(...)`: schedule future timer messages.
+- `monitor(...)` and `demonitor(...)`: watch peers for `Delivery::Down` /
+  `handle_info` notifications.
+- `take_reply_to()`: extract the current call's `ReplyTo` token for deferred
+  background replies (`TypedCallReply::NoReply`).
+- `resource_owner()`: lend this service's owner capability to
+  `Resource::new_owned`.
 
-A useful rule: choose the home that matches how your code suspends. Code that
-suspends with `.await` belongs in async. Code that suspends by blocking a
-thread belongs in a thread. Code that suspends on messages and replies belongs
-in a fiber.
+Keep synchronous `TypedGenServer` turns short; offload multi-millisecond CPU or
+blocking I/O work to a `Thread` actor, an async task replying via `ReplyTo`, or
+a dirty-scheduled `#[bif(typed, schedule = "dirty_cpu")]` helper.
+
+## Preserving caller identity when entering BEAM
+
+All three `ProcessSpec` homes (`Async`, `Thread`, and `Fiber`) can execute an
+exported BEAM function directly under their own `Pid`, mailbox, and process
+dictionary via `ctx.apply` / `ctx.apply_caught` (or `fiber.apply` /
+`fiber.apply_caught`) and generated `#[import(process)]` wrappers: `func(&mut ctx).await`
+in `Async`, `func_blocking(&mut ctx)` in `Thread`, and `func_fiber(fiber)` in
+`Fiber`. Plain `#[import]` and `Node::eval` instead spawn an isolated
+short-lived caller with an explicit timeout. See
+[Call BEAM code from Rust](calling-beam-from-rust.md).
 
 ## What to read next
 
-- [Choose where native Rust runs](../reference/rust-sdk/process-homes.md): the
-  complete contract for each home.
-- [Environment and suspension](env-and-suspend.md) for what counts as a yield
-  point in each home.
-- [Scheduling and fairness](../concepts/scheduling.md) for why there are three
-  homes at all, and why native code must declare its cost.
-- [Performance and scheduling](performance.md) for the cost of each home under
-  load.
-- [Embedding DREAM](embedding.md) for choosing which Tokio runtime async
-  processes run on.
+- [`03-rust-process-homes`](../../examples/03-rust-process-homes/): end-to-end
+  ingestion pipeline across `Async`, `Thread` (`thread_ceiling(1)`), and
+  `Fiber` (`trap_exit`).
+- [Process homes contract](../reference/rust-sdk/process-homes.md): complete
+  method signatures, waiting rules, and `Node::with_process` details.
+- [Scheduling and fairness](../concepts/scheduling.md) and
+  [Performance and scheduling](performance.md): reduction budgets, adaptive BIF
+  accounting, and home costs under load.
