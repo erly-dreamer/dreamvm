@@ -610,13 +610,18 @@ fn cbif_halt_vm_1<'call>(
     let Some(status) = status.raw().as_small().and_then(|s| i32::try_from(s).ok()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
-        return error_atom(env, "notsup");
-    };
-    let inner = Arc::clone(&host.node.core().inner);
+    let halt_fn: Box<dyn FnOnce() + Send> =
+        if let Some(cb) = dreamvm_resources::vm_settings::current_halt_callback() {
+            Box::new(move || cb(status))
+        } else if let Some(host) = NativeChildHost::for_vm(env.atoms) {
+            let inner = Arc::clone(&host.node.core().inner);
+            Box::new(move || inner.halt(status))
+        } else {
+            return error_atom(env, "notsup");
+        };
     if std::thread::Builder::new()
         .name("dream-halt".to_owned())
-        .spawn(move || inner.halt(status))
+        .spawn(halt_fn)
         .is_err()
     {
         return error_atom(env, "system_limit");

@@ -1611,6 +1611,13 @@ impl CoreNodeInner {
             let mut mismatches = Vec::new();
             for decl in declarations {
                 if dreamvm_bif_stdlib::is_canonical_bif(decl.module, decl.function, decl.arity)
+                    || usize::try_from(decl.arity).is_ok_and(|arity| {
+                        dreamvm_core_exec::beam_ops::is_standalone_erlang_export(
+                            decl.module,
+                            decl.function,
+                            arity,
+                        )
+                    })
                     || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
                         .into_iter()
                         .any(|r| {
@@ -1642,6 +1649,13 @@ impl CoreNodeInner {
                 }
 
                 let mut available_arities: Vec<u32> = Vec::new();
+                if dreamvm_core_exec::beam_ops::is_standalone_erlang_export(
+                    decl.module,
+                    decl.function,
+                    0,
+                ) {
+                    available_arities.push(0);
+                }
                 for reg in
                     dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
                 {
@@ -1744,7 +1758,12 @@ impl CoreNodeInner {
     /// Whether `module:function/arity` is a BIF or exported by loaded code.
     #[cfg(feature = "beam-core")]
     pub(crate) fn exported(&self, module: &str, function: &str, arity: usize) -> bool {
-        if Self::is_builtin_bif(module, function, arity) {
+        // `erlang:is_alive/0` is Erlang code in OTP (`erlang:is_builtin/3` is
+        // `false`), and `dreamvm-core-exec` also evaluates it natively when an
+        // SDK VM runs without `erlang.beam` loaded.
+        if Self::is_builtin_bif(module, function, arity)
+            || dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, arity)
+        {
             return true;
         }
         if let CorePoolBackend::Beam(pool) = &self.backend
@@ -8887,6 +8906,15 @@ impl CoreVm {
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
         });
+        #[cfg(feature = "beam-core")]
+        if let Some(ref sub) = inner.subsystems {
+            let weak_inner = Arc::downgrade(&inner);
+            sub.vm_context.set_halt_callback(Arc::new(move |status| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.halt(status);
+                }
+            }));
+        }
         Ok(Self {
             node: CoreNode { inner },
             drain_timeout: config.drain_timeout,

@@ -686,6 +686,7 @@ fn required_surface_for_erlang_mfa(function: &str, arity: u8) -> SandboxSurface 
 
         // Ring 3: Virtual node identity, console display, host TZ conversion.
         ("node", 0 | 1)
+        | ("is_alive", 0)
         | ("nodes", 0..=2)
         | ("display" | "display_string", 1)
         | ("display_string", 2)

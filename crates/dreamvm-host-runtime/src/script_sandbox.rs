@@ -1233,6 +1233,11 @@ impl ScriptSandbox {
         }
 
         dreamvm_bif_stdlib::is_canonical_bif(module, function, u32::from(arity))
+            || dreamvm_core_exec::beam_ops::is_standalone_erlang_export(
+                module,
+                function,
+                usize::from(arity),
+            )
     }
 }
 

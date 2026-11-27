@@ -147,6 +147,9 @@ impl VmSettings {
     }
 }
 
+/// Per-VM shutdown callback invoked by `'__dreamvm_host':halt_vm/1`.
+pub type VmHaltCallback = Arc<dyn Fn(i32) + Send + Sync>;
+
 /// The state one VM instance owns for the BIF and host code running on its
 /// behalf: scalar settings, services such as the logging bridge, OS-monitor
 /// state, socket-wire accounting, and the `os:*` environment table.
@@ -161,6 +164,7 @@ pub struct VmContext {
     io_accounting: Arc<crate::io_accounting::IoAccounting>,
     env: Arc<crate::env_store::EnvStore>,
     owners: Arc<crate::core_resource::CoreResourceOwnerRegistry>,
+    halt_callback: OnceLock<VmHaltCallback>,
 }
 
 impl std::fmt::Debug for VmContext {
@@ -193,7 +197,13 @@ impl VmContext {
             io_accounting: Arc::new(crate::io_accounting::IoAccounting::default()),
             env,
             owners,
+            halt_callback: OnceLock::new(),
         })
+    }
+
+    /// Register the host callback invoked when BEAM code halts this VM.
+    pub fn set_halt_callback(&self, cb: VmHaltCallback) {
+        let _ = self.halt_callback.set(cb);
     }
 
     /// The VM's resource owner registry.
@@ -344,6 +354,17 @@ pub fn current_services() -> Option<Arc<VmServices>> {
         slot.borrow()
             .as_ref()
             .map(|current| Arc::clone(&current.services))
+    })
+}
+
+/// Return the halt callback installed for the current VM, if any.
+#[doc(hidden)]
+#[must_use]
+pub fn current_halt_callback() -> Option<VmHaltCallback> {
+    CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|current| current.halt_callback.get().cloned())
     })
 }
 

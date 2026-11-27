@@ -10736,6 +10736,14 @@ fn is_preloaded_module_name(name: &str) -> bool {
     dreamvm_core_code::OTP_PRELOADED_MODULES.contains(&name)
 }
 
+/// Whether `module:function/arity` is an `erlang` export that the runtime
+/// evaluates natively when `erlang.beam` is not loaded (such as standalone
+/// SDK VMs), while `erlang:is_builtin/3` remains `false` (OTP `erlang.erl`).
+#[must_use]
+pub fn is_standalone_erlang_export(module: &str, function: &str, arity: usize) -> bool {
+    module == "erlang" && function == "is_alive" && arity == 0
+}
+
 /// Whether `m:f/arity` is a BIF rather than a function with Erlang code.
 pub(crate) fn is_bif_export(atoms: &AtomTable, m: u32, f: u32, arity: u8) -> bool {
     let (Some(m_str), Some(f_str)) = (atoms.resolve(m), atoms.resolve(f)) else {
@@ -10955,6 +10963,7 @@ fn eval_function_exported(
     }
     let yes = CoreBifRegistry::resolve_by_names(&m_str, &f_str, ar).is_some()
         || (m_str == "erlang" && is_erlang_runtime_builtin_export(&f_str, ar))
+        || is_standalone_erlang_export(&m_str, &f_str, usize::from(ar))
         || (m_atom == env.module.name_atom && env.module.find_export(f_atom, ar).is_some())
         || env
             .code_server
@@ -11212,6 +11221,7 @@ fn eval_get_module_info(
                 ("memory", 0),
                 ("memory", 1),
                 ("self", 0),
+                ("is_alive", 0),
             ] {
                 let pair = (atoms.intern(fn_name), u32::from(ar));
                 if !v.contains(&pair) {

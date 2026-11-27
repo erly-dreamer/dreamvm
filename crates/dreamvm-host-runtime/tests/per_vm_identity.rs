@@ -157,3 +157,77 @@ async fn each_vm_reports_its_own_node_name_and_liveness() {
         ShutdownOutcome::Drained
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_vm_agrees_on_is_alive_export_and_callability() {
+    use dreamvm_host_runtime::dev::OwnedTerm;
+
+    let plain = Vm::start(VmConfig::new()).await.expect("plain VM starts");
+    assert_eq!(
+        identity(&plain).await,
+        (Atom::from_utf8(b"nonode@nohost").expect("atom"), false)
+    );
+
+    let mfa_args = vec![
+        OwnedTerm::encode(&Atom::from_utf8(b"erlang").expect("erlang atom")).unwrap(),
+        OwnedTerm::encode(&Atom::from_utf8(b"is_alive").expect("is_alive atom")).unwrap(),
+        OwnedTerm::encode(&0i64).unwrap(),
+    ];
+    let exported: bool = plain
+        .node()
+        .eval("erlang", "function_exported", mfa_args.clone(), TIMEOUT)
+        .await
+        .expect("function_exported(erlang, is_alive, 0)");
+    let builtin: bool = plain
+        .node()
+        .eval("erlang", "is_builtin", mfa_args, TIMEOUT)
+        .await
+        .expect("is_builtin(erlang, is_alive, 0)");
+    assert!(
+        exported,
+        "standalone SDK VM must report erlang:is_alive/0 exported"
+    );
+    assert!(
+        !builtin,
+        "erlang:is_builtin(erlang, is_alive, 0) must remain false"
+    );
+
+    plain
+        .node()
+        .load_beam_bytes(include_bytes!("../fixtures/sdk_is_alive_probe.beam"))
+        .expect("load committed sdk_is_alive_probe fixture");
+    let beam_probe: (bool, bool, bool) = plain
+        .node()
+        .eval("sdk_is_alive_probe", "run", Vec::<i64>::new(), TIMEOUT)
+        .await
+        .expect("run loaded BEAM probe");
+    assert_eq!(beam_probe, (false, true, false));
+
+    let mut vnode_sandbox = dreamvm_host_runtime::script_sandbox::ScriptSandboxBuilder::new()
+        .with_surface(dreamvm_host_runtime::script_sandbox::SandboxSurface::VirtualNode)
+        .build()
+        .expect("VirtualNode sandbox");
+    let sb_alive: bool = vnode_sandbox
+        .eval_call("erlang", "is_alive", (), 10_000)
+        .expect("Ring 3+ ScriptSandbox::eval_call(erlang, is_alive, 0)");
+    assert!(!sb_alive);
+
+    plain
+        .node()
+        .verify_beam_module_exports_for(&[dreamvm_nif::BeamModuleImportDeclaration {
+            module: "erlang",
+            function: "is_alive",
+            arity: 0,
+        }])
+        .expect("standalone Node::verify_beam_module_exports_for(erlang:is_alive/0)");
+
+    let mut standalone_core = dreamvm_host_runtime::core_vm::CoreVm::new();
+    standalone_core
+        .verify_beam_module_exports([("erlang", "is_alive", 0)])
+        .expect("standalone CoreVm::verify_beam_module_exports(erlang:is_alive/0)");
+
+    assert_eq!(
+        plain.stop().await.expect("plain VM stops"),
+        ShutdownOutcome::Drained
+    );
+}

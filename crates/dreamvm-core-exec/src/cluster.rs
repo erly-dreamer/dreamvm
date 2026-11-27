@@ -3086,7 +3086,10 @@ pub fn try_eval_kernel_bif<'code>(
         // erts_internal:dynamic_node_name()`, which a loaded erlang.beam runs. A VM
         // without OTP's code runs no `net_kernel` to set the dynamic-name switch,
         // so only its node name decides.
-        ("is_alive", 0) if !crate::trace_ops::erlang_beam_exports(env, "is_alive", 0) => {
+        (f, ar)
+            if crate::beam_ops::is_standalone_erlang_export("erlang", f, usize::from(ar))
+                && !crate::trace_ops::erlang_beam_exports(env, f, ar) =>
+        {
             let node = kctx.dir.local_node_atom();
             let unnamed = node == 0 || env.atoms.is_some_and(|a| a.intern("nonode@nohost") == node);
             Some(Ok(bool_word(!unnamed)))

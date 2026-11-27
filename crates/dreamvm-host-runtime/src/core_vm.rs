@@ -1563,6 +1563,9 @@ impl CoreVm {
         let mut mismatches = Vec::new();
         for (module, function, arity) in declarations {
             if dreamvm_bif_stdlib::is_canonical_bif(module, function, arity)
+                || usize::try_from(arity).is_ok_and(|ar| {
+                    dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, ar)
+                })
                 || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
                     .into_iter()
                     .any(|r| {
@@ -1591,6 +1594,9 @@ impl CoreVm {
             }
 
             let mut available_arities: Vec<u32> = Vec::new();
+            if dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, 0) {
+                available_arities.push(0);
+            }
             for reg in dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {
                 if reg.is_public && reg.module == module && reg.function == function {
                     available_arities.push(reg.arity);
@@ -5152,6 +5158,48 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             mt_t0.elapsed() < std::time::Duration::from_millis(500),
             "Multi distant timer should fail without sleeping via shard timer_wheel hint"
         );
+    }
+
+    #[test]
+    fn standalone_erlang_is_alive_is_accepted_by_export_verifier_and_virtual_node_sandbox() {
+        use crate::script_sandbox::{SandboxSurface, ScriptEvalError, ScriptSandboxBuilder};
+
+        let mut vm = CoreVm::new();
+        assert!(
+            vm.verify_beam_module_exports([("erlang", "is_alive", 0)])
+                .is_ok(),
+            "standalone CoreVm::verify_beam_module_exports must accept erlang:is_alive/0"
+        );
+        let bad_arity = vm
+            .verify_beam_module_exports([("erlang", "is_alive", 1)])
+            .expect_err("erlang:is_alive/1 must fail export verification");
+        assert_eq!(
+            bad_arity.mismatches,
+            vec![CoreBeamExportMismatch::ArityMismatch {
+                module: "erlang".to_owned(),
+                function: "is_alive".to_owned(),
+                expected_arity: 1,
+                available_arities: vec![0],
+            }]
+        );
+
+        let mut pure_sb = ScriptSandboxBuilder::new().build().expect("PureScript");
+        assert!(
+            matches!(
+                pure_sb.eval_call::<_, bool>("erlang", "is_alive", (), 10_000),
+                Err(ScriptEvalError::Undef { .. })
+            ),
+            "PureScript (Ring 0) must still gate erlang:is_alive/0"
+        );
+
+        let mut vnode_sb = ScriptSandboxBuilder::new()
+            .with_surface(SandboxSurface::VirtualNode)
+            .build()
+            .expect("VirtualNode sandbox");
+        let alive: bool = vnode_sb
+            .eval_call("erlang", "is_alive", (), 10_000)
+            .expect("Ring 3+ ScriptSandbox top-level erlang:is_alive/0 must succeed");
+        assert!(!alive);
     }
 }
 
