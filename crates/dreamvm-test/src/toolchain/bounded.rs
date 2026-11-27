@@ -4,7 +4,7 @@
 //!
 //! A process that leaves the group (`setsid`, a daemon's double fork) is not
 //! killed with it and can keep the child's output pipes open. The drains get
-//! [`DRAIN_GRACE`] after the group is killed; a pipe still open then is left to
+//! `DRAIN_GRACE` after the group is killed; a pipe still open then is left to
 //! its drain thread, and the run keeps what it had read and says so on stderr.
 
 use std::io::Read;
@@ -62,7 +62,7 @@ pub struct Run {
     /// (`MAX_DRAIN_BYTES`) cap bounds the captured raw byte stream before
     /// that conversion. On [`BoundedChild::wait`] and [`run_bounded`], a
     /// trailing diagnostic line is appended if either stream exceeded the
-    /// 16 MiB cap or remained open past [`DRAIN_GRACE`] (whereas
+    /// 16 MiB cap or remained open past `DRAIN_GRACE` (whereas
     /// [`output_bounded`] panics).
     pub stderr: String,
     /// Whether the wall-clock bound killed the child.
@@ -461,7 +461,7 @@ fn output_from_raw(raw: RawRun, wall: Duration, max_bytes: usize) -> std::proces
 ///
 /// Panics when the child outlives `wall` (after killing the whole group), when
 /// either stream exceeds the 16 MiB capture cap, when a pipe remains held open
-/// past [`DRAIN_GRACE`] by a process outside the group, or when the child
+/// past `DRAIN_GRACE` by a process outside the group, or when the child
 /// cannot be spawned or reaped.
 pub fn output_bounded(cmd: &mut Command, wall: Duration) -> std::process::Output {
     let raw = spawn_bounded(cmd).wait_raw(wall);
