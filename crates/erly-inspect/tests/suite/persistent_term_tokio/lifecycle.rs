@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use dreamvm_test_support::otp_harness::mock::{atom_term, mock_rpc};
+use dreamvm_test_support::otp_harness::mock::{atom_term, mock_rpc, proper_list};
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info};
 use erly_dist::DistMessage;
 use erly_etf::Term;
@@ -67,7 +67,10 @@ async fn sequential_calls_share_one_driver_and_preserve_order() {
 #[tokio::test]
 async fn decode_error_leaves_connection_usable() {
     let expected = atom_term("fallback");
-    let (live, sent) = build_live(vec![atom_term("not_a_list"), expected.clone()]);
+    let (live, sent) = build_live(vec![
+        atom_term("not_a_list"),
+        proper_list(vec![expected.clone()]), // get/2 framed by lists:zipwith
+    ]);
 
     let first = live.get_all().await;
     assert!(matches!(

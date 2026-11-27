@@ -2,11 +2,13 @@
 //!
 //! Entry points:
 //! - [`parse_get_all_reply`]: decodes `get/0` list of `{Key, Value}` 2-tuples.
-//! - [`parse_get_reply`]: decodes `get/1` reply; maps the `badarg` EXIT shape
-//!   to `Ok(None)` and other badrpc envelopes to `Err(BadRpc)`.
-//! - [`parse_get_default_reply`]: decodes `get/2` reply; returns non-badrpc
-//!   terms as data (cannot distinguish present-with-value-equal-to-default
-//!   from absent, and lifts any `{badrpc, _}` reply to `Err(BadRpc)`).
+//! - [`parse_get_reply`]: decodes the `get/1` value probe; maps the
+//!   `badarg` EXIT shape to `Ok(None)` and other badrpc envelopes to
+//!   `Err(BadRpc)`.
+//! - [`parse_get_default_reply`]: decodes the `get/2` value probe; returns
+//!   the framed term as data (cannot distinguish
+//!   present-with-value-equal-to-default from absent, and lifts any
+//!   `{badrpc, _}` reply to `Err(BadRpc)`).
 //! - [`parse_info_reply`]: decodes `info/0` map reply into [`PersistentTermInfo`].
 //! - [`parse_put_reply`]: decodes `put/2` reply; expects the atom `ok`.
 //! - [`parse_put_new_reply`]: decodes `put_new/2` reply; expects `ok` and
@@ -14,17 +16,18 @@
 //! - [`parse_erase_reply`]: decodes `erase/1` reply; maps `true`/`false` to a
 //!   `bool`.
 //!
-//! ## `get/1` and the badarg EXIT shape
+//! ## The `get/1` and `get/2` list frame
 //!
-//! `persistent_term:get/1` raises `error:badarg` when the key is absent.
-//! When called via `rpc:call/4`, this surfaces as the reply term
-//! `{badrpc, {'EXIT', {badarg, _Stacktrace}}}`. The decoder recognises this
-//! exact shape and maps it to `Ok(None)`. Other `{badrpc, _}` envelopes
-//! (nodedown, undef, ...) surface as `Err(PersistentTermError::BadRpc)`.
-//!
-//! This is the same semantic as `supervisor:get_childspec/2`'s
-//! `{error, not_found}` -> `Ok(None)` mapping, but implemented via the
-//! BIF-raises-badarg path instead of an explicit ok/error protocol.
+//! The value probes are framed peer-side: `get/1` calls
+//! `lists:map(fun persistent_term:get/1, [Key])` and `get/2` calls
+//! `lists:zipwith(fun persistent_term:get/2, [Key], [Default])`. On
+//! success the peer therefore returns a 1-element list `[Value]`, and
+//! every stored or default term, including one shaped like `rpc:call`'s
+//! own `{badrpc, _}` envelope, arrives inside that frame. The
+//! exceptions (absent key in `get/1`, RPC-layer failures) are raised
+//! outside the fun and come back as bare `{badrpc, _}` envelopes, so the
+//! frame separates data from the transport's error domain: no stored
+//! value is misclassified.
 
 use crate::deps::erly_rpc::take_badrpc_reason;
 use erly_etf::{Sign, Term};
@@ -38,13 +41,21 @@ use crate::persistent_term::types::PersistentTermInfo;
 
 /// Parse the reply from `persistent_term:get/0`.
 ///
-/// OTP returns a list of `{Key, Value}` 2-tuples, one per stored persistent
-/// term (`persistent_term.erl` lines 173-176). Both Key and Value are
-/// arbitrary `term()` and are returned opaque.
+/// OTP returns a proper list of `{Key, Value}` 2-tuples, one per stored
+/// persistent term (`persistent_term.erl` lines 173-176; the endpoint
+/// builds it by prepending each pair onto an initial `[]`, see
+/// `erl_bif_persistent.c` `get/0`). Both Key and Value are arbitrary
+/// `term()` and are returned opaque.
 ///
-/// Returns `Ok(vec![])` for an empty dictionary. Returns
-/// `Err(PersistentTermError::UnexpectedReply)` when the reply is not a list.
-/// Returns `Err(PersistentTermError::UnexpectedReply)` when any entry is not
+/// The list is walked segment by segment (see the private
+/// `collect_proper_list_elements` helper). Returns `Ok(vec![])` for an
+/// empty dictionary. Returns
+/// `Err(PersistentTermError::UnexpectedReply)` when the reply is not a
+/// proper list (including a list whose terminal tail is improper, in any
+/// segment position: the endpoint never produces one, and accepting it
+/// would publish a partial inventory as complete; the offending tail is
+/// what the error carries). Returns
+/// `Err(PersistentTermError::UnexpectedReply)` when any entry is not
 /// a 2-tuple.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/0` spec,
@@ -59,16 +70,7 @@ pub fn parse_get_all_reply(
             reason: Box::new(reason),
         });
     }
-    let elements = match &mut term {
-        Term::Nil => return Ok(vec![]),
-        Term::List { elements, .. } => std::mem::take(elements),
-        _ => {
-            return Err(PersistentTermError::UnexpectedReply {
-                call,
-                term: Box::new(term),
-            });
-        }
-    };
+    let elements = collect_proper_list_elements(&mut term, call)?;
 
     elements
         .into_iter()
@@ -98,22 +100,28 @@ fn decode_kv_tuple(
 // get/1
 // ---------------------------------------------------------------------------
 
-/// Parse the reply from `persistent_term:get/1`.
+/// Parse the reply from the `persistent_term:get/1` value probe.
 ///
-/// When the key is present, OTP returns the value term directly.
-/// When the key is absent, the BIF raises `error:badarg`, which `rpc:call/4`
-/// delivers as `{badrpc, {'EXIT', {badarg, _Stacktrace}}}`.
+/// The probe is framed peer-side as `lists:map(fun persistent_term:get/1,
+/// [Key])`, so a present key returns the 1-element list `[Value]` and
+/// every stored term arrives inside the frame. An absent key raises
+/// `error:badarg` inside the map fun; `rpc:call/4` delivers that as
+/// `{badrpc, {'EXIT', {badarg, _Stacktrace}}}` outside the frame.
 ///
 /// This decoder maps:
-/// - `{badrpc, {'EXIT', {badarg, _}}}` -> `Ok(None)` (key absent).
+/// - `{badrpc, {'EXIT', {badarg, Stacktrace}}}` with a proper-list
+///   stacktrace -> `Ok(None)` (key absent).
 /// - Any other `{badrpc, _}` shape -> `Err(BadRpc)` (remote crash or nodedown).
-/// - Any other term -> `Ok(Some(term))` (key present, value returned).
+/// - A proper 1-element list `[V]` -> `Ok(Some(V))` (key present; the
+///   frame carries the value, however it is shaped; a segmented
+///   construction like `[V | []]` is walked the same way).
+/// - Any other term -> `Err(UnexpectedReply)` (outside the endpoint
+///   contract: `lists:map` over a 1-element list always yields exactly
+///   one element).
 ///
-/// Note: because `get/1` returns the value directly (not wrapped in `{ok, V}`),
-/// there is no structural guard against treating an atom value like `badrpc`
-/// as a badrpc signal. The decoder matches the full 3-level nested tuple
-/// structure (`{badrpc, {'EXIT', {badarg, _}}}`), so only a value with that
-/// exact nested shape would be misclassified.
+/// Because values travel inside the frame, a stored `{badrpc, _}` tuple
+/// is data, not an RPC failure: the frame is the discriminator, and no
+/// stored value is misclassified.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/1` spec,
 /// lines 192-196.
@@ -121,6 +129,8 @@ pub fn parse_get_reply(
     mut term: Term,
     call: &'static str,
 ) -> Result<Option<Term>, PersistentTermError> {
+    // Absence is raised outside the frame, so this shape can only be the
+    // missing-key exit; every other badrpc is a transport failure.
     if is_badarg_exit(&term) {
         return Ok(None);
     }
@@ -130,18 +140,28 @@ pub fn parse_get_reply(
             reason: Box::new(reason),
         });
     }
-    Ok(Some(term))
+    let framed = singleton_list_element(&mut term, call)?;
+    Ok(Some(framed))
 }
 
-/// Return true iff `term` matches `{badrpc, {'EXIT', {badarg, _}}}`.
+/// Return true iff `term` matches
+/// `{badrpc, {'EXIT', {badarg, Stacktrace}}}` with a proper-list
+/// stacktrace.
 ///
-/// The OTP `rpc:call/4` implementation wraps a remote `error:badarg` as:
-///   `{badrpc, {'EXIT', {badarg, Stacktrace}}}`
+/// The OTP `rpc:call/4` implementation wraps a remote `error:badarg` as
+/// `{badrpc, {'EXIT', {badarg, Stacktrace}}}`: `rpc.erl`
+/// `execute_call/3` pairs the error class with `erpc:trim_stack/4`'s
+/// trimmed frame list, which is always a (possibly empty) proper list.
+/// `persistent_term:get/1` raises `error:badarg` for a missing key, and
+/// under the `lists:map` probe framing this shape is only produced by
+/// that exception; stored values travel inside the frame instead.
 ///
-/// We match strictly: the outer tuple must be a 2-tuple whose first element
-/// is the atom `badrpc`; the inner must be a 2-tuple beginning with the atom
-/// `'EXIT'`; the exit reason must be a 2-tuple (or larger) beginning with
-/// `badarg`. Any deviation from this shape is treated as a legitimate value.
+/// We match strictly: the outer tuple must be a 2-tuple whose first
+/// element is the atom `badrpc`; the inner must be a 2-tuple beginning
+/// with the atom `'EXIT'`; the exit reason must be exactly a 2-tuple
+/// whose first element is `badarg` and whose second field is a proper
+/// list (the frames stay opaque). Any deviation from this shape is
+/// treated as data or a different RPC-layer failure, not absence.
 fn is_badarg_exit(term: &Term) -> bool {
     let Term::Tuple(outer) = term else {
         return false;
@@ -167,41 +187,134 @@ fn is_badarg_exit(term: &Term) -> bool {
     if exit_tag.as_str() != "EXIT" {
         return false;
     }
-    // The reason is {badarg, Stacktrace} -- a 2-tuple starting with `badarg`.
+    // The reason is {badarg, Stacktrace}: exactly a 2-tuple starting
+    // with `badarg`, and the stacktrace field must be a proper list
+    // (`erpc:trim_stack/4` builds it as one).
     match &exit_pair[1] {
-        Term::Tuple(reason) if !reason.is_empty() => {
+        Term::Tuple(reason) if reason.len() == 2 => {
             matches!(&reason[0], Term::Atom(a) if a.as_str() == "badarg")
+                && is_proper_list(&reason[1])
         }
         _ => false,
     }
+}
+
+/// Walk a reply that must be a proper list and return its elements.
+///
+/// The walk is iterative and moves each `Term::List` segment's element
+/// buffer into the result: the first non-empty segment is taken
+/// directly (the flat single-segment replies the wire produces keep
+/// their original buffer, no reallocation), later segments append.
+/// Rust callers can construct proper lists as chained `Term::List`
+/// segments ([kv1 | [kv2]]; ETF wire decoding flattens `LIST_EXT`
+/// chains), and every segment is collected. Any terminal tail other
+/// than `Nil`, in any segment position, surfaces as
+/// `UnexpectedReply` carrying the offending tail; on success `term` is
+/// left holding placeholder shells.
+fn collect_proper_list_elements(
+    term: &mut Term,
+    call: &'static str,
+) -> Result<Vec<Term>, PersistentTermError> {
+    let mut elements: Vec<Term> = Vec::new();
+    let mut rest = term;
+    loop {
+        match rest {
+            Term::Nil => break,
+            Term::List {
+                elements: segment,
+                tail,
+            } => {
+                if elements.is_empty() {
+                    elements = std::mem::take(segment);
+                } else {
+                    elements.append(&mut std::mem::take(segment));
+                }
+                rest = tail;
+            }
+            other => {
+                let offending = std::mem::replace(other, Term::Nil);
+                return Err(PersistentTermError::UnexpectedReply {
+                    call,
+                    term: Box::new(offending),
+                });
+            }
+        }
+    }
+    Ok(elements)
+}
+
+/// Return true iff the term is a proper list (any terminal tail other
+/// than `Nil` makes it improper).
+///
+/// The walk is iterative: Rust callers can construct `Term` inputs
+/// with deeply chained `Term::List` segments (ETF wire decoding
+/// flattens `LIST_EXT` chains), and a recursive walk would overflow the
+/// call stack on a long chain in debug builds.
+fn is_proper_list(term: &Term) -> bool {
+    let mut rest = term;
+    loop {
+        match rest {
+            Term::Nil => return true,
+            Term::List { tail, .. } => rest = tail,
+            _ => return false,
+        }
+    }
+}
+
+/// Walk a reply that must be a proper 1-element list and return its
+/// element.
+///
+/// The list is walked segment by segment (see the private
+/// `collect_proper_list_elements` helper). An element count other than one
+/// surfaces as `UnexpectedReply` carrying the collected elements
+/// rebuilt as a list. On success the frame segments are consumed and
+/// `term` is left holding placeholder shells.
+fn singleton_list_element(
+    term: &mut Term,
+    call: &'static str,
+) -> Result<Term, PersistentTermError> {
+    let mut elements = collect_proper_list_elements(term, call)?;
+    if elements.len() != 1 {
+        return Err(PersistentTermError::UnexpectedReply {
+            call,
+            term: Box::new(Term::List {
+                elements,
+                tail: Box::new(Term::Nil),
+            }),
+        });
+    }
+    // Exactly one element: the len == 1 guard above.
+    Ok(elements.pop().unwrap())
 }
 
 // ---------------------------------------------------------------------------
 // get/2
 // ---------------------------------------------------------------------------
 
-/// Parse the reply from `persistent_term:get/2`.
+/// Parse the reply from the `persistent_term:get/2` value probe.
 ///
-/// OTP returns the value if the key is present, or the Default term if the
-/// key is absent (`persistent_term.erl` lines 211-216). The BIF never raises
-/// `badarg`, so there is no wire-level distinction between "present" and
-/// "absent": the returned term is the caller's chosen default in the absent
-/// case and the stored value in the present case.
+/// The probe is framed peer-side as `lists:zipwith(fun
+/// persistent_term:get/2, [Key], [Default])`: the peer returns the
+/// 1-element list `[Value]` for a present key and `[Default]` for an
+/// absent one (`persistent_term.erl` lines 211-216). `get/2` never
+/// raises `badarg`, so there is no wire-level distinction between
+/// "present" and "absent": the framed term is the caller's chosen
+/// default in the absent case and the stored value in the present case.
 ///
-/// The decoder returns the term unconditionally, except when the reply is
-/// a `{badrpc, Reason}` envelope (the remote node went down mid-call, or
-/// another RPC-layer failure occurred). Surfacing that envelope as
-/// `Err(PersistentTermError::BadRpc)` prevents the error tuple from being
-/// returned as if it were the stored value or default.
+/// The decoder returns the framed term, except when the reply is a
+/// bare `{badrpc, Reason}` envelope (the remote node went down
+/// mid-call, or another RPC-layer failure occurred): under the probe
+/// framing a stored or default `{badrpc, _}` value arrives inside the
+/// frame and is returned as data, so a bare envelope can only be a
+/// transport failure. Surfacing it as `Err(PersistentTermError::BadRpc)`
+/// prevents the error tuple from being returned as if it were the
+/// stored value or default.
 ///
-/// Unlike [`parse_get_reply`], which gates a narrower `is_badarg_exit`
-/// check before the broad `is_badrpc`, this decoder uses `is_badrpc`
-/// directly: `get/2` never raises `badarg`, so there is no EXIT envelope
-/// to distinguish. A user-stored value whose shape is exactly `{badrpc, _}`
-/// (a 2-tuple whose first element is the atom `badrpc`) would be
-/// misclassified as an RPC error. Callers storing arbitrary user data
-/// should be aware that the badrpc envelope is structurally
-/// indistinguishable from a stored value of the same shape.
+/// Any reply that is neither a badrpc envelope nor a proper 1-element
+/// list (a segmented construction like `[V | []]` is walked the same
+/// way) is outside the endpoint contract (`lists:zipwith` over
+/// 1-element lists always yields exactly one element) and surfaces as
+/// `Err(PersistentTermError::UnexpectedReply)`.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
 /// lines 211-216.
@@ -215,7 +328,8 @@ pub fn parse_get_default_reply(
             reason: Box::new(reason),
         });
     }
-    Ok(term)
+    let framed = singleton_list_element(&mut term, call)?;
+    Ok(framed)
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +347,12 @@ pub fn parse_get_default_reply(
 /// fields; rejecting them would be brittle). Missing required keys surface
 /// as `MissingInfoKey`; values present but of a shape the decoder cannot
 /// narrow to `u64` (e.g. a `BigInt`, a negative integer) surface as
-/// `UnexpectedReply` carrying the offending value.
+/// `UnexpectedReply` carrying the offending value. A repeated `count` or
+/// `memory` field also surfaces as `UnexpectedReply`: the endpoint
+/// constructs exactly one of each (`erl_bif_persistent.c` info/0), and the
+/// owned `Term::Map` representation is a plain pair vector that can carry
+/// duplicates a wire decoder would have rejected; silently keeping the
+/// last occurrence would fabricate an inventory.
 ///
 /// Reference: `erts/preloaded/src/persistent_term.erl::info/0` spec,
 /// lines 229-234.
@@ -266,8 +385,20 @@ pub fn parse_info_reply(
             continue;
         };
         match key_atom.as_str() {
-            "count" => count = Some(extract_nonneg_int(value, call)?),
-            "memory" => memory = Some(extract_nonneg_int(value, call)?),
+            "count" if count.is_none() => count = Some(extract_nonneg_int(value, call)?),
+            "count" => {
+                return Err(PersistentTermError::UnexpectedReply {
+                    call,
+                    term: Box::new(value),
+                });
+            }
+            "memory" if memory.is_none() => memory = Some(extract_nonneg_int(value, call)?),
+            "memory" => {
+                return Err(PersistentTermError::UnexpectedReply {
+                    call,
+                    term: Box::new(value),
+                });
+            }
             _ => {} // unknown future key; tolerated
         }
     }

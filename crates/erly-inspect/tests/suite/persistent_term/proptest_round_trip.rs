@@ -57,6 +57,16 @@ fn build_kv_tuple(key: &Term, value: &Term) -> Term {
 }
 
 /// Build a proper-list Term of `{K, V}` 2-tuples for `get/0`.
+/// Wrap a value in the 1-element proper list frame the peer-side
+/// `lists:map` / `lists:zipwith` probes build around a successful read.
+fn proper_list(elems: Vec<Term>) -> Term {
+    Term::List {
+        elements: elems,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+/// Build the `get/0` reply: a proper list of `{K, V}` 2-tuples.
 fn build_get_all_term(pairs: &[(Term, Term)]) -> Term {
     if pairs.is_empty() {
         return Term::Nil;
@@ -132,27 +142,26 @@ proptest! {
         prop_assert_eq!(decoded, pairs);
     }
 
-    /// `get/1` round-trip (present path): any leaf Term value -> passed through
-    /// directly -> `parse_get_reply` -> Some(term).
-    ///
-    /// Note: the decoder is careful not to confuse a value term that structurally
-    /// resembles `{badrpc, {'EXIT', {badarg, _}}}` with the absent-key sentinel.
-    /// Using leaf terms avoids that shape, but the test confirms the happy path.
+    /// `get/1` round-trip (present path): any leaf Term value is wrapped in
+    /// the 1-element list frame the peer-side `lists:map` probe builds ->
+    /// `parse_get_reply` -> Some(term). The frame is the discriminator, so
+    /// even a value shaped like the badrpc envelope round-trips as data.
     #[test]
     fn roundtrip_get_present(value in arb_leaf_term()) {
-        let term = value.clone();
+        let term = proper_list(vec![value.clone()]);
         let decoded = parse_get_reply(term, GET)
             .unwrap_or_else(|e| panic!("decode failed for value {:?}: {e}", value));
         prop_assert_eq!(decoded, Some(value));
     }
 
-    /// `get/2` (get_default) round-trip: any leaf Term is returned as-is.
-    /// (Generated terms never include the `{badrpc, _}` envelope, so the
-    /// decoder's typed-error path doesn't fire here; the unit test
+    /// `get/2` (get_default) round-trip: any leaf Term wrapped in the
+    /// `lists:zipwith` frame is returned as-is. (The decoder's typed-error
+    /// path fires only for a bare badrpc envelope, which never appears
+    /// inside the frame; the unit test
     /// `get_default_badrpc_surfaces_typed_error` covers that branch.)
     #[test]
     fn roundtrip_get_default(value in arb_leaf_term()) {
-        let term = value.clone();
+        let term = proper_list(vec![value.clone()]);
         let decoded = parse_get_default_reply(term, "persistent_term:get/2").unwrap();
         prop_assert_eq!(decoded, value);
     }

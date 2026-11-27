@@ -115,18 +115,17 @@ impl<A: Adapter> PersistentTermClient<A> {
 
     /// Query `persistent_term:get/1`.
     ///
-    /// Returns `Ok(Some(value))` when the key is present. Returns `Ok(None)`
+    /// Returns `Ok(Some(value))` when the key is present and `Ok(None)`
     /// when the key is absent (the BIF raises `error:badarg`, which
     /// `rpc:call/4` wraps as `{badrpc, {'EXIT', {badarg, _}}}`; the codec
     /// maps that shape to `None`).
     ///
-    /// Because this facade drives the BIF through legacy `rpc:call`, the
-    /// reply path cannot distinguish a stored value from an RPC error
-    /// envelope: a stored value shaped like `{badrpc, {'EXIT', {badarg, _}}}`
-    /// is misclassified as `Ok(None)`, and any other stored `{badrpc, _}`
-    /// tuple is misclassified as [`PersistentTermClientError::BadRpc`] (see
-    /// `parse_get_reply`). Values of `{badrpc, _}` shape are excluded from
-    /// the reliable input domain.
+    /// The probe is framed peer-side as `lists:map(fun
+    /// persistent_term:get/1, [Key])`, so values travel inside a
+    /// 1-element list while the exceptions are raised outside it: a
+    /// stored value shaped like `rpc:call`'s own `{badrpc, _}` envelope
+    /// arrives inside the frame and is returned as data, not confused
+    /// with an RPC failure (see `parse_get_reply`).
     ///
     /// `key` is an arbitrary `term()` per `key() :: term()`.
     ///
@@ -146,10 +145,12 @@ impl<A: Adapter> PersistentTermClient<A> {
     /// value or the caller-supplied default. The codec cannot distinguish
     /// between the two cases.
     ///
-    /// Caveat: as with the codec, a stored (or default) value structurally
-    /// shaped like an RPC-error envelope (`{badrpc, _}`) is misclassified as
-    /// an RPC error rather than returned as data. The reply path cannot
-    /// tell a user value apart from `rpc:call`'s own `{badrpc, _}` wrapper.
+    /// The probe is framed peer-side as `lists:zipwith(fun
+    /// persistent_term:get/2, [Key], [Default])`, so a stored or default
+    /// value shaped like `rpc:call`'s own `{badrpc, _}` envelope arrives
+    /// inside the frame and is returned as data; a bare `{badrpc, _}`
+    /// reply can only be an RPC-layer failure and surfaces as
+    /// [`PersistentTermClientError::BadRpc`].
     ///
     /// Reference: `erts/preloaded/src/persistent_term.erl::get/2` spec,
     /// lines 211-216.

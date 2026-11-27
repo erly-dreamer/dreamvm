@@ -47,40 +47,57 @@ fn get_all_label() {
 // get/1
 // ---------------------------------------------------------------------------
 
+/// Extract the elements of the 1-element key frame `[Key]` (the outer
+/// argument list element at `idx` must be that proper list).
+fn frame_of(env: &RpcEnvelope, idx: usize) -> Vec<Term> {
+    let elems = extract_list_elements(&env.args);
+    extract_list_elements(&elems[idx]).to_vec()
+}
+
 #[test]
 fn get_module_and_function() {
     let env = encode_get_call(atom_term("my_key"));
-    assert_eq!(env.module.as_str(), "persistent_term");
-    assert_eq!(env.function.as_str(), "get");
+    assert_eq!(env.module.as_str(), "lists");
+    assert_eq!(env.function.as_str(), "map");
 }
 
 #[test]
-fn get_args_has_one_element() {
+fn get_args_has_two_elements() {
     let env = encode_get_call(atom_term("my_key"));
     let elems = extract_list_elements(&env.args);
-    assert_eq!(elems.len(), 1, "get/1 takes 1 arg (key)");
+    assert_eq!(elems.len(), 2, "get/1 probe carries (fun, [key])");
 }
 
 #[test]
-fn get_passes_key_through() {
+fn get_fun_is_external_persistent_term_get_1() {
+    let env = encode_get_call(atom_term("my_key"));
+    let elems = extract_list_elements(&env.args);
+    let Term::Export(export) = &elems[0] else {
+        panic!("first arg must be the EXPORT_EXT fun, got {:?}", elems[0]);
+    };
+    assert_eq!(export.module.as_str(), "persistent_term");
+    assert_eq!(export.function.as_str(), "get");
+    assert_eq!(export.arity, 1);
+}
+
+#[test]
+fn get_passes_key_through_in_frame() {
     let key = atom_term("config_key");
     let env = encode_get_call(key.clone());
-    let elems = extract_list_elements(&env.args);
-    assert_eq!(elems[0], key);
+    assert_eq!(frame_of(&env, 1), vec![key]);
 }
 
 #[test]
 fn get_with_tuple_key() {
     let key = Term::Tuple(vec![atom_term("my_app"), atom_term("config")]);
     let env = encode_get_call(key.clone());
-    let elems = extract_list_elements(&env.args);
-    assert_eq!(elems[0], key);
+    assert_eq!(frame_of(&env, 1), vec![key]);
 }
 
 #[test]
 fn get_label() {
     let env = encode_get_call(atom_term("k"));
-    assert_eq!(env.label, "persistent_term:get/1");
+    assert_eq!(env.label, "lists:map(persistent_term:get/1)");
 }
 
 // ---------------------------------------------------------------------------
@@ -90,31 +107,46 @@ fn get_label() {
 #[test]
 fn get_default_module_and_function() {
     let env = encode_get_default_call(atom_term("key"), atom_term("default"));
-    assert_eq!(env.module.as_str(), "persistent_term");
-    assert_eq!(env.function.as_str(), "get");
+    assert_eq!(env.module.as_str(), "lists");
+    assert_eq!(env.function.as_str(), "zipwith");
 }
 
 #[test]
-fn get_default_args_has_two_elements() {
+fn get_default_args_has_three_elements() {
     let env = encode_get_default_call(atom_term("key"), atom_term("default"));
     let elems = extract_list_elements(&env.args);
-    assert_eq!(elems.len(), 2, "get/2 takes 2 args (key, default)");
+    assert_eq!(
+        elems.len(),
+        3,
+        "get/2 probe carries (fun, [key], [default])"
+    );
 }
 
 #[test]
-fn get_default_passes_key_and_default_through() {
+fn get_default_fun_is_external_persistent_term_get_2() {
+    let env = encode_get_default_call(atom_term("key"), atom_term("default"));
+    let elems = extract_list_elements(&env.args);
+    let Term::Export(export) = &elems[0] else {
+        panic!("first arg must be the EXPORT_EXT fun, got {:?}", elems[0]);
+    };
+    assert_eq!(export.module.as_str(), "persistent_term");
+    assert_eq!(export.function.as_str(), "get");
+    assert_eq!(export.arity, 2);
+}
+
+#[test]
+fn get_default_passes_key_and_default_through_in_frames() {
     let key = atom_term("my_key");
     let default = Term::SmallInteger(42);
     let env = encode_get_default_call(key.clone(), default.clone());
-    let elems = extract_list_elements(&env.args);
-    assert_eq!(elems[0], key);
-    assert_eq!(elems[1], default);
+    assert_eq!(frame_of(&env, 1), vec![key]);
+    assert_eq!(frame_of(&env, 2), vec![default]);
 }
 
 #[test]
 fn get_default_label() {
     let env = encode_get_default_call(atom_term("k"), atom_term("d"));
-    assert_eq!(env.label, "persistent_term:get/2");
+    assert_eq!(env.label, "lists:zipwith(persistent_term:get/2)");
 }
 
 // ---------------------------------------------------------------------------

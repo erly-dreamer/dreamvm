@@ -13,9 +13,15 @@
 # probes from repository history and re-run them against the
 # mise-pinned OTP.
 #
+# The get/1 and get/2 rows were re-captured on the pinned OTP 29.1.2
+# when the value probes moved to the peer-side list framing: get/1 as
+# rpc:call(Node, lists, map, [fun persistent_term:get/1, [Key]]) and
+# get/2 as rpc:call(Node, lists, zipwith, [fun persistent_term:get/2,
+# [Key], [Default]]). Their reply_hex therefore carries the
+# 1-element list frame (or, for an absent key, the badarg EXIT outside
+# the frame); the other rows keep their original captures.
+#
 # OTP (mise-pinned canonical): 29.1.2
-# Probe:   crates/xtask/oracles/persistent-term/probe.erl
-# Inputs:  crates/xtask/oracles/persistent-term/inputs.toml
 #
 # Schema:
 #   [[entry]]
@@ -76,7 +82,7 @@ description = "get/1 present atom value"
 setup_ops = "put:my_key:atom_value"
 bif = "get"
 call_args = "my_key"
-reply_hex = "83770a61746f6d5f76616c7565"
+reply_hex = "836c00000001770a61746f6d5f76616c75656a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
@@ -86,7 +92,7 @@ description = "get/1 present integer value"
 setup_ops = "put:int_key:42"
 bif = "get"
 call_args = "int_key"
-reply_hex = "83612a"
+reply_hex = "836b00012a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
@@ -96,7 +102,7 @@ description = "get/1 absent key"
 setup_ops = ""
 bif = "get"
 call_args = "no_such_key"
-reply_hex = "83680277066261647270636802770445584954680277066261646172676c000000016804770f70657273697374656e745f7465726d77036765746c00000001770b6e6f5f737563685f6b65796a6c000000016802770a6572726f725f696e666f740000000177066d6f64756c65770f65726c5f657274735f6572726f72736a6a"
+reply_hex = "83680277066261647270636802770445584954680277066261646172676c000000026804770f70657273697374656e745f7465726d77036765746c00000001770b6e6f5f737563685f6b65796a6c000000016802770a6572726f725f696e666f740000000177066d6f64756c65770f65726c5f657274735f6572726f72736a680477056c6973747377036d617061026c000000026802770466696c656b00096c697374732e65726c680277046c696e6562000009506a6a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
@@ -106,7 +112,7 @@ description = "get/2 present returns stored value"
 setup_ops = "put:my_key:hello"
 bif = "get_default"
 call_args = "my_key|default_val"
-reply_hex = "83770568656c6c6f"
+reply_hex = "836c00000001770568656c6c6f6a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160
@@ -116,7 +122,7 @@ description = "get/2 absent returns default"
 setup_ops = ""
 bif = "get_default"
 call_args = "no_such_key|default_val"
-reply_hex = "83770b64656661756c745f76616c"
+reply_hex = "836c00000001770b64656661756c745f76616c6a"
 baseline_count = 0
 baseline_info_count = 0
 baseline_info_memory = 160

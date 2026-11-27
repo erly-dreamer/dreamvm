@@ -86,11 +86,11 @@ async fn info_returns_info_struct() {
     );
 }
 
-/// `get/1` present: value term returned as `Some`.
+/// `get/1` present: the framed value is returned as `Some`.
 #[tokio::test]
 async fn get_present_returns_some() {
     let value = atom_term("stored_value");
-    let live = build_live(vec![value.clone()]);
+    let live = build_live(vec![proper_list(vec![value.clone()])]);
     let result = live.get(atom_term("my_key")).await.expect("get");
     assert_eq!(result, Some(value));
 }
@@ -106,11 +106,11 @@ async fn get_absent_badarg_exit_returns_none() {
     assert_eq!(result, None, "badarg EXIT shape should decode to None");
 }
 
-/// `get_with_default` returns the term unconditionally.
+/// `get_with_default` returns the framed term.
 #[tokio::test]
 async fn get_with_default_returns_term() {
     let value = atom_term("returned_value");
-    let live = build_live(vec![value.clone()]);
+    let live = build_live(vec![proper_list(vec![value.clone()])]);
     let result = live
         .get_with_default(atom_term("k"), atom_term("fallback"))
         .await

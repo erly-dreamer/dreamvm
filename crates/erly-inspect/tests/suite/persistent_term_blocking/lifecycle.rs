@@ -121,8 +121,9 @@ fn sequential_calls_send_four_envelopes_in_order() {
     let replies = vec![
         get_all_reply(),
         info_reply(),
-        badarg_exit_reply(),     // get/1 absent -> Ok(None)
-        atom_term("my_default"), // get/2 -> returns term directly
+        badarg_exit_reply(), // get/1 absent -> Ok(None)
+        // get/2 framed by lists:zipwith -> [value]
+        proper_list(vec![atom_term("my_default")]),
     ];
     let (mut live, sent) = build_live_with_replies(replies);
 
@@ -148,19 +149,29 @@ fn sequential_calls_send_four_envelopes_in_order() {
     assert_eq!(m1, "persistent_term");
     assert_eq!(f1, "info");
 
+    // The value probes are framed peer-side: get/1 via lists:map/2 and
+    // get/2 via lists:zipwith/3.
     let (m2, f2) = extract_call_target(&messages[2]);
-    assert_eq!(m2, "persistent_term");
-    assert_eq!(f2, "get");
+    assert_eq!(m2, "lists");
+    assert_eq!(f2, "map");
 
     let (m3, f3) = extract_call_target(&messages[3]);
-    assert_eq!(m3, "persistent_term");
-    assert_eq!(f3, "get");
+    assert_eq!(m3, "lists");
+    assert_eq!(f3, "zipwith");
 
     // The three get positions carry zero, one, and two arguments: the
     // target pair alone cannot distinguish them.
     assert_eq!(extract_call_arity(&messages[0]), 0, "get_all arity");
-    assert_eq!(extract_call_arity(&messages[2]), 1, "get/1 arity");
-    assert_eq!(extract_call_arity(&messages[3]), 2, "get/2 arity");
+    assert_eq!(
+        extract_call_arity(&messages[2]),
+        2,
+        "get/1 arity (fun, [key])"
+    );
+    assert_eq!(
+        extract_call_arity(&messages[3]),
+        3,
+        "get/2 arity (fun, [key], [default])"
+    );
 }
 
 /// Drop does not send any cleanup RPC.
