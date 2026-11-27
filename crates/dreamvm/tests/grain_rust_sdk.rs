@@ -206,9 +206,11 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
 
 #[cfg(feature = "tokio")]
 mod async_sdk_tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    use tokio::sync::Notify;
 
     use dreamvm::codec::{Decode, Encode};
     use dreamvm::embed::{ShutdownOutcome, Vm, VmConfig};
@@ -219,6 +221,55 @@ mod async_sdk_tests {
         ReminderSchedule, RequestId, SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx,
         SyncGrainSpec, decode_grain_bytes, encode_grain_bytes,
     };
+
+    /// Bound on each wait for a held turn or for a caller that must run while it is held.
+    const HOLD_WAIT: Duration = Duration::from_secs(10);
+
+    /// Time a blocked caller gets to reach the grain before the test checks that it is
+    /// still waiting. A caller that arrives later only weakens what the check shows.
+    const QUEUE_WINDOW: Duration = Duration::from_millis(25);
+
+    /// Holds one grain turn at a suspension point until the test releases it, so the
+    /// test orders other callers against that turn instead of guessing with sleeps.
+    struct TurnHold {
+        armed: AtomicBool,
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl TurnHold {
+        const fn new() -> Self {
+            Self {
+                armed: AtomicBool::new(false),
+                entered: Notify::const_new(),
+                release: Notify::const_new(),
+            }
+        }
+
+        /// Hold the next turn that reaches [`Self::park`].
+        fn arm(&self) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        /// Called inside the turn. When armed, reports arrival and suspends until
+        /// [`Self::release`]; otherwise (replays, later turns) returns at once.
+        async fn park(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        }
+
+        async fn wait_entered(&self) {
+            tokio::time::timeout(HOLD_WAIT, self.entered.notified())
+                .await
+                .expect("held turn never reached its suspension point");
+        }
+
+        fn release(&self) {
+            self.release.notify_one();
+        }
+    }
 
     // ============================================================================
     // 1. Virtual Activation, Passivation, & Transparent Wake (`Mem` + `FsWal`)
@@ -715,6 +766,8 @@ mod async_sdk_tests {
         ReadState,
     }
 
+    static REENTRANT_BOUNCE_HOLD: TurnHold = TurnHold::new();
+
     struct ReentrantGrain;
 
     impl GrainSpec for ReentrantGrain {
@@ -761,8 +814,8 @@ mod async_sdk_tests {
                     }))
                 }
                 ReentrantCall::PeerBounceBack { origin_id } => {
-                    // Give external caller `C` time to enqueue at `A` while `A`'s outer turn is suspended!
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    // Hold here so external caller `C` enqueues at `A` while `A`'s outer turn is suspended!
+                    REENTRANT_BOUNCE_HOLD.park().await;
                     ctx.call_grain::<ReentrantGrain, _>(
                         &origin_id,
                         ReentrantCall::ReentrantCallback,
@@ -794,6 +847,7 @@ mod async_sdk_tests {
         let a_outer = node.grain::<ReentrantGrain>("A");
         let a_from_c = a_outer.clone();
 
+        REENTRANT_BOUNCE_HOLD.arm();
         let outer_task = tokio::spawn(async move {
             a_outer
                 .call(ReentrantCall::OuterViaPeer {
@@ -802,9 +856,15 @@ mod async_sdk_tests {
                 .await
         });
 
-        // Wait 10 ms so `A` is suspended inside `OuterViaPeer` awaiting `B`, then fire unrelated `C`!
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Once `B` is held, `A` is suspended inside `OuterViaPeer` awaiting `B`: fire unrelated `C`!
+        REENTRANT_BOUNCE_HOLD.wait_entered().await;
         let c_task = tokio::spawn(async move { a_from_c.call(ReentrantCall::ExternalFromC).await });
+        tokio::time::sleep(QUEUE_WINDOW).await;
+        assert!(
+            !c_task.is_finished(),
+            "unrelated caller C must wait while A's CallChain turn is suspended"
+        );
+        REENTRANT_BOUNCE_HOLD.release();
 
         let after_outer = outer_task.await.unwrap().expect("A -> B -> A must succeed");
         assert_eq!(
@@ -842,6 +902,8 @@ mod async_sdk_tests {
         assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
     }
 
+    static YIELD_SLOW_HOLD: TurnHold = TurnHold::new();
+
     #[derive(Clone, Debug, Encode, Decode)]
     enum YieldCall {
         Slow(String),
@@ -871,7 +933,7 @@ mod async_sdk_tests {
             match req {
                 YieldCall::Slow(tag) => {
                     ctx.update(|s| s.push(format!("{tag}:start")));
-                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    YIELD_SLOW_HOLD.park().await;
                     Ok(ctx.update(|s| {
                         s.push(format!("{tag}:end"));
                         s.clone()
@@ -909,7 +971,7 @@ mod async_sdk_tests {
             match req {
                 YieldCall::Slow(tag) => {
                     ctx.update(|s| s.push(format!("{tag}:start")));
-                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    YIELD_SLOW_HOLD.park().await;
                     Ok(ctx.update(|s| {
                         s.push(format!("{tag}:end"));
                         s.clone()
@@ -934,19 +996,32 @@ mod async_sdk_tests {
         // 1. ReentrancyPolicy::None strictly serializes turns across `.await`:
         let gn1 = node.grain::<SerializedNoneGrain>("k");
         let gn2 = gn1.clone();
+        YIELD_SLOW_HOLD.arm();
         let slow_none = tokio::spawn(async move { gn1.call(YieldCall::Slow("T1".into())).await });
-        tokio::time::sleep(Duration::from_millis(8)).await;
-        let fast_none = gn2.call(YieldCall::Fast("T2".into())).await.unwrap();
+        YIELD_SLOW_HOLD.wait_entered().await;
+        let fast_none = tokio::spawn(async move { gn2.call(YieldCall::Fast("T2".into())).await });
+        tokio::time::sleep(QUEUE_WINDOW).await;
+        assert!(
+            !fast_none.is_finished(),
+            "ReentrancyPolicy::None must hold T2 while T1 is suspended"
+        );
+        YIELD_SLOW_HOLD.release();
         let _ = slow_none.await.unwrap().unwrap();
+        let fast_none = fast_none.await.unwrap().unwrap();
         assert_eq!(fast_none, vec!["T1:start", "T1:end", "T2"]);
 
         // 2. ReentrancyPolicy::Interleave runs `T2` while `T1` is suspended at `.await`:
         let gi1 = node.grain::<InterleaveGrain>("k");
         let gi2 = gi1.clone();
+        YIELD_SLOW_HOLD.arm();
         let slow_int = tokio::spawn(async move { gi1.call(YieldCall::Slow("T1".into())).await });
-        tokio::time::sleep(Duration::from_millis(8)).await;
-        let fast_int = gi2.call(YieldCall::Fast("T2".into())).await.unwrap();
+        YIELD_SLOW_HOLD.wait_entered().await;
+        let fast_int = tokio::time::timeout(HOLD_WAIT, gi2.call(YieldCall::Fast("T2".into())))
+            .await
+            .expect("Interleave must run T2 while T1 is suspended")
+            .unwrap();
         assert_eq!(fast_int, vec!["T1:start", "T2"]);
+        YIELD_SLOW_HOLD.release();
         let final_int = slow_int.await.unwrap().unwrap();
         assert_eq!(final_int, vec!["T1:start", "T2", "T1:end"]);
 
@@ -1551,6 +1626,8 @@ mod async_sdk_tests {
         QueuedRead,
     }
 
+    static ZOMBIE_TURN_HOLD: TurnHold = TurnHold::new();
+
     struct ZombieQueueGrain;
 
     impl GrainSpec for ZombieQueueGrain {
@@ -1575,7 +1652,7 @@ mod async_sdk_tests {
         ) -> Result<i64, GrainError> {
             match req {
                 ZombieQueueCall::SlowFencedWrite => {
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    ZOMBIE_TURN_HOLD.park().await;
                     ctx.update(|s| *s += 10);
                     ctx.persist()?;
                     Ok(ctx.state(|s| *s))
@@ -1606,8 +1683,9 @@ mod async_sdk_tests {
         // Start Turn 1 (`SlowFencedWrite`), then queue both an async caller AND a blocking
         // OS-thread caller (`timeout = 5s`) behind Turn 1 in `ReentrancyGate`!
         let g_t1 = g.clone();
+        ZOMBIE_TURN_HOLD.arm();
         let t1 = tokio::spawn(async move { g_t1.call(ZombieQueueCall::SlowFencedWrite).await });
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ZOMBIE_TURN_HOLD.wait_entered().await;
 
         let g_queued_async = g.clone();
         let queued_async =
@@ -1619,8 +1697,14 @@ mod async_sdk_tests {
             g_queued_blocking.call_blocking(ZombieQueueCall::QueuedRead, Duration::from_secs(5))
         });
 
-        // Bump storage epoch fence while Turn 1 is sleeping so `ctx.persist()` triggers `StaleEpoch`!
+        // Bump storage epoch fence while Turn 1 is held so `ctx.persist()` triggers `StaleEpoch`!
         let _ = store.fence_bump_and_load(g.key(), ep1 + 100).unwrap();
+        tokio::time::sleep(QUEUE_WINDOW).await;
+        assert!(
+            !queued_async.is_finished() && !queued_blocking.is_finished(),
+            "callers must queue behind the held Turn 1"
+        );
+        ZOMBIE_TURN_HOLD.release();
 
         let r_t1 = t1.await.unwrap();
         let r_async = queued_async.await.unwrap();
@@ -1653,6 +1737,7 @@ mod async_sdk_tests {
     // ============================================================================
 
     static INTERLEAVE_JOURNAL_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static INTERLEAVE_SLOW_HOLD: TurnHold = TurnHold::new();
 
     #[derive(Clone, Debug, Encode, Decode)]
     enum InterleaveJournalCall {
@@ -1689,7 +1774,7 @@ mod async_sdk_tests {
                         INTERLEAVE_JOURNAL_RUNS.fetch_add(1, Ordering::SeqCst);
                     }
                     ctx.update(|s| *s += v);
-                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    INTERLEAVE_SLOW_HOLD.park().await;
                     Ok(ctx.update(|s| {
                         *s += 5;
                         *s
@@ -1777,16 +1862,21 @@ mod async_sdk_tests {
         let req_slow = RequestId(0xAA01);
         let req_fast = RequestId(0xAA02);
 
+        INTERLEAVE_SLOW_HOLD.arm();
         let slow_fut = tokio::spawn(async move {
             gi1.call_with_id(req_slow, InterleaveJournalCall::SlowAdd(10))
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(8)).await;
-        let fast_rep = gi2
-            .call_with_id(req_fast, InterleaveJournalCall::FastAdd(100))
-            .await
-            .expect("fast interleaved turn");
+        INTERLEAVE_SLOW_HOLD.wait_entered().await;
+        let fast_rep = tokio::time::timeout(
+            HOLD_WAIT,
+            gi2.call_with_id(req_fast, InterleaveJournalCall::FastAdd(100)),
+        )
+        .await
+        .expect("Interleave must run the fast turn while the slow turn is suspended")
+        .expect("fast interleaved turn");
         assert_eq!(fast_rep, 110); // `10` (from SlowAdd start) + `100`
+        INTERLEAVE_SLOW_HOLD.release();
         let slow_rep = slow_fut.await.unwrap().expect("slow interleaved turn");
         assert_eq!(slow_rep, 115); // `110 + 5`
         assert_eq!(INTERLEAVE_JOURNAL_RUNS.load(Ordering::SeqCst), 2);
