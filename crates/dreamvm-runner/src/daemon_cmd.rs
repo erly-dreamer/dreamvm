@@ -47,13 +47,11 @@ pub(crate) use erlexec::{
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
 use init_args::{host_part_for_bare_name, invoked_program_name, resolve_boot_value};
 use signals::{
-    PanicCapture, UndeliveredSigterm, daemon_crash_reason, install_oom_hook,
-    set_otp_boot_dispositions, set_undelivered_sigterm, trap_daemon_operator_signals,
-    trap_interrupt,
+    BootSigterm, PanicCapture, UnreceivedSigterm, daemon_crash_reason, install_oom_hook,
+    set_boot_sigterm, set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,
 };
 pub(crate) use signals::{
-    sd_notify_ready, sd_notify_stopping, undelivered_os_signal, write_crashdump_now,
-    write_halt_crashdump,
+    route_os_signal, sd_notify_ready, sd_notify_stopping, write_crashdump_now, write_halt_crashdump,
 };
 use sys_config::{
     collect_daemon_env_tuples, load_daemon_sys_configs, load_unprepared_file_sys_configs,

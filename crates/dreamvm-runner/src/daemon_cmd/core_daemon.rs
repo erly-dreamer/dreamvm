@@ -354,6 +354,19 @@ fn run_core_node_inner(
 
     let tokio_handle = runtime.handle().clone();
     let break_mode = vm_flags.break_mode;
+    // Set by `SIGTERM` or `SIGINT` to end the serve loop.
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    set_boot_sigterm(BootSigterm {
+        code_server: Arc::downgrade(&vm.code_server()),
+        unreceived: if daemon {
+            UnreceivedSigterm::Stop {
+                stop_flag: Arc::clone(&stop_flag),
+                dir: Arc::downgrade(vm.dir()),
+            }
+        } else {
+            UnreceivedSigterm::Drop
+        },
+    });
     let (_operator_signals, _break_handler) = match vm.os_signals() {
         Some(owner) => {
             set_otp_boot_dispositions(owner, daemon)?;
@@ -563,8 +576,6 @@ fn run_core_node_inner(
         None
     };
 
-    set_undelivered_sigterm(UndeliveredSigterm::CancelBoot);
-
     let (init_flags, plain_args) = init_flag_groups(&boot_args);
     vm.set_init_args(init_flags, plain_args);
     if let Some(sel) = cached_boot {
@@ -627,20 +638,11 @@ fn run_core_node_inner(
     }
 
     // 9. Steady-state serve loop until `erlang:halt` / `init:stop` or `SIGTERM` / `SIGINT`.
-    let stop_flag = Arc::new(AtomicBool::new(false));
     // The erl launchers' SIGINT belongs to the break handler.
     let interrupt = vm
         .os_signals()
         .filter(|_| daemon)
         .and_then(|owner| trap_interrupt(owner, &stop_flag, vm.dir()));
-    let served_sigterm = if daemon {
-        UndeliveredSigterm::Stop {
-            stop_flag: Arc::clone(&stop_flag),
-            dir: Arc::downgrade(vm.dir()),
-        }
-    } else {
-        UndeliveredSigterm::Drop
-    };
     // Readiness follows OTP's boot: `dreamvm_boot` records when its applications run and
     // `init` reports `started`. Boot lasts until then, kernel's `erl_signal_server` included.
     let boot_code_server = vm.code_server();
@@ -683,7 +685,6 @@ fn run_core_node_inner(
         }
         #[cfg(not(feature = "distribution"))]
         let _ = &seeds;
-        set_undelivered_sigterm(served_sigterm);
         readiness_flag.set_ready();
         sd_notify_ready();
         tokio::time::sleep(Duration::from_millis(500)).await;

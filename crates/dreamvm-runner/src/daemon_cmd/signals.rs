@@ -153,55 +153,78 @@ pub(super) fn reopen_stderr_log_fd() -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// What a handled SIGTERM does when no `erl_signal_server` receives it.
+/// How a launcher's VM routes a handled SIGTERM, during its boot and after.
 ///
-/// OTP drops such a signal (`sys.c::signal_notify_requested`), and the `erl`
-/// launchers do too once they serve. DREAM's slower boot widens that window,
-/// so during boot SIGTERM cancels the boot instead. A `dreamvm daemon`
-/// started without a boot script runs no kernel and so no
-/// `erl_signal_server`; once ready it stops in order on SIGTERM.
-pub(super) enum UndeliveredSigterm {
+/// OTP delivers SIGTERM as `{notify, sigterm}` to `erl_signal_server`
+/// (`sys.c::signal_notify_requested`) and drops it until kernel's
+/// `erl_signal_handler` can act on it: the emulator drops it before
+/// `erl_signal_server` registers, and that handlerless `gen_event` drops it
+/// until `kernel:start/2` adds the handler after `kernel_sup` starts. DREAM's
+/// slower boot widens that window, so until its code server reports the boot
+/// started SIGTERM cancels the boot instead.
+pub(super) struct BootSigterm {
+    /// The booting VM's code server.
+    pub(super) code_server: std::sync::Weak<dreamvm_core_code::CodeServer>,
+    /// What a SIGTERM after boot does when no `erl_signal_server` receives it.
+    pub(super) unreceived: UnreceivedSigterm,
+}
+
+/// What a SIGTERM after boot does when no `erl_signal_server` receives it.
+#[derive(Clone)]
+pub(super) enum UnreceivedSigterm {
     /// Drop the signal, as OTP does.
     Drop,
-    /// Exit 0 without the shutdown drain.
-    CancelBoot,
-    /// Stop the serve loop in order.
+    /// Stop the serve loop in order. A `dreamvm daemon` booted without kernel
+    /// has no `erl_signal_server`.
     Stop {
         stop_flag: Arc<AtomicBool>,
         dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     },
 }
 
-static UNDELIVERED_SIGTERM: std::sync::Mutex<UndeliveredSigterm> =
-    std::sync::Mutex::new(UndeliveredSigterm::Drop);
+static BOOT_SIGTERM: std::sync::Mutex<Option<BootSigterm>> = std::sync::Mutex::new(None);
 
-/// Sets what an undelivered SIGTERM does from now on.
-pub(super) fn set_undelivered_sigterm(action: UndeliveredSigterm) {
-    *UNDELIVERED_SIGTERM
+/// Routes this process's SIGTERM through `boot` from now on.
+pub(super) fn set_boot_sigterm(boot: BootSigterm) {
+    *BOOT_SIGTERM
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = action;
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(boot);
 }
 
-/// The CLI VM's answer to a handled signal no `erl_signal_server` received.
-pub(crate) fn undelivered_os_signal(signal: dreamvm_resources::os_signal::OsSignal) {
-    if signal != dreamvm_resources::os_signal::OsSignal::Term {
-        return;
-    }
-    let action = UNDELIVERED_SIGTERM
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match &*action {
-        UndeliveredSigterm::Drop => {}
-        UndeliveredSigterm::CancelBoot => {
-            daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
-            dreamvm_resources::process_exit::exit(0);
+/// The CLI VM's route for a handled signal; see
+/// `VmIsolate::claim_os_signals`. Without a [`BootSigterm`], every signal goes
+/// to `erl_signal_server`, as in OTP.
+pub(crate) fn route_os_signal(
+    signal: dreamvm_resources::os_signal::OsSignal,
+    notify: &dyn Fn() -> bool,
+) {
+    let unreceived = if signal == dreamvm_resources::os_signal::OsSignal::Term {
+        let boot = BOOT_SIGTERM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match boot.as_ref() {
+            Some(boot)
+                if boot
+                    .code_server
+                    .upgrade()
+                    .is_some_and(|code_server| !code_server.boot_started()) =>
+            {
+                daemon_enote!("dreamvm daemon: SIGTERM during boot -- exiting");
+                dreamvm_resources::process_exit::exit(0);
+            }
+            Some(boot) => Some(boot.unreceived.clone()),
+            None => None,
         }
-        UndeliveredSigterm::Stop { stop_flag, dir } => {
-            stop_flag.store(true, Ordering::Release);
-            if let Some(dir) = dir.upgrade() {
-                for shard in &dir.shards {
-                    shard.doorbell.notify();
-                }
+    } else {
+        None
+    };
+    if !notify()
+        && let Some(UnreceivedSigterm::Stop { stop_flag, dir }) = unreceived
+    {
+        stop_flag.store(true, Ordering::Release);
+        if let Some(dir) = dir.upgrade() {
+            for shard in &dir.shards {
+                shard.doorbell.notify();
             }
         }
     }

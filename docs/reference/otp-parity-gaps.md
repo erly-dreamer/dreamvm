@@ -450,10 +450,10 @@ Not parity gaps, but durable ownership boundaries:
   not make the kernel reap children, which DREAM's port and child-process
   waits rely on. BEAM code observes the same thing in both runtimes: the
   signal has no effect.
-- **SIGTERM during boot.** OTP drops a SIGTERM that arrives before
-  `erl_signal_server` is registered. DREAM's boot is slower, so until its
-  configured applications run and `init` reports `started` it exits 0 on such
-  a SIGTERM instead.
+- **SIGTERM during boot.** OTP drops a SIGTERM that arrives before kernel
+  adds `erl_signal_handler` to `erl_signal_server`. DREAM's boot is slower, so
+  until its configured applications run and `init` reports `started` it exits
+  0 on such a SIGTERM instead.
 
 BEAM-compat is the rule; these are the consciously-chosen exceptions where DREAM
 does not match OTP because OTP's behaviour is a bug, not intended semantics.

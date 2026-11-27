@@ -158,8 +158,9 @@ fn wait_tcp(port: u16, timeout: Duration) -> bool {
 /// Boot a DREAM daemon in the default `auto` EPMD mode with NO external epmd
 /// running. The daemon must bind its own in-process EPMD, register, and be
 /// discoverable over the real wire: PORT_PLEASE2 returns the node's dist port
-/// and NAMES lists its short name. SIGTERM must then stop the idle listener and
-/// exit cleanly without waiting for an inbound peer.
+/// and NAMES lists its short name. Once the daemon reports readiness, SIGTERM
+/// must stop the idle listener and exit cleanly without waiting for an inbound
+/// peer. Before readiness SIGTERM cancels the boot instead.
 #[cfg(unix)]
 #[test]
 fn daemon_self_hosts_epmd_and_node_is_discoverable() {
@@ -181,11 +182,18 @@ fn daemon_self_hosts_epmd_and_node_is_discoverable() {
     }
 
     let toml = write_toml(dir.path(), node, cookie, dist_port, &epmd_addr_str, "auto");
+    let readiness_path = dir.path().join("ready");
+    let readiness =
+        std::os::unix::net::UnixDatagram::bind(&readiness_path).expect("bind readiness socket");
+    readiness
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("bound the readiness wait");
 
     let child = Command::new(cli_bin())
         .arg("daemon")
         .arg("--config")
         .arg(&toml)
+        .env("NOTIFY_SOCKET", &readiness_path)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -222,6 +230,12 @@ fn daemon_self_hosts_epmd_and_node_is_discoverable() {
             panic!("PORT_PLEASE2 returned NotFound (result={result}) for a registered node {node}")
         }
     }
+
+    let mut notification = [0_u8; 64];
+    let length = readiness
+        .recv(&mut notification)
+        .expect("daemon publishes READY=1");
+    assert_eq!(&notification[..length], b"READY=1\n");
 
     let status = guard.terminate(Duration::from_secs(5));
     assert!(

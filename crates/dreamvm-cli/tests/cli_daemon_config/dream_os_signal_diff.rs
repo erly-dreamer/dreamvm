@@ -344,7 +344,10 @@ fn sigterm_while_kernel_starts(vm: Vm, otp_root: &Path, settle: Duration) -> Str
     if !wait_for_file(&dir.join("booting"), READY) {
         let _ = child.kill();
         let _ = child.wait();
-        panic!("{vm:?} never reached the kernel user start\n{}", output(&dir));
+        panic!(
+            "{vm:?} never reached the kernel user start\n{}",
+            output(&dir)
+        );
     }
     kill(&child, "TERM");
     let status = wait_exit(&mut child, settle);

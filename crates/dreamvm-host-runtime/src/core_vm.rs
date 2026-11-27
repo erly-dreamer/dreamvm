@@ -1669,6 +1669,11 @@ impl VmIsolate {
     /// Makes this VM the owner of the process's OS signals; see
     /// [`Self::os_signals`]. Claiming again is a no-op.
     ///
+    /// Each handled signal goes to `route` on the signal dispatcher thread,
+    /// together with a `notify` function that sends `{notify, Signal}` to
+    /// `erl_signal_server` and returns whether a process by that name received
+    /// it. `route` decides whether to call it.
+    ///
     /// # Errors
     ///
     /// [`IsolateBootError::OsSignalsOwned`] when another VM in the process holds the
@@ -1677,18 +1682,19 @@ impl VmIsolate {
     #[doc(hidden)]
     pub fn claim_os_signals(
         &mut self,
-        undelivered: impl Fn(dreamvm_resources::os_signal::OsSignal) + Send + Sync + 'static,
+        route: impl Fn(dreamvm_resources::os_signal::OsSignal, &dyn Fn() -> bool)
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<(), IsolateBootError> {
         if self.os_signals.is_none() {
             let dir = Arc::downgrade(&self.dir);
             let atoms = Arc::clone(&self.atoms);
             let owner = dreamvm_resources::os_signal::claim(move |signal| {
-                let delivered = dir
-                    .upgrade()
-                    .is_some_and(|dir| notify_erl_signal_server(&dir, &atoms, signal));
-                if !delivered {
-                    undelivered(signal);
-                }
+                route(signal, &|| {
+                    dir.upgrade()
+                        .is_some_and(|dir| notify_erl_signal_server(&dir, &atoms, signal))
+                });
             })
             .map_err(|error| match error {
                 dreamvm_resources::os_signal::ClaimError::AlreadyOwned => {

@@ -692,7 +692,7 @@ fn finish_core_vm_setup(
     online: usize,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
 ) -> Result<VmIsolate, String> {
-    vm.claim_os_signals(daemon_cmd::undelivered_os_signal)
+    vm.claim_os_signals(daemon_cmd::route_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;
     if vm
         .atoms()

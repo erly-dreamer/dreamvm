@@ -82,8 +82,9 @@ A second `SIGINT` during shutdown forces an immediate non-zero exit. This is
 the operator's escape hatch for a stuck drain. A service manager can use
 `SIGKILL` after its own stop deadline as the final backstop.
 
-Until `erl_signal_server` is running, `SIGTERM` is a boot cancellation: DREAM
-exits immediately and does not run the application shutdown drain.
+Until the node has booted, `SIGTERM` is a boot cancellation: DREAM exits 0
+immediately and does not run the application shutdown drain. The node has
+booted once its configured applications run and `init` reports `started`.
 
 `--shutdown-time 30000` puts a 30 second bound on application shutdown. When
 the option is omitted or set to `0`, the kernel application's
