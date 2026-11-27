@@ -86,8 +86,8 @@ dreamvm::register_service!("gleam_counter_panics", panicking_constructor);
 #[cfg(test)]
 fn check_start_errors(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
     let error: (Atom, Atom) = node.eval_blocking(
-        "dreamvm",
-        "spawn_native",
+        "dreamvm_native",
+        "spawn_link",
         &[
             atom("gleam_counter_factory"),
             atom("bad_init"),
@@ -97,8 +97,8 @@ fn check_start_errors(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     assert_eq!(error, (atom("error"), atom("badarg")));
     let error: (Atom, (Atom, Bytes)) = node.eval_blocking(
-        "dreamvm",
-        "spawn_native",
+        "dreamvm_native",
+        "spawn_link",
         &[
             atom("gleam_counter_panics"),
             atom("init"),

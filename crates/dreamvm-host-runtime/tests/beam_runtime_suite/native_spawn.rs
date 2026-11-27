@@ -1,4 +1,4 @@
-//! BEAM code starts registered Rust services through `dreamvm:spawn_native/2,3`.
+//! BEAM code starts registered Rust services through `dreamvm_native:spawn_link/2,3`.
 //!
 //! The committed `native_spawn_contract` bytecode calls the public BIFs; this
 //! test binary links the `typed_planner` registration it expects.
@@ -227,7 +227,7 @@ fn beam_starts_registered_rust_service_and_observes_start_failures() {
             Duration::from_secs(5),
         )
         .expect("contract runs");
-    assert!(started, "spawn_native/2 returns {{ok, Pid}}");
+    assert!(started, "spawn_link/2 returns {{ok, Pid}}");
     assert_eq!(
         constructor_error,
         (atom("error"), "negative_plan".to_owned())
@@ -236,7 +236,7 @@ fn beam_starts_registered_rust_service_and_observes_start_failures() {
     assert_eq!(decode_error, (atom("error"), atom("badarg")));
     assert_eq!(decode_cleanup, atom("undefined"));
 
-    // spawn_native/2 registers the child under its type name, and the child
+    // spawn_link/2 registers the child under its type name, and the child
     // outlives the caller's normal exit.
     let value = node
         .call_blocking("typed_planner", Ping, Duration::from_secs(5))
@@ -253,8 +253,8 @@ fn beam_starts_registered_rust_service_and_observes_start_failures() {
 fn unknown_native_type_raises_and_registers_nothing() {
     let vm = boot();
     let outcome: Result<Atom, EvalError> = vm.node().eval_blocking(
-        "dreamvm",
-        "spawn_native",
+        "dreamvm_native",
+        "spawn_link",
         &[
             atom("no_such_native_type"),
             atom("init"),
@@ -298,12 +298,12 @@ fn initialization_runs_off_the_calling_scheduler() {
     let starter = std::thread::spawn(move || {
         let started: (Atom, RawWord) = node
             .eval_blocking(
-                "dreamvm",
-                "spawn_native",
+                "dreamvm_native",
+                "spawn_link",
                 &[atom("slow_planner"), atom("ignored"), atom("slow_planner")],
                 Duration::from_secs(10),
             )
-            .expect("spawn_native returns after initialization");
+            .expect("spawn_link returns after initialization");
         started.0
     });
 
@@ -382,7 +382,7 @@ fn initialization_graph_and_failure_reason_round_trip_exactly() {
 }
 
 /// A BIF registered in the `dreamvm` module next to the loaded `dreamvm`
-/// support module, which exports only `spawn_native/2,3`.
+/// support module.
 fn probe_dreamvm_bif<'call>(
     env: &mut dreamvm_core_bif::registry::CoreBifEnv<'_, 'call, '_>,
     _args: &[dreamvm_core_bif::BifVal<'call>],
@@ -420,8 +420,8 @@ fn the_dreamvm_module_does_not_shadow_other_dreamvm_bifs() {
         .expect("a BIF-registered dreamvm function still resolves");
     assert_eq!(probed, atom("probed"));
     let outcome: Result<Atom, EvalError> = vm.node().eval_blocking(
-        "dreamvm",
-        "spawn_native",
+        "dreamvm_native",
+        "spawn_link",
         &[
             atom("no_such_native_type"),
             atom("init"),

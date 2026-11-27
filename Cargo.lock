@@ -1611,6 +1611,8 @@ dependencies = [
  "dreamvm-core-code",
  "dreamvm-core-word",
  "dreamvm-test",
+ "erly-beam",
+ "erly-etf",
  "flate2",
  "sha2",
  "tempfile",

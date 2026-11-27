@@ -101,10 +101,9 @@ run_all() ->
     true = is_pid(maps:get(pid, Hot0)),
     true = (maps:get(turns, Hot0) >= 1),
 
-    %% 2. dreamvm_native:build_info/0, dreamvm_native:spawn_link/2,3, dreamvm_sim:clear_fs_faults/0
+    %% 2. dreamvm:build_info/0, dreamvm_native:spawn_link/2,3, dreamvm_sim:clear_fs_faults/0
     BI0 = dreamvm:build_info(),
-    BI1 = dreamvm_native:build_info(),
-    true = (BI0 =:= BI1),
+    true = is_map(BI0),
     true = try dreamvm_native:spawn_link(missing_rust_service_type, []) of
         _ -> false
     catch

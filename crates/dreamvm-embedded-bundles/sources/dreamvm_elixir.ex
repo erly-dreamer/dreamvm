@@ -1,21 +1,9 @@
-defmodule DreamVm do
+defmodule DreamVM do
   @moduledoc """
-  Idiomatic Elixir facade over DREAM's `:dreamvm` runtime interface.
+  Idiomatic Elixir facade over DREAM's `:dreamvm` node-wide diagnostics and request-context interface.
   """
 
   @compile {:no_warn_undefined, [:dreamvm]}
-
-  @doc """
-  Spawns a registered native Rust service or actor module.
-  """
-  @spec spawn_native(module(), term()) :: pid()
-  def spawn_native(module, arg), do: :dreamvm.spawn_native(module, arg)
-
-  @doc """
-  Spawns a registered native Rust service or actor module with options.
-  """
-  @spec spawn_native(module(), term(), term()) :: pid()
-  def spawn_native(module, arg, opts), do: :dreamvm.spawn_native(module, arg, opts)
 
   @doc """
   Returns DREAM runtime build metadata.
@@ -44,7 +32,7 @@ defmodule DreamVm do
   @doc """
   Returns runtime resource usage counters for `target`.
   """
-  @spec resource_info(term()) :: map()
+  @spec resource_info(term()) :: term()
   def resource_info(target), do: :dreamvm.resource_info(target)
 
   @doc """
@@ -60,28 +48,29 @@ defmodule DreamVm do
   def compat_report, do: :dreamvm.compat_report()
 
   @doc """
-  Returns registered native actor and service descriptors.
-  """
-  @spec native_info() :: map()
-  def native_info, do: :dreamvm.native_info()
-
-  @doc """
-  Returns native actor and service metadata for `target`.
-  """
-  @spec native_info(term()) :: map()
-  def native_info(target), do: :dreamvm.native_info(target)
-
-  @doc """
-  Captures a runtime snapshot for `target`.
+  Captures a runtime snapshot using options `opts`.
   """
   @spec snapshot(term()) :: term()
-  def snapshot(target), do: :dreamvm.snapshot(target)
+  def snapshot(opts), do: :dreamvm.snapshot(opts)
 
   @doc """
-  Returns incident diagnostics for `target`.
+  Returns incident diagnostics for `incident_id`.
   """
   @spec incident_info(term()) :: term()
-  def incident_info(target), do: :dreamvm.incident_info(target)
+  def incident_info(incident_id), do: :dreamvm.incident_info(incident_id)
+
+  @doc """
+  Tags the calling process's causal request context with `metadata`.
+  """
+  @spec context(term()) :: term()
+  def context(metadata), do: :dreamvm.context(metadata)
+
+  @doc """
+  Returns causal request-context metadata for `target` (`:self`, a local `pid()`,
+  `:all`, or a positive integer context identifier).
+  """
+  @spec context_info(:self | pid() | :all | pos_integer()) :: term()
+  def context_info(target), do: :dreamvm.context_info(target)
 
   @doc """
   Returns a live snapshot of top processes and allocator stripes.
@@ -90,7 +79,7 @@ defmodule DreamVm do
   def top(opts \\ %{}), do: :dreamvm.top(opts)
 end
 
-defmodule DreamVm.Native do
+defmodule DreamVM.Native do
   @moduledoc """
   Idiomatic Elixir facade over DREAM's `:dreamvm_native` process supervision and state hooks.
   """
@@ -98,22 +87,17 @@ defmodule DreamVm.Native do
   @compile {:no_warn_undefined, [:dreamvm_native]}
 
   @doc """
-  Spawns and links a registered native process.
+  Spawns and links a registered native Rust service under its `type` atom.
   """
-  @spec spawn_link(module(), term()) :: pid()
-  def spawn_link(module, arg), do: :dreamvm_native.spawn_link(module, arg)
+  @spec spawn_link(atom(), term()) :: {:ok, pid()} | {:error, term()}
+  def spawn_link(type, arg), do: :dreamvm_native.spawn_link(type, arg)
 
   @doc """
-  Spawns and links a registered native process with options.
+  Spawns and links a registered native Rust service registered under `registered_name`.
   """
-  @spec spawn_link(module(), term(), term()) :: pid()
-  def spawn_link(module, arg, opts), do: :dreamvm_native.spawn_link(module, arg, opts)
-
-  @doc """
-  Returns native runtime build metadata.
-  """
-  @spec build_info() :: map()
-  def build_info, do: :dreamvm_native.build_info()
+  @spec spawn_link(atom(), term(), registered_name :: atom()) :: {:ok, pid()} | {:error, term()}
+  def spawn_link(type, arg, registered_name),
+    do: :dreamvm_native.spawn_link(type, arg, registered_name)
 
   @doc """
   Reads typed state from native process `pid`.
@@ -122,10 +106,10 @@ defmodule DreamVm.Native do
   def get_state(pid), do: :dreamvm_native.get_state(pid)
 
   @doc """
-  Reads typed state from native process `pid` with timeout or options.
+  Reads typed state from native process `pid` with timeout.
   """
-  @spec get_state(pid(), term()) :: term()
-  def get_state(pid, opts), do: :dreamvm_native.get_state(pid, opts)
+  @spec get_state(pid(), timeout()) :: term()
+  def get_state(pid, timeout), do: :dreamvm_native.get_state(pid, timeout)
 
   @doc """
   Inspects native process state for `pid`.
@@ -134,37 +118,37 @@ defmodule DreamVm.Native do
   def inspect_state(pid), do: :dreamvm_native.inspect_state(pid)
 
   @doc """
-  Inspects native process state for `pid` with options.
+  Inspects native process state for `pid` with timeout.
   """
-  @spec inspect_state(pid(), term()) :: term()
-  def inspect_state(pid, opts), do: :dreamvm_native.inspect_state(pid, opts)
+  @spec inspect_state(pid(), timeout()) :: term()
+  def inspect_state(pid, timeout), do: :dreamvm_native.inspect_state(pid, timeout)
 
   @doc """
-  Returns metadata for all native processes.
+  Returns grouped cohort metadata for all native processes.
   """
-  @spec info() :: map()
+  @spec info() :: [map()]
   def info, do: :dreamvm_native.info()
 
   @doc """
-  Returns metadata for native target `target`.
+  Returns metadata for native process `pid`.
   """
-  @spec info(term()) :: map()
-  def info(target), do: :dreamvm_native.info(target)
+  @spec info(pid()) :: map() | :undefined
+  def info(pid), do: :dreamvm_native.info(pid)
 
   @doc """
-  Returns native process resource counters.
+  Returns native resource counters across all registered resource types.
   """
   @spec resource_info() :: map()
   def resource_info, do: :dreamvm_native.resource_info()
 
   @doc """
-  Returns native process resource counters for `target`.
+  Returns native resource counters for `label`.
   """
-  @spec resource_info(term()) :: map()
-  def resource_info(target), do: :dreamvm_native.resource_info(target)
+  @spec resource_info(term()) :: term()
+  def resource_info(label), do: :dreamvm_native.resource_info(label)
 end
 
-defmodule DreamVm.Sim do
+defmodule DreamVM.Sim do
   @moduledoc """
   Idiomatic Elixir facade over DREAM's deterministic `:dreamvm_sim` cluster and fault simulator.
   """
@@ -186,7 +170,7 @@ defmodule DreamVm.Sim do
   @doc """
   Lists simulated cluster node names.
   """
-  @spec node_names() :: [atom()]
+  @spec node_names() :: [atom()] | {:error, :not_in_simulation}
   def node_names, do: :dreamvm_sim.node_names()
 
   @doc """
@@ -204,7 +188,7 @@ defmodule DreamVm.Sim do
   @doc """
   Heals all simulated network partitions.
   """
-  @spec heal_network() :: :ok
+  @spec heal_network() :: :ok | {:error, :not_in_simulation}
   def heal_network, do: :dreamvm_sim.heal_network()
 
   @doc """
@@ -233,209 +217,101 @@ defmodule DreamVm.Sim do
   def inject_fs_fault(target, op, action), do: :dreamvm_sim.inject_fs_fault(target, op, action)
 
   @doc """
-  Checks or clears simulated filesystem fault state for `target`.
+  Checks simulated filesystem fault state for `target`.
   """
-  @spec check_fs_fault(term()) :: term()
+  @spec check_fs_fault(term()) :: :ok | {:error, atom()}
   def check_fs_fault(target), do: :dreamvm_sim.check_fs_fault(target)
 
   @doc """
   Clears all injected simulated filesystem faults.
   """
-  @spec clear_fs_faults() :: :ok
+  @spec clear_fs_faults() :: :ok | {:error, :not_in_simulation}
   def clear_fs_faults, do: :dreamvm_sim.clear_fs_faults()
 end
 
-defmodule DreamVm.Grain do
+defmodule DreamVM.Debug do
   @moduledoc """
-  Idiomatic Elixir behaviour and facade over DREAM's `:dreamvm_grain` virtual actor runtime.
+  Idiomatic Elixir facade over DREAM's `:dreamvm_debug` breakpoints, shadow stacks, freeze leases, and state lineage hooks.
   """
 
-  @compile {:no_warn_undefined, [:dreamvm_grain]}
-
-  @type grain_key :: {atom(), term()}
-  @type restored_state :: :fresh | {:snapshot, term()}
-
-  @callback activate(id :: term(), restored :: restored_state()) ::
-              {:ok, state :: term()} | {:error, reason :: term()}
-
-  @callback handle_call(req :: term(), from :: term(), state :: term()) ::
-              {:reply, term()}
-              | {:reply, term(), term()}
-              | :noreply
-              | {:noreply, term()}
-              | {:call_and_continue, grain_key(), term(), timeout(), term()}
-              | {:error, term()}
-
-  @callback handle_cast(msg :: term(), state :: term()) ::
-              :noreply
-              | {:noreply, term()}
-              | :ok
-              | {:ok, term()}
-              | {:call_and_continue, grain_key(), term(), timeout(), term()}
-
-  @callback handle_reminder(reminder :: map(), state :: term()) ::
-              :noreply | {:noreply, term()} | :ok | {:ok, term()} | {:error, term()}
-
-  @callback handle_continue(arg :: {term(), term()}, latest_state :: term()) ::
-              {:reply, term()}
-              | {:reply, term(), term()}
-              | :noreply
-              | {:noreply, term()}
-              | {:call_and_continue, grain_key(), term(), timeout(), term()}
-              | {:error, term()}
-
-  @callback passivate(state :: term()) ::
-              :ok | {:ok, term()} | {:error, term()}
-
-  @callback upcast(from_schema :: pos_integer(), old_state :: term()) ::
-              {:ok, term()} | {:error, term()}
-
-  @callback upcast_entry(from_schema :: pos_integer(), old_entry :: term()) ::
-              {:ok, term()} | {:error, term()}
-
-  @callback merge(winner_state :: term(), branch_state :: term(), branch_meta :: map()) ::
-              {:ok, term()} | {:error, term()}
-
-  @optional_callbacks [
-    handle_cast: 2,
-    handle_reminder: 2,
-    handle_continue: 2,
-    passivate: 1,
-    upcast: 2,
-    upcast_entry: 2,
-    merge: 3
-  ]
+  @compile {:no_warn_undefined, [:dreamvm_debug]}
 
   @doc """
-  Configures the calling module as a `DreamVm.Grain` virtual actor.
+  Reads captured tail-call frames for `target`.
   """
-  defmacro __using__(opts) do
-    quote location: :keep, bind_quoted: [opts: opts] do
-      @behaviour DreamVm.Grain
-
-      @__dreamvm_grain_opts__ Map.new(opts)
-
-      @doc false
-      def __grain_options__, do: @__dreamvm_grain_opts__
-
-      @doc """
-      Registers this grain module with the local DREAM grain host.
-      """
-      def register_grain(extra_opts \\ %{}) do
-        merged = Map.merge(@__dreamvm_grain_opts__, Map.new(extra_opts))
-        :dreamvm_grain.register_type(__MODULE__, Map.put_new(merged, :module, __MODULE__))
-      end
-    end
-  end
+  @spec shadow_stack(term()) :: term()
+  def shadow_stack(target), do: :dreamvm_debug.shadow_stack(target)
 
   @doc """
-  Registers `grain_type` with default or module-declared options.
+  Arms or disarms tail-call frame capture on `target` with `opts`.
   """
-  @spec register_type(atom()) :: :ok | {:error, term()}
-  def register_type(grain_type), do: :dreamvm_grain.register_type(grain_type)
+  @spec shadow_stack(term(), term()) :: term()
+  def shadow_stack(target, opts), do: :dreamvm_debug.shadow_stack(target, opts)
 
   @doc """
-  Registers `grain_type` with explicit `opts` (keyword list or map).
+  Arms or disarms copy-on-write breakpoint trapping on `target`.
   """
-  @spec register_type(atom(), keyword() | map()) :: :ok | {:error, term()}
-  def register_type(grain_type, opts) when is_list(opts),
-    do: :dreamvm_grain.register_type(grain_type, Map.new(opts))
-
-  def register_type(grain_type, opts) when is_map(opts),
-    do: :dreamvm_grain.register_type(grain_type, opts)
+  @spec arm_break(pid(), boolean()) :: term()
+  def arm_break(target, enable), do: :dreamvm_debug.arm_break(target, enable)
 
   @doc """
-  Sends a synchronous request to `target` (`{grain_type, id}`).
+  Enables or disables a line breakpoint in `module` at `line`.
   """
-  @spec call(grain_key(), term()) :: term()
-  def call(target, req), do: :dreamvm_grain.call(target, req)
+  @spec breakpoint(module(), pos_integer(), boolean()) :: term()
+  def breakpoint(module, line, enable), do: :dreamvm_debug.breakpoint(module, line, enable)
 
   @doc """
-  Sends a synchronous request to `target` (`{grain_type, id}`) with timeout or options.
+  Lists active breakpoints for `module`.
   """
-  @spec call(grain_key(), term(), timeout() | keyword() | map()) :: term()
-  def call(target, req, opts) when is_list(opts),
-    do: :dreamvm_grain.call(target, req, Map.new(opts))
-
-  def call(target, req, timeout_or_opts),
-    do: :dreamvm_grain.call(target, req, timeout_or_opts)
+  @spec breakpoints(module()) :: term()
+  def breakpoints(module), do: :dreamvm_debug.breakpoints(module)
 
   @doc """
-  Sends an asynchronous fire-and-forget message to `target` (`{grain_type, id}`).
+  Freezes `target` under `scope` (`:process`, `:tree`, or `:node`) with default auto-thaw lease.
   """
-  @spec cast(grain_key(), term()) :: :ok | {:error, term()}
-  def cast(target, msg), do: :dreamvm_grain.cast(target, msg)
+  @spec freeze(term(), atom()) :: term()
+  def freeze(target, scope), do: :dreamvm_debug.freeze(target, scope)
 
   @doc """
-  Reloads the latest actor state inside a grain turn and refreshes `observed_rev`.
+  Freezes `target` under `scope` with explicit `lease_ms` duration.
   """
-  @spec state() :: term()
-  def state, do: :dreamvm_grain.state()
+  @spec freeze(term(), atom(), pos_integer()) :: term()
+  def freeze(target, scope, lease_ms), do: :dreamvm_debug.freeze(target, scope, lease_ms)
 
   @doc """
-  Updates the actor state cell inside a grain turn, advancing `state_rev`.
+  Releases freeze lease `lease_id`.
   """
-  @spec put_state(term()) :: :ok
-  def put_state(new_state), do: :dreamvm_grain.put_state(new_state)
+  @spec thaw(term()) :: term()
+  def thaw(lease_id), do: :dreamvm_debug.thaw(lease_id)
 
   @doc """
-  Persists a fenced snapshot of the current actor state.
+  Returns active debug guardrails and freeze leases.
   """
-  @spec persist() :: :ok | {:error, term()}
-  def persist, do: :dreamvm_grain.persist()
+  @spec guardrails() :: term()
+  def guardrails, do: :dreamvm_debug.guardrails()
 
   @doc """
-  Updates the actor state cell to `new_state` and persists a fenced snapshot.
+  Arms or disarms state-lineage ring recording on `target`.
   """
-  @spec persist(term()) :: :ok | {:error, term()}
-  def persist(new_state), do: :dreamvm_grain.persist(new_state)
+  @spec arm_lineage(term(), boolean()) :: term()
+  def arm_lineage(target, enable), do: :dreamvm_debug.arm_lineage(target, enable)
 
   @doc """
-  Executes `fun` once during live execution and replays its recorded result during crash recovery.
+  Reads recorded state-lineage transitions for `target`.
   """
-  @spec effect(term(), (-> term())) :: term()
-  def effect(label, fun), do: :dreamvm_grain.effect(label, fun)
+  @spec lineage(term()) :: term()
+  def lineage(target), do: :dreamvm_debug.lineage(target)
 
   @doc """
-  Schedules a durable reminder on the active grain.
+  Arms causal context propagation on the calling process with `metadata`.
   """
-  @spec schedule_reminder(term(), term(), term()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def schedule_reminder(name, schedule, payload),
-    do: :dreamvm_grain.schedule_reminder(name, schedule, payload)
+  @spec arm_context(term()) :: term()
+  def arm_context(metadata), do: :dreamvm_debug.arm_context(metadata)
 
   @doc """
-  Cancels a previously scheduled durable `reminder_id`.
+  Arms causal context propagation on `target_or_rule` with `metadata`.
   """
-  @spec cancel_reminder(term()) :: {:ok, boolean()} | {:error, term()}
-  def cancel_reminder(reminder_id), do: :dreamvm_grain.cancel_reminder(reminder_id)
-
-  @doc """
-  Requests cooperative passivation once the active turn completes.
-  """
-  @spec passivate() :: :ok
-  def passivate, do: :dreamvm_grain.passivate()
-
-  @doc """
-  Migrates locally resident grains to `target_node` using live chunked handoff.
-  """
-  @spec drain(atom() | binary()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def drain(target_node), do: :dreamvm_grain.drain(target_node)
-
-  @doc """
-  Compacts stored snapshots and journals for `grain_type` to the active schema version.
-  """
-  @spec rewrite(atom()) :: {:ok, non_neg_integer()} | {:error, term()}
-  def rewrite(grain_type), do: :dreamvm_grain.rewrite(grain_type)
-
-  @doc """
-  Returns node-wide grain observability counters and Top-K hot grains.
-  """
-  @spec info() :: map()
-  def info, do: :dreamvm_grain.info()
-
-  @doc """
-  Returns observability metadata for `target` (`grain_type` or `{grain_type, id}`).
-  """
-  @spec info(term()) :: term()
-  def info(target), do: :dreamvm_grain.info(target)
+  @spec arm_context(term(), term()) :: term()
+  def arm_context(target_or_rule, metadata),
+    do: :dreamvm_debug.arm_context(target_or_rule, metadata)
 end

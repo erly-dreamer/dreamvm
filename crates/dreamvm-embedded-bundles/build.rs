@@ -56,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
     println!("cargo:rerun-if-changed=sources/dreamvm_elixir.ex");
+    println!("cargo:rerun-if-changed=../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex");
     println!("cargo:rerun-if-changed=../../mise.toml");
     println!("cargo:rerun-if-changed=../../licenses/otp");
     println!("cargo:rerun-if-changed=../../licenses/elixir");
@@ -864,11 +865,24 @@ fn pinned_tool_version(key: &str) -> Option<String> {
 /// per-`OUT_DIR` build state and never travels, so a same-host hash is the
 /// right granularity.
 fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, Vec<u8>)> {
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("sources/dreamvm_elixir.ex");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root above crates/dreamvm-embedded-bundles");
+    let wrapper_rel = "crates/dreamvm-embedded-bundles/sources/dreamvm_elixir.ex";
+    let grain_rel = "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex";
+    let source = workspace_root.join(wrapper_rel);
+    let grain_source = workspace_root.join(grain_rel);
     assert!(
         source.is_file(),
         "dreamvm-embedded-bundles: missing Elixir wrapper source at {}",
         source.display()
+    );
+    assert!(
+        grain_source.is_file(),
+        "dreamvm-embedded-bundles: missing DreamVM.Grain source at {}",
+        grain_source.display()
     );
     let ebin_out = out_dir.join("dreamvm_elixir_ebin");
     let _ = std::fs::remove_dir_all(&ebin_out);
@@ -891,9 +905,11 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
     };
 
     let mut cmd = std::process::Command::new(&elixirc_bin);
-    cmd.arg("-o")
+    cmd.current_dir(workspace_root)
+        .arg("-o")
         .arg(&ebin_out)
-        .arg(&source)
+        .arg(wrapper_rel)
+        .arg(grain_rel)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().unwrap_or_else(|err| {
@@ -961,30 +977,157 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
     );
 
     let mut entries = Vec::new();
-    for beam_name in [
-        "Elixir.DreamVm.beam",
-        "Elixir.DreamVm.Grain.beam",
-        "Elixir.DreamVm.Native.beam",
-        "Elixir.DreamVm.Sim.beam",
+    for (beam_name, src_rel) in [
+        ("Elixir.DreamVM.beam", wrapper_rel),
+        ("Elixir.DreamVM.Debug.beam", wrapper_rel),
+        ("Elixir.DreamVM.Grain.beam", grain_rel),
+        ("Elixir.DreamVM.Native.beam", wrapper_rel),
+        ("Elixir.DreamVM.Sim.beam", wrapper_rel),
     ] {
         let path = ebin_out.join(beam_name);
-        let bytes = std::fs::read(&path).unwrap_or_else(|err| {
+        let raw_bytes = std::fs::read(&path).unwrap_or_else(|err| {
             panic!(
                 "dreamvm-embedded-bundles: expected compiled {} at {}: {err}",
                 beam_name,
                 path.display()
             )
         });
+        let bytes = normalize_elixir_beam_paths(&raw_bytes, src_rel, beam_name);
         entries.push((format!("lib/elixir/ebin/{beam_name}"), bytes));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
 }
 
+/// Strip build-host checkout prefixes from `Dbgi`, `Docs`, `CInf`, and `Attr` chunks
+/// (preserving `module_md5`) so embedded `Elixir.DreamVM*.beam` entries are hermetic.
+fn normalize_elixir_beam_paths(original: &[u8], src_rel: &str, beam_name: &str) -> Vec<u8> {
+    const VERSION_BYTE: u8 = 131;
+    const COMPRESSED_TAG: u8 = 80;
+    const PATH_CHUNKS: &[[u8; 4]] = &[*b"Dbgi", *b"Docs", *b"CInf", *b"Attr"];
+
+    fn is_abs_source_path(bytes: &[u8], rel: &[u8]) -> bool {
+        (bytes.first() == Some(&b'/')
+            || (bytes.len() > 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/')))
+            && bytes.ends_with(rel)
+    }
+
+    fn rewrite_term_paths(term: &mut erly_etf::Term, rel: &[u8]) -> bool {
+        use erly_etf::Term;
+        match term {
+            Term::Binary(bytes) => {
+                if is_abs_source_path(bytes, rel) {
+                    bytes.clear();
+                    bytes.extend_from_slice(rel);
+                    return true;
+                }
+                false
+            }
+            Term::List { elements, tail } => {
+                if matches!(tail.as_ref(), Term::Nil) && !elements.is_empty() {
+                    let composed: Vec<u8> = elements
+                        .iter()
+                        .filter_map(|e| match e {
+                            Term::SmallInteger(b) => Some(*b),
+                            _ => None,
+                        })
+                        .collect();
+                    if composed.len() == elements.len() && is_abs_source_path(&composed, rel) {
+                        elements.clear();
+                        for &b in rel {
+                            elements.push(Term::SmallInteger(b));
+                        }
+                        return true;
+                    }
+                }
+                let mut changed = false;
+                for e in elements.iter_mut() {
+                    changed |= rewrite_term_paths(e, rel);
+                }
+                changed |= rewrite_term_paths(tail, rel);
+                changed
+            }
+            Term::Tuple(els) => {
+                let mut changed = false;
+                for e in els.iter_mut() {
+                    changed |= rewrite_term_paths(e, rel);
+                }
+                changed
+            }
+            Term::Map(pairs) => {
+                let mut changed = false;
+                for (k, v) in pairs.iter_mut() {
+                    changed |= rewrite_term_paths(k, rel);
+                    changed |= rewrite_term_paths(v, rel);
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    let parsed = erly_beam::ParsedBeam::parse(original)
+        .unwrap_or_else(|e| panic!("parse compiled {beam_name}: {e}"));
+    let md5_before = parsed.module_md5();
+    let rel_bytes = src_rel.as_bytes();
+    let mut chunks = parsed.to_chunks();
+    let mut touched = false;
+
+    for chunk in &mut chunks {
+        if !PATH_CHUNKS.contains(&chunk.id) {
+            continue;
+        }
+        let was_compressed = chunk.data.len() >= 6
+            && chunk.data[0] == VERSION_BYTE
+            && chunk.data[1] == COMPRESSED_TAG;
+        let mut term = erly_etf::decode_with_prefix(&chunk.data)
+            .unwrap_or_else(|e| panic!("decode ETF chunk in {beam_name}: {e}"));
+        if !rewrite_term_paths(&mut term, rel_bytes) {
+            continue;
+        }
+        touched = true;
+        let raw = erly_etf::encode_with_prefix(&term);
+        chunk.data = if was_compressed {
+            use std::io::Write as _;
+            let inner = &raw[1..];
+            let mut out = Vec::with_capacity(6 + raw.len() / 2);
+            out.push(VERSION_BYTE);
+            out.push(COMPRESSED_TAG);
+            out.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(inner).expect("zlib compress chunk");
+            out.extend_from_slice(&enc.finish().expect("zlib finish chunk"));
+            out
+        } else {
+            raw
+        };
+    }
+
+    if !touched {
+        return original.to_vec();
+    }
+    let reencoded = erly_beam::encode_chunks(&chunks)
+        .unwrap_or_else(|e| panic!("re-encode normalized {beam_name}: {e}"));
+    let md5_after = erly_beam::ParsedBeam::parse(&reencoded)
+        .unwrap_or_else(|e| panic!("re-parse normalized {beam_name}: {e}"))
+        .module_md5();
+    assert_eq!(
+        md5_before, md5_after,
+        "module_md5 changed when normalizing paths in {beam_name}"
+    );
+    reencoded
+}
+
 fn build_script_hash() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for name in ["build.rs", "build_support.rs", "sources/dreamvm_elixir.ex"] {
+    for name in [
+        "build.rs",
+        "build_support.rs",
+        "sources/dreamvm_elixir.ex",
+        "../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
+    ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
         std::fs::read(&path).unwrap_or_default().hash(&mut hasher);
     }

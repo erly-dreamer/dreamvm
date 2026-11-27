@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `dreamvm:spawn_native/2,3`: BEAM code starts Rust children by type atom.
+//! `dreamvm_native:spawn_link/2,3`: BEAM code starts Rust children by type atom.
 //!
 //! `dreamvm::register_service!` links a [`CompiledNativeChildRegistration`]
 //! into the executable. A VM runtime can also provide its own Rust children
@@ -9,8 +9,8 @@
 //! [`NativeChildHost`], keyed by its atom table, so the BIF reaches the `Node`
 //! of the VM that is executing it.
 //!
-//! `dreamvm:spawn_native/2,3` is Erlang code in the [`DREAMVM_MODULE_BEAM`](crate::DREAMVM_MODULE_BEAM)
-//! support module (`sources/dreamvm.erl`). It calls the internal
+//! `dreamvm_native:spawn_link/2,3` is Erlang code in the [`DREAMVM_NATIVE_MODULE_BEAM`](crate::DREAMVM_NATIVE_MODULE_BEAM)
+//! support module (`sources/dreamvm_native.erl`). It calls the internal
 //! `'__dreamvm_host':start_native_child/6` BIF, which answers at once when no
 //! Rust code has to run. Otherwise the BIF hands the registration's `prepare`
 //! and the service initializer to a host thread and returns `pending`; the
@@ -28,7 +28,7 @@
 //! - `{error, notsup}` on a VM without a native child host.
 //!
 //! An unknown type raises `error:{unknown_native_type, Type, KnownTypes}` from
-//! `dreamvm:spawn_native/2,3`.
+//! `dreamvm_native:spawn_link/2,3`.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -65,7 +65,7 @@ pub type PrepareRegisteredServiceFn = fn(
 
 /// Link-time registration entry created by `dreamvm::register_service!`.
 pub struct CompiledNativeChildRegistration {
-    /// Exact type atom name passed to `dreamvm:spawn_native/2,3`.
+    /// Exact type atom name passed to `dreamvm_native:spawn_link/2,3`.
     pub name: &'static str,
     /// Decodes the init term and builds a [`ServiceSpec`].
     pub prepare: PrepareRegisteredServiceFn,
@@ -123,7 +123,7 @@ fn registrations() -> &'static HashMap<&'static str, &'static CompiledNativeChil
 /// Builds the service home for a VM-provided type, or `None` for another type.
 pub type VmNativeChildStart = fn(&str, &Arc<AtomTable>) -> Option<Box<dyn ServiceHomeObj>>;
 
-/// Rust children that a VM runtime itself provides to `dreamvm:spawn_native/2,3`.
+/// Rust children that a VM runtime itself provides to `dreamvm_native:spawn_link/2,3`.
 #[derive(Clone, Copy)]
 pub struct VmNativeChildren {
     /// Type atom names this runtime provides.
@@ -132,7 +132,7 @@ pub struct VmNativeChildren {
     pub start: VmNativeChildStart,
 }
 
-/// The `Node` that `dreamvm:spawn_native/2,3` starts children on for one VM.
+/// The `Node` that `dreamvm_native:spawn_link/2,3` starts children on for one VM.
 pub(crate) struct NativeChildHost {
     key: usize,
     pub(crate) node: Node,
@@ -147,7 +147,7 @@ fn host_key(atoms: &AtomTable) -> usize {
 }
 
 impl NativeChildHost {
-    /// Makes `node` the target of `dreamvm:spawn_native/2,3` calls on its VM.
+    /// Makes `node` the target of `dreamvm_native:spawn_link/2,3` calls on its VM.
     ///
     /// # Panics
     ///
@@ -208,7 +208,7 @@ impl Drop for NativeChildHost {
 /// Starts registered Rust children for a BEAM VM that another runtime owns.
 ///
 /// The `dreamvm` command-line engine runs BEAM code on its own VM. Attaching
-/// gives that VM's `dreamvm:spawn_native/2,3` calls the services linked in
+/// gives that VM's `dreamvm_native:spawn_link/2,3` calls the services linked in
 /// through `dreamvm::register_service!` plus the engine's own
 /// `vm_children`. Keep the attachment alive for as long as the VM runs BEAM
 /// code; dropping it stops the attached Rust host.
@@ -443,8 +443,8 @@ fn parentage(
 /// `'__dreamvm_host':start_native_child(Ref, Type, Arguments, Name,
 /// GroupLeader, Ancestors)`.
 ///
-/// Returns the final `spawn_native` result, `{raise, Reason}`, or `pending`
-/// when a host thread will send `{Ref, Result}` to the caller.
+/// Returns the final `dreamvm_native:spawn_link` result, `{raise, Reason}`, or
+/// `pending` when a host thread will send `{Ref, Result}` to the caller.
 fn start_native_child<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     ref_raw: RawWord,
@@ -654,7 +654,6 @@ pub(crate) fn native_child_bif_link_anchor() -> usize {
     .len()
         + crate::blocking_pool_info::link_anchor()
         + crate::code_info::link_anchor()
-        + crate::native_info::link_anchor()
         + crate::snapshot_bifs::link_anchor();
     #[cfg(feature = "grains")]
     {

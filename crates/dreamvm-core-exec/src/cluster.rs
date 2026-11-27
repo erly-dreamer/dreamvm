@@ -6798,6 +6798,9 @@ pub(crate) const LINEAGE_INSPECT_ASK: u8 = u8::MAX - 2;
 /// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks `target`
 /// to apply `process_flag(Pid, save_calls, Depth)` and reply `{ok, Prev}`.
 pub(crate) const SET_SAVE_CALLS_ASK: u8 = u8::MAX - 3;
+/// The `arity` of a [`SignalEnvelope::ProcessInfoRequest`] that asks for
+/// `dreamvm:context_info(Pid)` on a foreign live process.
+pub(crate) const CAUSAL_CONTEXT_INSPECT_ASK: u8 = u8::MAX - 4;
 
 fn update_jit_exclude_gate(gates: &mut u32, cold: Option<&dreamvm_core_actor::ColdSuspendedState>) {
     let needs_exclude = (*gates
@@ -16871,6 +16874,10 @@ fn answer_process_info(
             Some(crate::dream_debug::build_lineage_map(
                 env,
                 (*kctx.gates & gate_bits::STATE_LINEAGE) != 0,
+            ))
+        } else if ask.arity == CAUSAL_CONTEXT_INSPECT_ASK {
+            Some(crate::dream_debug::build_process_context_info_reply(
+                env, kctx,
             ))
         } else if ask.arity == SET_SAVE_CALLS_ASK {
             items_w

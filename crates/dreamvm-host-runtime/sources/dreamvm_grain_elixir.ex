@@ -1,4 +1,4 @@
-defmodule DreamVm.Grain do
+defmodule DreamVM.Grain do
   @moduledoc """
   Idiomatic Elixir behaviour and facade over DREAM's `:dreamvm_grain` virtual actor runtime.
   """
@@ -60,11 +60,12 @@ defmodule DreamVm.Grain do
   ]
 
   @doc """
-  Configures the calling module as a `DreamVm.Grain` virtual actor.
+  Configures the calling module as a `DreamVM.Grain` virtual actor.
   """
   defmacro __using__(opts) do
-    quote location: :keep, bind_quoted: [opts: opts] do
-      @behaviour DreamVm.Grain
+    quote file: "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
+          bind_quoted: [opts: opts] do
+      @behaviour DreamVM.Grain
 
       @__dreamvm_grain_opts__ Map.new(opts)
 

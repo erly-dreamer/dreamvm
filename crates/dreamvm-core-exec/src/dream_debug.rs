@@ -1175,9 +1175,46 @@ fn build_context_record_map(
     )
 }
 
-fn get_context_info(
+pub(crate) fn build_process_context_info_reply(
     env: &mut InterpTurnEnv<'_, '_>,
     kctx: &KernelTurnCtx<'_>,
+) -> RawWord {
+    let atoms = env.atoms.expect("atom table");
+    let Some(tok) = env
+        .cold_suspended
+        .as_deref()
+        .and_then(|c| c.causal_token.as_deref())
+        .copied()
+    else {
+        return RawWord::atom(atoms.intern("undefined"));
+    };
+    if let Some(rec) = kctx.dir.causal_contexts.get_for_token(&tok) {
+        let map = build_context_record_map(env, &rec);
+        let serial_k = RawWord::atom(atoms.intern("current_serial"));
+        env.saved_words.push(map);
+        let cur_map = alloc_flatmap_gc(
+            env,
+            &[
+                (
+                    RawWord::atom(atoms.intern("context")),
+                    env.saved_words[env.saved_words.len() - 1],
+                ),
+                (
+                    serial_k,
+                    RawWord::small((tok.serial & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                ),
+                (RawWord::atom(atoms.intern("parent_pid")), tok.parent_pid),
+            ],
+        );
+        let _ = env.saved_words.pop();
+        return alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), cur_map]);
+    }
+    RawWord::atom(atoms.intern("undefined"))
+}
+
+fn get_context_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
     reds: u32,
     invocation: (&str, &str),
@@ -1186,37 +1223,33 @@ fn get_context_info(
     let Some(atoms) = env.atoms else {
         return badarg_at(env, pc, reds, invocation, 1);
     };
-    if spec == RawWord::atom(atoms.intern("self")) {
-        let Some(tok) = env
-            .cold_suspended
-            .as_deref()
-            .and_then(|c| c.causal_token.as_deref())
-            .copied()
-        else {
+    if let Some(reply) = env
+        .cold_suspended
+        .as_mut()
+        .and_then(|c| c.process_info_reply.take())
+    {
+        let reply = reply.materialize_into(env.heap);
+        return Ok(match crate::cluster::tuple2_elements(env.heap, reply) {
+            Some([_, answer]) => answer,
+            None => RawWord::atom(atoms.intern("undefined")),
+        });
+    }
+    if spec == RawWord::atom(atoms.intern("self")) || spec == env.self_pid {
+        return Ok(build_process_context_info_reply(env, kctx));
+    }
+    if spec.as_pid().is_some() {
+        if !kctx.dir.is_alive(spec) {
             return Ok(RawWord::atom(atoms.intern("undefined")));
-        };
-        if let Some(rec) = kctx.dir.causal_contexts.get_for_token(&tok) {
-            let map = build_context_record_map(env, &rec);
-            let serial_k = RawWord::atom(atoms.intern("current_serial"));
-            env.saved_words.push(map);
-            let cur_map = alloc_flatmap_gc(
-                env,
-                &[
-                    (
-                        RawWord::atom(atoms.intern("context")),
-                        env.saved_words[env.saved_words.len() - 1],
-                    ),
-                    (
-                        serial_k,
-                        RawWord::small((tok.serial & 0x0FFF_FFFF_FFFF_FFFF) as i64),
-                    ),
-                    (RawWord::atom(atoms.intern("parent_pid")), tok.parent_pid),
-                ],
-            );
-            let _ = env.saved_words.pop();
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), cur_map]));
         }
-        return Ok(RawWord::atom(atoms.intern("undefined")));
+        return Err(crate::cluster::park_on_target_answer(
+            env,
+            kctx,
+            pc,
+            reds,
+            spec,
+            DetachedTerm::immediate(RawWord::nil()),
+            crate::cluster::CAUSAL_CONTEXT_INSPECT_ASK,
+        ));
     }
     if spec == RawWord::atom(atoms.intern("all")) {
         let all = kctx.dir.causal_contexts.recent();

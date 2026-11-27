@@ -1,4 +1,4 @@
-//! Micro-Core `CoreBifRegistration` entries for `os_mon:init/1` and `os_mon:stop/1`.
+//! Native BIF registrations for `os_mon:init/1` and `os_mon:stop/1`.
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
@@ -48,12 +48,12 @@ fn build_child_spec(
 ) -> RawWord {
     let service_atom = RawWord::atom(env.atoms.intern(service));
     let native_atom = RawWord::atom(env.atoms.intern(native_type));
-    let dreamvm = RawWord::atom(env.atoms.intern("dreamvm"));
-    let spawn_native = RawWord::atom(env.atoms.intern("spawn_native"));
+    let dreamvm_native = RawWord::atom(env.atoms.intern("dreamvm_native"));
+    let spawn_link = RawWord::atom(env.atoms.intern("spawn_link"));
     let permanent = RawWord::atom(env.atoms.intern("permanent"));
     let worker = RawWord::atom(env.atoms.intern("worker"));
     let start_args = alloc_list(env, &[native_atom, RawWord::nil(), service_atom]);
-    let start = alloc_tuple(env, &[dreamvm, spawn_native, start_args]);
+    let start = alloc_tuple(env, &[dreamvm_native, spawn_link, start_args]);
     let modules = alloc_list(env, &[service_atom]);
     alloc_tuple(
         env,

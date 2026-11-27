@@ -13,13 +13,13 @@ with clean `terminate` and `Drop` lifecycle handling.
 | [`gleam/src/gleam_service.gleam`](gleam/src/gleam_service.gleam) | **Gleam Domain Code** | Gleam client starting the OTP application, calling the counter, and stopping cleanly |
 | [`src/main.rs`](src/main.rs) | **DREAM / Rust Domain Code & Entrypoint** | Typed Rust `Counter` service registered via `register_service!`, plus VM startup |
 | [`gleam/src/gleam_service_bridge.erl`](gleam/src/gleam_service_bridge.erl) | **Erlang FFI Bridge** | Small Gleam FFI module calling standard OTP `application` and `gen_server` APIs |
-| [`beam/gleam_counter_sup.erl`](beam/gleam_counter_sup.erl) | **OTP Supervision** | Standard OTP supervisor spawning the Rust service via `dreamvm:spawn_native/3` |
+| [`beam/gleam_counter_sup.erl`](beam/gleam_counter_sup.erl) | **OTP Supervision** | Standard OTP supervisor spawning the Rust service via `dreamvm_native:spawn_link/3` |
 | [`beam/gleam_counter_app.erl`](beam/gleam_counter_app.erl), [`beam/gleam_counter.app`](beam/gleam_counter.app) | **OTP App Scaffolding** | Standard OTP application callback and `.app` descriptor |
 | [`build.rs`](build.rs), [`Cargo.toml`](Cargo.toml), [`gleam/gleam.toml`](gleam/gleam.toml) | **Build Scaffolding** | Compiles Gleam and Erlang sources at build time and bundles them with `dreamvm-build` |
 | [`tests/otp_counterpart.rs`](tests/otp_counterpart.rs), [`tests/otp/gleam_counter_otp.erl`](tests/otp/gleam_counter_otp.erl) | **Test Scaffolding** | Runs the same Gleam client against a stock OTP counter to verify behavioral parity |
 
 The Gleam client starts an ordinary OTP application. Its supervisor starts a
-registered Rust counter through `dreamvm:spawn_native/3`. Repeated
+registered Rust counter through `dreamvm_native:spawn_link/3`. Repeated
 `gen_server:call/2` requests return the same service PID and updated count.
 The counter traps exits, so stopping the application runs its `terminate`
 and drops the Rust state before the VM stops, as the supervisor's `shutdown`
@@ -61,7 +61,7 @@ dreamvm::register_service!("gleam_counter_factory", counter);
 ```
 
 The type name matches the atom in
-`dreamvm:spawn_native(gleam_counter_factory, {init, 0}, gleam_counter)`. The last argument
+`dreamvm_native:spawn_link(gleam_counter_factory, {init, 0}, gleam_counter)`. The last argument
 chooses the registered name. The child links to its actual supervisor, and
 startup returns after initialization is ready. Gleam's small Erlang bridge
 uses ordinary application and `gen_server` APIs; the Rust service owns its

@@ -9,7 +9,13 @@
     freeze/2,
     freeze/3,
     thaw/1,
-    guardrails/0
+    guardrails/0,
+    arm_lineage/2,
+    lineage/1,
+    arm_context/1,
+    arm_context/2,
+    context_info/1,
+    incident_info/1
 ]).
 
 shadow_stack(_Target) -> erlang:nif_error(undef).
@@ -21,3 +27,9 @@ freeze(_Target, _Scope) -> erlang:nif_error(undef).
 freeze(_Target, _Scope, _LeaseMs) -> erlang:nif_error(undef).
 thaw(_LeaseId) -> erlang:nif_error(undef).
 guardrails() -> erlang:nif_error(undef).
+arm_lineage(_Target, _Enable) -> erlang:nif_error(undef).
+lineage(_Target) -> erlang:nif_error(undef).
+arm_context(_Metadata) -> erlang:nif_error(undef).
+arm_context(_TargetOrRule, _Metadata) -> erlang:nif_error(undef).
+context_info(_Target) -> erlang:nif_error(undef).
+incident_info(_IncidentId) -> erlang:nif_error(undef).

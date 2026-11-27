@@ -1,5 +1,5 @@
 //! Qualification suite for `S6-C` Part 2:
-//! - BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVm.Grain` (`0` `tokio` required on `beam-core + grains`)
+//! - BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVM.Grain` (`0` `tokio` required on `beam-core + grains`)
 //! - `SandboxSurface::PureScript` isolation (`dreamvm_grain:*` rejected with `ScriptEvalError::Undef`)
 //! - Real BEAM `Actor` identity (`Pid`, `process_info`, `monitor`, reductions) & `StatelessWorker` pools
 //! - `state_rev: u64` lost-update guard across `call_chain` and `interleave` (`put_state/1`, `state/0`,
@@ -36,7 +36,7 @@ use dreamvm_test::toolchain::{
 use erly_etf::Term;
 
 const DREAMVM_GRAIN_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_grain.beam");
-const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVm.Grain.beam");
+const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVM.Grain.beam");
 
 fn compile_erl_batch(dir: &Path, sources: &[(&str, &str)]) -> PathBuf {
     let otp = OtpInstallation::discover().expect("pinned OTP installation");
@@ -46,10 +46,10 @@ fn compile_erl_batch(dir: &Path, sources: &[(&str, &str)]) -> PathBuf {
     fs::write(ebin.join("dreamvm_grain.beam"), DREAMVM_GRAIN_MODULE_BEAM)
         .expect("write dreamvm_grain.beam");
     fs::write(
-        ebin.join("Elixir.DreamVm.Grain.beam"),
+        ebin.join("Elixir.DreamVM.Grain.beam"),
         ELIXIR_DREAMVM_GRAIN_BEAM,
     )
-    .expect("write Elixir.DreamVm.Grain.beam");
+    .expect("write Elixir.DreamVM.Grain.beam");
 
     let mut erl_paths = Vec::with_capacity(sources.len());
     for (name, src) in sources {
@@ -142,7 +142,7 @@ fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -
         let p = entry.path();
         if p.extension().and_then(|s| s.to_str()) == Some("beam") {
             let fname = p.file_name().unwrap().to_string_lossy();
-            if fname != "dreamvm_grain.beam" && fname != "Elixir.DreamVm.Grain.beam" {
+            if fname != "dreamvm_grain.beam" && fname != "Elixir.DreamVM.Grain.beam" {
                 vm.load_file(&p).expect("load compiled .beam");
             }
         }
@@ -161,7 +161,7 @@ fn assert_eval_ok(vm: &mut VmIsolate, module: &str, func: &str) {
 }
 
 // ============================================================================
-// 1. Tokio-Free `beam-core + grains` Execution, Elixir `DreamVm.Grain`,
+// 1. Tokio-Free `beam-core + grains` Execution, Elixir `DreamVM.Grain`,
 //    `SyncGrainSpec` Interop, Real `Actor` `Pid`, & `PureScript` Sandbox Gate
 // ============================================================================
 
@@ -357,7 +357,7 @@ run_base() ->
 
 run_elixir() ->
     ok = 'Elixir.CoreElixirCounter':register_grain(),
-    {ok, 15} = 'Elixir.DreamVm.Grain':call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 15}),
+    {ok, 15} = 'Elixir.DreamVM.Grain':call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 15}),
     {ok, 22} = dreamvm_grain:call({'Elixir.CoreElixirCounter', <<"elx-1">>}, {inc, 7}),
     ok.
 "#;
@@ -374,7 +374,7 @@ run_elixir() ->
 
     let elixir_src = r#"
 defmodule CoreElixirCounter do
-  use DreamVm.Grain,
+  use DreamVM.Grain,
     mode: :single,
     durability: :snapshot
 
@@ -422,7 +422,7 @@ end
         "expected Undef or undef Exception in PureScript sandbox, got {indirect_err:?}"
     );
 
-    // 2. Verify Tokio-free `VmIsolate` runs Erlang grains, Elixir `DreamVm.Grain`, and Rust `SyncGrainSpec`!
+    // 2. Verify Tokio-free `VmIsolate` runs Erlang grains, Elixir `DreamVM.Grain`, and Rust `SyncGrainSpec`!
     let mut vm = new_core_vm_with_ebin(&ebin, elixir_opt.as_ref());
     let host = GrainHost::get_or_init_for_atoms(vm.atoms());
     host.register_sync_grain::<SyncPricingGrain>(Arc::new(InMemoryGrainStore::new()))
@@ -1255,7 +1255,7 @@ mod polyglot_cluster_suite {
             let p = entry.unwrap().path();
             if p.extension().and_then(|s| s.to_str()) == Some("beam") {
                 let fname = p.file_name().unwrap().to_string_lossy();
-                if fname != "dreamvm_grain.beam" && fname != "Elixir.DreamVm.Grain.beam" {
+                if fname != "dreamvm_grain.beam" && fname != "Elixir.DreamVM.Grain.beam" {
                     cfg = cfg.with_beam_bytes(fs::read(&p).unwrap());
                 }
             }
@@ -1376,7 +1376,7 @@ drain_to(TargetNodeAtom) ->
 
         let elixir_src = r#"
 defmodule PolyElixirTaxGrain do
-  use DreamVm.Grain,
+  use DreamVM.Grain,
     mode: :single,
     durability: :snapshot,
     reentrancy: :call_chain
@@ -1387,8 +1387,8 @@ defmodule PolyElixirTaxGrain do
 
   @impl true
   def handle_call({:compute_and_discount, rust_order_id}, _from, rate) do
-    _ = DreamVm.Grain.call({:poly_elixir_hook_counter, "hits"}, 1)
-    130 = DreamVm.Grain.call({:poly_rust_order, rust_order_id}, {:apply_discount, 20})
+    _ = DreamVM.Grain.call({:poly_elixir_hook_counter, "hits"}, 1)
+    130 = DreamVM.Grain.call({:poly_rust_order, rust_order_id}, {:apply_discount, 20})
     {:reply, rate, rate}
   end
 end

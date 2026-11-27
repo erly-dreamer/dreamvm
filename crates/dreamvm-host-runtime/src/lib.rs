@@ -49,7 +49,7 @@ pub mod distribution;
 pub mod embedded_node;
 #[cfg(feature = "runtime-base")]
 pub mod errors;
-/// BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVm.Grain` actor runtime.
+/// BEAM `-behaviour(dreamvm_grain)` and Elixir `DreamVM.Grain` actor runtime.
 ///
 /// stability: experimental
 #[cfg(all(feature = "beam-core", feature = "grains"))]
@@ -65,8 +65,6 @@ pub mod isolate;
 pub mod logging;
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 mod native_children;
-#[cfg(all(feature = "runtime-base", feature = "beam-core"))]
-mod native_info;
 #[cfg(feature = "runtime-base")]
 mod node_dest;
 #[cfg(feature = "runtime-base")]

@@ -24,12 +24,16 @@ dreamvm-core-word = { workspace = true }
 
 [build-dependencies]
 dreamvm-core-word = { workspace = true }
+erly-beam = { workspace = true }
+erly-etf = { workspace = true }
 flate2 = { workspace = true }
 zip = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
+erly-beam = { workspace = true }
+erly-etf = { workspace = true }
 flate2 = { workspace = true }
 tempfile = { workspace = true }
 zip = { workspace = true }

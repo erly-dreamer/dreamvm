@@ -178,21 +178,21 @@ const PROBE_ERL: &str = r#"
     crash_inspectable_scorer/0,
     take_snapshot/1,
     latest_incident/0,
-    resource_leaked_count/1
+    resource_leaked_count/1,
+    check_context_info_by_pid/0
 ]).
 
 spawn_and_check_scorer() ->
-    {ok, Pid} = dreamvm:spawn_native(dbg1_scorer, 42, scorer_inst),
+    {ok, Pid} = dreamvm_native:spawn_link(dbg1_scorer, 42, scorer_inst),
     {initial_call, IC} = erlang:process_info(Pid, initial_call),
     {current_function, CF} = erlang:process_info(Pid, current_function),
     AllocBytes = gen_server:call(Pid, {alloc_kb, 128}),
     {memory, TotalMem} = erlang:process_info(Pid, memory),
     NativeMap = dreamvm_native:info(Pid),
-    LegacyMap = dreamvm:native_info(Pid),
     Cohorts = dreamvm_native:info(),
     State1 = dreamvm_native:get_state(Pid, 2000),
     Tagged1 = dreamvm_native:inspect_state(Pid, 2000),
-    {Pid, IC, CF, AllocBytes, TotalMem, NativeMap, LegacyMap, Cohorts, State1, Tagged1}.
+    {Pid, IC, CF, AllocBytes, TotalMem, NativeMap, Cohorts, State1, Tagged1}.
 
 check_sensitive_redaction(Pid) ->
     1 = gen_server:call(Pid, mark_sensitive),
@@ -231,7 +231,7 @@ trigger_sensitive_crash_incident() ->
     end.
 
 crash_inspectable_scorer() ->
-    {ok, Pid} = dreamvm:spawn_native(dbg1_scorer, 777),
+    {ok, Pid} = dreamvm_native:spawn_link(dbg1_scorer, 777),
     true = erlang:unlink(Pid),
     Mon = erlang:monitor(process, Pid),
     erlang:exit(Pid, abnormal_inspect_probe),
@@ -247,6 +247,24 @@ latest_incident() ->
 
 resource_leaked_count(Label) ->
     dreamvm_native:resource_info(Label).
+
+check_context_info_by_pid() ->
+    undefined = dreamvm:context_info(self()),
+    Parent = self(),
+    Worker = spawn(fun() ->
+        {ok, _} = dreamvm:context(<<"req-by-pid">>),
+        Parent ! {ready, self()},
+        receive stop -> ok end
+    end),
+    receive {ready, Worker} -> ok end,
+    {ok, #{context := #{ingress_route := Route}}} = dreamvm:context_info(Worker),
+    Worker ! stop,
+    Mon = erlang:monitor(process, Worker),
+    receive {'DOWN', Mon, process, Worker, _} -> ok end,
+    DeadRes = dreamvm:context_info(Worker),
+    {ok, _} = dreamvm:context(<<"self-pid-check">>),
+    {ok, #{context := #{ingress_route := SelfRoute}}} = dreamvm:context_info(self()),
+    {erlang:list_to_binary(Route), DeadRes, erlang:list_to_binary(SelfRoute)}.
 "#;
 
 fn compile_probe(otp: &dreamvm_test::toolchain::OtpInstallation) -> Vec<u8> {
@@ -282,7 +300,7 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
     let node = vm.node();
     let timeout = Duration::from_secs(10);
 
-    // 1. Spawn native service via `dreamvm:spawn_native/3`, allocate 128 KiB on Rust heap,
+    // 1. Spawn native service via `dreamvm_native:spawn_link/3`, allocate 128 KiB on Rust heap,
     //    verify `OriginAlloc` attribution, `initial_call`, `current_function`, and `#[derive(Inspect)]`.
     type MfaTuple = (Atom, Atom, i64);
     type ScorerProbeTuple = (
@@ -291,7 +309,6 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         MfaTuple,
         i64,
         i64,
-        OwnedTerm,
         OwnedTerm,
         Vec<OwnedTerm>,
         OwnedTerm,
@@ -304,7 +321,6 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         alloc_bytes,
         total_mem,
         native_map,
-        legacy_map,
         cohorts,
         state1,
         tagged1,
@@ -337,21 +353,14 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
 
     let native_kv: std::collections::BTreeMap<Atom, OwnedTerm> =
         native_map.decode().expect("decode dreamvm_native:info/1");
-    let legacy_kv: std::collections::BTreeMap<Atom, OwnedTerm> =
-        legacy_map.decode().expect("decode dreamvm:native_info/1");
     let rust_heap_bytes: i64 = native_kv
         .get(&atom("rust_heap_bytes"))
         .expect("rust_heap_bytes key")
         .decode()
         .expect("rust_heap_bytes integer");
-    let legacy_rust_mem: i64 = legacy_kv
-        .get(&atom("rust_memory"))
-        .expect("rust_memory key")
-        .decode()
-        .expect("exact integer rust_memory under observed global allocator");
     assert!(
-        rust_heap_bytes >= 131_072 && legacy_rust_mem >= 131_072 && !cohorts.is_empty(),
-        "OriginAlloc must report exact rust_heap_bytes >= 131072; got {rust_heap_bytes} / {legacy_rust_mem}"
+        rust_heap_bytes >= 131_072 && !cohorts.is_empty(),
+        "OriginAlloc must report exact rust_heap_bytes >= 131072; got {rust_heap_bytes}"
     );
 
     // Verify `#[derive(Inspect)]` rendered `model_rev => 42`, redacted `upstream_api_key => '$redacted'`,
@@ -510,6 +519,18 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         .decode()
         .expect("i64");
     assert!(inc_id >= 1);
+
+    let (worker_route, dead_ctx, self_route): (String, Atom, String) = node
+        .eval_blocking(
+            "dbg1_probe",
+            "check_context_info_by_pid",
+            &[] as &[i64],
+            timeout,
+        )
+        .expect("check_context_info_by_pid");
+    assert_eq!(worker_route, "req-by-pid");
+    assert_eq!(dead_ctx, atom("undefined"));
+    assert_eq!(self_route, "self-pid-check");
 
     let dir = dreamvm_host_runtime::internal_seams::node_core(node).inner_dir_for_diagnostics();
     let mut total_flight_events = 0usize;

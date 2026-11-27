@@ -1,7 +1,5 @@
 //! Structural Phoenix consumer with a genuine same-pid typed host exchange.
 use dreamvm::prelude::*;
-use dreamvm::process::ServiceStart;
-use dreamvm_liveview::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -176,11 +174,11 @@ impl HandleCall<HostEnvelope<RequestMessage>> for Service {
     }
 }
 pub(super) fn start(node: &Node) -> Result<(), Box<dyn std::error::Error>> {
-    node.spawn_service_once_blocking(
-        ServiceStart::typed(Service {
+    node.spawn_named_service_once_blocking(
+        atom("tokenboard_structural_host"),
+        Service {
             prefix: Arc::from("host: "),
-        })
-        .registered(atom("tokenboard_structural_host")),
+        },
     )?;
     Ok(())
 }

@@ -89,7 +89,7 @@ pub(super) fn plan_elixir_eval_cache(
     };
 
     let key = eval_cache_key(&otp.sha256(), &elixir.sha256(), expr);
-    let mod_atom = format!("Elixir.DreamVm.EvalCache.{key}");
+    let mod_atom = format!("Elixir.DreamVM.EvalCache.{key}");
     let final_path = cache_dir.join(format!("{key}.beam"));
     let post_argv: Vec<String> = rest.to_vec();
 

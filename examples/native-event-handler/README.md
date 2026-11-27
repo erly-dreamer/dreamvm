@@ -39,7 +39,7 @@ returns `{ok, State}`, `handle_event/2` returns `{ok, NewState}`, and
 actual event-manager PID. Normal removal calls `terminate/2` and returns that
 same PID and final count.
 
-Note: this example intentionally exercises the low-level `CoreBifEnv` `#[bif]`
+Note: this example intentionally exercises the low-level `BifEnv` `#[bif]`
 API (`BifVal`, `env.self_pid`, and `encode_to_bif_ctx`) to operate directly
 inside the `gen_event` manager process. For higher-level typed Rust services
 and native callbacks, start with [Native counter](../native-counter/) and the

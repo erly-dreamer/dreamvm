@@ -3,9 +3,7 @@ use super::{ClusterPki, Duration, Instant, WsClient, attribute, decode_base64, f
 use dreamvm::embed::{BeamEnvironment, SchedulerTopology};
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
-use dreamvm::process::{ProcessMonitor, Ref, ServiceStart};
-use dreamvm_liveview::prelude::*;
-use dreamvm_liveview::{MapValueRef, RenderField};
+use dreamvm::process::{ProcessMonitor, Ref};
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -394,13 +392,13 @@ impl Fixture {
             .enumerate()
         {
             vm.node()
-                .spawn_service_once_blocking(
-                    ServiceStart::typed(Service {
+                .spawn_named_service_once_blocking(
+                    atom(name),
+                    Service {
                         app,
                         facts: Arc::clone(&facts[app]),
                         observed: sender.clone(),
-                    })
-                    .registered(atom(name)),
+                    },
                 )
                 .unwrap();
         }

@@ -1,7 +1,7 @@
 %% An OTP application whose supervisor starts a Rust service, and the checks
 %% on the crash reports the service's exits produce.
 %%
-%% On DREAM `dreamvm:spawn_native/3` starts the test's Rust policy; on stock
+%% On DREAM `dreamvm_native:spawn_link/3` starts the test's Rust policy; on stock
 %% OTP, where no `dreamvm` module exists, this module's gen_server stands in.
 %% The report is proc_lib:crash_report/4 in pinned OTP: `[Info, Neighbours]`
 %% under the label `{proc_lib, crash}`, logged by the dying process, so its
@@ -26,7 +26,7 @@ init(supervisor) ->
 init(policy) -> {ok, []}.
 
 start_policy() ->
-    try dreamvm:spawn_native(crash_report_policy, [], crash_report_policy)
+    try dreamvm_native:spawn_link(crash_report_policy, [], crash_report_policy)
     catch error:undef ->
         gen_server:start_link({local, crash_report_policy}, ?MODULE, policy, [])
     end.

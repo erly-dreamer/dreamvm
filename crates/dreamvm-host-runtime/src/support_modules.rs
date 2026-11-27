@@ -11,10 +11,10 @@
 #[cfg(feature = "beam-core")]
 pub(crate) const DREAMVM_HOST_BEAM: &[u8] = include_bytes!("../fixtures/__dreamvm_host.beam");
 
-/// `dreamvm:spawn_native/2,3` (`sources/dreamvm.erl`).
+/// `dreamvm:*` node-wide diagnostics (`sources/dreamvm.erl`).
 pub const DREAMVM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm.beam");
 
-/// `dreamvm_native:get_state/1,2` (`sources/dreamvm_native.erl`).
+/// `dreamvm_native:spawn_link/2,3`, `get_state/1,2`, `inspect_state/1,2`, `info/0,1`, and `resource_info/0,1` (`sources/dreamvm_native.erl`).
 pub const DREAMVM_NATIVE_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_native.beam");
 
 /// `dreamvm_debug:*` (`sources/dreamvm_debug.erl`).
@@ -26,9 +26,9 @@ pub const DREAMVM_SIM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_s
 /// `dreamvm_grain:*` (`sources/dreamvm_grain.erl`).
 pub const DREAMVM_GRAIN_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_grain.beam");
 
-/// `DreamVm.Grain` (`sources/dreamvm_grain_elixir.ex`).
+/// `DreamVM.Grain` (`sources/dreamvm_grain_elixir.ex`).
 pub const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] =
-    include_bytes!("../fixtures/Elixir.DreamVm.Grain.beam");
+    include_bytes!("../fixtures/Elixir.DreamVM.Grain.beam");
 
 /// The embedded `init` surrogate (`sources/dreamvm_host_init.erl`).
 #[cfg(feature = "beam-core")]

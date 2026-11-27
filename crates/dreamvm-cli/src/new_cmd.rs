@@ -494,7 +494,7 @@ fn erlang_module(app: &str) -> String {
          \n\
          -spec run() -> {{count, integer()}}.\n\
          run() ->\n\
-         \x20   {{ok, Counter}} = dreamvm:spawn_native(dreamvm_counter, [], counter),\n\
+         \x20   {{ok, Counter}} = dreamvm_native:spawn_link(dreamvm_counter, [], counter),\n\
          \x20   gen_server:call(Counter, {{increment, 42}}).\n"
     )
 }
@@ -534,7 +534,7 @@ fn elixir_app(module: &str) -> String {
          \x20 @moduledoc \"Calls a typed Rust service through the ordinary GenServer API.\"\n\
          \n\
          \x20 def run do\n\
-         \x20   {{:ok, counter}} = :dreamvm.spawn_native(:dreamvm_counter, [], :counter)\n\
+         \x20   {{:ok, counter}} = :dreamvm_native.spawn_link(:dreamvm_counter, [], :counter)\n\
          \x20   GenServer.call(counter, {{:increment, 42}})\n\
          \x20 end\n\
          end\n"
@@ -565,8 +565,8 @@ type ServerName {
 type Pid
 type SpawnError
 
-@external(erlang, "dreamvm", "spawn_native")
-fn spawn_native(
+@external(erlang, "dreamvm_native", "spawn_link")
+fn spawn_link(
   module: NativeModule,
   arguments: List(Nil),
   name: ServerName,
@@ -576,7 +576,7 @@ fn spawn_native(
 fn call(server: Pid, request: CounterCall) -> CounterReply
 
 pub fn run() -> CounterReply {
-  let assert Ok(counter) = spawn_native(DreamvmCounter, [], Counter)
+  let assert Ok(counter) = spawn_link(DreamvmCounter, [], Counter)
   call(counter, Increment(42))
 }
 "#

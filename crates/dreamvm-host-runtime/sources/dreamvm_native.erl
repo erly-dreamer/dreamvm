@@ -1,5 +1,10 @@
-%% `dreamvm_native`: diagnostic introspection for native Rust processes and
-%% `sys`-compatible services.
+%% `dreamvm_native`: supervision and diagnostic introspection for native Rust
+%% processes and `sys`-compatible services.
+%%
+%% `spawn_link/2,3` starts a registered Rust child by its type atom via
+%% `'__dreamvm_host':start_native_child/6`. Raising here keeps
+%% `dreamvm_native:spawn_link(...)` as the top stack frame, and the child starts
+%% with this process's group leader and `'$ancestors'` naming this process first.
 %%
 %% `get_state/1,2` reads the diagnostic state of a process that answers the
 %% `{system, From, get_state}` protocol (returning rendered `#[derive(Inspect)]`
@@ -15,7 +20,6 @@
 %% `info/0,1` and `resource_info/0,1` are supplied by the VM runtime.
 -module(dreamvm_native).
 -export([spawn_link/2, spawn_link/3,
-         build_info/0,
          get_state/1, get_state/2,
          inspect_state/1, inspect_state/2,
          info/0, info/1,
@@ -24,13 +28,41 @@
 -define(DEFAULT_TIMEOUT, 5000).
 
 spawn_link(Type, Arguments) ->
-    dreamvm:spawn_native(Type, Arguments).
+    case start(Type, Arguments, Type) of
+        {raise, Reason} -> erlang:error(Reason, [Type, Arguments]);
+        Result -> Result
+    end.
 
 spawn_link(Type, Arguments, Name) ->
-    dreamvm:spawn_native(Type, Arguments, Name).
+    case start(Type, Arguments, Name) of
+        {raise, Reason} -> erlang:error(Reason, [Type, Arguments, Name]);
+        Result -> Result
+    end.
 
-build_info() ->
-    dreamvm:build_info().
+start(Type, Arguments, Name) when is_atom(Type), is_atom(Name) ->
+    Ref = erlang:make_ref(),
+    case '__dreamvm_host':start_native_child(Ref, Type, Arguments, Name,
+                                             group_leader(), ancestors()) of
+        pending ->
+            receive
+                {Ref, Result} -> Result
+            end;
+        Result ->
+            Result
+    end;
+start(_, _, _) ->
+    {raise, badarg}.
+
+%% proc_lib's `[get_my_name() | get_ancestors()]`.
+ancestors() ->
+    Parent = case process_info(self(), registered_name) of
+        {registered_name, Registered} -> Registered;
+        _ -> self()
+    end,
+    case get('$ancestors') of
+        Ancestors when is_list(Ancestors) -> [Parent | Ancestors];
+        _ -> [Parent]
+    end.
 
 get_state(Target) ->
     get_state(Target, ?DEFAULT_TIMEOUT, [Target]).

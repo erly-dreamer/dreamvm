@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! BEAM `-behaviour(dreamvm_grain)` & Elixir `DreamVm.Grain` host runtime (`0` `tokio` required).
+//! BEAM `-behaviour(dreamvm_grain)` & Elixir `DreamVM.Grain` host runtime (`0` `tokio` required).
 //!
 //! Coordinates real BEAM `Actor` processes (`Pid`, links, monitors, `process_info`, reductions,
 //! and `OriginAlloc` memory accounting) through the VM's shared [`crate::grain_host::GrainHost`],
@@ -2121,7 +2121,7 @@ fn host_and_vm_for_bif(env: &CoreBifEnv<'_, '_, '_>) -> Option<HostAndBeamVmHand
 
 /// Register a BEAM grain type on the VM's [`GrainHost`].
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_register_type<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2187,7 +2187,7 @@ fn impl_bif_register_type<'call>(
 
 /// Check whether the current outbound `dreamvm_grain:call/2,3` has a recorded replay completion.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_pre_outbound_call<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -2323,7 +2323,7 @@ fn build_wait_ctx_word<'call>(
 
 /// Dispatch an outbound `dreamvm_grain:call/2,3` to a local or remote BEAM/Rust grain.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_dispatch_call<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2516,7 +2516,7 @@ fn impl_bif_dispatch_call<'call>(
 
 /// Dispatch a fire-and-forget `dreamvm_grain:cast/2` to a local or remote BEAM/Rust grain.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_dispatch_cast<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2625,7 +2625,7 @@ fn impl_bif_dispatch_cast<'call>(
 
 /// Read the latest in-cell BEAM grain state and refresh `observed_rev = state_rev`.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -2662,7 +2662,7 @@ fn impl_bif_state<'call>(
 
 /// Update the in-cell BEAM grain state mid-turn and advance `state_rev += 1`.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_put_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2710,7 +2710,7 @@ fn persist_effect_unit_bytes(atoms: &AtomTable, nodes: &NodeIdentityTable) -> Ve
 
 /// Persist a fenced snapshot of the current BEAM grain state mid-turn.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_persist<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -2950,7 +2950,7 @@ fn record_live_effect_bytes(
 
 /// Check whether the current `dreamvm_grain:effect/2` step has a recorded replay result.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_try_replay_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3002,7 +3002,7 @@ fn impl_bif_try_replay_effect<'call>(
 
 /// Record an `EffectCompletion` entry in the durable grain journal.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_record_effect<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3077,7 +3077,7 @@ fn parse_reminder_schedule(
 
 /// Schedule a durable `ReminderId` from inside a BEAM grain turn.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_schedule_reminder<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3187,7 +3187,7 @@ fn impl_bif_schedule_reminder<'call>(
 
 /// Cancel a durable `ReminderId` from inside a BEAM grain turn.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_cancel_reminder<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3262,7 +3262,7 @@ fn impl_bif_cancel_reminder<'call>(
 
 /// Request cooperative passivation once the active BEAM grain turn completes.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_request_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3279,7 +3279,7 @@ fn impl_bif_request_passivate<'call>(
 
 /// Drain local active grains to `TargetNode` via live cluster teleportation.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_drain<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3361,7 +3361,7 @@ fn impl_bif_drain<'call>(
 
 /// Fetch a paginated batch of passivated grains requiring schema rewrite.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_rewrite_page<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3531,7 +3531,7 @@ fn impl_bif_rewrite_page<'call>(
 
 /// Commit an upcasted snapshot and journal batch item during `dreamvm_grain:rewrite/1`.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_rewrite_commit_item<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3798,7 +3798,7 @@ pub(crate) fn alloc_grain_info_map_on_bif<'call>(
 
 /// `dreamvm_grain:info/0` implementation returning live grain host counters and hot grains.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_info_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
@@ -3814,7 +3814,7 @@ fn impl_bif_info_0<'call>(
 
 /// `dreamvm_grain:info/1` implementation inspecting a grain type or `{GrainType, Id}` instance.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_bif_info_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3953,7 +3953,7 @@ fn impl_bif_info_1<'call>(
 
 /// Claim boot specification for a newly spawned BEAM grain actor process.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_claim_boot<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4260,7 +4260,7 @@ fn parse_beam_fail_reason(env: &CoreBifEnv<'_, '_, '_>, raw: RawWord) -> GrainEr
 
 /// Report activation failure during BEAM grain actor boot.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_fail_boot<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4292,7 +4292,7 @@ fn collect_binary_list(env: &mut CoreBifEnv<'_, '_, '_>, list: RawWord) -> Optio
 
 /// Load recorded `EffectCompletion` bytes for a minority-branch journal fold turn.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_set_branch_replay<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4319,7 +4319,7 @@ fn impl_actor_set_branch_replay<'call>(
 
 /// Persist reconciled state and delete merged branch records after `merge/3`.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_commit_merged_branches<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4405,7 +4405,7 @@ fn impl_actor_commit_merged_branches<'call>(
 
 /// Initialize the BEAM grain actor's host state cell after `activate/2` and `merge/3`.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_init_state<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4433,7 +4433,7 @@ fn impl_actor_init_state<'call>(
 
 /// Begin a deterministic journal replay turn inside a BEAM grain actor.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_begin_replay_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4493,7 +4493,7 @@ fn impl_actor_begin_replay_turn<'call>(
 
 /// Finish a deterministic journal replay turn inside a BEAM grain actor.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_finish_replay_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4549,7 +4549,7 @@ fn impl_actor_finish_replay_turn<'call>(
 
 /// Mark a BEAM grain actor ready to process queued inbound envelopes.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_mark_ready<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4576,7 +4576,7 @@ fn impl_actor_mark_ready<'call>(
 
 /// Admit an inbound envelope, check lease/quorum and `RequestId` dedup, and push a `state_rev` frame.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_begin_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -4918,7 +4918,7 @@ fn resolve_completed_callers(
 
 /// Commit a completed BEAM grain turn, enforcing `state_rev` lost-update protection and WAL writes.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_commit_turn<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5305,7 +5305,7 @@ impl BeamTurnFrame {
 
 /// Check whether an idle BEAM grain actor should enter passivation freeze.
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_check_idle_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5369,7 +5369,7 @@ fn impl_actor_check_idle_passivate<'call>(
 
 /// Finalize clean BEAM grain passivation (`DREAM_GRAIN_SNAP_V1` snapshot + forwarding buffer).
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_finalize_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5518,7 +5518,7 @@ fn impl_actor_finalize_passivate<'call>(
 
 /// Complete BEAM grain freeze for live cluster teleportation (`GrainSnapPackMode::TeleportOnly`).
 ///
-/// stability: experimental
+/// stability: internal
 fn impl_actor_complete_handoff_freeze<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],

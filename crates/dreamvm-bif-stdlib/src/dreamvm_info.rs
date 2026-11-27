@@ -12,7 +12,7 @@
 //! - `resource_info/0,1` project the live counts of the resource types
 //!   registered through `#[resource]`.
 //!
-//! `dreamvm:native_info/0,1` and `dreamvm:blocking_pool_info/0` need VM state
+//! `dreamvm_native:info/0,1` and `dreamvm:blocking_pool_info/0` need VM state
 //! and are owned by the runtime crates.
 
 use dreamvm_bif_macro::bif;

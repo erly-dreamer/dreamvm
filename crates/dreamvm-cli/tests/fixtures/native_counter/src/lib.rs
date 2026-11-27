@@ -1,6 +1,6 @@
 //! A typed Rust counter that `dream_build_beam_projects` links into one
 //! `dreamvm build` executable beside rebar3, Gleam and Mix applications. BEAM
-//! code starts it with `dreamvm:spawn_native(supervised_counter, [], Name)` and
+//! code starts it with `dreamvm_native:spawn_link(supervised_counter, [], Name)` and
 //! calls it through `gen_server:call/2`.
 use dreamvm::prelude::*;
 

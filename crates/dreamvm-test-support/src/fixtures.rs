@@ -156,7 +156,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "native_event_handler",
     // BEAM-to-Rust native-child contract probe. The host-runtime test binary
     // supplies the inventory registration; this bytecode calls the public
-    // dreamvm:spawn_native/2,3 BIFs and observes exact failures and name cleanup.
+    // dreamvm_native:spawn_link/2,3 BIFs and observes exact failures and name cleanup.
     "native_spawn_contract",
     // BEAM-side gen_server/sys driver for the Rust raw gen_server contract.
     "raw_gen_server_contract",
@@ -786,6 +786,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // sources/convergence_mixed_target.erl.
     "convergence_mixed_target",
     "native_boundary_mixed",
+    "opaque_fun_probe",
+    "process_import_order_rules",
     "sim_cluster_contract",
     "sim_on_load_active",
     "sim_on_load_partial_fail",

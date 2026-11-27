@@ -2,7 +2,7 @@
 //! a `proc_lib` process does.
 //!
 //! The committed `native_crash_report_app` bytecode is a real application: its
-//! supervisor starts the Rust policy below with `dreamvm:spawn_native/3`, and
+//! supervisor starts the Rust policy below with `dreamvm_native:spawn_link/3`, and
 //! its checks capture the reports with their own logger handler. Each check
 //! runs first under pinned `erl`, where a stock gen_server stands in for the
 //! policy, then on DREAM.

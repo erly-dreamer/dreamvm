@@ -463,7 +463,7 @@ fn boot_cache_preserves_pre_extra_plain_args_terminal_s_dot_erlang_home_and_eval
         let err = String::from_utf8_lossy(&boom.stderr);
         assert!(err.contains("RuntimeError"), "run {run}: {err}");
         assert!(
-            !err.contains("DreamVm.EvalCache"),
+            !err.contains("DreamVM.EvalCache"),
             "synthetic eval module leaked into stacktrace on run {run}: {err}"
         );
     }

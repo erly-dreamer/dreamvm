@@ -1,15 +1,12 @@
 //! `dreamvm:build_info/0`, `dreamvm:resource_info/0,1`,
-//! `dreamvm:blocking_pool_info/0` and `dreamvm:native_info/0,1` on the `dreamvm`
-//! command-line VM.
+//! `dreamvm:blocking_pool_info/0`, and `dreamvm_native:info/0,1` on the
+//! `dreamvm` command-line VM.
 //!
-//! The `dreamvm` namespace is a DREAM extension, so there is no OTP oracle: the
-//! test pins the documented shape for a plain (non-generated) binary, which is
-//! the only provenance this test binary can produce. A binary assembled by
-//! `dreamvm build` reports its stamped provenance; the `dream_build_*` tests
-//! cover that path. `dreamvm` is one module: `spawn_native/2,3` is Erlang code,
-//! and the VM supplies the other functions through exported stubs, so the
-//! probes confirm that each is exported, reported by `function_exported/3`, and
-//! answered by the VM rather than by its stub.
+//! The `dreamvm` and `dreamvm_native` namespaces are DREAM extensions, so there
+//! is no OTP oracle: the test pins the documented shape for a plain
+//! (non-generated) binary, which is the only provenance this test binary can
+//! produce. A binary assembled by `dreamvm build` reports its stamped
+//! provenance; the `dream_build_*` tests cover that path.
 //!
 //! Skips when the mise-pinned OTP is not installed.
 
@@ -37,19 +34,25 @@ const PROBE_BODY: &str = r#"
     Pr("blocking_pool",
        {lists:sort(maps:keys(Pool)), is_integer(maps:get(in_flight, Pool)),
         is_integer(maps:get(pool_size, Pool))}),
-    {Natives, Cont} = dreamvm:native_info(),
-    Pr("native_info_page", {is_list(Natives), Cont =:= '$end_of_natives' orelse is_tuple(Cont)}),
-    Pr("native_info_beam_pid", dreamvm:native_info(self())),
-    Pr("native_info_bad", Try(fun() -> dreamvm:native_info(not_a_pid) end)),
+    Natives = dreamvm_native:info(),
+    Pr("native_info_cohorts", is_list(Natives)),
+    Pr("native_info_beam_pid", dreamvm_native:info(self())),
+    Pr("native_info_bad", Try(fun() -> dreamvm_native:info(not_a_pid) end)),
     Pr("code_info_is_map", is_map(dreamvm:code_info())),
     Pr("code_info_missing", dreamvm:code_info(no_such_module_at_all)),
     Pr("code_info_bad", Try(fun() -> dreamvm:code_info(123) end)),
-    Fs = [{spawn_native, 2}, {spawn_native, 3}, {build_info, 0}, {code_info, 0}, {code_info, 1},
+    Fs = [{build_info, 0}, {code_info, 0}, {code_info, 1},
           {resource_info, 0}, {resource_info, 1}, {blocking_pool_info, 0},
-          {native_info, 0}, {native_info, 1}],
+          {compat_report, 0}, {snapshot, 1}, {incident_info, 1},
+          {context, 1}, {context_info, 1}, {top, 0}, {top, 1}],
     Exports = dreamvm:module_info(exports),
     Pr("exported", [F || F <- Fs, not lists:member(F, Exports)]),
     Pr("function_exported", [F || {N, A} = F <- Fs, not erlang:function_exported(dreamvm, N, A)]),
+    NativeFs = [{spawn_link, 2}, {spawn_link, 3}, {get_state, 1}, {get_state, 2},
+                {inspect_state, 1}, {inspect_state, 2}, {info, 0}, {info, 1},
+                {resource_info, 0}, {resource_info, 1}],
+    NativeExports = dreamvm_native:module_info(exports),
+    Pr("native_exported", [F || F <- NativeFs, not lists:member(F, NativeExports)]),
     halt(0).
 "#;
 
@@ -86,7 +89,7 @@ fn dreamvm_info_functions_answer_on_the_cli_vm() {
         "unregistered=undefined",
         "non_atom={error,badarg}",
         "blocking_pool={[in_flight,pool_size],true,true}",
-        "native_info_page={true,true}",
+        "native_info_cohorts=true",
         "native_info_beam_pid=undefined",
         "native_info_bad={error,badarg}",
         "code_info_is_map=true",
@@ -94,6 +97,7 @@ fn dreamvm_info_functions_answer_on_the_cli_vm() {
         "code_info_bad={error,badarg}",
         "exported=[]",
         "function_exported=[]",
+        "native_exported=[]",
     ]
     .join("\n");
     assert_eq!(

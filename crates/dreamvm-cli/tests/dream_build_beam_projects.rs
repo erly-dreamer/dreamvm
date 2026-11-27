@@ -263,7 +263,7 @@ fn every_application_source_builds_one_executable_without_build_inputs() {
     std::fs::remove_dir_all(&workspace).expect("remove every source, tool, and build input");
 
     let eval = support::wrap_eval_diagnostics(
-        "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm:spawn_native(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nGLEAM_STDLIB=~p~nMIX=~p~nRUST=~p~nEXTERNAL_TOOLS=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),dream_gleam_fixture:stdlib_probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7}),{os:find_executable(\"rebar3\"),os:find_executable(\"gleam\")}]), halt(0).",
+        "Info=dreamvm:build_info(), Apps=maps:get(applications,Info), Names=[binary_to_list(maps:get(name,A))||A<-Apps], Natives=maps:get(natives,Info), {ok,_}=dreamvm_native:spawn_link(supervised_counter,[],counter), io:format(\"APPS=~s~nNATIVES=~p~nEXPLICIT=~p~nREBAR=~p~nGLEAM=~p~nGLEAM_STDLIB=~p~nMIX=~p~nRUST=~p~nEXTERNAL_TOOLS=~p~n\",[lists:join($,,Names),Natives,bundle_probe:probe(),dream_rebar_fixture:probe(),dream_gleam_fixture:probe(),dream_gleam_fixture:stdlib_probe(),'Elixir.MixProducerProbe':full_probe(),gen_server:call(counter,{increment,7}),{os:find_executable(\"rebar3\"),os:find_executable(\"gleam\")}]), halt(0).",
     );
     let mut runtime = assert_cmd::Command::new(&binary);
     runtime

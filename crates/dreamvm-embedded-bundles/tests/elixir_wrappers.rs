@@ -1,6 +1,6 @@
-//! Integration tests verifying `DreamVm`, `DreamVm.Native`, and `DreamVm.Sim`
-//! are compiled into `embedded_elixir.zip`, load cleanly via `dreamvm-core-code`,
-//! and delegate faithfully on pinned Elixir.
+//! Integration tests verifying `DreamVM`, `DreamVM.Debug`, `DreamVM.Grain`,
+//! `DreamVM.Native`, and `DreamVM.Sim` are compiled into `embedded_elixir.zip`,
+//! load cleanly via `dreamvm-core-code`, and delegate faithfully on pinned Elixir.
 
 #![cfg(feature = "embedded-elixir")]
 #![allow(missing_docs)]
@@ -21,18 +21,22 @@ fn embedded_elixir_archive_contains_valid_dreamvm_wrapper_beams_and_executes_on_
     let raw_zip = embedded_elixir_zip().expect("embedded_elixir_zip bytes must be present");
 
     let expected_entries = [
-        ("lib/elixir/ebin/Elixir.DreamVm.beam", "Elixir.DreamVm"),
+        ("lib/elixir/ebin/Elixir.DreamVM.beam", "Elixir.DreamVM"),
         (
-            "lib/elixir/ebin/Elixir.DreamVm.Grain.beam",
-            "Elixir.DreamVm.Grain",
+            "lib/elixir/ebin/Elixir.DreamVM.Debug.beam",
+            "Elixir.DreamVM.Debug",
         ),
         (
-            "lib/elixir/ebin/Elixir.DreamVm.Native.beam",
-            "Elixir.DreamVm.Native",
+            "lib/elixir/ebin/Elixir.DreamVM.Grain.beam",
+            "Elixir.DreamVM.Grain",
         ),
         (
-            "lib/elixir/ebin/Elixir.DreamVm.Sim.beam",
-            "Elixir.DreamVm.Sim",
+            "lib/elixir/ebin/Elixir.DreamVM.Native.beam",
+            "Elixir.DreamVM.Native",
+        ),
+        (
+            "lib/elixir/ebin/Elixir.DreamVM.Sim.beam",
+            "Elixir.DreamVM.Sim",
         ),
     ];
 
@@ -68,14 +72,13 @@ fn embedded_elixir_archive_contains_valid_dreamvm_wrapper_beams_and_executes_on_
         fs::write(tmp.path().join(file_name), &bytes).expect("write extracted beam");
     }
 
-    // Verify delegation against stub `:dreamvm`, `:dreamvm_native`, and `:dreamvm_sim` on Elixir.
+    // Verify delegation against stub `:dreamvm`, `:dreamvm_native`, `:dreamvm_sim`,
+    // `:dreamvm_debug`, and `:dreamvm_grain` on Elixir.
     let script = r#"
 Code.prepend_path(System.fetch_env!("WRAPPER_EBIN"))
 
 Code.compile_string("""
 defmodule :dreamvm do
-  def spawn_native(m, a), do: {:sn2, m, a}
-  def spawn_native(m, a, o), do: {:sn3, m, a, o}
   def build_info(), do: %{runtime: :dreamvm}
   def code_info(), do: %{modules: 1}
   def code_info(m), do: %{module: m}
@@ -83,22 +86,21 @@ defmodule :dreamvm do
   def resource_info(t), do: %{target: t}
   def blocking_pool_info(), do: %{workers: 4}
   def compat_report(), do: %{status: :ok}
-  def native_info(), do: %{count: 0}
-  def native_info(t), do: %{native: t}
   def snapshot(t), do: {:snap, t}
   def incident_info(t), do: {:incident, t}
+  def context(m), do: {:ctx, m}
+  def context_info(t), do: {:ctx_info, t}
   def top(opts), do: %{top: opts}
 end
 
 defmodule :dreamvm_native do
-  def spawn_link(m, a), do: {:sl2, m, a}
-  def spawn_link(m, a, o), do: {:sl3, m, a, o}
-  def build_info(), do: %{native_build: true}
+  def spawn_link(m, a), do: {:ok, {:sl2, m, a}}
+  def spawn_link(m, a, n), do: {:ok, {:sl3, m, a, n}}
   def get_state(p), do: {:gs1, p}
   def get_state(p, o), do: {:gs2, p, o}
   def inspect_state(p), do: {:is1, p}
   def inspect_state(p, o), do: {:is2, p, o}
-  def info(), do: %{info: :all}
+  def info(), do: [%{info: :all}]
   def info(t), do: %{info: t}
   def resource_info(), do: %{nbytes: 1}
   def resource_info(t), do: %{ntarget: t}
@@ -116,6 +118,24 @@ defmodule :dreamvm_sim do
   def inject_fs_fault(t, o, a), do: {:fs, t, o, a}
   def check_fs_fault(t), do: {:chk, t}
   def clear_fs_faults(), do: :ok
+end
+
+defmodule :dreamvm_debug do
+  def shadow_stack(t), do: {:ss1, t}
+  def shadow_stack(t, o), do: {:ss2, t, o}
+  def arm_break(t, e), do: {:ab, t, e}
+  def breakpoint(m, l, e), do: {:bp, m, l, e}
+  def breakpoints(m), do: {:bps, m}
+  def freeze(t, s), do: {:fr2, t, s}
+  def freeze(t, s, ms), do: {:fr3, t, s, ms}
+  def thaw(id), do: {:thaw, id}
+  def guardrails(), do: [:gr]
+  def arm_lineage(t, e), do: {:al, t, e}
+  def lineage(t), do: {:lin, t}
+  def arm_context(m), do: {:ac1, m}
+  def arm_context(t, m), do: {:ac2, t, m}
+  def context_info(t), do: {:dci, t}
+  def incident_info(i), do: {:dii, i}
 end
 
 defmodule :dreamvm_grain do
@@ -139,7 +159,7 @@ defmodule :dreamvm_grain do
 end
 
 defmodule WrapperSampleGrain do
-  use DreamVm.Grain,
+  use DreamVM.Grain,
     mode: :single,
     durability: :journal,
     reentrancy: :call_chain,
@@ -153,70 +173,83 @@ defmodule WrapperSampleGrain do
 end
 """)
 
-{:sn2, :m, :arg} = DreamVm.spawn_native(:m, :arg)
-{:sn3, :m, :arg, [link: true]} = DreamVm.spawn_native(:m, :arg, [link: true])
-%{runtime: :dreamvm} = DreamVm.build_info()
-%{modules: 1} = DreamVm.code_info()
-%{module: :lists} = DreamVm.code_info(:lists)
-%{bytes: 42} = DreamVm.resource_info()
-%{target: :self} = DreamVm.resource_info(:self)
-%{workers: 4} = DreamVm.blocking_pool_info()
-%{status: :ok} = DreamVm.compat_report()
-%{count: 0} = DreamVm.native_info()
-%{native: :x} = DreamVm.native_info(:x)
-{:snap, :p} = DreamVm.snapshot(:p)
-{:incident, :i} = DreamVm.incident_info(:i)
-%{top: %{}} = DreamVm.top()
-%{top: %{limit: 5}} = DreamVm.top(%{limit: 5})
+%{runtime: :dreamvm} = DreamVM.build_info()
+%{modules: 1} = DreamVM.code_info()
+%{module: :lists} = DreamVM.code_info(:lists)
+%{bytes: 42} = DreamVM.resource_info()
+%{target: :self} = DreamVM.resource_info(:self)
+%{workers: 4} = DreamVM.blocking_pool_info()
+%{status: :ok} = DreamVM.compat_report()
+{:snap, :p} = DreamVM.snapshot(:p)
+{:incident, :i} = DreamVM.incident_info(:i)
+{:ctx, "req-1"} = DreamVM.context("req-1")
+{:ctx_info, :self} = DreamVM.context_info(:self)
+%{top: %{}} = DreamVM.top()
+%{top: %{limit: 5}} = DreamVM.top(%{limit: 5})
 
-{:sl2, :m, :a} = DreamVm.Native.spawn_link(:m, :a)
-{:sl3, :m, :a, []} = DreamVm.Native.spawn_link(:m, :a, [])
-%{native_build: true} = DreamVm.Native.build_info()
-{:gs1, :pid} = DreamVm.Native.get_state(:pid)
-{:gs2, :pid, 100} = DreamVm.Native.get_state(:pid, 100)
-{:is1, :pid} = DreamVm.Native.inspect_state(:pid)
-{:is2, :pid, :raw} = DreamVm.Native.inspect_state(:pid, :raw)
-%{info: :all} = DreamVm.Native.info()
-%{info: :pid} = DreamVm.Native.info(:pid)
-%{nbytes: 1} = DreamVm.Native.resource_info()
-%{ntarget: :pid} = DreamVm.Native.resource_info(:pid)
+{:ok, {:sl2, :m, :a}} = DreamVM.Native.spawn_link(:m, :a)
+{:ok, {:sl3, :m, :a, :reg_name}} = DreamVM.Native.spawn_link(:m, :a, :reg_name)
+{:gs1, :pid} = DreamVM.Native.get_state(:pid)
+{:gs2, :pid, 100} = DreamVM.Native.get_state(:pid, 100)
+{:is1, :pid} = DreamVM.Native.inspect_state(:pid)
+{:is2, :pid, 100} = DreamVM.Native.inspect_state(:pid, 100)
+[%{info: :all}] = DreamVM.Native.info()
+%{info: :pid} = DreamVM.Native.info(:pid)
+%{nbytes: 1} = DreamVM.Native.resource_info()
+%{ntarget: :pid} = DreamVM.Native.resource_info(:pid)
 
-true = DreamVm.Sim.active?()
-true = DreamVm.Sim.is_active()
-[:a@localhost, :b@localhost] = DreamVm.Sim.node_names()
-{:part2, [:a], [:b]} = DreamVm.Sim.partition([:a], [:b])
-{:part3, [:a], [:b], :asym} = DreamVm.Sim.partition([:a], [:b], :asym)
-:ok = DreamVm.Sim.heal_network()
-{:reset, :a, :b} = DreamVm.Sim.reset_link(:a, :b)
-{:delay, :a, :b, 25} = DreamVm.Sim.set_link_delay(:a, :b, 25)
-{:adv, 500} = DreamVm.Sim.advance_time(500)
-{:fs, :shard, :write, :io} = DreamVm.Sim.inject_fs_fault(:shard, :write, :io)
-{:chk, :shard} = DreamVm.Sim.check_fs_fault(:shard)
-:ok = DreamVm.Sim.clear_fs_faults()
+true = DreamVM.Sim.active?()
+true = DreamVM.Sim.is_active()
+[:a@localhost, :b@localhost] = DreamVM.Sim.node_names()
+{:part2, [:a], [:b]} = DreamVM.Sim.partition([:a], [:b])
+{:part3, [:a], [:b], :asym} = DreamVM.Sim.partition([:a], [:b], :asym)
+:ok = DreamVM.Sim.heal_network()
+{:reset, :a, :b} = DreamVM.Sim.reset_link(:a, :b)
+{:delay, :a, :b, 25} = DreamVM.Sim.set_link_delay(:a, :b, 25)
+{:adv, 500} = DreamVM.Sim.advance_time(500)
+{:fs, :shard, :write, :io} = DreamVM.Sim.inject_fs_fault(:shard, :write, :io)
+{:chk, :shard} = DreamVM.Sim.check_fs_fault(:shard)
+:ok = DreamVM.Sim.clear_fs_faults()
+
+{:ss1, :p} = DreamVM.Debug.shadow_stack(:p)
+{:ss2, :p, true} = DreamVM.Debug.shadow_stack(:p, true)
+{:ab, :p, true} = DreamVM.Debug.arm_break(:p, true)
+{:bp, :lists, 10, true} = DreamVM.Debug.breakpoint(:lists, 10, true)
+{:bps, :lists} = DreamVM.Debug.breakpoints(:lists)
+{:fr2, :p, :process} = DreamVM.Debug.freeze(:p, :process)
+{:fr3, :p, :tree, 5000} = DreamVM.Debug.freeze(:p, :tree, 5000)
+{:thaw, 1} = DreamVM.Debug.thaw(1)
+[:gr] = DreamVM.Debug.guardrails()
+{:al, :p, true} = DreamVM.Debug.arm_lineage(:p, true)
+{:lin, :p} = DreamVM.Debug.lineage(:p)
+{:ac1, "m"} = DreamVM.Debug.arm_context("m")
+{:ac2, :p, "m"} = DreamVM.Debug.arm_context(:p, "m")
+false = function_exported?(DreamVM.Debug, :context_info, 1)
+false = function_exported?(DreamVM.Debug, :incident_info, 1)
 
 %{mode: :single, durability: :journal, reentrancy: :call_chain, schema: 2} =
   WrapperSampleGrain.__grain_options__()
 {:reg2, WrapperSampleGrain, %{module: WrapperSampleGrain, durability: :journal}} =
   WrapperSampleGrain.register_grain()
-{:reg1, :cart} = DreamVm.Grain.register_type(:cart)
-{:reg2, :cart, %{durability: :snapshot}} = DreamVm.Grain.register_type(:cart, durability: :snapshot)
-{:call2, {:cart, "u1"}, :get} = DreamVm.Grain.call({:cart, "u1"}, :get)
+{:reg1, :cart} = DreamVM.Grain.register_type(:cart)
+{:reg2, :cart, %{durability: :snapshot}} = DreamVM.Grain.register_type(:cart, durability: :snapshot)
+{:call2, {:cart, "u1"}, :get} = DreamVM.Grain.call({:cart, "u1"}, :get)
 {:call3, {:cart, "u1"}, :get, %{timeout: 500}} =
-  DreamVm.Grain.call({:cart, "u1"}, :get, timeout: 500)
-{:cast2, {:cart, "u1"}, :poke} = DreamVm.Grain.cast({:cart, "u1"}, :poke)
-%{cur: 1} = DreamVm.Grain.state()
-{:put, %{cur: 2}} = DreamVm.Grain.put_state(%{cur: 2})
-:persisted0 = DreamVm.Grain.persist()
-{:persisted1, %{cur: 3}} = DreamVm.Grain.persist(%{cur: 3})
-{:eff, :io, 99} = DreamVm.Grain.effect(:io, fn -> 99 end)
+  DreamVM.Grain.call({:cart, "u1"}, :get, timeout: 500)
+{:cast2, {:cart, "u1"}, :poke} = DreamVM.Grain.cast({:cart, "u1"}, :poke)
+%{cur: 1} = DreamVM.Grain.state()
+{:put, %{cur: 2}} = DreamVM.Grain.put_state(%{cur: 2})
+:persisted0 = DreamVM.Grain.persist()
+{:persisted1, %{cur: 3}} = DreamVM.Grain.persist(%{cur: 3})
+{:eff, :io, 99} = DreamVM.Grain.effect(:io, fn -> 99 end)
 {:rem, "tick", {:after_ms, 50}, :ok} =
-  DreamVm.Grain.schedule_reminder("tick", {:after_ms, 50}, :ok)
-{:cancel, 77} = DreamVm.Grain.cancel_reminder(77)
-:passivated = DreamVm.Grain.passivate()
-{:drained, :b@localhost} = DreamVm.Grain.drain(:b@localhost)
-{:rewrote, :cart} = DreamVm.Grain.rewrite(:cart)
-%{grains: 0} = DreamVm.Grain.info()
-%{grain: :cart} = DreamVm.Grain.info(:cart)
+  DreamVM.Grain.schedule_reminder("tick", {:after_ms, 50}, :ok)
+{:cancel, 77} = DreamVM.Grain.cancel_reminder(77)
+:passivated = DreamVM.Grain.passivate()
+{:drained, :b@localhost} = DreamVM.Grain.drain(:b@localhost)
+{:rewrote, :cart} = DreamVM.Grain.rewrite(:cart)
+%{grains: 0} = DreamVM.Grain.info()
+%{grain: :cart} = DreamVM.Grain.info(:cart)
 
 IO.puts("ELIXIR_WRAPPERS_OK")
 "#;
@@ -251,4 +284,63 @@ IO.puts("ELIXIR_WRAPPERS_OK")
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("ELIXIR_WRAPPERS_OK"));
+}
+
+#[test]
+fn embedded_elixir_dreamvm_beams_contain_no_checkout_or_absolute_source_paths() {
+    let archive = embedded_elixir().expect("embedded_elixir archive must be present");
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root")
+        .to_string_lossy()
+        .into_owned();
+    let root_bytes = workspace_root.as_bytes();
+
+    for beam_name in [
+        "Elixir.DreamVM.beam",
+        "Elixir.DreamVM.Debug.beam",
+        "Elixir.DreamVM.Grain.beam",
+        "Elixir.DreamVM.Native.beam",
+        "Elixir.DreamVM.Sim.beam",
+    ] {
+        let virtual_path =
+            std::path::PathBuf::from(archive.root()).join(format!("lib/elixir/ebin/{beam_name}"));
+        let bytes = archive
+            .read_file_cow(&virtual_path)
+            .unwrap_or_else(|| panic!("missing {beam_name} in embedded archive"));
+
+        assert!(
+            !bytes.windows(root_bytes.len()).any(|w| w == root_bytes),
+            "raw {beam_name} leaked workspace root {workspace_root:?}"
+        );
+
+        let parsed = erly_beam::ParsedBeam::parse(&bytes)
+            .unwrap_or_else(|e| panic!("parse {beam_name}: {e}"));
+        if let Some(Ok(lines)) = parsed.lines() {
+            for fname in &lines.files {
+                assert!(
+                    !fname.starts_with('/') && !fname.contains(&workspace_root),
+                    "{beam_name} Line chunk leaked host path: {fname:?}"
+                );
+            }
+        }
+        for chunk_id in [*b"Dbgi", *b"Docs", *b"CInf", *b"Attr"] {
+            if let Some(chunk) = parsed.chunk(&chunk_id) {
+                let decoded = erly_etf::decode_with_prefix(chunk.data)
+                    .unwrap_or_else(|e| panic!("decode chunk in {beam_name}: {e}"));
+                let plain = erly_etf::encode_with_prefix(&decoded);
+                assert!(
+                    !plain.windows(root_bytes.len()).any(|w| w == root_bytes),
+                    "{beam_name} chunk {:?} leaked workspace root {workspace_root:?}",
+                    std::str::from_utf8(&chunk_id).unwrap_or("????")
+                );
+                assert!(
+                    !plain.windows(b"/crates/".len()).any(|w| w == b"/crates/"),
+                    "{beam_name} chunk {:?} still carries an absolute `/crates/` source path",
+                    std::str::from_utf8(&chunk_id).unwrap_or("????")
+                );
+            }
+        }
+    }
 }

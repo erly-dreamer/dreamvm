@@ -85,9 +85,9 @@ start_linked_reference(TrapExit) ->
     fun(Observer) -> gen_server:start_link(?MODULE, {linked, TrapExit, Observer}, []) end.
 
 %% `parent_shutdown/1` for the Rust service the test registered as `Type`,
-%% which `dreamvm:spawn_native/2` links to its caller.
+%% which `dreamvm_native:spawn_link/2` links to its caller.
 native_parent_shutdown(Type) ->
-    parent_shutdown(fun(Observer) -> dreamvm:spawn_native(Type, Observer) end).
+    parent_shutdown(fun(Observer) -> dreamvm_native:spawn_link(Type, Observer) end).
 
 %% The stock OTP server the Rust service is compared against.
 start_reference(Name) ->

@@ -1,9 +1,7 @@
-//! The `dreamvm` module is one namespace: `spawn_native/2,3` is Erlang code in
-//! the support module the command-line VM loads, and the VM supplies the other
-//! functions through stubs in the same module, as OTP's `erlang` module does.
-//!
-//! The export table must name every function the VM supplies, and a call must
-//! reach the VM's implementation rather than the stub's `nif_error(undefined)`.
+//! The `dreamvm`, `dreamvm_native`, and `dreamvm_debug` support modules list
+//! every VM-supplied BIF in their export tables (`module_info(exports)` and
+//! `erlang:function_exported/3`), while `dreamvm_native:spawn_link/2,3` runs
+//! Erlang supervision setup directly over `'__dreamvm_host':start_native_child/6`.
 
 use dreamvm_core_bif::registry::CoreBifRegistry;
 use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
@@ -24,14 +22,24 @@ fn value(outcome: ExecOutcome) -> Term {
 fn loaded_vm() -> VmIsolate {
     let mut vm = VmIsolate::new();
     vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
-        .expect("support module loads");
+        .expect("dreamvm support module loads");
+    vm.load_bytes(
+        dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
+        "dreamvm_native.beam",
+    )
+    .expect("dreamvm_native support module loads");
+    vm.load_bytes(
+        dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
+        "dreamvm_debug.beam",
+    )
+    .expect("dreamvm_debug support module loads");
     vm
 }
 
-/// `dreamvm:module_info(exports)` as sorted `(name, arity)` pairs.
-fn exports(vm: &mut VmIsolate) -> Vec<(String, u8)> {
+/// `Mod:module_info(exports)` as sorted `(name, arity)` pairs.
+fn exports(vm: &mut VmIsolate, module: &str) -> Vec<(String, u8)> {
     let list = value(
-        vm.run_scheduled_etf("dreamvm", "module_info", &[atom("exports")])
+        vm.run_scheduled_etf(module, "module_info", &[atom("exports")])
             .expect("module_info runs"),
     );
     let Term::List { elements, .. } = &list else {
@@ -54,25 +62,52 @@ fn exports(vm: &mut VmIsolate) -> Vec<(String, u8)> {
 #[test]
 fn every_registered_dreamvm_function_has_an_exported_stub() {
     let mut vm = loaded_vm();
-    let erlang_defined = [("spawn_native", 2), ("spawn_native", 3)];
     let generated = [("module_info", 0), ("module_info", 1)];
-    let stubs: Vec<(String, u8)> = exports(&mut vm)
+    let stubs: Vec<(String, u8)> = exports(&mut vm, "dreamvm")
         .into_iter()
-        .filter(|(name, arity)| {
-            !erlang_defined
-                .iter()
-                .chain(&generated)
-                .any(|(n, a)| n == name && a == arity)
-        })
+        .filter(|(name, arity)| !generated.iter().any(|(n, a)| n == name && a == arity))
         .collect();
-    let mut registered: Vec<(String, u8)> = CoreBifRegistry::public_exports_for_module("dreamvm")
+    let mut expected: Vec<(String, u8)> = CoreBifRegistry::public_exports_for_module("dreamvm")
         .into_iter()
         .map(|(name, arity)| (name.to_owned(), arity))
         .collect();
-    registered.sort();
+    // Kernel-dispatched causal context BIFs (`dream_debug.rs::try_eval_dreamvm_bif`):
+    for (name, arity) in [("context", 1_u8), ("context_info", 1_u8)] {
+        if !expected.iter().any(|(n, a)| n == name && *a == arity) {
+            expected.push((name.to_owned(), arity));
+        }
+    }
+    expected.sort();
     assert_eq!(
-        registered, stubs,
+        expected, stubs,
         "each VM-supplied dreamvm function needs a stub in sources/dreamvm.erl"
+    );
+
+    let debug_stubs: Vec<(String, u8)> = exports(&mut vm, "dreamvm_debug")
+        .into_iter()
+        .filter(|(name, arity)| !generated.iter().any(|(n, a)| n == name && a == arity))
+        .collect();
+    let mut expected_debug = vec![
+        ("arm_break".to_owned(), 2),
+        ("arm_context".to_owned(), 1),
+        ("arm_context".to_owned(), 2),
+        ("arm_lineage".to_owned(), 2),
+        ("breakpoint".to_owned(), 3),
+        ("breakpoints".to_owned(), 1),
+        ("context_info".to_owned(), 1),
+        ("freeze".to_owned(), 2),
+        ("freeze".to_owned(), 3),
+        ("guardrails".to_owned(), 0),
+        ("incident_info".to_owned(), 1),
+        ("lineage".to_owned(), 1),
+        ("shadow_stack".to_owned(), 1),
+        ("shadow_stack".to_owned(), 2),
+        ("thaw".to_owned(), 1),
+    ];
+    expected_debug.sort();
+    assert_eq!(
+        expected_debug, debug_stubs,
+        "each kernel dreamvm_debug BIF needs a stub in sources/dreamvm_debug.erl"
     );
 }
 
@@ -88,14 +123,14 @@ fn calls_reach_the_vm_implementation_and_the_erlang_code() {
         "the VM's blocking_pool_info/0 answers, not its stub: {pool:?}"
     );
 
-    // Without an attached native child host the module still answers.
+    // Without an attached native child host, dreamvm_native:spawn_link/3 still answers.
     let spawned = value(
         vm.run_scheduled_etf(
-            "dreamvm",
-            "spawn_native",
+            "dreamvm_native",
+            "spawn_link",
             &[atom("no_such_native_type"), Term::Nil, atom("no_such_name")],
         )
-        .expect("spawn_native runs"),
+        .expect("dreamvm_native:spawn_link runs"),
     );
     assert_eq!(spawned, Term::Tuple(vec![atom("error"), atom("notsup")]));
 }

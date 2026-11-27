@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_panics_doc)]
 
-//! The native view a `PidSlotDirectory` publishes for `dreamvm:native_info`: kind and
+//! The native view a `PidSlotDirectory` publishes for `dreamvm_native:info`: kind and
 //! park state of every live native process, BEAM processes excluded, plus the type
 //! name recorded for children started from BEAM.
 

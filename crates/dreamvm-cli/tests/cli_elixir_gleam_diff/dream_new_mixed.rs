@@ -38,7 +38,7 @@ fn erlang_starter_is_an_ordinary_rebar3_and_rust_project() {
     assert!(project.join("native/service/Cargo.lock").is_file());
     assert_contains(
         &project.join("src/sample_service.erl"),
-        "dreamvm:spawn_native(dreamvm_counter",
+        "dreamvm_native:spawn_link(dreamvm_counter",
     );
     assert!(project.join("src/sample_service.app.src").is_file());
     assert!(project.join("rebar.config").is_file());
@@ -54,7 +54,7 @@ fn elixir_starter_is_an_ordinary_mix_and_rust_project() {
     assert_contains(&project.join("mix.exs"), "SampleService.MixProject");
     assert_contains(
         &project.join("lib/sample_service.ex"),
-        ":dreamvm.spawn_native(:dreamvm_counter",
+        ":dreamvm_native.spawn_link(:dreamvm_counter",
     );
     assert!(project.join("native/service/src/lib.rs").is_file());
     assert!(project.join("native/service/.cargo/config.toml").is_file());
@@ -91,7 +91,7 @@ fn gleam_starter_is_an_ordinary_gleam_and_rust_project() {
     assert_contains(&project.join("gleam.toml"), "name = \"sample_service\"");
     assert_contains(
         &project.join("src/sample_service.gleam"),
-        "spawn_native(DreamvmCounter",
+        "spawn_link(DreamvmCounter",
     );
     assert!(project.join("manifest.toml").is_file());
     assert!(project.join("native/service/src/lib.rs").is_file());
