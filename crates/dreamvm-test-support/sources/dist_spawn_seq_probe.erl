@@ -1,7 +1,8 @@
 %% Distributed spawn sequence tracing uses two sender events and a synthetic
 %% receiver-side reply before argument reception. Keep the complete event list.
 -module(dist_spawn_seq_probe).
--export([main/1, run/3, run_graph/1, child/1, child_graph/1, tracer/1]).
+-export([main/1, run/3, run_graph/1, child/1, child_graph/1, tracer/1,
+         remote_tracer/0]).
 
 main([Peer, Direction]) ->
     pong = net_adm:ping(Peer),
@@ -27,42 +28,37 @@ main([Peer, Direction]) ->
     halt(0).
 
 run(Peer, Opts, {Previous, Serial}) ->
+    with_tracers(Peer,
+                 fun(LocalTracer, RemoteTracer) ->
+                         run_traced(Peer, Opts, {Previous, Serial},
+                                    LocalTracer, RemoteTracer)
+                 end).
+
+run_traced(Peer, Opts, {Previous, Serial}, LocalTracer, RemoteTracer) ->
     Parent = self(),
     Leader = group_leader(),
-    LocalTracer = spawn(?MODULE, tracer, [[]]),
-    RemoteTracer = spawn(Peer, ?MODULE, tracer, [[]]),
-    seq_trace:set_system_tracer(LocalTracer),
-    erpc:call(Peer, seq_trace, set_system_tracer, [RemoteTracer]),
-    try
-        seq_trace:set_token(label, 37),
-        seq_trace:set_token(send, true),
-        seq_trace:set_token('receive', true),
-        seq_trace:set_token(serial, {Previous, Serial}),
-        Ref = spawn_request(Peer, ?MODULE, child, [Parent], Opts),
-        {Child, Outcome} = receive
-            {spawn_reply, Ref, ok, Pid} ->
-                receive {child_token, Pid, Token} -> {Pid, {child_token, Token}}
-                after 5000 -> error(child_report_timeout) end;
-            {spawn_reply, Ref, error, Reason} -> {none, {refused, Reason}}
-        after 5000 -> error(spawn_reply_timeout) end,
-        seq_trace:set_token([]),
-        Expected = expected(Opts, Previous, Serial),
-        {_, ExpectedLocal, ExpectedRemote} = Expected,
-        Local = dump(LocalTracer, Parent, length(ExpectedLocal), local_trace_timeout),
-        Remote = dump(RemoteTracer, Parent, length(ExpectedRemote), remote_trace_timeout),
-        Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
-                 {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
-        Result = normalize({Outcome, Local, Remote}, Roles),
-        case Result of
-            Expected -> Result;
-            _ -> error({spawn_seq_mismatch, Expected, Result})
-        end
-    after
-        seq_trace:set_token([]),
-        seq_trace:set_system_tracer(false),
-        erpc:call(Peer, seq_trace, set_system_tracer, [false]),
-        exit(LocalTracer, kill),
-        exit(RemoteTracer, kill)
+    seq_trace:set_token(label, 37),
+    seq_trace:set_token(send, true),
+    seq_trace:set_token('receive', true),
+    seq_trace:set_token(serial, {Previous, Serial}),
+    Ref = spawn_request(Peer, ?MODULE, child, [Parent], Opts),
+    {Child, Outcome} = receive
+        {spawn_reply, Ref, ok, Pid} ->
+            receive {child_token, Pid, Token} -> {Pid, {child_token, Token}}
+            after 5000 -> error(child_report_timeout) end;
+        {spawn_reply, Ref, error, Reason} -> {none, {refused, Reason}}
+    after 5000 -> error(spawn_reply_timeout) end,
+    seq_trace:set_token([]),
+    Expected = expected(Opts, Previous, Serial),
+    {_, ExpectedLocal, ExpectedRemote} = Expected,
+    Local = dump(LocalTracer, Parent, length(ExpectedLocal), local_trace_timeout),
+    Remote = dump(RemoteTracer, Parent, length(ExpectedRemote), remote_trace_timeout),
+    Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
+             {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
+    Result = normalize({Outcome, Local, Remote}, Roles),
+    case Result of
+        Expected -> Result;
+        _ -> error({spawn_seq_mismatch, Expected, Result})
     end.
 
 child(Parent) ->
@@ -74,6 +70,17 @@ child(Parent) ->
 %% only per sender. So a dump names how many events the expected stream holds:
 %% the tracer answers once it has them, with anything else already queued, or
 %% after a bound, so a missing or extra event still shows as a mismatch.
+%% Bounded startup entry for the remote tracer: an erpc spawn whose reply
+%% times out can still have created this process on the peer, so the entry
+%% self-terminates after its lease instead of parking forever. The
+%% activation turns it into the real tracer; seq_trace events that arrive
+%% ahead of the activation stay queued for tracer/1.
+remote_tracer() ->
+    receive
+        activate -> tracer([])
+    after 5500 -> ok
+    end.
+
 tracer(Events) ->
     receive
         {seq_trace, Label, Event} -> tracer([{Label, Event} | Events]);
@@ -144,49 +151,84 @@ expected(Opts, Previous, Serial) ->
 %% Selectively receive local sends before the older distributed reply. The
 %% arriving reply must not move the parent's already-advanced clock backward.
 run_graph(Peer) ->
+    with_tracers(Peer,
+                 fun(LocalTracer, RemoteTracer) ->
+                         run_graph_traced(Peer, LocalTracer, RemoteTracer)
+                 end).
+
+run_graph_traced(Peer, LocalTracer, RemoteTracer) ->
     Parent = self(),
     Leader = group_leader(),
     Label = binary_to_term(term_to_binary({trace_label, [1, 2], <<"owned graph">>})),
-    LocalTracer = spawn(?MODULE, tracer, [[]]),
-    RemoteTracer = spawn(Peer, ?MODULE, tracer, [[]]),
-    seq_trace:set_system_tracer(LocalTracer),
-    erpc:call(Peer, seq_trace, set_system_tracer, [RemoteTracer]),
+    seq_trace:set_token(label, Label),
+    seq_trace:set_token(send, true),
+    seq_trace:set_token('receive', true),
+    seq_trace:set_token(serial, {7, 41}),
+    Ref = spawn_request(Peer, ?MODULE, child_graph, [Parent], []),
+    [Parent ! {advance, I} || I <- [1, 2, 3]],
+    true = erlang:garbage_collect(),
+    [receive {advance, I} -> ok
+     after 5000 -> error(advance_receive_timeout) end || I <- [1, 2, 3]],
+    {Child, Token} = receive
+        {spawn_reply, Ref, ok, Pid} ->
+            receive {child_token, Pid, Value} -> {Pid, Value}
+            after 5000 -> error(graph_child_report_timeout) end
+    after 5000 -> error(graph_spawn_reply_timeout) end,
+    Parent ! {after_reply, Parent},
+    receive {after_reply, Parent} -> ok
+    after 5000 -> error(after_reply_timeout) end,
+    seq_trace:set_token([]),
+    Expected = expected_graph(Label),
+    {_, ExpectedLocal, ExpectedRemote} = Expected,
+    Local = dump(LocalTracer, Parent, length(ExpectedLocal), graph_local_trace_timeout),
+    Remote = dump(RemoteTracer, Parent, length(ExpectedRemote),
+                  graph_remote_trace_timeout),
+    Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
+             {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
+    Result = normalize({{child_token, Token}, Local, Remote}, Roles),
+    case Result of
+        Expected -> Result;
+        _ -> error({spawn_graph_seq_mismatch, Expected, Result})
+    end.
+
+%% Custody shared by both entrypoints. The remote tracer is acquired first,
+%% over a bounded erpc call, so a bad or unresponsive peer fails the
+%% acquisition before the local tracer is ever spawned. The local tracer is
+%% then spawned inside the guard and retirement is local-first: the local
+%% token, the local system tracer and the local tracer are always cleaned
+%% up, the bounded remote reset failure surfaces to the caller rather than
+%% being swallowed, and the remote tracer gets a best-effort exit signal
+%% that only lands while the peer is still reachable.
+with_tracers(Peer, Body) ->
+    %% The remote tracer is acquired first, over a bounded 5000 ms erpc
+    %% call, so a bad or unresponsive peer fails the acquisition before the
+    %% local tracer is ever spawned. The acquisition can also time out
+    %% after the remote spawn already ran -- the leased startup entry then
+    %% self-terminates instead of parking forever, and it only becomes the
+    %% tracer once the activation reaches it.
+    RemoteTracer = erpc:call(Peer, erlang, spawn, [?MODULE, remote_tracer, []], 5000),
     try
-        seq_trace:set_token(label, Label),
-        seq_trace:set_token(send, true),
-        seq_trace:set_token('receive', true),
-        seq_trace:set_token(serial, {7, 41}),
-        Ref = spawn_request(Peer, ?MODULE, child_graph, [Parent], []),
-        [Parent ! {advance, I} || I <- [1, 2, 3]],
-        true = erlang:garbage_collect(),
-        [receive {advance, I} -> ok
-         after 5000 -> error(advance_receive_timeout) end || I <- [1, 2, 3]],
-        {Child, Token} = receive
-            {spawn_reply, Ref, ok, Pid} ->
-                receive {child_token, Pid, Value} -> {Pid, Value}
-                after 5000 -> error(graph_child_report_timeout) end
-        after 5000 -> error(graph_spawn_reply_timeout) end,
-        Parent ! {after_reply, Parent},
-        receive {after_reply, Parent} -> ok
-        after 5000 -> error(after_reply_timeout) end,
-        seq_trace:set_token([]),
-        Expected = expected_graph(Label),
-        {_, ExpectedLocal, ExpectedRemote} = Expected,
-        Local = dump(LocalTracer, Parent, length(ExpectedLocal), graph_local_trace_timeout),
-        Remote = dump(RemoteTracer, Parent, length(ExpectedRemote),
-                      graph_remote_trace_timeout),
-        Roles = [{Parent, parent}, {Child, child}, {Leader, group_leader},
-                 {Ref, request_ref}, {node(), requester_node}, {Peer, target_node}],
-        Result = normalize({{child_token, Token}, Local, Remote}, Roles),
-        case Result of
-            Expected -> Result;
-            _ -> error({spawn_graph_seq_mismatch, Expected, Result})
+        RemoteTracer ! activate,
+        LocalTracer = spawn(?MODULE, tracer, [[]]),
+        try
+            seq_trace:set_system_tracer(LocalTracer),
+            erpc:call(Peer, seq_trace, set_system_tracer, [RemoteTracer], 5000),
+            Body(LocalTracer, RemoteTracer)
+        after
+            %% Local-first retirement: the local token, the local system
+            %% tracer and the local tracer are always cleaned up. The
+            %% remote reset lives here too -- this scope is only entered
+            %% once the local tracer exists, so a failed local spawn cannot
+            %% clear a system tracer the peer already had.
+            seq_trace:set_token([]),
+            seq_trace:set_system_tracer(false),
+            exit(LocalTracer, kill),
+            erpc:call(Peer, seq_trace, set_system_tracer, [false], 5000)
         end
     after
-        seq_trace:set_token([]),
-        seq_trace:set_system_tracer(false),
-        erpc:call(Peer, seq_trace, set_system_tracer, [false]),
-        exit(LocalTracer, kill),
+        %% The bounded remote reset failure surfaces to the caller, and
+        %% the remote kill is an exit signal that is always sent -- it
+        %% only lands while the peer is still reachable.
         exit(RemoteTracer, kill)
     end.
 

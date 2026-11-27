@@ -27,6 +27,7 @@ use dreamvm_test_support::fixtures::fixture_bytes;
 
 mod coord_timeout;
 mod flag_report;
+mod spawn_seq_tracer;
 
 /// The wall-clock bound of one `erlc` or `erl` leg.
 pub(crate) const WALL: Duration = Duration::from_secs(30);
