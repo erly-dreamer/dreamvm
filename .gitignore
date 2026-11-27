@@ -33,6 +33,7 @@ acceptance/phoenix_app/.elixir_ls/
 # `build/assembled/` directories. Default scratch space uses a cache directory,
 # and the acceptance recipes eject under the Cargo target directory.
 /acceptance/dreamvm
+/acceptance/*/dreamvm
 /examples/*/dreamvm
 /examples/*/build/assembled/
 /acceptance/*/build/assembled/

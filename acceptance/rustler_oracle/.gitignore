@@ -1,5 +1,6 @@
 /_build/
 /build/
 /deps/
+/dreamvm
 /native/rustler/target/
 /erl_crash.dump

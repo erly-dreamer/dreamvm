@@ -217,10 +217,10 @@ fn run_stock_oracle(
     target_directory: &str,
     tracer_expr: &str,
 ) -> Result<StockOracleCapture, String> {
-    let example = root.join("examples/ported-nif");
+    let oracle_dir = root.join("acceptance/rustler_oracle");
 
     let rustler_format = Command::new("cargo")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .args([
             "fmt",
             "--manifest-path",
@@ -235,17 +235,17 @@ fn run_stock_oracle(
     }
 
     let elixir_format = Command::new("mise")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .args(["exec", "--", "mix", "format", "--check-formatted"])
         .status()
-        .map_err(|error| format!("failed to check ported-NIF Elixir formatting: {error}"))?;
+        .map_err(|error| format!("failed to check Rustler oracle Elixir formatting: {error}"))?;
     if !elixir_format.success() {
-        return Err("ported-NIF Elixir formatting check failed".to_owned());
+        return Err("Rustler oracle Elixir formatting check failed".to_owned());
     }
 
     let rustler_target = PathBuf::from(target_directory).join("ported-nif-rustler");
     let rustler_build = Command::new("cargo")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .args([
             "build",
             "--locked",
@@ -263,20 +263,20 @@ fn run_stock_oracle(
         ));
     }
 
-    let mix_build = example.join("_build");
+    let mix_build = oracle_dir.join("_build");
     if mix_build.exists() {
         std::fs::remove_dir_all(&mix_build)
-            .map_err(|error| format!("cannot clear the ported-NIF Mix build: {error}"))?;
+            .map_err(|error| format!("cannot clear the Rustler oracle Mix build: {error}"))?;
     }
     let mix_compile = Command::new("mise")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .env("MIX_ENV", "dev")
         .args(["exec", "--", "mix", "compile"])
         .status()
-        .map_err(|error| format!("failed to compile the ported-NIF wrapper: {error}"))?;
+        .map_err(|error| format!("failed to compile the Rustler oracle wrapper: {error}"))?;
     if !mix_compile.success() {
         return Err(format!(
-            "ported-NIF wrapper compilation failed (exit {})",
+            "Rustler oracle wrapper compilation failed (exit {})",
             mix_compile.code().unwrap_or(-1)
         ));
     }
@@ -308,7 +308,7 @@ fn run_stock_oracle(
     // downstream console handler so its timestamped rendering cannot pollute
     // this exact stdout oracle.
     let oracle = Command::new("mise")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .env("MIX_ENV", "dev")
         .args(["exec", "--", "mix", "run", "--no-start", "-e", ORACLE_EXPR])
         .output()
@@ -359,7 +359,7 @@ fn run_stock_oracle(
     // corpus: they are asynchronous output, not return-value codecs.
     // This second invocation reuses the already-built stock shared library.
     let resource_lifecycle_oracle = Command::new("mise")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .env("MIX_ENV", "dev")
         .args([
             "exec",
@@ -401,7 +401,7 @@ fn run_stock_oracle(
     // OTP erl_bif_trace.c logs the deliberately rejected tracer replacement.
     // Keep diagnostics on stderr so stdout remains the exact result protocol.
     let tracer_oracle = Command::new("mise")
-        .current_dir(&example)
+        .current_dir(&oracle_dir)
         .env("MIX_ENV", "dev")
         .args(["exec", "--", "mix", "run", "--no-start", "-e", tracer_expr])
         .output()

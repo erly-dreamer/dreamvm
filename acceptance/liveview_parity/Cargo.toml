@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "dreamvm-liveview-parity"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+dreamvm = { path = "../../crates/dreamvm" }
+dreamvm-liveview = { path = "../../crates/dreamvm-liveview" }
+
+[dev-dependencies]
+dreamvm-acceptance = { path = "../../crates/dreamvm-acceptance" }
+dreamvm-test = { path = "../../crates/dreamvm-test", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }
+serde_json = "1"

@@ -1,15 +1,13 @@
 //! Phoenix keeps the socket and assigns; Rust implements only view logic.
 #![forbid(unsafe_code)]
 
-mod structural;
-
 use std::io::{self, BufRead};
 use std::path::PathBuf;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use dreamvm_liveview::prelude::*;
 use dreamvm::prelude::*;
+use dreamvm_liveview::prelude::*;
 
 // A bounded observation of connected addresses for this single-counter demo.
 // It owns no view state. All assigns remain in the original Phoenix socket.
@@ -115,7 +113,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .library_dir(root("TOKENBOARD_BEAM_ROOT")?.join("lib"))
             .start_application("tokenboard"),
     )?;
-    structural::start(vm.node())?;
     println!("READY");
     let mut channel = None;
     for line in io::stdin().lock().lines() {
@@ -138,15 +135,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .send_blocking(atom("tick"))?;
                 println!("TICK_SENT={pid}");
             }
-            "snapshot" => {
-                let html = vm.node().eval_blocking::<Pid, String>(
-                    "Elixir.Tokenboard.StructuralProbe",
-                    "html",
-                    std::slice::from_ref(pid),
-                    Duration::from_secs(5),
-                )?;
-                println!("HTML={html}");
-            }
             "retired" => {
                 let address = vm.node().try_assume_pid_scope(pid)?;
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -158,7 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("CHANNEL_RETIRED={pid}");
             }
-            _ => println!("Commands: pid, tick, snapshot, retired, quit"),
+            _ => println!("Commands: pid, tick, retired, quit"),
         }
     }
     println!("shutdown: {:?}", vm.stop_blocking());

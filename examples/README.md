@@ -5,8 +5,9 @@ automated test for the behavior it teaches. Work through the tracks in order, or
 jump directly to the scenario that matches your application.
 
 > **Coming from Elixir, Erlang, or Gleam?** Start with
-> [ported-nif](ported-nif/) (a Mix project) or
 > [embedded-elixir](embedded-elixir/), then [gleam-service](gleam-service/).
+> For the full stock-OTP Rustler NIF conformance oracle, see
+> [`acceptance/rustler_oracle/`](../acceptance/rustler_oracle/).
 
 ## Reading Tip
 
@@ -63,7 +64,6 @@ projects onto DREAM.
 | Example | Profile / Stack | What You Will See | Run / Test |
 | --- | --- | --- | --- |
 | [tokenboard](tokenboard/) | `full` + `dreamvm-liveview` (Rust + Phoenix) | Typed Rust LiveView assigns, events, components, and escaped templates served over real Phoenix | See [tokenboard/README.md](tokenboard/README.md) |
-| [ported-nif](ported-nif/) | `full` + Mix + Rustler shim (Elixir + Rust) | One unchanged Elixir wrapper and Rustler source running on both stock OTP and DREAM | See [ported-nif/README.md](ported-nif/README.md) |
 
 ## Additional references
 

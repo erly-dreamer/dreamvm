@@ -1359,6 +1359,7 @@ dependencies = [
  "erly-beam",
  "erly-etf",
  "erly-symbols",
+ "tempfile",
  "thiserror",
 ]
 

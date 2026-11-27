@@ -72,7 +72,7 @@ through real wrapper activation and selected ownership. The external consumer
 checks exceptions, resource identity, reload rejection, and independent VM
 activation; see [Native functions](rust-sdk/native-functions.md).
 
-The [ported-NIF directory](../../examples/ported-nif/) retains a stock OTP
+The [Rustler NIF oracle directory](../../acceptance/rustler_oracle/) retains a stock OTP
 Rustler oracle. It is not a current DREAM assembly example. Runtime-installed
 compiled Rust service factories support BEAM callers; see
 [Use Erlang and Rust](../guides/erlang-with-rust.md). Bytecode executes with

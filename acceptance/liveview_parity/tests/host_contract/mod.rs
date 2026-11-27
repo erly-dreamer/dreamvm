@@ -1,11 +1,11 @@
 //! Test-only real Phoenix callbacks; application facts stay in captured services.
 use super::{ClusterPki, Duration, Instant, WsClient, attribute, decode_base64, frame, tls_client};
-use dreamvm_liveview::prelude::*;
-use dreamvm_liveview::{MapValueRef, RenderField};
 use dreamvm::embed::{BeamEnvironment, SchedulerTopology};
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
 use dreamvm::process::{ProcessMonitor, Ref, ServiceStart};
+use dreamvm_liveview::prelude::*;
+use dreamvm_liveview::{MapValueRef, RenderField};
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -356,8 +356,8 @@ struct Fixture {
 impl Fixture {
     fn start() -> Self {
         let root = PathBuf::from(
-            std::env::var_os("TOKENBOARD_BEAM_ROOT")
-                .expect("prepare locked MIX_ENV=test Tokenboard fixture"),
+            std::env::var_os("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT")
+                .expect("prepare locked MIX_ENV=test parity fixture and set DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT"),
         );
         let otp = OtpInstallation::discover().unwrap();
         let elixir = ElixirInstallation::discover().unwrap();

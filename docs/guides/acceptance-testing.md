@@ -38,14 +38,14 @@ just acceptance-test phoenix_features
 just acceptance
 
 # Shared-source Rustler NIF oracle comparison (stock OTP vs. assembled DREAM binary)
-cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.toml
-cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
+cargo run -p dreamvm-cli -- build --manifest acceptance/rustler_oracle/dream.toml
+cargo xtask check-rustler-oracle --dream-executable acceptance/rustler_oracle/dreamvm
 ```
 
 `just acceptance` treats a missing prerequisite or reported skip as a failure.
 The [Phoenix acceptance application](../../acceptance/phoenix_app/) and its
 [guide](../../acceptance/README.md) show the full assembly layout and
-multi-node harness setup, while [Ported NIF](../../examples/ported-nif/) shows
+multi-node harness setup, while the [Rustler NIF oracle](../../acceptance/rustler_oracle/) shows
 shared-source Rustler differential verification.
 
 ## Related reading

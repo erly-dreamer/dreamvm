@@ -1,9 +1,9 @@
 // Narrow real-LiveSocket browser qualification for the owned Tokenboard fixture.
 const assert = require('node:assert/strict');
-const {chromium} = require(process.env.TOKENBOARD_PLAYWRIGHT_MODULE || 'playwright');
+const {chromium} = require(process.env.DREAMVM_PLAYWRIGHT_MODULE || 'playwright');
 (async () => {
   const url = new URL(process.argv[2]);
-  const browser = await chromium.launch({executablePath:process.env.TOKENBOARD_CHROMIUM,headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
+  const browser = await chromium.launch({executablePath:process.env.DREAMVM_CHROMIUM,headless:true,args:['--no-sandbox','--disable-dev-shm-usage']});
   const context = await browser.newContext({ignoreHTTPSErrors:true});
   const mode=process.argv[3] || 'websocket';
   if(mode==='longpoll') await context.addInitScript(()=>{window.WebSocket=undefined;});

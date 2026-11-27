@@ -44,7 +44,7 @@
 
 [package.rustler]
 # This suite exercises Rustler's Rust/BEAM boundary. The in-tree
-# `examples/ported-nif` corpus also covers DREAM's statically linked Rustler path.
+# `acceptance/rustler_oracle` corpus also covers DREAM's statically linked Rustler path.
 repo = "https://github.com/rusterlium/rustler"
 tag = "rustler-0.37.4"
 commit = "0370e411a1fd2f69d9a95b54e56aadc29d241dac"

@@ -75,14 +75,14 @@ GC cadence, and heap sizes); see
 
 ## Test linked Rustler NIFs against stock OTP
 
-The [ported-NIF example](../../examples/ported-nif/) builds the same Rustler
+The [Rustler NIF oracle](../../acceptance/rustler_oracle/) builds the same Rustler
 0.37.4 source for both stock OTP and an assembled DREAM executable. After
 building the DREAM binary, compare all value, resource-lifecycle, and
 custom-tracer probes against pinned OTP:
 
 ```console
-cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.toml
-cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
+cargo run -p dreamvm-cli -- build --manifest acceptance/rustler_oracle/dream.toml
+cargo xtask check-rustler-oracle --dream-executable acceptance/rustler_oracle/dreamvm
 ```
 
 ## Related reading

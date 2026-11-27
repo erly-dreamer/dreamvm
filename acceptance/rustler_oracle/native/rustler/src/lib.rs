@@ -1,4 +1,4 @@
-//! Stock-BEAM oracle for the ported NIF example.
+//! DREAM Rustler 0.37.4 compatibility oracle shared across stock OTP and statically linked DREAM.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};

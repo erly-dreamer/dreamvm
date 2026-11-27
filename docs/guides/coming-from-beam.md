@@ -145,7 +145,7 @@ You can adopt Rust incrementally depending on what your application needs:
   [Call Rust from BEAM code](calling-rust-from-beam.md),
   [Native functions](native-functions.md), and
   [Migrating Rustler NIFs](migrating-nifs.md), or inspect the
-  [ported-NIF example](../../examples/ported-nif/).
+  [Rustler NIF oracle](../../acceptance/rustler_oracle/).
 - **Build Phoenix LiveViews with typed Rust callbacks:** See
   [Phoenix and LiveView](phoenix-liveview.md) and
   [Tokenboard](../../examples/tokenboard/).

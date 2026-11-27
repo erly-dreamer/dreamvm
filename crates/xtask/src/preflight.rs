@@ -26,7 +26,7 @@ const REQUIRED_TOOLS: &[(&str, &[&str])] = &[
     ("github:nextest-rs/nextest", &["cargo-nextest"]),
 ];
 
-const HEX_FIXTURE_ROOT: &str = "crates/dreamvm-cli/tests/fixtures";
+const HEX_LOCK_ROOTS: &[&str] = &["crates/dreamvm-cli/tests/fixtures", "acceptance"];
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct HexPackage {
@@ -438,9 +438,13 @@ fn hex_registry_cache_path(hex_home: &Path) -> PathBuf {
 }
 
 fn required_hex_packages(root: &Path) -> Result<BTreeSet<HexPackage>, String> {
-    let fixture_root = root.join(HEX_FIXTURE_ROOT);
     let mut locks = Vec::new();
-    collect_mix_locks(&fixture_root, &mut locks)?;
+    for rel_root in HEX_LOCK_ROOTS {
+        let lock_root = root.join(rel_root);
+        if lock_root.is_dir() {
+            collect_mix_locks(&lock_root, &mut locks)?;
+        }
+    }
     locks.sort();
 
     let mut packages = BTreeSet::new();
@@ -484,8 +488,8 @@ fn collect_mix_locks(directory: &Path, locks: &mut Vec<PathBuf>) -> Result<(), S
             .file_type()
             .map_err(|error| format!("could not inspect {}: {error}", entry.path().display()))?;
         if file_type.is_dir() {
-            if entry.file_name() != OsStr::new("deps") && entry.file_name() != OsStr::new("_build")
-            {
+            let name = entry.file_name();
+            if !matches!(name.to_str(), Some("deps" | "_build" | "build" | "target")) {
                 collect_mix_locks(&entry.path(), locks)?;
             }
         } else if file_type.is_file() && entry.file_name() == OsStr::new("mix.lock") {
@@ -806,9 +810,35 @@ mod tests {
             "%{\n  \"wrong\": {:hex, :wrong, \"9.9.9\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n}\n",
         )
         .unwrap();
+        for pruned in ["build", "target", "_build"] {
+            let dir = fixtures.join("app").join(pruned).join("ejected");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("mix.lock"),
+                "%{\n  \"ignored\": {:hex, :ignored, \"9.9.9\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n}\n",
+            )
+            .unwrap();
+        }
 
         let packages = required_hex_packages(root.path()).unwrap();
         assert_eq!(packages, [hex_package("telemetry", "1.4.1")].into());
+
+        let acceptance = root.path().join("acceptance/liveview_parity/beam");
+        fs::create_dir_all(&acceptance).unwrap();
+        fs::write(
+            acceptance.join("mix.lock"),
+            "%{\n  \"phoenix_live_view\": {:hex, :phoenix_live_view, \"1.1.30\", \"outer\", [], [], \"hexpm\", \"checksum\"},\n}\n",
+        )
+        .unwrap();
+        let packages = required_hex_packages(root.path()).unwrap();
+        assert_eq!(
+            packages,
+            [
+                hex_package("phoenix_live_view", "1.1.30"),
+                hex_package("telemetry", "1.4.1"),
+            ]
+            .into()
+        );
     }
 
     #[test]

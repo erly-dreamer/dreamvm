@@ -221,7 +221,7 @@ directly to a scenario:
 | Add Rust to a Gleam application | [Gleam service](examples/gleam-service/) | A Gleam OTP application starting, calling, and cleanly stopping a supervised Rust service. |
 | Test a mixed Rust and Erlang component | [Interop testing](examples/interop-testing/) | Live inline Erlang compilation for fast tests alongside committed `.beam` fixtures checked against an OTP oracle. |
 | Build a Phoenix LiveView in Rust | [Tokenboard](examples/tokenboard/) | Typed Rust LiveView assigns, events, and escaped templates served over real Phoenix HTTP and WebSocket channels. |
-| Port a Rustler NIF | [Ported NIF](examples/ported-nif/) | One unchanged Elixir wrapper and Rustler source running on both stock OTP and DREAM. |
+| Port a Rustler NIF | [Migrating Rustler NIFs](docs/guides/migrating-nifs.md) | Link an unchanged Elixir wrapper and Rustler 0.37.4 crate statically into DREAM while keeping stock OTP compatibility. |
 
 Rust services linked into a DREAM executable can be started from ordinary
 Erlang, Elixir, or Gleam supervision trees. BEAM callers use the normal

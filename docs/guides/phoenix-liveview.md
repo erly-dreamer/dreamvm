@@ -1,16 +1,17 @@
 # Phoenix and LiveView on DREAM
 
 DREAM runs the Phoenix application under
-[`acceptance/phoenix_app`](../../acceptance/phoenix_app/) as BEAM code. The
-selected runtime drives LiveView, Channels, PubSub, Presence, HTTP, TLS, and
-distribution through real daemon processes. That acceptance application uses
-Elixir views. For Rust application logic, use the
+[`acceptance/phoenix_app`](../../acceptance/phoenix_app/) as BEAM code. DREAM
+drives LiveView, Channels, PubSub, Presence, HTTP, TLS, and distribution
+through real daemon processes. That acceptance application uses Elixir views.
+For Rust application logic, use the
 [Tokenboard example](../../examples/tokenboard/) with the typed LiveView SDK
 and shipped generic Phoenix companion.
 
 ## Write the view in Rust
 
-The [Tokenboard example](../../examples/tokenboard/) has runnable scalar and
+The [Tokenboard example](../../examples/tokenboard/) runs the counter view,
+while the [LiveView parity suite](../../acceptance/liveview_parity/) exercises
 structural views, a native host service, and independent stock-Phoenix wire and
 browser comparisons.
 Phoenix retains socket assigns; callbacks decode only declared typed fields and
@@ -170,8 +171,11 @@ data. Native I/O/RPC/worker settlement runs under its existing worker owners,
 which later send ordinary info messages. Reserved cleanup admission and replay
 rules belong to the app protocol. No global app map or host-runtime hook is needed.
 
-The example README gives its host-Mix setup and independent stock-Phoenix wire
-comparison. A production application owns its locked BEAM application, endpoint,
+The [Tokenboard example README](../../examples/tokenboard/README.md) gives its
+host-Mix setup, and the
+[LiveView parity README](../../acceptance/liveview_parity/README.md) documents
+the independent stock-Phoenix wire and browser comparisons. A production
+application owns its locked BEAM application, endpoint,
 router, layout, framework assets and offline runtime packaging. Compile the public
 `dreamvm_liveview_adapter.ex` source or load the shipped fixture. A consumer using
 a newer patched framework graph must qualify that exact graph separately.

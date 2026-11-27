@@ -10,25 +10,15 @@ endpoint, WebSocket/long-poll transport, socket assigns, and diff engine.
 
 | File | Role | What it contains |
 | --- | --- | --- |
-| [`src/main.rs`](src/main.rs) | **DREAM / Rust LiveView Code** | Flat counter LiveView (`Assigns`, event enum, `heex!` template), VM startup, and interactive terminal controls |
-| [`src/structural.rs`](src/structural.rs) | **DREAM / Rust LiveView Code** | `/structure` route with nested/optional components, keyed rows, `heex_svg!`, forms, navigation, and a native host service |
+| [`src/main.rs`](src/main.rs) | **DREAM / Rust LiveView Code** | Counter LiveView (`Assigns`, event enum, `heex!` template), VM startup, and interactive terminal controls |
 | [`beam/lib/tokenboard/`](beam/lib/tokenboard/) | **Phoenix Endpoint Scaffolding** | Standard Phoenix endpoint, router (`live_session` selecting `DreamVM.LiveView.Adapter`), root layout, and supervision tree |
 | [`beam/mix.exs`](beam/mix.exs), [`Cargo.toml`](Cargo.toml) | **Build Scaffolding** | Locked Mix dependencies for Phoenix and Cargo manifest pairing `dreamvm` with `dreamvm-liveview` |
-| [`tests/`](tests/), [`beam/test_support/`](beam/test_support/), [`fixtures/`](fixtures/) | **Verification & Test Harness** | Wire, browser (Playwright/Chromium), and stock-Phoenix parity tests |
 
-Tokenboard serves two routes through Phoenix's real HTTP and LiveView WebSocket
-protocol:
-
-- **`/` (Counter):** Typed assigns, enum events, server-pushed messages, and
-  escaped HTML text on the original Phoenix channel PID.
-- **`/structure` (Structural components):** Stateless nested and optional
-  components, keyed HTML and `heex_svg!` rows, editable forms, patch/navigate
-  routing, and a native Rust host service answering `HostEnvelope<Request>`
-  calls from the LiveView channel.
-
-In both routes, the generic shipped `DreamVM.LiveView.Adapter` keeps the
-Phoenix socket and its assigns as ordinary BEAM terms; no Rust view-state
-registry is required.
+Tokenboard serves `/` through Phoenix's real HTTP and LiveView WebSocket
+protocol with typed assigns, enum events, server-pushed messages, and escaped
+HTML text on the original Phoenix channel PID. The generic shipped
+`DreamVM.LiveView.Adapter` keeps the Phoenix socket and its assigns as ordinary
+BEAM terms; no Rust view-state registry is required.
 
 ## Prepare and run
 
@@ -48,8 +38,7 @@ mise exec -- cargo run --manifest-path examples/tokenboard/Cargo.toml
 
 Open <http://localhost:4000/> to try the counter (incrementing updates the
 count, the push button sends a `counter-push` event, and the `<Rust & Phoenix>`
-label renders as escaped text). Open <http://localhost:4000/structure> to try
-the structural component and SVG diagram route.
+label renders as escaped text).
 
 ### Interactive terminal commands
 
@@ -58,7 +47,6 @@ While Tokenboard is running with a connected browser tab, the terminal accepts:
 - `pid`: prints the latest connected LiveView channel PID.
 - `tick`: sends an ordinary `tick` message from Rust to that channel, updating
   the counter and pushing a `server-push` event to the browser.
-- `snapshot`: prints the `/structure` channel's Phoenix-rendered HTML as Base64.
 - `retired`: waits for the channel PID to retire after closing the browser tab.
 - `quit`: stops the VM cleanly.
 
@@ -72,18 +60,19 @@ While Tokenboard is running with a connected browser tab, the terminal accepts:
 
 ## Run the automated wire and browser tests
 
-Tokenboard ships an automated parity suite that compares the Rust LiveViews on
-DREAM against independent stock Elixir HEEx views on OTP over WebSocket and
-long-poll:
+The differential wire, host-contract, structural component/SVG, and Playwright
+browser parity suite that compares Rust LiveViews on DREAM against stock Elixir
+HEEx views on OTP lives in
+[`acceptance/liveview_parity/`](../../acceptance/liveview_parity/):
 
 ```console
-export TOKENBOARD_BEAM_ROOT="$HOME/dream-tokenboard-disk/test"
-export MIX_BUILD_PATH="$TOKENBOARD_BEAM_ROOT"
-(cd examples/tokenboard/beam && MIX_ENV=test mise exec -- mix deps.get && MIX_ENV=test mise exec -- mix compile)
-export TOKENBOARD_PLAYWRIGHT_MODULE="/path/to/installed/playwright"
-export TOKENBOARD_CHROMIUM="/path/to/chromium"
-CARGO_PROFILE_TEST_OPT_LEVEL=1 mise exec -- cargo test --manifest-path examples/tokenboard/Cargo.toml --test liveview_wire -- --test-threads=1
+just liveview-parity
 ```
+
+To also run the headless Chromium browser suite via Playwright, set
+`DREAMVM_PLAYWRIGHT_MODULE` and `DREAMVM_CHROMIUM` and run
+`just liveview-parity-browser` (see
+[`acceptance/liveview_parity/README.md`](../../acceptance/liveview_parity/README.md)).
 
 For exact template allowlists, default phase admission budgets,
 `InternalRoute` validation rules, and `HostProtocol` contracts, see the

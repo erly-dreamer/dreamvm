@@ -72,6 +72,14 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
             HashSet::from([
                 ("dreamvm".to_owned(), DependencyKind::Normal),
                 ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
+            ]),
+        ),
+        (
+            "acceptance/liveview_parity",
+            "dreamvm-liveview-parity",
+            HashSet::from([
+                ("dreamvm".to_owned(), DependencyKind::Normal),
+                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
                 ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
                 ("dreamvm-test".to_owned(), DependencyKind::Development),
                 ("tokio".to_owned(), DependencyKind::Development),
@@ -137,9 +145,12 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         let example_handles: Vec<_> = examples
             .iter()
             .map(|(name, _, _)| {
-                let example_manifest = root
-                    .workspace_root
-                    .join(format!("examples/{name}/Cargo.toml"));
+                let rel = if name.contains('/') {
+                    format!("{name}/Cargo.toml")
+                } else {
+                    format!("examples/{name}/Cargo.toml")
+                };
+                let example_manifest = root.workspace_root.join(rel);
                 s.spawn(move || {
                     MetadataCommand::new()
                         .manifest_path(&example_manifest)
@@ -923,9 +934,12 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                         break;
                     }
                     let (name, _, _) = &examples_ref[index];
-                    let example_manifest = root_ref
-                        .workspace_root
-                        .join(format!("examples/{name}/Cargo.toml"));
+                    let rel = if name.contains('/') {
+                        format!("{name}/Cargo.toml")
+                    } else {
+                        format!("examples/{name}/Cargo.toml")
+                    };
+                    let example_manifest = root_ref.workspace_root.join(rel);
                     let mut command = Command::new("cargo");
                     command
                         .current_dir(&root_ref.workspace_root)
@@ -937,10 +951,10 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                             example_manifest.as_str(),
                             "--all-targets",
                         ]);
-                    // Tokenboard's real HTTP/WebSocket differential needs an explicitly
-                    // prepared Phoenix application. Compile it here; its documented wire
-                    // command runs against that fixture without implicit network setup.
-                    if *name == "tokenboard" {
+                    // The LiveView parity harness's real HTTP/WebSocket differential needs
+                    // an explicitly prepared Phoenix application (`just liveview-parity`).
+                    // Compile its binary and test targets here without starting Phoenix.
+                    if *name == "acceptance/liveview_parity" {
                         command.arg("--no-run");
                     }
                     let outcome = match command.output() {

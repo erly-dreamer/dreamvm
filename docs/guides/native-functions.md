@@ -122,7 +122,7 @@ load a companion `.beam` module.
 
 If the same Rust crate must also run on standard Erlang/OTP, see
 [Migrating Rustler NIFs](migrating-nifs.md) and the
-[ported-NIF example](../../examples/ported-nif/), which compiles one Rustler
+[Rustler NIF oracle](../../acceptance/rustler_oracle/), which compiles one Rustler
 0.37.4 crate for stock OTP and an assembled DREAM executable via `dream.toml`
 and verifies both against the same probe suite. See
 [Rust boundary evidence](../reference/rust-sdk/acceptance.md#rust-boundary-evidence)

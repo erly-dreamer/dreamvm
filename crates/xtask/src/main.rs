@@ -793,6 +793,20 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             Some("--cfg acceptance"),
         ),
+        (
+            "liveview parity clippy",
+            &[
+                "clippy",
+                "--frozen",
+                "--manifest-path",
+                "acceptance/liveview_parity/Cargo.toml",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            None,
+        ),
         // Tests run under `cargo nextest` instead of `cargo test`. cargo test
         // runs the workspace's ~649 test binaries one at a time, holding the
         // machine to ~1 core while the rest sit idle (measured baseline:
@@ -840,7 +854,7 @@ fn cmd_preflight() -> Result<(), String> {
         "build",
         "--locked",
         "--manifest",
-        "examples/ported-nif/dream.toml",
+        "acceptance/rustler_oracle/dream.toml",
         "--eject",
         ported_nif_eject_str.as_str(),
     ];
@@ -848,7 +862,7 @@ fn cmd_preflight() -> Result<(), String> {
         "xtask",
         "check-rustler-oracle",
         "--dream-executable",
-        "examples/ported-nif/dreamvm",
+        "acceptance/rustler_oracle/dreamvm",
         "--reuse-stock",
         stock_oracle_cache_str.as_str(),
     ];
@@ -884,7 +898,7 @@ fn cmd_preflight() -> Result<(), String> {
         // only exercise of the CLI VM's Rustler runtime, so it runs against the
         // committed lock and is compared with the captured stock oracle.
         (
-            "assemble the ported-nif example",
+            "assemble the Rustler NIF oracle",
             &ported_nif_build_args,
             None,
         ),
@@ -911,12 +925,13 @@ fn cmd_preflight() -> Result<(), String> {
                 "--",
                 "lint",
                 "--deny-lints",
+                "acceptance/liveview_parity/src",
+                "acceptance/liveview_parity/tests",
                 "examples/gleam-service/src",
                 "examples/gleam-service/tests",
                 "examples/native-event-handler/src",
                 "examples/native-event-handler/tests",
                 "examples/tokenboard/src",
-                "examples/tokenboard/tests",
                 "crates/dreamvm-liveview/src",
                 "crates/dreamvm-liveview/tests",
                 "examples/embedded-rules/src",

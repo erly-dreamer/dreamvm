@@ -53,7 +53,7 @@ pub fn check() -> Result<(), String> {
             ));
         }
     };
-    for subtree in ["crates", "examples"] {
+    for subtree in ["crates", "examples", "acceptance"] {
         walk_stamped_test_files(&root.join(subtree), &mut check_file);
     }
     if mismatches.is_empty() {

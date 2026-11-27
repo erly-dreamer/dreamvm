@@ -472,7 +472,7 @@ The current subset includes:
   `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 
 Treat this as a bounded compatibility surface, not as all of Rustler. The
-ported-NIF example compares the supported callback probes with stock OTP,
+[Rustler NIF oracle](../../../acceptance/rustler_oracle/) compares the supported callback probes with stock OTP,
 including their Erlang external term format (ETF) results. Its
 [current workflow](native-functions.md#current-examples-and-evidence) builds the application
 before running the comparison.

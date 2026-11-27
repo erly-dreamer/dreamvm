@@ -5,7 +5,7 @@ state in a NIF, return an opaque handle to BEAM code, and accept that handle
 in later calls. Linked normal and dirty Rustler callbacks can allocate, return, and accept
 resources after their wrapper commits `load_nif/2`. The external linked consumer
 checks exact resource identity through that boundary. The
-[ported-NIF example](../../../examples/ported-nif/) supplies the resource
+[Rustler NIF oracle](../../../acceptance/rustler_oracle/) supplies the resource
 corpus for the [stock and assembled-DREAM comparison](native-functions.md#current-examples-and-evidence).
 
 ## Start with a counter
@@ -380,7 +380,7 @@ return `None`, exactly as upstream does.
 ## Put the pieces together
 
 A stateful resource can combine these contracts without adding another
-coordination layer. The retained stock ported-NIF source includes a watched buffer
+coordination layer. The retained Rustler oracle source includes a watched buffer
 that owns:
 
 - an atomic counter updated by ordinary NIF calls;
@@ -397,9 +397,9 @@ the retained binary so the destructor reports a final value of `15` and
 exactly one down notification.
 
 See
-[`WatchedBuffer`](../../../examples/ported-nif/native/rustler/src/lib.rs) for the
+[`WatchedBuffer`](../../../acceptance/rustler_oracle/native/rustler/src/lib.rs) for the
 Rust callbacks and NIFs, and
-[`rustler_stateful_resource_probe/0`](../../../examples/ported-nif/lib/ported_nif.ex)
+[`rustler_stateful_resource_probe/0`](../../../acceptance/rustler_oracle/lib/ported_nif.ex)
 for the BEAM-side ownership barriers. Run the same source on stock OTP and an
 assembled DREAM executable using the commands in
 [Native functions](native-functions.md#current-examples-and-evidence).
@@ -514,7 +514,7 @@ recovering the live resource handle (only same-VM `binary_to_term` and
 allocations and references from a prior node incarnation also remain ordinary
 references. Do not use serialized identities as a resource owner.
 
-Run the ported-NIF resource probes to compare clones, ETF, `LOCAL_EXT`,
+Run the Rustler oracle resource probes to compare clones, ETF, `LOCAL_EXT`,
 textual references, map keys, and normal NIF sends through the same source on
 stock OTP and the assembled DREAM application. Focused selected tests separately
 cover owner identity and foreign, expired, stale-incarnation, and terminal-VM

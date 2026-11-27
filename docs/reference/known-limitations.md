@@ -139,7 +139,7 @@ identity, reload rejection, and independent VM activation. Process-aware
 `#[bif]` functions also support owned same-pid MFA and local/external fun calls;
 their one-shot completion runs after the original caller is restored. Borrowed
 lexical values remain confined to the callback. The
-[ported-NIF directory](../../examples/ported-nif/) retains a broader stock OTP
+[Rustler NIF oracle directory](../../acceptance/rustler_oracle/) retains a broader stock OTP
 Rustler oracle; see [Native functions](rust-sdk/native-functions.md) for the
 supported callback boundary.
 

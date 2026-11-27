@@ -12,11 +12,16 @@ PubSub, Presence, JSON endpoints, TLS, and HTTP/2.
   application.
 - `phoenix-dev.dream.toml` builds a source-backed runtime for code reload
   checks.
+- `rustler_oracle/` contains the shared-source stock-OTP and DREAM Rustler NIF
+  conformance corpus (`just rustler-oracle`).
+- `liveview_parity/` contains the `dreamvm-liveview` wire, host-contract, and
+  Playwright browser parity harness against stock Phoenix (`just liveview-parity`
+  and `just liveview-parity-browser`).
 - `crates/dreamvm-acceptance/` contains the Rust harness and scenarios.
 
-The former Tokenboard native services and Rust LiveView adapter required the
-retired owning-term ABI. This C1 application keeps the BEAM behavior checks;
-new native execution needs the later resident binding contract.
+`phoenix_app/` exercises BEAM-only Phoenix applications, while
+`liveview_parity/` exercises typed Rust LiveViews mounted through
+`DreamVM.LiveView.Adapter`.
 
 ## Prepare and run
 

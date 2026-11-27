@@ -43,7 +43,12 @@
 # `just acceptance-test <binary> [filter]` -- run one acceptance test binary
 #                     against freshly built runtime and Phoenix artifacts.
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
-# `just rustler-oracle` checks the retained stock OTP/Rustler NIF oracle.
+# `just rustler-oracle` checks the retained stock OTP/Rustler NIF oracle under
+#                     `acceptance/rustler_oracle/`.
+# `just liveview-parity` runs the browser-free `dreamvm-liveview` wire/host
+#                     parity harness under `acceptance/liveview_parity/`.
+# `just liveview-parity-browser` runs the Playwright/Chromium browser suite
+#                     under `acceptance/liveview_parity/`.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
 # `just native-boundary-bench` -- release-profile codec and process-home
@@ -182,6 +187,7 @@ gate: _guard-cargo-target
     sweep_step "formatting" 'cargo fmt --check --all'
     sweep_step "clippy (workspace)" 'cargo clippy --workspace --all-targets -- -D warnings'
     sweep_step "clippy (rustler serde)" 'cargo clippy -p rustler --features serde --all-targets -- -D warnings'
+    sweep_step "clippy (liveview parity)" 'cargo clippy --frozen --manifest-path acceptance/liveview_parity/Cargo.toml --all-targets -- -D warnings'
     # Bin targets are doc-linted in their own pass, before the lib pass. Doing
     # both in one invocation trips cargo issue 6313: `dreamvm-cli`'s `dreamvm`
     # bin renders to the same doc path as the `dreamvm` facade lib, and cargo
@@ -196,7 +202,7 @@ gate: _guard-cargo-target
     sweep_step "SDK consumers" 'cargo xtask check-sdk-consumer'
     sweep_step "gleam-cache oracle" 'cargo xtask check-gleam-cache-oracle'
     sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm --no-fail-fast'
-    sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src examples/tokenboard/tests crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
+    sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints acceptance/liveview_parity/src acceptance/liveview_parity/tests examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
     # Last because that is the honest reading order, so a red corpus verdict
     # arrives alongside whatever else broke instead of masking it.
     sweep_step "corpus coverage" 'cargo xtask corpus-coverage --check'
@@ -265,6 +271,51 @@ check-sdk-consumer: _guard-cargo-target
 # Run the retained stock OTP/Rustler NIF oracle (slow; preflight only).
 rustler-oracle: _guard-cargo-target
     cargo xtask check-rustler-oracle
+
+# Compile the relocated `dreamvm-liveview` wire and browser parity harness.
+liveview-parity-check: _guard-cargo-target
+    cargo test --manifest-path acceptance/liveview_parity/Cargo.toml --all-targets --no-run
+
+[private]
+_liveview-parity-beam: _guard-cargo-target
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target_dir="$(bash scripts/cargo-target-dir.sh)"
+    beam_root="${DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT:-$target_dir/liveview-parity-beam/test}"
+    deps_path="$target_dir/liveview-parity-beam/deps"
+    mkdir -p "$beam_root" "$deps_path"
+    lock_sha="$(sha256sum acceptance/liveview_parity/beam/mix.lock | awk '{print $1}')"
+    stamp_file="$deps_path/.mix-lock.sha256"
+    if [ ! -d "$deps_path/phoenix_live_view" ] || [ ! -f "$stamp_file" ] || [ "$(cat "$stamp_file")" != "$lock_sha" ]; then
+        (cd acceptance/liveview_parity/beam && (MIX_ENV=test MIX_BUILD_PATH="$beam_root" MIX_DEPS_PATH="$deps_path" HEX_OFFLINE=1 mise exec -- mix deps.get >/dev/null || MIX_ENV=test MIX_BUILD_PATH="$beam_root" MIX_DEPS_PATH="$deps_path" mise exec -- mix deps.get))
+        printf '%s\n' "$lock_sha" > "$stamp_file"
+    fi
+    rm -f acceptance/liveview_parity/beam/.mix/compile.lock
+    (cd acceptance/liveview_parity/beam && MIX_ENV=test MIX_BUILD_PATH="$beam_root" MIX_DEPS_PATH="$deps_path" mise exec -- mix compile)
+    rm -f acceptance/liveview_parity/beam/.mix/compile.lock
+
+# Prepare the locked Phoenix test beam tree and run the browser-free
+# `dreamvm-liveview` wire and host-contract parity suite.
+liveview-parity *ARGS: _liveview-parity-beam
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target_dir="$(bash scripts/cargo-target-dir.sh)"
+    beam_root="${DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT:-$target_dir/liveview-parity-beam/test}"
+    DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT="$beam_root" RUST_MIN_STACK=16777216 CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test --manifest-path acceptance/liveview_parity/Cargo.toml --test liveview_wire {{ ARGS }} -- --test-threads=1
+
+# Run the real Chromium / Playwright LiveSocket browser parity suite under
+# `acceptance/liveview_parity/`.
+liveview-parity-browser *ARGS: _guard-cargo-target
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "${DREAMVM_PLAYWRIGHT_MODULE:-}" ] || [ -z "${DREAMVM_CHROMIUM:-}" ]; then
+        echo "error: liveview-parity-browser requires both DREAMVM_PLAYWRIGHT_MODULE (path to an installed 'playwright' Node module) and DREAMVM_CHROMIUM (path to a Chromium executable)" >&2
+        exit 1
+    fi
+    just _liveview-parity-beam
+    target_dir="$(bash scripts/cargo-target-dir.sh)"
+    beam_root="${DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT:-$target_dir/liveview-parity-beam/test}"
+    DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT="$beam_root" RUST_MIN_STACK=16777216 CARGO_PROFILE_TEST_OPT_LEVEL=1 cargo test --manifest-path acceptance/liveview_parity/Cargo.toml --test liveview_browser {{ ARGS }} -- --test-threads=1
 
 # Strict launcher differentials. Unlike the embedded-runtime tests, these need
 # the pinned OTP, Elixir, and Gleam development tools installed through mise.
@@ -447,6 +498,7 @@ _acceptance-suite:
     sweep_step "channels" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "liveview wire" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_wire --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "liveview deep wire" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test liveview_deep_wire --no-fail-fast -- --show-output --test-threads=1'
+    sweep_step "liveview parity" 'just liveview-parity'
     sweep_step "phoenix features" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "http2" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "live dashboard OS data" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data --no-fail-fast -- --show-output --test-threads=1'

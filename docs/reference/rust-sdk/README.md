@@ -162,7 +162,7 @@ For extensions and tests:
 
 - [Native functions](native-functions.md) explains authoring, codecs, module activation, and
   scheduling for BEAM-callable Rust functions.
-- [Ported NIF](../../../examples/ported-nif) assembles a linked Rustler
+- [Rustler NIF oracle](../../../acceptance/rustler_oracle/) assembles a linked Rustler
   application and compares its probes with stock OTP using the same source.
 - [Testing from Rust](../../guides/testing-from-rust.md) and
   [testing from BEAM](../../guides/testing-from-beam.md) cover the two
@@ -172,8 +172,9 @@ For extensions and tests:
   caller and Rust service in one live VM, then shows the fixture-and-oracle
   path for compatibility tests.
 
-The runnable SDK examples above have automated coverage. The ported-NIF
-example also retains its stock OTP oracle for differential comparison.
+The runnable SDK examples above have automated coverage, and the
+[Rustler NIF oracle](../../../acceptance/rustler_oracle/) retains DREAM's
+shared-source stock OTP differential corpus.
 
 ## Continue by task
 

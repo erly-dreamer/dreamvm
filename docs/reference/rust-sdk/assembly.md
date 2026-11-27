@@ -506,8 +506,8 @@ features = ["unicode"]
 When the linked Cargo crate depends on `rustler` (`0.37.4`), `dreamvm build`
 patches its `rustler` dependency to DREAM's source shim automatically (legacy
 `dream.build.toml` manifests mark the same crate entry with
-`rustler_shim = true`). The [ported-NIF example](../../../examples/ported-nif/)
-assembles an unchanged Rustler crate via `examples/ported-nif/dream.toml` and
+`rustler_shim = true`). The [Rustler NIF oracle](../../../acceptance/rustler_oracle/)
+assembles an unchanged Rustler crate via `acceptance/rustler_oracle/dream.toml` and
 compares it directly against stock OTP. Linked Rust callbacks execute through
 the shim after their wrapper commits `load_nif/2`. The general C NIF ABI and
 dynamic NIF libraries are not supported.

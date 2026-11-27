@@ -1,5 +1,4 @@
-fixture = Path.expand("../../fixtures/Elixir.Tokenboard.StockStructuralLive.beam", __DIR__)
-{:module, Tokenboard.StockStructuralLive} = :code.load_binary(Tokenboard.StockStructuralLive, String.to_charlist(fixture), File.read!(fixture))
+Code.ensure_loaded!(Tokenboard.StockStructuralLive)
 {:ok, _} = Application.ensure_all_started(:tokenboard)
 IO.puts("READY")
 
@@ -46,7 +45,7 @@ Enum.reduce_while(IO.stream(:stdio, :line), nil, fn line, pid ->
 end)
 
 :ok = Application.stop(:tokenboard)
-if System.get_env("TOKENBOARD_STOP_SSL") == "true" do
+if System.get_env("DREAMVM_STOP_SSL") == "true" do
   # Vm.stop also drains SSL. Keep that scope in the retained-TLS comparison.
   started = System.monotonic_time(:millisecond)
   :ok = Application.stop(:ssl)

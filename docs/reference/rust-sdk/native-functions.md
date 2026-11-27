@@ -33,17 +33,17 @@ one-minute rule, runtime guarantees, trust boundary, and migration steps.
 [Embedded rules](../../../examples/embedded-rules/) links a `#[bif]` fee
 helper into a standalone executable whose loaded Erlang module calls it.
 
-The [ported-NIF example](../../../examples/ported-nif/) uses the same Elixir
+The [Rustler NIF oracle](../../../acceptance/rustler_oracle/) uses the same Elixir
 wrapper and Rustler source for stock OTP and an assembled DREAM executable.
 Build it through the ordinary application workflow, then compare its value,
 resource-lifecycle, and custom-tracer probes with stock OTP:
 
 ```bash
-cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.toml
-cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
+cargo run -p dreamvm-cli -- build --manifest acceptance/rustler_oracle/dream.toml
+cargo xtask check-rustler-oracle --dream-executable acceptance/rustler_oracle/dreamvm
 ```
 
-This example's manifest uses pinned host Mix to compile its BEAM modules.
+This oracle's manifest uses pinned host Mix to compile its BEAM modules.
 The comparison executes those modules and their linked callbacks on the
 assembled DREAM runtime. The command without `--dream-executable` checks only
 the stock oracle. The external linked-Rustler consumer loads a committed BEAM

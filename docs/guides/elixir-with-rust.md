@@ -37,7 +37,7 @@ When `[rust]` omits `manifest`, `dreamvm build` auto-discovers
 `native/Cargo.toml`, `native/service/Cargo.toml`, or root `Cargo.toml` and
 links crates that depend on `dreamvm`, `dreamvm-liveview`, or `rustler`. The
 [Phoenix acceptance application](../../acceptance/phoenix_app/) demonstrates a
-full BEAM-only Mix assembly, and [Ported NIF](../../examples/ported-nif/)
+full BEAM-only Mix assembly, and the [Rustler NIF oracle](../../acceptance/rustler_oracle/)
 demonstrates a Mix application with a statically linked Rustler crate. See
 [Application assembly](assembly.md).
 

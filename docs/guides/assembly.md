@@ -118,7 +118,7 @@ $ DREAM_CONFIG=/etc/my_app/dream.toml \
 - [Phoenix acceptance application](../../acceptance/phoenix_app/): full
   BEAM-only Phoenix assembly with HTTP, LiveView, Channels, PubSub, Presence,
   and cluster tests.
-- [Ported NIF](../../examples/ported-nif/): unified `dream.toml` assembling a
+- [Rustler NIF oracle](../../acceptance/rustler_oracle/): unified `dream.toml` assembling a
   Mix application with a statically linked Rustler crate.
 - [Embedded rules](../../examples/embedded-rules/): Rust host embedding Erlang
   modules and linking a `#[bif]` helper.

@@ -44,13 +44,13 @@ Run the unchanged Rustler source and Elixir wrapper on both the `mise.toml`
 pinned C BEAM and your assembled DREAM executable. Record probes covering
 ordinary terms, errors, dirty work, resource ownership, and cancellation.
 
-The [ported-NIF example](../../examples/ported-nif/) keeps one shared Rustler
+The [Rustler NIF oracle](../../acceptance/rustler_oracle/) keeps one shared Rustler
 0.37.4 crate and Elixir wrapper that builds both for stock OTP (as a `cdylib`)
 and for DREAM (statically linked via `dream.toml`):
 
 ```console
-cargo run -p dreamvm-cli -- build --manifest examples/ported-nif/dream.toml
-cargo xtask check-rustler-oracle --dream-executable examples/ported-nif/dreamvm
+cargo run -p dreamvm-cli -- build --manifest acceptance/rustler_oracle/dream.toml
+cargo xtask check-rustler-oracle --dream-executable acceptance/rustler_oracle/dreamvm
 ```
 
 Compiling the source alone is not a behavioral proof; always compare return
@@ -92,7 +92,7 @@ arguments plus the event term and options map. For association status,
 flags are active raises `badarg` and retains the old tracer. Disable the flags
 before replacing it with a different tracer.
 
-The [ported-NIF example](../../examples/ported-nif/) includes a shared-source
+The [Rustler NIF oracle](../../acceptance/rustler_oracle/) includes a shared-source
 custom tracer that sends its event to a process stored in State, verifying
 callback selection, event arguments, readback, and replacement against pinned
 OTP.

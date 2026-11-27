@@ -1754,7 +1754,7 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
          # Do not hand-edit. Regenerate via `cargo xtask gen-fixtures` (recompiles)\n\
          # or `cargo xtask refresh-fixture-provenance` (hash-only, no OTP needed).\n\
          # compile_pipeline fingerprints the erlc flags + scrubbed env (preserved\n\
-         # here -- refresh does not recompile, so it does not change the pipeline).\n\
+         # here: refresh does not recompile, so it does not change the pipeline).\n\
          # [sources] records the SHA-256 of each .erl source file so changed\n\
          # source inputs are detected without re-running the OTP compiler.\n\
          # [outputs] records the SHA-256 of each escript-recipe .beam so committed\n\

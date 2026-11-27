@@ -149,7 +149,7 @@ Normal and dirty CPU/I/O callbacks can use supported resources and codecs. See
 [Migrating Rustler NIFs](migrating-nifs.md) and
 [Native functions](native-functions.md) for the supported subset and load rules.
 
-The [ported-NIF example](../../examples/ported-nif/) builds the same Rustler
+The [Rustler NIF oracle](../../acceptance/rustler_oracle/) builds the same Rustler
 source for stock OTP and an assembled DREAM executable, verifying normal and
 dirty calls, exceptions, resource identity, and custom tracers against pinned
 OTP. See [Test from BEAM](testing-from-beam.md) for the oracle workflow.

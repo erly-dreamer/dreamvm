@@ -155,8 +155,8 @@ Each of these hands off to a longer operator reference:
 ## Worked examples
 
 The runnable examples under [`examples/`](../../examples/) name the checked
-behavior they teach, including [`examples/ported-nif/`](../../examples/ported-nif/)
-for shared-source Rustler verification on both stock OTP and DREAM. The
+behavior they teach, and [`acceptance/rustler_oracle/`](../../acceptance/rustler_oracle/)
+provides shared-source Rustler verification on both stock OTP and DREAM. The
 [project README](../../README.md) routes by outcome.
 
 For exact commands and configuration fields, continue to the

@@ -1,10 +1,8 @@
 //! One real Phoenix wire transaction, independently driven on stock and Rust.
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::https as tls_client;
@@ -14,6 +12,9 @@ use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use serde_json::{Value, json};
 
 mod host_contract;
+mod server_harness;
+
+use server_harness::{Server, ebins};
 
 pub(crate) fn decode_base64(input: &str) -> Vec<u8> {
     fn sextet(byte: u8) -> Option<u8> {
@@ -48,73 +49,6 @@ pub(crate) fn decode_base64(input: &str) -> Vec<u8> {
     out
 }
 
-struct Server {
-    child: Child,
-    input: ChildStdin,
-    lines: mpsc::Receiver<String>,
-}
-impl Server {
-    fn start(mut command: Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else {
-                    break;
-                };
-                if send.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            child,
-            input,
-            lines,
-        }
-    }
-    fn line(&mut self, prefix: &str, deadline: Instant) -> String {
-        loop {
-            let line = self
-                .lines
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or_else(|e| {
-                    panic!("missing {prefix}: {e}; child={:?}", self.child.try_wait())
-                });
-            if line.starts_with(prefix) {
-                return line;
-            }
-            eprintln!("server: {line}");
-        }
-    }
-    fn command(&mut self, line: &str) {
-        writeln!(self.input, "{line}").unwrap();
-        self.input.flush().unwrap();
-    }
-    fn wait(&mut self, deadline: Instant) {
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                assert!(status.success(), "server exit: {status}");
-                return;
-            }
-            assert!(Instant::now() < deadline, "server did not stop");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 fn attribute(html: &str, key: &str) -> String {
     let start = html.find(&format!("{key}=\"")).unwrap() + key.len() + 2;
     html[start..].split('"').next().unwrap().into()
@@ -323,20 +257,12 @@ async fn exercise(
     );
     server.wait(deadline);
 }
-fn ebins(root: &Path) -> Vec<PathBuf> {
-    let mut paths = std::fs::read_dir(root.join("lib"))
-        .unwrap()
-        .map(|p| p.unwrap().path().join("ebin"))
-        .filter(|p| p.is_dir())
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
-}
 #[test]
 fn rust_counter_matches_stock_phoenix_http_websocket_and_channel_lifecycle() {
     let root = PathBuf::from(
-        std::env::var_os("TOKENBOARD_BEAM_ROOT")
-            .expect("prepare Tokenboard with MIX_ENV=test and set TOKENBOARD_BEAM_ROOT"),
+        std::env::var_os("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT").expect(
+            "prepare locked MIX_ENV=test parity fixture and set DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT",
+        ),
     );
     let otp = OtpInstallation::discover().unwrap();
     let elixir = ElixirInstallation::discover().unwrap();
@@ -356,13 +282,13 @@ fn rust_counter_matches_stock_phoenix_http_websocket_and_channel_lifecycle() {
                 .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("beam/test_support/run_stock.exs"));
             command
         } else {
-            Command::new(env!("CARGO_BIN_EXE_dreamvm-tokenboard-example"))
+            Command::new(env!("CARGO_BIN_EXE_dreamvm-liveview-parity"))
         };
         command
             .env("TOKENBOARD_PORT", port.to_string())
             .env("TOKENBOARD_CERT", &pki.https.cert_pem)
             .env("TOKENBOARD_KEY", &pki.https.key_pem)
-            .env("TOKENBOARD_BEAM_ROOT", &root)
+            .env("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT", &root)
             .env("DREAM_OTP_ROOT", otp.root())
             .env("DREAM_ELIXIR_ROOT", elixir.root())
             .env("ERL_FLAGS", "+S 2:2");
@@ -628,8 +554,9 @@ async fn structure_exercise(
 #[test]
 fn structural_rust_matches_independent_heex_attrs_rows_forms_host_and_navigation() {
     let root = PathBuf::from(
-        std::env::var_os("TOKENBOARD_BEAM_ROOT")
-            .expect("prepare locked Tokenboard MIX_ENV=test fixture"),
+        std::env::var_os("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT").expect(
+            "prepare locked MIX_ENV=test parity fixture and set DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT",
+        ),
     );
     let otp = OtpInstallation::discover().unwrap();
     let elixir = ElixirInstallation::discover().unwrap();
@@ -649,13 +576,13 @@ fn structural_rust_matches_independent_heex_attrs_rows_forms_host_and_navigation
                 .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("beam/test_support/run_stock.exs"));
             command
         } else {
-            Command::new(env!("CARGO_BIN_EXE_dreamvm-tokenboard-example"))
+            Command::new(env!("CARGO_BIN_EXE_dreamvm-liveview-parity"))
         };
         command
             .env("TOKENBOARD_PORT", port.to_string())
             .env("TOKENBOARD_CERT", &pki.https.cert_pem)
             .env("TOKENBOARD_KEY", &pki.https.key_pem)
-            .env("TOKENBOARD_BEAM_ROOT", &root)
+            .env("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT", &root)
             .env("DREAM_OTP_ROOT", otp.root())
             .env("DREAM_ELIXIR_ROOT", elixir.root())
             .env("ERL_FLAGS", "+S 2:2");
@@ -678,114 +605,11 @@ fn structural_rust_matches_independent_heex_attrs_rows_forms_host_and_navigation
 }
 
 #[test]
-fn structural_browser_preserves_keyed_focus_dirty_forms_and_real_navigation() {
-    let root = PathBuf::from(
-        std::env::var_os("TOKENBOARD_BEAM_ROOT")
-            .expect("prepare locked Tokenboard MIX_ENV=test fixture"),
-    );
-    let _ = std::env::var_os("TOKENBOARD_PLAYWRIGHT_MODULE")
-        .expect("set TOKENBOARD_PLAYWRIGHT_MODULE to the installed Playwright module");
-    let _ = std::env::var_os("TOKENBOARD_CHROMIUM")
-        .expect("set TOKENBOARD_CHROMIUM to an installed Chromium executable");
-    let otp = OtpInstallation::discover().unwrap();
-    let elixir = ElixirInstallation::discover().unwrap();
-    let pki = ClusterPki::generate("tokenboard-browser", 0);
-    let deadline = Instant::now() + Duration::from_secs(240);
-    for (stock, mode) in [
-        (true, "websocket"),
-        (false, "websocket"),
-        (true, "longpoll"),
-        (false, "longpoll"),
-    ] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut command = if stock {
-            let mut command = Command::new(elixir.executable("elixir").unwrap());
-            for path in ebins(&root) {
-                command.arg("-pa").arg(path);
-            }
-            command
-                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("beam/test_support/run_stock.exs"));
-            command
-        } else {
-            Command::new(env!("CARGO_BIN_EXE_dreamvm-tokenboard-example"))
-        };
-        command
-            .env("TOKENBOARD_PORT", port.to_string())
-            .env("TOKENBOARD_CERT", &pki.https.cert_pem)
-            .env("TOKENBOARD_KEY", &pki.https.key_pem)
-            .env("TOKENBOARD_BEAM_ROOT", &root)
-            .env("DREAM_OTP_ROOT", otp.root())
-            .env("DREAM_ELIXIR_ROOT", elixir.root())
-            .env("ERL_FLAGS", "+S 2:2");
-        drop(listener);
-        let mut server = Server::start(command);
-        server.line("READY", deadline);
-        let path = if stock {
-            "/stock-structure"
-        } else {
-            "/structure"
-        };
-        let output = Command::new("mise")
-            .args(["exec", "--", "node"])
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/structural_browser.cjs"))
-            .arg(format!("https://localhost:{port}{path}"))
-            .arg(mode)
-            .output()
-            .expect("run actual browser fixture");
-        assert!(
-            output.status.success(),
-            "browser failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.lines().any(|line| line == "BROWSER_OK"), "{stdout}");
-        assert!(
-            stdout
-                .lines()
-                .any(|line| line == format!("OPAQUE_ROUTE_OK {mode}")),
-            "{stdout}"
-        );
-        let owner = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("OWNER="))
-            .expect("browser observed its actual channel");
-        if stock {
-            server.command(&format!("observe {owner}"));
-        } else {
-            server.command("pid");
-        }
-        assert_eq!(
-            server.line("CHANNEL_PID=", deadline),
-            format!("CHANNEL_PID={owner}")
-        );
-        server.command("retired");
-        server.line("CHANNEL_RETIRED=", deadline);
-        let stopped_by = Instant::now() + Duration::from_secs(5);
-        server.command("quit");
-        let outcome = server.line(if stock { "STOPPED" } else { "shutdown:" }, deadline);
-        assert_eq!(
-            outcome,
-            if stock {
-                "STOPPED"
-            } else {
-                "shutdown: Drained"
-            },
-        );
-        server.wait(deadline);
-        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
-        assert!(
-            Instant::now() < stopped_by,
-            "normal Quit exceeded five seconds"
-        );
-    }
-}
-
-#[test]
 fn stalled_tls_quit_preserves_stock_close_allowance_and_vm_deadline() {
     let root = PathBuf::from(
-        std::env::var_os("TOKENBOARD_BEAM_ROOT")
-            .expect("prepare locked Tokenboard MIX_ENV=test fixture"),
+        std::env::var_os("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT").expect(
+            "prepare locked MIX_ENV=test parity fixture and set DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT",
+        ),
     );
     let otp = OtpInstallation::discover().unwrap();
     let elixir = ElixirInstallation::discover().unwrap();
@@ -802,16 +626,16 @@ fn stalled_tls_quit_preserves_stock_close_allowance_and_vm_deadline() {
             }
             command
                 .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("beam/test_support/run_stock.exs"));
-            command.env("TOKENBOARD_STOP_SSL", "true");
+            command.env("DREAMVM_STOP_SSL", "true");
             command
         } else {
-            Command::new(env!("CARGO_BIN_EXE_dreamvm-tokenboard-example"))
+            Command::new(env!("CARGO_BIN_EXE_dreamvm-liveview-parity"))
         };
         command
             .env("TOKENBOARD_PORT", port.to_string())
             .env("TOKENBOARD_CERT", &pki.https.cert_pem)
             .env("TOKENBOARD_KEY", &pki.https.key_pem)
-            .env("TOKENBOARD_BEAM_ROOT", &root)
+            .env("DREAMVM_LIVEVIEW_PARITY_BEAM_ROOT", &root)
             .env("DREAM_OTP_ROOT", otp.root())
             .env("DREAM_ELIXIR_ROOT", elixir.root())
             .env("ERL_FLAGS", "+S 2:2");

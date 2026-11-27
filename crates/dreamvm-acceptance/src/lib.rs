@@ -15,9 +15,11 @@
 //!   tests.
 //!
 //! Run the release suite with `just acceptance`. The recipe builds the
-//! artifacts it needs and rejects skipped or pending scenarios. The library is
-//! test infrastructure: it links no runtime crate into a shipped DREAM
-//! artifact.
+//! artifacts it needs and rejects skipped or pending scenarios. The sibling
+//! LiveView parity harness under `acceptance/liveview_parity/`
+//! (`just liveview-parity` and `just liveview-parity-browser`) also reuses this
+//! crate's TLS and WebSocket helpers. The library is test infrastructure: it
+//! links no runtime crate into a shipped DREAM artifact.
 
 #![forbid(unsafe_code)]
 
