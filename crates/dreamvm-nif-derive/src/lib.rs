@@ -2107,6 +2107,33 @@ fn expand_beam_module(
         );
 
     let mut synthetic_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Module-level names the generated code already occupies: declared
+    // imports, their generated helpers, and the registration statics.
+    let occupied_fn_names: std::collections::BTreeSet<String> = module
+        .fns
+        .iter()
+        .flat_map(|function| {
+            let base = rust_identifier(&function.sig.ident);
+            [""].into_iter()
+                .chain(["_blocking", "_fiber", "_prepare", "_isolated"])
+                .map(move |suffix| {
+                    let mut name = base.clone();
+                    name.push_str(suffix);
+                    name
+                })
+        })
+        .collect();
+    let static_reg_names: std::collections::BTreeSet<String> = module
+        .fns
+        .iter()
+        .map(|function| {
+            format!(
+                "{}_{}_IMPORT",
+                rust_identifier(&function.sig.ident).to_uppercase(),
+                function.sig.inputs.len()
+            )
+        })
+        .collect();
     let mut items = Vec::new();
     let mut eval_items = Vec::new();
     let mut apply_items = Vec::new();
@@ -2208,8 +2235,8 @@ fn expand_beam_module(
         let arity = arity_usize as u32;
 
         // Plain by-value identifier parameters keep their authored names
-        // (with `mut` stripped and the identifier taken unraw, unless it
-        // would collide with a wrapper parameter or a generated local), so
+        // (with `mut` stripped, unless the spelling would collide with a
+        // wrapper parameter, a generated local, or a registration static), so
         // callers reading the generated signatures see what they wrote and
         // enclosing bindings named like a generated ident stay legal.
         // Everything else - `ref`/`ref mut` bindings, subpatterns, tuple,
@@ -2228,55 +2255,55 @@ fn expand_beam_module(
             "__reply",
             "dreamvm_nif",
         ];
-        let kept_names: Vec<String> = args
+        let is_reserved_spelling = |unraw: &str| {
+            reserved_names.contains(&unraw)
+                || unraw.starts_with("__arg_")
+                || static_reg_names.contains(unraw)
+        };
+        let kept_unraw: Vec<String> = args
             .iter()
             .filter_map(|pt| match pt.pat.as_ref() {
                 syn::Pat::Ident(pat_ident)
                     if pat_ident.by_ref.is_none()
                         && pat_ident.subpat.is_none()
-                        && !reserved_names
-                            .contains(&pat_ident.ident.unraw().to_string().as_str())
-                        && !pat_ident.ident.unraw().to_string().starts_with("__arg_") =>
+                        && !is_reserved_spelling(&pat_ident.ident.unraw().to_string()) =>
                 {
                     Some(pat_ident.ident.unraw().to_string())
                 }
                 _ => None,
             })
             .collect();
+        // One monotonic counter per signature: each synthetic skips names
+        // this module already occupies (declared imports and their
+        // generated helpers, so the shadow items never collide) and any
+        // kept parameter spelling.
+        let mut next_synth = 0usize;
         let arg_bindings: Vec<(TokenStream2, TokenStream2)> = args
             .iter()
-            .enumerate()
-            .map(|(idx, pt)| {
+            .map(|pt| {
                 let ty = &pt.ty;
                 if let syn::Pat::Ident(pat_ident) = pt.pat.as_ref()
                     && pat_ident.by_ref.is_none()
                     && pat_ident.subpat.is_none()
-                    && !reserved_names.contains(&pat_ident.ident.unraw().to_string().as_str())
-                    && !pat_ident.ident.unraw().to_string().starts_with("__arg_")
+                    && !is_reserved_spelling(&pat_ident.ident.unraw().to_string())
                 {
                     let ident = &pat_ident.ident;
                     return (quote!( #ident: #ty ), quote!(#ident));
                 }
-                // Pick the first synthetic spelling no kept parameter uses,
-                // created at `Span::mixed_site`.
-                let mut n = idx;
                 let ident = loop {
-                    let candidate = format!("__arg_{n}");
-                    if !kept_names.contains(&candidate) {
+                    let candidate = format!("__arg_{next_synth}");
+                    next_synth += 1;
+                    if !occupied_fn_names.contains(&candidate)
+                        && !kept_unraw.contains(&candidate)
+                        && !synthetic_names.contains(&candidate)
+                    {
+                        synthetic_names.insert(candidate.clone());
                         break proc_macro2::Ident::new(&candidate, Span::mixed_site());
                     }
-                    n += 1;
                 };
                 (quote!( #ident: #ty ), quote!(#ident))
             })
             .collect();
-        for (_, value) in &arg_bindings {
-            for token in value.clone() {
-                if let TokenTree::Ident(ident) = token {
-                    synthetic_names.insert(ident.to_string());
-                }
-            }
-        }
         let arg_decls: Vec<_> = arg_bindings.iter().map(|(decl, _)| decl.clone()).collect();
         let push_steps: Vec<_> = arg_bindings
             .iter()
@@ -2320,7 +2347,7 @@ fn expand_beam_module(
         ));
         fiber_items.push(build_fiber_submodule_items(&sub_ctx, &isolated_fn_name));
 
-        let top_reg_path = quote!(&#reg_name);
+        let top_reg_path = quote!(&self::#reg_name);
         let top_ctx = SubmoduleImportCtx {
             fn_vis,
             reg_path: &top_reg_path,
@@ -2344,7 +2371,7 @@ fn expand_beam_module(
             let mapped_fiber = ret_shape.map_err_expr(quote! {
                 dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(
                     host,
-                    &#reg_name,
+                    &self::#reg_name,
                     __args,
                 )
             });
@@ -2381,7 +2408,7 @@ fn expand_beam_module(
             let mapped_fiber = ret_shape.map_err_expr(quote! {
                 dreamvm_nif::imports::FiberImportHost::invoke_import_fiber(
                     host,
-                    &#reg_name,
+                    &self::#reg_name,
                     __args,
                     __timeout,
                 )
@@ -2958,6 +2985,8 @@ mod tests {
                 fn referencing(ref raw: i64) -> i64;
                 #[import]
                 fn aliased(r#host: i64) -> i64;
+                #[import]
+                fn named_module(r#type: i64) -> i64;
             }
         });
         // Ordinary identifier parameters keep their authored names, with
@@ -2974,6 +3003,22 @@ mod tests {
         // parameter fall back to synthetic macro idents.
         assert!(!out.contains("ref raw"), "ref bindings rename: {out}");
         assert!(!out.contains("r#host : i64"), "aliased host renames: {out}");
+        // Raw-identifier parameters keep their authored spelling, and the
+        // registration reference is module-qualified so a kept name can
+        // never capture it.
+        assert!(out.contains("r#type : i64"), "got: {out}");
+        let reg_refs: Vec<String> = out
+            .matches(":: NAMED_MODULE_1_IMPORT")
+            .map(|_| ":: NAMED_MODULE_1_IMPORT".to_string())
+            .collect();
+        assert!(
+            out.contains("& self :: NAMED_MODULE_1_IMPORT"),
+            "qualified refs {reg_refs:?} in: {out}"
+        );
+        assert!(
+            !out.contains("fn id ()"),
+            "kept names never emit shadow items: {out}"
+        );
         assert!(out.contains("__arg_0 : (String , i64)"), "got: {out}");
         assert!(out.contains("push (& __arg_0)"), "got: {out}");
         assert!(
