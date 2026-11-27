@@ -18,19 +18,19 @@ dreamvm daemon: release layout: root=_build/prod/rel/my_app vsn=<version>
 
 The `vsn` is the release version DREAM read from `start_erl.data`. Boot progress
 and the `started application <name>` lines that follow also go to stdout; the
-tracing logs that `DREAM_LOG` controls go to stderr.
+tracing logs that `DREAMVM_LOG` controls go to stderr.
 
 For a new mixed Rust and Elixir application, prefer `dreamvm build`. It creates
-the application executable and embeds the selected BEAM applications and
-runtime in one binary. This guide is for teams that already produce a standard
-Mix release tree or need that layout for another deployment tool.
+the application executable (`build/<name>`) and embeds the BEAM applications
+and runtime in one binary. This page covers teams that already produce a
+standard Mix release tree or need that layout for another deployment tool.
 
 See also:
 
 - [Building a mixed application](../rust-sdk/assembly.md) for building a mixed Rust/BEAM executable
 - [Deployment](deployment.md) for systemd and container examples
 - [VM tuning](vm-tuning.md) for supported `vm.args` settings
-- [Unified `dream.toml` configuration](../configuration.md) for DREAM-specific configuration
+- [Unified `dreamvm.toml` configuration](../configuration.md) for DREAM-specific configuration
 
 ## What release discovery supplies
 
@@ -71,23 +71,23 @@ directory.
 
 An executable placed inside the release's `bin/` directory can discover the
 root by walking up to sibling `lib/` and `releases/` directories. An executable
-installed elsewhere needs `--release-root` or `DREAM_RELEASE_ROOT`.
+installed elsewhere needs `--release-root` or `DREAMVM_RELEASE_ROOT`.
 
 ## Configuration and overrides
 
 Normal DREAM precedence still applies. Explicit CLI options win, followed by
-environment settings, `dream.toml`, release defaults, and built-in defaults.
+environment settings, `dreamvm.toml`, release defaults, and built-in defaults.
 Common overrides are:
 
 ```bash
-DREAM_NODE=my_app@node.example.com \
-DREAM_COOKIE="$(cat /run/secrets/erlang-cookie)" \
+DREAMVM_NODE=my_app@node.example.com \
+DREAMVM_COOKIE="$(cat /run/secrets/erlang-cookie)" \
 dreamvm daemon --release-root /opt/my_app
 ```
 
 For a service, mounting the secret at the service account's exact
 `$HOME/.erlang.cookie` path avoids putting it in arguments or checked-in
-configuration. `DREAM_NODE`, `DREAM_COOKIE`, `--name`, and `--cookie` also
+configuration. `DREAMVM_NODE`, `DREAMVM_COOKIE`, `--name`, and `--cookie` also
 work.
 
 DREAM honors the release variables used by Mix's launcher when they are
@@ -112,7 +112,7 @@ may contain arbitrary deployment logic, so silently sourcing it from a Rust
 process would be surprising and difficult to make portable.
 
 If the release uses a custom `env.sh`, either source it in the service wrapper
-or move its settings into the process manager, `dream.toml`, and the variables
+or move its settings into the process manager, `dreamvm.toml`, and the variables
 above:
 
 ```sh
@@ -218,12 +218,12 @@ equivalents remain available:
 
 ```bash
 # Attach a remote Erlang shell.
-dreamvm erl --name console@host --cookie "$DREAM_COOKIE" \
+dreamvm erl --name console@host --cookie "$DREAMVM_COOKIE" \
   -- -remsh my_app@host
 
 # Make a simple RPC call.
 dreamvm cluster rpc my_app@host Module function --arg arg \
-  --cookie "$DREAM_COOKIE"
+  --cookie "$DREAMVM_COOKIE"
 ```
 
 `dreamvm cluster rpc` currently accepts the command's documented simple
@@ -233,7 +233,7 @@ argument forms. The generated Mix `rpc` route executes Elixir's own
 ## `vm.args` compatibility
 
 The discovered `vm.args` file is parsed directly. There is usually no reason to
-copy it into `dream.toml`.
+copy it into `dreamvm.toml`.
 
 | `vm.args` setting | DREAM behavior |
 |---|---|
@@ -242,13 +242,13 @@ copy it into `dream.toml`.
 | `-config` | Adds a `sys.config` source. |
 | `-pa`, `-pz` | Adds code paths in OTP order. |
 | `-boot`, `-boot_var` | Selects and configures a boot script. |
-| `-mode embedded|interactive` | Selects code loading mode. |
+| `-mode embedded\|interactive` | Selects code loading mode. |
 | `+P`, `+Q`, `+S`, `+A` | Applies the corresponding supported capacity setting. |
 | `+K true` | Accepted as a no-op; DREAM uses Tokio for host I/O. |
 | `-heart` | Supported on Unix (runs DREAM's `{packet, 2}` watchdog and `HEART_COMMAND`); withheld with a warning on non-Unix platforms. |
 
-Unknown `+` flags warn by default. Set `DREAM_STRICT_VM_FLAGS=1` to make them a
-startup error. The complete inventory is in [VM tuning](vm-tuning.md).
+Unknown `+` flags warn by default. Set `DREAMVM_STRICT_VM_FLAGS=1` to make them
+a startup error. The complete inventory is in [VM tuning](vm-tuning.md).
 
 ## Runtime configuration
 
@@ -303,7 +303,7 @@ installation is covered by an end-to-end test, including `code_change`.
   strict two-phase commit: if a peer crashes after the barrier, the cluster is
   left partially upgraded. For applications that need strict prepare/vote/commit
   module reload across a cluster, DREAM provides the programmatic
-  `CoreClusterReload` API in `dreamvm-cluster` (enabled under
+  `ClusterReload` API in `dreamvm-cluster` (enabled under
   `feature = "beam-reload"`).
 
 That does not yet amount to a proven rolling cluster deployment. The current

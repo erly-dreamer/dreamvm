@@ -1,46 +1,59 @@
-# Command-line guide
+# `dreamvm` command reference
 
-The `dreamvm` command can run BEAM code, start a long-lived node, assemble a
-self-contained application, and provide familiar Erlang and Elixir tools from
-the same executable.
+The `dreamvm` command runs projects and BEAM code, starts long-lived nodes,
+assembles self-contained executables, inspects runtime artifacts, and provides
+familiar Erlang and Elixir tools from the same executable.
 
 Run `dreamvm --help` to see every command, or `dreamvm <command> --help` for
 the complete options accepted by one command.
 
-## Choose a command
+## Quick start: choose a command
 
-| Task | Command |
-| ---- | ------- |
-| Call one exported BEAM function | `dreamvm run` |
-| Start a long-lived node | `dreamvm daemon` |
-| Open an Erlang or Elixir shell | `dreamvm erl`, `dreamvm iex` |
-| Use an Erlang or Elixir tool | `dreamvm erlc`, `escript`, `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, or `mix` |
-| Initialize `dream.toml` in an existing repository | `dreamvm init` |
-| Validate or inspect resolved configuration | `dreamvm config check`, `dreamvm config effective` |
-| Create a Rust, Erlang, Elixir, or Gleam project | `dreamvm new` |
-| Run the interactive polyglot hot-reload loop | `dreamvm dev` |
-| Assemble a self-contained executable | `dreamvm build` |
-| Install compatibility command names | `dreamvm link` |
-| Inspect a BEAM file | `dreamvm inspect` |
-| Probe another node | `dreamvm cluster` |
-| Check a local installation | `dreamvm doctor` |
-| Read or query a DREAM or OTP crashdump | `dreamvm crashdump` |
-| Debug processes over DAP or deterministic replay | `dreamvm debug` |
-| Export a crash incident to a `.sim.cbor` reproducer | `dreamvm incident export` |
-| Bisect git commits against a `.sim.cbor` scenario | `dreamvm bisect` |
-| Serve the four-surface MCP triage server | `dreamvm mcp` |
-| Run deterministic multi-node simulations | `dreamvm test --sim` |
-| Verify `.beam` specs and behaviours statically | `dreamvm check --specs` |
-| Inspect live VM processes and memory | `dreamvm top` |
-| Check native Rust code | `dreamvm lint` |
+In an existing Mix, Gleam, rebar3, or Cargo repository that does not yet have a
+[`dreamvm.toml`](configuration.md) manifest, run `dreamvm init` once:
+
+```console
+$ dreamvm init         # generate dreamvm.toml (one-time setup)
+```
+
+Once a project has `dreamvm.toml`, the everyday workflow takes zero flags:
+
+```console
+$ dreamvm dev          # live hot-reload loop for BEAM, Gleam, config, and Rust
+$ dreamvm test         # run BEAM and Rust tests (add --sim for deterministic simulation)
+$ dreamvm check        # validate config, lint native Rust, and verify BEAM specs
+$ dreamvm build        # assemble build/<name>
+```
+
+| Group | Command | Purpose |
+| --- | --- | --- |
+| **Project workflow** | `dreamvm new` | Create a native Rust, Erlang, Elixir, or Gleam project |
+| | `dreamvm init` | Initialize `dreamvm.toml` in an existing project |
+| | `dreamvm run` | Run the current project, or call one exported BEAM function |
+| | `dreamvm dev` | Run the interactive polyglot hot-reload loop |
+| | `dreamvm test` | Run project tests (`--rust`, `--beam`, or `--sim` simulation) |
+| | `dreamvm check` | Validate `dreamvm.toml`, lint native Rust (`--lint`), and verify BEAM specs (`--specs`) |
+| | `dreamvm build` | Assemble a self-contained executable (`build/<name>`) |
+| **Operations and runtime** | `dreamvm daemon` | Start a long-lived node |
+| | `dreamvm config` | Validate `dreamvm.toml` (`check`) or inspect resolved settings and where each came from (`effective`) |
+| | `dreamvm cluster` | Probe or issue RPC calls against a distributed node |
+| | `dreamvm top` | Inspect live processes, schedulers, memory, and grains |
+| | `dreamvm doctor` | Check runtime health, prerequisites, and `--compat` report |
+| | `dreamvm link` | Install compatibility names (`erl`, `iex`, `mix`, `run_erl`, and siblings) |
+| **Debugging and inspection** | `dreamvm inspect` | Inspect `.beam` files (`chunks`, `atoms`, `ir`), `crashdump`, and `rustler-compatibility` |
+| | `dreamvm debug` | Debug over `dap`, `replay` `.sim.cbor`, `export` incidents, and `bisect` commits |
+| | `dreamvm mcp` | Serve the Model Context Protocol (MCP) server for crashdump, live-node, and replay triage |
+| **BEAM toolchain shims** | `dreamvm erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` | Erlang toolchain commands |
+| | `dreamvm elixir`, `elixirc`, `iex`, `mix` | Elixir toolchain commands |
 
 ## Initialize and inspect configuration (`dreamvm init`, `dreamvm config`)
 
 `dreamvm init` inspects an existing Mix, Phoenix, Gleam, rebar3, or Cargo
-directory, writes a starter `dream.toml`, materializes `.cargo/config.toml` SDK
-patches when a Cargo manifest is present so `rust-analyzer` and `cargo check`
-work immediately, and adds `/dream.local.toml` to `.gitignore`. It refuses to
-overwrite an existing `dream.toml` unless `--force` is passed.
+directory, writes a starter `dreamvm.toml`, materializes `.cargo/config.toml`
+SDK patches when a Cargo manifest is present so `rust-analyzer` and
+`cargo check` work immediately, and adds `/dreamvm.local.toml`, `/.dreamvm/`,
+and `/build/` to `.gitignore`. It refuses to overwrite an existing
+`dreamvm.toml` unless `--force` is passed.
 
 ```console
 $ dreamvm init
@@ -48,64 +61,65 @@ $ dreamvm config check
 $ dreamvm config effective --profile prod --json
 ```
 
-`dreamvm config check` validates `dream.toml` and recognized environment
+`dreamvm config check` validates `dreamvm.toml` and recognized environment
 variables without starting the VM. `dreamvm config effective` prints every
 resolved setting alongside its winning provenance source (`cli`, `env:...`,
-`runtime-file`, `local:dream.local.toml`, `target:...`, `profile:...`,
-`base:dream.toml`, or `default`). Pass `--locked` to omit `dream.local.toml`,
-matching `dreamvm build` and CI evaluation. Both commands choose the file the
-same way as `dreamvm build`: `--manifest FILE` (or its alias `--config FILE`),
-then `DREAMVM_CONFIG`, then the nearest `dreamvm.toml` from the current
-directory up to the repository root. See the
+`runtime-file`, `local:dreamvm.local.toml`, `target:...`, `profile:...`,
+`base:dreamvm.toml`, or `default`). Pass `--locked` to omit
+`dreamvm.local.toml`, matching `dreamvm build` and CI evaluation. Both commands
+choose the file the same way as `dreamvm build`: `--manifest FILE` (or its
+alias `--config FILE`), then `DREAMVM_CONFIG`, then the nearest `dreamvm.toml`
+from the current directory up to the repository root. See the
 [unified configuration reference](configuration.md) for every field and
 precedence rule.
 
-## Create a project
+## Create a project (`dreamvm new`)
 
-`dreamvm new --native` creates a small library that uses DREAM's Rust process
-model without the BEAM bytecode engine. The starter includes a typed request
-and reply, a native service, and a `dreamvm-test` integration test.
+`dreamvm new --native` creates a pure-Rust library using DREAM's actor and
+supervision model. The starter includes a typed request and reply, a native
+service, and a `dreamvm-test` integration test.
 
 ```console
 $ dreamvm new --native sample-service
 $ cd sample-service
-$ cargo test
+$ dreamvm test
 ```
 
 The destination must not already exist. Its directory name becomes the Cargo
 package name; use `--name NAME` when they should differ.
 
-DREAM's crates are not published yet, so the generated `.dreamvm/source`
-directory contains the exact SDK sources bundled with the `dreamvm` executable.
-The Cargo manifest uses only paths inside the generated project. Keep that
+Because DREAM's crates are not published yet, the generated `.dreamvm/source`
+directory contains the exact SDK sources bundled with the `dreamvm` executable,
+and `Cargo.toml` uses only paths inside the generated project. Keep that
 directory with the project and treat it as generated code.
 
-Use `--erlang`, `--elixir`, or `--gleam` when the application will keep BEAM
-code beside its Rust service:
+Use `--erlang`, `--elixir`, or `--gleam` when the application keeps BEAM code
+beside its Rust service:
 
 ```console
 $ dreamvm new --elixir sample-service
 $ cd sample-service
-$ dreamvm build --output build/sample-service
+$ dreamvm build
 $ ./build/sample-service elixir -e 'IO.inspect(SampleService.run())'
 {:count, 42}
 ```
 
-The Erlang starter is an ordinary rebar3 project, the Elixir starter is an
-ordinary Mix project, and the Gleam starter is an ordinary Gleam project. Each
-includes a small typed Rust service, pre-configured `.cargo/config.toml` SDK
-patches so `cargo check` and `cargo test` work directly inside `native/service`,
-and a unified `dream.toml` manifest. The assembled executable contains the
-application, native service, and selected runtime. Choose the language
-explicitly so the generated source tree follows that ecosystem's normal
-conventions.
+The Erlang starter is a rebar3 project, the Elixir starter is a Mix project,
+and the Gleam starter is a Gleam project. Each includes a typed Rust service,
+`.cargo/config.toml` SDK patches so `cargo check` and `cargo test` work
+directly inside `native/service`, `.gitignore` entries for
+`/dreamvm.local.toml`, `/.dreamvm/`, and `/build/`, and a unified
+`dreamvm.toml` manifest. The assembled executable contains the application,
+native service, and runtime bundle.
 
 ## Develop with hot reload (`dreamvm dev`)
 
 `dreamvm dev` watches BEAM, Gleam, configuration, dependency, and Rust source
 files together and applies changes without losing live sockets or shell state.
-It is compiled only into non-release development builds; invoking `dreamvm dev`
-on a `--release` production executable exits with status `2`.
+In Rust-outer projects with a managed BEAM subproject (`[project] beam`), it
+also compiles and watches the BEAM subproject and forwards resolved runtime
+context (`DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_BEAM_LIB_DIRS`,
+`DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`) automatically.
 
 ```console
 $ dreamvm dev
@@ -114,8 +128,8 @@ $ dreamvm dev --once path/to/project
 ```
 
 | Option | Purpose |
-| ------ | ------- |
-| `PATH` | Project root containing `mix.exs`, `gleam.toml`, `rebar.config`, `dream.toml`, or a Rust binary `Cargo.toml`. Defaults to the current directory. |
+| --- | --- |
+| `PATH` | Project root containing `dreamvm.toml`, `mix.exs`, `gleam.toml`, `rebar.config`, or `Cargo.toml`. Defaults to the current directory. |
 | `--port PORT` | Set `PORT` for the supervised web or application server. |
 | `--no-overlay` | Disable the loopback browser error overlay HTTP endpoint. |
 | `--overlay-port PORT` | Bind the browser error overlay on a specific `127.0.0.1` port (`0` picks an ephemeral port). |
@@ -127,59 +141,196 @@ Trailing arguments after `--` are passed to the outer runner (for example,
 `dreamvm dev -- phx.server`). See
 [Interactive development and hot reload](../guides/dev-workflow-and-hot-reload.md)
 and the [dev reload contract](rust-sdk/dev-reload.md) for layout-hash state
-survival, 3-rung `config/*.exs` reloading, and `dreamvm:code_info/0,1`.
+survival, `config/*.exs` live diffing, and `dreamvm:code_info/0,1`.
 
-## Run a BEAM function
+## Run a project or a single BEAM function (`dreamvm run`)
 
-`dreamvm run` loads a `.beam` file or resolves a module on the code path, calls
-one exported function, and prints its return value using Erlang term syntax.
-With an OTP runtime it boots OTP as `erl -noshell` does and calls the function
-where `erl -run` and `-eval` would: in `init`'s boot process, after the boot
-script, with the registered `user` process as its group leader. Ordinary I/O
-requests and spawned children use the same kernel I/O servers.
+`dreamvm run` supports two modes:
 
-A headless OTP boot initializes the standard-error encoding through the ordinary
-`io` request path before user startup completes. Native-only I/O bootstrap does
-not require the OTP `io` module.
+1. **Project mode (`dreamvm run [-- APP_ARGS...]`):** When invoked with no
+   positional module/MFA arguments inside a directory tree containing
+   `dreamvm.toml`, `dreamvm run` prebuilds and preloads any `[rust]` leaf
+   crates, compiles stale BEAM and Rust artifacts, and launches the project
+   entrypoint (`[project] entry`, the Rust binary target, or the BEAM app
+   default). Pass `--release` to build and run under the `prod` profile, and
+   place application arguments after `--` (for example,
+   `dreamvm run -- --port 4000`). On an assembled `build/<name>` binary,
+   `./build/<name> run` boots its build-time `project.entry` or `start_apps`.
+2. **Single-MFA mode (`dreamvm run [MODULE.beam] module:function/arity [TERMS...]`):**
+   Loads a `.beam` file directly (classic form) or resolves a module already on
+   the code path (shorthand form), calls one exported function, and prints its
+   return value using Erlang term syntax.
+
+With an OTP runtime, single-MFA mode boots OTP as `erl -noshell` does and calls
+the function in `init`'s boot process after the boot script with the registered
+`user` process as its group leader.
 
 ```console
+$ dreamvm run
 $ dreamvm run factorial.beam factorial:fact/1 20
 2432902008176640000
-```
-
-The function name uses `module:function/arity` syntax. Arguments may be
-integers, atoms, lists, or tuples:
-
-```console
+$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app:main/0
 $ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
 ```
 
-Use `--pa DIR` to prepend an `ebin` directory to the code path and `--pz DIR`
-to append one, as `erl -pa` and `-pz` do: modules the function calls load from
-them on first use. Both options may be repeated, and the first `--pa` directory
-given comes first. A directory with modules named like OTP's belongs on `--pz`,
-so it cannot shadow the modules OTP boots. `ERL_LIBS` and `[project] code_paths` in
-[`dream.toml`](configuration.md) can also supply code paths. Like `daemon`,
-`run` reads `dream.toml` from the current directory when `--config` is omitted;
-pass `--config FILE` to name another one.
+| Option | Purpose |
+| --- | --- |
+| `--manifest`, `--config FILE` | Explicit `dreamvm.toml` manifest or runtime config file. |
+| `--profile NAME` | Active profile (`dev` by default; overrides `DREAMVM_PROFILE`). |
+| `--release` | Run in release mode (selects `prod` profile unless `--profile` is set). |
+| `--log-level LEVEL` | Override the primary log level (`emergency`..`debug`, `all`, or `none`). |
+| `--slice-reductions N\|cooperative` | Scheduler preemption slice reduction budget. |
+| `--pa DIR`, `--pz DIR` | Prepend (`--pa`) or append (`--pz`) an `ebin` directory in MFA mode. Repeatable; `--pa` keeps argument order. |
 
-```console
-$ dreamvm run --pa _build/prod/lib/my_app/ebin my_app my_app:main/0
-```
-
-`run` is intended for a bounded call. Use `daemon` when the application needs
-a persistent node or OTP application lifecycle.
+`ERL_LIBS` and `[project] code_paths` in [`dreamvm.toml`](configuration.md)
+also supply code paths. A directory containing modules named like OTP's belongs
+on `--pz` so it cannot shadow OTP boot modules.
 
 If the called function calls `erlang:halt/0` or `erlang:halt/1`, `run` exits
-with the requested status instead of printing a return value. For example,
-`halt(0)` exits successfully and `halt(17)` exits with status 17. Output written
-before the halt is preserved.
+with the requested status instead of printing a return value, preserving prior
+output. If the function raises an exception, `run` prints its class, Erlang
+reason, and stacktrace to stderr and exits with status `1`. An ordinary
+`exit(17)` is an exception, not a request to exit the host with status `17`.
 
-If the called function raises an exception, `run` prints its class, Erlang
-reason, and stacktrace to stderr and exits with status 1. An ordinary
-`exit(17)` is an exception, not a request to exit the host with status 17.
+`run` in MFA mode is intended for a bounded call. Use `daemon` when the
+application needs a persistent node or OTP application lifecycle.
 
-## Start a node
+## Run project tests and simulations (`dreamvm test`)
+
+```console
+$ dreamvm test
+$ dreamvm test --rust
+$ dreamvm test --beam
+$ dreamvm test --sim
+$ dreamvm test --sim --seeds 100 --nodes 3 --chaos net,vfs \
+    --pa _build/test/lib/my_app/ebin --module my_sim --function run_suite
+$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.sim.cbor
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--manifest FILE`, `--profile NAME` | Explicit `dreamvm.toml` manifest and active profile (`test` by default; overrides `DREAMVM_PROFILE`). |
+| `--rust`, `--beam` | Run only Rust (`cargo test`) or only BEAM (`mix test`, `gleam test`, `rebar3 eunit`/`ct`) tests. |
+| `--sim` | Run the single-OS-thread deterministic multi-node simulation engine (`SimDriver`). |
+| `--seeds N`, `--seed VALUE` | Number of deterministic seeds to explore and explicit starting 64-bit seed (decimal or `0x...` hex). |
+| `--nodes N`, `--schedulers N` | Isolated simulated nodes (`1..=16`) and virtual schedulers per node. |
+| `--max-turns N`, `--chaos LIST` | Turn budget per seed and comma-separated fault domains (`net`, `vfs`, or `net,vfs`). |
+| `--shrink`, `--out-reproducer FILE` | Minimize failing traces via `ddmin` + preemption coalescing and write `.sim.cbor` counterexamples. |
+| `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample and verify bit-identical reproduction. |
+| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`. |
+| `--json` | Emit structured JSON summary on stdout. |
+
+Without `--sim`, `dreamvm test` discovers `dreamvm.toml` (under the `test`
+profile), prebuilds and preloads any `[rust]` leaf crates, runs BEAM tests,
+and runs `cargo test` with resolved `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, and
+runtime paths exported. Pass positional `FILTER` tokens or forward extra runner
+arguments after `--`.
+
+With `--sim`, passing `--module` or `--replay`/`--scenario` runs that single
+standalone target directly (even outside a project). Otherwise, inside a
+`dreamvm.toml` project, `dreamvm test --sim` compiles BEAM sources,
+auto-prepends compiled `ebin` directories, and executes all `[[test.sim]]`
+scenarios declared in `dreamvm.toml` (CLI flags override scenario defaults).
+When multiple `[[test.sim]]` scenarios run in one invocation, each derives a
+distinct reproducer filename (`<module>_<function>.sim.cbor`, or
+`<stem>_<module>_<function>.sim.cbor` when `--out-reproducer` is set) so
+scenarios do not overwrite each other. When invoked with no `[[test.sim]]`,
+`--module`, or `--replay`, it runs the built-in cluster-quiescence scenario.
+
+## Validate config, lint native Rust, and verify BEAM specs (`dreamvm check`)
+
+`dreamvm check` operates in two modes:
+
+- **Project mode (default `dreamvm check` with none of `--config`, `--lint`,
+  `--specs`):** Discovers `dreamvm.toml` and runs all applicable phases in
+  order: config validation, native Rust source linting plus `cargo check`
+  (when `[rust]` is present), and incremental BEAM compilation plus spec and
+  behaviour verification (when BEAM apps/projects are configured). Pass
+  `--no-compile` to skip compilation phases.
+- **Standalone phase modes (`--config`, `--lint`, `--specs`):** Run a single
+  phase directly. `dreamvm check --lint [paths...]` runs the `DVM-L0xx` native
+  Rust source scanner without requiring a manifest or `cargo check`, and
+  `dreamvm check --specs <paths...>` verifies existing `.beam` artifacts
+  directly without requiring a manifest or triggering BEAM/Cargo compilation.
+
+```console
+$ dreamvm check
+$ dreamvm check --config
+$ dreamvm check --lint native/my_app/src
+$ dreamvm check --lint --deny-lints native/my_app/src
+$ dreamvm check --explain DVM-L001
+$ dreamvm check --list-lints
+$ dreamvm check --specs --stamp --json path/to/ebin
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--manifest FILE` | Path to `dreamvm.toml` manifest. |
+| `--profile NAME`, `--locked` | Select active profile or ignore `dreamvm.local.toml` (matching CI). |
+| `--config` | Run only `dreamvm.toml` config and environment validation. |
+| `--lint` | Run only the native Rust source scanner on provided paths (or CWD); requires no manifest or Cargo compile. |
+| `--specs` | Run only artifact-only BEAM `-spec`/`@spec` and `-behaviour`/`@behaviour` verification on `.beam` files or directories; requires no manifest or compile. |
+| `--deny-lints`, `--advisory` | Fail on lint findings (`--deny-lints`) or include allow-by-default advisory checks (`--advisory`). |
+| `--explain ID`, `--explain-lint ID` | Print the explanation page for a lint ID or slug and exit (`0` if known, `2` if unknown). |
+| `--list-lints` | Print the complete native lint catalog and exit. |
+| `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. |
+| `--no-compile` | Skip incremental BEAM/Cargo compilation before checking in project mode. |
+| `--json` | Emit machine-readable JSON diagnostics. |
+
+See [Native Rust lints](native-lints.md) for the full lint catalog and
+guidance on handling findings.
+
+## Assemble an executable (`dreamvm build`)
+
+`dreamvm build` reads `dreamvm.toml` (under the `prod` profile, ignoring
+`dreamvm.local.toml`) and writes a standalone executable to
+`build/<project.name><exe>` by default (falling back to `build/dreamvm<exe>`
+when `[project] name` is unset, adding `.exe` on Windows targets; overridden by
+`[build] output` or `--output`):
+
+- **Rust-outer binary projects** (pure-Rust actors or a root Rust binary
+  embedding BEAM): compiles the Cargo `--release` binary (honoring
+  `[rust] manifest`, `[rust] bin`, and `--target`) and stages it to the
+  configured output path (`build/<project.name><exe>` by default).
+- **BEAM-outer projects** (`mix`, `rebar3`, `gleam`): compiles the BEAM
+  producer and any linked Rust crates, packs the runtime bundle, embeds
+  `project.entry` and `start_apps`, and assembles a standalone runner
+  executable at the configured output path (`build/<project.name><exe>` by
+  default).
+
+```console
+$ dreamvm build
+$ dreamvm build --locked --profile prod
+$ ./build/my_app daemon --start my_app
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--manifest FILE` | Path to `dreamvm.toml` (defaults to `DREAMVM_CONFIG` or upward discovery). |
+| `--output FILE` | Destination path (defaults to `[build] output`, `build/<project.name><exe>`, or `build/dreamvm<exe>` when `[project] name` is unset). |
+| `--profile NAME` | Active `[profiles.<NAME>]` overlay (`prod` by default). |
+| `--target TRIPLE` | Rust target triple for cross-compilation. |
+| `--codegen MODE` | `jit` (default), `aot`, `aot-only` (omits Cranelift and `memmap2`), or `aot-closed` (direct cross-module calls, disables hot reload). |
+| `--shake MODE` | `none`, `modules`, or `deep` reachability tree-shaking (paired with `[build] keep_modules`). |
+| `--snapshot` | Embed a pre-warmed `64 B`-aligned `.rodata` boot snapshot. |
+| `--verify-specs` | Run static cross-module spec and behaviour verification before packing. |
+| `--locked` | Enforce committed `Cargo.lock` and BEAM lockfiles (`mix.lock`, `rebar.lock`, `manifest.toml`). |
+| `--package-cache DIR` | Redirect Hex, rebar3, and Gleam package caches. |
+| `--scratch-dir DIR` | Override `DREAMVM_BUILD_SCRATCH_DIR` for temporary assembly artifacts (conflicts with `--eject`). |
+| `--eject DIR` | Keep the generated Rust binary crate for inspection or offline Cargo builds. |
+
+`Cargo.toml` and `Cargo.lock` own the Rust dependency graph, while `[rust]` in
+`dreamvm.toml` controls Cargo invocation. Omitted rebar3 and Gleam tools use
+DREAM's pinned content-addressed build cache (`DREAMVM_BUILD_TOOL_CACHE`).
+Release builds enable ThinLTO (`lto = "thin"`) by default. When
+`[rust] companion_modules` is set, `dreamvm build` synthesizes matching
+companion `.beam` discovery stubs for linked `#[bif]` exports.
+
+See [Application assembly](../guides/assembly.md) and the
+[unified configuration reference](configuration.md) for the full manifest
+schema and runtime profiles.
+
+## Start a long-lived node (`dreamvm daemon`)
 
 `dreamvm daemon` starts the VM, loads its runtime and configuration, starts the
 requested OTP applications, and serves until it receives a shutdown signal.
@@ -188,92 +339,77 @@ requested OTP applications, and serves until it receives a shutdown signal.
 $ dreamvm daemon --name api@127.0.0.1 --cookie local-dev --start my_app
 ```
 
-Common options include:
+Common options:
 
 | Option | Purpose |
-| ------ | ------- |
-| `--config FILE` | Read DREAM configuration. If omitted, `dream.toml` in the current directory is used when present. |
-| `--name NODE` | Start a distributed node named `name@host`. |
-| `--cookie COOKIE` | Set the distribution cookie, including an explicitly empty value. |
+| --- | --- |
+| `--config FILE` | Read DREAM configuration. If omitted, `./dreamvm.toml` in the current directory is used when present (no upward walk). |
+| `--name NODE` | Start a distributed node named `name@host` (long names). |
+| `--cookie COOKIE` | Set the distribution cookie, including an explicitly empty value (`""`). |
 | `--beam-env inherit\|empty` | Choose whether BEAM code inherits host variables. Empty mode supplies a private tool `PATH`; either mode supplies a private `HOME` when none is set. |
-| `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeat as needed. |
+| `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeatable. |
 | `--release-root DIR` | Launch from an OTP release tree, including its boot script, code, config, cookie, node defaults, and release environment. |
 | `--vm-args FILE` | Read an OTP `vm.args` file. |
 | `--sys-config FILE` | Read an OTP `sys.config` file. Repeat for last-file-wins overrides. |
 | `--boot FILE` | Run an OTP boot script. |
 | `--boot-var VAR VALUE` | Bind a variable used by a boot script. |
-| `--start APP` | Start an OTP application. Repeat as needed. |
-| `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided. |
+| `--start APP` | Start an OTP application. Repeatable. |
+| `--epmd-mode auto\|embedded\|external` | Choose how EPMD is provided (`auto` embeds if free or connects externally, `embedded` always embeds, `external` requires an external EPMD). |
 | `--healthz-addr HOST:PORT` | Serve `/healthz` and `/readyz` HTTP probes. |
-| `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools such as `elixir` and `mix` inherit `[vm] slice_reductions` from `dream.toml` or `DREAM_SLICE_REDUCTIONS`). |
-| `--check` | Parse configuration and application metadata without starting the node. |
-
-The full command also covers release discovery, code paths, distribution
-ports, logging, crashdumps, and shell startup. See `dreamvm daemon --help` and
-the [unified `dream.toml` configuration reference](configuration.md).
+| `--slice-reductions VALUE` | Set scheduler preemption slice reductions (`>= 1`) or `cooperative` (accepted on `daemon`, `erl`, and `run`; language tools inherit `[vm] slice_reductions` or `DREAMVM_SLICE_REDUCTIONS`). |
+| `--shutdown-time MS` | Parsed for OTP `-shutdown_time` compatibility; daemon `SIGTERM` drains OTP applications via `init:stop/0` and relies on the service manager (`TimeoutStopSec=` / `terminationGracePeriodSeconds`) for the hard wall-clock kill boundary. |
+| `--check` | Parse and validate `dreamvm.toml`, `vm.args`, `sys.config`, environment overrides, and node/cookie settings without booting the BEAM runtime, loading `.app` files for `start_apps`, or binding sockets. |
 
 A named noninteractive daemon without `--boot` opens distribution before
-starting applications, so application startup can synchronize with peers. A
-boot script that starts kernel publishes distribution through the original
-supervised `net_kernel` child's startup request.
+starting applications so startup can synchronize with peers. A boot script that
+starts `kernel` publishes distribution through the supervised `net_kernel`
+child's startup request.
 
-A node name and its name domain have to agree. Short names cannot carry a
-dotted host, so `-sname n@127.0.0.1` is refused at startup with `Can't set short
-node name!` and exit status 1, the same way Erlang refuses it. Use `-name` for a
-dotted host.
-A host without a dot is valid under either domain. A name supplied without
-choosing a domain (`[node] name` in `dream.toml`, or `DREAM_NODE`) takes its domain
-from the name itself, so a dotted host there selects long names rather than
-being refused. `dreamvm daemon --name` always selects long names, which accept
-both.
+A node name and its name domain must agree. Short names cannot carry a dotted
+host, so `-sname n@127.0.0.1` is refused at startup with
+`Can't set short node name!` and exit status `1`, matching Erlang. Use `-name`
+for a dotted host; a host without a dot is valid under either domain. A name
+supplied without choosing a domain (`[node] name` in `dreamvm.toml` or
+`DREAMVM_NODE`) takes its domain from the name itself (a dotted host selects
+long names). `dreamvm daemon --name` always selects long names.
 
-Arguments after `--` use the usual Erlang runtime spelling. This lets a
-release wrapper pass its existing VM arguments without translating them:
+Arguments after `--` use standard Erlang runtime spelling:
 
 ```console
 $ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \
     -config releases/0.1.0/sys
 ```
 
-`+A N` sets the async I/O worker count from 1 through 1024. Without `+A`,
-`ERL_THREAD_POOL_SIZE` supplies the count, including a value set by `-env`;
-otherwise the default is one, as on Erlang/OTP. An explicit out-of-range
-`+A` fails startup, while the environment setting is clamped to that range.
-`erlang:system_info(thread_pool_size)` reports the workers in the runtime that
-serves the VM. A synchronously driven embedded VM with no async runtime raises
-`error:notsup` for that query.
-
-A `-pa` flag adds each of its directories to the front of the code path in
-turn, as `erl -pa` does, so a later directory takes precedence over an earlier
-one, within a flag and across flags: `-pa a b -pa c` gives `c`, `b`, `a`.
-Inline `-pa` flags precede those from `--vm-args`; `-pz` directories remain in
-source order at the end of the path. `dreamvm run --pa` instead keeps the order
-the directories are given in.
-
-After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown. All scheduler
-homes continue application cleanup, including processes and timers created
-before the final `+S` topology is wired. Before
-readiness, `SIGTERM` cancels boot immediately. A second signal during shutdown
-terminates the process immediately. See the [deployment guide](operations/deployment.md)
-for the complete process contract.
+- **`+A N`:** Sets the async I/O worker count (`1..=1024`). Without `+A`,
+  `ERL_THREAD_POOL_SIZE` (including via `-env`) supplies the count, clamped to
+  that range; an out-of-range explicit `+A` fails startup.
+  `erlang:system_info(thread_pool_size)` reports the active count (a
+  synchronously driven embedded VM without an async runtime raises
+  `error:notsup`).
+- **`-pa` and `-pz`:** Inline `-pa` adds each directory to the front of the
+  code path in turn (`-pa a b -pa c` yields `c`, `b`, `a`), preceding
+  `--vm-args` `-pa` entries. `-pz` appends in source order. (`dreamvm run --pa`
+  preserves argument order.)
+- **Signals:** After readiness, `SIGTERM` and `SIGINT` begin graceful shutdown
+  across all scheduler homes. Before readiness, `SIGTERM` cancels boot
+  immediately. A second signal forces immediate exit. See the
+  [deployment reference](operations/deployment.md) for the complete process
+  contract.
 
 ## Use Erlang and Elixir tools
 
 On cold cache misses, Erlang and Elixir startup prepares core boot modules in
-parallel, and standard non-distributed runs automatically persist a private
-(`0700`) prevalidated boot snapshot under
-`$XDG_CACHE_HOME/dreamvm/boot-cache/u<uid>/` (falling back to
-`$HOME/.cache/dreamvm/boot-cache/u<uid>/`, bounded to 8 `.snap` files). Repeat
-single-expression `dreamvm elixir -e` commands whose AST compiles cleanly
-without compile-time side effects or warnings also reuse a private
-content-addressed `.beam` cache under `eval-cache/u<uid>/` (bounded to 128
-entries). Set `DREAM_NO_BOOT_CACHE=1` or `DREAM_NO_EVAL_CACHE=1` to bypass
-either cache. Library modules used only by your expression retain ordinary
-loading on demand.
+parallel, and standard non-distributed runs persist a private (`0700`)
+prevalidated boot snapshot under `$XDG_CACHE_HOME/dreamvm/boot-cache/u<uid>/`
+(or `$HOME/.cache/dreamvm/boot-cache/u<uid>/`, capped at 8 `.snap` files;
+override directory with `DREAMVM_BOOT_CACHE_DIR`). Repeat single-expression
+`dreamvm elixir -e` commands whose AST compiles cleanly without compile-time
+side effects or warnings reuse a private content-addressed `.beam` cache under
+`eval-cache/u<uid>/` (capped at 128 entries). Set `DREAMVM_NO_BOOT_CACHE=1` or
+`DREAMVM_NO_EVAL_CACHE=1` to bypass either cache.
 
-The language-tool commands run the modules included in the selected DREAM
-runtime. They do not shell out to a separately installed Erlang or Elixir
-runtime.
+The language-tool commands execute the modules bundled into the active DREAM
+runtime rather than shelling out to an external Erlang or Elixir installation.
 
 ```console
 $ dreamvm erl
@@ -284,328 +420,135 @@ $ dreamvm elixir -e 'IO.puts(Enum.sum([1, 2, 3]))'
 6
 
 $ dreamvm mix test
-
 $ dreamvm iex -S mix
 ```
 
-Mix accepts `-h` or `--help` for its top-level help and `-v` or `--version`
-for version information. Task-specific options follow the task name. Use
-`dreamvm mix help TASK` for one task, or `dreamvm mix help --search PATTERN`,
-`--names`, or `--aliases` to explore the available tasks and project aliases.
-The familiar `elixir -S mix` and `iex -S mix` forms use the same bundled Mix
-entry point. They do not need a separate `mix` script beside the executable.
+Mix accepts `-h`/`--help` and `-v`/`--version`, plus `dreamvm mix help TASK`
+(`--search`, `--names`, `--aliases`). `elixir -S mix` and `iex -S mix` use the
+same bundled Mix entry point.
 
-The available commands are:
+Exit status, standard output, and standard error follow the language tool when
+they are part of its command-line contract. That includes a standard output
+whose reader has gone away, as in `dreamvm erl -noshell -eval '...' | head -1`.
+As in `erl`, the first write that fails with `epipe` stops the `user` I/O
+server: the logger reports `Writer crashed (epipe)` on stderr, the pending
+`io:format/1` raises `terminated`, and later writes to `user` raise `badarg`.
+If the failure is not caught, an `-eval` halts the boot with status 1 and
+prints `Runtime terminating during boot (...)`, even when standard error is
+closed too. Logger lines emitted while that halt is in progress race the halt
+in both runtimes and may not appear.
 
-| Family | Commands |
-| ------ | -------- |
+| Family | Subcommands |
+| --- | --- |
 | Erlang | `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`, `typer` |
 | Elixir | `elixir`, `elixirc`, `iex`, `mix` |
 
-Each command accepts the options of the corresponding language tool where
-DREAM supports the underlying behavior. Its `--help` output describes the
-supported surface and calls out known gaps. Exit status, standard output, and
-standard error follow the language tool when they are part of its command-line
-contract.
+### Key `erl` / `iex` launcher options
 
-That includes a standard output whose reader has gone away, as in
-`dreamvm erl -noshell -eval '...' | head -1`. As in `erl`, the first write that
-fails with `epipe` stops the `user` I/O server: the logger reports
-`Writer crashed (epipe)` on stderr, the pending `io:format/1` raises
-`terminated`, and later writes to `user` raise `badarg`. If the failure is not
-caught, an `-eval` halts the boot with status 1 and prints
-`Runtime terminating during boot (...)`, even when standard error is closed
-too. Logger lines emitted while that halt is in progress race the halt in both
-runtimes and may not appear.
-
-The Erlang launcher accepts `-configfd FD [FD ...]` for supervisors and
-container entry points that pass application configuration through inherited
-descriptors. DREAM reads each descriptor to EOF, closes it, and keeps the
-parsed value available if the VM restarts. Multiple `-config` and `-configfd`
-sources retain their command-line order, so the last value for an application
-key wins just as it does on OTP. This descriptor form is available on Unix.
-
-The launcher also reads Erlang's standard flag environment variables. Flags
-are applied as `ERL_AFLAGS`, the command line, `ERL_FLAGS`, then `ERL_ZFLAGS`.
-You can use `-args_file` in any of those sources. If more than one source uses
-`-extra`, their plain arguments keep that same order. Unsupported options still
-produce an error when they come from an environment variable; they are not
-silently skipped.
-
-Argument queries through `init:get_argument/1`, `init:get_arguments/0`, and
-`init:get_plain_arguments/0` use the original init process mailbox. Suspending
-init delays the reply; removing its registered name still permits raw requests
-to that retained PID. Plain arguments returned by the public API are strings.
-Rust embeddings without a registered init process read their canonical launch
-arguments directly, including when no launch metadata was supplied.
-
-On Unix, `dreamvm erl -epmd 'COMMAND' -name NAME` uses `COMMAND` to start an
-external EPMD before the VM starts. This is useful for an OTP-compatible custom
-launcher or wrapper; most applications should use `--epmd-mode` instead. The
-custom command runs only for a named node, and `-start_epmd false` suppresses
-it while keeping `-start_epmd` visible through `init:get_argument(start_epmd)`.
-If the command does not leave an EPMD listening, node startup fails rather
-than silently falling back to DREAM's embedded daemon.
-
-`dreamvm erl -no_epmd -proto_dist PROTOCOL` starts an unnamed VM without
-starting or contacting EPMD, and keeps both arguments available through
-`init:get_arguments/0`. This is useful for code that only conditionally starts
-distribution. DREAM's native distribution still relies on EPMD, so a later
-`net_kernel:start` reports a supervisor startup failure containing
-`nodistribution`, and a statically named node fails with a clear
-alternative-carrier diagnostic.
-
-Without `-no_epmd`, an unnamed `dreamvm erl` VM may start distribution later
-with `net_kernel:start/1,2`. This works with the scheduler count selected by
-`+S`; no listener, peer, or EPMD resource is acquired before the request. The
-call returns only after the listener and every scheduler's distribution worker
-are ready. The same VM can stop that on-demand node and start a fresh
-distribution incarnation later:
-
-```erlang
-{ok, Supervisor} = net_kernel:start([worker, shortnames]),
-Supervisor = whereis(net_sup),
-true = is_pid(whereis(net_kernel)),
-true = is_alive(),
-ok = net_kernel:stop(),
-nonode@nohost = node(),
-{ok, _NewPid} = net_kernel:start([worker, shortnames]).
-```
-
-`net_kernel:stop/0` closes peers, reports node-down events, releases the
-listener and EPMD registration, removes the native `net_kernel` process, and
-resets `node()`, `is_alive()`, `nodes()`, and the node creation before it
-returns. An admitted connection query that is still pending completes with
-`false` during shutdown. Pending distributed spawns that have not reached the
-connection complete with their original `noconnection` reply, including
-requests still waiting for their scheduler owner. It returns `{error, not_found}` when no
-on-demand node is running.
-A node started with `-name` or `-sname` has a process-level owner, so trying to
-stop it from BEAM code returns `{error, not_allowed}`.
-
-`dreamvm erl -sname CHILD -master MASTER` starts an OTP-compatible master
-child. During boot its local `file_server_2` and `user` processes relay file
-operations and I/O through `MASTER`, so the master must be reachable with the
-same cookie. `-master` requires `-name` or `-sname`. The early boot path
-supports default EPMD discovery and `ERL_DIST_PORT`; a custom BEAM
-`epmd_module` is not available unless `ERL_DIST_PORT` bypasses its callbacks.
-
-Kernel startup options use the final merged application environment. For
-example, a configuration file can bound optional peer discovery:
-
-```erlang
-[{kernel, [{sync_nodes_optional, ['worker@host']},
-           {sync_nodes_timeout, 2000}]}].
-```
-
-Later configuration files and command-line `-kernel` values replace earlier
-values, including empty node lists and `infinity`. Without a timeout,
-synchronization is disabled and node lists are not validated. Explicit
-`infinity` waits for every mandatory and optional peer. With a finite timeout,
-missing optional peers permit startup; missing mandatory peers fail kernel
-startup. These values are consumed by the original OTP `kernel_config`
-process, including malformed-list errors and the linked timer worker's
-`timeout_value` failure for budgets above `4294967295` milliseconds. That
-worker failure does not complete the trapping synchronization process.
-A bare daemon with a configured timeout starts the kernel application before
-publishing readiness.
-
-`kernel.epmd_module` can select a registrar from a configuration file or
-command-line application environment. Its effective value must be an atom;
-specifying it together with the init argument `-epmd_module` is an error when
-startup consumes it. An unnamed boot leaves these values inert until a later
-`net_kernel:start/1,2`. That call reads the current application environment,
-including `application:set_env` changes, and returns OTP's structured
-supervisor startup failure before native publication if validation fails.
-
-On-demand native transport supports the default `erl_epmd` registrar. A
-custom registrar starts under the actual distribution supervisor, but its
-transport child refuses startup with `nodistribution`; it does not fall back
-to default EPMD. Custom `register_node/3` callbacks need the original child
-execution context. Initial named custom selection also retains the early
-`-master` and initial `pg` callback restrictions unless `ERL_DIST_PORT`
-bypasses those callbacks.
-
-On Unix, `dreamvm erl -man lists` opens an installed OTP manual page through
-the operating system's `man` command. DREAM points `MANPATH` at the `man/`
-directory beside its installation; it does not look through a source checkout
-or borrow documentation from another Erlang installation. This command needs
-the host `man` viewer and a matching manual-page tree on disk. Those files are
-optional installation documentation and are not part of the embedded runtime
-archive.
-
-To compile the modules selected by an ordinary `Emakefile`, use the Erlang
-launcher directly:
+| Flag or environment | Behavior on DREAM |
+| --- | --- |
+| `ERL_AFLAGS`, CLI, `ERL_FLAGS`, `ERL_ZFLAGS` | Applied in standard OTP order; `-args_file` and `-extra` preserve source order. Unsupported options fail even when supplied via environment variables. |
+| `-config FILE`, `-configfd FD [FD ...]` | Multiple sources merge in command-line order (last value wins). On Unix, `-configfd` reads inherited descriptors to EOF, closes them, and retains parsed values across restarts. |
+| `init:get_argument/1`, `get_arguments/0`, `get_plain_arguments/0` | Queries route through the `init` process mailbox (surviving name unregistration via PID). Embedded VMs without OTP `init` read canonical `VmConfig` arguments directly. |
+| `-epmd COMMAND`, `-start_epmd false` | On Unix, runs `COMMAND` for named nodes before boot; fails if no EPMD is listening rather than falling back to embedded EPMD. `-start_epmd false` suppresses it while keeping the argument visible to `init`. |
+| `-no_epmd -proto_dist PROTOCOL` | Starts an unnamed VM without EPMD while retaining arguments in `init`. Later `net_kernel:start` reports `nodistribution`; statically named nodes fail with an alternative-carrier diagnostic. |
+| On-demand `net_kernel:start/1,2` and `stop/0` | Unnamed nodes without `-no_epmd` can start distribution dynamically, stop it cleanly (`net_kernel:stop/0` resets `node()`, `is_alive()`, `nodes()`, and creation; returns `{error, not_found}` when stopped and `{error, not_allowed}` on CLI-named nodes), and restart later. |
+| `-sname CHILD -master MASTER` | Relays boot `file_server_2` and `user` I/O through `MASTER` (requires `-name`/`-sname`, matching cookie, and default EPMD or `ERL_DIST_PORT`). |
+| `-kernel sync_nodes_optional\|mandatory\|timeout` | Consumed by OTP's `kernel_config` process (last value wins; finite timeout fails on missing mandatory peers; budgets above `4294967295` ms trigger linked timer `timeout_value`). |
+| `kernel.epmd_module` / `-epmd_module` | Must resolve to an atom; setting both is an error. On-demand native transport supports `erl_epmd`; custom registrars start under `net_sup` and refuse transport startup with `nodistribution` unless bypassed by `ERL_DIST_PORT`. |
+| `-man PAGE` | On Unix, opens installed OTP manual pages from the `man/` tree beside DREAM's installation via host `man`. |
+| `-make`, `-compile FILE...`, `-S MOD FUN [ARGS...]` | `-make` compiles from `Emakefile` (ignoring trailing args); `-compile` compiles explicit files; `-S` calls one terminal MFA passing remaining tokens as strings. |
+| Interactive TTY and `-remsh` | Local `dreamvm erl` and `dreamvm iex` run OTP `user_drv`/`group` over native `prim_tty` (Ctrl-C BREAK menu, `SIGWINCH`, `SIGTSTP`/`SIGCONT`). `-noshell`, `-noinput`, `run`, and `escript` use the same stack without a terminal; an explicit `-user` option replaces the `user` server. Remote shells (`-remsh`/`--remsh`) work as client or target, including OTP 23+ dynamic hidden client names when `-name`/`-sname` is omitted. |
+| `--pipe-to PIPE_DIR LOG_DIR` | On Unix, runs Elixir/IEx behind an OTP-compatible detached FIFO pipe and rotating `erlang.log.N` logs (default 5 generations, 100,000 bytes; tune with `RUN_ERL_LOG_GENERATIONS` and `RUN_ERL_LOG_MAXSIZE`). |
 
 ```console
 $ dreamvm erl -make
-Recompile: src/example
-```
-
-This is OTP's batch make mode: it recompiles changed modules with the bundled
-compiler and exits. Arguments after `-make` are ignored.
-
-For an explicit file list, use the compiler batch mode:
-
-```console
 $ dreamvm erl -compile src/example.erl
-```
-
-`-S` runs one terminal MFA and passes every remaining token as a list of
-strings. For example, `dreamvm erl -S project_tool main check --verbose` calls
-`project_tool:main(["check", "--verbose"])` with no interactive shell.
-
-Local interactive `dreamvm erl` and `dreamvm iex` sessions run OTP's `user_drv`,
-`group`, and line editor over native `prim_tty`, supporting the Ctrl-C BREAK
-menu, `SIGWINCH` terminal resize, and `SIGTSTP`/`SIGCONT` job control. `-noshell`,
-`-noinput`, `run`, and `escript` use the same stack without a terminal, and
-an explicit `-user` option replaces the `user` server.
-
-Erlang and IEx shells may act as either side of a remote shell connection:
-DREAM works as a target for stock `erl -name client@host -remsh dreamvm@host`
-as well as a client. Omitting `-name` or `-sname` on the client lets the target
-assign a hidden dynamic node name during the distribution handshake (matching
-OTP 23+):
-
-```console
 $ dreamvm erl --cookie local-dev -- -remsh api@127.0.0.1
-
-$ dreamvm iex --name console@127.0.0.1 --cookie local-dev \
-    --remsh api@127.0.0.1
-```
-
-On Unix, Elixir and IEx can also run behind an OTP-compatible detached pipe:
-
-```console
+$ dreamvm iex --name console@127.0.0.1 --cookie local-dev --remsh api@127.0.0.1
 $ dreamvm iex --pipe-to ./run/pipe ./run/log
 ```
 
-The command returns after the VM, FIFO pair, and first rotating
-`erlang.log.N` file are ready. Clients that speak OTP's pipe protocol can
-attach to the FIFO directory; input and terminal-size changes reach the PTY,
-while output is streamed to the client and written to the logs. Logs default
-to five generations and 100,000 bytes each. Set `RUN_ERL_LOG_GENERATIONS` or
-`RUN_ERL_LOG_MAXSIZE` to change those bounds. The FIFO entries disappear when
-the VM exits. The assembled executable supervises itself, so this mode does
-not require host Erlang or Elixir programs. Other platforms report the
-unsupported launcher option clearly.
+### Compatibility command names (`dreamvm link`)
 
-### Compatibility command names
+`dreamvm link` installs all 14 compatibility basenames recognized by DREAM's
+`argv[0]` multi-call dispatcher so scripts, releases, and build tools invoke
+DREAM under standard OTP and Elixir command names:
 
-`dreamvm link` creates entries such as `erl` and `mix` for scripts and build
-tools that expect the traditional command names. Unix uses relative symbolic
-links to the DREAM executable. Other platforms create suffixed executable
-entries such as `erl.exe`, using hard links when possible and copies otherwise.
+- **Erlang tools (10):** `erl`, `erlc`, `escript`, `ct_run`, `dialyzer`,
+  `typer`, `run_erl`, `to_erl`, `heart`, `erl_call`
+- **Elixir tools (4):** `elixir`, `elixirc`, `iex`, `mix`
+
+Unix uses relative symbolic links; other platforms create suffixed executables
+(preferring hard links and falling back to copies).
 
 ```console
 $ dreamvm link ./bin
 $ PATH="$PWD/bin:$PATH" erl -version
+$ dreamvm link --release-root /opt/my_app
+$ dreamvm link --release-root /opt/my_app --revert
 ```
 
-Use `--list` to preview the entries. `--force` replaces stale entries only when
-DREAM can verify that it created them; unrelated files are never overwritten.
+Use `--list` to preview entries. `--force` replaces stale entries only when
+DREAM can verify it created them; unrelated files are never overwritten.
 
 ### Bare runtime flags
 
-`dreamvm` also accepts an Erlang runtime command line directly, with no
-subcommand word. Any first argument beginning with `-` or `+`, apart from
-`--help`/`-h` and `--version`/`-V`, runs as though it had been written
-`dreamvm erl ...`:
+Any first argument beginning with `-` or `+` (apart from `-h`, `--help`, `-V`,
+`--version`, and `--`) runs as `dreamvm erl ...`:
 
 ```console
 $ dreamvm -noshell -eval 'io:format("~p~n", [node()]), halt().'
 ```
 
-This is required for compatibility. When OTP starts a peer, slave, or Common
-Test node it resolves the program to run from `progname`, then appends runtime
-flags with no subcommand word, so a launcher that answered those with a usage
-error could never host a child node.
+This preserves `peer`, `slave`, and Common Test child-node spawning, which
+invokes `progname` directly with runtime flags. Because unrecognized leading
+flags start a VM instead of printing usage, pass an explicit subcommand when
+forwarding untrusted arguments.
 
-The runtime defaults to `+C multi_time_warp`. Use `+C no_time_warp` or
-`+C single_time_warp` to choose a different clock policy at startup. Each VM
-owns its clock policy; starting another VM does not change it. Monotonic time,
-system time, and the published time offset come from the same clock. As on a
-64-bit OTP node, Erlang monotonic time starts at
-`erlang:system_info(start_time)`, `-576460752000000000` nanoseconds, and an
-absolute timer may be set anywhere up to `erlang:system_info(end_time)`. Startup
-reports an error if the host clock cannot be qualified.
-
-The consequence is that an unrecognised flag starts a VM instead of failing.
-`dreamvm -v` opens an interactive shell that waits on standard input, where a
-usage error would have exited immediately, and `dreamvm -eval '...'` evaluates
-whatever it is given. Pass an explicit subcommand when the arguments come from
-somewhere you do not control. A first argument that is not a flag is still read
-as a subcommand name.
-
-## Assemble an executable
-
-`dreamvm build` reads `dream.toml`, compiles configured BEAM projects and
-auto-discovered Cargo crates, and writes one self-contained executable linked
-against `dreamvm-runner`.
-
-```console
-$ dreamvm build
-$ dreamvm build --locked --profile prod
-$ ./dreamvm daemon --start my_app
-```
-
-`Cargo.toml` and `Cargo.lock` own the Rust dependency graph, while `[rust]` in
-`dream.toml` controls Cargo invocation (`manifest`, `packages`, `features`,
-`default_features`, `cargo_profile`, `build_tool`, `rustflags`). The manifest
-may include Mix, rebar3, and Gleam project producers (`[project] beam` or
-`[[project.beam_projects]]`). Omitted rebar3 and Gleam tools use DREAM's pinned
-content-addressed build cache; the first build imports a matching host
-executable or downloads the checked official release, and later builds reuse
-that verified object offline. Use `--target TRIPLE` for a configured Rust
-target, `--profile NAME` for a `[profiles.<NAME>]` overlay, `--codegen`
-(`jit`, `aot`, `aot-only`, `aot-closed`) to emit and link native `.text` `.o`
-objects (`aot-only` omits Cranelift from the final executable, and `aot-closed`
-enables direct cross-module `call` relocations and pure leaf inlining),
-`--shake` (`none`, `modules`, `deep`, paired with `[build] keep_modules` in
-`dream.toml`) to prune unreachable `.beam` modules and strip non-runtime debug
-chunks and unused literals, `--output FILE` to choose the destination, `--verify-specs` to run static
-cross-module spec and behaviour verification over built BEAM applications
-before packing, `--locked` to enforce committed `Cargo.lock` and BEAM
-lockfiles, `--snapshot` to embed a pre-warmed `.rodata` boot snapshot, or
-`--eject DIR` to keep the generated Rust binary crate for inspection. Release
-builds enable ThinLTO (`lto = "thin"`) by default. When `[rust]
-companion_modules` is set in `dream.toml`, `dreamvm build` synthesizes and
-packs matching companion `.beam` discovery stubs for linked `#[bif]` exports.
-
-See [Application assembly](../guides/assembly.md) and the
-[unified configuration reference](configuration.md) for the manifest schema,
-runtime profiles, Cargo feature presets, and deployment workflow.
+`+C` time-warp flags (`+C no_time_warp`, `+C single_time_warp`,
+`+C multi_time_warp`) are accepted for launcher flag compatibility, while DREAM
+currently reports `no_time_warp` from `erlang:system_info(time_warp_mode)` (see
+[OTP parity gaps](otp-parity-gaps.md)). Each VM owns its monotonic clock;
+monotonic time starts at `erlang:system_info(start_time)`
+(`-576460752000000000` ns) and supports absolute timers up to
+`erlang:system_info(end_time)`.
 
 ## Inspect and diagnose
 
-### Inspect a BEAM file
+### Inspect BEAM files, crashdumps, and Rustler compatibility (`dreamvm inspect`)
 
 ```console
 $ dreamvm inspect chunks example.beam
 $ dreamvm inspect atoms example.beam
 $ dreamvm inspect ir example.beam example:handle/1
+$ ./build/my_app inspect rustler-compatibility
+$ ./build/my_app inspect rustler-compatibility --json
+$ dreamvm inspect crashdump erl_crash.dump | jq '.header.slogan'
+$ dreamvm inspect crashdump query --tier summary erl_crash.dump.cbor
+$ dreamvm inspect crashdump query --tier section --section incidents --max-items 20 erl_crash.dump.cbor
 ```
 
-`chunks` summarizes the file's IFF chunks, `atoms` prints its atom table, and
-`ir` lowers one function and prints DREAM's instruction representation.
+- **`chunks` / `atoms` / `ir`:** Summarizes `.beam` IFF chunks, prints its atom
+  table, or lowers one function into DREAM's instruction representation.
+- **`rustler-compatibility`:** Read-only inventory run against an assembled
+  application executable (`./build/my_app inspect rustler-compatibility`, or
+  with `--json`) correlating `BuildInfo` (`NativeCrate`) `rustler_shim: true`
+  records stamped by `dreamvm build` (when a native crate's `Cargo.toml`
+  depends on `rustler`) with linked Rustler modules, NIF MFAs, schedules, fixed
+  report-only costs, automatic resource callbacks, caveats, permanent declines,
+  and coverage gaps. Running it on the stock `dreamvm` binary reports
+  `build: null` and `crates: []`. See the
+  [Rustler compatibility report reference](rustler-compatibility-report.md).
+- **`crashdump` / `crashdump query`:** Decodes DREAM CBOR crashdumps or OTP
+  `erl_crash.dump` text files to JSON (available in both `dreamvm` and
+  assembled production binaries). `query` projects CBOR snapshots at three
+  tiers (`summary`, `section`, or `full`) with `--max-items N` bounds and
+  explicit truncation receipts. Atom-table JSON values carry decoded atom
+  identities without OTP display quotes or escapes. See
+  [Operator observability](operations/observability.md).
 
-### Inspect linked Rustler compatibility
-
-```console
-$ dreamvm inspect rustler-compatibility
-$ dreamvm inspect rustler-compatibility --json
-```
-
-Run this read-only command on an assembled application to correlate its
-`rustler_shim = true` manifest entries with the Rustler modules, NIF MFAs,
-schedules, fixed report-only costs, and automatic resource callback flags
-linked into that exact executable. It also carries the supported profile
-summary, current caveats, permanent declines, and coverage gaps. It does not
-call NIFs or certify an arbitrary dependency. See the
-[Rustler compatibility report reference](rustler-compatibility-report.md)
-for the JSON schema and how to read the limits.
-
-### Check an installation
+### Check an installation (`dreamvm doctor`)
 
 ```console
 $ dreamvm doctor
@@ -614,118 +557,59 @@ $ dreamvm doctor --compat
 $ dreamvm doctor --compat --json
 ```
 
-`doctor` checks the embedded runtime, build provenance, EPMD, the distribution
-cookie, and host services used by the VM. Pass `--json` to emit the health
-check results as structured JSON. Add `--mise-toml mise.toml` when you
-also want to check the source-development toolchain. An assembled executable
-does not need `mise` or a separate `erl` at runtime. For assembled builds,
-`doctor` verifies the exact OTP and Elixir archive digests recorded at build
-time; a `minimal` build reports that it carries no runtime archives.
+`doctor` checks the embedded runtime, build provenance, archive digests, EPMD,
+distribution cookie, and host services. Add `--mise-toml mise.toml` when
+checking a source-development checkout.
 
-`doctor --compat` prints the build-embedded compatibility report: pinned OTP,
-ERTS, Elixir, Gleam, `rebar3`, and Rust versions; active runtime capabilities
-(`jit`, `aot`, `distribution`, `rustler`, `native_processes`, `c_openssl`,
-`c_pcre2`, and `runtime_profile`); documented module and linked native BIF
-counts; and explicit architectural boundaries (such as disabling C NIF and
-`erl_ddll` shared-library `dlopen`, 61-bit small integers, and
-implementation-defined map and ETS hash traversal order). Combine `--compat`
-with `--json` for the machine-readable schema matching `dreamvm:compat_report/0`.
+`doctor --compat` prints the embedded compatibility report: pinned OTP, ERTS,
+Elixir, Gleam, `rebar3`, and Rust versions; active runtime capabilities (`jit`,
+`aot`, `distribution`, `rustler`, `c_openssl`, `c_pcre2`, `runtime_profile`);
+module and linked native BIF counts; and explicit architectural boundaries.
+Combine with `--json` for the schema matching `dreamvm:compat_report/0`.
 
-### Read or query a crashdump
-
-```console
-$ dreamvm crashdump erl_crash.dump | jq '.header.slogan'
-$ dreamvm crashdump query --tier summary erl_crash.dump.cbor
-$ dreamvm crashdump query --tier section --section incidents erl_crash.dump.cbor
-```
-
-`dreamvm crashdump <FILE>` reads DREAM's CBOR crashdump format or an OTP
-`erl_crash.dump` text file and prints JSON. `dreamvm crashdump query` projects
-DREAM CBOR snapshots at three progressive disclosure tiers (`summary`,
-`section`, or `full`) with explicit truncation receipts. OTP text keeps the
-`erly-crashdump` section model, so fields such as the slogan live below
-`.header`; DREAM CBOR keeps DREAM's own schema. Atom-table values in the JSON
-are the decoded identities: OTP's display quotes and escapes are removed, so
-an atom written as `'X'` appears as `"X"`, not `"X'"`. See [Operator
-observability](operations/observability.md) for dump configuration and diagnostic
-workflows.
-
-### Debug processes (`dreamvm debug`), export incidents (`dreamvm incident`), bisect commits (`dreamvm bisect`), and serve MCP triage (`dreamvm mcp`)
+### Debug, export incidents, bisect commits, and serve MCP (`dreamvm debug`, `dreamvm mcp`)
 
 ```console
 $ dreamvm debug dap --pa _build/dev/lib/my_app/ebin
 $ dreamvm debug dap --listen 127.0.0.1:4711
+$ dreamvm debug arm-shadow my_worker --head 16 --tail 64
+$ dreamvm debug freeze my_worker --scope process --lease-ms 30000
+$ dreamvm debug thaw 1
+$ dreamvm debug rings erl_crash.dump.cbor --json
 $ dreamvm debug replay counterexample.sim.cbor --pa _build/test/lib/my_app/ebin --step-cause
 $ dreamvm debug lineage erl_crash.dump.cbor --json
-$ dreamvm debug arm-context my_web:handle/2 --route "POST /checkout"
-$ dreamvm incident export --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin --out incident.sim.cbor
-$ dreamvm bisect --scenario incident.sim.cbor --good v0.1.0 --bad HEAD
+$ dreamvm debug arm-context --match my_web:handle/2 --route "POST /checkout"
+$ dreamvm debug export --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin --out incident.sim.cbor
+$ dreamvm debug bisect --scenario incident.sim.cbor --good v0.1.0 --bad HEAD
 $ dreamvm mcp --stdio --dump erl_crash.dump.cbor --pa _build/prod/lib/my_app/ebin
 ```
 
-`dreamvm debug dap` serves the Debug Adapter Protocol over stdio or loopback TCP
-using per-actor copy-on-write `.beam` breakpoints, `ShadowRing` tail-call
-frames, stitched polyglot stacktraces, and reverse stepping (`stepBack` and
-`reverseContinue`) backed by periodic actor heap slice checkpoints.
+All ten `dreamvm debug` subcommands:
 
-`dreamvm debug replay` opens a `.sim.cbor` counterexample for deterministic
-time-travel inspection (`--turn`, `--flight-seq`, `--step-back`, `--step-cause`,
-and `--command`). `step-cause` jumps backward from a message receive turn to the
-exact sender turn across schedulers and simulated nodes, while counterfactual
-branch flags (`--branch-partition`, `--branch-drop-timers`, `--branch-permute`,
-or scripted `branch heal`) fork the paused simulation at turn `N` and report
-whether the invariant still fails without disturbing the paused state.
-`dreamvm debug lineage` inspects the 16-slot `StateLineage` transition ring on a
-CBOR crash snapshot or prints the live `dreamvm_debug:arm_lineage/2` and
-`dreamvm_debug:lineage/1` calls for a process, and `dreamvm debug arm-context`
-formats ingress `CausalToken` rules (`dreamvm_debug:arm_context/1,2`).
+| Subcommand | Purpose and key options |
+| --- | --- |
+| `debug dap` | Serve the Debug Adapter Protocol over `--stdio` or `--listen 127.0.0.1:PORT` (`--freeze-scope process\|tree\|node`, `--lease-ms`, `--dev-mode`, `--pa`), with copy-on-write `.beam` breakpoints, `ShadowRing` frames, stitched polyglot stacktraces, and reverse stepping (`stepBack`, `reverseContinue`). |
+| `debug arm-shadow <TARGET>` | Validate bounds and print the `dreamvm_debug:shadow_stack/2` `beam_call` expression (or JSON descriptor with `--json`) to evaluate on a live node (`--head`, `--tail`, `--json`). |
+| `debug freeze <TARGET>` | Validate scope/lease guardrails and print the `dreamvm_debug:freeze/3` `beam_call` expression (`--scope process\|tree\|node`, `--lease-ms` default `120000` / max `600000`, `--dev-mode` required for `node`, `--json`). Evaluating that call on the live node returns the `LeaseId` used to thaw. |
+| `debug thaw <LEASE_ID>` | Print the `dreamvm_debug:thaw/1` `beam_call` expression (or JSON with `--json`) to release a live `LeaseId` returned by `dreamvm_debug:freeze/3` before its auto-thaw timer expires. |
+| `debug rings <PATH>` | Query `FlightRing` and `ShadowRing` excerpts from a CBOR crashdump or snapshot (`--incident ID`, `--json`). |
+| `debug replay <SCENARIO>` | Deterministic time-travel replay of `.sim.cbor` counterexamples (`--pa`, `--turn`, `--flight-seq`, `--step-back`, `--step-cause`, `--checkpoint-interval`, `--command`, `--interactive`, `--json`) plus counterfactual branches (`--branch-partition A:B`, `--branch-asymmetric`, `--branch-drop-timers`, `--branch-permute`). |
+| `debug lineage <TARGET_OR_DUMP>` | Inspect the 16-slot `StateLineage` transition ring on a CBOR snapshot (`--incident ID`, `--json`) or print the live `dreamvm_debug:arm_lineage/2` and `lineage/1` calls for a process. |
+| `debug arm-context --match <M:F/A>` | Print the `dreamvm_debug:arm_context/2` `beam_call` expression (or JSON with `--json`) for an ingress `CausalToken` rule (`--match` / `--target`, `--route LABEL`, `--ttl-ms` default `300000`, `--json`). |
+| `debug export` | Reproduce a crash incident from a zero-arity entry point (`--dump`, `--pa`, optional `--module`/`--function`, `--out`) and write a minimized `.sim.cbor` scenario. |
+| `debug bisect` | Binary-search git commits (`--scenario`, `--good`, `--bad`, optional `--command CMD` custom probe) inside a temporary git worktree (exporting `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, and `DREAMVM_BISECT_WORKTREE`). Build failures (`125`) are skipped; scenario surface divergence (`126`) exits `2` naming the divergence commit. |
 
-`dreamvm incident export` writes a deterministic `.sim.cbor` fixture after it
-reproduces the selected incident from a zero-arity entry point. Pass `--pa`
-with the directories containing the application's compiled `.beam` files.
-Use `--module` and `--function` to supply a zero-arity entry if the dump cannot
-identify one. The command reports an error if it cannot load the entry or
-reproduce the incident. It minimizes the reproduced schedule by default.
+The `arm-shadow`, `freeze`, `thaw`, and `arm-context` subcommands are local
+policy planners: they do not connect to or mutate a remote node over
+distribution. Instead, they emit the validated `dreamvm_debug:*` `beam_call`
+expression (and structured JSON with `--json`) for you to evaluate inside the
+running node's remote shell or via RPC. Evaluating `dreamvm_debug:freeze/3` on
+the live node returns the numeric `LeaseId` to pass to `dreamvm debug thaw`.
 
-`dreamvm bisect` binary-searches git commits between `--good` and `--bad`
-against a fixed `.sim.cbor` scenario inside an isolated temporary git worktree.
-Commits whose probe exits `125` (build failure) are skipped automatically, and
-commits where the scenario input surface diverged (`126`) exit with status `2`
-and report the divergence commit explicitly.
-
-`dreamvm mcp` exposes DREAM's four-surface Model Context Protocol server
-(`read_only` by default unless `--allow-mutating` is supplied), advertising
-`capability`, `runtime_cost`, and `payload_class` on every verb alongside
-`dreamvm://session/summary`.
-
-### Run deterministic simulations (`dreamvm test --sim`)
-
-```console
-$ dreamvm test --sim --seeds 100 --nodes 3 --chaos net,vfs \
-    --pa _build/test/lib/my_app/ebin --module my_sim --function run_suite
-$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.sim.cbor
-```
-
-`dreamvm test --sim` steps `1..=16` isolated simulated nodes on one OS thread
-with `O(1)` virtual-clock timeout compression, shrinks failing fault and
-interleaving schedules via `ddmin` and preemption coalescing into `.sim.cbor`
-bundles, and verifies bit-identical replay digests with `--replay` or
-`--scenario`.
-
-### Verify BEAM specs and behaviours (`dreamvm check --specs`)
-
-```console
-$ dreamvm check --specs
-$ dreamvm check --specs --stamp --json path/to/ebin
-```
-
-`dreamvm check --specs` walks compiled `.beam` artifacts under project build
-directories (or explicit `.beam` paths and `--manifest-path FILE`), skipping
-`.git`, `.dreamvm`, `target`, and `node_modules` subdirectories, validates
-exported `-spec` / `@spec` annotations and `-behaviour` / `@behaviour`
-callback compatibility across modules, reports structured diagnostics or JSON
-(`--json`), and optionally stamps verified clean `.beam` files with
-`-dreamvm_spec_verified(true)` (`--stamp`).
+`dreamvm mcp` serves the Model Context Protocol (MCP) triage server for
+crashdump, live-node, replay, and diagnostic tools (`read_only` by default
+unless `--allow-mutating` is passed), advertising `capability`,
+`runtime_cost`, and `payload_class` alongside `dreamvm://session/summary`.
 
 ### Inspect live processes and native memory (`dreamvm top`)
 
@@ -735,37 +619,20 @@ $ dreamvm top --grains --node api@127.0.0.1 --cookie local-dev
 $ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
 ```
 
-`dreamvm top` renders scheduler run queues, combined VM and tracked native
-heap memory totals, and process rows sorted by `reductions`,
-`memory`, or `mailbox`. Pass `--native` to restrict rows to native Rust
-processes, `--grains` on a live local or `--node` VM to inspect virtual-actor
-(`dreamvm::grain` and `:dreamvm_grain`) residency, forwarder stubs, activation
-and passivation totals, fast-lane binary snapshot vs. portable ETF restore counts,
-active durable reminders, `StaleEpoch` and
-quorum-lease kills, and hot grains (offline `--dump` files do not carry grain
-host counters), `--node` (with `--cookie`, `--epmd-address`, and `--name`) to
-query a live distributed node over Erlang distribution RPC, or `--dump FILE` to
-project an offline CBOR snapshot.
+`dreamvm top` renders scheduler run queues, combined VM and tracked native heap
+memory totals, and process rows sorted by `reductions`, `memory`, or `mailbox`.
+Pass `--native` for native Rust processes only, `--grains` on a live local or
+`--node` VM for virtual-actor residency, forwarders, activations/passivations,
+snapshot/ETF restore counts, durable reminders, and fencing kills, `--node` for
+live distribution RPC, or `--dump FILE` for an offline CBOR snapshot.
 
-### Check native Rust code
-
-```console
-$ dreamvm lint crates/my_native_service
-$ dreamvm lint --deny-lints crates/my_native_service
-$ dreamvm lint --explain DVM-L001
-```
-
-By default, lints are advisory. `--deny-lints` makes findings fail the command,
-which is useful in CI. `--list` prints the catalog and `--advisory` enables
-allow-by-default checks.
-
-## Probe a cluster
+## Probe a cluster (`dreamvm cluster`)
 
 `dreamvm cluster` creates a transient hidden node and connects to one or more
-peers over Erlang distribution. It does not need a local DREAM daemon.
+peers over Erlang distribution without requiring a local DREAM daemon.
 
 | Command | Result |
-| ------- | ------ |
+| --- | --- |
 | `cluster ping PEER` | Print `pong` or `pang`. |
 | `cluster nodes PEER` | List nodes visible from the probe connection. |
 | `cluster status PEER` | Report connected nodes, hidden nodes, and uptime. |
@@ -774,46 +641,35 @@ peers over Erlang distribution. It does not need a local DREAM daemon.
 | `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
 
 Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
-repeatable `--arg TERM` options and currently accept integers, quoted strings,
-and atoms. The `MODULE` and `FUNCTION` names must each fit OTP's 255-character
-atom limit; invalid names fail as argument errors before DREAM connects.
+repeatable `--arg TERM` options (integers, quoted strings, and atoms).
+`MODULE` and `FUNCTION` names must fit OTP's 255-character atom limit.
 
-Reserve a dedicated `--global-name` exclusively for `cluster global-converge`.
-Before cleanup calls `global:unregister_name/1`, DREAM rechecks
-`global:whereis_name/1` on the registering peer to avoid removing a replacement
-already visible at lookup (OTP `global` does not offer atomic
-compare-and-unregister across concurrent `global:re_register_name/2` calls). On
-convergence, it prints `converged` on stdout and exits `0`. When completed
-cross-node observations disagree, it prints `divergent` on stdout and exits `1`.
-When the probe cannot complete a valid comparison (for example,
-`global:register_name/2` returns `no`, an RPC or transport call fails, or
-cleanup fails), it prints nothing on stdout, writes the diagnostic to stderr,
-and exits `1`.
+Reserve a dedicated `--global-name` for `cluster global-converge`. On
+convergence it prints `converged` (exit `0`); on disagreement it prints
+`divergent` (exit `1`); if registration, RPC, transport, or cleanup fails it
+writes diagnostics to stderr with nothing on stdout and exits `1`.
 
 ```console
 $ dreamvm cluster ping api@127.0.0.1 --cookie local-dev
 pong
-
 $ dreamvm cluster rpc api@127.0.0.1 erlang system_info \
     --arg schedulers_online --cookie local-dev
 ```
 
 ## Exit status
 
-Argument parsing errors exit with status 2. Commands that mirror Erlang or
-Elixir tools preserve their tool-specific status where supported; for example,
-`dreamvm erl` exits with status 1 when the VM refuses an emulator `+` flag such
-as `+P 1000` or `+t 8191`, as `erl` does. The main
-DREAM commands use these additional conventions:
+Argument parsing and configuration errors exit with status `2`. Language-tool
+commands preserve tool-specific exit codes (for example, `dreamvm erl` exits
+`1` on an invalid emulator flag such as `+P 1000` or `+t 8191`). Main DREAM
+subcommands use these conventions:
 
 | Command | Status | Meaning |
-| ------- | ------ | ------- |
-| `run` | 0 | The function returned successfully. |
-| `run` | 1 | The function raised an exception or returned no result. |
-| `run` | 3 | DREAM could not load the module or export. |
-| `run` | 4 | DREAM encountered an internal fault. |
-| `cluster ping` | 0 / 1 | The peer answered / could not be reached. |
-| `cluster global-converge` | 0 / 1 | Printed `converged` / printed `divergent` or failed as unavailable on stderr. |
-| `crashdump` | 0 | The dump was decoded and printed. |
-| `crashdump` | 2 | The file could not be read. |
-| `crashdump` | 3 | The dump format or schema was invalid. |
+| --- | --- | --- |
+| `run` (MFA mode) | `0` | Function returned successfully. |
+| `run` (MFA mode) | `1` | Function raised an exception or returned no result. |
+| `run` (MFA mode) | `3` | Module or export could not be loaded. |
+| `run` (MFA mode) | `4` | Internal VM fault. |
+| `check` | `0` / `1` / `2` | Clean / check or denied lint failure / invalid usage, config, or unknown lint ID. |
+| `cluster ping` | `0` / `1` | Peer answered / could not be reached. |
+| `cluster global-converge` | `0` / `1` | Printed `converged` / printed `divergent` or failed on stderr. |
+| `inspect crashdump` | `0` / `2` / `3` | Decoded and printed / file unreadable / invalid dump format or schema. |

@@ -543,7 +543,7 @@ fn supported_ledger() -> Vec<LedgerItem> {
         LedgerItem {
             id: "same-source-assembly",
             summary: "Rustler 0.37.4 crates can be linked through the source shim without rewriting their high-level NIF declarations.",
-            guidance: "Depend on `rustler` in the native crate's Cargo.toml so `dreamvm build` patches it via `dreamvm.toml`.",
+            guidance: "Depend on `rustler` in the native crate's Cargo.toml (referenced under [rust] in `dreamvm.toml`) so `dreamvm build` auto-detects and patches it.",
         },
         LedgerItem {
             id: "safe-codecs-and-derives",
@@ -588,7 +588,7 @@ fn caveat_ledger() -> Vec<LedgerItem> {
         LedgerItem {
             id: "cost-is-report-only",
             summary: "Rustler NIF rows use a fixed compatibility reduction baseline; it is not author intent or calibrated physical cost.",
-            guidance: "Use DREAM-native cost declarations when scheduler accounting is part of a new API's design.",
+            guidance: "Live scheduler dispatch uses automatic adaptive reduction billing; use DREAM-native `#[bif]` functions with `ctx.charge_bytes`, `ctx.charge_items`, or `ctx.charge_work` when explicit accounting is needed.",
         },
     ]
 }

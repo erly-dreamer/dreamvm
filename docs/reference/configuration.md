@@ -1,42 +1,102 @@
-# Unified `dream.toml` configuration reference
+# Unified `dreamvm.toml` configuration reference
 
-`dream.toml` is DREAM's single configuration file for project assembly,
-interactive development, environment profiles, target overrides, and VM runtime
-settings. Every section rejects unknown keys immediately (`deny_unknown_fields`)
-so typos fail before startup or compilation.
+`dreamvm.toml` is DREAM's single configuration file for project assembly,
+interactive development, deterministic simulation, environment profiles, target
+overrides, and VM runtime settings. Every section rejects unknown keys
+immediately (`deny_unknown_fields`) so typos fail before startup or
+compilation.
 
-**What it does not configure:** Rust crate dependencies belong exclusively in
+## Quick start
+
+Generate a starter `dreamvm.toml` in any existing Mix, Phoenix, Gleam, rebar3,
+or Cargo repository, then inspect the resolved settings:
+
+```console
+$ dreamvm init
+$ dreamvm config check
+$ dreamvm config effective --profile prod
+```
+
+`dreamvm init` auto-detects your project layout, writes a commented
+`dreamvm.toml`, sets up `.cargo/config.toml` SDK patches when a Cargo manifest
+is present, and adds `/dreamvm.local.toml`, `/.dreamvm/`, and `/build/` to
+`.gitignore`. A minimal mixed Elixir and Rust manifest looks like this:
+
+```toml
+[project]
+name = "my_app"
+runtime = "elixir"
+beam = { kind = "mix" }
+start_apps = ["my_app"]
+
+[build]
+output = "build/my_app"
+
+[profiles.prod]
+node = { cookie_mode = "fail_if_missing" }
+logging = { format = "json" }
+
+[[test.sim]]
+module = "my_sim"
+function = "run_suite"
+seeds = 50
+nodes = 3
+```
+
+**What `dreamvm.toml` does not configure:** Rust crate dependencies belong in
 `Cargo.toml` and `Cargo.lock`, BEAM package dependencies belong in `mix.exs`,
 `gleam.toml`, or `rebar.config`, and OTP application environments belong in
-`config/*.exs` or `sys.config`. `dream.toml` configures the build and the VM;
+`config/*.exs` or `sys.config`. `dreamvm.toml` configures the build and the VM;
 `sys.config` configures the OTP applications running on the VM.
 
 For `vm.args` flag support levels and production tuning advice, see
 [VM tuning](operations/vm-tuning.md).
 
-## Precedence ladder
+<a id="precedence-ladder"></a>
+## Discovery and precedence ladder
+
+Explicit file flags depend on the command group:
+
+- **Project commands (`build`, `test`, `check`):** Use `--manifest FILE`
+  (`dreamvm check --config` is a boolean phase filter, not a file path).
+  `dreamvm run` accepts either `--manifest FILE` or `--config FILE`.
+- **Runtime and config commands (`daemon`, `config check`,
+  `config effective`):** Use `--config FILE`. (`dreamvm doctor` checks
+  executable and host prerequisites and does not accept `--config`; validate a
+  specific file with `dreamvm config check --config FILE` or
+  `dreamvm daemon --check --config FILE`.)
+
+Workstation project commands (`run` in project mode, `dev`, `test`, `check`,
+`build`, `config check`, `config effective`) check their explicit file flag,
+then `DREAMVM_CONFIG`, then walk upward from the current working directory for
+`dreamvm.toml` (stopping at `.git`). Relative paths inside `dreamvm.toml`
+resolve relative to the directory containing `dreamvm.toml`. Production
+`dreamvm daemon`, single-MFA `dreamvm run`, and the BEAM toolchain shims
+(`erl`, `iex`, `mix`, etc.) check only explicit `--config`/`DREAMVM_CONFIG` or
+`./dreamvm.toml` in the current directory (never walking upward). Unlocked
+`dreamvm daemon` invocations apply `./dreamvm.local.toml` when present;
+`dreamvm build` and `--locked` invocations ignore `dreamvm.local.toml`.
 
 Every field resolves independently from highest to lowest priority:
 
 | Rung | Source | Provenance tag in `dreamvm config effective` |
 | --- | --- | --- |
 | 1 | Command-line flags (`--schedulers`, `--log-level`, `--name`, `--codegen`, ...) | `cli` |
-| 2 | Recognized environment variables (`DREAM_MAX_MEMORY`, `DREAM_LOG_LEVEL`, ...) | `env:<VAR>` |
-| 3 | External operator runtime file (`--config <FILE>` or `DREAM_CONFIG=<FILE>`) | `runtime-file:<PATH>` |
-| 4 | Local developer override `dream.local.toml` (loaded in `dev` and local `run`, never embedded by `dreamvm build` or `--locked`) | `local:dream.local.toml` |
-| 5 | Matching `[targets.<triple_or_family>]` in `dream.toml` (exact triple precedes family alias) | `target:<KEY>` |
-| 6 | Active `[profiles.<name>]` in `dream.toml` (`--profile` > `DREAM_PROFILE` > subcommand default: `dev`, `test`, or `prod`) | `profile:<NAME>` |
-| 7 | Base tables in `dream.toml` | `base:dream.toml` |
+| 2 | Recognized environment variables (`DREAMVM_MAX_MEMORY`, `DREAMVM_LOG_LEVEL`, ...) | `env:<VAR>` |
+| 3 | External operator runtime file (`--config <FILE>` / `--manifest <FILE>` or `DREAMVM_CONFIG=<FILE>`) | `runtime-file:<PATH>` |
+| 4 | Local developer override `dreamvm.local.toml` (loaded in `dev`, `test`, `run`, and unlocked `daemon`; omitted by `dreamvm build` and `--locked`) | `local:dreamvm.local.toml` |
+| 5 | Matching `[targets.<triple_or_family>]` in `dreamvm.toml` (exact triple precedes family alias) | `target:<KEY>` |
+| 6 | Active `[profiles.<name>]` in `dreamvm.toml` (`--profile` > `DREAMVM_PROFILE` > subcommand default: `dev`, `test`, or `prod`) | `profile:<NAME>` |
+| 7 | Base tables in `dreamvm.toml` | `base:dreamvm.toml` |
 | 8 | Built-in VM defaults | `default` |
 
-If `--config` or `DREAM_CONFIG` is explicitly set to a missing path, DREAM fails
-with an error rather than falling back silently. A field absent from a higher
-rung does not shadow lower rungs or built-in defaults.
+If `--config` or `DREAMVM_CONFIG` is explicitly set to a missing path, DREAM
+fails with exit status `2` rather than falling back silently. A field absent
+from a higher rung does not shadow lower rungs or built-in defaults.
 
 The logging level also accepts OTP's `kernel.logger_level` from `sys.config` as
-a compatibility fallback below `dream.toml` and above the built-in `"notice"`
-default. Relative paths in `dream.toml` are resolved relative to the process
-working directory (or the project root for build settings).
+a compatibility fallback below `dreamvm.toml` and above the built-in `"notice"`
+default.
 
 ## Inspection commands
 
@@ -53,8 +113,9 @@ $ dreamvm config effective --locked --json
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | string | unset | Application or service name. |
+| `name` | string | unset | Application or service name. Also determines default `build/<name>` output path. |
 | `runtime` | `"none" \| "minimal" \| "otp" \| "elixir"` | `"otp"` | Bundled runtime tier (`"none"` for Rust-only actor binaries). |
+| `entry` | string | unset | Optional default entrypoint for zero-arg `dreamvm run` (BEAM MFA such as `"my_app:main/0"` or Mix task such as `"mix phx.server"`). |
 | `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`). Mutually exclusive with `beam_projects` and `applications`. |
 | `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Mutually exclusive with `beam`. |
 | `applications` | array of tables | `[]` | Pre-built OTP application directories (`[[project.applications]]` with `name`, `path`, optional `version`). |
@@ -69,6 +130,7 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `manifest` | path | auto-discovered | Path to `Cargo.toml` (auto-discovers `native/Cargo.toml`, `native/service/Cargo.toml`, or `Cargo.toml`). |
+| `bin` | string | unset | Cargo binary target name when a Rust workspace defines multiple binaries. |
 | `packages` | array of strings | `[]` | Optional filter selecting specific Cargo workspace member libraries. |
 | `features` | array of strings | `[]` | Passed to Cargo `--features`. |
 | `default_features` | boolean | `true` | Passed as `--no-default-features` when `false`. |
@@ -81,13 +143,41 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `codegen` | `"jit" \| "aot" \| "aot-only" \| "aot-closed"` | `"jit"` | Native code generation mode (`"aot-only"` omits Cranelift and `memmap2`; `"aot-closed"` enables closed-world direct calls and disables hot code reload). |
+| `output` | path | `"build/<project.name>"` | Default output executable path for `dreamvm build` (overridden by `--output`). |
+| `codegen` | `"jit" \| "aot" \| "aot-only" \| "aot-closed"` | `"jit"` | Native code generation mode (`"aot-only"` links static AOT objects without Cranelift or `memmap2`; `"aot-closed"` enables closed-world direct calls and disables hot code reload). |
 | `snapshot` | boolean | `true` | Emit a `64 B`-aligned `.rodata` `PrevalidatedBootImage` at build time. |
 | `shake` | `"none" \| "modules" \| "deep"` | `"none"` | Whole-program reachability tree-shaking mode. |
 | `keep_modules` | array of strings | `[]` | Module patterns retained under `shake != "none"`. |
 | `allocator` | `"jemalloc" \| "mimalloc" \| "system"` | `"jemalloc"` | Backing allocator installed in the assembled runner binary. |
 | `runtime_features` | array of strings | `["server"]` | `dreamvm-runner` Cargo feature preset or feature list. |
 | `target` | string | host triple | Default Rust target triple when `--target` is omitted. |
+
+### `[toolchain]`
+
+Optional filesystem runtime roots for non-embedded local development. Overridden
+by `DREAMVM_OTP_ROOT` / `DREAMVM_ELIXIR_ROOT` and CLI flags.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `otp_root` | path | auto-discovered | Explicit OTP installation root directory. |
+| `elixir_root` | path | auto-discovered | Explicit Elixir installation root directory. |
+
+### `[[test.sim]]`
+
+Optional deterministic simulation scenarios executed automatically by
+`dreamvm test --sim`. All keys except `module` are optional and overridden by
+explicit CLI flags (`--seeds`, `--seed`, `--nodes`, `--schedulers`,
+`--max-turns`, `--chaos`).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `module` | string | required | Compiled BEAM module containing the simulation entry function. |
+| `function` | string | `"sim_entry"` | Zero-arity entry function name inside `module`. |
+| `seeds` | integer | CLI default | Number of deterministic seeds to execute. |
+| `nodes` | `1..=16` | CLI default | Number of isolated simulated nodes stepped on one OS thread. |
+| `schedulers` | integer | CLI default | Virtual schedulers per simulated node. |
+| `max_turns` | integer | CLI default | Maximum scheduling turns per seed before reporting a stall. |
+| `chaos` | string | unset | Comma-separated fault domains (for example `"net,vfs"`). |
 
 ### `[dev]`
 
@@ -105,20 +195,43 @@ Duration fields accept integer seconds or unit-suffixed strings (`"500ms"`,
 `"10s"`, `"2m"`, `"1h"`). Byte-size fields accept integer bytes or human unit
 strings (`"64KiB"`, `"512MiB"`, `"2GiB"`, `"10MB"`).
 
+Several `[vm]` and `[limits]` settings are resolved into
+`dreamvm config effective` for host/SDK configuration consumers while
+`dreamvm daemon` reads OTP runtime flags or relies on the service manager:
+
+- For the async I/O worker pool, `dreamvm daemon` reads `+A <N>` (in `vm.args`,
+  `ERL_FLAGS`, or trailing `--` arguments) or `ERL_THREAD_POOL_SIZE`
+  (defaulting to `1` when unset); `[vm] async_threads` is resolved in
+  `dreamvm config effective` for host/SDK consumers.
+- For live node atom, port, and default process heap caps, `dreamvm daemon`
+  reads `+t <N>` (atom limit), `+Q <N>` (port limit), and `+hmax` /
+  `erlang:system_flag(max_heap_size, ...)` (default per-process max heap);
+  `[limits] max_atoms`, `[limits] max_ports`, and
+  `[limits] default_max_heap_words` are resolved in `dreamvm config effective`
+  for host/SDK configuration consumers.
+- `[vm] shutdown_timeout` is resolved in `dreamvm config effective` for host/SDK
+  consumers; `dreamvm daemon` parses `--shutdown-time` for OTP compatibility
+  while its `SIGTERM` drain relies on `init:stop/0` and the service manager's
+  stop timeout (`TimeoutStopSec=` in `systemd`, `terminationGracePeriodSeconds`
+  in Kubernetes) as the hard wall-clock kill boundary.
+- `vm.dirty_cpu_schedulers` and `vm.dirty_io_schedulers` configure OTP-compatible
+  readback and pool sizing (`dirty_cpu_schedulers` does not create a separate
+  dirty-CPU scheduler thread pool; see [VM tuning](operations/vm-tuning.md)).
+
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `vm.schedulers` | `1..=1024` | logical CPUs | Normal scheduler thread count (`+S`). Sets total and starts all online; use `+S N:M` in `vm.args` when initial online count differs. |
 | `vm.dirty_cpu_schedulers` | `1..=1024` | matches `schedulers` | Dirty CPU scheduler thread count (`+SDcpu`). |
 | `vm.dirty_io_schedulers` | `1..=1024` | `10` | Dirty I/O scheduler thread count (`+SDio`). |
-| `vm.async_threads` | `1..=1024` | `4` | Tokio worker threads for async Rust process homes (`+A`). |
+| `vm.async_threads` | `1..=1024` | `4` | Async worker count resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+A <N>` or `ERL_THREAD_POOL_SIZE`). |
 | `vm.slice_reductions` | integer `>= 1` or `"cooperative"` | `4000` | Preemption reduction slice budget per scheduler turn (`"cooperative"` disables reduction preemption). |
-| `vm.shutdown_timeout` | duration (`"10s"`, `"500ms"`) | `"10s"` | Graceful supervisor drain deadline on `SIGTERM` or `SIGINT`. |
+| `vm.shutdown_timeout` | duration (`"10s"`, `"500ms"`) | `"10s"` | Graceful shutdown timeout resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, enforce the hard OS deadline via `TimeoutStopSec=` / `terminationGracePeriodSeconds`). |
 | `limits.max_memory` | byte size (`"2GiB"`, `"512MiB"`, or integer) | unlimited (`0`) | Hard origin-accounted memory ceiling across heaps, binaries, ETS, atoms, and code. |
 | `limits.max_processes` | `1024..=134217727` | `1048576` | Process table limit (`+P`, rounded up to power of two except at maximum). |
-| `limits.max_atoms` | `8192..=2147483647` | `1048576` | Atom table limit (`+t`). |
+| `limits.max_atoms` | `8192..=2147483647` | `1048576` | Atom table limit resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+t <N>`). |
 | `limits.max_ets_tables` | `1..=2147483647` | `65536` | ETS table limit (`+e`). |
-| `limits.max_ports` | `1024..=134217727` | `65536` | Port table limit (`+Q`). |
-| `limits.default_max_heap_words` | integer | `0` | Default per-actor `max_heap_size` in words (`0` means unbounded). |
+| `limits.max_ports` | `1024..=134217727` | `65536` | Port table limit resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+Q <N>`). |
+| `limits.default_max_heap_words` | integer | `0` | Default per-actor `max_heap_size` in words (`0` means unbounded) resolved in `dreamvm config effective` for host/SDK consumers (for `dreamvm daemon`, pass `+hmax` or call `erlang:system_flag(max_heap_size, ...)`). |
 
 ### `[node]` and `[node.tls]`
 
@@ -127,20 +240,20 @@ topology, and TLS/mTLS transport.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `node.name` | string | absent (`nonode@nohost`) | Node name (`name@host` or short `name`), supporting `${VAR}` environment interpolation. Overridden by `--name`/`--sname` or `DREAM_NODE`/`RELEASE_NODE`. |
-| `node.cookie` | string | absent (`$HOME/.erlang.cookie`) | Distribution cookie, supporting `${VAR}` interpolation. Overridden by `--cookie` or `DREAM_COOKIE`/`RELEASE_COOKIE`/`ERL_COOKIE`. |
+| `node.name` | string | absent (`nonode@nohost`) | Node name (`name@host` or short `name`), supporting `${VAR}` environment interpolation. Overridden by `--name`/`--sname` or `DREAMVM_NODE`/`RELEASE_NODE`. |
+| `node.cookie` | string | absent (`$HOME/.erlang.cookie`) | Distribution cookie, supporting `${VAR}` interpolation. Overridden by `--cookie` or `DREAMVM_COOKIE`/`RELEASE_COOKIE`/`ERL_COOKIE`. |
 | `node.cookie_file` | path | `$HOME/.erlang.cookie` | Explicit cookie file path overriding the default `$HOME/.erlang.cookie`. |
-| `node.cookie_mode` | `"auto_mint" \| "warn_if_missing" \| "fail_if_missing"` | `"auto_mint"` | Policy when no cookie is configured and the cookie file is absent (see table below). Overridden by `DREAM_COOKIE_MODE`. |
-| `node.epmd_mode` | `"auto" \| "embedded" \| "external" \| "private" \| "none"` | `"auto"` | EPMD discovery mode (see table below). Overridden by `--epmd-mode` or `DREAM_EPMD_MODE`. |
-| `node.epmd` | `"host:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address (bare host without port is rejected). Overridden by `--epmd-address`, `DREAM_EPMD_ADDRESS`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. |
+| `node.cookie_mode` | `"auto_mint" \| "warn_if_missing" \| "fail_if_missing"` | `"auto_mint"` | Policy when no cookie is configured and the cookie file is absent (see table below). Overridden by `DREAMVM_COOKIE_MODE`. |
+| `node.epmd_mode` | `"auto" \| "embedded" \| "external" \| "private" \| "none"` | `"auto"` | EPMD discovery mode (see table below). Overridden by `--epmd-mode` or `DREAMVM_EPMD_MODE`. |
+| `node.epmd` | `"host:port"` string | `"127.0.0.1:4369"` | Explicit EPMD socket address (bare host without port is rejected). Overridden by `--epmd-address`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, or `ERL_EPMD_ADDRESS`/`ERL_EPMD_PORT`. |
 | `node.transport` | `"tcp" \| "tls" \| "quic"` | `"tcp"` | Distribution wire transport (`inet_tcp_dist`, `inet_tls_dist`, or `inet_quic_dist`). |
 | `node.topology` | `"full_mesh" \| "hub_tier"` | `"full_mesh"` | Cluster connection topology (`hub_tier` keeps `O(N)` worker sockets). |
 | `node.seed_nodes` | array of `"name@host"` strings | `[]` | Peer nodes dialed on boot and reconnected on drop. The node's own name is ignored; order is preserved. |
 | `node.net_ticktime` | duration | `"60s"` | Distribution net tick interval. |
 | `node.port_range` | `[min, max]` (`[u16; 2]`) | ephemeral | Pins distribution listen ports (`min <= max`; set `[port, port]` for one deterministic port). |
-| `node.tls.cert` | path (PEM) | absent | Node certificate chain (PEM). |
-| `node.tls.key` | path (PEM) | absent | Node private key (PEM) matching `cert`. |
-| `node.tls.ca` | path (PEM) | absent | CA bundle (PEM) used to verify peers. |
+| `node.tls.cert` | path (PEM) | absent | Node certificate chain (PEM). Overridden by `DREAMVM_TLS_CERT`. |
+| `node.tls.key` | path (PEM) | absent | Node private key (PEM) matching `cert`. Overridden by `DREAMVM_TLS_KEY`. |
+| `node.tls.ca` | path (PEM) | absent | CA bundle (PEM) used to verify peers. Overridden by `DREAMVM_TLS_CA`. |
 | `node.tls.verify` | `"mutual" \| "server"` | `"mutual"` (when TLS configured) | TLS verification mode (see below). |
 
 **Cookie modes (`[node] cookie_mode`):**
@@ -158,8 +271,11 @@ topology, and TLS/mTLS transport.
 | `"auto"` | Bind DREAM's embedded EPMD if the configured port is free; otherwise connect to an already-running external EPMD. |
 | `"embedded"` | Always bind DREAM's in-process EPMD. |
 | `"external"` | Require an already-running external EPMD daemon. |
-| `"private"` | Bind an isolated private EPMD instance. |
-| `"none"` | Disable EPMD discovery (for fixed-port `ERL_DIST_PORT` or custom discovery). |
+| `"private"` | Mapped to `"embedded"` by the daemon runtime (binds an in-process EPMD). |
+| `"none"` | Mapped to `"auto"` by the daemon runtime; pair with fixed `ERL_DIST_PORT` when bypassing EPMD lookups. |
+
+The `dreamvm daemon --epmd-mode` CLI flag accepts `auto`, `embedded`, or
+`external`.
 
 **TLS verification (`[node.tls]`):** The `cert`, `key`, and `ca` keys are
 all-or-nothing: supplying only a subset (or setting `verify` without all three)
@@ -177,10 +293,10 @@ is a parse error rather than a silent fallback to plaintext.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `level` | string | `"notice"` | Initial threshold for OTP's primary logger, the VM-local Rust backend, and the default host subscriber. Legal values: `emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`, `all`, `none`. Overridden by `--log-level` and `DREAM_LOG_LEVEL`; `kernel.logger_level` in `sys.config` is a fallback below `dream.toml`. Runtime `logger:set_primary_config/2` updates only the BEAM logger. |
-| `format` | `"text" \| "json"` | `"text"` | Host subscriber output format (`"json"` emits one JSON object per event). Overridden by `DREAM_LOG_FORMAT`. |
+| `level` | string | `"notice"` | Initial threshold for OTP's primary logger, the VM-local Rust backend, and the default host subscriber. Legal values: `emergency`, `alert`, `critical`, `error`, `warning`, `notice`, `info`, `debug`, `all`, `none`. Overridden by `--log-level` and `DREAMVM_LOG_LEVEL`; `kernel.logger_level` in `sys.config` is a fallback below `dreamvm.toml`. Runtime `logger:set_primary_config/2` updates only the BEAM logger. |
+| `format` | `"text" \| "json"` | `"text"` | Host subscriber output format (`"json"` emits one JSON object per event). Overridden by `DREAMVM_LOG_FORMAT`. |
 | `ring_capacity` | `1..=1048576` | `1024` | Capacity of the in-memory recent-event ring buffer included in CBOR crashdumps. |
-| `file` | path | stderr | Routes host logs to an append-or-create file (no ANSI). Overridden by `DREAM_LOG_FILE`. An unwritable path logs a warning and falls back to stderr instead of halting startup. |
+| `file` | path | stderr | Routes host logs to an append-or-create file (no ANSI). Overridden by `DREAMVM_LOG_FILE`. An unwritable path logs a warning and falls back to stderr instead of halting startup. |
 | `rotate_bytes` | byte size | none | Maximum bytes per log file before rotation (`vm.log` -> `vm.log.1` -> ...). |
 | `rotate_files` | positive integer | none | Maximum rotated log files retained (oldest deleted). |
 
@@ -192,9 +308,9 @@ zero value fails startup. Omitting both writes to a single unbounded file.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `health_bind` | `"host:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot, `200` once `start_apps` and distribution readiness complete, and `503` again during shutdown). Overridden by `--healthz-addr` and `DREAM_HEALTH_BIND`. |
-| `flight_ring_events` | `0` or power of two | `65536` | Per-scheduler flight-recorder ring buffer event count (`0` disables recording). |
-| `shadow_stack_on_crash` | boolean | `true` | Automatically arm tail-call shadow-stack recording on crash fingerprints. |
+| `health_bind` | `"host:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot, `200` once `start_apps` and distribution readiness complete, and `503` again during shutdown). Overridden by `--healthz-addr` and `DREAMVM_HEALTH_BIND`. |
+| `flight_ring_events` | `0` or power of two | `65536` | Per-scheduler flight-recorder ring buffer event count resolved in `dreamvm config effective` for host/SDK configuration consumers (not yet wired by `dreamvm daemon` startup). |
+| `shadow_stack_on_crash` | boolean | `true` | Automatic tail-call shadow-stack arming setting resolved in `dreamvm config effective` for host/SDK configuration consumers (not yet wired by `dreamvm daemon` startup). |
 | `crashdump` | table (`[observability.crashdump]`) | enabled (`"both"`) | Crashdump settings (see below). |
 
 <a id="crashdump-table"></a>
@@ -213,7 +329,7 @@ Crashdump output filenames by `format`:
 
 | Value | Files written |
 | --- | --- |
-| `"cbor"` | `<path>` (DREAM CBOR snapshot, queryable via `dreamvm crashdump`). |
+| `"cbor"` | `<path>` (DREAM CBOR snapshot, queryable via `dreamvm inspect crashdump`). |
 | `"text"` | `erl_crash.dump` in the same directory (OTP-compatible text syntax). |
 | `"both"` | Both files side-by-side in the same directory: `<path>` for CBOR and `<dir>/erl_crash.dump` for OTP text. When `<path>` is `erl_crash.dump`, the CBOR file is named `erl_crash.dump.cbor` so the two outputs never overwrite each other. |
 
@@ -222,15 +338,16 @@ query examples and format details.
 
 ### `[profiles.<name>]` and `[targets.<triple_or_family>]`
 
-Any `[profiles.<name>]` or `[targets.<key>]` table accepts the same sections as
-the base file (`project`, `rust`, `build`, `dev`, `vm`, `limits`, `node`,
-`logging`, `observability`). Supported target family aliases are `ios`, `tvos`,
-`macos`, `wasm32`, `linux-musl`, `linux`, `windows`, and `unix`.
+Any `[profiles.<name>]` or `[targets.<key>]` overlay accepts the scoped tables
+`project`, `rust`, `build`, `toolchain` (`otp_root`, `elixir_root`), `dev`,
+`vm`, `limits`, `node`, `logging`, `observability`, and `test`. Supported
+target family aliases are `ios`, `tvos`, `macos`, `linux-musl`, `linux`,
+`windows`, and `unix`.
 
 ## Validation rules
 
-Invalid configuration fails fast at parse/validation time (`dreamvm config check`
-and `dreamvm daemon --check` exit with status `2`):
+Invalid configuration fails fast at parse/validation time (`dreamvm config check`,
+`dreamvm check --config`, and `dreamvm daemon --check` exit with status `2`):
 
 - Unknown keys in any table are rejected (`deny_unknown_fields`).
 - `[project]` cannot specify both `beam` and `[[project.applications]]` (or both
@@ -249,30 +366,37 @@ and `dreamvm daemon --check` exit with status `2`):
 
 ## Composable Cargo features and presets
 
-`dreamvm` and `dreamvm-runner` share composable feature tiers:
+`dreamvm` and `dreamvm-runner` share composable Cargo feature tiers:
 
-| Preset or feature | Included capabilities |
-| --- | --- |
-| `native-processes` | Actor runtime, mailboxes, links, monitors, timers, and Tokio/thread/service homes with zero BEAM bytecode engine. |
-| `beam-core` | `native-processes` plus `.beam` loading, bytecode interpreter, and core `erlang`/`lists`/`maps` BIFs in pure safe Rust. |
-| `aot` | `beam-core` plus static `.text` AOT binding (`0` `cranelift-*`, `0` `memmap2`). |
-| `jit` | `aot` plus dynamic Cranelift runtime compilation. |
-| `beam-std` | `beam-core` + `ets` + `fs` + `net` + `crypto` + `asn1` + `json` + `logging`. |
-| `mobile-aot` | `beam-std` + `aot` + `tls` (verified zero `cranelift-*` and zero `memmap2` packages). |
-| `server` | Default runner preset: `beam-std` + `jit` + `aot` + `fiber` + `ports` + `tls` + `password` + `zstd` + `os-mon` + `rustler-compat` + `distribution` + `dist-tls`. |
+| Preset or feature | Included capabilities | JIT / executable-memory crates |
+| --- | --- | --- |
+| `actors` | Pure-Rust local supervised actors, typed mailboxes, links, monitors, timers, and Tokio/thread homes. | Not linked |
+| `actors` + `cluster` | Pure-Rust actors plus multi-node Erlang distribution over TCP (add `tls` or `quic` for encrypted transport). | Not linked |
+| `beam-core` | Synchronous `.beam` loader, bytecode interpreter, `ScriptSandbox`, and core `erlang`/`lists`/`maps` BIFs in safe Rust. | Not linked |
+| `aot` | `beam-core` plus build-time static `.text` AOT object binding. | Not linked (`cranelift-*` and `memmap2` omitted) |
+| `jit` | `aot` plus dynamic Cranelift runtime compilation. | Links Cranelift and `memmap2` |
+| `beam-std` | `beam-core` + `ets` + `fs` + `net` + `crypto` + `asn1` + `json` + `logging`. | Not linked |
+| `mobile-aot` | `beam-std` + `aot` + `tls` for platforms that forbid runtime JIT allocation. | Not linked (`cranelift-*` and `memmap2` omitted) |
+| `full` / `server` | Default SDK (`full`) and runner (`server`) preset: `beam-std` + `jit` + `aot` + `fiber` + `ports` + `tls` + `password` + `zstd` + `os-mon` + `rustler-compat` + `cluster`/`distribution` + `grains`. | Links Cranelift and `memmap2` |
 
 ## Recognized environment variables
 
-`DREAM_CONFIG`, `DREAM_PROFILE`, `DREAM_TARGET`, `DREAM_SCHEDULERS`,
-`DREAM_DIRTY_CPU_SCHEDULERS`, `DREAM_DIRTY_IO_SCHEDULERS`,
-`DREAM_ASYNC_THREADS`, `DREAM_SLICE_REDUCTIONS`, `DREAM_MAX_MEMORY`,
-`DREAM_MAX_PROCESSES`, `DREAM_MAX_ATOMS`, `DREAM_MAX_ETS_TABLES`,
-`DREAM_MAX_PORTS`, `DREAM_NODE` / `RELEASE_NODE` / `RELEASE_DISTRIBUTION`,
-`DREAM_COOKIE` / `RELEASE_COOKIE` / `ERL_COOKIE`, `DREAM_COOKIE_MODE`,
-`DREAM_EPMD_MODE`, `DREAM_EPMD_ADDRESS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`,
-`ERL_DIST_PORT`, `DREAM_LOG_LEVEL`, `DREAM_LOG_FORMAT`, `DREAM_LOG_FILE`,
-`DREAM_HEALTH_BIND`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`,
-`DREAM_NO_BOOT_CACHE`, and `DREAM_NO_EVAL_CACHE`.
+Every DREAM-owned variable uses the `DREAMVM_*` prefix. Standard upstream OTP,
+Elixir, and Rust variables keep their upstream names verbatim.
+
+| Category | Variables |
+| --- | --- |
+| Config, profile, target | `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_TARGET` |
+| VM and limits | `DREAMVM_SCHEDULERS`, `DREAMVM_DIRTY_CPU_SCHEDULERS`, `DREAMVM_DIRTY_IO_SCHEDULERS`, `DREAMVM_ASYNC_THREADS`, `DREAMVM_SLICE_REDUCTIONS`, `DREAMVM_MAX_MEMORY`, `DREAMVM_MAX_PROCESSES`, `DREAMVM_MAX_ATOMS`, `DREAMVM_MAX_ETS_TABLES`, `DREAMVM_MAX_PORTS`, `DREAMVM_STRICT_VM_FLAGS`, `DREAMVM_TIMEOUT_SCALE` |
+| Node, distribution, TLS | `DREAMVM_NODE`, `DREAMVM_COOKIE`, `DREAMVM_COOKIE_MODE`, `DREAMVM_EPMD_MODE`, `DREAMVM_EPMD_ADDRESS`, `DREAMVM_EPMD_PORT`, `DREAMVM_TLS_CERT`, `DREAMVM_TLS_KEY`, `DREAMVM_TLS_CA` |
+| Logging and observability | `DREAMVM_LOG`, `DREAMVM_LOG_LEVEL`, `DREAMVM_LOG_FORMAT`, `DREAMVM_LOG_FILE`, `DREAMVM_HEALTH_BIND`, `DREAMVM_COMPAT_REPORT` |
+| Runtime roots and caches | `DREAMVM_RELEASE_ROOT`, `DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`, `DREAMVM_BEAM_LIB_DIRS`, `DREAMVM_BOOT_CACHE_DIR`, `DREAMVM_NO_BOOT_CACHE`, `DREAMVM_NO_EVAL_CACHE` |
+| Build, dev, and profiling | `DREAMVM_BIN`, `DREAMVM_BUILD_SCRATCH_DIR`, `DREAMVM_BUILD_PACKAGE_CACHE`, `DREAMVM_BUILD_TOOL_CACHE`, `DREAMVM_BUILD_VERBOSE`, `DREAMVM_EMBED_OTP_ARCHIVE`, `DREAMVM_EMBED_OTP_ROOT`, `DREAMVM_EMBED_OTP_ZIP_POLICY`, `DREAMVM_EMBED_ELIXIR_ARCHIVE`, `DREAMVM_EMBED_ELIXIR_ROOT`, `DREAMVM_EMBED_ELIXIR_ZIP_POLICY`, `DREAMVM_DEV`, `DREAMVM_DEV_CRATES_DIR`, `DREAMVM_DEV_GENERATION`, `DREAMVM_JITDUMP`, `DREAMVM_PERF_MAP`, `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, `DREAMVM_BISECT_WORKTREE` |
+| Upstream OTP / Elixir / Rust (preserved verbatim) | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_DIST_PORT`, `ERL_LIBS`, `ERL_COOKIE`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
+
+Empty environment values are ignored unless an empty string is semantically
+valid: `DREAMVM_COOKIE=""` is preserved as an explicit empty cookie atom (`''`),
+taking precedence over `RELEASE_COOKIE` and `ERL_COOKIE`.
 
 ## Full example
 
@@ -286,6 +410,12 @@ code_paths = [
   "_build/prod/lib/phoenix/ebin",
 ]
 
+[build]
+output = "build/my_app"
+codegen = "jit"
+snapshot = true
+allocator = "jemalloc"
+
 [vm]
 schedulers = 4
 shutdown_timeout = "30s"
@@ -296,7 +426,7 @@ max_processes = 1048576
 
 [node]
 name = "n1@127.0.0.1"
-cookie = "${DREAM_COOKIE}"
+cookie = "${DREAMVM_COOKIE}"
 cookie_mode = "fail_if_missing"
 epmd_mode = "external"
 epmd = "127.0.0.1:14369"

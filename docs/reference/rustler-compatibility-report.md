@@ -25,14 +25,17 @@ Rustler APIs.
 
 A Rustler crate crosses three build-time layers:
 
-1. `dream.build.toml` marks its native entry with `rustler_shim = true`.
+1. The native crate's `Cargo.toml` depends on `rustler`. `dreamvm build`
+   auto-detects that dependency, patches it to DREAM's source shim, and stamps
+   `rustler_shim: true` into `BuildInfo` (`NativeCrate`). (`dreamvm.toml` has
+   no `rustler_shim` field and rejects unknown keys.)
 2. `rustler::init!` contributes the BEAM module and optional load callback.
 3. Each `#[rustler::nif]` and automatically registered resource contributes
    link-time metadata.
 
-The report correlates those existing records. A crate row shows the manifest
-choice and whether Rustler-generated metadata is linked. Each module then
-lists:
+The report correlates those existing records. A crate row shows the stamped
+`BuildInfo` (`NativeCrate`) record and whether Rustler-generated metadata is
+linked. Each module then lists:
 
 - its optional load callback;
 - its NIF MFAs (module, function, and arity), scheduling class, and cost
@@ -51,17 +54,21 @@ DREAM's dispatch table. The report preserves that exact executable metadata,
 including `evaluated_shape`, `evaluated_constant`, `schedule`, and
 `disposition`.
 
-`rustler-report-only` is the important status. The value is a compatibility
-baseline, not a benchmark, a cost chosen by the Rustler author, or evidence
-that every NIF performs equal work. Use DREAM-native declarations when a new
-API needs an intentional scheduler cost.
+`rustler-report-only` is the important status. The value is a fixed cold
+compatibility baseline (`1`), not a benchmark, an author-chosen cost, or
+evidence that every NIF performs equal work. Live scheduler dispatch uses
+automatic adaptive reduction billing (with deterministic `1 + extra_reds`
+accounting in simulation), and static `cost = ...` attributes are rejected on
+DREAM-native functions. Use DREAM-native `#[bif]` functions with
+`ctx.charge_bytes`, `ctx.charge_items`, or `ctx.charge_work` when explicit
+scheduler accounting is needed.
 
 ## Compatibility summary
 
 The report includes a small, stable summary so a saved artifact remains useful
 without a matching documentation checkout. The detailed item-by-item authority
 is the [Rustler shim compatibility ledger](rustler-shim-ledger.md) named by
-`ledger_authority`; the embedded summary is deliberately coarse and is not a
+`ledger_authority`; the embedded summary is intentionally coarse and is not a
 terminal conformance certificate.
 
 Supported profile-family IDs:
@@ -119,9 +126,10 @@ coverage_gaps[]
 `build` is present for a `dreamvm build` output. The manifest and lockfile
 hashes bind the report to the assembly inputs; the executable hash binds it to
 the binary that produced the report. A crate's `manifest` object carries its
-source spelling and exact `rustler_shim` boolean. Linked-only custom binaries
-without generated build information can still report NIF and resource
-inventory, but cannot prove which manifest switch selected the shim.
+source path and the `rustler_shim` boolean stamped into `BuildInfo`
+(`NativeCrate`) when `dreamvm build` auto-detected a `rustler` Cargo
+dependency. Linked-only custom binaries without generated build information can
+still report NIF and resource inventory, but cannot correlate build provenance.
 
 Crates, modules, NIFs, resources, and coverage gaps have deterministic
 lexicographic ordering. Linker inventory order and function-pointer addresses
@@ -156,5 +164,5 @@ mismatch is intentional for the executable being inspected.
 - [Migrating NIFs](../guides/migrating-nifs.md) explains the safety, runtime,
   and migration tradeoffs between Rustler and DREAM-native functions.
 - [Native functions](rust-sdk/native-functions.md) shows both authoring paths.
-- [Assembling an application](rust-sdk/assembly.md) documents
-  `rustler_shim = true`.
+- [Assembling an application](rust-sdk/assembly.md) documents native crate
+  assembly and automatic Rustler source-shim patching.

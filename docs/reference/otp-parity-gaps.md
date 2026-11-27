@@ -179,14 +179,19 @@ Every known live deviation follows, grouped by classification.
   nesting depth (it returned `[]` at one million levels); DREAM raises
   `system_limit` above 4,096 levels, the same bound match specifications have.
 
-- **Unbound processes on an offline scheduler.** When
-  `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, its
-  unbound processes keep running there, where OTP migrates them to an online
-  scheduler, so their `erlang:system_info(scheduler_id)` can name an offline
-  scheduler. Bound processes wait for their scheduler as on OTP, and
-  `process_flag(scheduler, N)` moves a BEAM caller as OTP does. A Rust process
-  that runs the call through BEAM code records the binding but stays on the
-  scheduler its native side is attached to.
+- **Non-migrable processes on an offline scheduler.** When
+  `erlang:system_flag(schedulers_online, N)` takes a scheduler offline, DREAM
+  evacuates eligible unbound runnable BEAM processes onto online schedulers and
+  parks processes bound to the offline scheduler until it returns online,
+  matching OTP (`process_flag(scheduler, N)` also moves an eligible BEAM caller
+  between turns). Non-migrable actors (native Rust processes attached to that
+  scheduler home, BEAM processes holding an active timer on the offline
+  scheduler's timer wheel, or processes inside a suspended continuation) remain
+  on the offline worker until eligible or finished, so their
+  `erlang:system_info(scheduler_id)` can still report an offline scheduler. A
+  Rust process that calls `process_flag(scheduler, N)` through BEAM code
+  records the binding while remaining on the scheduler its native side is
+  attached to.
 
 - **`max_heap_size` non-killing breach log and stacktrace.** The settings, the
   `killed` exit, the logged report's shape, and the collection-time checks
@@ -264,13 +269,13 @@ of each surface matches pinned OTP:
 
 | Behavior | What is missing | Differential |
 |---|---|---|
-| Call profiles and meta traces | `eprof` reads back only the modules `code:all_loaded/0` lists, which omits modules DREAM loaded outside the code server. `call_memory` charges DREAM's physical heap allocations during the call (`0` words for off-heap process-dictionary updates, and `5` words when appending twice to a non-byte-aligned bitstring prefix `P = <<X/binary, 1:3>>` where OTP clears `P`'s writable flag and charges `8`). A message's words count when received onto the process heap. Tracer modules (`{tracer, Module, State}`, `{meta, Module, State}` and a `{Module, State}` session tracer) run their `enabled` and `trace` callbacks as on OTP. `trace_info(MFA, call_time | call_memory)` lists processes in the order they were first charged, not in OTP's hash order. A dropped session handle is not destroyed by garbage collection. Function patterns, `meta` traces, and the `call_count`, `call_time` and `call_memory` breakpoints of each session, with their `trace_info/2` and `trace:info/3` readback, match OTP, as do `trace_pattern(on_load, ...)` requests, which arm each module that becomes current later. | `dream_trace_pattern_profile_diff`, `dream_profiler_trace_diff`, `dream_trace_meta_diff`, `dream_intercept_profile_charge_diff`, `dream_trace_pattern_on_load_diff` |
+| Call profiles and meta traces | `eprof` reads back only the modules `code:all_loaded/0` lists, which omits modules DREAM loaded outside the code server. `call_memory` charges DREAM's physical heap allocations during the call (`0` words for off-heap process-dictionary updates, and `5` words when appending twice to a non-byte-aligned bitstring prefix `P = <<X/binary, 1:3>>` where OTP clears `P`'s writable flag and charges `8`). A message's words count when received onto the process heap. Tracer modules (`{tracer, Module, State}`, `{meta, Module, State}` and a `{Module, State}` session tracer) run their `enabled` and `trace` callbacks as on OTP. `trace_info(MFA, call_time)` and `trace_info(MFA, call_memory)` list processes in the order they were first charged, not in OTP's hash order. A dropped session handle is not destroyed by garbage collection. Function patterns, `meta` traces, and the `call_count`, `call_time` and `call_memory` breakpoints of each session, with their `trace_info/2` and `trace:info/3` readback, match OTP, as do `trace_pattern(on_load, ...)` requests, which arm each module that becomes current later. | `dream_trace_pattern_profile_diff`, `dream_profiler_trace_diff`, `dream_trace_meta_diff`, `dream_intercept_profile_charge_diff`, `dream_trace_pattern_on_load_diff` |
 | Order of `garbage_collection` trace events | A turn's GC events reach the tracer before the turn's other trace events, so a tracer that also gets `send`, `'receive'`, or `call` events from the process can see a GC event ahead of an event OTP reports first. | `dream_gc_trace_info_diff` |
 | `system_profile/2` with `runnable_ports` or `exclusive` | A signal a process runs on an open port reports its edges as OTP does. Port work the host runs on its own, such as output from a spawned program or a queued write, reports none, where OTP reports the port's run-queue edges. A port profiler receives no events. Under `exclusive`, the caller's `Where` names the function making the call, where OTP names the process's `current` pointer, which inside a BIF can be an internal function such as `erlang:bif_handle_signals_return/2`; around `Port ! Msg`, DREAM's `Where` is 0. | `dream_trace_observability_diff` |
 | Port tracing edge cases | A port keeps the entry of a tracer that has exited. OTP drops that entry at the port's next event of a flag the entry traces, so a later `trace(Port, true, Flags)` by another tracer leaves only `Flags`; DREAM keeps the union with the old flags. A port's events for a call wait for the end of the caller's turn when the caller already sent its tracer a signal earlier in that turn, and data the port reads back meanwhile can reach the tracer first. Two ports that trace each other differ too: OTP writes each trace frame to the other port as a command it traces in turn, and the pair livelocks, while DREAM does not trace a tracer port's own frame write. | `dream_port_trace_lifecycle_diff` |
 | Port close notices while output flushes | On OTP 29.1.2, a close that leaves queued output draining (`Port ! {Owner, close}`, `erlang:port_close/1`, or `erlang:exit(Port, Reason)` with any reason except `kill`) delivers linked `'EXIT'`s and monitor `'DOWN'`s when close starts, while a message close's `{Port, closed}` waits until queued output drains. DREAM matches this behavior for TCP and inherited descriptor ports; spawned OS command ports still discard queued stdin and deliver `{Port, closed}` immediately on close. | `dream_port_trace_lifecycle_diff` (open/close rows) |
 | `system_monitor` `long_schedule` | Ports never report a long schedule: DREAM runs a port's work inside the calling process's turn or on the host, never as a timed port task (`monitor_long_schedule_port`, erl_trace.c). A process's first long turn reports `in` as `undefined` when the process waits in a `receive` at the entry of the function it was spawned in, because DREAM charges no reductions for reaching it and so cannot tell it from a process that has not run yet. | `dream_system_monitor_events_diff` (processes) |
-| `save_calls` call history | `process_flag(save_calls, N)` and `process_info(Pid, last_calls)` switch, answer and fail as on OTP, but no call is recorded: `last_calls` is `[]` while the flag is on, where OTP lists the saved `{M, F, A}`, `send`, `'receive'` and `timeout` entries (`save_calls`, erl_trace.c). | `dream_save_calls_diff` |
+| `save_calls` under `sensitive` | `process_flag(save_calls, N)` (`0..=10000`), `process_flag(Pid, save_calls, N)`, and `process_info(Pid, last_calls)` record export calls (`{M, F, A}`), `send`, `'receive'`, and `timeout` in a bounded oldest-drop ring buffer and pass OTP's `save_calls_SUITE`. In OTP's `sensitive_SUITE`, however, enabling `process_flag(sensitive, true)` still records a subsequent `process_info/2` entry in `last_calls` on DREAM, whereas OTP 29.1.2 suppresses new entries while `sensitive` is enabled. | `dream_save_calls_diff`, `save_calls_SUITE`, `sensitive_SUITE` |
 | Time warp modes and time offset monitors | Whatever clock policy `+C` selects, `system_info(time_warp_mode)` answers `no_time_warp` and `system_flag(time_offset, finalize)` answers `final`, where OTP 29 answers `multi_time_warp` and `volatile` by default and `single_time_warp` and `preliminary` under `+C single_time_warp`. A time offset monitor never receives `{'CHANGE', Ref, time_offset, clock_service, Offset}`, so finalizing a single time warp delivers nothing. The monitors are not recorded on the process either: `process_info(Pid, monitors)` omits `{time_offset, clock_service}` and `demonitor(Ref, [info])` answers `false`. | `dream_time_offset_monitor_diff` (`no_time_warp`) |
 | `process_display/2` output | It prints DREAM's own frames: instruction-index addresses, `y` registers, and compound terms shown by shape. OTP leaves the format unspecified. | `dream_process_suspend_resume_diff` (return values) |
 
@@ -494,11 +499,11 @@ result OTP actually returns.
   its 2^45-byte writable-binary limit first and raises catchable
   `error:system_limit` with the opcode's top frame, leaving X0 and the
   instruction pointer unchanged until exception installation commits. The
-  real differential deliberately uses bounded hints because asking OTP to
-  allocate tens of terabytes risks killing the child or host. The selected
-  writable source guard pins the capacity classification and exception-only
-  allocation retry; `dream_binary_append_growth_diff` pins bounded hint and
-  OTP-small fallback behavior on both engines.
+  real differential uses bounded hints because asking OTP to allocate tens of
+  terabytes risks killing the child or host. The writable-binary capacity guard
+  pins the capacity classification and exception-only allocation retry;
+  `dream_binary_append_growth_diff` pins bounded hint and OTP-small fallback
+  behavior on both engines.
 
 - A `SPAWN_REQUEST` whose argument list is not a proper list. OTP accepts the
   frame, sends the spawn reply, and the child then exits `badarg` from
@@ -563,7 +568,7 @@ result OTP actually returns.
   growing an unbounded queue or stalling normal schedulers.
 
 - `dreamvm daemon` `[node] seed_nodes` background reconnect policy. When
-  `[node] seed_nodes` is non-empty in `dream.toml`, DREAM's cluster manager
+  `[node] seed_nodes` is non-empty in `dreamvm.toml`, DREAM's cluster manager
   periodically re-dials configured seeds and dropped peers as an additive
   daemon-mode mesh feature. When `[node] seed_nodes` is empty (including all
   `erl`-compatible CLI invocations and `net_kernel:connect_node/1` sessions),

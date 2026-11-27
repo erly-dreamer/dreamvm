@@ -3,7 +3,7 @@
 DREAM is pre-1.0. This page lists the current user-visible gaps and
 incompatibilities. For what DREAM can do today, including BEAM-only Phoenix
 LiveView, distributed clusters, and Rust-driven BEAM applications, see
-[What works end-to-end](what-works.md).
+[DREAM features](../features.md).
 
 Compatibility statements below use the OTP version pinned in `mise.toml`
 (currently OTP 29.1.2). Pre-1.0 releases may refine public APIs and
@@ -22,11 +22,15 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **A `#[bif]` cannot call back into BEAM.** A native function runs to
-   completion on the calling process. Rust that needs to run BEAM code does so
-   from a process instead: `AsyncCtx::apply` and `Fiber::apply` under the
-   process's own pid, or `Node::eval` in an isolated process. See
-   [Native functions](../guides/native-functions.md).
+3. **A lexical `#[bif]` callback cannot call back into BEAM.** A lexical native
+   function runs synchronously to completion on the calling process without
+   re-entering BEAM. Rust code that needs to invoke BEAM code uses a
+   process-aware `#[bif]` (which supports owned same-pid MFA and fun calls),
+   `#[beam_module]` imports from a `Service` / `Process` actor,
+   `AsyncCtx::apply` and `Fiber::apply` under the process's own pid, or
+   `Node::eval` in an isolated process. See
+   [Calling Rust from BEAM](../guides/calling-rust-from-beam.md) and
+   [Native functions](rust-sdk/native-functions.md).
 4. **Pure-Rust `actors` profiles drop the BEAM engine.** Turning off default
    features (`actors` or `actors` + `cluster`) to get a Rust-only runtime also
    removes ETS, ports, code loading, and bytecode execution (use `beam-core`
@@ -44,10 +48,10 @@ the most people, so check them against your plans first.
 - The source workspace includes both `erly-*` and `dreamvm-*` crates under
   `crates/` and uses `mise.toml` for the tested Rust, Erlang, Elixir, and Gleam
   toolchains.
-- **Assembly hermeticity:** `dreamvm build --locked` pins the generated Cargo
-  graph (`dream.build.lock`) and `--package-cache` redirects Hex, rebar3, and
-  Gleam caches, while each BEAM build tool retains its own native lockfile and
-  offline toolchain/cache seeding remains the build host's responsibility.
+- **Assembly hermeticity:** `dreamvm build --locked` enforces committed
+  `Cargo.lock` and BEAM lockfiles (`mix.lock`, `rebar.lock`, `manifest.toml`),
+  and `--package-cache` redirects Hex, rebar3, and Gleam caches, while offline
+  toolchain and cache seeding remains the build host's responsibility.
 
 See [Installing DREAM](../guides/install.md) for the current supported path.
 
@@ -88,13 +92,13 @@ other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. These
 optional C-backed Cargo features are forwarded by the `dreamvm` CLI strictly as
 opt-ins.
 
-### SSL end-to-end differential verification
+### SSL compatibility awaits end-to-end verification
 
-DREAM loads OTP's `ssl.beam` and runs its connection processes
-over DREAM's inet, socket, and crypto primitives. TLS listeners, handshakes,
-callbacks, and close behavior need fresh
-end-to-end differential results before DREAM can claim parity for them. See
-the [`ssl` matrix row](beam-compat-matrix.md#security-and-crypto) and run the
+DREAM loads OTP's `ssl.beam` and runs its connection processes over native
+inet, socket, and crypto primitives. TLS listeners, handshakes, callbacks, and
+close behavior need fresh end-to-end differential results before DREAM can
+claim parity for them. See the
+[`ssl` matrix row](beam-compat-matrix.md#security-and-crypto) and run the
 focused SSL differentials when evaluating a TLS application.
 
 ### Non-Unix spawned-port options
@@ -123,7 +127,7 @@ uses the invoked basename.
 ## Native extension compatibility
 
 DREAM does not implement the general C NIF ABI used by `erlang:load_nif/2`.
-This is a deliberate v0.x boundary, not a queued drop-in compatibility layer;
+This is a permanent v0.x boundary, not a queued drop-in compatibility layer;
 see [Rustler compatibility report](rustler-compatibility-report.md),
 [Rustler shim compatibility ledger](rustler-shim-ledger.md), and
 [Migrating NIFs](../guides/migrating-nifs.md).
@@ -133,15 +137,15 @@ backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
 surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
 Linked lexical `#[bif]` functions and supported Rustler normal/dirty callbacks
-execute directly in the VM. The external consumer loads a real
-wrapper through the public VM builder and checks return, exceptions, resource
+execute directly inside DREAM. External consumer tests load a real wrapper
+through the public VM builder and check return values, exceptions, resource
 identity, reload rejection, and independent VM activation. Process-aware
 `#[bif]` functions also support owned same-pid MFA and local/external fun calls;
 their one-shot completion runs after the original caller is restored. Borrowed
-lexical values remain confined to the callback. The
-[Rustler NIF oracle directory](../../acceptance/rustler_oracle/) retains a broader stock OTP
-Rustler oracle; see [Native functions](rust-sdk/native-functions.md) for the
-supported callback boundary.
+lexical values remain confined to the callback. The stock OTP Rustler oracle
+(`acceptance/rustler_oracle/`) exercises a broader compatibility corpus; see
+[Native functions](rust-sdk/native-functions.md) for the supported callback
+boundary.
 
 ## Rust interoperability
 
@@ -150,18 +154,17 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 - the default `full` profile links the BEAM engine. Pure-Rust applications
   may disable default features and enable `actors` (local supervised actors) or
   `actors` + `cluster` (TCP Erlang distribution) to omit bytecode execution,
-  BIF implementations, ETS, ports, code loading, and `corosensei` fibers (the
-  legacy `native-processes` alias pulls `actors` + `fiber`, while `beam-core`
-  enables a minimal Tokio-free BEAM interpreter). See
-  [Choose what the binary can run](rust-sdk/README.md#choose-what-the-binary-can-run)
-  and [Composable Cargo features and presets](configuration.md#composable-cargo-features-and-presets)
+  BIF implementations, ETS, ports, code loading, and `corosensei` fibers, while
+  `beam-core` enables a synchronous embedded BEAM interpreter. See
+  [Rust SDK reference](rust-sdk/README.md) and
+  [Composable Cargo features and presets](configuration.md#composable-cargo-features-and-presets)
   for the exact dependency and runtime contract;
 - pure-Rust `actors` VMs do not expose a BEAM scheduler-topology builder;
 - named embedded VMs can configure distribution and EPMD, and `LocalCluster`
   can establish an in-process full mesh. The facade does not provide sparse or
   dynamic membership, production discovery, or an automatic reconnect loop;
 - multiple embedded VMs share one OS process, allocator, native code, and
-  process-wide host facilities. Configuring a VM with `SandboxedIsolate`
+  process-wide host facilities. Configuring a VM with `VmIsolate`
   enforces per-isolate memory quotas, atom-delta caps, reduction fuel, and
   default-deny virtual I/O, while hardware side-channel or crash isolation
   against actively hostile native workloads still requires a separate OS
@@ -185,8 +188,8 @@ The public Rust SDK surface remains subject to redesign before 1.0.
 Same-ERTS release handling and code change paths are implemented. Replacing the
 emulator across ERTS versions is not supported. Current three-node acceptance
 covers BEAM-only Phoenix and distribution behavior; see
-[Rust interop acceptance](rust-sdk/acceptance.md). Multi-node native rollout is
-not yet covered by the acceptance suite.
+[Testing from BEAM](../guides/testing-from-beam.md). Multi-node native rollout
+is not yet covered by the acceptance suite.
 
 `just preflight` fails before the suite when the pinned toolchains,
 `cargo-nextest`, or Unix PTY support are unavailable. Direct Cargo runs of a
@@ -206,7 +209,7 @@ microbenchmark as a general workload claim.
 ## Not currently supported
 
 - General C NIF ABI compatibility.
-- Hardware/OS-level hostile-tenant isolation inside one OS process (`SandboxedIsolate`
+- Hardware/OS-level hostile-tenant isolation inside one OS process (`VmIsolate`
   provides memory quotas, fuel preemption, atom-delta bounds, and virtual I/O
   confinement within one process; untrusted side-channel or crash boundaries
   still require an OS or hypervisor sandbox).
@@ -225,4 +228,4 @@ the smallest reproducer and compare both engines. A compatibility issue should
 land with a differential test whenever possible. Start with the
 [compatibility matrix](beam-compat-matrix.md),
 [BEAM compatibility](../concepts/beam-compatibility.md), and
-[Acceptance testing](../guides/acceptance-testing.md).
+[Testing from BEAM](../guides/testing-from-beam.md).

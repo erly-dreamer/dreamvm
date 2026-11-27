@@ -2,11 +2,14 @@
 
 DREAM provides structured runtime logs, per-target trace filtering, a bounded
 recent-event buffer, live diagnostic crashdumps, and OTP-compatible text
-crashdumps. This page describes the current operator surface and its limits.
+crashdumps. This page describes the operator contract and its limits.
 
-For symptom-driven troubleshooting, start with the
-[diagnostic runbook](diagnostics.md). Configuration fields are documented
-in the [unified `dream.toml` configuration reference](../configuration.md).
+For interactive workflows (`FlightRing`, `dreamvm top`, `#[derive(Inspect)]`,
+and `ProcessHandle::summary`), see the
+[observability guide](../../guides/observability.md). For symptom-driven
+troubleshooting, start with the [diagnostic runbook](diagnostics.md).
+Configuration fields are documented in the
+[unified `dreamvm.toml` configuration reference](../configuration.md).
 
 ## Runtime logs
 
@@ -14,8 +17,8 @@ Without a file target, DREAM writes logs to stderr so program output on stdout
 stays clean. Set a primary level with the CLI, environment, or configuration:
 
 ```console
-$ dreamvm daemon --log-level info --config dream.toml
-$ DREAM_LOG_LEVEL=debug dreamvm daemon --config dream.toml
+$ dreamvm daemon --log-level info --config dreamvm.toml
+$ DREAMVM_LOG_LEVEL=debug dreamvm daemon --config dreamvm.toml
 ```
 
 ```toml
@@ -28,7 +31,7 @@ The eight event levels are `emergency`, `alert`, `critical`, `error`,
 `none`. DREAM applies the resolved startup threshold to OTP's primary logger
 and the VM-local Rust backend. It is also the default host subscriber
 directive. Explicit DREAM sources take precedence in this order:
-`--log-level`, `DREAM_LOG_LEVEL`, `[logging] level`; an existing
+`--log-level`, `DREAMVM_LOG_LEVEL`, `[logging] level`; an existing
 `kernel.logger_level` in `sys.config` is the compatibility fallback, followed
 by `notice`.
 
@@ -38,12 +41,13 @@ OTP, but does not rewrite the VM's native Rust threshold or the process-global
 subscriber. An embedding application can configure each VM backend separately
 and remains in control of the one global subscriber.
 
-Use `DREAM_LOG` for per-target filtering. It takes precedence over `RUST_LOG`,
-which lets an embedding application keep its own Rust logging policy:
+Use `DREAMVM_LOG` for per-target filtering. It takes precedence over
+`RUST_LOG`, which lets an embedding application keep its own Rust logging
+policy:
 
 ```console
-$ DREAM_LOG='dreamvm_host_runtime=debug,dreamvm_cluster=trace' \
-    dreamvm daemon --config dream.toml
+$ DREAMVM_LOG='dreamvm_host_runtime=debug,dreamvm_cluster=trace' \
+    dreamvm daemon --config dreamvm.toml
 ```
 
 These directives filter events that reach the host subscriber. They cannot
@@ -52,12 +56,12 @@ threshold.
 
 Trace-level runtime targets can emit an event per dispatch or message. Enable
 them for bounded investigations, not steady-state production logging. The
-[diagnostic runbook](diagnostics.md#useful-trace-targets) lists useful
-targets and the events they carry.
+[diagnostic runbook](diagnostics.md#useful-trace-targets) lists useful targets
+and the events they carry.
 
 ## File and JSON output
 
-`DREAM_LOG_FILE` or `[logging] file` sends logs to an append-only file. An
+`DREAMVM_LOG_FILE` or `[logging] file` sends logs to an append-only file. An
 unwritable file produces a warning and falls back to stderr. Optional
 `rotate_bytes` and `rotate_files` settings provide size-based rotation:
 
@@ -69,7 +73,7 @@ rotate_bytes = "100MiB"
 rotate_files = 5
 ```
 
-`DREAM_LOG_FORMAT=json` overrides the configured text or JSON format. JSON
+`DREAMVM_LOG_FORMAT=json` overrides the configured text or JSON format. JSON
 output preserves structured event fields for journald forwarding and log
 aggregation; DREAM does not call the native journald API directly. Each event
 is one JSON object with these stable field names, so a shipper parser can match
@@ -81,23 +85,29 @@ the shape without per-event tuning:
 
 The `fields` object carries the event message plus any structured fields the
 event attached (`error` here). The `target` is the emitting module path, which
-is the value a `DREAM_LOG` filter directive matches.
+is the value a `DREAMVM_LOG` filter directive matches.
 
 ## Recent-event buffer
 
-DREAM retains a bounded ring of recent formatted events. Its
-default capacity is 1024 and `[logging] ring_capacity` changes it. The buffer is
-included in DREAM's CBOR crashdump. It is not currently exposed through a live
-query endpoint.
+DREAM retains a bounded ring of recent formatted events. Its default capacity
+is `1024` and `[logging] ring_capacity` changes it. The buffer is included in
+DREAM's CBOR crashdump. It is not currently exposed through a live query
+endpoint.
 
 ## Crashdumps
 
-Crashdumps are enabled by default. An uncaught daemon panic writes a dump, and
-under `dreamvm daemon`, `SIGUSR1` requests a live dump without stopping the VM
-(the `erl` launchers halt with a dump, as OTP does):
+Crashdumps are enabled by default. An uncaught daemon panic writes a dump before
+exiting, and under `dreamvm daemon`, `SIGUSR1` requests a live dump without
+stopping the VM (the `erl` launchers halt with a dump, as OTP does). On the
+daemon host, send `SIGUSR1` through your service manager (or query the service
+PID explicitly) and wait for the non-empty crashdump write (or daemon exit on a
+fatal crash) to finish before running `dreamvm inspect crashdump`:
 
 ```console
-$ kill -USR1 "$DREAM_PID"
+$ systemctl kill -s USR1 my_app.service
+# Or, when signaling the service main PID directly on the target host:
+$ kill -USR1 "$(systemctl show -p MainPID --value my_app.service)"
+$ until [ -s erl_crash.dump.cbor ]; do sleep 0.2; done
 ```
 
 Choose the output with `--crashdump-format text|cbor|both` or
@@ -106,7 +116,7 @@ Choose the output with `--crashdump-format text|cbor|both` or
 | Format | Use |
 | --- | --- |
 | OTP text (`erl_crash.dump`) | Existing OTP-compatible dump readers and direct inspection |
-| DREAM CBOR | Structured post-mortem queries through `dreamvm crashdump` |
+| DREAM CBOR | Structured post-mortem queries through `dreamvm inspect crashdump` |
 
 The text encoder follows OTP crashdump section syntax and is regression-tested
 through the `erly-crashdump` parser. That proves parser compatibility; it does
@@ -114,22 +124,23 @@ not imply that every OTP diagnostic tool supports every DREAM-specific field.
 
 The CBOR format carries versioned process, module, ETS, port, scheduler,
 memory, distribution, recent-log, and build-information data. Native build
-entries retain their source and explicit `rustler_shim` choice, so a
-post-mortem can distinguish a compatibility-shim crate from a DREAM-native
-crate. Render it as JSON:
+entries retain their source path and the `rustler_shim` flag stamped into
+`BuildInfo` (`NativeCrate`) when `dreamvm build` auto-detects a `rustler`
+dependency in `Cargo.toml`, so a post-mortem can distinguish a Rustler-shim
+crate from a DREAM-native crate. Render or query it as JSON:
 
 ```console
-$ dreamvm crashdump erl_crash.dump.cbor | jq '{slogan, created}'
-$ dreamvm crashdump erl_crash.dump.cbor \
+$ dreamvm inspect crashdump erl_crash.dump.cbor | jq '{slogan, created}'
+$ dreamvm inspect crashdump erl_crash.dump.cbor \
     | jq '.processes[] | select(.message_queue_len > 0) | {pid, registered_name, message_queue_len}'
-$ dreamvm crashdump erl_crash.dump.cbor \
+$ dreamvm inspect crashdump erl_crash.dump.cbor \
     | jq '[.processes[]] | sort_by(.reductions) | reverse | first'
+$ dreamvm inspect crashdump query --tier summary erl_crash.dump.cbor
 ```
 
 Each dump is one JSON object with a `slogan`, `created`, and a `processes`
 array whose entries carry `pid`, `registered_name`, `reductions`, and
-`message_queue_len`. A small fragment shows the shape the queries above filter
-on:
+`message_queue_len`:
 
 ```json
 {
@@ -141,8 +152,8 @@ on:
 }
 ```
 
-The configured crashdump path and exact side-by-side filenames are described
-in the [unified `dream.toml` configuration reference](../configuration.md#crashdump-table).
+The configured crashdump path and exact side-by-side filenames are described in
+the [unified `dreamvm.toml` configuration reference](../configuration.md#crashdump-table).
 
 ## OS monitoring (`os_mon`)
 

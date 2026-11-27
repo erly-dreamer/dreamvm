@@ -5,7 +5,8 @@ the common profilers work through their ordinary Erlang or Elixir APIs.
 `fprof` supports both tracer processes and nonwrapping regular-file traces.
 
 For logging, crash reports, runtime statistics, and tracing outside a profiler,
-see [Operator observability](observability.md).
+see [Operator observability](observability.md) and the
+[observability guide](../../guides/observability.md).
 
 ## Current support
 
@@ -23,13 +24,13 @@ The corresponding Mix tasks use these OTP modules. Invoke them through the
 DREAM executable unless you installed the optional tool links:
 
 ```console
-dreamvm mix profile.tprof -e 'MyModule.work()'
-dreamvm mix profile.cprof -e 'MyModule.work()'
-dreamvm mix profile.eprof -e 'MyModule.work()'
+$ dreamvm mix profile.tprof -e 'MyModule.work()'
+$ dreamvm mix profile.cprof -e 'MyModule.work()'
+$ dreamvm mix profile.eprof -e 'MyModule.work()'
 ```
 
 Use `dreamvm mix help TASK` for the options provided by the Elixir version
-bundled into the selected runtime profile.
+bundled into the active runtime profile.
 
 ## `tprof`
 
@@ -96,8 +97,8 @@ The differential coverage is an OTP differential test.
 
 ## `eprof`
 
-`eprof` profiles calls made by a selected set of processes and reports both
-counts and elapsed time:
+`eprof` profiles calls made by a set of processes and reports both counts and
+elapsed time:
 
 ```elixir
 :eprof.start()
@@ -131,7 +132,7 @@ The bundled Mix task uses a tracer process by default. This command runs
 without a Mix project:
 
 ```console
-dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers
+$ dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers
 ```
 
 The report includes `MapSet.new/1` with `CNT` equal to 5. Omit `--callers` for
@@ -147,29 +148,11 @@ execution. These values are measurements of the current run, not expected
 matches for OTP's elapsed times. Complete trace-stream and callgraph parity
 remain unqualified for arbitrary workloads.
 
-Missing helper calls, incorrect counts or mismatched returns are compatibility
+Missing helper calls, incorrect counts, or mismatched returns are compatibility
 issues, including when native code implements the operation. A shorter report
 is not inherently valid. Use an independent call-count profile from `cprof`,
-`eprof` or `tprof` with `:call_count` when investigating an unexpected report,
+`eprof`, or `tprof` with `:call_count` when investigating an unexpected report,
 and include the workload when reporting a difference.
-
-### Busy Port sends
-
-A send to an OS child Port can appear repeatedly in a send trace when the
-Port is busy. Each event represents an actual attempt: the unsent command
-waits for drain, then the sender resolves its original destination and tries
-again. An accepted command is written once.
-
-While that wait remains parked, `process_info(Sender, status)` reports
-`suspended`. A busy-port monitor notification can arrive after drain has
-already resumed the sender, so the notification alone does not prove its
-current status. Ordinary trapped exits preserve the pending command.
-
-For `Port ! {Owner, {command, Data}}`, busy admission precedes iodata and packet
-validation. Invalid iodata produces `badsig` after retry; an oversized packet
-closes the original OS driver with `einval`. A nonbusy oversized packet also
-closes that driver. With trapped exits, `port_command` returns `true` and
-the owner receives the linked `einval` exit.
 
 ### File traces
 
@@ -177,16 +160,15 @@ Add `--trace-to-file` to save the trace through OTP's `trace_file_drv`
 interface before analysis:
 
 ```console
-dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers --trace-to-file
+$ dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers --trace-to-file
 ```
 
-Nonwrapping regular files support ordinary writes, flush, close and readback.
+Nonwrapping regular files support ordinary writes, flush, close, and readback.
 Flush completes the writes; it does not promise `fsync` durability. Wrapping
 trace files and special-file destinations are unsupported. Name-registration,
-unregistration and process-exit events support a Port on another scheduler
+unregistration, and process-exit events support a Port on another scheduler
 home. `trace_delivered` does not establish that unfinished Port trace encoding
-has completed. The report-accuracy limits above also apply to file
-traces.
+has completed. The report-accuracy limits above also apply to file traces.
 
 ## `dbg`, `recon_trace`, and `redbug`
 
@@ -218,20 +200,25 @@ sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
 the VM or `dreamvm top [--native] [--sort memory|reductions|mailbox]` from the
 CLI.
 
-`existing` changes current processes. `all` also sets the tracing defaults for
-future processes. Both return the number of existing processes affected;
-an active conflicting tracer is skipped. Disabling `existing` leaves future
-defaults intact, while disabling `all` clears the selected future flags too.
-An empty flag list affects no process. Destroy the session when finished with
-`trace:session_destroy(Session)`.
-
 Bulk selectors configure processes and ports across all scheduler homes:
-- In `trace:process/4`, `existing` alters current processes and `all` also sets defaults for future processes.
-- In `trace:port/4`, `existing` alters current ports and `all` sets defaults for future ports (validating against port-tracee flags like `ports`, `send`, and `receive`).
-- In legacy `erlang:trace/3`, `processes`, `existing_processes`, `ports`, and `existing_ports` configure the corresponding domain; `all` and `existing` configure both processes and ports, returning the combined count of affected entities.
-- Future-only targets `new`, `new_processes`, and `new_ports` update defaults for subsequent process spawns or port creations.
 
-To remove an exact Port's current legacy trace association, clear all its flags:
+- In `trace:process/4`, `existing` alters current processes and `all` also sets
+  defaults for future processes (conflicting tracers are skipped; disabling
+  `existing` leaves future defaults intact while disabling `all` clears them;
+  an empty flag list affects no process).
+- In `trace:port/4`, `existing` alters current ports and `all` sets defaults
+  for future ports (validating against port-tracee flags such as `ports`,
+  `send`, and `receive`).
+- In legacy `erlang:trace/3`, `processes`, `existing_processes`, `ports`, and
+  `existing_ports` configure the corresponding domain; `all` and `existing`
+  configure both processes and ports, returning the combined count of affected
+  entities.
+- Future-only targets `new`, `new_processes`, and `new_ports` update defaults
+  for subsequent process spawns or port creations.
+
+Destroy a session when finished with `trace:session_destroy(Session)`. To
+remove an exact Port's trace association without closing the Port, clear all of
+its flags:
 
 ```erlang
 1 = erlang:trace(Port, false, [all]),
@@ -239,9 +226,55 @@ To remove an exact Port's current legacy trace association, clear all its flags:
 ```
 
 Use `trace:port(Session, Port, false, [all])` to clear a session association.
-The Port stays open and usable.
 
-Additional trace and inspection contracts:
+### Trace match specifications and sequential tracing
+
+Test match specifications before enabling them live with
+`erlang:match_spec_test(Against, Spec, trace | table)`:
+
+```erlang
+Spec = [{{'$1', '$2', '$3'}, [], ['$$']}],
+{ok, false, [], []} = erlang:match_spec_test(abc, Spec, table),
+{ok, [a, b, c], [], []} = erlang:match_spec_test({a, b, c}, Spec, table).
+```
+
+Call tracing accepts match specifications via `erlang:trace_pattern/3`, and
+message tracing accepts per-session patterns via `trace:send/3` and
+`trace:recv/3` (or `erlang:trace_pattern(send | 'receive', Spec, [])` on the
+default session). A send pattern matches `[Destination, Message]` and a receive
+pattern matches `[Node, Sender, Message]`:
+
+```erlang
+erlang:trace_pattern(send, [{['_', hit], [], [{message, tagged}]}], []).
+```
+
+Match-specification and sequential-tracing details:
+
+- **`{caller}` tail-call collapse:** `{message, {caller}}` resolves to the
+  nearest surviving return frame (collapsing tail calls as on OTP) and returns
+  `undefined` when called directly from the process entry point.
+- **`{process_dump}` and `backtrace`:** DREAM accepts `{process_dump}` as a
+  standalone action in call and send trace patterns and discards it. Using it
+  as a value (such as `{message, {process_dump}}`) is unsupported: the event is
+  still traced as a plain match with no message. Use
+  `process_info(Pid, backtrace)` for a readable stack summary.
+- **Nesting bound:** Match specifications deeper than `4,096` levels raise
+  `error:system_limit`, counting nested lists, tuples, and maps throughout the
+  specification (including inside `{const, Value}`; sibling elements share one
+  level).
+- **Session tracer replacement:** Default-session send patterns support
+  changing the tracer with `{trace, [], {const, [{tracer, OtherPid}]}}`. Named
+  sessions reject in-action tracer replacement, and receive patterns reject
+  trace-changing actions at installation.
+- **Sequential tracing across distributed spawns:** Install a system tracer on
+  each node (`seq_trace:set_system_tracer(Tracer)`), configure
+  `seq_trace:set_token(label | send | 'receive', ...)`, and issue
+  `spawn_request/5`. Accepted children inherit the token label (tuples, lists,
+  binaries, floats, big integers, or references, surviving GC) and their
+  replies continue the serial clock. Compare event order per node tracer rather
+  than expecting one global cross-node order.
+
+### Additional trace and inspection contracts
 
 - **`trace:send/3` and `trace:recv/3`:** Both start unconditional
   (`trace:info(Session, send, match_spec)` returns `true`, and replacing a
@@ -264,29 +297,27 @@ Additional trace and inspection contracts:
 `recon` and `redbug` are community packages rather than OTP applications. Add
 them to the Mix or rebar3 project in the usual way. DREAM's standard test suite
 does not fetch packages from Hex, so it verifies the underlying process-tracer
-protocol rather than those package front ends. The VM-side process-tracer
-blocker described in older DREAM documentation has been fixed; maintained
-package-level acceptance coverage is still needed.
+protocol rather than those package front ends.
 
 One separate limitation remains in `recon_alloc`: DREAM does not expose OTP's
 `alloc_util` carrier accounting because Rust's allocator does not have the same
 internal model. This affects allocator reports, not `recon_trace` call tracing.
 `erlang:system_info({allocator, A})` and `{allocator_sizes, A}` answer for a
 single allocator name or a list of them, matching OTP's shape, but the
-per-allocator instance carries only carrier totals: there is no per-block-type
-`blocks` list to report. `erts_debug:alloc_blocks_size/1` therefore answers
-`undefined` rather than a byte count, which is how OTP reports a build with no
-allocator instrumentation.
+per-allocator instance carries only carrier totals with no per-block-type
+`blocks` list. `erts_debug:alloc_blocks_size/1` therefore answers `undefined`
+rather than a byte count, matching an OTP build with no allocator
+instrumentation.
 
 `erlang:system_info(procs)` returns a formatted table of resident processes
 across all scheduler homes, sorted deterministically by PID and accounting for
 the calling process's active heap live words.
 
-`erlang:system_info(info)` returns a binary runtime diagnostic. Unknown
-memory and allocated-area totals are omitted. Its `dream_runtime` section
-reports current process, atom, port, and scheduler counts, sampled individually;
-these are not byte totals. The allocator section describes the static Rust
-global allocator capability.
+`erlang:system_info(info)` returns a binary runtime diagnostic. Unknown memory
+and allocated-area totals are omitted. Its `dream_runtime` section reports
+current process, atom, port, and scheduler counts, sampled individually; these
+are not byte totals. The allocator section describes the static Rust global
+allocator capability.
 
 ## Choosing a profiler
 
@@ -312,13 +343,13 @@ sampling with `perf` and frame pointers:
 
 ```console
 $ CARGO_PROFILE_RELEASE_DEBUG=1 RUSTFLAGS="-C force-frame-pointers=yes" \
-    cargo build --release
-$ perf record -F 4000 -e instructions:u --call-graph fp -- ./my-app ...
+    dreamvm build
+$ perf record -F 4000 -e instructions:u --call-graph fp -- ./build/my_app ...
 $ perf report --no-inline
 ```
 
-- Always pass `--no-inline` to `perf report` on large Rust binaries with DWARF
-  debug info; inline unwinding can otherwise stall report generation or inflate
+- Pass `--no-inline` to `perf report` on large Rust binaries with DWARF debug
+  info; inline unwinding can otherwise stall report generation or inflate
   symbol attribution.
 - Prefer `perf` over Valgrind tools (`callgrind`, `dhat`) on Linux, because
   Valgrind can fault on raw vDSO clock calls used by the runtime.

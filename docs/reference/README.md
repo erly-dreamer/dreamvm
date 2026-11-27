@@ -14,10 +14,11 @@ instead.
 
 - [`dreamvm` command reference](dreamvm-cli.md): every subcommand, its
   options, and its exit status.
-- [Unified `dream.toml` configuration](configuration.md): project, Cargo,
-  build, profile, target, and VM runtime configuration plus 8-rung precedence.
-- [Native Rust lints](native-lints.md): every `dreamvm lint` finding and why
-  it exists.
+- [Unified `dreamvm.toml` configuration](configuration.md): project, Cargo,
+  build, profile, target, simulation, and VM runtime configuration plus 8-rung
+  precedence.
+- [Native Rust lints](native-lints.md): every `dreamvm check --lint` finding
+  and why it exists.
 
 ## Compatibility
 
@@ -25,11 +26,11 @@ Six pages, six different questions:
 
 | Question | Page |
 | --- | --- |
+| What can DREAM do today, with runnable examples? | [DREAM features](../features.md) |
 | Can I do X today? | [Known limitations](known-limitations.md) |
 | Is module X implemented? | [BEAM compatibility matrix](beam-compat-matrix.md) |
 | Does DREAM behave like OTP here (open gaps and crash fixes)? | [OTP parity gaps](otp-parity-gaps.md) |
 | Where does DREAM intentionally differ in unspecified internals or side effects? | [Intentional implementation-defined differences](otp-implementation-differences.md) |
-| What is proven end to end, and by which test? | [What works today](what-works.md) |
 | What do the upstream projects' own test suites say? | [Conformance status](conformance/) |
 
 [Conformance status](conformance/) tracks upstream test suites run against
@@ -49,7 +50,7 @@ checks fail when a page drifts from them.
 Deeper than the [guides](../guides/README.md), for running DREAM in production.
 
 - [Deployment](operations/deployment.md): process contract, `systemd`,
-  Kubernetes.
+  Kubernetes, and distributed pods.
 - [Mix releases](operations/mix-releases.md): running an existing release
   tree.
 - [Observability](operations/observability.md): logging, event buffer,

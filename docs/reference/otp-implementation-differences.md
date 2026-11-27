@@ -32,7 +32,7 @@ Use this page for two purposes:
 | Process dictionary storage | Per-process C linear hash table charged to process heap words | Rust hash map outside the BEAM young/old word arena until materialized as terms | `get/0`, `get_keys/0,1`, and `erase/0` order differs; `call_memory` charges `0` words for pure `put/2` updates |
 | ETS `ordered_set` and continuations | C AVL tree with cached `static_stack`; opaque continuation tuples | Safe Rust B-tree; 8-tuple / 6-tuple continuations compatible with `ets:repair_continuation/2` | Exact BEAM arithmetic key order matches OTP; mutating private continuation elements via `setelement/3` is rejected |
 | Native fast-path stdlib BIFs | Pure-Erlang loops in `lists.beam` / `counters.beam` | Selected hot functions (`lists:seq/2,3`, `lists:reverse/2`, `counters:{add,sub,get,put}`) run natively | Exceptions still raise with the public MFA and `error_info` cause, without internal Erlang loop frames underneath |
-| Default `inet_backend` | Classic `inet` port driver (`tcp_inet` / `udp_inet`) unless overridden | `{kernel, inet_backend} = socket` (`prim_socket`), with `inet` driver retained when explicitly requested | Standard `gen_tcp` / `gen_udp` / `ssl` APIs match; explicit `{inet_backend, inet}` remains supported |
+| `inet` drivers and `inet:getstat/1,2` | Classic `inet` port driver (`tcp_inet` / `udp_inet`) by default (`{inet_backend, socket}` selects `prim_socket`); `inet_drv.c` fixed-point average counters | Same `inet` default (`inet:inet_backend()` returns `inet`) backed by DREAM's native classic drivers, with `{inet_backend, socket}` routing to `prim_socket`; bounded running-average stats (`0 <= avg <= max`) | Standard `gen_tcp` / `gen_udp` / `ssl` APIs and backend defaults match; only `recv_avg`, `recv_dvi`, and `send_avg` smoothing formulas differ |
 | `prim_file:file_desc_to_ref/2` | Adopts the caller's raw descriptor integer directly | Duplicates the descriptor into an independent handle sharing the open file description | Both descriptors share file offset and status flags, closing either leaves the other open, and `prim_file:get_handle/1` reports the duplicate descriptor |
 | Headless `io:setopts/2` malformed requests | An improper or non-list `{setopts, Opts}` request crashes the non-tty `group` server (`standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list and crashes on improper list) | The headless `user` server answers `{error, enotsup}` (and `standard_error` answers `{error, {request, {setopts, Opts}}}` on non-list or `{error, enotsup}` on improper list) and keeps serving | Per-device keys, shorthand expansions, value domains, duplicate-option precedence (`user` first-wins, `standard_error` last-wins), `standard_error` `{onlcr, true}` newline translation, atomic all-or-nothing validation, and every `ok`/`{error, enotsup}` reply match pinned OTP; only malformed non-list/improper-list requests degrade cleanly instead of crashing the server |
 | `open_port({fd, In, Out}, Opts)` | Sets or uses host descriptor flags directly on inherited streams | Preserves host `O_NONBLOCK` flags; admits already-`O_NONBLOCK` fds, sockets (`MSG_DONTWAIT`), regular files, and Linux `/proc/self/fd/<N>` private nonblocking reopens | Standard pipes, files, sockets, and PTY slaves work without mutating host flags; wrong-direction fds fail with `ebadf` and unsupported blocking streams (such as a blocking `/dev/ptmx` master fd) are rejected at admission with `einval` |
@@ -52,9 +52,13 @@ integers 61 payload bits (`[-1_152_921_504_606_846_976, 1_152_921_504_606_846_97
   (tuple-position bounds and `f64` key comparison), match-spec
   `{current_stacktrace, Depth}` linting, `is_record/3` size, and spawn's `fullsweep_after`.
 - **Must match OTP (audit check):**
-  - Overflow past `SMALL_MIN..=SMALL_MAX` promotes seamlessly to heap `BigInt`,
+  - Overflow past `SMALL_MIN..=SMALL_MAX` promotes automatically to heap `BigInt`,
     and results shrinking back into `SMALL_MIN..=SMALL_MAX` demote back to
     `TAG_SMALL` (no unnormalized small-range bignums).
+  - `erts_debug:same/2` checks object identity while `=:=` compares values: two
+    runtime `binary_to_integer/1` calls on `<<"1152921504606846976">>` (`2^60`)
+    produce equal values with distinct boxed identities, whereas values in
+    `[-2^60, 2^60 - 1]` are immediate and share identity.
   - `erlang:phash2/1,2` hashes integers by numeric value, producing identical
     hashes to OTP across `2^27`, `2^32`, `2^59`, `2^60`, and `2^64` boundaries.
   - External Term Format (`term_to_binary` / distribution) encodes `SMALL_INTEGER_EXT`
@@ -99,6 +103,12 @@ and maps with `> 32` entries as 32-way `popcnt`-indexed HAMTs routed by a
     own atom-key order across VM restarts.
   - `erts_internal:map_next/3` cursor integers and `erts_debug:map_info/1`
     reflect DREAM's 32-way trie rather than ERTS's 16-way trie.
+  - `maps:put/3` on received large maps (`HAMT`) preserves shared binary headers
+    for unchanged values across collections, and `maps:merge/2` on nonempty flat
+    maps reuses the right map when it already holds every left key or retains
+    the left literal key tuple (`erts_internal:map_to_tuple_keys/1`). Equal
+    large maps can report slightly different `erts_debug:flat_size/1` counts
+    across runs because internal hash routing is representation-local.
 - **Must match OTP (audit check):**
   - Within a single map value `M`, `maps:keys(M)`, `maps:values(M)`,
     `maps:to_list(M)`, `maps:fold/3`, and default `maps:iterator(M)` visit
@@ -133,7 +143,34 @@ elements for `unicode`, `16,384` for `lists:reverse` and `binary_to_list`, and
     (`erts_internal:term_to_binary_trap/1`, `erlang:bif_return_trap/2`) merely
     to force extra scheduler turns. When a genuinely large BIF yields between
     chunks, `current_function` and scheduler `out`/`in` traces report the public
-    BIF MFA rather than a private ERTS trap helper.
+    BIF MFA rather than a private ERTS trap helper. Scheduler yields inside
+    multi-step map updates (such as `maps:remove/2`) resume without re-running
+    or double-charging.
+  - **Operation-specific billing details:**
+    - Equality operators (`==`, `/=`, `=:=`, `=/=`) and their guards add `0`
+      reductions for traversing compound values; lexical comparison and hash
+      traversal can spend scheduling slices without incrementing the public
+      `reductions` counter.
+    - `erts_internal:term_to_string/1,2` and `erlang:display/1` pay call entry
+      only and render the complete term in one call; `prim_tty:tty_init/2`
+      option scanning spends scheduling work without incrementing public
+      reductions.
+    - `binary_to_term/1,2` charges codec work for decoded structure, unaligned
+      copying, and compressed inflation bytes; private runtime slices do not
+      add extra per-slice charges, and sizing errors omit charges for the
+      aborted invocation.
+    - Local sends charge for copying messages to the receiver, while ordinary
+      on-heap self sends share the message instead (even under send tracing);
+      trace work and message-copy work are accounted separately.
+    - Self `process_info(self(), Items)` captures values before charging query
+      work: each distinct atom key adds `1` reduction (repeated atom keys share
+      one charge, an empty list adds `0`), each `{dictionary, Key}` tuple is
+      charged separately, collection-valued items charge by returned entry
+      count (omitted when `sensitive` hides messages or dictionary), and memory
+      queries include mailbox inspection. Foreign `process_info/2` queries use
+      a reference-tagged selective receive (resetting the BEAM save pointer on
+      reply consumption, as in OTP) and build replies off-heap without mutating
+      or triggering GC on the target.
 - **Must match OTP (audit check):**
   - Every recursive loop and every `O(N)` BIF (`term_to_binary`,
     `binary_to_term`, `maps:from_list`, `maps:merge`, `lists:*`, `binary:*`,
@@ -163,10 +200,39 @@ handles) plus causally ordered detached mailbox items.
   - Copying large DAGs across processes, ETS, or literals memoizes shared
     subgraphs past a small threshold so exponentially shared terms stay compact
     in memory (`erts_debug:size_shared/1` stays small while logical value and
-    `flat_size` semantics remain intact).
+    `flat_size` semantics remain intact). Independent term-graph copies (boxed
+    integers, floats, refs, external PIDs/Ports, and Port monitor `DOWN`
+    reasons) account for their full copied sizes, while internal PIDs and Ports
+    remain zero-word immediate identities (`erts_debug:same/2`).
+  - **GC, `call_memory`, and `erlang:memory/0,1` accounting:**
+    - `recent_size` (in GC traces and `process_info(Pid, garbage_collection_info)`)
+      tracks the mature young prefix; boxed integers and finite floats charge
+      both header and payload words; installed message fragments appear in
+      `mbuf_size` until collected into `heap_size`; and stack readings include
+      saved continuation words.
+    - `call_memory` profiles count newly allocated compound terms and boxed big
+      integers; immediate small integers, reused terms, and GC relocations add
+      `0` words.
+    - `erlang:memory/0,1` reports `total = processes + system` without
+      double-counting shared backing. Because DREAM keeps no separately
+      reserved empty process or atom arenas, `processes_used` equals `processes`
+      and `atom_used` equals `atom`. Embedded VMs without DREAM's global
+      allocation tracker installed return `error:notsup` from
+      `erlang:memory/0,1`. `erlang:system_info(allocated_areas)` reports
+      `[{process_heap, Bytes}]` for published process heaps (including reserved
+      space, excluding borrowed literals, external binaries, and temporary
+      collection candidates).
 - **Must match OTP (audit check):**
   - `max_heap_size` (`size`, `kill`, `error_logger`, `include_shared_binaries`)
     terminates processes that exceed their configured cap with reason `killed`.
+    The limit is checked before copying on running and parked GCs (and before
+    Minor-to-Full fallback), emitting start and `gc_max_heap_size` trace events
+    without an end event, preserving remote-reply kill ordering, and excluding
+    the aborted attempt from `erlang:statistics(garbage_collection)`. With
+    `include_shared_binaries` enabled, heap limits include settled backing
+    credit for `atomics`, `counters`, copied magic-reference shells, and unread
+    off-heap message shells (other magic-reference payload and native-resource
+    backing contracts remain incomplete).
   - Unreferenced heap data and refc binaries are reclaimed across minor/major
     GC and `erlang:hibernate/3` (`O(live)` steady-state retention).
 
@@ -216,6 +282,15 @@ apply strict scrutiny here.
   8-tuple (`ordered_set`) and 6-tuple (`set`/`bag`/`duplicate_bag`) external
   format accepted by `ets:repair_continuation/2`, while rejecting synthetic
   `setelement/3` corruption of internal continuation fields with `badarg`.
+- **`persistent_term` borrowing and retirement:** Point lookups (`get/1,2`)
+  borrow stored literal values directly when the complete key and value graph
+  consists of nonempty tuples, lists, maps, numbers, ordinary references, PIDs,
+  Ports, binaries, and immediates; a native record, empty tuple, fun, resource,
+  or magic reference anywhere in the binding selects owning copies for the
+  complete graph. `get/0` copies list, pair, and key containers while sharing
+  stored values. Replacing or erasing a value preserves active BEAM and Rust
+  readers, and unread messages retain private copies of retired off-heap values
+  while preserving module-literal aliases.
 - **File descriptor adoption (`prim_file:file_desc_to_ref/2`):**
   Opening an existing host file descriptor produces a file handle that shares
   the underlying open file description (file offset, status flags, and pipe or
@@ -247,14 +322,15 @@ apply strict scrutiny here.
   `ebadf`). Unsupported blocking streams (such as a blocking `/dev/ptmx` master
   descriptor without `O_NONBLOCK`) are rejected at admission with `einval`
   rather than falling back to blocking reads or writes.
-- **Networking backend and `inet:getstat/1,2`:** DREAM defaults
-  `{kernel, inet_backend}` to `socket` (`prim_socket`) and retains classic
-  `tcp_inet` / `udp_inet` port drivers when `{inet_backend, inet}` is requested
-  explicitly. Exact packet, byte, and max-packet counters (`recv_cnt`,
-  `recv_oct`, `recv_max`, `send_cnt`, `send_oct`, `send_max`) match traffic
-  counts; smoothed running-average fields (`recv_avg`, `recv_dvi`, `send_avg`)
-  are bounded statistics (`0 <= avg <= max`) rather than bit-identical fixed-point
-  shifts from `inet_drv.c`.
+- **Networking backend and `inet:getstat/1,2`:** Both DREAM and OTP 29.1.2
+  default `inet:inet_backend()` to `inet` (backed in DREAM by native classic
+  `tcp_inet` and `udp_inet` drivers), while passing `{inet_backend, socket}` or
+  `-kernel inet_backend socket` selects `prim_socket`. Exact packet, byte, and
+  max-packet counters (`recv_cnt`, `recv_oct`, `recv_max`, `send_cnt`,
+  `send_oct`, `send_max`) match traffic counts; smoothed running-average fields
+  (`recv_avg`, `recv_dvi`, `send_avg`) are bounded statistics
+  (`0 <= avg <= max`) rather than bit-identical fixed-point shifts from
+  `inet_drv.c`.
 
 ## Audit checklist when investigating a suspected OTP mismatch
 

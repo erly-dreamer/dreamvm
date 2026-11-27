@@ -4,15 +4,14 @@ DREAM sits between two ecosystems, so its documentation uses vocabulary from
 both, plus a few terms of its own. This page defines them in one place.
 
 If a word here is already familiar from Erlang or Elixir, it means the same
-thing in DREAM unless the entry says otherwise; that is the point of BEAM
-compatibility.
+thing in DREAM unless the entry says otherwise.
 
 ## The runtime
 
 **BEAM**: the virtual machine Erlang and Elixir run on. Also used loosely for
 the whole ecosystem ("BEAM languages", "BEAM code"). DREAM is a BEAM-compatible
-VM written in Rust: it runs the same compiled bytecode and is expected to
-behave the same way on it.
+VM written in Rust: it runs the same compiled bytecode and matches pinned OTP
+behavior on it.
 
 **OTP**: the standard library and framework shipped with Erlang, including
 `gen_server`, supervisors, and applications. DREAM runs the real OTP libraries
@@ -27,23 +26,32 @@ is built from. A DREAM typed service is a `gen_server` to any BEAM caller.
 modules with a supervision tree, its own configuration environment, and a
 declared start order relative to other applications. `kernel`, `stdlib`, and
 your own code are all applications. See
-[OTP applications](../guides/otp-applications.md).
+[Coming from Rust](../guides/coming-from-rust.md) and
+[Application assembly](../guides/assembly.md).
 
 **Hot code loading**: replacing a module's code in a running system without
 stopping it. The VM keeps two versions of a module live, so processes finish
 their current call on the old one and pick up the new one on their next call.
 DREAM supports this for BEAM modules; compiled Rust is linked into the
-executable and is replaced by deploying a new binary.
+executable and is replaced by deploying a new binary (or reloaded in `dreamvm
+dev`).
+
+**AOT / JIT**: two ways DREAM executes BEAM bytecode as native machine code.
+**JIT** (Cranelift Tier-1 and Tier-2) compiles hot BEAM functions at runtime by
+default. **AOT** (`dreamvm build --codegen aot|aot-only|aot-closed`) compiles
+BEAM modules into native `.text` object code at build time; `aot-only` omits
+the JIT compiler from the final executable, and `aot-closed` enables
+closed-world direct calls without runtime hot code reload.
 
 **ERTS**: the Erlang Run-Time System: the C emulator and its supporting
 runtime, distributed with OTP. DREAM replaces ERTS, which is why a Mix release
 that runs on DREAM is built with `include_erts: false`.
 
-**erly**: the foundation crates DREAM is built on (providing identity types,
-term and ETF codecs, release parsing, and related BEAM primitives). They live
-inside the DREAM workspace under `crates/erly-*`; application code depends on
-`dreamvm` rather than on `erly` directly, and no separate checkout is required
-to build DREAM from source.
+**erly**: the standalone foundation crates DREAM is built on (providing
+identity types, `.beam` parsing, ETF codecs, release parsing, crashdump
+parsing, and related BEAM primitives). They live inside the DREAM workspace
+under `crates/erly-*` and can also be used directly from Rust without booting a
+VM. See [Standalone `erly-*` crates](../guides/standalone-erly-crates.md).
 
 **VM**: one running DREAM virtual machine. In Rust, the `Vm` value owns it,
 and dropping or stopping that value tears it down. Several VMs can run in one
@@ -137,11 +145,10 @@ uses its first element as a discriminator.
 **ETF**: External Term Format, the binary encoding used to send terms between
 nodes and to store them.
 
-**ETS**: Erlang Term Storage, the BEAM's in-memory table store. It is the
-standard answer to "processes share no memory, so where does shared data live?"
-Tables are owned by a process and read by others, with terms copied in and out.
-DREAM implements ETS for BEAM code; the Rust SDK has no ETS binding. See
-[Shared state](../guides/shared-state.md).
+**ETS**: Erlang Term Storage, the BEAM's in-memory table store. Tables are
+owned by a process and read by others, with terms copied in and out. DREAM
+implements ETS for BEAM code; Rust code reaches ETS through typed imports.
+See [Shared state](../guides/shared-state.md).
 
 **Codec**: in DREAM, the `Encode` and `Decode` derives that convert Rust types
 to and from terms. See [Messages and terms](../guides/messages-and-terms.md).
@@ -152,9 +159,11 @@ to and from terms. See [Messages and terms](../guides/messages-and-terms.md).
 small number of scheduler threads.
 
 **Reduction**: the unit of work budget. A process is charged reductions and
-yields when its budget is spent. For BEAM bytecode the charging is automatic,
-which is what makes preemption reliable; native code has to declare its own
-cost, so fairness there depends on the author. See
+yields when its budget is spent. BEAM bytecode charges reductions
+automatically, and native `#[bif]` functions calibrate their live scheduler
+reduction cost automatically from observed CPU time and input size (starting at
+1 reduction, with `ctx.charge_bytes`, `ctx.charge_items`, and `ctx.charge_work`
+available when internal work scales beyond the input). See
 [Performance and scheduling](../guides/performance.md).
 
 **Dirty scheduler**: a separate pool for work that would otherwise monopolize
@@ -182,13 +191,21 @@ scheduler thread, parking rather than blocking. Only `Fiber` methods yield.
 whose protocol is checked at compile time on the Rust side. BEAM callers see an
 ordinary `gen_server`.
 
+**Grain (virtual actor)**: an identity-addressed durable actor (`GrainSpec` /
+`SyncGrainSpec` in Rust, `DreamVM.Grain` in Elixir, `dreamvm_grain` in Erlang)
+that activates on demand by logical key, persists state and side-effect
+receipts, passivates when idle, and migrates across nodes under epoch fencing
+without callers tracking physical PIDs. See
+[Virtual actors](../concepts/virtual-actors.md) and
+[Durable grains](../guides/durable-grains.md).
+
 **`ProcessHandle`**: a VM-scoped handle to a spawned process. Carries which VM
 owns the process, so a handle cannot reach a same-numbered pid in a different
 VM.
 
 **BIF**: built-in function. In DREAM, a Rust function exposed to BEAM code
-with `#[bif]`. It runs as part of the caller's process and has no pid of its
-own. Also called a *native function*.
+with `#[bif]` or `#[bif(typed)]`. It runs as part of the caller's process and
+has no pid of its own. Also called a *native function*.
 
 **NIF**: Natively Implemented Function, Erlang's C mechanism for native code,
 usually loaded from a shared object. DREAM does not load NIF shared objects; it
@@ -198,39 +215,69 @@ links native code into the executable instead.
 can hold and pass back. Node-local: it cannot cross distribution.
 
 **Typed import**: a Rust signature standing for a BEAM function, declared with
-`beam_module` so Rust can call it with checked types. See
-[Typed imports](../guides/imports.md).
+`#[beam_module]` and `#[import]` so Rust can call it with checked types. See
+[Calling BEAM from Rust](../guides/calling-beam-from-rust.md).
 
 **Rustler**: the established library for writing Erlang NIFs in Rust. DREAM
-ships a compatibility *shim* that builds an unmodified Rustler crate against
-DREAM. See [Migrating NIFs](../guides/migrating-nifs.md).
+ships a compatibility *shim* that builds an unmodified Rustler 0.37.4 crate
+against DREAM. See [Migrating NIFs](../guides/migrating-nifs.md).
+
+**ScriptSandbox**: DREAM's synchronous, capability-gated BEAM evaluator for
+running untrusted tenant rules or expressions on the calling Rust thread with
+strict reduction fuel, binary memory caps, and allowlisted BIF surfaces. See
+[Script sandbox](../guides/script-sandbox.md).
+
+**VmIsolate**: DREAM's isolated VM instance (`VmIsolateBuilder`,
+`VmIsolateConfig`) for bounding per-tenant memory quotas, atom-table growth,
+reduction fuel, and default-deny virtual I/O inside one OS process. See
+[Trust and isolation](../concepts/trust-and-isolation.md) and
+[Sandbox and isolate reference](rust-sdk/sandbox.md).
+
+**ShadowRing / FlightRing**: DREAM's debugging rings. `ShadowRing` retains
+recent tail-call frames per actor once armed explicitly
+(`dreamvm_debug:shadow_stack/1,2` or `dreamvm debug arm-shadow`) or
+automatically on a qualifying crash or restart, so crashes inside
+tail-recursive loops keep caller history. `FlightRing` is a per-scheduler ring
+buffer of recent scheduling, message, and incident events included in CBOR
+crashdumps. (In `dreamvm.toml`, `[observability]` `flight_ring_events` and
+`shadow_stack_on_crash` are resolved in `dreamvm config effective` for host/SDK
+consumers rather than wired by `dreamvm daemon` startup today.) See
+[Debugging](../guides/debugging.md) and
+[Observability](../guides/observability.md).
+
+**SimCluster**: DREAM's public Rust deterministic multi-node simulation API
+(`dreamvm_test::SimCluster`, paired with `dreamvm test --sim` and
+`[[test.sim]]`) with virtual time, fault injection (`dreamvm_sim`), and
+automatic counterexample shrinking into `.sim.cbor` replay files. See
+[Deterministic simulation](../guides/deterministic-simulation.md).
 
 **Embedding**: running DREAM inside a Rust application that owns `main()`,
 rather than launching the VM as the top-level program. See
 [Embedding DREAM](../guides/embedding.md).
 
 **Assembly**: building a mixed-language application into one standalone
-executable, configured by `dream.toml`. See
+executable (`build/<name>`), configured by `dreamvm.toml`. See
 [Application assembly](../guides/assembly.md).
 
 **Runtime profile**: which standard libraries an assembled executable bundles:
 `none`, `minimal`, `otp`, or `elixir`.
 
-**`dream.toml`**: DREAM's single unified configuration file covering project
-assembly, Cargo invocation, build codegen, development hot reload, profiles,
-target overrides, and VM runtime settings (with optional unbundled local
-overrides in `dream.local.toml`). See the
-[unified `dream.toml` configuration reference](configuration.md).
+**`dreamvm.toml`**: DREAM's single unified configuration file covering project
+assembly, Cargo invocation, build codegen, development hot reload, toolchain
+overrides, deterministic simulation scenarios, profiles, target overrides, and
+VM runtime settings (with optional unbundled local overrides in
+`dreamvm.local.toml`). See the
+[unified `dreamvm.toml` configuration reference](configuration.md).
 
 ## Testing and compatibility
 
 **Differential test**: a test that runs the same input on DREAM and on the
 pinned OTP release and requires identical results. DREAM's primary evidence
-that a compatibility claim is true rather than believed.
+that a compatibility claim is true rather than assumed.
 
 **Acceptance test**: a test that builds a real executable, starts it as an OS
 process, and drives it from outside. See
-[Acceptance testing](../guides/acceptance-testing.md).
+[Testing from BEAM](../guides/testing-from-beam.md).
 
 **Oracle**: the reference implementation a differential test compares against,
 normally the pinned OTP release.

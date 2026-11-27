@@ -4,116 +4,43 @@ This reference maps the Rustler 0.37.4 compatibility surface against what
 DREAM's `rustler`-named source shim delivers. See
 [Keeping supported Rustler source](rust-sdk/rustler-functions.md) for the
 usage guide and `dreamvm-rustler-shim` rustdoc for crate-level API details.
-The current runtime executes the unchanged ported-NIF Rust source and Elixir
-wrapper against the same stock Rustler 0.37.4 oracle. Its value and codec,
-resource-lifecycle, and custom-tracer expressions agree in full stdout with
-the assembled DREAM executable. The example uses pinned host Mix for BEAM
-compilation; the resulting modules and linked callbacks execute on DREAM.
-The [native functions reference](rust-sdk/native-functions.md) keeps that
-compile-time and runtime distinction explicit.
 
-The external linked-Rustler consumer additionally qualifies actual module
-activation, current external versus retained local generations, independent
-VMs, resource monitors and final-owner cancellation. Its held resource-bearing
-dirty body runs once through caller death, discards the dead caller's result,
-and keeps the old-generation resource binary alive until its final owner
-retires. Load-callback veto and panic preserve already-performed sends while
-rolling back unpublished registration, leave the committed BEAM fallback
-usable, and permit a successful retry. Owning initialization and terminal
-controls cover refusal, cancellation and exact-VM capabilities. These are
-supported-profile contracts, not a promise of the raw C NIF ABI or a newer
-Rustler source version. Fresh ordinary assembly and integrated release checks
-remain required when accepting a changed runtime.
-
-The supported source-version policy retains 0.37.4. Common-source stock
-controls on 0.38 do not qualify its new APIs; a future upgrade must update the
-package, feature graph, generated entry, ledger, public guidance, and corpus
-anchor together.
-
-Rustler 0.37.4's `Env` has no owned BEAM-call selection API. DREAM-native
-process-aware callbacks expose same-pid BEAM calls through their separate
-public contract (see [Process homes](rust-sdk/process-homes.md)). This ledger
-does not promise that those methods are available on a Rustler `Env`, and
-their presence does not qualify a Rustler lifecycle or generation row.
-
-Scope: DREAM compiles Rustler-shaped crates directly into the executable
-against its Rust-native boundary, keeping the C `erl_nif` ABI permanently out
-of scope. Completion covers values, derives, resources, and the high-level
-surface up to the permanent `OwnedEnv` and raw-C boundaries documented below.
+**Scope and version policy:** DREAM compiles Rustler 0.37.4 crates directly
+into the executable against its Rust-native boundary, keeping the C `erl_nif`
+ABI and handleless `OwnedEnv` model permanently out of scope. Supported
+coverage spans values, codec derives, `serde`, `BigInt`, normal and dirty NIFs,
+`init!` load transactions, `ResourceArc`, safe resource binaries, monitors,
+destructors, and VM-local ETF recovery. Rustler `Env` does not expose
+DREAM-native same-pid BEAM calls (see [Process homes](rust-sdk/process-homes.md)
+for that separate contract). Upgrading past 0.37.4 requires updating the shim
+crate, feature graph, generated entry, ledger, public guidance, and oracle
+together.
 
 ## Audit authority and status language
 
-The stock oracle's committed lock file
-(`acceptance/rustler_oracle/native/rustler/Cargo.lock`) selects these exact crates.io
-artifacts:
+The stock OTP oracle (`acceptance/rustler_oracle/`) pins crates.io `rustler`
+0.37.4 (`875c8fe8...`) and `rustler_codegen` 0.37.4 (`afb5848e...`), plus the
+unchanged `rustler_logger` 0.4.3 dependency proof (`rustler_logger`,
+`rustler_logger_macro`, `scoped_thread_local` 1.0.0, `proc_macro_tools` 0.1.17).
+File and line citations below reference those exact upstream sources.
 
-- `rustler` 0.37.4, checksum
-  `875c8fe88089b9bbc0977385e107d35bfae740c6b0734e60a1e9cc82d0017f49`;
-- `rustler_codegen` 0.37.4, checksum
-  `afb5848e9c4cf3796f190d9b4516523af27f3444a3af1771f20465f6586d40b2`.
+External consumer and compile-fail tests verify module activation, generation
+isolation across reloads and multiple in-process VMs, dirty run-to-completion
+across caller exit, load-callback rollback on veto or panic, and compile-time
+rejection of raw C modules and handleless environments. These are correctness
+boundaries for trusted in-process Rust, not an OS sandbox.
 
-The first unchanged dependency proof adds these exact published packages:
-
-- `rustler_logger` 0.4.3, checksum
-  `d67518b1450dfb3e6654c6e5067cf97d2644d0cbee5ad0758f598a9ab7c19aca`;
-- `rustler_logger_macro` 0.4.3, checksum
-  `18b1ded502129491e7eb96ad79a4600b3bf325442ec880aec204e8e31910c01d`;
-- `scoped_thread_local` 1.0.0, checksum
-  `72f74536a5851ef52e5e8a5e8ba1449fe69a310181df41c453a0b31d0d9a3a0c`;
-  and
-- `proc_macro_tools` 0.1.17, checksum
-  `73896fc97fb55b1845bcc4517428528b08970fd3042262cf0f5207763e2bacef`.
-
-Their remaining transitive selections are recorded in the same committed lock
-file; this list names the dependency proof's direct and macro-layer anchors
-rather than duplicating the whole Cargo graph.
-
-Both packages now come from the same 0.37.4 release. References such as
-`rustler/src/env.rs:29-350` and
-`rustler_codegen/src/nif.rs:11-156` below name files and line spans in those
-exact registry sources. They are the source anchors for upstream contracts.
-The workspace `Cargo.lock` instead selects DREAM's local package named
-`rustler`, so it is not evidence about upstream topology.
-
-Path-isolation checks against these same source locks confirm that normal and
-dirty Rustler dispatch add no adapter work on pure-BEAM or ordinary
-DREAM-native paths, hold no scheduler wait while a dirty body runs, and invoke
-no application callbacks under compatibility runtime locks. These are
-structural path-isolation properties rather than a universal Rustler/native
-latency ratio.
-
-The completed security-surface audit uses the same exact-owner boundary for
-static normal, dirty, and process-aware registrations. Local wrapper
-interception, shared MFA dispatch, and synchronous external-fun re-entry all
-reject before decoding or entering an unactivated body. Activation and
-resource authority belong to the declaring crate's module generation in one
-code server. Local interception retains exact current-or-old authority, while
-fully-qualified MFAs and named external funs select committed current code. A
-single owned registry snapshot decides admission and supplies the resource
-capability, so reload cannot mix generations between those stages. A vetoed or
-replacement generation and a same-named module in another in-process VM cannot
-borrow an active thread-local generation. The facade audit and compile-fail
-corpus keep raw C modules, dynamic resource calls, handleless environments,
-worker spawners, and private runtime crates outside supported application
-source. These are correctness and accidental-authority boundaries for trusted
-in-process Rust, not a sandbox claim.
-
-The audit uses three status terms:
+The ledger uses three status terms:
 
 - **supported**: the upstream source shape compiles unchanged and the
   stock-BEAM/shimmed-DREAM oracle checks the observable behavior;
-- **partial / design-gated**: some spelling or behavior may work, but the
-  complete upstream contract is not implemented or not yet differentially
-  proven; and
-- **permanently declined**: DREAM will not implement that semantic model.
-  Completion requires a deliberate compile-time rejection and a documented
-  source migration, not an accidental missing item.
+- **partial / design-gated**: some spelling or behavior works, but the complete
+  upstream contract is not yet differentially proven; and
+- **permanently declined**: DREAM will not implement that semantic model; the
+  shim enforces a compile-time error and documents the source migration.
 
-"Landed" is not a fourth state. A method-level proof does not make its whole
-type, module, trait family, or Cargo feature supported. Design-gated rows must
-eventually become supported or permanently declined; the gate is only a
-current implementation status. Every current surface row has a terminal classification.
-Proposed APIs and a future source-version upgrade are separate work.
+Every row carries a terminal classification; a single method proof does not
+upgrade an entire module or trait family.
 
 ## Public module and root topology
 
@@ -131,7 +58,7 @@ inventory callbacks must use DREAM's exact function-pointer signatures. Those
 doc-hidden names are unsupported for application code. Methods travel with
 types and trait operations travel with traits, so every public `Term`
 constructor and every `EnvOps` operation is technically nameable through this
-ABI; only a DREAM-created dispatch call supplies real runtime authority. The
+ABI; only a DREAM-created dispatch call supplies a live VM dispatch context. The
 `NifExternalTermDecoder`,
 `NifReferenceMint`, and `NifCallProcessEnv` trait names are likewise reachable
 only through the doc-hidden generated ABI because `init!` callback function
@@ -305,7 +232,7 @@ from similarly shaped DREAM types:
 
 | Evidence | What it proves | What it does not prove |
 | --- | --- | --- |
-| `acceptance/rustler_oracle/native/rustler/src/lib.rs` plus `lib/ported_nif.ex`, retained by `cargo xtask check-rustler-oracle` | Earlier same-source stock/shim certification covered application codecs, all eight derives, return/error semantics, ordinary codec families, exact map helpers and duplicate rejection, double-ended `MapIterator` cursor laws, list/tuple/binary/iodata helpers, `NewBinary`, inspection, panics, scheduling, direct terms, and normal-call resource construction/owned+borrowed decode/mutation/identity/wrong-type/cross-process ownership. Its dirty probes cover `Term`, `Binary`, `Reference`, `LocalPid`, caller/liveness/name queries, self/sibling/dead local-pid send, `ResourceArc` construction/owned+borrowed decode/return, a borrowed application decoder, recursive atoms, atom-independent and atom-bearing Serde, all five `Error` variants, fresh references, safe/trusted ETF, and panic recovery. The D2 value body runs through direct MFA, a captured external fun, `apply/2`, and `apply/3`; a nested `maps:update_with/3` call uses `&Native.dirty_vm_error/1` to prove that an atom-returning DirtyIo callback retains the exact-VM handoff through the higher-order continuation. The first Native call is a dynamic resource constructor, pinning wrapper autoload, `on_load`, retry, and capability installation before any direct native dispatch. Stock-Rustler/DREAM-shim-only legs additionally compare load-callback references, caller codec/liveness, direct and registered-name lookup, atom create/existing lookup, `error_tuple`, self-send, atom-bearing Serde, direct repeated load/applied-load rejection, the broader high-level Serde table, unchanged `rustler_logger` delivery, a scheduler-owned custom destructor's reference/ETF/process-query/send capabilities, safe resource binaries across selected windows, copied/retained thresholds, send, dirty calls, panic, materialization, final ownership, and generation replacement, same-source `LOCAL_EXT` and weak resource-reference recovery in ordinary, dirty, destructor, and process-down contexts, plus one realistic stateful resource that composes mutation, retained-binary decoding, monitor/down, demonitor, and final destruction. | Cross-environment terms, raw APIs, and post-VM-teardown behavior. Focused DREAM tests own exact-VM, foreign, expired, stale-incarnation, terminal, and generic-distribution cases that stock Rustler's one-VM process cannot always express. ERTS's undefined, assertion-protected initialization allocation is source-verified and DREAM's load-callback veto is locally tested instead of executed as a stock oracle. |
+| `acceptance/rustler_oracle/` (`native/rustler/src/lib.rs` plus `lib/ported_nif.ex`), retained by `cargo xtask check-rustler-oracle` | Same-source stock/shim certification covers application codecs, all eight derives, return/error semantics, ordinary codec families, exact map helpers and duplicate rejection, double-ended `MapIterator` cursor laws, list/tuple/binary/iodata helpers, `NewBinary`, inspection, panics, scheduling, direct terms, and normal-call resource construction/owned+borrowed decode/mutation/identity/wrong-type/cross-process ownership. Its dirty probes cover `Term`, `Binary`, `Reference`, `LocalPid`, caller/liveness/name queries, self/sibling/dead local-pid send, `ResourceArc` construction/owned+borrowed decode/return, a borrowed application decoder, recursive atoms, atom-independent and atom-bearing Serde, all five `Error` variants, fresh references, safe/trusted ETF, and panic recovery. The D2 value body runs through direct MFA, a captured external fun, `apply/2`, and `apply/3`; a nested `maps:update_with/3` call uses `&Native.dirty_vm_error/1` to prove that an atom-returning DirtyIo callback retains the exact-VM handoff through the higher-order continuation. The first Native call is a dynamic resource constructor, pinning wrapper autoload, `on_load`, retry, and capability installation before any direct native dispatch. Stock-Rustler/DREAM-shim-only legs additionally compare load-callback references, caller codec/liveness, direct and registered-name lookup, atom create/existing lookup, `error_tuple`, self-send, atom-bearing Serde, direct repeated load/applied-load rejection, the broader high-level Serde table, unchanged `rustler_logger` delivery, a scheduler-owned custom destructor's reference/ETF/process-query/send capabilities, safe resource binaries across tested windows, copied/retained thresholds, send, dirty calls, panic, materialization, final ownership, and generation replacement, same-source `LOCAL_EXT` and weak resource-reference recovery in ordinary, dirty, destructor, and process-down contexts, plus one realistic stateful resource that composes mutation, retained-binary decoding, monitor/down, demonitor, and final destruction. | Cross-environment terms, raw APIs, and post-VM-teardown behavior. Focused DREAM tests own exact-VM, foreign, expired, stale-incarnation, terminal, and generic-distribution cases that stock Rustler's one-VM process cannot always express. ERTS's undefined, assertion-protected initialization allocation is source-verified and DREAM's load-callback veto is locally tested instead of executed as a stock oracle. |
 | `crates/dreamvm-cli/tests/dream_local_ext_diff.rs` | One unchanged BEAM probe creates separate runtime-local encodings on pinned OTP and DREAM, then compares their semantics: nested internal pid/port/reference round-trip, compressed local round-trip, corrupt wrapper-hash rejection, and both `local`/`deterministic` conflict orders. It deliberately never compares the opaque runtime-local bytes. | Foreign/two-VM, restart, stale-incarnation, and terminal-runtime rejection. Those require capabilities a stock one-VM escript cannot express and remain covered by focused DREAM ETF tests. |
 | `tests/external-consumers/rustler-feature-*` and `rustler-allocator-declined` under `cargo xtask check-sdk-consumer` plus the conditional BigInt UI contract | Default and explicit consumers unify the exact safe 0.37.4 feature set and NIF-version chain; root and `types` BigInt paths are absent by default and present with `big_integer`; the serde module/root paths are present only in the explicit consumer; the resolved shim version is exact; Cargo resolution rejects the absent ERTS-backed `allocator` feature. | Runtime conversion behavior or a selectable C ABI. |
 | `crates/dreamvm-rustler-shim/tests/{nif_ui,init_ui,call_arena_ui,resource_ui,surface_ui}.rs` | External-facade compile behavior for macro grammar, semantic normal/dirty conversion including borrowed application codecs, resources, safe `make_binary`, monitor/demonitor methods, and serde, lifetime/thread/cross-call exclusion, malformed options, and loud init rejection. Negative surface cases keep `OwnedEnv`/`SavedTerm`, worker spawners, raw C modules, `EnifAllocator`/`Nif`, NIF-2.16 dynamic resource calls, `make_binary_unsafe`, DREAM-only Atom/OwnedBinary conveniences, DREAM's dirty-capability constructors and binders, and unrelated implementation types unreachable. The `make_binary` selector rejects an unrelated captured slice at compile time. | Runtime load/destructor/monitor lifecycle and unshipped generated/feature families. |

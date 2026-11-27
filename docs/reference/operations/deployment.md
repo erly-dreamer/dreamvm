@@ -1,21 +1,50 @@
 # Deploying a DREAM application
 
-DREAM applications run in the foreground and fit the usual service-manager
-model. An application assembled with `dreamvm build` already contains its BEAM
-code and selected runtime, so the production host normally needs only that
+DREAM applications run in the foreground and fit standard service managers
+(`systemd`, containers, Kubernetes). An application assembled with
+`dreamvm build` bundles its BEAM code, linked Rust code, and runtime profile
+into a single executable at `build/<name>`, so the target host needs only that
 executable, its configuration, and any application-owned external resources.
 
-This guide uses an assembled executable named `my_app`. Substitute `dreamvm`
-when running a loose application tree during development. See
-[Building a mixed Rust and BEAM application](../rust-sdk/assembly.md) for
-assembly and [VM tuning](vm-tuning.md) for scheduler and runtime flags.
+## Quick start: deploy in four commands
+
+Assemble the executable, verify runtime prerequisites on the target host, check
+the configuration, and start the daemon:
+
+```console
+$ dreamvm build --locked --profile prod
+$ ./build/my_app doctor
+$ ./build/my_app daemon --config dreamvm.toml --check
+$ ./build/my_app daemon --config dreamvm.toml
+```
+
+- `dreamvm build --locked --profile prod` writes a standalone binary to
+  `build/my_app` using committed `Cargo.lock` and BEAM lockfiles while ignoring
+  `dreamvm.local.toml`.
+- `./build/my_app doctor` checks the embedded runtime digests, EPMD, cookie
+  prerequisites, and host environment before first boot.
+- `./build/my_app daemon --config dreamvm.toml --check` validates
+  `dreamvm.toml`, `vm.args`, `sys.config`, environment overrides, and
+  node/cookie settings without booting the BEAM runtime, loading `.app` files
+  for `start_apps`, or binding sockets (exiting `0` on success or `2` on error)
+  so CI and `ExecStartPre` catch configuration typos before rollout.
+
+On a production host, copy `build/my_app` to `/opt/my_app/bin/my_app` and copy
+your production `dreamvm.toml` to `/etc/my_app/dreamvm.toml` (the paths used
+in the `systemd` and Kubernetes examples below). Substitute `dreamvm` when
+running a loose application tree during development. If you ship an existing `mix release` tree
+instead of assembling a single executable, see
+[Mix releases](mix-releases.md). See
+[Application assembly](../../guides/assembly.md) for build options,
+[VM tuning](vm-tuning.md) for scheduler and `vm.args` flags, and
+[Known limitations](../known-limitations.md) before committing to a deployment.
 
 ## Check the deployment before starting it
 
 Run the same executable and configuration that the service will use:
 
 ```console
-$ /opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --check
+$ /opt/my_app/bin/my_app daemon --config /etc/my_app/dreamvm.toml --check
 dreamvm daemon: DREAM <version> -- node <name@host>
 dreamvm daemon: BEAM-compatible VM (OTP-compat dist; -proto_dist inet_tls when [node.tls] set)
 dreamvm daemon: config OK (--check), not starting
@@ -23,23 +52,27 @@ dreamvm daemon: config OK (--check), not starting
 
 The `DREAM` and `BEAM-compatible VM` lines are the startup banner; the final
 `config OK (--check), not starting` line is the success signal, and the process
-exits 0 after printing it. On a configuration error the command writes the
-offending field to stderr and exits 2.
+exits `0` after printing it. On a configuration error the command writes the
+offending field to stderr and exits `2`.
 
-`--check` parses `dream.toml`, `sys.config`, and application metadata without
-binding sockets. It does not execute a `.boot` script, load every module, start
-applications, validate native targets, or prove that remote nodes are
-reachable. Treat it as a quick configuration check, not a dry run of boot.
+`--check` parses and validates `dreamvm.toml`, `vm.args`, `sys.config`,
+environment overrides, and node/cookie settings without booting the BEAM
+runtime or binding sockets. It does not execute a `.boot` script, load `.app`
+files for `start_apps` or other BEAM modules, start applications, validate
+native targets, or prove that remote nodes are reachable. Treat it as a fast
+configuration gate, not a dry run of boot.
 
-Keep secrets out of `dream.toml`. `DREAM_COOKIE` and `ERL_COOKIE` override the
-file's distribution cookie. DREAM can also read `$HOME/.erlang.cookie`; mount a
-cookie file at that exact path with mode `0600` if an environment variable is
-not appropriate. `DREAM_COOKIE_MODE=fail_if_missing` stops a distributed node
-when none of those sources provides a usable cookie, instead of minting a
-development cookie.
+Keep secrets out of `dreamvm.toml`. `DREAMVM_COOKIE` and `ERL_COOKIE` override
+the file's distribution cookie. DREAM can also read `$HOME/.erlang.cookie`;
+mount a cookie file at that exact path with mode `0600` if an environment
+variable is not appropriate. `DREAMVM_COOKIE_MODE=fail_if_missing` stops a
+distributed node when none of those sources provides a usable cookie, instead
+of minting a development cookie.
 
-Relative paths in `dream.toml` are resolved from the process working directory.
-Use absolute paths or set the working directory explicitly.
+Relative paths in `dreamvm.toml` resolve relative to the directory containing
+the configuration file (or the process working directory for external runtime
+files). Use absolute paths or set the working directory explicitly in service
+units.
 
 ## Process contract
 
@@ -48,16 +81,16 @@ to the service manager. Unless a log file is configured, logs go to stderr.
 
 The health listener is optional:
 
-- `/healthz` returns 200 while the listener is running.
-- `/readyz` returns 503 during boot and 200 after configured applications have
-  started. `dreamvm daemon` boots through OTP's real `init:boot/1` and waits
-  until `{progress, started}` and all `[project] start_apps` / `--start`
+- `/healthz` returns `200` while the listener is running.
+- `/readyz` returns `503` during boot and `200` after configured applications
+  have started. `dreamvm daemon` boots through OTP's real `init:boot/1` and
+  waits until `{progress, started}` and all `[project] start_apps` / `--start`
   applications finish starting before reporting `/readyz` `200` and
   `sd_notify READY=1`. On a distributed node, DREAM also waits for its
   listener, `sync_nodes` barrier, and deferred distributed applications.
 
-Configure it with `--healthz-addr HOST:PORT`, `DREAM_HEALTH_BIND`, or
-`[observability] health_bind` in [`dream.toml`](../configuration.md). A bind
+Configure it with `--healthz-addr HOST:PORT`, `DREAMVM_HEALTH_BIND`, or
+`[observability] health_bind` in [`dreamvm.toml`](../configuration.md). A bind
 failure is logged but does not stop the VM, so deployment checks should also
 verify that the endpoint becomes reachable.
 
@@ -65,7 +98,7 @@ verify that the endpoint becomes reachable.
 
 | Signal | Behavior |
 | --- | --- |
-| `SIGTERM` | Goes to `erl_signal_server`, where kernel's handler calls `init:stop/0`: applications stop, the node leaves EPMD and distribution, and DREAM exits 0. A daemon that booted no kernel stops the same way without it. |
+| `SIGTERM` | Goes to `erl_signal_server`, where kernel's handler calls `init:stop/0`: applications stop, the node leaves EPMD and distribution, and DREAM exits `0`. A daemon that booted no kernel stops the same way without it. |
 | `SIGINT` | Starts the same graceful shutdown when no interactive break menu owns Ctrl-C. |
 | `SIGUSR1` | Writes a best-effort live crashdump without stopping the VM. |
 | `SIGHUP` | Flushes stderr and, on Linux when stderr names a file, reopens it for log rotation. Configuration is not reloaded. |
@@ -73,9 +106,9 @@ verify that the endpoint becomes reachable.
 | `SIGQUIT` | Goes to `erl_signal_server`, where kernel's handler halts the node. |
 
 The `SIGUSR1`, `SIGHUP`, and `SIGUSR2` rows are `dreamvm daemon` additions.
-They apply while the signal keeps its default disposition; once an
-application calls `os:set_signal/2` for that signal, the application's choice
-applies instead. `dreamvm erl` and the other launchers behave as OTP's `erl`:
+They apply while the signal keeps its default disposition; once an application
+calls `os:set_signal/2` for that signal, the application's choice applies
+instead. `dreamvm erl` and the other launchers behave as OTP's `erl`:
 `SIGUSR1` halts the node, and `SIGHUP` and `SIGUSR2` terminate it.
 
 A second `SIGINT` during shutdown forces an immediate non-zero exit. This is
@@ -86,30 +119,33 @@ Until the node has booted, `SIGTERM` is a boot cancellation: DREAM exits 0
 immediately and does not run the application shutdown drain. The node has
 booted once its configured applications run and `init` reports `started`.
 
-`--shutdown-time 30000` puts a 30 second bound on application shutdown. When
-the option is omitted or set to `0`, the kernel application's
-`shutdown_timeout` setting can supply the bound; without either setting, DREAM
-waits without a deadline. Set the service manager's stop timeout slightly
-higher than DREAM's deadline.
+`dreamvm daemon` parses `--shutdown-time` (matching OTP's `-shutdown_time`) and
+`dreamvm.toml` resolves `[vm] shutdown_timeout` (visible in
+`dreamvm config effective` and available to host/SDK configuration consumers),
+while the daemon's `SIGTERM` drain currently relies on OTP's `init:stop/0`
+application stop order rather than enforcing an in-process hard kill timer. Set
+your service manager's stop timeout (`TimeoutStopSec=` in `systemd`,
+`terminationGracePeriodSeconds` in Kubernetes) to enforce the hard wall-clock
+kill boundary after `SIGTERM`.
 
 ### Exit status
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Successful check or clean shutdown. |
-| 1 | Node termination or a reboot request. |
-| 2 | Startup usage or configuration error. |
-| 3 | Startup boot, module, or payload load error. |
+| `0` | Successful `--check` or clean shutdown. |
+| `1` | Node termination, reboot request, or OTP startup failure (including a missing `.app` file when starting `start_apps` during real boot). |
+| `2` | Startup usage or configuration error (including `--check` failures). |
+| `3` | Startup boot script, module, or payload load error. |
 
-BEAM code can request another status with `init:stop(N)`; that value becomes the
-process exit status and can therefore overlap the startup codes above. A forced
-second signal and a Rust panic also exit unsuccessfully. Preserve stderr and
-any crashdump when reporting an unexpected exit.
+BEAM code can request another status with `init:stop(N)`; that value becomes
+the process exit status and can therefore overlap the startup codes above. A
+forced second signal and a Rust panic also exit unsuccessfully. Preserve stderr
+and any crashdump when reporting an unexpected exit.
 
 ## systemd
 
-DREAM sends `READY=1` at the same point as `/readyz` and `STOPPING=1` before its
-shutdown drain, so use `Type=notify` rather than guessing at startup time:
+DREAM sends `READY=1` at the same point as `/readyz` and `STOPPING=1` before
+its shutdown drain, so use `Type=notify` rather than guessing at startup time:
 
 ```systemd
 [Unit]
@@ -124,8 +160,8 @@ User=my_app
 Group=my_app
 WorkingDirectory=/opt/my_app
 EnvironmentFile=/etc/my_app/environment
-ExecStartPre=/opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --check
-ExecStart=/opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --shutdown-time 30000
+ExecStartPre=/opt/my_app/bin/my_app daemon --config /etc/my_app/dreamvm.toml --check
+ExecStart=/opt/my_app/bin/my_app daemon --config /etc/my_app/dreamvm.toml
 ExecReload=/bin/kill -HUP $MAINPID
 
 Restart=on-failure
@@ -144,9 +180,9 @@ WantedBy=multi-user.target
 The environment file can contain the cookie without putting it in the unit:
 
 ```sh
-DREAM_COOKIE=replace-with-a-secret
-DREAM_COOKIE_MODE=fail_if_missing
-DREAM_LOG_LEVEL=info
+DREAMVM_COOKIE=replace-with-a-secret
+DREAMVM_COOKIE_MODE=fail_if_missing
+DREAMVM_LOG_LEVEL=info
 ```
 
 Protect that file so only the service account and administrators can read it.
@@ -154,16 +190,17 @@ Protect that file so only the service account and administrators can read it.
 operator stop. Inspect failures with:
 
 ```console
-journalctl -u my_app -n 100
-journalctl -u my_app -f
+$ journalctl -u my_app -n 100
+$ journalctl -u my_app -f
 ```
 
 ## Kubernetes
 
 Start with a non-distributed, single-replica application. This keeps ordinary
 container deployment separate from cluster identity and discovery. The
-application code remains inside the executable, and the pod gets enough time
-to honor DREAM's 30 second shutdown deadline:
+application code remains inside the executable, and
+`terminationGracePeriodSeconds` enforces the pod's hard shutdown deadline while
+`init:stop/0` drains OTP applications:
 
 ```yaml
 apiVersion: v1
@@ -182,7 +219,7 @@ kind: ConfigMap
 metadata:
   name: my-app-config
 data:
-  dream.toml: |
+  dreamvm.toml: |
     [project]
     start_apps = ["my_app"]
 
@@ -211,9 +248,7 @@ spec:
           args:
             - daemon
             - --config
-            - /etc/my_app/dream.toml
-            - --shutdown-time
-            - "30000"
+            - /etc/my_app/dreamvm.toml
           ports:
             - name: application
               containerPort: 4000
@@ -242,11 +277,11 @@ spec:
 Pin the `image:` tag to the release being deployed rather than `latest`, so a
 pod pull is reproducible and a rollback targets a known build.
 
-Readiness is published after boot. On a distributed node, DREAM now waits until
-the distribution listener, `sync_nodes` barrier, and deferred distributed
+Readiness is published after boot. On a distributed node, DREAM waits until the
+distribution listener, `sync_nodes` barrier, and deferred distributed
 applications are ready as well. Readiness does not perform
 application-specific traffic draining or migrate in-flight work before a pod
-is replaced. Add that behavior at the application or routing layer.
+is replaced; add that behavior at the application or routing layer.
 
 On the distributed compatibility-launcher path, command-line `-s`, `-run`, and
 `-eval` functions are spawned just before readiness and begin executing in the
@@ -258,13 +293,13 @@ start_apps`, where DREAM can wait for the application to reach `running`.
 
 A BEAM node name is a process identity, not a replica-set identity. Two live
 pods must never use the same name. A practical DREAM-only container cluster
-currently needs:
+needs:
 
 - a StatefulSet and headless Service that give every pod a stable, unique,
   reachable hostname;
-- a unique `DREAM_NODE=name@host` for every pod;
-- the same cookie supplied from a Kubernetes Secret through `DREAM_COOKIE`;
-- `DREAM_COOKIE_MODE=fail_if_missing`;
+- a unique `DREAMVM_NODE=name@host` for every pod;
+- the same cookie supplied from a Kubernetes Secret through `DREAMVM_COOKIE`;
+- `DREAMVM_COOKIE_MODE=fail_if_missing`;
 - one fixed `ERL_DIST_PORT` on every pod, which makes DREAM dial the peer's
   hostname at that port and bypass EPMD; and
 - a `[node] seed_nodes` list or another discovery layer that supplies the
@@ -274,11 +309,11 @@ If peer discovery is part of boot, set `publishNotReadyAddresses: true` on the
 headless Service so pod DNS does not depend on `/readyz` becoming healthy first.
 Without it, readiness and `sync_nodes` can wait on each other.
 
-Do not treat one embedded EPMD per pod as cluster discovery. DREAM currently
-uses one configured EPMD address for all outbound peer lookups, and `[node]
-epmd` accepts a numeric socket address rather than a Service DNS name. A shared
+Do not treat one embedded EPMD per pod as cluster discovery. DREAM uses one
+configured EPMD address for all outbound peer lookups, and `[node] epmd`
+accepts a numeric socket address rather than a Service DNS name. A shared
 external EPMD or custom `epmd_module` can be used when OTP-compatible EPMD
-discovery is required, but the fixed-port bypass is the simpler DREAM-only
+discovery is required, while the fixed-port bypass is the simpler DREAM-only
 container shape today.
 
 Physical BEAM pids disappear with the old pod. DREAM does not yet provide
@@ -290,10 +325,10 @@ deployment.
 Check configuration first, then keep the original stderr and crashdump:
 
 ```console
-/opt/my_app/bin/my_app daemon --config /etc/my_app/dream.toml --check
+$ /opt/my_app/bin/my_app daemon --config /etc/my_app/dreamvm.toml --check
 ```
 
 For a running node, use the [diagnostic runbook](diagnostics.md) and
-[operator observability guide](observability.md). They map boot,
+[operator observability reference](observability.md). They map boot,
 distribution, mailbox, and memory symptoms to the relevant commands and trace
 controls.

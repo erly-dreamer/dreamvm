@@ -1,68 +1,76 @@
 # Checking native Rust code
 
-`dreamvm lint` looks for Rust patterns that are legal to compile but unsafe or
-surprising inside a DREAM process. It complements rustc and Clippy; it does not
-check general Rust style.
+`dreamvm check --lint` looks for Rust patterns that are legal to compile but
+unsafe or surprising inside a DREAM process. It complements `rustc` and Clippy;
+it does not check general Rust style.
 
-Run it from a native crate or pass one or more files and directories:
+Run it from a project root (with `dreamvm.toml`) or pass one or more files and
+directories directly (no manifest or Cargo build required):
 
 ```console
-dreamvm lint
-dreamvm lint native/my_app/src
+$ dreamvm check --lint
+$ dreamvm check --lint native/my_app/src
 ```
 
 Findings are warnings by default. Use `--deny-lints` in CI when a finding
 should fail the job:
 
 ```console
-dreamvm lint --deny-lints native/my_app/src
+$ dreamvm check --lint --deny-lints native/my_app/src
 ```
 
-`dreamvm build` runs the same warning-level checks over native crates named in
-`dream.toml`. The DREAM workspace also runs the linter over its native
-examples and external SDK fixture in `just gate`.
+Running bare `dreamvm check` in a project validates `dreamvm.toml`, runs these
+native Rust lints plus `cargo check`, and verifies BEAM specs together.
+`dreamvm build` also runs warning-level lint checks over native crates named in
+`dreamvm.toml`. The DREAM workspace runs the linter over its native examples
+and external SDK fixture in `just gate`.
 
 ## Understand a finding
 
 Every finding has a stable ID and an explanation page:
 
 ```console
-dreamvm lint --explain DVM-L020
-dreamvm lint --list
+$ dreamvm check --explain DVM-L020
+$ dreamvm check --explain-lint DVM-L020
+$ dreamvm check --list-lints
 ```
 
 The explanation describes why the pattern is risky and shows the preferred
 alternative. For example, a blocking host call from async process code should
 use its async form; blocking library work belongs on a thread process or the
-offload pool.
+offload pool. Passing an unknown lint ID exits with status `2`.
 
-## Suppress a deliberate use
+## Handling intentional exceptions
 
-The scanner recognizes item-level `allow` attributes:
+Follow the preferred pattern shown by `--explain` whenever possible so the code
+compiles cleanly on stable Rust without suppressions:
 
 ```rust
-#[allow(dreamvm::l010)]
 impl Drop for Guard {
     fn drop(&mut self) {
-        // The invariant and failure behavior should be clear here.
+        if let Err(err) = self.flush() {
+            tracing::warn!(%err, "failed to flush guard on drop");
+        }
     }
 }
 ```
 
-Use the lowercase numeric token shown by `--explain`. A suppression applies to
-the annotated item and its contents. `#[allow(dreamvm::all)]` is available, but
-a narrow suppression is easier to review.
-
-The attribute is understood by DREAM's source scanner. Stable rustc may also
-report the tool lint as unknown unless the crate configures that namespace;
-that compiler warning is separate from the DREAM lint result.
+The source scanner currently recognizes item-level `#[allow(dreamvm::lNNN)]`
+and `#[allow(dreamvm::all)]` attributes (using the lowercase token shown by
+`--explain`), and does not yet recognize comment or `#[cfg_attr(...)]`
+suppressions. Because stable `rustc` rejects unregistered tool namespaces with
+`E0710` (`unknown tool name 'dreamvm'`), bare `#[allow(dreamvm::...)]`
+attributes only compile on nightly Rust with `#![feature(register_tool)]` and
+`#![register_tool(dreamvm)]`. On stable Rust toolchains, refactor the flagged
+code or leave findings advisory (omit `--deny-lints`) rather than inserting
+`#[allow(dreamvm::...)]`.
 
 ## Checks available today
 
-The built-in scanner works from Rust syntax, without compiling the crate. It
+The built-in scanner works from Rust syntax without compiling the crate. It
 emits the checks marked `built in` below. Checks marked `catalog only` need type
 or call-graph information to avoid noisy results; their IDs and explanation
-pages are reserved, but `dreamvm lint` does not emit them yet.
+pages are reserved, but `dreamvm check --lint` does not emit them yet.
 
 | ID | Check | Availability | What it catches |
 | --- | --- | --- | --- |
@@ -95,6 +103,7 @@ They do not resolve method types or follow calls into another function. A
 blocking helper called indirectly from a fiber may therefore require ordinary
 code review even when the linter is quiet.
 
-When a misuse can be prevented by an API type or macro error, DREAM should do
-that instead of adding a lint. A compiler-integrated lint pack only earns its
-place when concrete missed cases or false positives require type information.
+When a misuse can be prevented by an API type or macro error, DREAM uses the
+type system or macro check instead of adding a lint. A compiler-integrated lint
+pack only earns its place when concrete missed cases or false positives require
+type information.
