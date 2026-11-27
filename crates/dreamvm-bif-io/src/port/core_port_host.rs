@@ -3072,7 +3072,6 @@ fn run_os_port_reader_loop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// A message a spawned port sends its connected process.
 enum Inbound {
     /// A binary-mode `{Port, {data, Binary}}` in the port's packet format.

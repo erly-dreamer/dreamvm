@@ -158,7 +158,7 @@ impl Default for PortConfig {
 }
 
 /// Synchronous nonblocking write outcome from a port driver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SyncWriteOutcome {
     /// The entire input was accepted and the command can retire.
     Completed,
@@ -168,6 +168,31 @@ pub enum SyncWriteOutcome {
     },
     WouldBlock,
     Closed(u32),
+    /// The driver ended its port while taking the command (`driver_exit` from
+    /// its output callback). The table retires the port before it releases
+    /// the slot and then sends the driver's last messages, so the command's
+    /// caller, and anyone those messages wake, finds the port gone, as OTP's
+    /// port is `EXITING` before `port_command/2` returns.
+    Exited(DriverExit),
+}
+
+/// How a driver ends its port from a command: see [`SyncWriteOutcome::Exited`]
+/// and [`PortTable::exit_port_after`].
+pub struct DriverExit {
+    pub reason: DetachedTerm,
+    /// `driver_exit` unlinks the connected process first; `driver_failure` does not.
+    pub unlink_owner: bool,
+    /// Delivers the messages the driver sent before ending the port.
+    pub last: Box<dyn FnOnce(&LastWords<'_>) + Send>,
+}
+
+impl core::fmt::Debug for DriverExit {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DriverExit")
+            .field("reason", &self.reason)
+            .field("unlink_owner", &self.unlink_owner)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Result of [`PortTable::port_command`].
@@ -1639,6 +1664,25 @@ impl LastWords<'_> {
     }
 }
 
+/// A port [`PortTable::retire_locked`] took out of service.
+struct Retired {
+    generation: u16,
+    local_id: u32,
+    next_gen: u16,
+    links: Vec<u64>,
+    monitors: Vec<PortMonitor>,
+    waiters: Vec<u64>,
+    driver: Option<Arc<PortDriverKind>>,
+    ticket: Option<u64>,
+    owner: RawWord,
+    sched_home: u16,
+    tracers: Vec<PortTracer>,
+    closing: bool,
+    /// `Some(was_linked)` when the owner was unlinked.
+    unlinked: Option<bool>,
+    format: PortPacketFormat,
+}
+
 struct ClosingRetirement {
     driver: Option<Arc<PortDriverKind>>,
     next_gen: u16,
@@ -2354,7 +2398,8 @@ impl PortTable {
     }
 
     /// Retires `port`, runs `last` (see [`Self::exit_port_after`]), then delivers
-    /// the exit to the unlinked owner, links, monitors and busy waiters.
+    /// the unlink to an unlinked owner and the exit to links, monitors and busy
+    /// waiters.
     fn terminate(
         &self,
         port: RawWord,
@@ -2370,86 +2415,109 @@ impl PortTable {
         let Some(slot) = self.slot_arc(local_id) else {
             return Err(PortError::BadArg);
         };
+        let retired = {
+            let mut inner = lock_mutex(&slot.inner);
+            if !inner.alive || inner.generation != generation {
+                return Err(PortError::BadArg);
+            }
+            Self::retire_locked(&slot, &mut inner, flush, unlink_owner)
+        };
+        self.publish_retired(port, &slot, retired, reason, host, last);
+        Ok(())
+    }
 
-        let (
+    /// Takes a live port out of service under its slot lock: lookups fail from
+    /// here on. [`Self::publish_retired`] delivers the effects after the lock.
+    fn retire_locked(
+        slot: &PortSlot,
+        inner: &mut PortSlotInner,
+        flush: bool,
+        unlink_owner: bool,
+    ) -> Retired {
+        inner.alive = false;
+        let owner = inner.connected_owner;
+        let unlink = unlink_owner && RawWord(owner).as_pid().is_some();
+        let owner_was_linked = unlink && inner.links.contains(&owner);
+        if unlink {
+            inner.links.retain(|&p| p != owner);
+        }
+        let closing = flush && inner.driver.as_ref().is_some_and(|d| d.flush());
+        inner.closing = closing;
+        inner.close_start_in_progress = closing;
+        inner.finish_close_pending = false;
+        inner.pending_close_ack = None;
+        inner.pending_close_trace = None;
+        let generation = inner.generation;
+        let next_gen = if closing {
+            generation
+        } else {
+            bump_gen(generation)
+        };
+        inner.generation = next_gen;
+        inner.busy = false;
+        if !closing {
+            inner.pending_output_bytes = 0;
+            inner.pending_queue.clear();
+        }
+        inner.inbound_queue.clear();
+        inner.inbound_bytes = 0;
+        let retired = Retired {
+            generation,
+            local_id: inner.local_id,
+            next_gen,
+            links: core::mem::take(&mut inner.links),
+            monitors: core::mem::take(&mut inner.monitors),
+            waiters: inner.busy_waiters.drain(..).collect(),
+            driver: if closing { None } else { inner.driver.take() },
+            ticket: inner.active_write_ticket.take(),
+            owner: RawWord(owner),
+            sched_home: inner.sched_home,
+            tracers: core::mem::take(&mut inner.tracers),
+            closing,
+            unlinked: unlink.then_some(owner_was_linked),
+            format: inner.packet_format,
+        };
+        slot.sync_probe(inner);
+        retired
+    }
+
+    /// Delivers what retiring a port leaves to do, with no lock held: `last`,
+    /// the owner's unlink, the driver's close, the `closed` trace, `'EXIT'` to
+    /// links and `'DOWN'` to monitors, then the busy waiters.
+    fn publish_retired(
+        &self,
+        port: RawWord,
+        slot: &PortSlot,
+        retired: Retired,
+        reason: &DetachedTerm,
+        host: &dyn IoTrapHost,
+        last: impl FnOnce(&LastWords<'_>),
+    ) {
+        let Retired {
+            generation,
+            local_id,
             next_gen,
             links,
             monitors,
             waiters,
             driver,
             ticket,
-            owner_pid,
+            owner,
             sched_home,
             tracers,
             closing,
             unlinked,
             format,
-        ) = {
-            let mut inner = lock_mutex(&slot.inner);
-            let sched_home = inner.sched_home;
-            if !inner.alive || inner.generation != generation {
-                return Err(PortError::BadArg);
-            }
-            inner.alive = false;
-            let owner = inner.connected_owner;
-            let format = inner.packet_format;
-            let unlink = unlink_owner && RawWord(owner).as_pid().is_some();
-            let owner_was_linked = unlink && inner.links.contains(&owner);
-            if unlink {
-                inner.links.retain(|&p| p != owner);
-            }
-            let closing = flush && inner.driver.as_ref().is_some_and(|d| d.flush());
-            inner.closing = closing;
-            inner.close_start_in_progress = closing;
-            inner.finish_close_pending = false;
-            inner.pending_close_ack = None;
-            inner.pending_close_trace = None;
-            let tracers = core::mem::take(&mut inner.tracers);
-            let next_gen = if closing {
-                inner.generation
-            } else {
-                bump_gen(inner.generation)
-            };
-            inner.generation = next_gen;
-            inner.busy = false;
-            if !closing {
-                inner.pending_output_bytes = 0;
-                inner.pending_queue.clear();
-            }
-            inner.inbound_queue.clear();
-            inner.inbound_bytes = 0;
-            let links = core::mem::take(&mut inner.links);
-            let monitors = core::mem::take(&mut inner.monitors);
-            let waiters: Vec<u64> = inner.busy_waiters.drain(..).collect();
-            let driver = if closing { None } else { inner.driver.take() };
-            let ticket = inner.active_write_ticket.take();
-            let owner_pid = RawWord(inner.connected_owner);
-            slot.sync_probe(&inner);
-            (
-                next_gen,
-                links,
-                monitors,
-                waiters,
-                driver,
-                ticket,
-                owner_pid,
-                sched_home,
-                tracers,
-                closing,
-                unlink.then_some(owner_was_linked),
-                format,
-            )
-        };
-
+        } = retired;
         last(&LastWords {
             port,
-            owner: owner_pid,
+            owner,
             format,
             tracers: &tracers,
             host,
         });
         if let Some(was_linked) = unlinked {
-            host.deliver_port_unlink(owner_pid, port);
+            host.deliver_port_unlink(owner, port);
             // `port_unlink`: only a removed link is reported.
             if was_linked {
                 trace(
@@ -2458,7 +2526,7 @@ impl PortTable {
                     &tracers,
                     port_trace::flags::PORTS,
                     port_trace::ATOM_GETTING_UNLINKED,
-                    || vec![port_trace::word(owner_pid)],
+                    || vec![port_trace::word(owner)],
                 );
             }
         }
@@ -2471,8 +2539,8 @@ impl PortTable {
             drv.close();
         }
         if let Some(tid) = ticket {
-            let owner_home = owner_pid.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
-            host.complete_io_trap(tid, port, owner_pid, owner_home);
+            let owner_home = owner.as_pid().map(|(h, _, _)| h).unwrap_or(sched_home);
+            host.complete_io_trap(tid, port, owner, owner_home);
         }
         trace(
             host,
@@ -2492,9 +2560,8 @@ impl PortTable {
             host.resume_busy_waiter(RawWord(waiter_raw), port);
         }
         if closing {
-            self.complete_close_start(port, generation, local_id, &slot, host);
+            self.complete_close_start(port, generation, local_id, slot, host);
         }
-        Ok(())
     }
 
     /// Closes `port` via OTP message-signal protocol (`Port ! {Owner, close}`), delivering
@@ -2713,6 +2780,7 @@ impl PortTable {
         };
 
         let mut close_reason: Option<u32> = None;
+        let mut exited: Option<(Retired, DriverExit)> = None;
         let mut staged_trap: Option<IoTrapTicket> = None;
         let mut send_sync_inet_reply = false;
         let mut inner = lock_mutex(&slot.inner);
@@ -2798,6 +2866,7 @@ impl PortTable {
                     &mut staged_trap,
                     &mut send_sync_inet_reply,
                     &mut close_reason,
+                    &mut exited,
                 )
             } else {
                 // Append behind queued work, including when `FORCE` bypassed a busy port.
@@ -2843,6 +2912,9 @@ impl PortTable {
             host.register_io_trap(ticket);
         }
         drop(inner);
+        if let Some((retired, exit)) = exited {
+            self.publish_retired(port, &slot, retired, &exit.reason, host, exit.last);
+        }
         if let Some(reason) = close_reason {
             let _ = self.close_port(port, reason, host);
         }
@@ -2865,6 +2937,7 @@ impl PortTable {
         staged_trap: &mut Option<IoTrapTicket>,
         send_sync_inet_reply: &mut bool,
         close_reason: &mut Option<u32>,
+        exited: &mut Option<(Retired, DriverExit)>,
     ) -> Result<PortCmdResult, PortError> {
         let (write_res, busy) = match inner.driver.as_ref() {
             Some(drv) => (
@@ -2951,6 +3024,12 @@ impl PortTable {
                 *close_reason = Some(if r == 0 { self.atom_closed } else { r });
                 Ok(PortCmdResult::SyncOk)
             }
+            SyncWriteOutcome::Exited(exit) => {
+                inner.output_msgs = inner.output_msgs.saturating_add(1);
+                let retired = Self::retire_locked(slot, inner, false, exit.unlink_owner);
+                *exited = Some((retired, exit));
+                Ok(PortCmdResult::SyncOk)
+            }
         }
     }
 
@@ -2973,6 +3052,9 @@ impl PortTable {
         let mut resumed_waiters: Vec<RawWord> = Vec::new();
         let mut completed_ticket: Option<(u64, RawWord, u16)> = None;
         let mut close_reason: Option<u32> = None;
+        let mut exit: Option<DriverExit> = None;
+        let mut exited: Option<(Retired, DriverExit)> = None;
+        let mut closing_words: Option<(RawWord, PortPacketFormat, Vec<PortTracer>)> = None;
         let was_closing;
 
         {
@@ -3029,6 +3111,10 @@ impl PortTable {
                         close_reason = Some(if r == 0 { self.atom_closed } else { r });
                         break;
                     }
+                    SyncWriteOutcome::Exited(e) => {
+                        exit = Some(e);
+                        break;
+                    }
                 }
             }
 
@@ -3050,6 +3136,19 @@ impl PortTable {
                 completed_ticket = Some((tid, owner_pid, owner_home));
             }
             slot.sync_probe(&inner);
+            // A live port exits now. One flushing its close is already out of
+            // service: it delivers the driver's messages and finishes closing.
+            if was_closing && exit.is_some() {
+                closing_words = Some((
+                    RawWord(inner.connected_owner),
+                    inner.packet_format,
+                    inner.tracers.clone(),
+                ));
+                close_reason = Some(self.atom_closed);
+            } else if let Some(e) = exit.take() {
+                let retired = Self::retire_locked(&slot, &mut inner, false, e.unlink_owner);
+                exited = Some((retired, e));
+            }
         }
 
         // Staged replies and waiters are released before any driver-requested close.
@@ -3061,6 +3160,19 @@ impl PortTable {
         }
         if let Some((tid, owner_pid, owner_home)) = completed_ticket {
             host.complete_io_trap(tid, port, owner_pid, owner_home);
+        }
+        if let Some((retired, e)) = exited {
+            self.publish_retired(port, &slot, retired, &e.reason, host, e.last);
+            return Err(PortError::Closed);
+        }
+        if let (Some(e), Some((owner, format, tracers))) = (exit, closing_words) {
+            (e.last)(&LastWords {
+                port,
+                owner,
+                format,
+                tracers: &tracers,
+                host,
+            });
         }
         if let Some(reason) = close_reason {
             if was_closing {

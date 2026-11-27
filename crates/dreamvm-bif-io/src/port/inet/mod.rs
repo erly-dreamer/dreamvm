@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::net::{in_network_namespace, inet_drv_ctl, peer_name, socket_name};
 use dreamvm_core_actor::io_port_driver::{
-    DirectoryIoTrapHost, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
+    DirectoryIoTrapHost, DriverExit, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
     SyncWriteOutcome,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
@@ -353,7 +353,7 @@ impl InetHost {
             .flatten()
             .filter_map(|key| self.reactor.port(key))
         {
-            port.with(RawWord::NIL, None, |desc, _| {
+            port.with(RawWord::NIL, |desc, _| {
                 desc.port_rev = desc.port_rev.wrapping_add(1);
                 desc.process_exit(pid);
             });
@@ -605,12 +605,8 @@ struct Desc {
     remote: Option<Addr>,
     /// UDP: the port timer a receive arms (`driver_set_timer`).
     timer: Option<Instant>,
-    /// Work a port command could not do while the port table held the port:
-    /// closing the port, or leaving the busy state.
-    deferred_exit: Option<Exit>,
-    /// The messages a held command sent before the exit it raised. They go out
-    /// once the port is retired, so nobody they wake finds the port still open.
-    deferred_sends: Vec<(Option<RawWord>, DetachedTerm)>,
+    /// A port command left the busy state while the port table held the port;
+    /// the reactor tells the table.
     deferred_unbusy: bool,
 }
 
@@ -662,8 +658,6 @@ impl Desc {
             sendfile: None,
             remote: None,
             timer: None,
-            deferred_exit: None,
-            deferred_sends: Vec::new(),
             deferred_unbusy: false,
         }
     }
@@ -1203,7 +1197,7 @@ impl Desc {
     }
 
     fn has_deferred(&self) -> bool {
-        self.deferred_exit.is_some() || self.deferred_unbusy
+        self.deferred_unbusy
     }
 
     /// Appends what the reactor should wait for into `out` and returns
@@ -1618,20 +1612,56 @@ impl InetPort {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Runs `f` on the descriptor, then applies its deferred work. `in_table` is set
-    /// while the port table holds this port's slot (`port_command`), where closing
-    /// the port or leaving the busy state must wait for the reactor. `tracers` is
-    /// the slot's session snapshot taken under that hold, so reply sends trace
-    /// without re-entering the held port.
-    fn with<R>(
-        &self,
+    /// Runs `f` on the descriptor, then applies the work it collected.
+    fn with<R>(&self, caller: RawWord, f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R) -> R {
+        let (result, cx) = self.run(caller, None, f);
+        self.apply(cx);
+        result
+    }
+
+    /// [`Self::with`] for a command the port table runs while it holds this
+    /// port's slot (`port_command`). Sends trace from the slot's session snapshot
+    /// `tracers`, leaving the busy state waits for the reactor, and an exit goes
+    /// back to the table with the command's sends, which retires the port before
+    /// it releases the slot ([`SyncWriteOutcome::Exited`]).
+    fn with_held(
+        self: &Arc<Self>,
         caller: RawWord,
-        tracers: Option<&[PortTracer]>,
+        tracers: &[PortTracer],
+        f: impl FnOnce(&mut Desc, &mut Ctx<'_>),
+    ) -> SyncWriteOutcome {
+        let ((), mut cx) = self.run(caller, Some(tracers), f);
+        let unbusy = core::mem::take(&mut cx.unbusy);
+        let outcome = match cx.exit.take() {
+            Some(exit) => {
+                let port = Arc::clone(self);
+                let sends = core::mem::take(&mut cx.sends);
+                SyncWriteOutcome::Exited(DriverExit {
+                    reason: term::detach(&exit.reason),
+                    unlink_owner: exit.unlink_owner,
+                    last: Box::new(move |words| {
+                        port.send_all(sends, Some(words.tracers()), words.owner());
+                    }),
+                })
+            }
+            None => SyncWriteOutcome::Completed,
+        };
+        if unbusy && matches!(outcome, SyncWriteOutcome::Completed) {
+            self.lock().deferred_unbusy = true;
+        }
+        self.apply(cx);
+        // Queued output, a send timeout or the busy state changes what the
+        // reactor waits for.
+        self.host.reactor.wake();
+        outcome
+    }
+
+    fn run<'a, R>(
+        &'a self,
+        caller: RawWord,
+        tracers: Option<&'a [PortTracer]>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R,
-    ) -> R {
-        // A command the port table runs under its hold carries the sessions;
-        // everything else may re-enter the table to read them.
-        let in_table = tracers.is_some();
+    ) -> (R, Ctx<'a>) {
         let mut cx = Ctx {
             host: &self.host,
             port: self.port(),
@@ -1643,75 +1673,54 @@ impl InetPort {
             unbusy: false,
             finish_close: false,
         };
-        let (result, deferred) = {
-            let mut desc = self.lock();
-            let result = f(&mut desc, &mut cx);
-            if desc.flushing && desc.output_len == 0 {
-                desc.flushing = false;
-                cx.finish_close = true;
-            }
-            if in_table {
-                if let Some(exit) = cx.exit.take() {
-                    desc.deferred_exit = Some(exit);
-                }
-                if desc.deferred_exit.is_some() {
-                    desc.deferred_sends.append(&mut cx.sends);
-                }
-                desc.deferred_unbusy |= core::mem::take(&mut cx.unbusy);
-            } else {
-                let deferred_exit = desc.deferred_exit.take();
-                cx.exit = cx.exit.take().or(deferred_exit);
-                if !desc.deferred_sends.is_empty() {
-                    let mut sends = core::mem::take(&mut desc.deferred_sends);
-                    sends.append(&mut cx.sends);
-                    cx.sends = sends;
-                }
-                cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
-            }
-            (
-                result,
-                in_table && (desc.deferred_exit.is_some() || desc.deferred_unbusy),
-            )
-        };
-        self.apply(cx);
-        if deferred {
-            self.host.reactor.wake();
+        let mut desc = self.lock();
+        let result = f(&mut desc, &mut cx);
+        if desc.flushing && desc.output_len == 0 {
+            desc.flushing = false;
+            cx.finish_close = true;
         }
-        result
+        if tracers.is_none() {
+            cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
+        }
+        (result, cx)
+    }
+
+    /// Sends `sends` as this port, traced from `tracers` when given (the port
+    /// table holds the port, or the port has ended) and through the table
+    /// otherwise. `None` addresses `owner`.
+    fn send_all(
+        &self,
+        sends: Vec<(Option<RawWord>, DetachedTerm)>,
+        tracers: Option<&[PortTracer]>,
+        owner: RawWord,
+    ) {
+        let host = &self.host;
+        let port = self.port();
+        for (to, msg) in sends {
+            let to = to.unwrap_or(owner);
+            match tracers {
+                Some(tracers) => {
+                    host.table
+                        .trace_send_snapshot(port, to, tracers, host.trap.as_ref(), || msg.clone())
+                }
+                None => host
+                    .table
+                    .trace_send(port, to, || msg.clone(), host.trap.as_ref()),
+            }
+            let _ = host.trap.dir.send_signal(
+                to,
+                SignalEnvelope::Message {
+                    from: port,
+                    payload: msg,
+                },
+            );
+        }
     }
 
     fn apply(&self, cx: Ctx<'_>) {
         let host = &self.host;
         let port = cx.port;
         let owner = RawWord(host.table.lookup_probe(port).connected_owner);
-        // `tracers` is a snapshot when the port table holds the port (a command
-        // ran under it) or the exit below has retired it; tracing then must not
-        // re-enter the slot.
-        let send_all = |sends: Vec<(Option<RawWord>, DetachedTerm)>,
-                        tracers: Option<&[PortTracer]>| {
-            for (to, msg) in sends {
-                let to = to.unwrap_or(owner);
-                match tracers {
-                    Some(tracers) => host.table.trace_send_snapshot(
-                        port,
-                        to,
-                        tracers,
-                        host.trap.as_ref(),
-                        || msg.clone(),
-                    ),
-                    None => host
-                        .table
-                        .trace_send(port, to, || msg.clone(), host.trap.as_ref()),
-                }
-                let _ = host.trap.dir.send_signal(
-                    to,
-                    SignalEnvelope::Message {
-                        from: port,
-                        payload: msg,
-                    },
-                );
-            }
-        };
         match cx.exit {
             // `driver_exit` follows the driver's last messages, but OTP's port is
             // already `EXITING` when a process acts on one: a send after the
@@ -1725,16 +1734,19 @@ impl InetPort {
                     &reason,
                     exit.unlink_owner,
                     host.trap.as_ref(),
-                    |words| send_all(sends.take().unwrap_or_default(), Some(words.tracers())),
+                    |words| {
+                        let sends = sends.take().unwrap_or_default();
+                        self.send_all(sends, Some(words.tracers()), words.owner());
+                    },
                 );
                 // A port no longer live (flushing a close, or closed meanwhile)
                 // still delivers what its driver sent, as before.
                 if let Some(sends) = sends {
-                    send_all(sends, None);
+                    self.send_all(sends, None, owner);
                 }
             }
             None => {
-                send_all(cx.sends, cx.tracers);
+                self.send_all(cx.sends, cx.tracers, owner);
                 if cx.unbusy {
                     host.table.set_port_busy(port, false, host.trap.as_ref());
                 }
@@ -1765,7 +1777,7 @@ impl InetPort {
         if scheduled {
             table.trace_scheduled(port, true, trap);
         }
-        let changed = self.with(RawWord::NIL, None, |desc, cx| {
+        let changed = self.with(RawWord::NIL, |desc, cx| {
             let before = (
                 desc.selections_rev,
                 desc.mute_rev,
@@ -1773,10 +1785,7 @@ impl InetPort {
                 desc.poll_deadline(Some(now)),
                 desc.has_deferred(),
             );
-            // A port waiting to exit hears nothing more; `with` ends it.
-            if desc.deferred_exit.is_none() {
-                desc.on_event(cx, fired, now);
-            }
+            desc.on_event(cx, fired, now);
             let after = (
                 desc.selections_rev,
                 desc.mute_rev,
@@ -1808,22 +1817,13 @@ impl PortDriver for InetDriver {
         data: &[u8],
         tracers: &[PortTracer],
     ) -> SyncWriteOutcome {
-        self.0.with(caller, Some(tracers), |desc, cx| {
-            // OTP's port is already gone once a command raised its exit. A
-            // command reaching it meanwhile goes unanswered, and its caller hears
-            // the port's `'DOWN'` (`{error, closed}` from `prim_inet:send/4`).
-            if desc.deferred_exit.is_some() {
-                return;
-            }
+        self.0.with_held(caller, tracers, |desc, cx| {
             desc.port_rev = desc.port_rev.wrapping_add(1);
             match desc.proto {
                 InetProto::Tcp => desc.tcp_command(cx, data),
                 InetProto::Udp => desc.udp_command(cx, data),
             }
-        });
-        // Queued output or a send timeout changes what the reactor waits for.
-        self.0.host.reactor.wake();
-        SyncWriteOutcome::Completed
+        })
     }
 
     fn output_busy(&self) -> bool {
@@ -1873,12 +1873,7 @@ impl PortDriver for InetDriver {
         } else {
             None
         };
-        let reply = self.0.with(caller, None, |desc, cx| {
-            // A port a held command is ending is gone to OTP's `port_control/3`;
-            // `with` ends it now.
-            if desc.deferred_exit.is_some() {
-                return Err(dreamvm_core_word::ATOM_BADARG);
-            }
+        let reply = self.0.with(caller, |desc, cx| {
             desc.port_rev = desc.port_rev.wrapping_add(1);
             match desc.proto {
                 InetProto::Tcp => desc.tcp_ctl_with_sendfile(cx, cmd, data, pre_resolved_sendfile),
@@ -1895,13 +1890,10 @@ impl PortDriver for InetDriver {
 
     fn close(&self) {
         let port = self.0.port();
-        let taken_sockets = self.0.with(RawWord::NIL, None, |desc, cx| {
+        let taken_sockets = self.0.with(RawWord::NIL, |desc, cx| {
             let taken = desc.stop(cx);
             // The port is gone: retire any deferred effects so `with` does not
-            // reload and apply them against the closed port. Messages a held
-            // command sent before its exit still go out, ahead of the port's
-            // `'EXIT'` and `'DOWN'`.
-            desc.deferred_exit = None;
+            // reload and apply them against the closed port.
             desc.deferred_unbusy = false;
             desc.flushing = false;
             cx.exit = None;
@@ -2314,7 +2306,7 @@ mod tests {
         connected_desc.opts.exit_on_close = true;
         *inet_port.lock() = connected_desc;
 
-        inet_port.with(owner, None, |desc, cx| {
+        inet_port.with(owner, |desc, cx| {
             desc.tcp_command(cx, &testing::command(b"1234"));
             desc.tcp_command(cx, &testing::command(b"567890"));
         });
@@ -2367,65 +2359,27 @@ mod tests {
     }
 
     /// A command that ends its active port (`tcp_send_error` with
-    /// `exit_on_close`) runs while the port table holds the port. Its reply and
-    /// `{tcp_closed, S}` wait until the reactor has retired the port, and
-    /// nothing else reaches the port in between.
+    /// `exit_on_close`) runs while the port table holds the port. The port is
+    /// retired before `port_command` returns, then its owner hears
+    /// `{tcp_closed, S}`, the reply and the unlink; nothing reaches it after.
     #[test]
-    fn a_command_that_exits_its_port_replies_only_after_the_port_is_gone() {
+    fn a_command_that_exits_its_port_retires_it_before_port_command_returns() {
         let harness = Harness::new();
-        let (_, owner, slot_idx) = harness.host.trap.dir.reserve_pid_on(0);
-        let port = harness
-            .host
-            .open(InetProto::Tcp, 0, owner, true, PortConfig::default())
-            .expect("open tcp port");
-        let inet_port = harness
-            .host
-            .reactor
-            .port(port.0)
-            .expect("registered in reactor");
-        let (mut connected_desc, _peer) = connected();
-        connected_desc.ignored = true;
-        connected_desc.opts.active = opts::ActiveMode::True;
-        connected_desc.opts.exit_on_close = true;
-        // `shutdown(S, write)` behind queued output: the next send fails at once.
-        connected_desc.close.pending_shutdown = Some(rustix::net::Shutdown::Write);
-        *inet_port.lock() = connected_desc;
-        let driver = InetDriver(Arc::clone(&inet_port));
-        let slot = harness.host.trap.dir.shards[0]
-            .slot_arc(slot_idx)
-            .expect("owner slot");
-        let drain = || {
-            let mut drained = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
-            slot.drain_into(&mut drained);
-            drained
-                .into_iter()
-                .map(|sig| match sig {
-                    SignalEnvelope::Message { payload, .. } => harness.render(&payload),
-                    SignalEnvelope::Unlink { .. } => "unlink".into(),
-                    SignalEnvelope::Exit { .. } => "exit".into(),
-                    _ => "other".into(),
-                })
-                .collect::<Vec<String>>()
-        };
-        drain();
+        let (desc, _peer) = failing_send_desc();
+        let (port, _inet_port, owner, slot) = held_port(&harness, InetProto::Tcp, desc);
+        let trap = harness.host.trap.as_ref();
 
-        let _ = driver.command_from(owner, &testing::command(b"x"), &[]);
-        assert!(drain().is_empty(), "no message before the port is retired");
-        assert!(harness.host.table.port_info(port).is_some());
-
-        // The port is exiting: a second command goes unanswered and a control
-        // finds the port gone, which ends it.
-        let _ = driver.command_from(owner, &testing::command(b"y"), &[]);
-        assert!(
-            drain().is_empty(),
-            "a command on an exiting port is not answered"
-        );
+        let sent =
+            harness
+                .host
+                .table
+                .port_command(port, owner, Some(&testing::command(b"x")), 0, 0, trap);
         assert_eq!(
-            driver.control_from(owner, CONTROL_MAGIC + req::GETSTAT, &[]),
-            Err(dreamvm_core_word::ATOM_BADARG)
+            sent,
+            Ok(dreamvm_core_actor::io_port_driver::PortCmdResult::SyncOk)
         );
         assert!(harness.host.table.port_info(port).is_none());
-        let signals = drain();
+        let signals = signals_of(&harness, &slot);
         assert_eq!(signals.len(), 3, "got {signals:?}");
         assert!(signals[0].starts_with("{tcp_closed,"), "got {signals:?}");
         assert!(
@@ -2434,43 +2388,174 @@ mod tests {
         );
         assert_eq!(signals[2], "unlink", "got {signals:?}");
 
-        // Without a control, the reactor ends it the same way.
+        // A later send finds the port gone (`prim_inet:send/4` answers
+        // `{error, einval}` past `inet_db:lookup_socket/1`).
+        let again =
+            harness
+                .host
+                .table
+                .port_command(port, owner, Some(&testing::command(b"y")), 0, 0, trap);
+        assert_eq!(again, Err(PortError::BadArg));
+    }
+
+    /// A port opened in the harness table with `desc`, kept away from the
+    /// reactor thread so a test decides when (and whether) the reactor runs.
+    fn held_port(
+        harness: &Harness,
+        proto: InetProto,
+        desc: Desc,
+    ) -> (
+        RawWord,
+        Arc<InetPort>,
+        RawWord,
+        Arc<dreamvm_core_actor::PidSlot>,
+    ) {
         let (_, owner, slot_idx) = harness.host.trap.dir.reserve_pid_on(0);
         let port = harness
             .host
-            .open(InetProto::Tcp, 0, owner, true, PortConfig::default())
-            .expect("open tcp port");
+            .open(proto, 0, owner, true, PortConfig::default())
+            .expect("open port");
         let inet_port = harness.host.reactor.port(port.0).expect("registered");
-        let (mut connected_desc, _peer) = connected();
-        connected_desc.ignored = true;
-        connected_desc.opts.active = opts::ActiveMode::True;
-        connected_desc.close.pending_shutdown = Some(rustix::net::Shutdown::Write);
-        *inet_port.lock() = connected_desc;
+        harness.host.reactor.deregister(port.0);
+        *inet_port.lock() = desc;
         let slot = harness.host.trap.dir.shards[0]
             .slot_arc(slot_idx)
             .expect("owner slot");
-        let _ =
-            InetDriver(Arc::clone(&inet_port)).command_from(owner, &testing::command(b"x"), &[]);
+        signals_of(harness, &slot);
+        (port, inet_port, owner, slot)
+    }
+
+    /// The signals in `slot`'s mailbox: messages as terms, others by kind.
+    fn signals_of(harness: &Harness, slot: &dreamvm_core_actor::PidSlot) -> Vec<String> {
         let mut drained = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
         slot.drain_into(&mut drained);
+        drained
+            .into_iter()
+            .map(|sig| match sig {
+                SignalEnvelope::Message { payload, .. } => harness.render(&payload),
+                SignalEnvelope::Unlink { .. } => "unlink".into(),
+                SignalEnvelope::Exit { .. } => "exit".into(),
+                SignalEnvelope::Down { .. } => "down".into(),
+                _ => "other".into(),
+            })
+            .collect()
+    }
+
+    /// An active, `exit_on_close` socket whose write side shut down behind
+    /// queued output: its next send fails at once (`tcp_shutdown_error`).
+    fn failing_send_desc() -> (Desc, OwnedFd) {
+        let (mut desc, peer) = connected();
+        desc.ignored = true;
+        desc.opts.active = opts::ActiveMode::True;
+        desc.opts.exit_on_close = true;
+        desc.close.pending_shutdown = Some(rustix::net::Shutdown::Write);
+        (desc, peer)
+    }
+
+    /// A command that ends its port leaves no window: a third party's
+    /// `exit(S, kill)` right after it finds the port gone, and the owner keeps
+    /// `{tcp_closed, S}` and the reply, unlinked before any exit.
+    #[test]
+    fn a_port_a_command_ended_cannot_be_killed_before_its_last_messages() {
+        let harness = Harness::new();
+        let (desc, _peer) = failing_send_desc();
+        let (port, inet_port, owner, slot) = held_port(&harness, InetProto::Tcp, desc);
+        let trap = harness.host.trap.as_ref();
+
+        let _ =
+            harness
+                .host
+                .table
+                .port_command(port, owner, Some(&testing::command(b"x")), 0, 0, trap);
+        let kill = DetachedTerm::immediate(RawWord::atom(harness.host.atom("kill")));
+        let _ = harness.host.table.close_port_now(port, &kill, trap);
+        inet_port.on_event(&[], Instant::now());
+
+        let signals = signals_of(&harness, &slot);
+        assert_eq!(signals.len(), 3, "got {signals:?}");
+        assert!(signals[0].starts_with("{tcp_closed,"), "got {signals:?}");
         assert!(
-            !drained
-                .iter()
-                .any(|sig| matches!(sig, SignalEnvelope::Message { .. })),
-            "no message before the port is retired"
+            signals[1].starts_with("{inet_reply,") && signals[1].ends_with(",{error,closed},7}"),
+            "got {signals:?}"
+        );
+        assert_eq!(signals[2], "unlink", "got {signals:?}");
+    }
+
+    /// The failed send's reply reaches its caller before the port's `'DOWN'`,
+    /// which `prim_inet:send/4` would otherwise take first, and an ended port
+    /// does not stay to flush its queue for a later close.
+    #[test]
+    fn a_command_that_ends_its_port_replies_before_the_down() {
+        let harness = Harness::new();
+        let (mut desc, _peer) = failing_send_desc();
+        desc.output.push_back(b"queued".to_vec());
+        desc.output_len = 6;
+        desc.event_mask |= SEL_WRITE;
+        let (port, inet_port, _owner, _) = held_port(&harness, InetProto::Tcp, desc);
+        let trap = harness.host.trap.as_ref();
+        let (_, caller, caller_idx) = harness.host.trap.dir.reserve_pid_on(0);
+        let caller_slot = harness.host.trap.dir.shards[0]
+            .slot_arc(caller_idx)
+            .expect("caller slot");
+        assert!(harness.host.table.monitor_port(port, caller, 42, 0, trap));
+
+        let _ = harness.host.table.port_command(
+            port,
+            caller,
+            Some(&testing::command(b"x")),
+            0,
+            0,
+            trap,
+        );
+        let normal = harness.host.atoms.normal;
+        let _ = harness.host.table.close_port(port, normal, trap);
+        inet_port.on_event(&[], Instant::now());
+
+        let signals = signals_of(&harness, &caller_slot);
+        assert_eq!(signals.len(), 2, "got {signals:?}");
+        assert!(
+            signals[0].ends_with(",{error,closed},7}"),
+            "got {signals:?}"
+        );
+        assert_eq!(signals[1], "down", "got {signals:?}");
+        assert!(harness.host.table.port_info(port).is_none());
+    }
+
+    /// A UDP command that fails its port (`driver_failure_posix`) ends it at
+    /// once: a `gen_udp:send/4` from another process, which waits for its reply
+    /// without a monitor, is refused instead of left unanswered.
+    #[test]
+    fn a_send_after_a_command_failed_a_udp_port_is_not_left_unanswered() {
+        let harness = Harness::new();
+        let (port, inet_port, owner, _) =
+            held_port(&harness, InetProto::Udp, Desc::new(InetProto::Udp));
+        let trap = harness.host.trap.as_ref();
+        let (_, sender, sender_idx) = harness.host.trap.dir.reserve_pid_on(0);
+        let sender_slot = harness.host.trap.dir.shards[0]
+            .slot_arc(sender_idx)
+            .expect("sender slot");
+
+        // No reply tag: the driver fails the port with `einval`.
+        let _ = harness
+            .host
+            .table
+            .port_command(port, owner, Some(&[0]), 0, 0, trap);
+        let sent = harness.host.table.port_command(
+            port,
+            sender,
+            Some(&testing::command(b"x")),
+            0,
+            0,
+            trap,
         );
         inet_port.on_event(&[], Instant::now());
-        assert!(harness.host.table.port_info(port).is_none());
-        let mut drained = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
-        slot.drain_into(&mut drained);
-        let messages = drained
-            .iter()
-            .filter(|sig| matches!(sig, SignalEnvelope::Message { .. }))
-            .count();
-        assert_eq!(
-            messages, 2,
-            "tcp_closed and the reply follow the retirement"
+
+        let replies = signals_of(&harness, &sender_slot);
+        assert!(
+            sent.is_err() || !replies.is_empty(),
+            "the send was accepted ({sent:?}) and never answered"
         );
+        assert!(harness.host.table.port_info(port).is_none());
     }
 
     #[test]
@@ -2535,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_exit_is_consumed_when_new_exit_supersedes_it_and_cleared_on_close() {
+    fn driver_close_drops_a_deferred_unbusy() {
         let harness = Harness::new();
         let port_arc = Arc::new(InetPort {
             proto: InetProto::Tcp,
@@ -2545,54 +2630,9 @@ mod tests {
             desc: Mutex::new(Desc::new(InetProto::Tcp)),
         });
         let _ = port_arc.port.set(testing::PORT);
-
-        // Seed a deferred exit as if a table-held command deferred it.
-        port_arc.lock().deferred_exit = Some(Exit {
-            reason: Term::Atom(harness.host.atoms.normal),
-            unlink_owner: true,
-        });
-        // A non-table call that sets its own exit must also consume the old deferred_exit.
-        port_arc.with(RawWord::NIL, None, |_desc, cx| {
-            cx.fail_port(cx.atoms().closed);
-        });
-        assert!(
-            port_arc.lock().deferred_exit.is_none(),
-            "superseded deferred_exit must be cleared"
-        );
-
-        // Driver close must clear deferred_exit and deferred_unbusy before `with` applies them,
-        // and still deliver what the held command sent before its exit.
-        let (_, waiter, slot_idx) = harness.host.trap.dir.reserve_pid_on(0);
-        {
-            let mut d = port_arc.lock();
-            d.deferred_exit = Some(Exit {
-                reason: Term::Atom(harness.host.atoms.normal),
-                unlink_owner: true,
-            });
-            d.deferred_unbusy = true;
-            d.deferred_sends.push((
-                Some(waiter),
-                term::detach(&Term::Atom(harness.host.atoms.closed)),
-            ));
-        }
+        port_arc.lock().deferred_unbusy = true;
         InetDriver(Arc::clone(&port_arc)).close();
-        let d = port_arc.lock();
-        assert!(d.deferred_exit.is_none());
-        assert!(!d.deferred_unbusy);
-        assert!(d.deferred_sends.is_empty());
-        let mut drained = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
-        harness.host.trap.dir.shards[0]
-            .slot_arc(slot_idx)
-            .expect("waiter slot")
-            .drain_into(&mut drained);
-        let delivered: Vec<String> = drained
-            .into_iter()
-            .filter_map(|sig| match sig {
-                SignalEnvelope::Message { payload, .. } => Some(harness.render(&payload)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(delivered, ["closed"]);
+        assert!(!port_arc.lock().deferred_unbusy);
     }
 
     #[cfg(target_os = "linux")]
