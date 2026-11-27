@@ -56,6 +56,8 @@ mod dream_sasl_report_supervised_diff;
 mod dream_save_pointer_signal_conversion_diff;
 mod dream_self_exit_signal_diff;
 mod dream_sensitive_flag_diff;
+#[cfg(unix)]
+mod dream_stdout_epipe_diff;
 mod dream_system_flag_surface_diff;
 mod dream_uncaught_crash_report_diff;
 mod dream_warning_map_flag_diff;

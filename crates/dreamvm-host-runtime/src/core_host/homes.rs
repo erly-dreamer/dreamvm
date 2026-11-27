@@ -8989,9 +8989,7 @@ impl CoreVm {
                 signal_traps: Arc::clone(&signal_traps),
                 tty_output: {
                     let cs = Arc::clone(&cs_arc);
-                    Arc::new(move |is_stderr, bytes: &[u8]| {
-                        let _ = cs.write_host_output(is_stderr, bytes);
-                    })
+                    Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
                 },
             });
             dir.set_subsystems(Some(
@@ -9793,7 +9791,7 @@ mod tty_tests {
         node.spawn_process_blocking(ProcessSpec::fiber(move |_fiber| {
             let bound = dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(None);
             if let Some(output) = &bound {
-                output(false, b"through the host");
+                output(false, b"through the host").expect("host writer accepts output");
             }
             let _ = tx.send(bound.is_some());
             dreamvm_bif_stdlib::prim_tty_nif::bind_thread_output(bound);

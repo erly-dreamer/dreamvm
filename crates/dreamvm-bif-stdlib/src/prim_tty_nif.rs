@@ -128,6 +128,16 @@ pub(crate) fn errno_name(errno: rustix::io::Errno) -> String {
     errno_atom(errno).map_or_else(|| format!("{errno:?}").to_ascii_lowercase(), str::to_owned)
 }
 
+/// The ERTS errno name of a host writer's `error`. A writer error that carries
+/// no OS errno is named by its kind, as `eio` when no closer name exists.
+fn io_error_name(error: &std::io::Error) -> String {
+    match rustix::io::Errno::from_io_error(error) {
+        Some(errno) => errno_name(errno),
+        None if error.kind() == std::io::ErrorKind::BrokenPipe => "epipe".to_owned(),
+        None => "eio".to_owned(),
+    }
+}
+
 /// The ERTS name of `errno`, when it is one these calls and `display_string` report.
 pub(crate) fn errno_atom(errno: rustix::io::Errno) -> Option<&'static str> {
     use rustix::io::Errno;
@@ -383,7 +393,10 @@ pub(crate) fn impl_tty_window_size_1<'call>(
 }
 
 /// Where `write_nif/2` sends a VM's terminal output: `(is_stderr, bytes)`.
-pub type TtyOutput = Arc<dyn Fn(bool, &[u8]) + Send + Sync>;
+///
+/// A write error is returned to `prim_tty` as `{error, Errno}`, as a failed
+/// `writev` is in OTP, so a closed stdout reader stops `user_drv`'s writer.
+pub type TtyOutput = Arc<dyn Fn(bool, &[u8]) -> std::io::Result<()> + Send + Sync>;
 
 thread_local! {
     static THREAD_OUTPUT: std::cell::RefCell<Option<TtyOutput>> =
@@ -423,8 +436,10 @@ pub(crate) fn impl_write_nif_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     if let Some(output) = THREAD_OUTPUT.with(|cell| cell.borrow().clone()) {
-        output(tty.out == StdStream::Err, &bytes);
-        return env.ret_atom_str("ok");
+        return match output(tty.out == StdStream::Err, &bytes) {
+            Ok(()) => env.ret_atom_str("ok"),
+            Err(error) => env.ret_error_atom(&io_error_name(&error)),
+        };
     }
     let mut rest: &[u8] = &bytes;
     while !rest.is_empty() {
@@ -917,6 +932,15 @@ mod tests {
             b"\x1b[?5h\x1b[?5l"
         );
         assert_eq!(strip_padding(b"$<"), b"$<");
+    }
+
+    #[test]
+    fn host_writer_errors_take_their_errno_names() {
+        let os = std::io::Error::from_raw_os_error(rustix::io::Errno::PIPE.raw_os_error());
+        assert_eq!(io_error_name(&os), "epipe");
+        let kind = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert_eq!(io_error_name(&kind), "epipe");
+        assert_eq!(io_error_name(&std::io::Error::other("sink")), "eio");
     }
 
     #[test]

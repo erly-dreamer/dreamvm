@@ -1337,9 +1337,7 @@ impl VmIsolate {
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(initial_atom_bytes),
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
-                Arc::new(move |is_stderr, bytes: &[u8]| {
-                    let _ = cs.write_host_output(is_stderr, bytes);
-                })
+                Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
             },
         });
         dir.set_subsystems(Some(
@@ -1485,9 +1483,7 @@ impl VmIsolate {
             charged_atom_bytes: core::sync::atomic::AtomicUsize::new(0),
             tty_output: {
                 let cs = Arc::clone(&shared_cs);
-                Arc::new(move |is_stderr, bytes: &[u8]| {
-                    let _ = cs.write_host_output(is_stderr, bytes);
-                })
+                Arc::new(move |is_stderr, bytes: &[u8]| cs.write_host_output(is_stderr, bytes))
             },
         });
         dir.set_subsystems(Some(

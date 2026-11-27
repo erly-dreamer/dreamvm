@@ -305,6 +305,16 @@ supported surface and calls out known gaps. Exit status, standard output, and
 standard error follow the language tool when they are part of its command-line
 contract.
 
+That includes a standard output whose reader has gone away, as in
+`dreamvm erl -noshell -eval '...' | head -1`. As in `erl`, the first write that
+fails with `epipe` stops the `user` I/O server: the logger reports
+`Writer crashed (epipe)` on stderr, the pending `io:format/1` raises
+`terminated`, and later writes to `user` raise `badarg`. If the failure is not
+caught, an `-eval` halts the boot with status 1 and prints
+`Runtime terminating during boot (...)`, even when standard error is closed
+too. Logger lines emitted while that halt is in progress race the halt in both
+runtimes and may not appear.
+
 The Erlang launcher accepts `-configfd FD [FD ...]` for supervisors and
 container entry points that pass application configuration through inherited
 descriptors. DREAM reads each descriptor to EOF, closes it, and keeps the
