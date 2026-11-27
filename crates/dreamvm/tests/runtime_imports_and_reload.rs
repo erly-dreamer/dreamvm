@@ -24,6 +24,16 @@ mod restricted {
 // The disabled `put_prepare` declaration collides with the prepare helper the
 // enabled `put` generates; with `put_prepare` cfg-off the module compiles, and
 // the enabled declaration stays callable.
+// An enclosing binding named like a generated macro ident stays legal
+// alongside a declaration whose ordinary parameter name is preserved.
+const __arg_0: i64 = 0;
+
+#[beam_module("erlang")]
+mod ordinary_names {
+    #[import]
+    pub(super) fn abs(x: i64) -> i64;
+}
+
 #[beam_module("erlang")]
 mod cfg_switched {
     #[import]
@@ -99,5 +109,14 @@ fn a_cfg_disabled_duplicate_leaves_the_enabled_declaration_usable() {
     let previous: OwnedTerm = cfg_switched::put_blocking(&node, atom("k"), 9, TIMEOUT)
         .expect("the enabled declaration runs through its blocking route");
     assert_eq!(previous.as_atom(), Some(atom("undefined")));
+    let _ = vm.stop_blocking();
+}
+
+#[test]
+fn an_ordinary_parameter_name_survives_a_generated_ident_binding() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node().clone();
+    let magnitude: i64 = ordinary_names::abs_blocking(&node, -3, TIMEOUT).expect("eval route");
+    assert_eq!(magnitude, 3);
     let _ = vm.stop_blocking();
 }

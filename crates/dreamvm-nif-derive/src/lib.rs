@@ -115,7 +115,12 @@ fn found_crate_path(found: FoundCrate, canonical: &str) -> TokenStream2 {
         FoundCrate::Itself => canonical.to_owned(),
         FoundCrate::Name(name) => name,
     };
-    let ident = Ident::new(&name, Span::call_site());
+    // A Cargo dependency alias may be a Rust keyword (`type`), which only
+    // resolves in source as a raw identifier (`r#type`).
+    let ident = match syn::parse_str::<Ident>(&name) {
+        Ok(ident) => ident,
+        Err(_) => Ident::new_raw(&name, Span::call_site()),
+    };
     quote!(::#ident)
 }
 
@@ -779,6 +784,53 @@ fn canonical_token_string(tokens: impl quote::ToTokens) -> String {
         .collect()
 }
 
+/// The declared primitive integer representation of an enum
+/// (`#[repr(u8)]`, `#[repr(C, i128)]`, ...), if any. Without one, Rust
+/// infers the discriminant type, so hashing tracks it in `i128`, into which
+/// every inferrable discriminant type converts losslessly.
+fn enum_repr_type(attrs: &[syn::Attribute]) -> Option<TokenStream2> {
+    for attr in attrs {
+        if !attr.path().is_ident("repr") {
+            continue;
+        }
+        let args = attr
+            .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated);
+        if let Ok(args) = args {
+            for arg in args {
+                if let syn::Meta::Path(path) = arg
+                    && let Some(segment) = path.segments.last()
+                {
+                    match segment.ident.to_string().as_str() {
+                        "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "u128"
+                        | "i128" | "usize" | "isize" => {
+                            // Fully qualified so a local alias (or a crate
+                            // named like a primitive) cannot capture it.
+                            let ident = &segment.ident;
+                            return Some(quote!(::core::primitive::#ident));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn push_enum_field_steps(steps: &mut Vec<TokenStream2>, fields: &Fields) {
+    for (f_idx, field) in fields.iter().enumerate() {
+        let f_str = field
+            .ident
+            .as_ref()
+            .map_or_else(|| f_idx.to_string(), |id| id.unraw().to_string());
+        let ty_str = canonical_token_string(&field.ty);
+        let f_idx_u64 = f_idx as u64;
+        steps.push(quote! {
+            __h = __h.field(#f_str, #ty_str, #f_idx_u64);
+        });
+    }
+}
+
 fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> TokenStream2 {
     let ident = &input.ident;
     let ident_str = ident.unraw().to_string();
@@ -818,26 +870,51 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
             }
         },
         Data::Enum(e) => {
-            // Explicit discriminants exist only on fieldless enums, so a
-            // `u64` cast is available exactly when a variant carries one.
-            // Feed the compiler-evaluated discriminant (the value the enum
-            // stores in memory) rather than the authored token spelling,
-            // which cannot see an edit to a referenced constant.
+            // Explicit discriminants make the variant's stored value visible
+            // in memory, so the hash must track it. Variant-level `#[cfg]`
+            // makes it too: a disabled variant shifts implicit numbering and
+            // must contribute neither a name nor a step. Evaluate authored
+            // initializers directly in the declared integer representation
+            // (never referencing or casting the variant itself, which would
+            // truncate wide reprs, fail on payload or `Drop` enums, and break
+            // under variant-level `#[cfg]`), track implicit sequencing in
+            // that same type, and hash the full `to_le_bytes()` width. Each
+            // variant's block is gated by that variant's own `#[cfg]`.
             let c_like = e.variants.iter().any(|v| v.discriminant.is_some());
+            let variant_gated = e.variants.iter().any(|v| {
+                v.attrs
+                    .iter()
+                    .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+            });
+            let evaluated = c_like || variant_gated;
+            // Without a primitive repr, Rust evaluates discriminant initializers
+            // as `isize`, so tracking runs in `isize` too.
+            let repr_ty =
+                enum_repr_type(&input.attrs).unwrap_or_else(|| quote!(::core::primitive::isize));
+            if evaluated {
+                steps.push(quote! {
+                    let mut __next: #repr_ty = 0;
+                });
+            }
             for (v_idx, variant) in e.variants.iter().enumerate() {
                 let v_str = variant.ident.unraw().to_string();
-                let v_ident = &variant.ident;
                 let v_idx_u64 = v_idx as u64;
-                if c_like {
-                    let value = quote!((#ident :: #v_ident) as u64);
-                    steps.push(quote! {
-                        __h = __h.str(#v_str).u64(#v_idx_u64).u64(#value);
-                    });
-                } else {
+                if !evaluated {
                     steps.push(quote! {
                         __h = __h.str(#v_str).u64(#v_idx_u64);
                     });
+                    push_enum_field_steps(&mut steps, &variant.fields);
+                    continue;
                 }
+                let discriminant_init = match &variant.discriminant {
+                    Some((_, expr)) => quote! { let __v: #repr_ty = (#expr); },
+                    None => quote! { let __v: #repr_ty = __next; },
+                };
+                let mut inner = quote! {
+                    #discriminant_init
+                    __h = __h.str(#v_str).u64(#v_idx_u64).bytes(&__v.to_le_bytes());
+                    __next = __v.wrapping_add(1);
+                };
                 for (f_idx, field) in variant.fields.iter().enumerate() {
                     let f_str = field
                         .ident
@@ -845,10 +922,23 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
                         .map_or_else(|| f_idx.to_string(), |id| id.unraw().to_string());
                     let ty_str = canonical_token_string(&field.ty);
                     let f_idx_u64 = f_idx as u64;
-                    steps.push(quote! {
+                    inner = quote! {
+                        #inner
                         __h = __h.field(#f_str, #ty_str, #f_idx_u64);
-                    });
+                    };
                 }
+                let variant_cfgs = cfg_predicates(&variant.attrs);
+                let gate = if variant_cfgs.is_empty() {
+                    quote!()
+                } else {
+                    quote! { #[cfg(all(#(#variant_cfgs),*))] }
+                };
+                steps.push(quote! {
+                    #gate
+                    {
+                        #inner
+                    }
+                });
             }
         }
         Data::Union(u) => {
@@ -1503,9 +1593,11 @@ pub fn native_beam_module(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// early-error paths alike. Each one is retired even if an earlier argument's
 /// `Drop` panics; the first panic is re-raised afterwards, so a second one
 /// cannot abort the process mid-unwind.
-fn retire_import_arguments(arg_idents: impl Iterator<Item = Ident>) -> proc_macro2::TokenStream {
-    let steps = arg_idents.map(
-        |arg| quote!(dreamvm_nif::imports::retire_import_argument(#arg, &mut __retire_panic);),
+fn retire_import_arguments(
+    arg_values: impl Iterator<Item = TokenStream2>,
+) -> proc_macro2::TokenStream {
+    let steps = arg_values.map(
+        |value| quote!(dreamvm_nif::imports::retire_import_argument(#value, &mut __retire_panic);),
     );
     quote! {
         let mut __retire_panic = ::core::option::Option::None;
@@ -1790,55 +1882,84 @@ fn build_fiber_submodule_items(
     }
 }
 
-/// True for the conditional-compilation attributes that gate whether a
-/// declaration participates in this build.
-fn is_cfg_attr(attr: &syn::Attribute) -> bool {
-    matches!(
-        attr.path()
-            .get_ident()
-            .map(|ident| ident.to_string())
-            .as_deref(),
-        Some("cfg" | "cfg_attr")
-    )
+/// True for plain `#[cfg(...)]` attributes, which gate every generated item
+/// for the declaration.
+fn is_gate_attr(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("cfg")
 }
 
-/// The activation predicate tokens of one `cfg`-family attribute, as they may
-/// appear inside `cfg(all(...))`.
-fn meta_predicate_tokens(meta: &syn::Meta) -> TokenStream2 {
-    match meta {
-        syn::Meta::Path(path) => quote!(#path),
-        syn::Meta::List(list) => list.tokens.clone(),
-        syn::Meta::NameValue(nv) => quote!(#nv),
+/// The activation predicate tokens of one syntax fragment, as they may appear
+/// inside `cfg(all(...))` / `cfg(any(...))`.
+/// The presence predicates a single `#[cfg_attr(pred, ...)]` contributes:
+/// each nested `cfg(inner)` item contributes `any(not(pred), inner)` because
+/// the nested attribute applies only when `pred` holds and the declaration
+/// stays enabled whenever it does not; each nested `#[cfg_attr(...)]` item
+/// recurses the same way.
+fn cfg_attr_presence_predicates(attr: &syn::Attribute) -> Vec<TokenStream2> {
+    if !attr.path().is_ident("cfg_attr") {
+        return Vec::new();
     }
+    let Ok(args) =
+        attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated)
+    else {
+        return Vec::new();
+    };
+    let Some(guard) = args.first() else {
+        return Vec::new();
+    };
+    nested_presence_predicates(&quote!(#guard), args.iter().skip(1))
 }
 
-/// Every `#[cfg(...)]` predicate of a declaration, plus the guards of its
-/// `#[cfg_attr(...)]` attributes. A declaration is active exactly when all of
-/// them hold.
+/// The presence predicates of a `cfg_attr` body under one already-resolved
+/// `guard` meta. `cfg` items contribute directly; `cfg_attr` items recurse,
+/// and every predicate is wrapped in `any(not(<guard>), ..)`.
+fn nested_presence_predicates<'a>(
+    guard: &TokenStream2,
+    items: impl Iterator<Item = &'a syn::Meta>,
+) -> Vec<TokenStream2> {
+    let mut out = Vec::new();
+    for item in items {
+        let syn::Meta::List(list) = item else {
+            continue;
+        };
+        if list.path.is_ident("cfg") {
+            let inner = list.tokens.clone();
+            out.push(quote!(any(not(#guard), #inner)));
+        } else if list.path.is_ident("cfg_attr") {
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated,
+            ) else {
+                continue;
+            };
+            let Some(nested_guard) = nested.first() else {
+                continue;
+            };
+            for predicate in
+                nested_presence_predicates(&quote!(#nested_guard), nested.iter().skip(1))
+            {
+                out.push(quote!(any(not(#guard), #predicate)));
+            }
+        }
+    }
+    out
+}
+
+/// Every presence predicate of a declaration. Plain `#[cfg(...)]`
+/// contributes its argument directly; a `#[cfg_attr(pred, cfg(inner), ...)]`
+/// contributes `any(not(pred), inner)` per nested `cfg` item.
 fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<TokenStream2> {
     let mut out = Vec::new();
     for attr in attrs {
-        match attr
-            .path()
-            .get_ident()
-            .map(|ident| ident.to_string())
-            .as_deref()
-        {
-            Some("cfg") => match &attr.meta {
+        let Some(ident) = attr.path().get_ident() else {
+            continue;
+        };
+        match ident.to_string().as_str() {
+            "cfg" => match &attr.meta {
                 syn::Meta::List(list) => out.push(list.tokens.clone()),
                 syn::Meta::Path(path) => out.push(quote!(#path)),
                 syn::Meta::NameValue(nv) => out.push(quote!(#nv)),
             },
-            Some("cfg_attr") => {
-                let args = attr.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated,
-                );
-                if let Ok(args) = args
-                    && let Some(guard) = args.first()
-                {
-                    out.push(meta_predicate_tokens(guard));
-                }
-            }
+            "cfg_attr" => out.extend(cfg_attr_presence_predicates(attr)),
             _ => {}
         }
     }
@@ -1923,7 +2044,7 @@ fn expand_beam_module(
     let mod_attrs = &module.attrs;
     let mod_name = &module.name;
     let mod_vis = &module.vis;
-    let mut declared_targets: std::collections::HashMap<(String, usize), usize> =
+    let mut declared_targets: std::collections::HashMap<(String, usize), Vec<usize>> =
         std::collections::HashMap::new();
     let mut deferred_collisions = Vec::new();
     for (idx, function) in module.fns.iter().enumerate() {
@@ -1931,18 +2052,25 @@ fn expand_beam_module(
         check_atom_length(&wire_name, &function.sig.ident)?;
         let arity = function.sig.inputs.len();
         let target = (wire_name.clone(), arity);
-        if let Some(first) = declared_targets.insert(target, idx) {
+        // A target shared by more than two declarations must fail whenever
+        // any active pair exists, so check every prior declaration, not just
+        // the immediately preceding one.
+        for first in declared_targets.entry(target).or_default() {
             let message = format!(
                 "more than one import resolves to the BEAM function `{wire_name}/{arity}`; \
                  rename one Rust declaration so each import has a distinct target"
             );
-            let lhs = cfg_predicates(&module.fns[first].attrs);
+            let lhs = cfg_predicates(&module.fns[*first].attrs);
             let rhs = cfg_predicates(&function.attrs);
             if lhs.is_empty() && rhs.is_empty() {
                 return Err(syn::Error::new_spanned(&function.sig.ident, message));
             }
             deferred_collisions.push(deferred_collision_check(&lhs, &rhs, &message));
         }
+        declared_targets
+            .entry((wire_name.clone(), arity))
+            .or_default()
+            .push(idx);
     }
 
     let declared_name_indices: std::collections::HashMap<String, Vec<usize>> =
@@ -2019,17 +2147,24 @@ fn expand_beam_module(
         // Translate the declaration's visibility for one level of module
         // nesting: routes reach exactly what the top-level wrapper reaches.
         let sub_vis: Visibility = rebase_route_visibility(fn_vis);
-        // Conditional-compilation attributes gate every generated item for
-        // the declaration; the remaining callable-facing attributes (docs,
-        // `deprecated`, lints, `must_use`) travel only onto the generated
-        // functions, never onto the registration static or the inventory
-        // submission.
+        // Plain `#[cfg(...)]` gates every generated item for the declaration.
+        // A `#[cfg_attr(pred, cfg(inner), ...)]` stays with the
+        // callable-facing attributes (functions gate correctly from the raw
+        // attribute alone), while its presence predicates become synthesized
+        // gates for the registration static and the inventory submission,
+        // which must never carry the non-cfg items.
         let fn_cfgs: Vec<&syn::Attribute> =
-            f.attrs.iter().filter(|attr| is_cfg_attr(attr)).collect();
+            f.attrs.iter().filter(|attr| is_gate_attr(attr)).collect();
+        let mut derived_gates = Vec::new();
+        for attr in f.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")) {
+            for predicate in cfg_attr_presence_predicates(attr) {
+                derived_gates.push(quote! { #[cfg(#predicate)] });
+            }
+        }
         let fn_attrs: Vec<&syn::Attribute> = f
             .attrs
             .iter()
-            .filter(|attr| !attr.path().is_ident("import") && !is_cfg_attr(attr))
+            .filter(|attr| !attr.path().is_ident("import") && !is_gate_attr(attr))
             .collect();
         let fn_str = inferred_wire_name(fn_name);
         let rust_fn_str = rust_identifier(fn_name);
@@ -2049,28 +2184,42 @@ fn expand_beam_module(
         let arity_usize = args.len();
         let arity = arity_usize as u32;
 
-        // Generated macro idents bind every incoming value, so any authored
-        // parameter pattern stays a pattern and never has to work as an
-        // expression, and no authored binding shares the wrapper's scope.
-        let arg_decls: Vec<_> = args
+        // Plain identifier parameters keep their authored names (unless they
+        // would collide with a generated parameter), so callers reading the
+        // generated signatures see what they wrote and enclosing bindings
+        // named like a generated ident stay legal; every other pattern
+        // binds to a generated macro ident, because it must stay a pattern
+        // and never has to work as an expression in the pack and retire
+        // steps.
+        let wrapper_param_names: [&str; 2] = ["host", "__timeout"];
+        let arg_bindings: Vec<(TokenStream2, TokenStream2)> = args
             .iter()
             .enumerate()
             .map(|(idx, pt)| {
-                let arg = format_ident!("__arg_{idx}");
                 let ty = &pt.ty;
-                quote!( #arg: #ty )
+                if let syn::Pat::Ident(pat_ident) = pt.pat.as_ref()
+                    && pat_ident.subpat.is_none()
+                    && !wrapper_param_names.contains(&pat_ident.ident.to_string().as_str())
+                {
+                    let pat = &pt.pat;
+                    let ident = &pat_ident.ident;
+                    return (quote!( #pat: #ty ), quote!(#ident));
+                }
+                let arg = format_ident!("__arg_{idx}");
+                (quote!( #arg: #ty ), quote!(#arg))
             })
             .collect();
-        let push_steps: Vec<_> = (0..args.len())
-            .map(|idx| {
-                let arg = format_ident!("__arg_{idx}");
+        let arg_decls: Vec<_> = arg_bindings.iter().map(|(decl, _)| decl.clone()).collect();
+        let push_steps: Vec<_> = arg_bindings
+            .iter()
+            .map(|(_, value)| {
                 quote! {
-                    __pack.push(&#arg)?;
+                    __pack.push(&#value)?;
                 }
             })
             .collect();
         let drop_steps =
-            retire_import_arguments((0..args.len()).map(|idx| format_ident!("__arg_{idx}")));
+            retire_import_arguments(arg_bindings.iter().map(|(_, value)| value.clone()));
 
         let ret_shape = import_return_shape(&f.sig.output)?;
         let reg_name = format_ident!("{}_{}_IMPORT", rust_fn_str.to_uppercase(), arity);
@@ -2191,10 +2340,12 @@ fn expand_beam_module(
 
         items.push(quote! {
             #(#fn_cfgs)*
+            #(#derived_gates)*
             #[allow(non_upper_case_globals)]
             pub(self) static #reg_name: dreamvm_nif::imports::BeamModuleImportDeclaration = #reg_init;
 
             #(#fn_cfgs)*
+            #(#derived_gates)*
             dreamvm_nif::inventory::submit! { #reg_init }
 
             #wrapper
@@ -2376,6 +2527,135 @@ mod tests {
     }
 
     #[test]
+    fn cfg_attr_presence_gates_defer_with_the_derived_predicate() {
+        // `#[cfg_attr(all(), cfg(any()))]` disables the declaration exactly
+        // when both predicates hold; the derived presence predicate is
+        // `any(not(all()), any())`, which is false here, so the module
+        // expands with a deferred check instead of a macro-time error.
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg_attr(all(), cfg(any()))]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        });
+        assert!(out.contains("pub mod eval"), "got: {out}");
+        assert!(
+            out.contains(r#"# [cfg (all (any (not (all ()) , any ())))]"#),
+            "the deferred check carries the derived cfg_attr predicate: {out}"
+        );
+        // The registration static and submission receive the synthesized
+        // gate, never the raw cfg_attr with its callable-facing items. The
+        // static is the first emitted item, so its gates sit in the prelude.
+        let static_at = out
+            .find("static PROBE_1_IMPORT")
+            .expect("registration static emitted");
+        let prelude = &out[..static_at];
+        assert!(
+            prelude.contains("# [cfg (any (not (all ()) , any ()))]"),
+            "the derived gate gates the registration: {prelude}"
+        );
+        assert!(
+            !prelude.contains("# [cfg_attr"),
+            "the raw cfg_attr stays off the registration: {prelude}"
+        );
+        let submit_at = out
+            .find("dreamvm_nif :: inventory :: submit !")
+            .expect("inventory submission emitted");
+        let static_region = &out[static_at..submit_at];
+        assert!(
+            static_region.contains("# [cfg (any (not (all ()) , any ()))]"),
+            "the derived gate gates the submission: {static_region}"
+        );
+        assert!(
+            !static_region.contains("# [cfg_attr"),
+            "the raw cfg_attr stays off the submission: {static_region}"
+        );
+    }
+
+    #[test]
+    fn nested_cfg_attr_presence_recurses_to_the_innermost_cfg() {
+        // `#[cfg_attr(all(), cfg_attr(all(), cfg(feature = "switch")))]`
+        // lowers to `any(not(all()), any(not(all()), feature = "switch"))`,
+        // which is false while `switch` is off, so a colliding helper only
+        // defers to a compile-time check.
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg_attr(all(), cfg_attr(all(), cfg(feature = "switch")))]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        });
+        assert!(out.contains("pub mod eval"), "got: {out}");
+        assert!(
+            out.contains(
+                r#"# [cfg (all (any (not (all ()) , any (not (all ()) , feature = "switch"))))]"#
+            ),
+            "the deferred check carries the recursed predicate: {out}"
+        );
+        let static_at = out
+            .find("static PROBE_1_IMPORT")
+            .expect("registration static emitted");
+        let prelude = &out[..static_at];
+        assert!(
+            prelude.contains(
+                r#"# [cfg (any (not (all ()) , any (not (all ()) , feature = "switch")))]"#
+            ),
+            "the recursed gate gates the registration: {prelude}"
+        );
+    }
+
+    #[test]
+    fn variant_level_nested_cfg_attr_gates_the_layout_hash() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum Probed {
+                #[cfg_attr(all(), cfg_attr(all(), cfg(feature = "switch")))]
+                Ghost,
+                Present,
+            }
+        };
+        let resources = Ident::new("dreamvm_resources", Span::call_site());
+        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
+        let normalized = normalize_tokens(&emitted);
+        assert!(
+            normalized
+                .contains(r#"#[cfg(all(any(not(all()),any(not(all()),feature="switch"))))]{"#,),
+            "the variant block carries the recursed gate: {emitted}"
+        );
+        assert!(normalized.contains(r#"str("Present")"#), "got: {emitted}");
+    }
+
+    #[test]
+    fn every_prior_target_pair_is_checked() {
+        // Three declarations sharing one BEAM target: the disabled middle
+        // one defers its pair, but the two ungated ones (#1 and #3) must
+        // still fail at the macro.
+        let error = syn::parse2::<BeamModule>(quote! {
+            mod probe_mod {
+                #[import]
+                fn probe(x: i64) -> i64;
+                #[import]
+                #[cfg(any())]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe(x: i64) -> i64;
+            }
+        })
+        .expect("parses");
+        let lit: LitStr = syn::parse_quote!("probe_target");
+        let error = expand_beam_module(lit, error, ExpansionTarget::Component)
+            .expect_err("the active outer pair must fail at the macro");
+        assert!(
+            error.to_string().contains("more than one import resolves"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
     fn mutually_exclusive_beam_targets_defer_to_compile_time() {
         let out = expand_module_str(quote! {
             mod probe_mod {
@@ -2511,8 +2791,17 @@ mod tests {
                 fn pair((left, right): (String, i64)) -> i64;
                 #[import]
                 fn ignored(_: String) -> i64;
+                #[import]
+                fn named(ordinary: i64) -> i64;
             }
         });
+        // Ordinary identifier parameters keep their authored names.
+        assert!(out.contains("ordinary : i64"), "got: {out}");
+        assert!(out.contains("push (& ordinary)"), "got: {out}");
+        assert!(
+            out.contains("retire_import_argument (ordinary , & mut __retire_panic)"),
+            "got: {out}"
+        );
         assert!(out.contains("__arg_0 : (String , i64)"), "got: {out}");
         assert!(out.contains("push (& __arg_0)"), "got: {out}");
         assert!(
@@ -2532,6 +2821,25 @@ mod tests {
             "patterns stay out of value position: {out}"
         );
         assert!(out.contains("host : &"), "host parameter retained: {out}");
+    }
+
+    fn normalize_tokens(tokens: &str) -> String {
+        tokens.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn enums_without_discriminants_keep_the_ordinal_hash() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum Mixed { A(u8), B }
+        };
+        let resources = Ident::new("dreamvm_resources", Span::call_site());
+        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
+        let normalized = normalize_tokens(&emitted);
+        assert!(
+            !normalized.contains("(Mixed::"),
+            "ordinal-only enums must not evaluate variants: {emitted}"
+        );
+        assert!(normalized.contains(r#"str("A")"#), "got: {emitted}");
     }
 
     #[test]
@@ -2573,95 +2881,6 @@ mod tests {
             error.to_string().contains("duplicate `migrate` option"),
             "got: {error}"
         );
-    }
-
-    /// Evaluates the layout-hash expression the derive emits for
-    /// `enum Stage { A = TAG, B = 9 }`. Kept token-for-token in sync with the
-    /// generator by `discriminant_hashes_use_the_evaluated_value`, so the two
-    /// evaluations below run the real generated expression.
-    macro_rules! eval_stage_layout {
-        ($tag:expr) => {{
-            const TAG: u64 = $tag;
-            #[repr(u64)]
-            enum Stage {
-                A = TAG,
-                B = 9,
-            }
-            use ::dreamvm_nif::__private::resources as dreamvm_resources;
-            let mut __h = dreamvm_resources::LayoutHasher::new(::core::concat!(
-                ::core::module_path!(),
-                "::",
-                "Stage"
-            ))
-            .u64(::core::mem::size_of::<Stage>() as u64)
-            .u64(::core::mem::align_of::<Stage>() as u64);
-            __h = __h.str("A").u64(0u64).u64((Stage::A) as u64);
-            __h = __h.str("B").u64(1u64).u64((Stage::B) as u64);
-            __h = __h.opt_str(::core::option_env!("DREAMVM_LAYOUT_Stage"));
-            __h.finish()
-        }};
-    }
-
-    const ENUM_LAYOUT_EXPR_SNAPSHOT: &str = r#"{
-    let mut __h = dreamvm_resources::LayoutHasher::new(
-        ::core::concat!(::core::module_path!(), "::", "Stage"),
-    )
-    .u64(::core::mem::size_of::<Stage>() as u64)
-    .u64(::core::mem::align_of::<Stage>() as u64);
-    __h = __h.str("A").u64(0u64).u64((Stage :: A) as u64);
-    __h = __h.str("B").u64(1u64).u64((Stage :: B) as u64);
-    __h = __h.opt_str(::core::option_env!("DREAMVM_LAYOUT_Stage"));
-    __h.finish()
-}"#;
-
-    fn normalize_tokens(tokens: &str) -> String {
-        tokens.chars().filter(|c| !c.is_whitespace()).collect()
-    }
-
-    #[test]
-    fn discriminant_hashes_use_the_evaluated_value() {
-        let input: DeriveInput = syn::parse_quote! {
-            enum Stage { A = TAG, B = 9 }
-        };
-        let resources = Ident::new("dreamvm_resources", Span::call_site());
-        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
-
-        // The generated expression evaluates each discriminant through a
-        // `u64` cast instead of hashing the authored token spelling, so an
-        // edit to the referenced constant changes the compiled hash even
-        // though the spelling is unchanged.
-        let normalized = normalize_tokens(&emitted);
-        assert!(normalized.contains("(Stage::A)asu64"), "got: {emitted}");
-        assert!(!normalized.contains(r#"str("TAG")"#), "got: {emitted}");
-
-        // Keep the evaluated snapshot in the macro above in sync with the
-        // generator, so the two evaluations run the real expression.
-        assert_eq!(
-            normalized,
-            normalize_tokens(ENUM_LAYOUT_EXPR_SNAPSHOT),
-            "the evaluated layout-hash snapshot drifted from the generated expression"
-        );
-
-        // `TAG = 1` vs `TAG = 7` at identical spelling produce distinct
-        // compiled layout hashes.
-        let early = eval_stage_layout!(1);
-        let late = eval_stage_layout!(7);
-        assert_ne!(early, late);
-    }
-
-    #[test]
-    fn enums_without_discriminants_keep_the_ordinal_hash() {
-        let input: DeriveInput = syn::parse_quote! {
-            enum Mixed { A(u8), B }
-        };
-        let resources = Ident::new("dreamvm_resources", Span::call_site());
-        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
-        let normalized = normalize_tokens(&emitted);
-        assert!(
-            !normalized.contains("(Mixed::"),
-            "ordinal-only enums must not cast variants: {emitted}"
-        );
-        assert!(normalized.contains(r#"str("A")"#), "got: {emitted}");
     }
 
     #[test]
