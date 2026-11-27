@@ -1,10 +1,13 @@
-%% I/O server used by DREAM's non-interactive launch modes.
+%% I/O server for VMs that boot without OTP's terminal stack.
 %%
-%% Interactive `dreamvm erl` and `dreamvm iex` use OTP's `user_drv` + `group`
-%% stack over DREAM's native `prim_tty` implementation. `-noshell`, `-noinput`,
-%% and other no-TTY modes instead register this server as `user` and
-%% `standard_error`. Compat tools can then use the ordinary io_server protocol
-%% without requiring a controlling terminal.
+%% The `dreamvm` CLI (`erl`, `iex`, `run`, `escript`, including `-noshell` and
+%% `-noinput`) uses OTP's `user_drv` + `group` stack over DREAM's native
+%% `prim_tty` implementation, and OTP's own `standard_error` server. This
+%% server is registered as `user` (and `standard_error`) only by VMs started
+%% without a terminal through the embedding SDK, and by the minimal kernel I/O
+%% bootstrap (`ensure_kernel_io/0`) behind `dreamvm-build` snapshots and the
+%% core runner. It speaks the ordinary io_server protocol without requiring a
+%% controlling terminal.
 %%
 %% The supported requests are:
 %%

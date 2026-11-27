@@ -12,9 +12,9 @@
 //!   `recv_mark`/`recv_set`, and OTP monitor `DOWN` semantics, and
 //! - Exported `asm_probe_*` codegen verification seams for `rustc 1.100.0` (`LLVM 23.1.5`).
 
-/// `dreamvm_user_io` (`sources/dreamvm_user_io.erl`): the headless `user` and
-/// `standard_error` I/O servers, a minimal `init` responder for embedded startup,
-/// and startup code for OTP's loader, code purger, and literal-area collector.
+/// `dreamvm_user_io` (`sources/dreamvm_user_io.erl`): the `user` and
+/// `standard_error` I/O servers for VMs without OTP's terminal stack, a minimal
+/// `init` responder for embedded startup, and startup code for OTP's loader, code purger, and literal-area collector.
 pub const DREAMVM_USER_IO_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_user_io.beam");
 
 pub mod backtrace;

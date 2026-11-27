@@ -454,9 +454,9 @@ strings. For example, `dreamvm erl -S project_tool main check --verbose` calls
 
 Local interactive `dreamvm erl` and `dreamvm iex` sessions run OTP's `user_drv`,
 `group`, and line editor over native `prim_tty`, supporting the Ctrl-C BREAK
-menu, `SIGWINCH` terminal resize, and `SIGTSTP`/`SIGCONT` job control. Non-TTY
-and headless runs register `dreamvm_user_io` as `user` and `standard_error`
-unless an explicit `-user` option is supplied.
+menu, `SIGWINCH` terminal resize, and `SIGTSTP`/`SIGCONT` job control. `-noshell`,
+`-noinput`, `run`, and `escript` use the same stack without a terminal, and
+an explicit `-user` option replaces the `user` server.
 
 Erlang and IEx shells may act as either side of a remote shell connection:
 DREAM works as a target for stock `erl -name client@host -remsh dreamvm@host`
