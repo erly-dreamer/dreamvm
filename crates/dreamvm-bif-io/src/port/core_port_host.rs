@@ -1650,8 +1650,10 @@ impl CorePortHost {
                 Ok(port)
             }
             CorePortOpenName::Spawn(cmd_str) => {
+                // As ERTS `spawn_start`: the shell `exec`s the command line,
+                // so the port program replaces the shell.
                 let mut cmd = Command::new("/bin/sh");
-                cmd.arg("-c").arg(&cmd_str);
+                cmd.arg("-c").arg(format!("exec {cmd_str}"));
                 self.spawn_command_port(
                     "spawn", cmd_str, cmd, sched_home, owner_pid, table_cfg, &opts,
                 )

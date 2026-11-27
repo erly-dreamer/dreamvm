@@ -284,7 +284,11 @@ fn os_spawn_line_stderr_to_stdout_eof_nouse_stdio_and_closed_msg() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("echo out1; echo err2 1>&2; echo $CORE_PORT_VAR".to_owned()),
+            // As in OTP, `spawn` execs its command line, so a command list needs
+            // its own shell.
+            CorePortOpenName::Spawn(
+                "/bin/sh -c 'echo out1; echo err2 1>&2; echo $CORE_PORT_VAR'".to_owned(),
+            ),
             CorePortOpenOpts {
                 framing: CorePortFraming::Line(256),
                 binary_mode: true,
@@ -628,7 +632,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
             0,
             owner_pid,
             CorePortOpenName::Spawn(
-                "printf '\\000\\000\\000\\005hel'; sleep 0.02; printf 'lo\\000\\000\\000\\003abc'"
+                "/bin/sh -c \"printf '\\000\\000\\000\\005hel'; sleep 0.02; printf 'lo\\000\\000\\000\\003abc'\""
                     .to_owned(),
             ),
             CorePortOpenOpts {
@@ -649,7 +653,8 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
             owner_pid,
             CorePortOpenName::Spawn(
                 // The child outlives its port; keep it off the test's stderr.
-                "printf '\\020\\000\\000\\000'; exec sleep 30 2>/dev/null".to_owned(),
+                "/bin/sh -c \"printf '\\020\\000\\000\\000'; exec sleep 30\" 2>/dev/null"
+                    .to_owned(),
             ),
             CorePortOpenOpts {
                 framing: CorePortFraming::Packet(4),
@@ -696,7 +701,7 @@ fn in_only_ebadf_out_only_stay_open_and_closed_children_reaped() {
         .open_port(
             0,
             owner_pid,
-            CorePortOpenName::Spawn("exec sleep 30 2>/dev/null".to_owned()),
+            CorePortOpenName::Spawn("sleep 30 2>/dev/null".to_owned()),
             CorePortOpenOpts {
                 read: true,
                 write: false,

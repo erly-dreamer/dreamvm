@@ -66,6 +66,12 @@
 //!   session and process-group leader, outside the VM's process group, and has
 //!   no controlling terminal. OTP: `erts/emulator/sys/unix/erl_child_setup.c`.
 //!
+//! - **`{spawn, Command}` execs its command line.** OTP passes
+//!   `exec Command` to `/bin/sh -c`, so the first command replaces the shell:
+//!   later commands in a `;` list never run, and a shell builtin that `exec`
+//!   cannot run exits `127`. OTP: `spawn_start` in
+//!   `erts/emulator/sys/unix/sys_drivers.c`.
+//!
 //! Why differential, not golden: the message shapes + exit_status are the port
 //! contract; we assert DREAM emits the *same* bytes as OTP-29 on the same
 //! script, so the test tracks OTP if it shifts. Every spawned external program
@@ -1364,6 +1370,38 @@ report(Vm) ->
     "read -r _ _ _ _ vpg vsid _ < /proc/" ++ Vm ++ "/stat; "
     "t() { if \"$@\"; then printf \"true \"; else printf \"false \"; fi; }; "
     "{ t [ $sid = $$ ]; t [ $pg = $$ ]; t [ $pg != $vpg ]; t [ $sid != $vsid ]; echo; }".
+run(P) -> collect(P, <<>>).
+collect(P, Acc) ->
+    receive
+        {P, {data, D}} -> collect(P, <<Acc/binary, D/binary>>);
+        {P, {exit_status, S}} -> {S, Acc}
+    after 5000 -> {timeout, Acc}
+    end.
+"#,
+    );
+}
+
+/// `{spawn, Command}` runs `exec Command` in `/bin/sh`: the first command
+/// replaces the shell, so the rest of a command list does not run, and a
+/// builtin that `exec` cannot find exits with status `127`.
+#[test]
+fn spawn_execs_its_command_line_like_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: spawn_execs_its_command_line_like_otp requires mise OTP");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "spawn_exec",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    List = run(open_port({spawn, "echo first; echo second"}, [binary, exit_status])),
+    Builtin = run(open_port({spawn, "read line"}, [binary, exit_status, {env, []}])),
+    Nested = run(open_port({spawn, "/bin/sh -c 'echo first; echo second'"},
+                           [binary, exit_status])),
+    io:format("list=~p~nbuiltin=~p~nnested=~p~n", [List, element(1, Builtin), Nested]),
+    halt(0).
 run(P) -> collect(P, <<>>).
 collect(P, Acc) ->
     receive
