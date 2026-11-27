@@ -31,6 +31,76 @@ pub struct Template<A: 'static> {
     pub slots: &'static [Slot<A>],
 }
 
+impl<A: 'static> Template<A> {
+    /// Eagerly prepare and serialize this compiled template (including nested [`Component`]s,
+    /// `heex_svg!` subtrees, and [`KeyedRows`] comprehensions) into a complete escaped HTML/SVG
+    /// string under `budget`.
+    ///
+    /// # Errors
+    /// Returns [`ViewError::InvalidContext`], [`ViewError::LimitExceeded`], or [`ViewError::AllocationRefused`]
+    /// if any slot or nested component exceeds `budget` or violates insertion context.
+    pub fn render_html(&self, assigns: &A, budget: &ProjectionBudget) -> Result<String, ViewError> {
+        let prepared = prepare(self, assigns, budget)?;
+        let mut out = String::new();
+        write_prepared_html(&prepared, &mut out, budget)?;
+        Ok(out)
+    }
+}
+
+fn write_prepared_html(
+    prepared: &Prepared,
+    out: &mut String,
+    budget: &ProjectionBudget,
+) -> Result<(), ViewError> {
+    write_interleaved_html(prepared.statics, &prepared.dynamics, out, budget)
+}
+
+fn write_interleaved_html(
+    statics: &[&str],
+    dynamics: &[Dynamic],
+    out: &mut String,
+    budget: &ProjectionBudget,
+) -> Result<(), ViewError> {
+    for (idx, dyn_val) in dynamics.iter().enumerate() {
+        if let Some(s) = statics.get(idx) {
+            append_checked_str(out, s)?;
+        }
+        match &dyn_val.0 {
+            DynamicValue::Unchanged | DynamicValue::Empty => {}
+            DynamicValue::InlineAscii { buf, len } => {
+                let s = core::str::from_utf8(&buf[..usize::from(*len)])
+                    .map_err(|_| ViewError::ProjectionRefused)?;
+                append_checked_str(out, s)?;
+            }
+            DynamicValue::Text(s) => {
+                append_checked_str(out, s)?;
+            }
+            DynamicValue::Rendered(child) => {
+                budget.nested(|| write_prepared_html(child, out, budget))?;
+            }
+            DynamicValue::Rows(rows) => {
+                budget.nested(|| {
+                    for (_, _, row_dyns) in &rows.entries {
+                        write_interleaved_html(rows.statics, row_dyns, out, budget)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    if let Some(tail) = statics.get(dynamics.len()) {
+        append_checked_str(out, tail)?;
+    }
+    Ok(())
+}
+
+fn append_checked_str(out: &mut String, s: &str) -> Result<(), ViewError> {
+    out.try_reserve(s.len())
+        .map_err(|_| ViewError::AllocationRefused)?;
+    out.push_str(s);
+    Ok(())
+}
+
 /// One checked dynamic slot, constructed by `heex!` or `heex_svg!`.
 pub struct Slot<A> {
     /// Its declared top-level assign dependency.

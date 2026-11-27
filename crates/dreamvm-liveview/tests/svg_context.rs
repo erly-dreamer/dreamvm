@@ -59,6 +59,10 @@ fn compiled_slots_enforce_context_through_components_options_and_rows() {
     for slot in good.slots {
         (slot.render)(&a, &ProjectionBudget::default()).unwrap();
     }
+    let rendered_html = good.render_html(&a, &ProjectionBudget::default()).unwrap();
+    assert!(rendered_html.contains("<div>safe</div>"));
+    assert!(rendered_html.contains("&lt;unsafe &amp; escaped&gt;"));
+    assert!(rendered_html.contains("<title>&lt;&amp;&gt;</title>"));
     let bad = heex!(
         Composition,
         "<main>{@svg}{@rows}<svg>{@html}<title>{@rows}</title><desc>{@svg}</desc></svg></main>"
