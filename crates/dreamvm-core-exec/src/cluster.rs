@@ -16977,7 +16977,6 @@ fn answer_copy_literals(
     let (reply, survived, events) = match area {
         None => (replies.ok, true, Vec::new()),
         Some(area) => {
-            let not_beam = replies.ok.clone();
             let answered = with_signal_env(actor, &mut scope, |env, kctx| {
                 clear_x_regs_at_wait(env);
                 let needs_gc = |env: &InterpTurnEnv<'_, '_>| {
@@ -17011,17 +17010,16 @@ fn answer_copy_literals(
                 env.heap.refresh_literals(pool);
                 answer
             });
-            match answered {
-                Some(((reply, copied), events)) => {
-                    let survived = copied.is_some();
-                    if let Some(reds) = copied {
-                        let cold = actor.cold_mut();
-                        cold.literal_copy_reds = cold.literal_copy_reds.saturating_add(reds);
-                    }
-                    (reply, survived, events)
-                }
-                None => (not_beam, true, Vec::new()),
+            // The caller routes only BEAM homes here, and `with_signal_env` answers
+            // `None` only for any other home.
+            let ((reply, copied), events) = answered
+                .expect("copy-literals requests reach answer_copy_literals only for BEAM homes");
+            let survived = copied.is_some();
+            if let Some(reds) = copied {
+                let cold = actor.cold_mut();
+                cold.literal_copy_reds = cold.literal_copy_reds.saturating_add(reds);
             }
+            (reply, survived, events)
         }
     };
     // The next turn starts from the hot copy of the heap's bounds.

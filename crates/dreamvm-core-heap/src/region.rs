@@ -987,21 +987,6 @@ pub enum HeapErr {
     SystemLimit = 5,
 }
 
-/// Disjoint borrow bundle returned by `RegionOwner::raw_bif_parts` for `BifCtx<'call>`.
-pub struct RawBifParts<'a> {
-    pub young: &'a mut [RawWord],
-    pub young_top: &'a mut usize,
-    pub old: &'a [RawWord],
-    pub lit: &'a [RawWord],
-    /// The version of the snapshot `lit` is.
-    pub lit_version: u64,
-    pub bins: &'a mut OffHeapBinTable,
-    pub cold: &'a mut ColdCustodyTable,
-    pub bin_vheap_young: &'a mut usize,
-    pub bin_vheap_limit: usize,
-    pub needs_gc: &'a mut bool,
-}
-
 /// Quota-preserving backing storage for an actor's `SPACE_OLD` (`0b01`) generation.
 ///
 /// Snapshot-restored resident actors start with [`OldSpace::StaticBorrowed`] (directly over
@@ -2099,23 +2084,6 @@ impl RegionOwner {
     #[inline(always)]
     pub fn set_literals(&mut self, lit: LiteralSnapshot) {
         self.lit = lit;
-    }
-
-    #[inline(always)]
-    pub fn raw_bif_parts(&mut self) -> Option<RawBifParts<'_>> {
-        let old = self.old.get(..self.old_top)?;
-        Some(RawBifParts {
-            young: &mut self.young,
-            young_top: &mut self.young_top,
-            old,
-            lit: &self.lit,
-            lit_version: self.lit.version(),
-            bins: &mut self.bins,
-            cold: &mut self.cold,
-            bin_vheap_young: &mut self.bin_vheap_young,
-            bin_vheap_limit: self.bin_vheap_limit,
-            needs_gc: &mut self.needs_gc,
-        })
     }
 
     /// Applies deferred cursor changes, old writes and literal adoption on normal return,
