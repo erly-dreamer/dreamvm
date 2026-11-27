@@ -1,21 +1,20 @@
 # Performance and scheduling
 
-DREAM's performance characteristics come mostly from two things: which process
+DREAM's performance characteristics come mostly from two choices: which process
 home your code runs in, and how much work it does between yields. This guide
-covers both, plus the message-shape costs that show up at the Rust/BEAM
-boundary, and how to measure any of it honestly.
+covers both, plus the message-shape costs that appear at the Rust/BEAM
+boundary and how to measure them accurately.
 
 ## The scheduler and reductions
 
-The BEAM keeps thousands of processes responsive by preemption on a budget. A
-process is charged *reductions* for the work it does, and when its budget runs
-out it yields so others can run. DREAM uses the same mechanism.
+The BEAM keeps thousands of processes responsive by preempting them on a
+budget. A process is charged *reductions* for the work it does, and when its
+budget runs out it yields so other processes run. DREAM uses the same model.
 
-This is why fairness is a property of the system rather than of individual
-processes: nobody has to remember to yield, because the budget runs out on its
-own. For synchronous Rust functions registered with `#[bif]`, DREAM calibrates
-reduction costs automatically on live schedulers from observed thread CPU time
-and shallow input byte size (no static `cost = ...` annotation is required):
+Because the budget runs out automatically, fairness is a property of the system
+rather than of individual loops. For synchronous Rust functions registered with
+`#[bif]`, DREAM calibrates reduction costs automatically on live schedulers
+from observed thread CPU time and shallow input byte size:
 
 ```rust
 use dreamvm::bif::{BifCtx, BifRet, BifVal, bif};
@@ -39,11 +38,12 @@ Reduction accounting keeps loops cooperative *between* calls, not inside a
 single blocking Rust call. When a turn overruns `2 ms`, the scheduler forces an
 immediate yield on return, records a slice-overrun event, and emits a fairness
 warning when a warm native function routinely exceeds `1 ms`. Work that cannot
-stay sub-millisecond should leave the normal scheduler thread: move it to an
-async or thread process, mark a typed BIF with
-`#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`, or mark a Rustler
-NIF with `#[rustler::nif(schedule = "DirtyCpu")]` or `"DirtyIo"`. See
-[Environment and suspension](env-and-suspend.md).
+stay sub-millisecond belongs off the normal scheduler thread: use an `Async`
+process home for non-blocking async I/O that awaits and yields, or move
+synchronous blocking CPU or syscall work to a `Thread` process home, a blocking
+pool, a `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]` function, or
+a `#[rustler::nif(schedule = "DirtyCpu" | "DirtyIo")]` NIF. See
+[Process homes](process-homes.md).
 
 ## Process home tradeoffs
 
@@ -53,27 +53,32 @@ NIF with `#[rustler::nif(schedule = "DirtyCpu")]` or `"DirtyIo"`. See
 | Thread | One OS thread each | Bounded by `thread_ceiling` | Safe, the thread is its own |
 | Fiber | Fixed stack | Moderate | Stalls the whole scheduler thread |
 
-- **Async** multiplexes efficiently across cores and is the default for good
-  reason. Use it unless something prevents you.
-- **Threads** are expensive and deliberately scarce. Reserve them for CPU-heavy
-  work and blocking FFI that cannot yield.
-- **Fibers** give sequential code with cooperative yielding, but they run on a
-  scheduler thread: only `Fiber` methods yield, and anything else that waits
-  blocks every process on that thread.
+- **Async** multiplexes efficiently across cores and is the default choice for
+  I/O and stateful actors.
+- **Threads** carry an OS stack and context-switch cost, so reserve them for
+  CPU-heavy work and blocking FFI that cannot yield.
+- **Fibers** give sequential code with cooperative yielding on a scheduler
+  thread: only `Fiber` methods yield, and blocking calls stall every process on
+  that scheduler.
 
-[Process homes](process-homes.md) covers the choice in full.
+See [Process homes](process-homes.md) and the
+[process homes example](../../examples/03-rust-process-homes/README.md) for a
+runnable comparison.
 
 ## What blocking costs
 
 A native function or async task that blocks its thread (a lock, a synchronous
 read, or a long computation with no yield) stalls every process sharing that
-thread. The damage is not to the blocking process, which finishes on time; it
-is to everything else, as tail latency.
+thread. The blocking process finishes on time, while unrelated processes pay
+the cost as tail latency.
 
-If work must block, or takes longer than roughly a millisecond:
+If work blocks synchronously or runs longer than roughly a millisecond:
 
-1. Move it to a thread or async process (or a `DirtyCpu` / `DirtyIo` NIF), or
-2. break it into bounded chunks so the scheduler can interleave other processes between steps.
+1. Move async I/O that awaits and yields to an `Async` process home, and route
+   synchronous blocking CPU or syscall work to a `Thread` process home, a
+   blocking pool, or a `dirty_cpu` / `dirty_io` typed BIF or Rustler NIF, or
+2. break CPU work into bounded chunks so the scheduler interleaves other
+   processes between steps.
 
 ## Runtime execution and codec fast paths
 
@@ -84,44 +89,71 @@ accelerates string, JSON, binary, and `zstd` hot paths (`unicode`,
 `binary:match`, `jiffy`, and zero-copy sub-binary `zstd` streaming) with
 chunked binary scans.
 
-## Message shape
+## Message shape and batching
 
-Every message that crosses a process boundary is copied, so shape matters.
+Every message crossing a process boundary is copied, so shape matters:
 
-- **Immediates** (integers, atoms) are essentially free.
-- **Nested terms** (large lists, maps, tuples) need structural copying and
-  allocation in the receiver's arena. Cost scales with size.
+- **Immediates** (integers, atoms) are cheap to copy.
+- **Nested terms** (large lists, maps, tuples) require structural copying and
+  allocation in the receiver's heap.
 - **Binaries over 64 bytes** share their backing `Arc<[u8]>`, so moving a large
-  payload is cheap. The wrapper and refcount still cost something, just not
-  proportionally to the data.
+  payload avoids copying its bytes.
 
-Two practical consequences:
+Because per-message overhead (envelope, scheduling, mailbox lock) is paid once
+per send rather than per element, batch related updates into one message
+instead of sending thousands of tiny messages:
 
-**Batch.** One message carrying a meaningful unit of work beats a thousand
-carrying one field each. The per-message overhead (envelope, copy, mailbox)
-is paid per message, not per byte. Batching keeps the failure boundary you
-wanted while paying that overhead once.
+```rust
+# use dreamvm::prelude::*;
+# #[derive(Encode)] struct Metric { latency_us: u64 }
+# #[derive(Encode)] struct RecordMetric { item: Metric }
+# #[derive(Encode)] struct RecordMetricBatch { items: Vec<Metric> }
+// High per-message overhead: 1,000 mailbox round-trips.
+async fn send_one_by_one(
+    worker: &ProcessHandle,
+    items: Vec<Metric>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for item in items {
+        worker.cast(RecordMetric { item }).await?;
+    }
+    Ok(())
+}
 
-**Do not let mailboxes grow.** A mailbox is unbounded, so a process that
-consumes slower than it receives does not fail; it accumulates, using memory
-and adding latency until something else breaks. Either make the consumer keep
-up or add explicit backpressure. Mailbox depth is the metric to alert on; see
-[Observability](observability.md).
+// Lower overhead: 1 mailbox send carrying the batch.
+async fn send_batched(
+    worker: &ProcessHandle,
+    items: Vec<Metric>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    worker.cast(RecordMetricBatch { items }).await?;
+    Ok(())
+}
+# fn main() {}
+```
+
+When a batched handler performs blocking CPU or I/O work that cannot finish
+within a millisecond, route it to a `Thread` process home or a
+`schedule = "dirty_cpu"` / `"dirty_io"` typed BIF so normal scheduler threads
+stay responsive.
+
+Mailboxes are unbounded: a consumer that runs slower than its producers
+accumulates queued messages and memory instead of failing immediately. Add
+explicit backpressure (such as synchronous `call` admission or bounded worker
+pools) and alert on mailbox depth; see [Observability](observability.md).
 
 ## Measuring
 
 DREAM uses Criterion microbenchmarks for internal costs such as codec and
-mailbox copying. They are useful for understanding relative costs, and they are
-not latency promises for your machine, your payloads, or your workload.
+mailbox copying. They show relative costs, not latency guarantees for your
+machine or payloads.
 
-For your own application:
+When benchmarking your own application:
 
 - **Measure the whole boundary** (codec, scheduling, and delivery), not just
-  the Rust function body. The function is usually not where the time goes.
-- **Write application-shaped load tests** and read tail latency and memory, not
-  averages. An average hides exactly the behaviour that matters here.
-- **Never benchmark a debug build.** The difference is large enough to invert
-  conclusions.
+  the Rust function body.
+- **Write application-shaped load tests** and read tail latency (`p95`/`p99`)
+  and memory rather than averages.
+- **Benchmark release builds.** Debug builds distort interpreter, codec, and
+  JIT ratios enough to invert conclusions.
 
 For SDK-level measurement tradeoffs and OTP/OS profiling recipes, see the
 [Rust SDK performance reference](../reference/rust-sdk/performance.md) and
@@ -129,17 +161,12 @@ For SDK-level measurement tradeoffs and OTP/OS profiling recipes, see the
 
 ## What to read next
 
-For tuning and profiling a real workload:
-
-- [VM tuning reference](../reference/operations/vm-tuning.md): the `vm.args` flags and
-  `dream.toml` settings that affect scheduling, memory, and distribution.
-- [Profiling on DREAM](../reference/operations/profiling.md): which OTP profiling modules
-  work and how to use them here.
-
-For the decisions upstream of tuning:
-
-- [Process homes](process-homes.md): the choice with the largest performance
-  consequence.
-- [Environment and suspension](env-and-suspend.md): moving work off the
-  scheduler.
-- [Observability](observability.md): the signals to watch in production.
+- [VM tuning reference](../reference/operations/vm-tuning.md): `vm.args` flags
+  and `dreamvm.toml` settings for scheduling, memory, and distribution.
+- [Profiling on DREAM](../reference/operations/profiling.md): OTP profiling
+  modules (`tprof`, `cprof`, `eprof`, `fprof`) and Linux `perf`.
+- [Process homes](process-homes.md) and
+  [Process homes SDK reference](../reference/rust-sdk/process-homes.md):
+  choosing where code runs and keeping scheduler threads non-blocking.
+- [Observability](observability.md): monitoring mailbox depth, wait profiles,
+  and memory in production.

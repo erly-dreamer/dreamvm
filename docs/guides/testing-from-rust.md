@@ -1,48 +1,49 @@
 # Test across the boundary from Rust
 
-You can write ordinary Rust `#[test]` functions that run real BEAM code and
-real Rust services in one VM, assert on the messages that cross between them,
-replay scheduling by seed, and stand up a multi-node cluster, all in-process,
-with no external `erl`, no `epmd` you manage, and no mocks.
+Write ordinary Rust `#[test]` functions that run real BEAM code and Rust
+services inside one process, assert on messages crossing the boundary, replay
+scheduling by seed, and exercise multi-node clusters directly from `cargo test`
+or `dreamvm test`.
 
-Everything here comes from `dreamvm-test`, which belongs in
-`[dev-dependencies]`:
+Everything here comes from `dreamvm-test`, which belongs in `[dev-dependencies]`
+on `full`, OTP, or simulation test suites:
 
 ```toml
 [dev-dependencies]
-dreamvm-test = { path = "..." }
+dreamvm-test = { path = "../dreamvm/crates/dreamvm-test" }
 ```
 
-It uses the production VM, scheduler, mailbox, registration, and codec paths.
-There is no mock VM and no second protocol format, so a passing test exercises
-the code that ships. The companion guide for BEAM-side test suites is
-[Test across the boundary from Erlang, Elixir, or Gleam](testing-from-beam.md).
+`dreamvm-test` executes DREAM's real scheduler, mailbox, registration, and
+codec paths so passing tests exercise production behavior. For BEAM-side test
+suites (ExUnit, EUnit, Common Test, and Gleam), read
+[Test from Erlang, Elixir, or Gleam](testing-from-beam.md).
 
 ## The smallest test
 
-Load a compiled module and call one exported function:
+Load a compiled `.beam` module and call one exported function:
 
 ```rust,no_run
-use dreamvm_test::{OwnedTerm, Vm};
+use dreamvm_test::Vm;
 
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 let mut vm = Vm::new();
 let beam = std::fs::read("tests/fixtures/math.beam")?;
 vm.load_beam(&beam)?;
-let result = vm.call("math", "double", &[OwnedTerm::portable_small(21).unwrap()])?;
-assert_eq!(vm.decode::<i64>(&result)?, 42);
+let doubled: i64 = vm.call_typed("math", "double", (21_i64,))?;
+assert_eq!(doubled, 42);
 # Ok(())
 # }
 ```
 
-`Vm::new()` has no code path, which is all a self-contained fixture needs. When
-the module under test calls into the standard library, use `Vm::with_otp()` (or
-`with_elixir()`), which adds an installed OTP tree to the code path. Discovery
-reads `DREAM_OTP_ROOT`, then asks the `erl` on `PATH`.
+`Vm::new()` starts with an empty code path for self-contained fixtures. When
+the module under test calls OTP or Elixir standard libraries, use
+`Vm::with_otp()` or `Vm::with_elixir()`, which resolve the bundled runtime or
+installed toolchain automatically (honoring `DREAMVM_OTP_ROOT` and
+`DREAMVM_ELIXIR_ROOT` if you set an explicit override).
 
 For concise test declarations, `#[dreamvm_test::test]` injects `&mut Vm`,
 `&mut LiveVm`, or `&mut SimVm` directly and accepts `otp`, `elixir`, or
-deterministic simulation options:
+deterministic `sim` options:
 
 ```rust,no_run
 use std::time::Duration;
@@ -72,78 +73,98 @@ fn simulated_call_is_schedule_invariant(sim: &mut SimVm) -> i64 {
 }
 ```
 
-Because each DREAM VM is an ordinary Rust value, you can also build several
-isolated instances in one test with `Vm::boot_many(count, |idx| ...)` without
-spawning separate OS processes.
+Because each DREAM VM is an ordinary Rust value, you can boot several isolated
+instances in one test with `Vm::boot_many(count, |idx| ...)` in the same
+process.
 
-## Choose `Vm` or `LiveVm`
+## Choose the right test harness
 
-The two facades differ in whether anything survives between operations:
+`dreamvm-test` separates stateless calls, persistent single-node runtimes,
+virtual-time simulation, and live multi-node meshes into distinct types:
 
-| | `Vm` | `LiveVm` |
-| --- | --- | --- |
-| Scope | one exported call at a time | a persistent runtime |
-| Processes | gone when the call returns | survive across operations |
-| Registered names | not retained | retained |
-| Use it for | pure functions, fixture replay | services, protocols, mailboxes |
-
-Each `Vm::call` gets a fresh runtime; modules stay loaded but processes do
-not. Reach for `LiveVm` as soon as your test involves a registered service, a
-mailbox, or more than one interaction.
+| Type | Execution model | State across calls | Use it for |
+| --- | --- | --- | --- |
+| `Vm` | Stateless per-call VM (fresh runtime per call) | Modules stay loaded; processes do not survive | Pure functions, committed fixture replay, `OtpOracle` checks |
+| `LiveVm` | Persistent single-node runtime | Processes, registered names, and mailboxes persist | Rust services, BEAM protocols, `stub_server`, message assertions |
+| `SimVm` | Single-node seed-deterministic virtual time | Controlled per seed (`advance_timers_to`) | Schedule-invariance checks, timer tests without sleeps |
+| `SimCluster` | Multi-node single-thread deterministic cluster | Seed-controlled virtual time and fault fabric | Deterministic multi-node partitions, leases, and chaos tests |
+| `TestCluster` | In-process Tokio loopback TCP mesh | Real live distributed VMs (`TestNode`, `NodeVisibility`) | Multi-node kill/restart, link severing, and frame-level faults |
 
 ## Test a Rust service against real BEAM code
 
-This is the shape most interop tests take: start the Rust service, load a small
-BEAM module that calls it, and check the result of the real protocol.
+Start a Rust service on `LiveVm`, load a small BEAM module that calls it, and
+assert on the protocol result:
 
-```rust,no_run
-# use std::time::Duration;
-# use dreamvm_host_runtime::{NoMessage, ServiceSpec, TypedGenServer, atom};
-# use dreamvm_test::LiveVm;
-# struct RiskEngine;
-# impl TypedGenServer for RiskEngine {
-#     type Calls = NoMessage;
-#     type Cast = NoMessage;
-#     type Info = NoMessage;
-# }
-# const CHECKOUT_GUARD: &str = "-module(checkout_guard).";
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let vm = LiveVm::with_otp()?;
-vm.node().spawn_service_blocking(
-    ServiceSpec::typed(|| RiskEngine).registered(atom("risk_engine")),
-)?;
+```rust,ignore
+use std::time::Duration;
+use dreamvm::prelude::*;
+use dreamvm_test::LiveVm;
 
-vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
+#[derive(Encode, Decode, Request)]
+#[reply(Atom)]
+struct CheckOrder {
+    amount: i64,
+    prior_disputes: i64,
+}
 
-let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
-assert_eq!(approved.as_portable_atom(), Some(&atom("approve")));
-# Ok(())
-# }
+struct RiskEngine;
+
+impl TypedGenServer for RiskEngine {
+    type Calls = CheckOrder;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<CheckOrder> for RiskEngine {
+    fn handle_call(
+        &mut self,
+        req: CheckOrder,
+        _ctx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        let decision = if req.amount <= 500 && req.prior_disputes == 0 {
+            atom("approve")
+        } else {
+            atom("review")
+        };
+        TypedCallReply::Reply(decision)
+    }
+}
+
+const CHECKOUT_GUARD: &str = "\
+-module(checkout_guard).
+-export([decision/2]).
+decision(Amount, Disputes) ->
+    gen_server:call(risk_engine, #{amount => Amount, prior_disputes => Disputes}).
+";
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let vm = LiveVm::with_otp()?;
+    vm.node().spawn_service_blocking(
+        ServiceSpec::typed(|| RiskEngine).registered(atom("risk_engine")),
+    )?;
+
+    vm.load_erl(CHECKOUT_GUARD, Duration::from_secs(10))?;
+
+    let approved = vm.eval_erl("checkout_guard:decision(100, 0).", Duration::from_secs(2))?;
+    assert_eq!(approved.as_portable_atom(), Some(&atom("approve")));
+    Ok(())
+}
 ```
 
-The Erlang module makes an ordinary `gen_server:call/2`; the process answering
-it happens to be Rust. Nothing in the test knows about a bridge, because there
-isn't one.
+The Erlang module makes an ordinary `gen_server:call/2` answered by the Rust
+service. `load_erl` compiles short Erlang source inside DREAM using OTP's own
+compiler modules; `eval_erl` and `eval_ex` evaluate expressions the same way.
+See [Rust and Elixir services](../../examples/06-rust-and-elixir-services/README.md)
+for a complete `dreamvm.toml` project tested with `dreamvm test`.
 
-`load_erl` compiles Erlang source *inside* DREAM: it calls `erl_scan`,
-`erl_parse`, and `compile:forms/2` in the VM rather than shelling out to
-`erlc`. `eval_erl` and `eval_ex` evaluate short expressions the same way. The
-[interop testing example](../../examples/interop-testing/) is this test,
-runnable.
+## Inline source versus committed OTP fixtures
 
-## Know when to use inline source and when to use a fixture
+Use inline source for short protocol glue whose behavior should be readable in
+the test. Use committed `.beam` fixtures compiled by the pinned OTP toolchain
+whenever you are checking BEAM compatibility, so DREAM is always verified
+against an independent reference rather than its own compiler output.
 
-Inline source is for short protocol modules whose behavior should be visible in
-the test. Committed `.beam` fixtures are for everything else, and there is a
-hard rule behind that:
-
-**Never use bytecode DREAM produced as the reference in a test of DREAM.** A
-compatibility test's fixture bytes and expected results must come from the
-pinned OTP toolchain, not from the VM under test. Otherwise the test asserts
-that DREAM agrees with itself.
-
-That is what oracle replay is for. A TOML file records arguments and expected
-values captured from real OTP; the test replays them:
+Replay a committed TOML oracle captured from stock OTP with `replay`:
 
 ```rust,no_run
 # use dreamvm_test::{Vm, replay};
@@ -157,9 +178,9 @@ replay(&vm, "factorial", "fact", oracle_path)?;
 # }
 ```
 
-When the pinned OTP toolchain is available locally or in CI, you can also run a
-live differential check against a persistent canonical C-BEAM oracle pool and
-compile independent reference fixtures with `OtpOracle::compile_erl_fixture`:
+When the pinned OTP toolchain is installed locally or in CI, run a live
+differential comparison against a persistent C-BEAM worker pool with
+`OtpOracle`:
 
 ```rust,no_run
 # use dreamvm_test::{OtpOracle, OwnedTerm, TestVmError, Vm};
@@ -180,25 +201,22 @@ assert_eq!(vm.decode::<Vec<i64>>(&out)?, vec![6, 9, 12]);
 
 ## Assert on messages
 
-`LiveVm` runs a sink process you can send to, plus assertion helpers:
+`LiveVm` runs a sink process (`dreamvm_test_sink`) and provides helper methods:
 
-- `stub_server::<R>(...)` starts a typed closure under a registered name and
-  returns a `ProcessHandle`, so you can stand in for a collaborator without
-  writing a service.
-- `assert_received` waits a second and prints the typed failure; use
-  `assert_received_within` for an explicit deadline.
-- `receive`, `try_receive` return `TestVmError` variants when you want to
-  inspect a failure rather than assert.
-- `assert_no_message` waits a quiet window and fails if anything arrives.
-  Choose a window long enough for any in-flight delivery it must rule out.
+- `stub_server::<R>(...)`: registers a typed closure under a name and returns
+  a `ProcessHandle` to stand in for a collaborator.
+- `assert_received` / `assert_received_within`: wait for a typed message and
+  report decode or timeout details on failure.
+- `receive` / `try_receive`: return `Result<_, TestVmError>` for explicit error
+  inspection.
+- `assert_no_message`: waits a quiet window and fails if any message arrives.
 
-## Make scheduling deterministic
+## Make scheduling deterministic (`SimVm` and `SimCluster`)
 
-A concurrency test that passes only on lucky interleavings is worse than no
-test. `SimVm` runs modules on simulated schedulers whose interleavings, pid
-assignment, and timer wakeups are fixed by a seed, so the same seed replays the
-same run. `assert_deterministic_across_seeds` runs a scenario twice per seed
-and fails when any two runs disagree:
+`SimVm` runs modules on seed-controlled simulated schedulers where
+interleavings, pid assignment, and virtual timer wakeups repeat identically for
+a given seed. `assert_deterministic_across_seeds` runs each seed twice and
+fails if runs disagree:
 
 ```rust,no_run
 # use dreamvm_test::{SimVm, assert_deterministic_across_seeds};
@@ -211,84 +229,65 @@ let outcome = assert_deterministic_across_seeds(&[1, 2, 3], 4, |sim: &mut SimVm|
 assert_eq!(outcome, 479_001_600);
 ```
 
-`SimVm` time is virtual: `advance_timers_to` moves it without sleeping.
-`Vm` and `LiveVm` read the real clock and have no freeze or advance control,
-so a `receive ... after` in a live test waits its real timeout.
+`SimVm` uses virtual time (`advance_timers_to` jumps clocks without sleeping),
+whereas `Vm` and `LiveVm` use real wall-clock timers. For multi-node
+deterministic simulations in Rust, use `SimCluster` (and see
+[Deterministic simulation](deterministic-simulation.md) and
+[`examples/12-deterministic-sim-and-chaos/`](../../examples/12-deterministic-sim-and-chaos/README.md)
+for CLI-driven `[[test.sim]]` chaos suites).
 
-## Stand up a cluster
+## Stand up an in-process cluster (`TestCluster`)
 
-Testing distributed behavior is normally the expensive part of a BEAM test
-suite: spawning peer nodes, managing `epmd`, waiting for connections, and
-cleaning up. `TestCluster` makes it a line of test setup:
+`TestCluster` boots an isolated in-process mesh of real DREAM nodes with a
+private loopback EPMD lease so parallel tests stay isolated:
 
-```rust
-# use dreamvm_test::TestCluster;
+```rust,no_run
+use dreamvm_test::TestCluster;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn survivors_keep_serving_when_a_node_dies() -> Result<(), Box<dyn std::error::Error>> {
+async fn survivors_keep_serving_when_a_node_stops() -> Result<(), Box<dyn std::error::Error>> {
     let mut cluster = TestCluster::start(["a", "b", "c"]).await?;
-#   cluster.stop().await;
-#   Ok(())
-# }
-# fn main() {}
+    cluster.kill("c").await?;
+    let name = cluster.on("a", |node| async move { node.local_name() }).await?;
+    assert!(name.as_str().starts_with("a@"));
+    assert!(!cluster.is_running("c"));
+    cluster.stop().await;
+    Ok(())
+}
 ```
 
-That boots three independent DREAM VMs in this process as a **startup-verified
-full mesh**: every member has observed every other member before `start`
-returns, so there is no convergence sleep. A bare name resolves to
-`a@127.0.0.1`. Each cluster owns its own VMs and a private EPMD lease on an
-OS-assigned loopback port, so parallel tests never collide on a port and never
-share a node namespace.
-
-The cluster verbs are async and most take `&mut`, so the test needs a
-multi-thread Tokio runtime; the `flavor` above is what the dogfood suite uses.
-
-Run work on a specific member through its distribution node handle:
-
-```rust
-# use dreamvm_test::TestCluster;
-# async fn demo(cluster: &TestCluster) -> Result<(), Box<dyn std::error::Error>> {
-let name = cluster.on("a", |node| async move { node.local_name() }).await?;
-# let _ = name;
-# Ok(())
-# }
-# fn main() {}
-```
-
-Then break things on purpose. The verbs are deterministic (they are not timing
-races), so the tests do not flake:
+`TestCluster::start` verifies full mesh visibility before returning (using
+`TestNode` handles and `NodeVisibility` checks). Use its deterministic fault
+hooks to exercise distributed failure paths:
 
 | Verb | What it models |
 | --- | --- |
-| `kill(node).await` / `restart(node).await` | Node failure and recovery. Peers see an ordinary `nodedown`; the restart comes back under the same node name and the mesh reconverges. |
-| `sever(a, b).await` | One link drops while both nodes stay alive. A third member bridging them stays connected to both. |
-| `partition(&[...], &[...]).await` / `heal().await` | A full split-brain and its repair. |
-| `drop_messages(from, to, n).await` | The next `n` application messages vanish; the link stays healthy. |
-| `reorder_messages(from, to, window).await` | Each window of messages is released reversed. |
-| `duplicate_messages(from, to, n).await` | The next `n` messages arrive twice. |
-| `clear_link_fault(from, to).await` | Removes a frame-level fault without healing links. |
+| `kill(node).await` / `restart(node).await` | Stops the member node cleanly (emitting `nodedown` to peers rather than sending `SIGKILL`) and restarts it under the same node name |
+| `sever(a, b).await` | Drops one link while both nodes stay alive |
+| `partition(&[...], &[...]).await` / `heal().await` | Full split-brain and repair |
+| `drop_messages(from, to, n).await` | Drops the next `n` application messages on a live link |
+| `reorder_messages(from, to, window).await` | Reverses each window of application messages |
+| `duplicate_messages(from, to, n).await` | Delivers the next `n` messages twice |
+| `clear_link_fault(from, to).await` | Clears frame-level faults without healing severed links |
 
-The frame-level faults perturb application messages only; distribution control
-frames pass through, so the cluster stays coherent while your protocol gets the
-hostile conditions. `is_running`, `members`, and `severed_links` inspect state,
-and teardown happens on drop (`stop().await` is the bounded, explicit form).
+Frame-level faults perturb application messages while leaving distribution
+control frames intact. Fault injection is capability-gated: configuring
+`TestClusterConfig::new().test_capability(false)` rejects fault verbs with
+`TestClusterError::CapabilityRequired`.
 
-The fault surface is capability-gated at construction. A cluster built with
-`TestClusterConfig::new().test_capability(false)` refuses every hook with
-`TestClusterError::CapabilityRequired`, which models a production VM
-composition that never opted into the test surface.
+## Full-stack OS-process acceptance tests
 
-Not yet covered here: TLS members, a time-based message `delay`, byte-level
-corruption, and a TCP-free in-memory transport. Real-daemon and raw-node
-cluster coverage lives in DREAM's own acceptance suite rather than in this
-wrapper.
+When you need to test the assembled binary over real OS processes, HTTP,
+WebSockets, TLS, `SIGKILL` recovery, or rolling reloads from outside the VM,
+build a locked executable (`dreamvm build --locked`) and drive it externally as
+described in [Full-stack acceptance testing](testing-from-beam.md#full-stack-acceptance-testing)
+and [`acceptance/README.md`](../../acceptance/README.md).
 
 ## Where to go next
 
-- [Interop testing example](../../examples/interop-testing/): the live protocol
-  test, the committed-fixture path, and typed setup failures.
-- [Testing from BEAM](testing-from-beam.md): the same boundary from a
-  BEAM-side ExUnit, EUnit, Common Test, or Gleam suite.
+- [Deterministic simulation example](../../examples/12-deterministic-sim-and-chaos/README.md):
+  `SimVm`, `SimCluster`, `OtpOracle`, and `[[test.sim]]` chaos tests.
+- [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
+  Common Test, Gleam, OTP differential checks, and acceptance harnesses.
 - [Deterministic simulation](deterministic-simulation.md): single-thread
-  multi-node fault injection and counterexample shrinking.
-- [Acceptance and compatibility testing](../reference/rust-sdk/acceptance.md): how
-  DREAM tests itself against C BEAM, and the oracle workflow.
+  multi-node fault injection and `.sim.cbor` counterexample shrinking.

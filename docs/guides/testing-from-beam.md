@@ -1,30 +1,47 @@
 # Test from Erlang, Elixir, or Gleam
 
-ExUnit, EUnit, and Common Test run directly on DREAM through `dreamvm`'s
-drop-in BEAM tool commands (`dreamvm mix`, `dreamvm erl`, `dreamvm ct_run`) or
-through an assembled application executable. Use the OTP release pinned in
-`mise.toml` as the behavioral oracle whenever a test checks BEAM or OTP
-compatibility.
+Run ExUnit, EUnit, Common Test, and Gleam test suites directly on DREAM with
+`dreamvm test`, DREAM's drop-in BEAM commands (`dreamvm mix`, `dreamvm erl`,
+`dreamvm ct_run`), or an assembled application binary. Use the OTP release
+pinned in `mise.toml` as the behavioral oracle whenever a test checks BEAM or
+OTP compatibility.
 
-## Run ExUnit, EUnit, and Common Test on DREAM
+## Run tests in a `dreamvm.toml` project
+
+From any directory containing `dreamvm.toml`, run:
+
+```console
+dreamvm test
+```
+
+`dreamvm test` incrementally builds and preloads any linked `[rust]` leaf
+crates (including `companion_modules` stubs and
+`Elixir.DreamVM.LiveView.Adapter.beam` when present), runs the configured BEAM
+test suite (`mix test`, `rebar3 eunit`, or `gleam test`), and runs `cargo test`
+for linked Rust crates.
 
 ### Elixir (Mix / ExUnit)
 
-Run your existing Mix test suite directly under DREAM:
+Run your Mix test suite directly under DREAM:
 
 ```console
 dreamvm mix test
 dreamvm mix test test/my_app/pricing_test.exs --seed 0
 ```
 
-When your project links native Rust crates or uses `dream.toml` assembly, build
-the executable first and invoke `mix test` through it so native `#[bif]`
-modules, Rustler crates, and registered services are linked in:
+To run your Mix test suite on the assembled DREAM runtime with statically
+linked native Rust crates (while Mix compiles and loads BEAM test artifacts in
+`MIX_ENV=test`), build the binary first and invoke `mix test` through it:
 
 ```console
-dreamvm build --locked --output dist/my_app
-./dist/my_app mix test
+dreamvm build --locked
+./build/my_app mix test
 ```
+
+To verify the frozen production release artifact itself (bundled BEAM modules,
+startup sequence, and public protocols), launch `./build/my_app daemon` or
+`./build/my_app run` in an external acceptance check as described in
+[Full-stack acceptance testing](#full-stack-acceptance-testing).
 
 ### Erlang (EUnit and Common Test)
 
@@ -43,9 +60,9 @@ dreamvm ct_run -pa _build/test/lib/my_app/ebin -dir test -logdir _build/ct_logs
 
 ### Gleam
 
-Compile Gleam's Erlang target with `gleam build` (or package it via `dream.toml`
-with `beam = { kind = "gleam" }`), then run your Gleam test entry point on
-DREAM:
+With `beam = { kind = "gleam" }` in `dreamvm.toml`, `dreamvm test` runs
+`gleam test` with linked Rust crates preloaded. You can also invoke compiled
+Gleam test modules directly:
 
 ```console
 gleam test --target erlang
@@ -55,9 +72,8 @@ dreamvm erl -noshell -pa build/dev/erlang/*/ebin \
 
 ## Compare behavior against pinned OTP
 
-A test that only passes on DREAM proves a local invariant; to verify BEAM
-compatibility, run the exact same compiled `.beam` files and inputs on both
-DREAM and the `mise.toml`-pinned C BEAM:
+To verify BEAM compatibility, run the same compiled `.beam` files and inputs on
+both DREAM and the `mise.toml`-pinned C BEAM:
 
 ```console
 # Run the same compiled module on stock OTP and DREAM
@@ -69,30 +85,68 @@ dreamvm erl -noshell -pa _build/test/lib/my_app/ebin \
 
 Compare complete observable behavior: return terms, exception classes and
 reasons, mailbox ordering, and external side effects. Normalize quantities that
-OTP explicitly leaves unspecified (map iteration order, exact reduction counts,
-GC cadence, and heap sizes); see
+OTP leaves unspecified (map iteration order, exact reduction counts, GC
+cadence, and heap sizes); see
 [OTP implementation differences](../reference/otp-implementation-differences.md).
 
 ## Test linked Rustler NIFs against stock OTP
 
-The [Rustler NIF oracle](../../acceptance/rustler_oracle/) builds the same Rustler
-0.37.4 source for both stock OTP and an assembled DREAM executable. After
-building the DREAM binary, compare all value, resource-lifecycle, and
-custom-tracer probes against pinned OTP:
+See the [Rust BIFs and Rustler NIFs example](../../examples/07-rust-bifs-and-rustler-nifs/README.md)
+for a concise runnable project comparing `#[bif(typed)]` and `#[rustler::nif]`.
+To run the full shared-source Rustler compatibility oracle comparing stock OTP
+against an assembled DREAM binary:
 
 ```console
-cargo run -p dreamvm-cli -- build --manifest acceptance/rustler_oracle/dream.toml
-cargo xtask check-rustler-oracle --dream-executable acceptance/rustler_oracle/dreamvm
+dreamvm build --manifest acceptance/rustler_oracle/dreamvm.toml --output build/rustler_oracle
+cargo xtask check-rustler-oracle --dream-executable ./build/rustler_oracle
 ```
+
+In the DREAM workspace, `just rustler-oracle` runs the stock OTP oracle check
+on its own; pass `--dream-executable ./build/rustler_oracle` to
+`cargo xtask check-rustler-oracle` (as shown above) for the full differential
+comparison against DREAM.
+
+## Full-stack acceptance testing
+
+Acceptance tests verify an assembled DREAM executable as one or more real OS
+processes by driving its public HTTP, WebSocket, CLI, and Erlang distribution
+interfaces from outside the VM.
+
+### Verify your own application
+
+1. **Assemble a locked executable.** Build from `dreamvm.toml` with
+   `dreamvm build --locked` (producing `build/<project.name>`) so CI tests the
+   exact artifact you plan to deploy. See [Application assembly](assembly.md).
+2. **Launch real node processes.** Start one or more `./build/<project.name> daemon`
+   processes with isolated node names, ports, cookies, and temporary data
+   directories, waiting for `GET /readyz` (`200 OK`) before sending traffic.
+3. **Exercise public protocols end to end.** Drive HTTP endpoints, WebSockets,
+   distributed Erlang RPC, rolling code reloads, and peer crashes (including
+   `SIGKILL`) from an external client.
+4. **Compare against pinned OTP.** For pure-BEAM workflows and shared-source
+   Rustler NIFs, run the exact same `.beam` modules and requests against the
+   pinned OTP release and compare responses, exceptions, and side effects.
+
+### Run DREAM's Phoenix acceptance suite
+
+DREAM ships runnable end-to-end acceptance harnesses (HTTP/2, TLS, LiveView
+WebSockets, Channels, PubSub, Presence, and multi-node clusters) under
+[`acceptance/`](../../acceptance/README.md):
+
+```console
+just acceptance-fixtures
+just acceptance-test phoenix_features
+just acceptance
+```
+
+`just acceptance` treats a missing prerequisite or reported skip as a failure.
 
 ## Related reading
 
-- [Test from Rust](testing-from-rust.md) for writing Rust `#[test]` suites with
-  `Vm`, `LiveVm`, `OtpOracle`, and `TestCluster`.
+- [Test from Rust](testing-from-rust.md) for Rust `#[test]` suites with `Vm`,
+  `LiveVm`, `SimVm`, `SimCluster`, `OtpOracle`, and `TestCluster`.
 - [Deterministic simulation](deterministic-simulation.md) for single-thread
   multi-node chaos and virtual-time testing (`dreamvm test --sim`).
-- [Acceptance testing](acceptance-testing.md) for full-stack OS-process
-  verification.
 - [Use Erlang and Rust](erlang-with-rust.md),
   [Use Elixir and Rust](elixir-with-rust.md), and
   [Use Gleam and Rust](gleam-with-rust.md) for language-specific setup.

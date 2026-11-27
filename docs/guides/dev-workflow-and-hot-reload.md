@@ -2,9 +2,19 @@
 
 `dreamvm dev` runs a mixed BEAM and Rust project in one persistent development
 session and reloads code, configuration, and dependencies as you save files.
-Elixir, Erlang, Gleam, Phoenix LiveView templates, Rustler NIFs, and
-`dreamvm` functions and services update in place while open sockets,
-ETS tables, and interactive shell history stay alive.
+Elixir, Erlang, Gleam, Phoenix LiveView templates, and linked `[rust]` leaf
+crates (Rustler NIFs, `#[bif]` modules, and `dreamvm` services) reload in place
+inside the running VM while open sockets, ETS tables, migrated service state,
+and interactive shell history stay alive. When you edit the host `src/main.rs`
+in a Rust-outer binary, `dreamvm dev` rebuilds the host executable in the
+background and transfers listening TCP sockets across the restart while the old
+process drains within a bounded grace period.
+
+Try it live in
+[Rust and Elixir services](../../examples/06-rust-and-elixir-services/README.md)
+(Rust-outer hot reload) or
+[Phoenix and Rust LiveView](../../examples/10-phoenix-rust-liveview/README.md)
+(BEAM-outer Phoenix reload).
 
 ## Start a development session
 
@@ -19,17 +29,18 @@ $ dreamvm dev
 `dreamvm dev` inspects the project root and chooses the matching loop:
 
 - **BEAM-outer projects** (`mix.exs`, `gleam.toml`, `rebar.config`, or
-  `dream.toml`): `dreamvm` hosts the persistent VM, starts `phx.server`
-  or an interactive shell, intercepts `:erlang.load_nif/2` for local Rust
-  crates without needing a `dream.toml` first, and watches BEAM and Rust
-  sources together.
+  `dreamvm.toml`): `dreamvm` hosts the persistent VM, preloads linked `[rust]`
+  leaf crates (including `companion_modules` stubs and
+  `Elixir.DreamVM.LiveView.Adapter.beam` when `dreamvm-liveview` is present),
+  starts `phx.server` or an interactive shell, intercepts `:erlang.load_nif/2`
+  for local Rust crates, and watches BEAM and Rust sources together.
 - **Rust-outer projects** (`Cargo.toml` with `src/main.rs` or `[[bin]]`):
   `dreamvm` supervises your binary, reloads embedded BEAM modules and leaf
   crates in process, and hands listening TCP sockets across background host
   rebuilds when `src/main.rs` changes.
 
 Running `dreamvm iex -S mix` inside a Mix project activates the same
-zero-config Rustler source builder for `:erlang.load_nif/2`.
+source-building Rustler loader for `:erlang.load_nif/2`.
 
 ## Edit Elixir and Rustler together
 
@@ -90,7 +101,7 @@ live instances:
 
 To opt a `dreamvm` service or resource into compile-time layout tracking:
 
-```no_run
+```rust,no_run
 use std::sync::atomic::AtomicU64;
 use dreamvm::prelude::*;
 use dreamvm::process::Service;
@@ -113,7 +124,7 @@ struct QuoteCache {
 ## Reload configuration and dependencies without restarting
 
 Saving `config/config.exs`, `config/dev.exs`, or `config/runtime.exs` parses
-the updated configuration in a throwaway sandbox and applies only the minimum
+the updated configuration in a throwaway sandbox and applies the minimum
 required action:
 
 1. **Live `config_change/3`:** applications that implement OTP's
@@ -141,15 +152,31 @@ When your Rust `main()` owns an HTTP server and embeds DREAM, editing
 through `dreamvm::dev::take_or_bind_listener` and enable dev reload on
 `VmConfig`:
 
-```no_run
+```rust,no_run
 use dreamvm::dev::take_or_bind_listener;
 use dreamvm::prelude::*;
+use tokio::signal::unix::{SignalKind, signal};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let listener = take_or_bind_listener("127.0.0.1:4000")?;
-    let vm = Vm::start_blocking(VmConfig::new().enable_dev_reload())?;
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let std_listener = take_or_bind_listener("127.0.0.1:4000")?;
+    std_listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+    let vm = Vm::start(VmConfig::from_project()?.enable_dev_reload()).await?;
     println!("serving {} on {}", vm.node().name(), listener.local_addr()?);
-    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = sigterm.recv() => break,
+            accepted = listener.accept() => {
+                let Ok((_stream, _peer)) = accepted else { break };
+                // Handle each incoming connection cleanly.
+            }
+        }
+    }
+
+    assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
     Ok(())
 }
 ```
@@ -157,20 +184,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Outside `dreamvm dev`, `take_or_bind_listener` calls `TcpListener::bind`
 directly. Under `dreamvm dev`, the supervisor retains the open descriptor,
 builds the next binary generation in the background while the current process
-continues serving requests, transfers the descriptor over a Unix control
-socket, and retires the old process only after the new one claims the listener.
-Retirement sends `SIGTERM` with a bounded termination grace period during which
-the application can finish in-flight requests, escalating to `SIGKILL` if it
-does not exit in time.
+continues serving requests, transfers the listening descriptor over a Unix
+control socket (`SCM_RIGHTS`) so new connections avoid `ECONNREFUSED` gaps, and
+retires the old process after the new one claims the listener. Retirement sends
+`SIGTERM` so the accept loop above exits cleanly and drains the VM within a
+bounded grace period before escalating to `SIGKILL` if the process does not
+exit in time.
 
 Automatic Rust-outer rebuilds watch `Cargo.toml`, `Cargo.lock`, `build.rs`
 (plus any custom `[package].build` script), `src/**/*.rs`, and custom
-`[lib].path` or selected `[[bin]].path` targets (including shallow root-level
-`*.rs` siblings when a target lives at the crate root). Changes outside that
-scope, such as edits in local path-dependency crates or nested module
-directories at the crate root, do not trigger automatic rebuilds; press
-**`[R]`** in the `dreamvm dev` terminal to trigger a manual rebuild and
-listener handoff.
+`[lib].path` or `[[bin]].path` targets (including shallow root-level `*.rs`
+siblings when a target lives at the crate root). Changes outside that scope,
+such as edits in local path-dependency crates or nested module directories at
+the crate root, do not trigger automatic rebuilds; press **`[R]`** in the
+`dreamvm dev` terminal to trigger a manual rebuild and listener handoff.
 
 ## Recover calmly from broken saves and precompiled NIFs
 
@@ -202,8 +229,8 @@ current session.
 
 ### Inspecting live generations and lingering old code
 
-Call `dreamvm:code_info/0` or `dreamvm:code_info/1` from `iex` or `erl` (or
-press **`[s]`**) to inspect active reload state without blocking running
+Call `dreamvm:code_info/0,1` from Erlang or `DreamVM.code_info/0,1` from Elixir
+(or press **`[s]`**) to inspect active reload state without blocking running
 processes:
 
 ```erlang
@@ -226,7 +253,7 @@ non-shell `-noshell` runs), type a single shortcut key followed by `Enter`:
 | --- | --- |
 | `r` | Recompile and reload changed modules and native crates |
 | `k` | Restart processes holding unpurged `old` module code |
-| `R` | Rebuild the outer host binary with zero-drop listener handoff |
+| `R` | Rebuild the outer host binary with `SCM_RIGHTS` listener handoff and bounded drain |
 | `f` | Enable `:force_build` for `RustlerPrecompiled` packages in this session |
 | `s` | Print `dreamvm:code_info/0` generation and memory summary |
 | `w` | Show the last reload verdict and toggle compiler warnings |
@@ -235,13 +262,15 @@ non-shell `-noshell` runs), type a single shortcut key followed by `Enter`:
 When an interactive `iex` or `erl` shell owns standard input (such as Mix,
 Gleam, or rebar3 interactive sessions), `dreamvm dev` leaves terminal input to
 the shell and watches source, configuration, and dependency files automatically
-in the background; run `recompile()` or `:dreamvm.code_info()` (`dreamvm:code_info()`
+in the background; run `recompile()` or `DreamVM.code_info()` (`dreamvm:code_info()`
 in `erl`) directly at the prompt whenever you want an explicit check.
 
 ## Next steps
 
+- [Rust and Elixir services example](../../examples/06-rust-and-elixir-services/README.md)
+  and [Phoenix and Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md).
 - [Dev reload SDK contract](../reference/rust-sdk/dev-reload.md) for exact
   types, error tuples, ABI stamp verification, descriptor handoff, and
   production release rules.
-- [Command-line guide](../reference/dreamvm-cli.md) for all `dreamvm dev` flags.
+- [CLI reference](../reference/dreamvm-cli.md) for all `dreamvm dev` flags.
 - [Embedding DREAM](embedding.md) for Tokio ownership and multi-VM hosts.

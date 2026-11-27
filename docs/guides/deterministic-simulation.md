@@ -1,29 +1,65 @@
 # Deterministic simulation (`dreamvm test --sim`)
 
-DREAM runs multi-node Erlang, Elixir, Gleam, and native Rust clusters
-deterministically on a single OS thread. Given the same 64-bit master seed and
-fault schedule, scheduler interleavings, cross-node ETF wire messages, monitor
-and `nodedown` signals, and virtual-clock timer jumps execute bit-for-bit
-identically without wall-clock sleeps.
+Distributed tests that spawn multiple OS processes and wait on wall-clock
+timers are slow and flaky: a race condition that triggers once in a hundred CI
+runs is almost impossible to reproduce locally. Running a multi-node cluster on
+a single OS thread under a seeded virtual clock eliminates timing jitter,
+advances past multi-minute timeouts without wall-clock sleeps, and replays any
+failure bit for bit.
 
-## Run a multi-seed simulation from the CLI
+Given a 64-bit master seed and fault schedule, DREAM executes Erlang, Elixir,
+Gleam, and native Rust nodes deterministically across scheduler interleavings,
+cross-node ETF wire messages, monitor and `nodedown` signals, and virtual-clock
+jumps. See [the deterministic simulation and chaos example](../../examples/12-deterministic-sim-and-chaos/README.md)
+for a runnable project that catches a lease split-brain bug and shrinks it into
+a replayable bundle.
 
-Explore multiple seeds with network and filesystem chaos from the command line:
+## Declare simulation scenarios in `dreamvm.toml`
+
+Add one or more `[[test.sim]]` entries to `dreamvm.toml`:
+
+```toml
+[project]
+name = "lease-sim"
+runtime = "otp"
+beam = { kind = "rebar3" }
+
+[[test.sim]]
+module = "lease_sim_suite"
+function = "run_fenced_cluster"
+nodes = 3
+schedulers = 2
+seeds = 100
+max_turns = 50_000
+chaos = "net,vfs"
+```
+
+Then run every configured simulation scenario with one command:
+
+```console
+$ dreamvm test --sim
+```
+
+`dreamvm test --sim` compiles your project, prepends its `ebin` directories
+automatically, and runs all `[[test.sim]]` entries. You can also run a one-off
+multi-seed simulation from the command line without editing `dreamvm.toml`:
 
 ```console
 $ dreamvm test --sim --seeds 100 --nodes 3 --chaos net,vfs \
     --pa _build/test/lib/my_app/ebin --module my_app_sim --function run_suite
 ```
 
-When all runnable queues across the simulated cluster drain, `MultiNodeSimCluster`
-queries the earliest active timer or in-flight `SimNetFabric` frame deadline in
-`O(1)` and advances virtual monotonic time immediately. A 65-second supervision
-backoff or `net_ticktime` expiry completes in sub-millisecond wall time.
+Under the hood, `MultiNodeSimCluster` drives every simulated node on one
+thread. When all simulated processes across the cluster are waiting, virtual
+monotonic time advances directly to the next scheduled timer or in-flight
+`SimNetFabric` frame deadline without wall-clock sleeps, so execution speed
+depends only on the CPU work the scenario performs.
 
-## Control partitions, time, and faults from BEAM (`dreamvm_sim`)
+## Control partitions, time, and faults from BEAM
 
-Inside simulation runs, the additive `dreamvm_sim` module exposes programmatic
-network, clock, and VFS fault injection:
+Inside simulation runs, the `dreamvm_sim` module in Erlang (mirrored on
+`DreamVM.Sim` in Elixir) exposes programmatic network, clock, and VFS fault
+injection:
 
 ```erlang
 true = dreamvm_sim:is_active(),
@@ -32,7 +68,7 @@ Nodes = dreamvm_sim:node_names(),
 %% One-way partition: block node_a@sim -> node_b@sim while node_b@sim -> node_a@sim flows:
 ok = dreamvm_sim:partition([node_a@sim], [node_b@sim], #{asymmetric => true}),
 
-%% Jump virtual monotonic time forward by 65 seconds in O(1):
+%% Jump virtual monotonic time forward by 65 seconds without sleeping:
 ok = dreamvm_sim:advance_time(65000),
 
 %% Inject deterministic disk-full on a path prefix:
@@ -46,33 +82,45 @@ ok = dreamvm_sim:reset_link(node_a@sim, node_b@sim).
 
 `SimNetFabric` enforces BEAM's per-pair causal FIFO guarantee: even under random
 link jitter, messages from `PidA` to `PidB` never reorder on a live connection
-unless the link is reset. Outside simulation (`RealDriver`), `dreamvm_sim:is_active/0`
-returns `false` and mutating calls return `{error, not_in_simulation}`.
+unless the link is reset. Outside simulation, `dreamvm_sim:is_active/0` returns
+`false` and mutating calls return `{error, not_in_simulation}`.
 
 ## Automatic counterexample shrinking and `.sim.cbor` replay
 
-When a seed fails, `dreamvm test --sim` automatically minimizes the failure
-before writing a compact `.sim.cbor` counterexample bundle:
+When a seed fails, `dreamvm test --sim` minimizes the failing schedule before
+writing a compact `.sim.cbor` counterexample bundle:
 
 1. **Fault delta debugging (`ddmin`):** binary-searches injected network and VFS
    faults to strip irrelevant faults while preserving the failure.
 2. **Prefix horizon truncation:** binary-searches `max_turns` down to the
    shortest failing execution prefix.
-3. **Schedule-switch coalescing:** derives independent hierarchical PRNG streams
-   (`SchedChoice`, `NetDelivery`, `VfsFault`, `ActorRng`) from
-   `(master_seed, epoch_id, stream_tag)` and coalesces unnecessary context
-   switches without perturbing actor-internal randomness.
+3. **Schedule-switch coalescing:** removes unnecessary scheduler context
+   switches while keeping actor-internal randomness reproducible.
 
 Replay a saved `.sim.cbor` counterexample to verify bit-identical trace digests
-during debugging or regression verification:
+during debugging or regression checks:
 
 ```console
-$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor
+$ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor --json
 ```
+
+When a replayed scenario reproduces the recorded failure, the command exits
+with status `1` and emits JSON containing `"reproduced": true`,
+`"bit_identical_digest": true`, and `"failure_reason"`. Here
+`bit_identical_digest` confirms that the replayed schedule and trace digest
+match the recorded bundle, while `failure_reason` reports the specific
+invariant or exception outcome. Check `failure_reason` alongside `reproduced`
+whenever you are verifying or bisecting a specific failure mode. Once fixed,
+the same replay command exits with status `0`.
+
+You can also bisect a saved `.sim.cbor` failure across git history with
+`dreamvm debug bisect` (see [Debugging across BEAM and Rust](debugging.md)).
 
 ## Related guides
 
-- [Test from Rust](testing-from-rust.md) for single-VM `#[dreamvm_test::test(sim)]`
-  and `MultiNodeSimCluster` Rust integration tests.
-- [Debugging across BEAM and Rust](debugging.md) for inspecting crashes with
-  `ShadowRing` and `dreamvm mcp`.
+- [Deterministic simulation and chaos example](../../examples/12-deterministic-sim-and-chaos/README.md):
+  runnable `rebar3` + Rust simulation suite with `[[test.sim]]` and shrinking.
+- [Test from Rust](testing-from-rust.md) for `#[dreamvm_test::test(sim)]`,
+  `SimVm`, and `SimCluster` Rust integration tests.
+- [Debugging across BEAM and Rust](debugging.md) for `dreamvm debug replay`,
+  `dreamvm debug bisect`, `ShadowRing`, and `dreamvm mcp`.

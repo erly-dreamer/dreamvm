@@ -1,29 +1,34 @@
 # Phoenix and LiveView on DREAM
 
-DREAM runs the Phoenix application under
-[`acceptance/phoenix_app`](../../acceptance/phoenix_app/) as BEAM code. DREAM
-drives LiveView, Channels, PubSub, Presence, HTTP, TLS, and distribution
-through real daemon processes. That acceptance application uses Elixir views.
-For Rust application logic, use the
-[Tokenboard example](../../examples/tokenboard/) with the typed LiveView SDK
-and shipped generic Phoenix companion.
+DREAM runs standard Phoenix applications (LiveView, Channels, PubSub, Presence,
+HTTP/2, TLS, and distribution) as BEAM code, and also ships `dreamvm-liveview`
+so you can write typed LiveViews in Rust that execute directly on Phoenix's
+LiveView channel process through `DreamVM.LiveView.Adapter`.
 
-## Write the view in Rust
+See [the Phoenix and Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md)
+for a runnable live service-health dashboard combining Phoenix with Rust views,
+`heex!`, `heex_svg!`, `KeyedRows`, and `HostProtocol`. For exact template
+allowlists, phase budgets, and `InternalRoute` rules, read the
+[Phoenix LiveView Rust SDK reference](../reference/rust-sdk/liveview.md).
 
-The [Tokenboard example](../../examples/tokenboard/) runs the counter view,
-while the [LiveView parity suite](../../acceptance/liveview_parity/) exercises
-structural views, a native host service, and independent stock-Phoenix wire and
-browser comparisons.
-Phoenix retains socket assigns; callbacks decode only declared typed fields and
-return final owned values:
+## Write a typed LiveView in Rust
+
+Phoenix retains the socket assigns, change tracking, and diffing; your Rust
+callbacks decode declared typed fields and return the updated assigns:
 
 ```rust
 use dreamvm_liveview::prelude::*;
 
 #[derive(Assigns)]
-struct CounterAssigns { count: i64 }
+struct CounterAssigns {
+    count: i64,
+}
+
 #[derive(LiveEvent)]
-enum Event { Set { count: String } }
+enum Event {
+    Set { count: String },
+}
+
 struct Counter;
 
 impl LiveView for Counter {
@@ -34,193 +39,264 @@ impl LiveView for Counter {
     type Host = NoHost;
 
     fn template() -> &'static Template<CounterAssigns> {
-        heex!(CounterAssigns, "<p>{@count}</p>")
+        heex!(
+            CounterAssigns,
+            "<div><p>{@count}</p><button phx-click=\"set\" phx-value-count=\"10\">Set to 10</button></div>"
+        )
     }
-    fn mount(_: Payload<'_>, _: Payload<'_>, _: Payload<'_>, _: &ViewCtx<'_>)
-        -> Result<ViewAction<Self>, ViewError>
-    {
+
+    fn mount(
+        _params: Payload<'_>,
+        _session: Payload<'_>,
+        _connect_params: Payload<'_>,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         Ok(ViewAction::ready(CounterAssigns { count: 0 }))
     }
-    fn handle_event(Event::Set { count }: Event, mut assigns: CounterAssigns,
-                    _: &ViewCtx<'_>) -> Result<ViewAction<Self>, ViewError>
-    {
+
+    fn handle_event(
+        Event::Set { count }: Event,
+        mut assigns: CounterAssigns,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
         assigns.count = count.parse().map_err(|_| ViewError::InvalidField)?;
         Ok(ViewAction::ready(assigns))
     }
 }
+
 register_live_view!(Counter);
 ```
 
-Browser params/form values are strings; parsing is explicit. Native socket `i64`
-fields remain strict integers across their complete range. `mount` receives route
-params, session, and framework connect params as separate `Payload` values. Read
-fields with `payload.get::<String>("name", ctx.budget())`. Connect params are empty
-on dead render; public replay identity from connected clients still needs app
-validation and supplies no authorization. `ctx.connected()` distinguishes the
-mounts; `ctx.pid()` is their actual BEAM caller.
+Browser form values arrive as strings (parse numeric values explicitly), while
+socket `i64` assigns stay strict integers. `mount` receives route params,
+session, and connect params as separate `Payload` values (`ctx.connected()`
+distinguishes dead renders from live WebSocket mounts). Return
+`ViewAction::Ready(ViewReady::new(assigns).push_event(...)?)` to push client
+events, `.reply(pairs)` to acknowledge an event, or `.push_patch` /
+`.push_navigate` with a checked `InternalRoute`.
 
-For nested forms, derive `Assigns` on the declared record and use it directly in
-`LiveEvent`. For example, `Submit { draft: Draft }` with `Draft { label: String,
-note: Option<String> }` accepts ordinary inputs named `draft[label]` and
-`draft[note]`. Deeper bracket names such as `draft[limits][count]` follow nested
-record types. Nested records read exact canonical atom or binary field names;
-different fields may use different spellings, but both aliases for one field
-are refused. Required fields stay required; a missing optional field or explicit
-nil becomes `None`. Values are never implicitly coerced, so a numeric form input
-still needs a `String` field and application parsing. Root socket assigns and
-record output remain atom-keyed. Custom `Field` readers can use `read_named_field`
-for this same bounded schema policy.
+## Handle nested forms and call a Rust service (`HostProtocol`)
 
-Return `ViewAction::Ready(ViewReady::new(assigns).push_event(...)?)` for an outgoing
-client event, or `.reply(pairs)` for an event acknowledgement. `ViewEffects` also
-supports one `push_patch`/`push_navigate` to a checked `InternalRoute`. `handle_params`
-runs through Phoenix for initial route/patch changes; it is separate from `mount`.
-Server notifications are ordinary typed atom or `{tag, atom_keyed_record}` messages
-handled on the original channel process. No helper process owns view state.
+Derive `Assigns` on a record to decode nested Phoenix form inputs such as
+`draft[label]` and `draft[note]` directly inside `LiveEvent`. When a callback
+needs data or admission from a VM-local Rust service, implement `HostProtocol`
+and return `ViewAction::host(request, continuation)`:
 
-## Compose typed components
+```rust
+use std::time::Duration;
+use dreamvm::prelude::*;
+use dreamvm_liveview::prelude::*;
 
-A component assign type implements `ComponentAssigns` to select its own `heex!`
-`Template`. Use `Component<A>` for a child, `Option<Component<A>>` for conditional
-content, and checked `KeyedRows<A>` for ordered repetition. Each row has an exact
-integer or string `RowKey`; duplicates fail. Stable DOM ids remain an application
-choice for focus and dirty-form behavior. Native `Encode`/`Decode` for these wrappers
-lets a typed app-service reply contain the same structure without a second DTO.
+#[derive(Assigns, Decode, Encode)]
+struct AlertDraft {
+    label: String,
+    note: Option<String>,
+}
 
-The macro accepts complete typed attributes, for example
-`<button disabled={@busy}>Refresh</button>`, escaped `phx-value-*` identifiers,
-and `<a href={@destination}>Open</a>` with `InternalRoute`. SVG has checked finite
-`SvgNumber`/`ViewBox`/`Translate` types and an explicit geometry/text element subset.
-SVG title tooltips support escaped text. Raw HTML, arbitrary dynamic URLs/style,
-inline executable elements and foreign-content integration are unsupported. Keep
-scripts/styles in the application's ordinary layout and packaged assets.
+#[derive(LiveEvent)]
+enum DashboardEvent {
+    Submit { draft: AlertDraft },
+}
 
-Use `heex_svg!` for a component or keyed row inserted inside an existing SVG:
+#[derive(Assigns, Decode, Encode, Request)]
+#[reply(bool)]
+struct SaveAlert {
+    draft: AlertDraft,
+}
+
+struct AlertHost;
+
+impl HostProtocol for AlertHost {
+    type Request = SaveAlert;
+    type Reply = bool;
+    type Continuation = AlertDraft;
+
+    const SERVICES: &'static [HostService] = &[
+        HostService::new("alert_registry", Duration::from_secs(2)),
+    ];
+
+    fn service_index(_req: &Self::Request) -> usize {
+        0
+    }
+}
+
+#[derive(Assigns)]
+struct DashboardAssigns {
+    status: String,
+}
+
+struct DashboardView;
+
+impl LiveView for DashboardView {
+    const NAME: &'static str = "dashboard";
+    type Assigns = DashboardAssigns;
+    type Event = DashboardEvent;
+    type Info = DashboardEvent;
+    type Host = AlertHost;
+
+    fn template() -> &'static Template<DashboardAssigns> {
+        heex!(
+            DashboardAssigns,
+            "<div><p>{@status}</p><form phx-submit=\"submit\"><input name=\"draft[label]\"/><input name=\"draft[note]\"/><button type=\"submit\">Save</button></form></div>"
+        )
+    }
+
+    fn mount(
+        _params: Payload<'_>,
+        _session: Payload<'_>,
+        _connect_params: Payload<'_>,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        Ok(ViewAction::ready(DashboardAssigns {
+            status: "idle".to_owned(),
+        }))
+    }
+
+    fn handle_event(
+        DashboardEvent::Submit { draft }: DashboardEvent,
+        _assigns: DashboardAssigns,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewAction<Self>, ViewError> {
+        let label = draft.label.clone();
+        Ok(ViewAction::host(
+            SaveAlert { draft },
+            AlertDraft { label, note: None },
+        ))
+    }
+
+    fn resume_host(
+        continuation: AlertDraft,
+        reply: Result<bool, HostError>,
+        _original: Option<DashboardAssigns>,
+        _ctx: &ViewCtx<'_>,
+    ) -> Result<ViewReady<DashboardAssigns>, ViewError> {
+        let status = match reply {
+            Ok(true) => format!("saved {}", continuation.label),
+            Ok(false) => format!("rejected {}", continuation.label),
+            Err(_) => "service unavailable".to_owned(),
+        };
+        Ok(ViewReady::new(DashboardAssigns { status }))
+    }
+}
+
+register_live_view!(DashboardView);
+
+#[derive(Default)]
+struct AlertRegistry;
+
+impl TypedGenServer for AlertRegistry {
+    type Calls = HostEnvelope<SaveAlert>;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<HostEnvelope<SaveAlert>> for AlertRegistry {
+    fn handle_call(
+        &mut self,
+        envelope: HostEnvelope<SaveAlert>,
+        _ctx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<bool, Self> {
+        TypedCallReply::Reply(!envelope.request.draft.label.trim().is_empty())
+    }
+}
+
+async fn start_alert_registry(
+    node: &Node,
+) -> Result<ProcessHandle, dreamvm::process::SpawnError> {
+    node.spawn_service(
+        ServiceSpec::typed(AlertRegistry::default).registered(atom("alert_registry")),
+    )
+    .await
+}
+# fn main() {}
+```
+
+Mount `DashboardView` in your Phoenix router by passing its `NAME` under the
+`"dreamvm_view"` session key to `DreamVM.LiveView.Adapter`:
+
+```elixir
+live_session :dashboard, session: %{"dreamvm_view" => "dashboard"} do
+  live("/dashboard", DreamVM.LiveView.Adapter, :index)
+end
+```
+
+When a callback returns `ViewAction::host(SaveAlert { draft }, continuation)`,
+`DreamVM.LiveView.Adapter` calls the registered Rust service with
+`{self(), request}` (decoded on the service side as `HostEnvelope<SaveAlert>`),
+and invokes `resume_host(continuation, reply, original_assigns, ctx)` with
+either the typed reply or `HostError` (`Timeout`, `ServerDown`, or
+`InvalidReply`). Validate authorization claims inside the service and monitor
+`envelope.subscriber` for `DOWN` cleanup rather than subscribing on a
+disconnected mount.
+
+## Compose typed HTML and SVG components
+
+Implement `ComponentAssigns` to reuse nested templates via `Component<A>`,
+`Option<Component<A>>`, and `KeyedRows<A>` (ordered rows with unique integer or
+string `RowKey` values). Deriving `Encode` and `Decode` alongside `Assigns`
+lets a Rust service reply carry the same component types directly without a
+separate DTO.
+
+Use `heex!` for HTML roots and components, and `heex_svg!` for fragments
+inserted inside an existing `<svg>` element:
 
 ```rust
 # use dreamvm_liveview::prelude::*;
 #[derive(Assigns)]
-struct DiagramNode { label: String, destination: InternalRoute }
+struct DiagramNode {
+    label: String,
+    destination: InternalRoute,
+}
+
 impl ComponentAssigns for DiagramNode {
     fn template() -> &'static Template<Self> {
-        heex_svg!(Self, "<g><a href={@destination}><title>{@label}</title><circle r=\"4\"/></a></g>")
+        heex_svg!(
+            Self,
+            "<g><a href={@destination}><title>{@label}</title><circle r=\"4\"/></a></g>"
+        )
     }
 }
 ```
 
-The macro emits a fragment without a wrapper. Insert its `Component` or
-`KeyedRows` field inside the parent's `<svg>`. Ordinary `heex!` components enter
-HTML slots; a complete `<svg>` authored inside `heex!` remains ordinary HTML
-content. Mismatched structural insertion returns `ViewError::InvalidContext`
-before publishing a render. SVG `title`/`desc` slots accept escaped scalar text,
-with structural children refused even for empty rows. An absent option safely
-clears content; a present option is checked. LiveView roots use `heex!`, while
-`heex_svg!` is for SVG children. These checks share the original render budget.
+`heex!` and `heex_svg!` validate elements, attributes, and `{@field}` slots at
+compile time (for example, `disabled={@busy}` for HTML booleans, `href={@destination}`
+with `InternalRoute::parse`, and finite `SvgNumber` / `ViewBox` / `Translate`
+for SVG geometry). Keep JavaScript and stylesheets in your Phoenix layout and
+static assets. See the
+[LiveView SDK reference](../reference/rust-sdk/liveview.md) for the full
+element allowlist, `InternalRoute` rules, nested record key policy, and phase
+`Limits`.
 
-Build query strings with an ordinary query serializer, then validate the resulting
-local path with `InternalRoute::parse`. Percent-encoded backslash (`%5C` or `%5c`)
-is supported in query keys, query values and fragments. This preserves identities
-containing quoted text or backslash paths without changing the selected path.
-For example, `/inspect?key%5Cname=value%5Cpath#section%5Ctail` stays a local route.
-Raw backslashes are rejected everywhere; encoded slash/backslash remains rejected
-in the path. Raw ASCII controls/spaces, encoded ASCII controls and malformed
-percent escapes also fail validation.
+## Run, live-reload, and deploy
 
-Validation preserves the encoded route and never decodes it. Let Phoenix decode
-query parameters normally; a literal `%5C` value encoded as `%255C` must not be
-URL-decoded a second time. A fragment is separate from the HTTP request target;
-its effect follows ordinary browser/Phoenix navigation. Applications still validate
-selection and authorize work independently of this route type.
-
-One native call prepares the complete selected render tree under shared depth,
-node, byte, row and map-work bounds. Child/row closures use immutable prepared
-values; Phoenix owns actual `Rendered`/`Comprehension` diffing. Removing an optional
-child clears it with empty content; an unchanged tracked slot uses nil. Untracked
-rendering always includes every dynamic. Limits are correctness backstops, not
-hostile-tenant isolation or transport budgets.
-
-## Reach an app-owned Rust service
-
-Use `HostProtocol` when a callback needs bounded admission or a published snapshot.
-Its compiled `SERVICES` resolve inside the executing VM; a pure `service_index`
-match selects among at most eight `HostService::new(name, timeout)` capabilities.
-The native service captures its app capability through ordinary `ServiceSpec`
-construction or `Node::spawn_named_service_once`. Its `Request` implements native `Request` with the same
-`Reply` type as `HostProtocol`; records derive both `Assigns` and native `Encode`/`Decode`,
-and finite messages derive `LiveEvent` plus matching native codecs. Explicit renames
-must agree in both derives.
-
-Return `ViewAction::host(request, continuation)`. The companion calls the real
-service with `{self(), request}`. Native `HostEnvelope<Q>` implements
-`Encode`/`Decode`/`Request` and is directly usable as `TypedGenServer::Calls` with a
-`HandleCall<HostEnvelope<Q>>` handler. The envelope subscriber is the channel
-address, not an authentication claim. Validate app-run/auth-generation claims in
-the app service and use existing `ServiceContext::monitor`/`send` plus `DOWN` handling
-for subscription cleanup. A disconnected mount must not subscribe.
-
-`resume_host(continuation, reply, original, ctx)` returns `ViewReady` directly.
-Original is `None` for mount and contains socket assigns for later callbacks.
-Temporary pre-host assigns are discarded, and no intermediate push, navigation
-or event acknowledgement is applied. Host failure is a typed `Timeout`/`ServerDown`/
-`InvalidReply` input; caller exit or VM stop suppresses the continuation. A timeout
-cannot establish that the service refused an effect: retain operation identity
-and use read-only acknowledgement recovery rather than automatically retrying.
-
-The service must reply promptly with accepted/busy/rejected or already published
-data. Native I/O/RPC/worker settlement runs under its existing worker owners,
-which later send ordinary info messages. Reserved cleanup admission and replay
-rules belong to the app protocol. No global app map or host-runtime hook is needed.
-
-The [Tokenboard example README](../../examples/tokenboard/README.md) gives its
-host-Mix setup, and the
-[LiveView parity README](../../acceptance/liveview_parity/README.md) documents
-the independent stock-Phoenix wire and browser comparisons. A production
-application owns its locked BEAM application, endpoint,
-router, layout, framework assets and offline runtime packaging. Compile the public
-`dreamvm_liveview_adapter.ex` source or load the shipped fixture. A consumer using
-a newer patched framework graph must qualify that exact graph separately.
-
-## Run the Elixir acceptance application
-
-Install the pinned tools and prepare the fixture from the workspace root:
+Inside a `dreamvm.toml` Phoenix project, start the interactive development loop
+with:
 
 ```console
-mise install
-just acceptance-fixtures
+cd examples/10-phoenix-rust-liveview
+dreamvm dev
 ```
 
-Run the Phoenix feature check or the full acceptance suite:
+`dreamvm dev` prepares `Elixir.DreamVM.LiveView.Adapter.beam`, preloads linked
+Rust LiveView crates, starts Phoenix, and reloads Elixir, HEEx, and Rust edits
+together. For production deployment, assemble one executable with
+`dreamvm build --locked` (producing `build/<project.name>`) or run an existing
+Mix release tree as described in the
+[deployment reference](../reference/operations/deployment.md).
+
+To verify DREAM's Elixir Phoenix acceptance suite (HTTP/2, TLS, LiveView
+WebSockets, Channels, PubSub, Presence, and multi-node clusters):
 
 ```console
+just acceptance-fixtures
 just acceptance-test phoenix_features
 just acceptance
 ```
 
-The feature test covers JSON endpoints and BEAM application behavior. Other
-acceptance binaries cover LiveView WebSocket joins and events, cross-node
-PubSub and Presence, Channels, HTTP/2, and TLS. See the
-[acceptance guide](../reference/rust-sdk/acceptance.md) for the exact test
-surface and commands.
+## Related reading
 
-## Develop and deploy
-
-The assembled executable can run the application's Mix commands:
-
-```console
-./build/bin/dreamvm mix phx.server
-```
-
-`just acceptance-phoenix-reload` edits an Elixir module and resource, then
-checks that Phoenix serves the new revision. For an existing Mix release,
-use DREAM's compatibility entries as described in [Deployment](deployment.md).
-
-Runtime-installed compiled Rust service factories can be started from BEAM;
-see [Use Erlang and Rust](erlang-with-rust.md). Use a service when Rust should
-own its receive loop and service state. A Rust LiveView instead supplies
-callbacks to Phoenix while its socket retains the assigns.
-
-See the [Rust LiveView SDK reference](../reference/rust-sdk/liveview.md) for
-exact template allowlists, default phase admission budgets, `InternalRoute`
-rules, and `HostProtocol` contracts, [known limitations](../reference/known-limitations.md)
-before a production trial, and [What works today](../reference/what-works.md)
-for the checked scenarios.
+- [Phoenix and Rust LiveView example](../../examples/10-phoenix-rust-liveview/README.md)
+- [Phoenix LiveView Rust SDK reference](../reference/rust-sdk/liveview.md)
+- [Interactive development and hot reload](dev-workflow-and-hot-reload.md)
+- [Test from BEAM](testing-from-beam.md) for running acceptance suites
+- [DREAM features](../features.md) and [Known limitations](../reference/known-limitations.md)
