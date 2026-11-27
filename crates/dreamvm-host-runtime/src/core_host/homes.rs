@@ -7088,7 +7088,7 @@ impl CoreNode {
         budget: crate::sdk::EntryBudget,
     ) -> Result<DetachedTermSlab, crate::sdk::BoundedEvalError> {
         use crate::sdk::BoundedEvalError;
-        const IDLE_POLL: Duration = Duration::from_millis(10);
+        const IDLE_POLL: Duration = Duration::from_millis(1);
 
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(BoundedEvalError::Eval(EvalError::VmStopped));
@@ -7128,49 +7128,38 @@ impl CoreNode {
         let start_reds = total_reds();
         let mut acc_actor_reds = 0u64;
         let mut idle_left = budget.max_idle;
-        let mut paid_until_ms: Option<u64> = None;
 
-        let mut run_under_budget = |runner_pid: RawWord,
-                                    phase_start_turns: u64|
-         -> Result<
-            dreamvm_core_exec::CompletedActorRecord,
-            BoundedEvalError,
-        > {
-            let spawned_at = Instant::now();
-            loop {
-                if let Some(done) = self.inner.take_completed_record(runner_pid) {
-                    acc_actor_reds = acc_actor_reds.saturating_add(done.total_reds);
+        let mut run_under_budget =
+            |runner_pid: RawWord,
+             phase_start_turns: u64|
+             -> Result<dreamvm_core_exec::CompletedActorRecord, BoundedEvalError> {
+                let spawned_at = Instant::now();
+                loop {
+                    if let Some(done) = self.inner.take_completed_record(runner_pid) {
+                        acc_actor_reds = acc_actor_reds.saturating_add(done.total_reds);
+                        let used = total_reds().saturating_sub(start_reds).max(acc_actor_reds);
+                        if used > budget.max_reductions {
+                            return Err(BoundedEvalError::ReductionLimit { used });
+                        }
+                        return Ok(done);
+                    }
+                    if self.inner.stopped.load(Ordering::Acquire) {
+                        self.reap_killed_eval_runner(runner_pid);
+                        return Err(BoundedEvalError::Eval(EvalError::VmStopped));
+                    }
                     let used = total_reds().saturating_sub(start_reds).max(acc_actor_reds);
                     if used > budget.max_reductions {
+                        let _ = self.exit_raw(runner_pid, "kill");
+                        self.reap_killed_eval_runner(runner_pid);
                         return Err(BoundedEvalError::ReductionLimit { used });
                     }
-                    return Ok(done);
-                }
-                if self.inner.stopped.load(Ordering::Acquire) {
-                    self.reap_killed_eval_runner(runner_pid);
-                    return Err(BoundedEvalError::Eval(EvalError::VmStopped));
-                }
-                let used = total_reds().saturating_sub(start_reds).max(acc_actor_reds);
-                if used > budget.max_reductions {
-                    let _ = self.exit_raw(runner_pid, "kill");
-                    self.reap_killed_eval_runner(runner_pid);
-                    return Err(BoundedEvalError::ReductionLimit { used });
-                }
-                let started_running = total_turns() > phase_start_turns
-                    || spawned_at.elapsed() >= Duration::from_millis(5);
-                if started_running && !has_active_work() {
-                    if let Some(deadline) = dir.earliest_timer_deadline() {
-                        let now_ms = dir.current_clock_ms();
-                        let unpaid_from = now_ms.max(paid_until_ms.unwrap_or(now_ms));
-                        let charge = Duration::from_millis(deadline.saturating_sub(unpaid_from));
-                        let Some(rem) = idle_left.checked_sub(charge) else {
-                            let _ = self.exit_raw(runner_pid, "kill");
-                            self.reap_killed_eval_runner(runner_pid);
-                            return Err(BoundedEvalError::IdleLimit);
-                        };
-                        idle_left = rem;
-                        paid_until_ms = Some(paid_until_ms.map_or(deadline, |p| p.max(deadline)));
-                    } else {
+                    let started_running = total_turns() > phase_start_turns
+                        || spawned_at.elapsed() >= Duration::from_millis(5);
+                    // Idle time is measured, not predicted from the earliest timer:
+                    // a message from a port, a native process or the host can end
+                    // the wait before any timer does, and the scheduler counters
+                    // read here can show a just-woken process as idle for a moment.
+                    if started_running && !has_active_work() {
                         let step = idle_left.min(IDLE_POLL);
                         if step.is_zero() {
                             let _ = self.exit_raw(runner_pid, "kill");
@@ -7178,14 +7167,13 @@ impl CoreNode {
                             return Err(BoundedEvalError::IdleLimit);
                         }
                         let t0 = Instant::now();
-                        std::thread::sleep(step.min(Duration::from_millis(2)));
+                        std::thread::sleep(step);
                         idle_left = idle_left.saturating_sub(t0.elapsed());
                         continue;
                     }
+                    std::thread::sleep(Duration::from_micros(250));
                 }
-                std::thread::sleep(Duration::from_micros(250));
-            }
-        };
+            };
 
         if args.len() <= 255 && !self.inner.exported(module, function, args.len()) {
             let Some(check_args) = self

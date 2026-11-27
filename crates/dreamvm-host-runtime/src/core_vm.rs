@@ -911,12 +911,13 @@ pub enum BoundedRunError {
         /// Reductions consumed when the run stopped.
         used: u64,
     },
-    /// Nothing was runnable and the next wait did not fit in `budget.max_idle`.
+    /// Nothing was runnable for longer than `budget.max_idle`.
     #[error("the run would have waited longer than its idle budget")]
     IdleLimit,
 }
 
 const BOUNDED_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+const BOUNDED_MULTI_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
 fn total_dir_reductions(dir: &dreamvm_core_actor::PidSlotDirectory) -> u64 {
     dir.shards
@@ -2567,8 +2568,9 @@ impl VmIsolate {
     /// Returns [`BoundedRunError::Vm`] with what [`Self::run_scheduled_etf`]
     /// would return, [`BoundedRunError::ReductionLimit`] once cumulative
     /// reductions exceed `budget.max_reductions`, or
-    /// [`BoundedRunError::IdleLimit`] when nothing is runnable and the next
-    /// wait does not fit in `budget.max_idle`.
+    /// [`BoundedRunError::IdleLimit`] once the run has spent `budget.max_idle`
+    /// with nothing runnable. A single-scheduler isolate, which advances its own
+    /// timers, reports it as soon as the next timer falls outside the budget.
     pub fn run_scheduled_etf_bounded(
         &mut self,
         module: &str,
@@ -2765,32 +2767,20 @@ impl VmIsolate {
                     }
                     let started_running = total_dir_turns(&self.dir) > start_turns
                         || spawned_at.elapsed() >= std::time::Duration::from_millis(5);
+                    // Scheduler threads run this pool, so this loop measures idle
+                    // time: the counters it reads can show a just-woken process
+                    // as idle for a moment, while the earliest timer may belong
+                    // to another process.
                     if started_running && !dir_has_active_work(&self.dir) {
-                        if let Some(deadline) = self.dir.earliest_timer_deadline() {
-                            let now_ms = self.dir.current_clock_ms();
-                            let unpaid_from = now_ms.max(paid_until_ms.unwrap_or(now_ms));
-                            let charge = std::time::Duration::from_millis(
-                                deadline.saturating_sub(unpaid_from),
-                            );
-                            if let Some(rem) = idle_left.checked_sub(charge) {
-                                idle_left = rem;
-                                paid_until_ms =
-                                    Some(paid_until_ms.map_or(deadline, |p| p.max(deadline)));
-                            } else {
-                                self.kill_and_reap_multi_runner(root_pid);
-                                break Err(BoundedRunError::IdleLimit);
-                            }
-                        } else {
-                            let step = idle_left.min(BOUNDED_IDLE_POLL);
-                            if step.is_zero() {
-                                self.kill_and_reap_multi_runner(root_pid);
-                                break Err(BoundedRunError::IdleLimit);
-                            }
-                            let t0 = std::time::Instant::now();
-                            std::thread::sleep(step.min(std::time::Duration::from_millis(2)));
-                            idle_left = idle_left.saturating_sub(t0.elapsed());
-                            continue;
+                        let step = idle_left.min(BOUNDED_MULTI_IDLE_POLL);
+                        if step.is_zero() {
+                            self.kill_and_reap_multi_runner(root_pid);
+                            break Err(BoundedRunError::IdleLimit);
                         }
+                        let t0 = std::time::Instant::now();
+                        std::thread::sleep(step);
+                        idle_left = idle_left.saturating_sub(t0.elapsed());
+                        continue;
                     }
                     std::thread::sleep(std::time::Duration::from_micros(250));
                 };
@@ -5682,7 +5672,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
         );
         assert!(
             mt_t0.elapsed() < std::time::Duration::from_millis(500),
-            "Multi distant timer should fail without sleeping via shard timer_wheel hint"
+            "Multi distant timer should fail once the budget is spent, without waiting for it"
         );
     }
 

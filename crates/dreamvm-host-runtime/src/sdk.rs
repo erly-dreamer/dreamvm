@@ -517,11 +517,12 @@ impl EvalError {
 ///
 /// - `max_reductions` bounds cumulative VM reductions while the evaluation runs,
 ///   checked between scheduler turns.
-/// - `max_idle` bounds time spent with nothing runnable. Each VM timer wait is
-///   charged up front from its deadline before sleeping, so a timer further away
-///   than what remains ends the evaluation immediately without sleeping.
-///   Runnable processes never consume the idle budget, so host load does not
-///   exhaust it.
+/// - `max_idle` bounds the wall time the evaluation spends with no BEAM process
+///   runnable, such as a `receive` waiting for a message or a timer. Once those
+///   waits add up to `max_idle` the evaluation ends, so a wait for a timer
+///   further away than the remaining budget ends it when the budget runs out,
+///   not at the timer. Time while any process is runnable is not charged. On a
+///   busy host a timer can fire a little late, and that delay counts as waiting.
 /// - Neither limit interrupts native code that does not yield, and neither
 ///   bounds memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

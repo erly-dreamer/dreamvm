@@ -29,7 +29,8 @@ const PROBE_ERL: &str = "\
     short_recv_timer/0,
     overlapping_timers/0,
     spawn_bg_distant_bif_timer/0,
-    stop_bg/1
+    stop_bg/1,
+    await_host_wake/0
 ]).
 add(A, B) -> A + B.
 burn(0) -> 42;
@@ -53,8 +54,8 @@ distant_recv_timer() ->
 short_recv_timer() ->
     receive never -> ok after 5 -> 99 end.
 overlapping_timers() ->
-    _ = erlang:send_after(20, self(), first),
-    _ = erlang:send_after(35, self(), second),
+    _ = erlang:send_after(50, self(), first),
+    _ = erlang:send_after(100, self(), second),
     receive first ->
         receive second -> 77 end
     end.
@@ -67,6 +68,9 @@ spawn_bg_distant_bif_timer() ->
     end),
     receive armed -> Pid end.
 stop_bg(P) -> P ! stop, ok.
+await_host_wake() ->
+    register(sdk_bounded_waiter, self()),
+    receive wake -> 88 after 60000 -> timeout end.
 ";
 
 #[derive(Decode, Encode, Request)]
@@ -178,7 +182,7 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
     );
     assert!(
         t0.elapsed() < Duration::from_secs(1),
-        "distant BIF timer should fail without waiting 60s"
+        "distant BIF timer should fail once the budget is spent, without waiting 60s"
     );
 
     let t1 = Instant::now();
@@ -194,14 +198,14 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
     );
     assert!(
         t1.elapsed() < Duration::from_millis(500),
-        "distant receive-after timer should fail up front via shard timer_wheel hint"
+        "distant receive-after timer should fail once the budget is spent, without waiting 60s"
     );
 
-    // Overlapping timers (20ms and 35ms) span 35ms total; a 50ms budget must not
-    // multiply-charge the shared [0..20ms] window.
+    // Overlapping timers (50 ms and 100 ms) wait 100 ms in all, which fits a
+    // 130 ms budget; charging each timer's own span would take 150 ms.
     let overlap_budget = EntryBudget {
         max_reductions: 500_000,
-        max_idle: Duration::from_millis(50),
+        max_idle: Duration::from_millis(130),
     };
     let overlap_val: i64 = node
         .eval_bounded_blocking(
@@ -210,7 +214,7 @@ fn eval_bounded_enforces_reduction_and_idle_budgets() {
             &[] as &[i64],
             overlap_budget,
         )
-        .expect("overlapping timers charge incremental span");
+        .expect("overlapping timers are charged the time they overlap once");
     assert_eq!(overlap_val, 77);
 
     // A background 30s BIF timer must not starve a 5ms receive-after sleep.
@@ -252,6 +256,46 @@ impl PipeIdle for Duration {
             max_idle: self,
         }
     }
+}
+
+/// A wait ended by a message from outside the VM is charged for the time it
+/// actually took, not for the distant timer that would otherwise end it.
+#[test]
+fn eval_bounded_charges_the_wait_a_host_message_ends() {
+    let vm = boot_with_probe();
+    let node = vm.node();
+    let waiter = Atom::from_utf8(b"sdk_bounded_waiter").expect("atom");
+    let wake = Atom::from_utf8(b"wake").expect("atom");
+
+    let sender = std::thread::spawn({
+        let node = node.clone();
+        move || {
+            let give_up = Instant::now() + TIMEOUT;
+            // The send fails until the runner has registered its name.
+            loop {
+                std::thread::sleep(Duration::from_millis(20));
+                if node.send_blocking(waiter.clone(), wake.clone()).is_ok() {
+                    break;
+                }
+                assert!(Instant::now() < give_up, "waiter never registered");
+            }
+        }
+    });
+    let woken: i64 = node
+        .eval_bounded_blocking(
+            "sdk_bounded_ic_probe",
+            "await_host_wake",
+            &[] as &[i64],
+            EntryBudget {
+                max_reductions: 500_000,
+                max_idle: Duration::from_millis(500),
+            },
+        )
+        .expect("a 20 ms wait for a host message fits a 500 ms idle budget");
+    assert_eq!(woken, 88);
+    sender.join().expect("sender thread");
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
 #[test]

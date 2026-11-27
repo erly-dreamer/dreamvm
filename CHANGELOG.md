@@ -96,6 +96,14 @@ process and the VM keeps running; it used to unwind the scheduler thread. A
 port's wire number is its id and generation only, as in OTP; the home
 scheduler used to occupy high bits an OTP peer never sees.
 
+`EntryBudget::max_idle` for `Node::eval_bounded` and a multi-scheduler
+`VmIsolate::run_scheduled_etf_bounded` is now the wall time the run spends with
+nothing runnable. It used to be charged up front from the earliest timer
+deadline in the VM, which ended a run waiting for a host or port message when
+some unrelated timer was further away than the budget, and could fail a run
+whose own timers fit when it read the deadline as a timer fired. A wait for a
+distant timer now ends the run when the budget runs out instead of at once.
+
 A map of more than 32 keys now uses DREAM's 32-way HAMT, which supersedes the
 earlier OTP-shaped trie. Unordered traversal, formatted output, plain ETF
 entry order, and layout-dependent debug sizes can differ from OTP. Ordered
