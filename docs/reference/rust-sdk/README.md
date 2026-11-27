@@ -53,7 +53,7 @@ compilation profiles (`actors`, `actors + cluster`, `beam-core`, and `full`):
 | `full` (default features) | Native processes, full OTP 29 + Elixir BEAM execution, Cranelift JIT, I/O, crypto, mTLS distribution, and Rustler SDK | The application runs full Erlang, Elixir, Gleam, or Phoenix workloads |
 
 Runtime-installed compiled Rust process factories support
-`dreamvm:spawn_native/2,3`. Linked `#[bif]` functions and supported Rustler callbacks let BEAM code call
+`dreamvm_native:spawn_link/2,3`. Linked `#[bif]` functions and supported Rustler callbacks let BEAM code call
 application Rust functions. Rustler wrappers activate those callbacks during
 module load.
 

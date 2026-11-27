@@ -112,6 +112,10 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
     verbs.extend(scan_registered_verbs(&root)?);
     deduplicate_beam_verbs(&mut verbs)?;
     cross_check_against_registry(&verbs)?;
+    verbs.retain(|v| {
+        !(v.tier == "internal" && v.function.starts_with("__") && v.function.ends_with("__"))
+    });
+    extend_with_support_module_exports(&root, &mut verbs)?;
 
     let surface = scan_sdk_surface(&root)?;
     let rendered = render(&verbs, &surface);
@@ -167,6 +171,159 @@ fn deduplicate_beam_verbs(verbs: &mut Vec<BeamVerb>) -> Result<(), String> {
     }
     verbs.dedup();
     Ok(())
+}
+
+/// Include public Erlang-visible `dreamvm*` and Elixir `DreamVM.*` support-module exports
+/// (`dreamvm`, `dreamvm_native`, `dreamvm_debug`, `dreamvm_sim`, `dreamvm_grain`,
+/// `DreamVM`, `DreamVM.Native`, `DreamVM.Grain`, `DreamVM.Sim`, `DreamVM.Debug`, and
+/// `DreamVM.LiveView.Adapter`).
+fn extend_with_support_module_exports(
+    root: &Path,
+    verbs: &mut Vec<BeamVerb>,
+) -> Result<(), String> {
+    const SUPPORT_FIXTURES: &[(&str, &str, &str)] = &[
+        (
+            "dreamvm",
+            "crates/dreamvm-host-runtime/fixtures/dreamvm.beam",
+            "dreamvm-core-exec",
+        ),
+        (
+            "dreamvm_native",
+            "crates/dreamvm-host-runtime/fixtures/dreamvm_native.beam",
+            "dreamvm-host-runtime",
+        ),
+        (
+            "dreamvm_debug",
+            "crates/dreamvm-host-runtime/fixtures/dreamvm_debug.beam",
+            "dreamvm-core-exec",
+        ),
+        (
+            "dreamvm_sim",
+            "crates/dreamvm-host-runtime/fixtures/dreamvm_sim.beam",
+            "dreamvm-core-exec",
+        ),
+        (
+            "dreamvm_grain",
+            "crates/dreamvm-host-runtime/fixtures/dreamvm_grain.beam",
+            "dreamvm-host-runtime",
+        ),
+        (
+            "DreamVM.Grain",
+            "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Grain.beam",
+            "dreamvm-host-runtime",
+        ),
+        (
+            "DreamVM.LiveView.Adapter",
+            "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
+            "dreamvm-liveview",
+        ),
+    ];
+
+    let mut existing: BTreeSet<(String, String, u32)> = verbs
+        .iter()
+        .map(|v| (v.module.clone(), v.function.clone(), v.arity))
+        .collect();
+
+    for &(module, rel_path, default_home) in SUPPORT_FIXTURES {
+        let beam_path = root.join(rel_path);
+        let bytes = std::fs::read(&beam_path)
+            .map_err(|e| format!("reading {}: {e}", beam_path.display()))?;
+        let parsed = erly_beam::ParsedBeam::parse(&bytes)
+            .map_err(|e| format!("parsing {}: {e}", beam_path.display()))?;
+        let exports = parsed
+            .exports()
+            .map_err(|e| format!("decoding ExpT of {}: {e}", beam_path.display()))?;
+        for exp in exports {
+            let raw_name = exp.name.as_str();
+            let (fname, arity) = match raw_name.strip_prefix("MACRO-") {
+                Some(macro_name) if exp.arity >= 1 => (macro_name, exp.arity - 1),
+                _ => (raw_name, exp.arity),
+            };
+            if fname == "module_info"
+                || fname == "behaviour_info"
+                || fname == "__info__"
+                || (fname != "__using__" && fname.starts_with("__") && fname.ends_with("__"))
+            {
+                continue;
+            }
+            if existing.insert((module.to_owned(), fname.to_owned(), arity)) {
+                verbs.push(BeamVerb {
+                    module: module.to_owned(),
+                    function: fname.to_owned(),
+                    arity,
+                    tier: "experimental".to_owned(),
+                    home: default_home.to_owned(),
+                });
+            }
+        }
+    }
+
+    let elixir_src_path = root.join("crates/dreamvm-embedded-bundles/sources/dreamvm_elixir.ex");
+    let elixir_src = std::fs::read_to_string(&elixir_src_path)
+        .map_err(|e| format!("reading {}: {e}", elixir_src_path.display()))?;
+    for (module, fname, arity) in parse_elixir_wrapper_defs(&elixir_src) {
+        if existing.insert((module.clone(), fname.clone(), arity)) {
+            verbs.push(BeamVerb {
+                module,
+                function: fname,
+                arity,
+                tier: "experimental".to_owned(),
+                home: "dreamvm-embedded-bundles".to_owned(),
+            });
+        }
+    }
+
+    verbs.sort();
+    Ok(())
+}
+
+/// Extract `(module_name, fn_name, arity)` public `def` exports (including defaulted parameters)
+/// from `crates/dreamvm-embedded-bundles/sources/dreamvm_elixir.ex`.
+fn parse_elixir_wrapper_defs(src: &str) -> Vec<(String, String, u32)> {
+    let mut out = Vec::new();
+    let mut current_mod: Option<String> = None;
+    for raw_line in src.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("defmodule ")
+            && let Some(mod_name) = rest.split_whitespace().next()
+        {
+            current_mod = Some(mod_name.to_owned());
+            continue;
+        }
+        if line == "end" {
+            // Top-level `defmodule ... end` blocks in `dreamvm_elixir.ex` are unindented.
+            if !raw_line.starts_with(' ') {
+                current_mod = None;
+            }
+            continue;
+        }
+        let Some(ref module) = current_mod else {
+            continue;
+        };
+        let Some(rest) = line.strip_prefix("def ") else {
+            continue;
+        };
+        let head = rest.split(", do:").next().unwrap_or(rest).trim();
+        if let Some((fname, inside)) = head.split_once('(') {
+            let args_part = inside.rsplit_once(')').map_or(inside, |(a, _)| a).trim();
+            if args_part.is_empty() {
+                out.push((module.clone(), fname.trim().to_owned(), 0));
+            } else {
+                let parts: Vec<&str> = args_part.split(',').map(str::trim).collect();
+                let total = parts.len() as u32;
+                let defaults = parts.iter().filter(|p| p.contains(r"\\")).count() as u32;
+                for arity in (total - defaults)..=total {
+                    out.push((module.clone(), fname.trim().to_owned(), arity));
+                }
+            }
+        } else {
+            let fname = head.split_whitespace().next().unwrap_or_default();
+            if !fname.is_empty() {
+                out.push((module.clone(), fname.to_owned(), 0));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -582,7 +739,42 @@ fn enforce_prelude_is_owned(
 // Source 3: the SDK's re-export tree.
 // ---------------------------------------------------------------------------
 
+fn resolve_default_sdk_features(root: &Path) -> Result<BTreeSet<String>, String> {
+    let cargo_toml = root.join("crates/dreamvm/Cargo.toml");
+    let text = std::fs::read_to_string(&cargo_toml)
+        .map_err(|e| format!("reading {}: {e}", cargo_toml.display()))?;
+    let parsed: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", cargo_toml.display()))?;
+    let features = parsed
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| format!("{}: missing [features] table", cargo_toml.display()))?;
+
+    let mut active = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if features.contains_key("default") {
+        queue.push_back("default".to_owned());
+    }
+    while let Some(feat) = queue.pop_front() {
+        if !active.insert(feat.clone()) {
+            continue;
+        }
+        if let Some(entries) = features.get(&feat).and_then(toml::Value::as_array) {
+            for entry in entries {
+                if let Some(dep_feat) = entry.as_str()
+                    && features.contains_key(dep_feat)
+                    && !active.contains(dep_feat)
+                {
+                    queue.push_back(dep_feat.to_owned());
+                }
+            }
+        }
+    }
+    Ok(active)
+}
+
 fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
+    let default_features = resolve_default_sdk_features(root)?;
     let path = root.join("crates/dreamvm/src/lib.rs");
     let text =
         std::fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
@@ -593,10 +785,10 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
     let mut prelude: BTreeSet<String> = BTreeSet::new();
     for item in &parsed.items {
         let syn::Item::Mod(m) = item else { continue };
-        if m.ident != "prelude" || !default_feature_enabled(&m.attrs) {
+        if m.ident != "prelude" || !default_feature_enabled(&m.attrs, &default_features) {
             continue;
         }
-        for (_, name) in mod_reexports(m) {
+        for (_, name) in mod_reexports(m, &default_features) {
             prelude.insert(name);
         }
     }
@@ -608,11 +800,17 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
         if m.ident == "prelude"
             || !matches!(m.vis, syn::Visibility::Public(_))
             || is_doc_hidden(&m.attrs)
-            || !default_feature_enabled(&m.attrs)
+            || !default_feature_enabled(&m.attrs, &default_features)
         {
             continue;
         }
-        collect_sdk_modules(m, &m.ident.to_string(), &path, &mut modules)?;
+        collect_sdk_modules(
+            m,
+            &m.ident.to_string(),
+            &path,
+            &default_features,
+            &mut modules,
+        )?;
     }
 
     if modules.is_empty() {
@@ -630,17 +828,59 @@ fn collect_sdk_modules(
     module: &syn::ItemMod,
     name: &str,
     source: &Path,
+    default_features: &BTreeSet<String>,
     modules: &mut Vec<SdkModule>,
 ) -> Result<(), String> {
-    let tier = doc_tier(&module.attrs).ok_or_else(|| {
-        format!(
-            "{}: SDK module `{name}` has no `Stability:` tier in its header.\n\
-             Every author-facing module carries a tier (acceptance gate 4). Tiers: {}.",
-            source.display(),
-            TIERS.join(" | ")
-        )
-    })?;
-    let exported: Vec<RustItem> = mod_reexports(module)
+    let loaded_external = if module.content.is_none() {
+        let parent_dir = source
+            .parent()
+            .ok_or_else(|| format!("{} has no parent directory", source.display()))?;
+        let ident = module.ident.to_string();
+        let direct = parent_dir.join(format!("{ident}.rs"));
+        let mod_rs = parent_dir.join(&ident).join("mod.rs");
+        let file_path = if direct.is_file() {
+            direct
+        } else if mod_rs.is_file() {
+            mod_rs
+        } else {
+            return Err(format!(
+                "{}: out-of-line SDK module `{name}` not found at {} or {}",
+                source.display(),
+                direct.display(),
+                mod_rs.display()
+            ));
+        };
+        let text = std::fs::read_to_string(&file_path)
+            .map_err(|e| format!("reading {}: {e}", file_path.display()))?;
+        let parsed =
+            syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file_path.display()))?;
+        Some((file_path, parsed))
+    } else {
+        None
+    };
+
+    let (effective_source, body_items): (&Path, &[syn::Item]) =
+        match (&module.content, &loaded_external) {
+            (Some((_, items)), _) => (source, items.as_slice()),
+            (None, Some((path, parsed))) => (path.as_path(), parsed.items.as_slice()),
+            (None, None) => (source, &[]),
+        };
+
+    let tier = doc_tier(&module.attrs)
+        .or_else(|| {
+            loaded_external
+                .as_ref()
+                .and_then(|(_, parsed)| doc_tier(&parsed.attrs))
+        })
+        .ok_or_else(|| {
+            format!(
+                "{}: SDK module `{name}` has no `Stability:` tier in its header.\n\
+                 Every author-facing module carries a tier (acceptance gate 4). Tiers: {}.",
+                effective_source.display(),
+                TIERS.join(" | ")
+            )
+        })?;
+    let exported: Vec<RustItem> = mod_items_and_reexports(body_items, default_features)
         .into_iter()
         .map(|(origin, name)| RustItem {
             name,
@@ -655,20 +895,23 @@ fn collect_sdk_modules(
         items,
     });
 
-    let Some((_, children)) = &module.content else {
-        return Ok(());
-    };
-    for child in children {
+    for child in body_items {
         let syn::Item::Mod(child) = child else {
             continue;
         };
         if !matches!(child.vis, syn::Visibility::Public(_))
             || is_doc_hidden(&child.attrs)
-            || !default_feature_enabled(&child.attrs)
+            || !default_feature_enabled(&child.attrs, default_features)
         {
             continue;
         }
-        collect_sdk_modules(child, &format!("{name}::{}", child.ident), source, modules)?;
+        collect_sdk_modules(
+            child,
+            &format!("{name}::{}", child.ident),
+            effective_source,
+            default_features,
+            modules,
+        )?;
     }
     Ok(())
 }
@@ -726,10 +969,8 @@ fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-/// Include exports active in the default SDK. Unknown feature
-/// conditions remain in the inventory so this scan cannot silently hide a
-/// public item from another supported composition.
-fn default_feature_enabled(attrs: &[syn::Attribute]) -> bool {
+/// Include exports active in the default `full` SDK feature closure.
+fn default_feature_enabled(attrs: &[syn::Attribute], default_features: &BTreeSet<String>) -> bool {
     attrs
         .iter()
         .filter(|attr| attr.path().is_ident("cfg"))
@@ -739,12 +980,12 @@ fn default_feature_enabled(attrs: &[syn::Attribute]) -> bool {
             };
             syn::parse2::<syn::Meta>(list.tokens.clone())
                 .ok()
-                .and_then(|meta| selected_default_cfg(&meta))
+                .and_then(|meta| selected_default_cfg(&meta, default_features))
                 != Some(false)
         })
 }
 
-fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
+fn selected_default_cfg(meta: &syn::Meta, default_features: &BTreeSet<String>) -> Option<bool> {
     match meta {
         syn::Meta::NameValue(value) if value.path.is_ident("feature") => {
             let syn::Expr::Lit(expr) = &value.value else {
@@ -753,11 +994,7 @@ fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
             let syn::Lit::Str(feature) = &expr.lit else {
                 return None;
             };
-            match feature.value().as_str() {
-                "full" | "beam" | "beam-core" | "actors" | "cluster" | "tls" | "fiber"
-                | "tokio" | "crypto" => Some(true),
-                _ => None,
-            }
+            Some(default_features.contains(feature.value().as_str()))
         }
         syn::Meta::List(list) => {
             let args = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
@@ -765,10 +1002,17 @@ fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
                 .ok()?;
             if list.path.is_ident("not") {
                 return (args.len() == 1)
-                    .then(|| args.first().and_then(selected_default_cfg).map(|yes| !yes))
+                    .then(|| {
+                        args.first()
+                            .and_then(|m| selected_default_cfg(m, default_features))
+                            .map(|yes| !yes)
+                    })
                     .flatten();
             }
-            let values: Vec<Option<bool>> = args.iter().map(selected_default_cfg).collect();
+            let values: Vec<Option<bool>> = args
+                .iter()
+                .map(|m| selected_default_cfg(m, default_features))
+                .collect();
             if list.path.is_ident("all") {
                 if values.contains(&Some(false)) {
                     Some(false)
@@ -794,17 +1038,75 @@ fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
 }
 
 /// Every `(origin_crate, exported_name)` a module's `pub use` statements carry.
-fn mod_reexports(m: &syn::ItemMod) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+fn mod_reexports(m: &syn::ItemMod, default_features: &BTreeSet<String>) -> Vec<(String, String)> {
     let Some((_, items)) = &m.content else {
-        return out;
+        return Vec::new();
     };
+    mod_items_and_reexports(items, default_features)
+}
+
+/// Every `(origin_crate, exported_name)` carried by `pub use` re-exports or direct public
+/// definitions inside an SDK module.
+fn mod_items_and_reexports(
+    items: &[syn::Item],
+    default_features: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     for item in items {
-        let syn::Item::Use(u) = item else { continue };
-        if !matches!(u.vis, syn::Visibility::Public(_)) || !default_feature_enabled(&u.attrs) {
-            continue;
+        match item {
+            syn::Item::Use(u) => {
+                if !matches!(u.vis, syn::Visibility::Public(_))
+                    || is_doc_hidden(&u.attrs)
+                    || !default_feature_enabled(&u.attrs, default_features)
+                {
+                    continue;
+                }
+                flatten_use(&u.tree, None, &mut out);
+            }
+            syn::Item::Fn(f)
+                if matches!(f.vis, syn::Visibility::Public(_))
+                    && !is_doc_hidden(&f.attrs)
+                    && default_feature_enabled(&f.attrs, default_features) =>
+            {
+                out.push(("dreamvm".to_owned(), f.sig.ident.to_string()));
+            }
+            syn::Item::Type(t)
+                if matches!(t.vis, syn::Visibility::Public(_))
+                    && !is_doc_hidden(&t.attrs)
+                    && default_feature_enabled(&t.attrs, default_features) =>
+            {
+                out.push(("dreamvm".to_owned(), t.ident.to_string()));
+            }
+            syn::Item::Struct(s)
+                if matches!(s.vis, syn::Visibility::Public(_))
+                    && !is_doc_hidden(&s.attrs)
+                    && default_feature_enabled(&s.attrs, default_features) =>
+            {
+                out.push(("dreamvm".to_owned(), s.ident.to_string()));
+            }
+            syn::Item::Enum(e)
+                if matches!(e.vis, syn::Visibility::Public(_))
+                    && !is_doc_hidden(&e.attrs)
+                    && default_feature_enabled(&e.attrs, default_features) =>
+            {
+                out.push(("dreamvm".to_owned(), e.ident.to_string()));
+            }
+            syn::Item::Trait(t)
+                if matches!(t.vis, syn::Visibility::Public(_))
+                    && !is_doc_hidden(&t.attrs)
+                    && default_feature_enabled(&t.attrs, default_features) =>
+            {
+                out.push(("dreamvm".to_owned(), t.ident.to_string()));
+            }
+            syn::Item::Const(c)
+                if matches!(c.vis, syn::Visibility::Public(_))
+                    && !is_doc_hidden(&c.attrs)
+                    && default_feature_enabled(&c.attrs, default_features) =>
+            {
+                out.push(("dreamvm".to_owned(), c.ident.to_string()));
+            }
+            _ => {}
         }
-        flatten_use(&u.tree, None, &mut out);
     }
     out
 }
@@ -852,7 +1154,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(
         s,
         "This page lists DREAM's BEAM-visible extensions and the public items\n\
-         re-exported by `dreamvm` in its default selected build. Each\n\
+         re-exported by `dreamvm` in its default full profile. Each\n\
          entry names its current stability tier and owning subsystem. For\n\
          compatibility with OTP's existing surface,\n\
          see [BEAM compatibility](../beam-compat-matrix.md)."
@@ -880,15 +1182,20 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
         s,
         "These DREAM-specific functions are additive to OTP, so they have no OTP\n\
          analogue for differential testing. Public Erlang-visible extensions use a\n\
-         `dreamvm` module prefix."
+         `dreamvm` module prefix, and Elixir facades live under `DreamVM`."
     );
     let _ = writeln!(s);
     let _ = writeln!(s, "| Verb | Tier | Owning subsystem |");
     let _ = writeln!(s, "| --- | --- | --- |");
     for v in verbs {
+        let sep = if v.module.starts_with("DreamVM") {
+            "."
+        } else {
+            ":"
+        };
         let _ = writeln!(
             s,
-            "| `{}:{}/{}` | `{}` | `{}` |",
+            "| `{}{sep}{}/{}` | `{}` | `{}` |",
             v.module, v.function, v.arity, v.tier, v.home
         );
     }
@@ -945,7 +1252,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(
         s,
         "Application traits such as `Encode`, `Decode`, `Request`,\n\
-         `TypedGenServer`, `Resource`, and `IntoDest` remain open\n\
+         `TypedGenServer`, `Resource`, and `IntoNodeDest` remain open\n\
          for downstream implementations."
     );
     let _ = writeln!(s);
@@ -1250,23 +1557,29 @@ mod tests {
 
     #[test]
     fn default_inventory_selects_beam_reexports() {
+        let default_features = names(&["default", "full", "beam", "cluster", "tls"]);
         let module: syn::ItemMod = syn::parse_quote! {
             pub mod codec {
                 #[cfg(not(feature = "beam"))]
                 pub use native_only::NativeValue;
                 #[cfg(feature = "beam")]
                 pub use selected::OwnedTerm;
+                #[cfg(feature = "quic")]
+                pub use quic_only::NodeQuicConfig;
             }
         };
         assert_eq!(
-            mod_reexports(&module),
+            mod_reexports(&module, &default_features),
             vec![("selected".into(), "OwnedTerm".into())]
         );
         let native_only_module: syn::ItemMod = syn::parse_quote! {
             #[cfg(not(feature = "beam"))]
             pub mod config {}
         };
-        assert!(!default_feature_enabled(&native_only_module.attrs));
+        assert!(!default_feature_enabled(
+            &native_only_module.attrs,
+            &default_features
+        ));
     }
 
     #[test]

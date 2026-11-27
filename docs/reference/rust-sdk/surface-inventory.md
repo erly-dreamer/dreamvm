@@ -3,7 +3,7 @@
 # Public API surface inventory
 
 This page lists DREAM's BEAM-visible extensions and the public items
-re-exported by `dreamvm` in its default selected build. Each
+re-exported by `dreamvm` in its default full profile. Each
 entry names its current stability tier and owning subsystem. For
 compatibility with OTP's existing surface,
 see [BEAM compatibility](../beam-compat-matrix.md).
@@ -17,55 +17,130 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (53 verbs)
+## The BEAM-visible surface (145 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
-`dreamvm` module prefix.
+`dreamvm` module prefix, and Elixir facades live under `DreamVM`.
 
 | Verb | Tier | Owning subsystem |
 | --- | --- | --- |
+| `DreamVM.blocking_pool_info/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.build_info/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.code_info/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.code_info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.compat_report/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.context/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.context_info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.incident_info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.resource_info/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.resource_info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.snapshot/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.top/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.top/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.arm_break/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.arm_context/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.arm_context/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.arm_lineage/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.breakpoint/3` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.breakpoints/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.freeze/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.freeze/3` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.guardrails/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.lineage/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.shadow_stack/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.shadow_stack/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Debug.thaw/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Grain.__using__/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.call/2` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.call/3` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.cancel_reminder/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.cast/2` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.drain/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.effect/2` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.info/0` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.info/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.passivate/0` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.persist/0` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.persist/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.put_state/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.register_type/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.register_type/2` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.rewrite/1` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.schedule_reminder/3` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.Grain.state/0` | `experimental` | `dreamvm-host-runtime` |
+| `DreamVM.LiveView.Adapter.handle_event/3` | `experimental` | `dreamvm-liveview` |
+| `DreamVM.LiveView.Adapter.handle_info/2` | `experimental` | `dreamvm-liveview` |
+| `DreamVM.LiveView.Adapter.handle_params/3` | `experimental` | `dreamvm-liveview` |
+| `DreamVM.LiveView.Adapter.mount/3` | `experimental` | `dreamvm-liveview` |
+| `DreamVM.LiveView.Adapter.render/1` | `experimental` | `dreamvm-liveview` |
+| `DreamVM.Native.get_state/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.get_state/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.info/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.inspect_state/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.inspect_state/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.resource_info/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.resource_info/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.spawn_link/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Native.spawn_link/3` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.active?/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.advance_time/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.check_fs_fault/1` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.clear_fs_faults/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.heal_network/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.inject_fs_fault/3` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.is_active/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.node_names/0` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.partition/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.partition/3` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.reset_link/2` | `experimental` | `dreamvm-embedded-bundles` |
+| `DreamVM.Sim.set_link_delay/3` | `experimental` | `dreamvm-embedded-bundles` |
 | `dreamvm:blocking_pool_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:build_info/0` | `experimental` | `dreamvm-bif-stdlib` |
 | `dreamvm:code_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:code_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:compat_report/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:context/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm:context_info/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm:incident_info/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:snapshot/1` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:top/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:top/1` | `experimental` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_begin_replay_turn__/3` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_begin_turn__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_check_idle_passivate__/4` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_claim_boot__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_commit_merged_branches__/3` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_commit_turn__/5` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_complete_handoff_freeze__/3` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_fail_boot__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_finalize_passivate__/4` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_finish_replay_turn__/3` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_init_state__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_mark_ready__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__actor_set_branch_replay__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_cancel_reminder__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_dispatch_call__/4` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_dispatch_cast__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_drain__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_info_0__/0` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_info_1__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_persist__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_pre_outbound_call__/0` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_put_state__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_record_effect__/1` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_register_type__/3` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_request_passivate__/0` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_rewrite_commit_item__/5` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_rewrite_page__/2` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_schedule_reminder__/3` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_state__/0` | `internal` | `dreamvm-host-runtime` |
-| `dreamvm_grain:__bif_try_replay_effect__/1` | `internal` | `dreamvm-host-runtime` |
+| `dreamvm_debug:arm_break/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:arm_context/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:arm_context/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:arm_lineage/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:breakpoint/3` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:breakpoints/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:context_info/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:freeze/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:freeze/3` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:guardrails/0` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:incident_info/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:lineage/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:shadow_stack/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:shadow_stack/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_debug:thaw/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_grain:call/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:call/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:cancel_reminder/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:cast/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:drain/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:effect/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:info/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:info/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:passivate/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:persist/0` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:persist/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:put_state/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:register_type/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:register_type/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:rewrite/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:schedule_reminder/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_grain:state/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-host-runtime` |
 | `dreamvm_liveview:handle_event/4` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:handle_info/3` | `internal` | `dreamvm-liveview` |
@@ -74,12 +149,29 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_liveview:render_dynamics/3` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:resume_host/6` | `internal` | `dreamvm-liveview` |
 | `dreamvm_liveview:template/1` | `internal` | `dreamvm-liveview` |
+| `dreamvm_native:get_state/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_native:get_state/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:info/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_native:inspect_state/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_native:inspect_state/2` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_native:spawn_link/2` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_native:spawn_link/3` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm_sim:advance_time/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:check_fs_fault/1` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:clear_fs_faults/0` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:heal_network/0` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:inject_fs_fault/3` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:is_active/0` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:node_names/0` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:partition/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:partition/3` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
+| `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (229 items, 14 modules)
+## The Rust SDK surface: `dreamvm` (364 items, 14 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -138,10 +230,88 @@ The named modules below remain the complete facade.
 - `calls`
 - `mfa`
 
-### `dreamvm::grain` (tier `experimental`, 0 items)
+### `dreamvm::grain` (tier `experimental`, 78 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `ActivationMode` | `dreamvm-host-runtime` |
+| `ActivationSemaphore` | `dreamvm-host-runtime` |
+| `ArbiterShard` | `dreamvm-host-runtime` |
+| `BranchId` | `dreamvm-host-runtime` |
+| `BranchMeta` | `dreamvm-host-runtime` |
+| `BranchRecord` | `dreamvm-host-runtime` |
+| `ChainId` | `dreamvm-host-runtime` |
+| `ClusterGrainCoordinator` | `dreamvm-cluster` |
+| `ClusterGrainResidence` | `dreamvm-cluster` |
+| `ConsistentHashRing` | `dreamvm-cluster` |
+| `DEFAULT_DEDUP_CAPACITY` | `dreamvm-host-runtime` |
+| `DEFAULT_DRAIN_WINDOW` | `dreamvm-host-runtime` |
+| `DEFAULT_LEASE_TTL` | `dreamvm-host-runtime` |
+| `DEFAULT_MAX_CONCURRENT_ACTIVATIONS` | `dreamvm-host-runtime` |
+| `DedupAdmission` | `dreamvm-host-runtime` |
+| `DedupEntry` | `dreamvm-host-runtime` |
+| `DueReminder` | `dreamvm-host-runtime` |
+| `DurabilityMode` | `dreamvm-host-runtime` |
+| `ForwarderReply` | `dreamvm-host-runtime` |
+| `ForwardingBuffer` | `dreamvm-host-runtime` |
+| `FsWalConfig` | `dreamvm-host-runtime` |
+| `FsWalGrainStore` | `dreamvm-host-runtime` |
+| `GrainCacheHint` | `dreamvm-cluster` |
+| `GrainCall` | `dreamvm-host-runtime` |
+| `GrainCodec` | `dreamvm-host-runtime` |
+| `GrainCtx` | `dreamvm-host-runtime` |
+| `GrainDirectory` | `dreamvm-host-runtime` |
+| `GrainEpoch` | `dreamvm-host-runtime` |
+| `GrainError` | `dreamvm-host-runtime` |
+| `GrainHost` | `dreamvm-host-runtime` |
+| `GrainHostInfo` | `dreamvm-host-runtime` |
+| `GrainId` | `dreamvm-host-runtime` |
+| `GrainKey` | `dreamvm-host-runtime` |
+| `GrainOptions` | `dreamvm-host-runtime` |
+| `GrainRef` | `dreamvm-host-runtime` |
+| `GrainResidence` | `dreamvm-host-runtime` |
+| `GrainSpec` | `dreamvm-host-runtime` |
+| `GrainStorageAdapter` | `dreamvm-host-runtime` |
+| `HandoffTargetBuffer` | `dreamvm-host-runtime` |
+| `HotGrainSnapshot` | `dreamvm-host-runtime` |
+| `InFlightDedup` | `dreamvm-host-runtime` |
+| `InMemoryGrainStore` | `dreamvm-host-runtime` |
+| `JournalFilter` | `dreamvm-host-runtime` |
+| `JournalRecord` | `dreamvm-host-runtime` |
+| `JournalReplayCursor` | `dreamvm-host-runtime` |
+| `JournalTurnKind` | `dreamvm-host-runtime` |
+| `LoadedGrainRecord` | `dreamvm-host-runtime` |
+| `MemFaultInjector` | `dreamvm-host-runtime` |
+| `MergeFn` | `dreamvm-host-runtime` |
+| `PartitionPolicy` | `dreamvm-host-runtime` |
+| `PassivationOutcome` | `dreamvm-host-runtime` |
+| `QuorumLease` | `dreamvm-host-runtime` |
+| `ReentrancyGate` | `dreamvm-host-runtime` |
+| `ReentrancyPolicy` | `dreamvm-host-runtime` |
+| `ReminderDelivery` | `dreamvm-host-runtime` |
+| `ReminderId` | `dreamvm-host-runtime` |
+| `ReminderRecord` | `dreamvm-host-runtime` |
+| `ReminderSchedule` | `dreamvm-host-runtime` |
+| `ReminderScheduler` | `dreamvm-host-runtime` |
+| `RequestDedupRing` | `dreamvm-host-runtime` |
+| `RequestId` | `dreamvm-host-runtime` |
+| `RingMember` | `dreamvm-cluster` |
+| `SnapshotPayloadKind` | `dreamvm-host-runtime` |
+| `SnapshotRecord` | `dreamvm-host-runtime` |
+| `StaleEpoch` | `dreamvm-host-runtime` |
+| `StatelessWorkerPool` | `dreamvm-host-runtime` |
+| `StorageError` | `dreamvm-host-runtime` |
+| `SyncGrainCtx` | `dreamvm-host-runtime` |
+| `SyncGrainRef` | `dreamvm-host-runtime` |
+| `SyncGrainSpec` | `dreamvm-host-runtime` |
+| `TurnExecutionMode` | `dreamvm-cluster` |
+| `build_snapshot_record` | `dreamvm-host-runtime` |
+| `cluster_node_slot` | `dreamvm-host-runtime` |
+| `decode_grain_bytes` | `dreamvm-host-runtime` |
+| `enable_cluster_grains` | `dreamvm` |
+| `encode_grain_bytes` | `dreamvm-host-runtime` |
+| `filter_should_journal` | `dreamvm-host-runtime` |
+| `wake_with_schema_upcast` | `dreamvm-host-runtime` |
 
 ### `dreamvm::codec` (tier `candidate`, 12 items)
 
@@ -240,12 +410,69 @@ The named modules below remain the complete facade.
 | `Vm` | `dreamvm-host-runtime` |
 | `VmConfig` | `dreamvm-host-runtime` |
 
-### `dreamvm::sandbox` (tier `experimental`, 0 items)
+### `dreamvm::sandbox` (tier `experimental`, 57 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `AllowedModules` | `dreamvm-host-runtime` |
+| `AuditEvent` | `dreamvm-host-runtime` |
+| `AuditRecord` | `dreamvm-host-runtime` |
+| `AuditSink` | `dreamvm-host-runtime` |
+| `BeamExportVerificationError` | `dreamvm-host-runtime` |
+| `BifVisibilityMask` | `dreamvm-host-runtime` |
+| `BoundedMemFs` | `dreamvm-host-runtime` |
+| `BoundedRunError` | `dreamvm-host-runtime` |
+| `CapabilityChannel` | `dreamvm-host-runtime` |
+| `CborVecAuditSink` | `dreamvm-host-runtime` |
+| `ClockEntropyProvider` | `dreamvm-host-runtime` |
+| `CodeLoadPolicy` | `dreamvm-host-runtime` |
+| `DEFAULT_SCRIPT_ATOM_DELTA_LIMIT` | `dreamvm-host-runtime` |
+| `DEFAULT_SCRIPT_CLOCK_RESOLUTION_NS` | `dreamvm-host-runtime` |
+| `DEFAULT_SCRIPT_MAX_TOTAL_BYTES` | `dreamvm-host-runtime` |
+| `EntryBudget` | `dreamvm-host-runtime` |
+| `ExecOutcome` | `dreamvm-host-runtime` |
+| `ExhaustionPolicy` | `dreamvm-host-runtime` |
+| `IpCidr` | `dreamvm-host-runtime` |
+| `IsolateBootError` | `dreamvm-host-runtime` |
+| `IsolateBridge` | `dreamvm-host-runtime` |
+| `IsolateBridgeError` | `dreamvm-host-runtime` |
+| `IsolateConfig` | `dreamvm-host-runtime` |
+| `IsolateEndpoint` | `dreamvm-host-runtime` |
+| `IsolateExitReason` | `dreamvm-host-runtime` |
+| `IsolateFuelBudget` | `dreamvm-host-runtime` |
+| `IsolateId` | `dreamvm-host-runtime` |
+| `IsolateMemoryQuota` | `dreamvm-host-runtime` |
+| `IsolateMemorySnapshot` | `dreamvm-host-runtime` |
+| `IsolateOutcome` | `dreamvm-host-runtime` |
+| `IsolateSchedulerPool` | `dreamvm-host-runtime` |
+| `PortCapability` | `dreamvm-host-runtime` |
+| `PrevalidatedBootImage` | `dreamvm-host-runtime` |
+| `SandboxPolicy` | `dreamvm-host-runtime` |
+| `SandboxPolicyError` | `dreamvm-host-runtime` |
+| `SandboxSurface` | `dreamvm-host-runtime` |
+| `ScriptCallArgs` | `dreamvm-host-runtime` |
+| `ScriptEvalError` | `dreamvm-host-runtime` |
+| `ScriptSandbox` | `dreamvm-host-runtime` |
+| `ScriptSandboxBuilder` | `dreamvm-host-runtime` |
+| `ScriptSandboxError` | `dreamvm-host-runtime` |
+| `SignedCodeVerifier` | `dreamvm-host-runtime` |
+| `SnapshotCaptureError` | `dreamvm-host-runtime` |
+| `SnapshotDecodeError` | `dreamvm-host-runtime` |
+| `SocketProvider` | `dreamvm-host-runtime` |
+| `VfsProvider` | `dreamvm-host-runtime` |
+| `VirtualDuplexPipe` | `dreamvm-host-runtime` |
+| `VirtualIoRealm` | `dreamvm-host-runtime` |
+| `VirtualPipeRegistry` | `dreamvm-host-runtime` |
+| `VirtualPortRegistry` | `dreamvm-host-runtime` |
+| `VmIsolate` | `dreamvm-host-runtime` |
+| `VmIsolateBuilder` | `dreamvm-host-runtime` |
+| `VmIsolateConfig` | `dreamvm-host-runtime` |
+| `VmIsolateShutdownOutcome` | `dreamvm-host-runtime` |
+| `VmProfile` | `dreamvm-host-runtime` |
+| `attach_signed_beam_envelope` | `dreamvm-host-runtime` |
+| `sign_beam_ed25519` | `dreamvm-host-runtime` |
 
-### `dreamvm::distribution` (tier `experimental`, 16 items)
+### `dreamvm::distribution` (tier `experimental`, 13 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -256,17 +483,14 @@ The named modules below remain the complete facade.
 | `NamedNodeConfig` | `dreamvm-host-runtime` |
 | `NamedNodeError` | `dreamvm-host-runtime` |
 | `NamedVm` | `dreamvm-host-runtime` |
-| `NodeQuicConfig` | `dreamvm-cluster` |
 | `NodeTlsConfig` | `dreamvm-cluster` |
-| `QuicDistStats` | `dreamvm-cluster` |
-| `QuicTransportTuning` | `dreamvm-cluster` |
 | `TlsVerifyMode` | `dreamvm-cluster` |
 | `VmCluster` | `dreamvm-host-runtime` |
 | `VmClusterConfig` | `dreamvm-host-runtime` |
 | `VmClusterError` | `dreamvm-host-runtime` |
 | `VmNodeExt` | `dreamvm-host-runtime` |
 
-### `dreamvm::process` (tier `experimental`, 100 items)
+### `dreamvm::process` (tier `experimental`, 103 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -274,6 +498,7 @@ The named modules below remain the complete facade.
 | `AsyncCallStep` | `dreamvm-host-runtime` |
 | `AsyncCtx` | `dreamvm-host-runtime` |
 | `AsyncHandleCall` | `dreamvm-host-runtime` |
+| `AsyncProcessSpec` | `dreamvm` |
 | `Atom` | `erly-symbols` |
 | `AtomError` | `erly-symbols` |
 | `AtomInternError` | `dreamvm-host-runtime` |
@@ -299,6 +524,7 @@ The named modules below remain the complete facade.
 | `FiberApplyError` | `dreamvm-host-runtime` |
 | `FiberCallError` | `dreamvm-host-runtime` |
 | `FiberDest` | `dreamvm-host-runtime` |
+| `FiberProcessSpec` | `dreamvm` |
 | `FiberSendError` | `dreamvm-host-runtime` |
 | `Fun` | `dreamvm-host-runtime` |
 | `FunArgs` | `dreamvm-host-runtime` |
@@ -357,6 +583,7 @@ The named modules below remain the complete facade.
 | `SupervisorSpec` | `dreamvm-host-runtime` |
 | `SupervisorStrategy` | `dreamvm-host-runtime` |
 | `ThreadCtx` | `dreamvm-host-runtime` |
+| `ThreadProcessSpec` | `dreamvm` |
 | `TrapSignalError` | `dreamvm-host-runtime` |
 | `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
@@ -440,7 +667,7 @@ The named modules below remain the complete facade.
 ## API policy
 
 Application traits such as `Encode`, `Decode`, `Request`,
-`TypedGenServer`, `Resource`, and `IntoDest` remain open
+`TypedGenServer`, `Resource`, and `IntoNodeDest` remain open
 for downstream implementations.
 
 DREAM does not apply `#[non_exhaustive]` across the API before 1.0.

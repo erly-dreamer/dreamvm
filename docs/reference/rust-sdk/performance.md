@@ -63,10 +63,10 @@ same delivery work in the other direction. Monitors, timeouts, name resolution,
 and cross-node distribution can add more work.
 
 Message shape matters. Immediate values are cheap to copy. Tuples, lists, and
-maps require storage in the receiver's selected process heap. Binaries may
+maps require storage in the receiver's process heap. Binaries may
 share byte backing while their term owners still move through admission and
 delivery. Measure the actual mix of small control messages, nested terms, and
-binaries used by the application on the selected runtime.
+binaries used by the application on DREAM.
 
 Choose a process home from its scheduling needs:
 
@@ -94,7 +94,7 @@ just native-boundary-bench
 It reports two request shapes. `control` is a small tagged tuple containing a
 named map. `copied_binary_64k` carries a 64 KiB binary as `Bytes`. Cloning the
 typed protocol and encoding or decoding its binary copies bytes into owned
-buffers. The codec rows run selected recipe publication and bounded request
+buffers. The codec rows run recipe publication and bounded request
 decoding followed by reply encoding and decoding without a VM. The full
 rows use eight concurrent caller tasks against one resident service in a
 single-scheduler VM with a four-worker Tokio runtime. Each Criterion sample

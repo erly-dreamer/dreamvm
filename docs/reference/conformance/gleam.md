@@ -26,7 +26,7 @@ are generated from per-case corpus baselines, Gleam ecosystem packages
 |---|---|---|
 | Boot and `application_controller` | `dream_gleam_application_controller_diff` (`erl -noshell -eval` injects `-boot no_dot_erlang`) | Passing against OTP `29.1.2` |
 | Locked shipment, stdlib, and OTP actors | `dream_build_beam_projects` (`gleam_stdlib` `1.0.5`, `gleam_otp` `1.2.0`, `gleam_erlang` `1.3.0`) | Passing against OTP `29.1.2` |
-| Gleam + Rust supervision interop | `examples/gleam-service` (`dreamvm:spawn_native/3`, `gen_server:call/2`, supervisor shutdown) | Passing against OTP counterpart |
+| Gleam + Rust supervision interop | `examples/gleam-service` (`dreamvm_native:spawn_link/3`, `gen_server:call/2`, supervisor shutdown) | Passing against OTP counterpart |
 | `.cache` `ModuleInterface` codec | `erly-syntax` (`gleam_cache_fixtures`, `gleam_stdlib_option`, `gleam_stdlib_result`) | Passing |
 
 ## Anchored ecosystem packages

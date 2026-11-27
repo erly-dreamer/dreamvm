@@ -194,7 +194,11 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
 
     let crates_dir = workspace_root.join("crates");
     let candidate_files = rust_files_where(&crates_dir, |text| {
-        text.contains("module") || text.contains("CoreBifRegistration") || text.contains("cbif")
+        text.contains("module")
+            || text.contains("CoreBifRegistration")
+            || text.contains("cbif")
+            || text.contains("register_bif!")
+            || text.contains("stateless_bif!")
     })?;
 
     for file_path in candidate_files {
@@ -335,15 +339,24 @@ pub(crate) fn extract_bif_modules_from_source(source: &str) -> Vec<String> {
         }
 
         if let Some((path, _)) = trimmed.split_once('!')
-            && path.trim().split("::").last() == Some("bif_module")
+            && matches!(
+                path.trim().split("::").last(),
+                Some("bif_module" | "register_bif" | "stateless_bif")
+            )
         {
+            let macro_name = path.trim().split("::").last().unwrap_or_default();
             let mut block = trimmed.to_string();
             while !block.contains(';') && i + 1 < lines.len() {
                 i += 1;
                 block.push(' ');
                 block.push_str(lines[i].trim());
             }
-            if let Some(module) = extract_module_from_default_declaration(&block)
+            let extracted = if macro_name == "bif_module" {
+                extract_module_from_default_declaration(&block)
+            } else {
+                extract_module_from_register_bif(&block)
+            };
+            if let Some(module) = extracted
                 && is_erlang_module_name(&module)
             {
                 result.push(module);
@@ -533,6 +546,21 @@ fn extract_module_from_default_declaration(block: &str) -> Option<String> {
         .unwrap_or(suffix.trim())
         .trim();
     (suffix == ");").then(|| module.to_owned())
+}
+
+fn extract_module_from_register_bif(block: &str) -> Option<String> {
+    let (_, arguments) = block.split_once('!')?;
+    let inner = arguments
+        .trim()
+        .strip_prefix('(')?
+        .strip_suffix(");")?
+        .trim();
+    let mut parts = inner.split(',');
+    let _entry = parts.next()?;
+    let _impl_fn = parts.next()?;
+    let mod_arg = parts.next()?.trim();
+    let literal = mod_arg.strip_prefix('"')?.strip_suffix('"')?;
+    Some(literal.to_owned())
 }
 
 fn extract_module_from_bif_attr(block: &str) -> Option<String> {

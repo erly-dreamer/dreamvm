@@ -1,13 +1,15 @@
 # Observing native processes
 
 Native Rust processes are ordinary BEAM processes for messaging, links,
-monitors, supervision, and tracing. Start with the usual BEAM tools. Use the
-`dreamvm` module when you need information that has no OTP equivalent, such as
-native process types, resource counts, the thread pool, or the build manifest.
+monitors, supervision, and tracing. Start with the usual BEAM tools. Use
+`dreamvm_native:info/0,1` for native process types and cohort counts, and use
+the `dreamvm` module for resource counts, the thread pool, or the build
+manifest.
 
 The examples on this page use Erlang syntax. Elixir code can call the same
-functions as `:erlang.process_info/2`, `:sys.get_status/2`, and
-`:dreamvm.build_info/0`.
+functions through `DreamVM` and `DreamVM.Native` (or directly as
+`:erlang.process_info/2`, `:sys.get_status/2`, `:dreamvm_native.info/0`, and
+`:dreamvm.build_info/0`).
 
 ## Read the BEAM process view
 
@@ -145,59 +147,52 @@ records the actual named call.
 
 ## Read the native process view
 
-`dreamvm:native_info/0` enumerates native pids in pages:
+`dreamvm_native:info/0` aggregates live native processes grouped by
+`(crate, type, home)`:
 
 ```erlang
-{Page, Continuation} = dreamvm:native_info().
-%% Page = [{Pid, Type}, ...]
+Cohorts = dreamvm_native:info().
+%% [#{crate := Crate,
+%%    type := Type,
+%%    home := Home,
+%%    count := Count,
+%%    queue_depth := QueueDepth,
+%%    vm_heap_bytes := VmHeapBytes,
+%%    rust_heap_bytes := RustHeapBytes}, ...]
 ```
 
-Each page contains at most 256 entries, in scheduler and slot order.
-`Continuation` is `'$end_of_natives'` when the walk is complete. Otherwise
-pass the opaque value back to `native_info/1`:
-
-```erlang
-{NextPage, NextContinuation} = dreamvm:native_info(Continuation).
-```
-
-The enumeration is live rather than snapshot-based. Each continuation reads
-current resident state again. If native processes start or stop during a
-multi-page walk, restart the walk when an exact current set matters.
-
-Pass a pid to `native_info/1` for the native-only fields:
+Pass a pid to `dreamvm_native:info/1` for per-process native fields:
 
 ```erlang
 #{
     type := Type,
     home := Home,
     crate := Crate,
-    rust_memory := RustMemory,
-    pending := Pending,
-    resources := Resources,
-    dangling_imports := DanglingImports,
-    nif_interceptions := NifInterceptions
-} = dreamvm:native_info(Pid).
+    generation := Generation,
+    vm_heap_bytes := VmHeapBytes,
+    rust_heap_bytes := RustHeapBytes,
+    suspend_point := SuspendPoint,
+    held_resources := HeldResources
+} = dreamvm_native:info(Pid).
 ```
 
 The fields are:
 
 | Field | Meaning |
 | --- | --- |
-| `type` | The registered native process type. A native process that was not started by type name reports its home: `async` (async task, future, or `Node::with_process` body), `gen_server` (typed or raw service), `fiber` or `thread`. |
-| `home` | `scheduler` for fibers; `host_runtime` for the other native homes. |
-| `crate` | The DREAM tier crate and version, or `unknown` when the type is not recognized. This is not the application crate that defined the service. |
-| `rust_memory` | `unknown`; DREAM does not attribute system-heap memory to individual processes yet. |
-| `pending` | `none`, `trap`, or `await`, derived from the current park state. |
-| `resources` | `unknown`; registered resources have host-process-wide label counts, not per-process attribution. |
-| `dangling_imports` | Declared BEAM imports (`#[import]`) whose module is loaded but does not export the function, as `#{module := Module, function := Function, arity := Arity}` maps with binary names, in declaration order. An import of a module that is not loaded yet is not listed. The list is the same for every native process in the VM. |
-| `nif_interceptions` | The NIF packages whose `load_nif/2` DREAM served with its native kernels instead of loading the package's shared library, as sorted binaries. The list is the same for every native process in the VM. |
+| `type` | The registered native process type. A native process that was not started by type name reports its home: `async` (async task, future, or `Node::with_process` body), `gen_server` (typed or raw service), `fiber`, or `thread`. |
+| `home` | `async`, `service`, `fiber`, `thread`, or `with_process`. |
+| `crate` | Binary `<<"<crate>@<version>">>` naming the DREAM tier crate and version. |
+| `generation` | `1` (reloaded native crate generations are reported by `dreamvm:code_info/0,1` and `DreamVM.code_info/0,1`). |
+| `vm_heap_bytes` | Bytes held in the actor's BEAM heap and mailbox. |
+| `rust_heap_bytes` | Live system-heap bytes tracked by `OriginAlloc` for this process's allocation slot. |
+| `suspend_point` | Current park state: `none`, `beam_reentry`, or `await_mailbox`. |
+| `held_resources` | `{Label, Count}` tuples for resources registered under this process's `ResourceOwner`. |
 
-A dead pid or an ordinary BEAM pid returns `undefined`. Any argument that is
-neither a pid nor a continuation raises `badarg`.
-
-`native_info/0` and continuation calls scan resident state. The result is
-bounded, but the scan is O(number of processes). A pid lookup is O(1), plus
-the small registered import and interception lists included in its result.
+A dead pid or an ordinary BEAM pid returns `undefined`. Any non-pid argument to
+`dreamvm_native:info/1` raises `badarg`. `dreamvm_native:resource_info/0,1`
+additionally reports `#{live => Live, leaked_destructors => Leaked}` per
+registered resource label.
 
 ## Check resources, blocking work, and build provenance
 

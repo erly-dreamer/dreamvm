@@ -13,7 +13,7 @@
 //!   support) that `preflight` applies after preparing dependencies. Useful
 //!   after setting up or changing a machine.
 //! - `check-sdk-consumer`: compile the standalone projects that exercise
-//!   `dreamvm-native` with no direct dependencies on implementation crates.
+//!   `dreamvm` with no direct dependencies on implementation crates.
 //! - `check-rustler-oracle`: validate the Rustler NIF oracle on stock BEAM.
 //! - `check-layers`      : enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`      : recompile `.beam` fixtures from sources under
@@ -168,7 +168,7 @@
 //!   into `just gate`.
 //! - `surface-inventory [--write]`: renders
 //!   `docs/reference/rust-sdk/surface-inventory.md` from the shipped surface (the
-//!   `#[bif]` attributes + their `stability:` tags and `dreamvm-native`'s
+//!   `#[bif]` attributes + their `stability:` tags and `dreamvm`'s
 //!   re-export tree) and, without
 //!   `--write`, fails if the committed page has drifted or if any first-party
 //!   verb / SDK module ships untiered.

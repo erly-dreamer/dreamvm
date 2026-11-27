@@ -4,6 +4,8 @@ use dreamvm::embed::{BeamEnvironment, SchedulerTopology};
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
 use dreamvm::process::{ProcessMonitor, Ref};
+use dreamvm_liveview::prelude::*;
+use dreamvm_liveview::{MapValueRef, RenderField};
 use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 use std::collections::HashMap;
 use std::io::Write as _;

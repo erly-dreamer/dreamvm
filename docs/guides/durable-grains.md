@@ -60,7 +60,7 @@ dreamvm = { path = "../dreamvm/crates/dreamvm", default-features = false, featur
 # dreamvm = { path = "../dreamvm/crates/dreamvm" }
 ```
 
-When both Rust `GrainSpec` types and BEAM `dreamvm_grain` / `DreamVm.Grain`
+When both Rust `GrainSpec` types and BEAM `dreamvm_grain` / `DreamVM.Grain`
 modules run in the `full` profile, they share the same grain directory, cluster
 routing, call-chain tracking, and fenced storage.
 
@@ -307,13 +307,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Write grains in Elixir and Erlang
 
 On BEAM-enabled profiles (`beam-core,grains` and default `full`), Elixir modules
-use `DreamVm.Grain` and Erlang modules implement `-behaviour(dreamvm_grain)`.
+use `DreamVM.Grain` and Erlang modules implement `-behaviour(dreamvm_grain)`.
 
-### Elixir (`use DreamVm.Grain`)
+### Elixir (`use DreamVM.Grain`)
 
 ```elixir
 defmodule MyApp.LedgerGrain do
-  use DreamVm.Grain,
+  use DreamVM.Grain,
     mode: :single,
     durability: :journal,
     partition: :consistency,
@@ -395,11 +395,11 @@ handle_cast(passivate_now, Count) ->
 
 ### `:dreamvm_grain` runtime functions and reentrant state safety
 
-`:dreamvm_grain` (mirrored on `DreamVm.Grain`) provides:
+`:dreamvm_grain` (mirrored on `DreamVM.Grain`) provides:
 
 - `register_type(GrainType)` and `register_type(GrainType, Opts)`: register a
   BEAM grain type and its options (defaults `module => GrainType`, overridable
-  via `#{module => Mod}`). In Elixir, `use DreamVm.Grain` also generates
+  via `#{module => Mod}`). In Elixir, `use DreamVM.Grain` also generates
   `MyGrain.register_grain/0` and `MyGrain.register_grain/1` on the module.
 - `call({GrainType, GrainId}, Request)` and `call({GrainType, GrainId}, Request, TimeoutOrOpts)`:
   invoke a grain by identity (accepting optional `request_id` for deduplication).
@@ -438,7 +438,7 @@ stale 3-tuple `{reply, Reply, StaleState}`, DREAM rejects the lost update with
 ### Call BEAM grains from Rust (`call_dynamic_grain` and `cast_dynamic_grain`)
 
 Rust host code and `GrainSpec` handlers can call or cast BEAM-implemented
-(`dreamvm_grain` and `DreamVm.Grain`) or dynamically named grains by
+(`dreamvm_grain` and `DreamVM.Grain`) or dynamically named grains by
 `(grain_type, id)` while preserving call-chain propagation and journal replay:
 
 ```rust,no_run

@@ -325,7 +325,7 @@ simpler primitive in three cases:
 ## Next steps
 
 - Follow the [durable grains guide](../guides/durable-grains.md) to write Rust
-  `GrainSpec`, Tokio-free `SyncGrainSpec`, Elixir `DreamVm.Grain`, and Erlang
+  `GrainSpec`, Tokio-free `SyncGrainSpec`, Elixir `DreamVM.Grain`, and Erlang
   `dreamvm_grain` modules.
 - Consult the [grains Rust SDK contract](../reference/rust-sdk/grains.md) for
   exact trait signatures, option defaults, storage adapter invariants, and

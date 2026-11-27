@@ -4,7 +4,7 @@ DREAM runs Erlang modules directly, embeds Erlang inside Rust binaries, and
 assembles rebar3 applications alongside linked Rust crates into one standalone
 executable. Erlang code can call Rust directly through `#[bif]` functions or
 supported Rustler NIFs, and can start and supervise Rust services through
-`dreamvm:spawn_native/2,3`.
+`dreamvm_native:spawn_link/2,3`.
 
 ## Package a rebar3 project with `dream.toml`
 
@@ -65,14 +65,14 @@ needs owned state, a mailbox, or async tasks. See
 ## Start a compiled Rust service from Erlang
 
 Register a service factory in Rust with `dreamvm::register_service!` and start
-it from an Erlang process or OTP supervisor with `dreamvm:spawn_native/2,3`:
+it from an Erlang process or OTP supervisor with `dreamvm_native:spawn_link/2,3`:
 
 ```erlang
-{ok, Pid} = dreamvm:spawn_native(my_worker_factory, {init, 0}, my_worker),
+{ok, Pid} = dreamvm_native:spawn_link(my_worker_factory, {init, 0}, my_worker),
 {ok, Reply} = gen_server:call(my_worker, {compute, 42}).
 ```
 
-`spawn_native/3` takes `(Type, Arguments, Name)`. The two-argument form uses
+`spawn_link/3` takes `(Type, Arguments, Name)`. The two-argument form uses
 `Type` as the registered name. Arguments remain Erlang terms, including nested
 resources and closures; the factory decides which arguments it accepts. The
 child links to the caller, and `{ok, Pid}` is returned after initialization and

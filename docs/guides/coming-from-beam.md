@@ -116,7 +116,7 @@ supervisors observe and restart like any crashed `GenServer`.
 See [Embedded Elixir](../../examples/embedded-elixir/) for this complete
 Elixir-calling-Rust workflow with live `Code.compile_string/1` reload, and
 [Gleam service](../../examples/gleam-service/) for starting a Rust service
-directly from an OTP supervisor with `dreamvm:spawn_native/3`.
+directly from an OTP supervisor with `dreamvm_native:spawn_link/3`.
 
 ## Vocabulary bridge: BEAM to Rust
 
@@ -128,7 +128,7 @@ directly from an OTP supervisor with `dreamvm:spawn_native/3`.
 | Immutable BEAM term | Owned Rust value or borrow (`&T`, `&mut T`) | Rust enforces single-owner or exclusive mutable access at compile time without a garbage collector |
 | C NIF / Rustler NIF | `#[bif]` or DREAM's Rustler shim | Compiled and statically linked into the binary with no dynamic `.so` loading |
 | BEAM scheduler | Process homes: Async (Tokio), OS Thread, or Fiber | Pick Tokio for async I/O, bounded OS threads for blocking calls, or fibers for cooperative VM work |
-| Durable stateful GenServer + registry | Virtual actors (`DreamVm.Grain` / `dreamvm::grain`) | Address entities by `{Type, Id}` with lazy wake, crash replay, and idle passivation |
+| Durable stateful GenServer + registry | Virtual actors (`DreamVM.Grain` / `dreamvm::grain`) | Address entities by `{Type, Id}` with lazy wake, crash replay, and idle passivation |
 | Mix release / `rebar3 release` | `dreamvm build` | Packages BEAM apps, OTP stdlib, and linked Rust crates into one standalone binary |
 
 ## Choose how to combine Rust and BEAM

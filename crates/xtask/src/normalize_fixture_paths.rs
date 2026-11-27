@@ -61,10 +61,16 @@ const COMPRESSED_TAG: u8 = 80;
 
 const PATH_CHUNK_IDS: &[[u8; 4]] = &[*b"Dbgi", *b"Docs", *b"CInf", *b"Attr"];
 
-const KNOWN_FIXTURES: &[(&str, &str)] = &[(
-    "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
-    "crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex",
-)];
+const KNOWN_FIXTURES: &[(&str, &str)] = &[
+    (
+        "crates/dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam",
+        "crates/dreamvm-liveview/sources/dreamvm_liveview_adapter.ex",
+    ),
+    (
+        "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Grain.beam",
+        "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
+    ),
+];
 
 pub fn cmd_normalize_fixture_paths(args: &[String]) -> Result<(), String> {
     let root = workspace_root()?;

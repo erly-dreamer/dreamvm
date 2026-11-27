@@ -144,8 +144,8 @@ hostile-tenant isolation or transport budgets.
 Use `HostProtocol` when a callback needs bounded admission or a published snapshot.
 Its compiled `SERVICES` resolve inside the executing VM; a pure `service_index`
 match selects among at most eight `HostService::new(name, timeout)` capabilities.
-The native service captures its app capability through ordinary `ServiceSpec` or
-`ServiceStart` construction. Its `Request` implements native `Request` with the same
+The native service captures its app capability through ordinary `ServiceSpec`
+construction or `Node::spawn_named_service_once`. Its `Request` implements native `Request` with the same
 `Reply` type as `HostProtocol`; records derive both `Assigns` and native `Encode`/`Decode`,
 and finite messages derive `LiveEvent` plus matching native codecs. Explicit renames
 must agree in both derives.

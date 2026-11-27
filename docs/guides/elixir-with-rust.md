@@ -57,14 +57,13 @@ its safe Rustler compatibility shim, and hot-reloads edits to `.ex`, `.heex`,
 
 ## Embedded Elixir wrappers and companion modules
 
-Elixir code running on DREAM can use the bundled `DreamVm`, `DreamVm.Native`,
-and `DreamVm.Sim` modules directly for typed service starting, build metadata,
-simulation faults, and Erlang-side `:dreamvm_debug` utilities such as
-`ShadowRing` capture and breakpoints:
+Elixir code running on DREAM can use the bundled `DreamVM`, `DreamVM.Native`,
+`DreamVM.Sim`, and `DreamVM.Debug` modules directly for typed service starting,
+build metadata, simulation faults, tail-call frame capture, and breakpoints:
 
 ```elixir
-{:ok, pid} = DreamVm.Native.spawn_link(:worker, [seed: 1], :worker_srv)
-info = DreamVm.Native.build_info()
+{:ok, pid} = DreamVM.Native.spawn_link(:worker, [seed: 1], :worker_srv)
+info = DreamVM.build_info()
 ```
 
 When exposing pure-Rust `#[bif]` functions directly under an Elixir module
@@ -78,14 +77,15 @@ scheduler metrics with `dreamvm top`.
 
 A runtime-installed Rust service factory can participate in an Elixir
 supervision tree. Its child start function calls
-`:dreamvm.spawn_native(type, arguments, name)`, which returns `{:ok, pid}`
-after initialization and readiness and links the child to its caller:
+`DreamVM.Native.spawn_link(type, arguments, name)` (or `:dreamvm_native.spawn_link/3`),
+which returns `{:ok, pid}` after initialization and readiness and links the
+child to its caller:
 
 ```elixir
 children = [
   %{
     id: :price_engine,
-    start: {:dreamvm, :spawn_native, [:price_engine_factory, [factor: 2], :price_engine]}
+    start: {DreamVM.Native, :spawn_link, [:price_engine_factory, [factor: 2], :price_engine]}
   }
 ]
 ```

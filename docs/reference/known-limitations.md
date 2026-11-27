@@ -88,9 +88,9 @@ other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. These
 optional C-backed Cargo features are forwarded by the `dreamvm` CLI strictly as
 opt-ins.
 
-### SSL compatibility awaits selected-runtime verification
+### SSL end-to-end differential verification
 
-The selected runtime loads OTP's `ssl.beam` and runs its connection processes
+DREAM loads OTP's `ssl.beam` and runs its connection processes
 over DREAM's inet, socket, and crypto primitives. TLS listeners, handshakes,
 callbacks, and close behavior need fresh
 end-to-end differential results before DREAM can claim parity for them. See
@@ -133,7 +133,7 @@ backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
 surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
 Linked lexical `#[bif]` functions and supported Rustler normal/dirty callbacks
-execute through the selected runtime. The external consumer loads a real
+execute directly in the VM. The external consumer loads a real
 wrapper through the public VM builder and checks return, exceptions, resource
 identity, reload rejection, and independent VM activation. Process-aware
 `#[bif]` functions also support owned same-pid MFA and local/external fun calls;

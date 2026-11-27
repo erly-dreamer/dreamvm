@@ -107,8 +107,8 @@ assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 Most Rust code addresses the service through the returned handle. When BEAM
 code needs a registered name, add `.registered(atom("counter"))` (an atom is an
 interned name, like a symbol) to the `ServiceSpec`. If the service value is
-already constructed and cannot be rebuilt, use `ServiceStart::typed(value)`
-with `spawn_service_once_blocking`. `atom` accepts a fixed `&'static str`; for a
+already constructed and cannot be rebuilt, pass it directly to
+`spawn_service_once_blocking` (or `spawn_named_service_once_blocking`). `atom` accepts a fixed `&'static str`; for a
 name supplied at runtime, use
 `vm.node().intern_atom(name)`. That method applies this VM's atom quota and
 returns `AtomInternError`. `VmStopped` means a retained node no longer has a
