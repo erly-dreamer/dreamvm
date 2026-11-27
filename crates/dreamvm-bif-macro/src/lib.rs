@@ -147,13 +147,23 @@ struct RuntimePaths {
 }
 
 /// Resolves one direct dependency to its local name, falling back to the
+/// The identifier a dependency is reachable under at the consumer. Cargo
+/// aliases may be Rust keywords (`type = { package = "..." }`), which only
+/// resolve in source as raw identifiers (`r#type`).
+fn dependency_ident(name: &str) -> Ident {
+    match syn::parse_str::<syn::Ident>(name) {
+        Ok(ident) => ident,
+        Err(_) => Ident::new_raw(name, Span::call_site()),
+    }
+}
+
 /// canonical crate path when the package is not a dependency. Expanding
 /// inside that crate itself also keeps the canonical path: a crate's own name
 /// resolves through the extern prelude.
 fn resolved_crate_path(package: &str, canonical: &str) -> TokenStream2 {
     match crate_name(package) {
         Ok(FoundCrate::Name(name)) => {
-            let ident = Ident::new(&name, Span::call_site());
+            let ident = dependency_ident(&name);
             quote!(::#ident)
         }
         _ => {
@@ -178,7 +188,7 @@ fn resolved_runtime_paths() -> RuntimePaths {
     // `__private` module, including when Cargo renames that dependency.
     for facade_pkg in ["dreamvm", "dreamvm-native", "rustler"] {
         if let Ok(FoundCrate::Name(name)) = crate_name(facade_pkg) {
-            let facade = Ident::new(&name, Span::call_site());
+            let facade = dependency_ident(&name);
             return RuntimePaths {
                 bif: quote!(::#facade::__private::core_bif),
                 nif: quote!(::#facade::__private::nif),
@@ -1271,7 +1281,9 @@ mod tests {
         let paths = resolved_runtime_paths();
         // This crate's dev-dependencies rename the direct runtime packages,
         // so the resolver emits their local identifiers.
-        assert_eq!(paths.bif.to_string(), ":: bif_runtime");
+        // The direct runtime dependency is aliased to the keyword `type`, so the
+        // resolved path is a raw identifier.
+        assert_eq!(paths.bif.to_string(), ":: r#type");
         assert_eq!(paths.inventory.to_string(), ":: inv");
         // `dreamvm-nif` is not a dev-dependency here, so the canonical path
         // stands and fails visibly if a typed BIF ever needs it.
@@ -1411,7 +1423,7 @@ mod tests {
                 }
             },
         );
-        assert!(stateless.contains(":: bif_runtime :: CoreBifRegistration"));
+        assert!(stateless.contains(":: r#type :: CoreBifRegistration"));
         assert!(stateless.contains("v2_hd_inner (env . ctx , args)"));
 
         let env_aware = expand(
@@ -1425,7 +1437,7 @@ mod tests {
                 }
             },
         );
-        assert!(env_aware.contains(":: bif_runtime :: CoreBifRegistration"));
+        assert!(env_aware.contains(":: r#type :: CoreBifRegistration"));
         assert!(env_aware.contains("wants_process : true"));
         assert!(env_aware.contains("v2_self_inner (env , args)"));
     }

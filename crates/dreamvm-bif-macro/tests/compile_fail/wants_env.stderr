@@ -5,9 +5,9 @@ error: unknown #[bif] key `wants_env`
   |                                                   ^^^^^^^^^
 
 warning: unused imports: `BifCtx`, `BifRet`, and `BifVal`
- --> tests/compile_fail/wants_env.rs:4:19
+ --> tests/compile_fail/wants_env.rs:4:14
   |
-4 | use bif_runtime::{BifCtx, BifRet, BifVal};
-  |                   ^^^^^^  ^^^^^^  ^^^^^^
+4 | use r#type::{BifCtx, BifRet, BifVal};
+  |              ^^^^^^  ^^^^^^  ^^^^^^
   |
   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

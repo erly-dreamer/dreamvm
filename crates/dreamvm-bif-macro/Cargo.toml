@@ -19,8 +19,10 @@ proc-macro-crate = { workspace = true }
 [dev-dependencies]
 trybuild = { workspace = true }
 # Renamed on purpose: the consumer fixtures compile against the resolved
-# local dependency names exactly as a renamed downstream consumer would.
-bif_runtime = { package = "dreamvm-core-bif", version = "0.1.0-dev", path = "../dreamvm-core-bif" }
+# local dependency names exactly as a renamed downstream consumer would,
+# and the alias is a Rust keyword, so generated paths must use raw
+# identifiers (`r#type`).
+type = { package = "dreamvm-core-bif", version = "0.1.0-dev", path = "../dreamvm-core-bif" }
 dreamvm-core-word = { workspace = true }
 inv = { package = "inventory", version = "0.3" }
 

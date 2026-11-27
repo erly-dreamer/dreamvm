@@ -20,7 +20,6 @@ heck = { workspace = true }
 [dev-dependencies]
 dreamvm-nif = { path = "../dreamvm-nif" }
 dreamvm-core-word = { workspace = true }
-trybuild = { workspace = true }
 
 [lints]
 workspace = true

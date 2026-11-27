@@ -1,11 +1,11 @@
-//! Compile direct v2 `CoreBifRegistration` callbacks via `bif_runtime`.
+//! Compile direct v2 `CoreBifRegistration` callbacks via `r#type`.
 //!
-//! The dev-dependencies this fixture sees are renamed (`bif_runtime`,
+//! The dev-dependencies this fixture sees are renamed (`r#type`,
 //! `inv`), and one module constant lives under a local `inventory` module,
 //! so the expansion must resolve its runtime paths to the local dependency
 //! names while leaving authored paths like `crate::inventory::MOD` alone.
 use dreamvm_bif_macro::{bif, bif_module};
-use bif_runtime::{BifCtx, BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifFn};
+use r#type::{BifCtx, BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifFn};
 
 bif_module!("default_mod");
 
