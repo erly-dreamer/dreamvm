@@ -26,6 +26,7 @@ mod restricted {
 // the enabled declaration stays callable.
 // An enclosing binding named like a generated macro ident stays legal
 // alongside a declaration whose ordinary parameter name is preserved.
+#[allow(non_upper_case_globals)]
 const __arg_0: i64 = 0;
 
 #[beam_module("erlang")]
