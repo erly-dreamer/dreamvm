@@ -589,6 +589,10 @@ pub fn into_string(mut t: Term) -> Result<String, TermDescription> {
 mod tests {
     use super::*;
     use crate::term::{BigInt, Sign, Term};
+    use alloc::boxed::Box;
+    use alloc::string::ToString as _;
+    use alloc::vec;
+    use alloc::vec::Vec;
     use erly_symbols::{Atom, Pid};
 
     // ---- describe_term ----

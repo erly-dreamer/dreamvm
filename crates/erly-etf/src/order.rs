@@ -73,9 +73,13 @@
 //!   (`utils.c` `RECORD` branch).
 
 #[cfg(test)]
+use alloc::boxed::Box;
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+#[cfg(test)]
+use std::thread_local;
 
 use smallvec::SmallVec;
 
@@ -131,7 +135,7 @@ use crate::term::{BigInt, Export, Sign, Term};
 /// byte-identical agreement with a specific node on atom-keyed-map
 /// order cannot get it from a term-only comparator.
 pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
-    cmp(a, b, false)
+    cmp(a, b, CompareMode::Standard)
 }
 
 /// Compare two [`Term`]s in OTP's exact-mode term order (map-key order).
@@ -153,15 +157,96 @@ pub fn compare_terms(a: &Term, b: &Term) -> Ordering {
 /// assert_eq!(compare_terms_exact(&one_f, &one_i), Ordering::Greater);
 /// ```
 pub fn compare_terms_exact(a: &Term, b: &Term) -> Ordering {
-    cmp(a, b, true)
+    cmp(a, b, CompareMode::Exact)
 }
 
-/// Indices sorted by exact key, then by source position for equal keys.
-pub(crate) fn map_key_indices(pairs: &[(Term, Term)]) -> SmallVec<[usize; 8]> {
+/// Compare two [`Term`]s in OTP's `=:=` identity order: the same total
+/// order as [`compare_terms_exact`] except that local funs compare by
+/// fun-table identity (module, index, arity, 16-byte `uniq`, captures --
+/// `erl_fun.c` `fun_cmp`, OTP `eq`'s `FUN_SUBTAG` branch) instead of the
+/// entry's legacy `old_uniq` (OTP `cmp`'s local-fun branch). Its
+/// `Ordering::Equal` is exactly [`terms_identical`](crate::terms_identical),
+/// which lets map keys sort and match by identity with one comparator.
+pub(crate) fn compare_terms_identity(a: &Term, b: &Term) -> Ordering {
+    cmp(a, b, CompareMode::Identity)
+}
+
+/// Compare two [`Term`]s in the wire-key-identity order used by
+/// `MAP_EXT` duplicate-key admission: like [`compare_terms_identity`]
+/// everywhere except that hashmap comparison sorts pairs with
+/// [`CompareMode::WireHashmapSortKey`], canonicalizing ordinary keys
+/// while preserving the wire relative order of fun-collision ties --
+/// the only wire distinction OTP's hash layout keeps between distinct
+/// closures of one clause. Its `Ordering::Equal` is exactly
+/// [`terms_wire_key_identical`](crate::terms_wire_key_identical).
+pub(crate) fn compare_terms_wire_key_identity(a: &Term, b: &Term) -> Ordering {
+    cmp(a, b, CompareMode::WireKeyIdentity)
+}
+
+/// Comparison semantics for the shared term comparator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompareMode {
+    /// Erlang standard term order: numerically equal integers and
+    /// floats compare `Equal`.
+    Standard,
+    /// OTP's exact-number mode (`compare_terms_exact`, map keys in both
+    /// ordering comparators): integers before floats, `-0.0` before
+    /// `0.0`.
+    Exact,
+    /// OTP `=:=` identity (`compare_terms_identity`): exact numbers plus
+    /// fun-table identity for local funs.
+    Identity,
+    /// Wire-key identity (`compare_terms_wire_key_identity`): identity
+    /// semantics used for `MAP_EXT` duplicate-key admission.
+    WireKeyIdentity,
+    /// Sort-key comparator for wire hashmap admission: identity minus
+    /// fun `uniq` (and legacy fields), so distinct closures of one
+    /// clause tie and a stable merge sort preserves their wire relative
+    /// order for the key comparison that follows.
+    WireHashmapSortKey,
+}
+
+impl CompareMode {
+    /// Whether numbers compare in OTP's exact mode (integers and floats
+    /// of equal value stay distinct).
+    fn exact_numbers(self) -> bool {
+        !matches!(self, CompareMode::Standard)
+    }
+
+    /// Whether local funs compare by fun-table identity (both identity
+    /// modes) instead of the entry's legacy `old_uniq` (the ordering
+    /// modes).
+    fn fun_table_identity(self) -> bool {
+        matches!(self, CompareMode::Identity | CompareMode::WireKeyIdentity)
+    }
+
+    /// Map keys always sort in exact-number mode; identity additionally
+    /// separates funs by identity.
+    fn for_map_keys(self) -> CompareMode {
+        match self {
+            CompareMode::Standard => CompareMode::Exact,
+            other => other,
+        }
+    }
+
+    /// The comparator ordering the key pairs during a wire hashmap's
+    /// merge sort: wire-key identity with ordinary keys canonicalized
+    /// by a sort key that ignores fun `uniq`, so the only pairs left in
+    /// wire order are the closure-collision ties OTP's hash layout
+    /// distinguishes.
+    fn sort_key_mode(self) -> CompareMode {
+        match self {
+            CompareMode::WireKeyIdentity => CompareMode::WireHashmapSortKey,
+            other => other.for_map_keys(),
+        }
+    }
+}
+
+/// Indices sorted by the keys' order in `mode`, then by source position
+/// for equal keys.
+pub(crate) fn map_key_indices(pairs: &[(Term, Term)], mode: CompareMode) -> SmallVec<[usize; 8]> {
     let mut indices: SmallVec<[usize; 8]> = (0..pairs.len()).collect();
-    indices.sort_unstable_by(|&a, &b| {
-        compare_terms_exact(&pairs[a].0, &pairs[b].0).then_with(|| a.cmp(&b))
-    });
+    indices.sort_unstable_by(|&a, &b| cmp(&pairs[a].0, &pairs[b].0, mode).then_with(|| a.cmp(&b)));
     indices
 }
 
@@ -188,7 +273,7 @@ fn type_rank(t: &Term) -> u8 {
 /// Follow empty list segments to the term they denote: a `Term::List`
 /// with no elements is its tail, so `[]` spelled as a zero-length
 /// segment with a nil tail compares identically to [`Term::Nil`].
-fn peel_empty_segments(mut t: &Term) -> &Term {
+pub(crate) fn peel_empty_segments(mut t: &Term) -> &Term {
     while let Term::List { elements, tail } = t {
         if elements.is_empty() {
             t = tail;
@@ -199,17 +284,17 @@ fn peel_empty_segments(mut t: &Term) -> &Term {
     t
 }
 
-/// The full comparator. `exact` selects OTP's exact number ordering
-/// (used for map keys); see the module docs.
-fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
+/// The full comparator. `mode` selects OTP's standard order, exact-number
+/// order, or `=:=` identity; see [`CompareMode`].
+fn cmp(a: &Term, b: &Term, mode: CompareMode) -> Ordering {
     let mut frames: SmallVec<[CompareFrame<'_>; 1]> =
-        smallvec::smallvec![CompareFrame::Terms { a, b, exact }];
+        smallvec::smallvec![CompareFrame::Terms { a, b, mode }];
     let mut maps = Vec::new();
     let mut result = Ordering::Equal;
 
     while let Some(frame) = frames.pop() {
         match frame {
-            CompareFrame::Terms { a, b, exact } => {
+            CompareFrame::Terms { a, b, mode } => {
                 // A zero-element list segment denotes its tail term (an
                 // empty segment with a nil tail encodes as NIL_EXT and
                 // denotes `[]`), so peel such segments before ranking;
@@ -224,24 +309,79 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                 }
 
                 match (a, b) {
-                    _ if rank == 0 => result = cmp_numbers(a, b, exact),
+                    _ if rank == 0 => result = cmp_numbers(a, b, mode.exact_numbers()),
                     (Term::Atom(x), Term::Atom(y)) => result = x.cmp(y),
                     (Term::Reference(x), Term::Reference(y)) => result = x.cmp(y),
                     (Term::Export(x), Term::Export(y)) => result = cmp_export(x, y),
                     (Term::NewFun(x), Term::NewFun(y)) => {
-                        result = x
-                            .module
-                            .cmp(&y.module)
-                            .then_with(|| x.index.cmp(&y.index))
-                            .then_with(|| x.old_uniq.cmp(&y.old_uniq))
-                            .then_with(|| x.free_vars.len().cmp(&y.free_vars.len()));
-                        if result == Ordering::Equal {
-                            frames.push(CompareFrame::Sequence {
-                                a: &x.free_vars,
-                                b: &y.free_vars,
-                                index: 0,
-                                exact,
-                            });
+                        if mode == CompareMode::WireHashmapSortKey {
+                            // Sort key only: identity without the `uniq`
+                            // bytes, so distinct closures of one clause tie
+                            // and the stable merge sort keeps their wire
+                            // relative order for the positional key
+                            // comparison that follows.
+                            result = x
+                                .module
+                                .cmp(&y.module)
+                                .then_with(|| x.index.cmp(&y.index))
+                                .then_with(|| x.arity.cmp(&y.arity))
+                                .then_with(|| x.free_vars.len().cmp(&y.free_vars.len()));
+                            if result == Ordering::Equal {
+                                frames.push(CompareFrame::Sequence {
+                                    a: &x.free_vars,
+                                    b: &y.free_vars,
+                                    index: 0,
+                                    mode,
+                                });
+                            }
+                        } else if mode.fun_table_identity() {
+                            // `=:=` identity (OTP `eq`'s FUN_SUBTAG branch:
+                            // fun-table entry identity, then the captures;
+                            // `erl_fun.c` `fun_cmp` keys entries on module,
+                            // index, arity, and the 16-byte `uniq`). The
+                            // entry's legacy `old_index`/`old_uniq` and the
+                            // creator pid are not identity: decoding into
+                            // an existing fun-table entry re-encodes that
+                            // entry's stored legacy fields, while a fresh
+                            // stub entry keeps the wire's (`external.c`,
+                            // NEW_FUN_EXT).
+                            result = x
+                                .module
+                                .cmp(&y.module)
+                                .then_with(|| x.index.cmp(&y.index))
+                                .then_with(|| x.arity.cmp(&y.arity))
+                                .then_with(|| x.uniq.cmp(&y.uniq))
+                                .then_with(|| x.free_vars.len().cmp(&y.free_vars.len()));
+                            if result == Ordering::Equal {
+                                frames.push(CompareFrame::Sequence {
+                                    a: &x.free_vars,
+                                    b: &y.free_vars,
+                                    index: 0,
+                                    mode,
+                                });
+                            }
+                        } else {
+                            // Ordering per OTP `cmp`'s local-fun branch:
+                            // module, index, the entry's legacy `old_uniq`,
+                            // then free-variable count and the captures.
+                            // The 16-byte `uniq` and `arity` decide
+                            // fun-table identity (`erl_fun.c` `fun_cmp`), not
+                            // order; `=:=` comparisons use
+                            // [`CompareMode::Identity`].
+                            result = x
+                                .module
+                                .cmp(&y.module)
+                                .then_with(|| x.index.cmp(&y.index))
+                                .then_with(|| x.old_uniq.cmp(&y.old_uniq))
+                                .then_with(|| x.free_vars.len().cmp(&y.free_vars.len()));
+                            if result == Ordering::Equal {
+                                frames.push(CompareFrame::Sequence {
+                                    a: &x.free_vars,
+                                    b: &y.free_vars,
+                                    index: 0,
+                                    mode,
+                                });
+                            }
                         }
                     }
                     (Term::Export(_), Term::NewFun(_)) => result = Ordering::Greater,
@@ -255,7 +395,7 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                                 a: x,
                                 b: y,
                                 index: 0,
-                                exact,
+                                mode,
                             });
                         }
                     }
@@ -279,7 +419,7 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                                 a: &x.fields,
                                 b: &y.fields,
                                 index: 0,
-                                exact,
+                                mode,
                             });
                         }
                     }
@@ -287,7 +427,7 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                         result = x.len().cmp(&y.len());
                         if result == Ordering::Equal && !x.is_empty() {
                             let map = maps.len();
-                            maps.push(MapCompare::new(x, y, exact));
+                            maps.push(MapCompare::new(x, y, mode));
                             frames.push(CompareFrame::Map(map));
                         }
                     }
@@ -297,48 +437,44 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                         frames.push(CompareFrame::List {
                             a: ListCursor::new(a),
                             b: ListCursor::new(b),
-                            exact,
+                            mode,
                         });
                     }
                     _ if rank == 11 => result = cmp_bitstring(a, b),
                     _ => unreachable!("same-rank terms not covered: {rank}"),
                 }
             }
-            CompareFrame::Sequence { a, b, index, exact } => {
+            CompareFrame::Sequence { a, b, index, mode } => {
                 if result == Ordering::Equal && index < a.len() {
                     frames.push(CompareFrame::Sequence {
                         a,
                         b,
                         index: index + 1,
-                        exact,
+                        mode,
                     });
                     frames.push(CompareFrame::Terms {
                         a: &a[index],
                         b: &b[index],
-                        exact,
+                        mode,
                     });
                 }
             }
-            CompareFrame::RecordValues { a, b, index, exact } => {
+            CompareFrame::RecordValues { a, b, index, mode } => {
                 if result == Ordering::Equal && index < a.len() {
                     frames.push(CompareFrame::RecordValues {
                         a,
                         b,
                         index: index + 1,
-                        exact,
+                        mode,
                     });
                     frames.push(CompareFrame::Terms {
                         a: &a[index].1,
                         b: &b[index].1,
-                        exact,
+                        mode,
                     });
                 }
             }
-            CompareFrame::List {
-                mut a,
-                mut b,
-                exact,
-            } => {
+            CompareFrame::List { mut a, mut b, mode } => {
                 if result != Ordering::Equal {
                     continue;
                 }
@@ -348,17 +484,17 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
                     (Some(a_head), Some(b_head)) => {
                         a.advance();
                         b.advance();
-                        frames.push(CompareFrame::List { a, b, exact });
+                        frames.push(CompareFrame::List { a, b, mode });
                         frames.push(CompareFrame::Terms {
                             a: a_head,
                             b: b_head,
-                            exact,
+                            mode,
                         });
                     }
                     (None, None) => frames.push(CompareFrame::Terms {
                         a: a.tail,
                         b: b.tail,
-                        exact,
+                        mode,
                     }),
                     (None, Some(_)) => result = type_rank(a.tail).cmp(&10),
                     (Some(_), None) => result = 10.cmp(&type_rank(b.tail)),
@@ -378,24 +514,24 @@ enum CompareFrame<'a> {
     Terms {
         a: &'a Term,
         b: &'a Term,
-        exact: bool,
+        mode: CompareMode,
     },
     Sequence {
         a: &'a [Term],
         b: &'a [Term],
         index: usize,
-        exact: bool,
+        mode: CompareMode,
     },
     RecordValues {
         a: &'a [(erly_symbols::Atom, Term)],
         b: &'a [(erly_symbols::Atom, Term)],
         index: usize,
-        exact: bool,
+        mode: CompareMode,
     },
     List {
         a: ListCursor<'a>,
         b: ListCursor<'a>,
-        exact: bool,
+        mode: CompareMode,
     },
     Map(usize),
 }
@@ -440,13 +576,13 @@ fn cmp_numbers(a: &Term, b: &Term, exact: bool) -> Ordering {
     }
 }
 
-enum IntegerMagnitude<'a> {
+pub(crate) enum IntegerMagnitude<'a> {
     Inline([u8; 8]),
     Borrowed(&'a [u8]),
 }
 
 impl IntegerMagnitude<'_> {
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Inline(bytes) => trim(bytes),
             Self::Borrowed(bytes) => trim(bytes),
@@ -457,7 +593,7 @@ impl IntegerMagnitude<'_> {
 /// Normalize an integer-valued term to `(negative, little-endian
 /// magnitude)`. The magnitude has no high-order zero bytes; a zero
 /// value is `(false, [])`.
-fn int_sign_mag(t: &Term) -> (bool, IntegerMagnitude<'_>) {
+pub(crate) fn int_sign_mag(t: &Term) -> (bool, IntegerMagnitude<'_>) {
     let (negative, magnitude) = match t {
         Term::SmallInteger(v) => {
             let mut bytes = [0_u8; 8];
@@ -619,14 +755,14 @@ fn shifted_magnitude_byte(mag: &[u8], shift: u32, index: usize) -> u8 {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct ListCursor<'a> {
+pub(crate) struct ListCursor<'a> {
     elements: &'a [Term],
     index: usize,
-    tail: &'a Term,
+    pub(crate) tail: &'a Term,
 }
 
 impl<'a> ListCursor<'a> {
-    fn new(term: &'a Term) -> Self {
+    pub(crate) fn new(term: &'a Term) -> Self {
         let Term::List { elements, tail } = term else {
             unreachable!("ListCursor requires a list term");
         };
@@ -640,7 +776,7 @@ impl<'a> ListCursor<'a> {
     /// Advance through list-valued tails after the current compact segment is
     /// exhausted. ETF represents each segment as a vector, but its tail can
     /// itself be another list term.
-    fn normalize(&mut self) {
+    pub(crate) fn normalize(&mut self) {
         while self.index == self.elements.len() {
             let Term::List { elements, tail } = self.tail else {
                 break;
@@ -651,11 +787,11 @@ impl<'a> ListCursor<'a> {
         }
     }
 
-    fn head(&self) -> Option<&'a Term> {
+    pub(crate) fn head(&self) -> Option<&'a Term> {
         self.elements.get(self.index)
     }
 
-    fn advance(&mut self) {
+    pub(crate) fn advance(&mut self) {
         self.index += 1;
     }
 }
@@ -693,11 +829,11 @@ struct MapCompare<'a> {
     b: &'a [(Term, Term)],
     indices: MapIndices,
     phase: MapPhase,
-    exact: bool,
+    mode: CompareMode,
 }
 
 impl<'a> MapCompare<'a> {
-    fn new(a: &'a [(Term, Term)], b: &'a [(Term, Term)], exact: bool) -> Self {
+    fn new(a: &'a [(Term, Term)], b: &'a [(Term, Term)], mode: CompareMode) -> Self {
         let len = a.len();
         let mut indices = MapIndices {
             flat: [0; FLATMAP_LIMIT * 4],
@@ -726,7 +862,24 @@ impl<'a> MapCompare<'a> {
                 right: 1,
                 out: 0,
             },
-            exact,
+            // Map keys compare in the mode's key order; values inherit
+            // the ambient mode.
+            mode,
+        }
+    }
+
+    /// The comparator ordering this map's key pairs during the merge
+    /// sort (see [`CompareMode::sort_key_mode`]).
+    fn sort_key_mode(&self) -> CompareMode {
+        if self.a.len() <= FLATMAP_LIMIT
+            && matches!(
+                self.mode,
+                CompareMode::WireKeyIdentity | CompareMode::WireHashmapSortKey
+            )
+        {
+            CompareMode::WireKeyIdentity
+        } else {
+            self.mode.sort_key_mode()
         }
     }
 
@@ -821,6 +974,18 @@ enum MapPhase {
         out: usize,
     },
     MergeCompared {
+        side: MapSide,
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+        out: usize,
+    },
+    /// Selection continuation after an `Identity`-mode structural key
+    /// tie: the next pop compares the two tied pairs' values and
+    /// selects by that so identical pair sets align for the values
+    /// phase regardless of insertion order.
+    MergeValueCompared {
         side: MapSide,
         width: usize,
         start: usize,
@@ -931,10 +1096,69 @@ fn drive_map_comparison<'a>(
             frames.push(CompareFrame::Terms {
                 a: left_term,
                 b: right_term,
-                exact: true,
+                mode: maps[map].sort_key_mode(),
             });
         }
         MapPhase::MergeCompared {
+            side,
+            width,
+            start,
+            mut left,
+            mut right,
+            out,
+        } => {
+            if *result == Ordering::Equal && maps[map].mode == CompareMode::Identity {
+                // Structural key tie: break it by the pair's structural
+                // value so identical pair sets align for the values
+                // phase regardless of insertion order.
+                let (a_value, b_value) = {
+                    let state = &maps[map];
+                    let a_index = state.buffer_index(side, MapBuffer::Order, left);
+                    let b_index = state.buffer_index(side, MapBuffer::Order, right);
+                    let pairs = match side {
+                        MapSide::A => state.a,
+                        MapSide::B => state.b,
+                    };
+                    (&pairs[a_index].1, &pairs[b_index].1)
+                };
+                maps[map].phase = MapPhase::MergeValueCompared {
+                    side,
+                    width,
+                    start,
+                    left,
+                    right,
+                    out,
+                };
+                frames.push(CompareFrame::Map(map));
+                frames.push(CompareFrame::Terms {
+                    a: a_value,
+                    b: b_value,
+                    mode: CompareMode::Identity,
+                });
+            } else {
+                let selected = if *result == Ordering::Greater {
+                    let selected = maps[map].buffer_index(side, MapBuffer::Order, right);
+                    right += 1;
+                    selected
+                } else {
+                    let selected = maps[map].buffer_index(side, MapBuffer::Order, left);
+                    left += 1;
+                    selected
+                };
+                maps[map].set_scratch(side, out, selected);
+                maps[map].phase = MapPhase::Merge {
+                    side,
+                    width,
+                    start,
+                    left,
+                    right,
+                    out: out + 1,
+                };
+                *result = Ordering::Equal;
+                frames.push(CompareFrame::Map(map));
+            }
+        }
+        MapPhase::MergeValueCompared {
             side,
             width,
             start,
@@ -983,7 +1207,7 @@ fn drive_map_comparison<'a>(
             frames.push(CompareFrame::Terms {
                 a: left,
                 b: right,
-                exact: true,
+                mode: maps[map].mode.for_map_keys(),
             });
         }
         MapPhase::Values(_) if *result != Ordering::Equal => {
@@ -995,18 +1219,18 @@ fn drive_map_comparison<'a>(
             maps.pop();
         }
         MapPhase::Values(index) => {
-            let (left, right, exact) = {
+            let (left, right, mode) = {
                 let state = &maps[map];
                 let left = state.index(MapSide::A, index);
                 let right = state.index(MapSide::B, index);
-                (&state.a[left].1, &state.b[right].1, state.exact)
+                (&state.a[left].1, &state.b[right].1, state.mode)
             };
             maps[map].phase = MapPhase::Values(index + 1);
             frames.push(CompareFrame::Map(map));
             frames.push(CompareFrame::Terms {
                 a: left,
                 b: right,
-                exact,
+                mode,
             });
         }
     }
@@ -1017,7 +1241,7 @@ fn drive_map_comparison<'a>(
 // ---------------------------------------------------------------------------
 
 /// A bitstring's bytes and its total significant bit length.
-fn bitstring_bits(t: &Term) -> (&[u8], usize) {
+pub(crate) fn bitstring_bits(t: &Term) -> (&[u8], usize) {
     match t {
         Term::Binary(b) => (b, b.len() * 8),
         Term::BitBinary(bb) => {
@@ -1033,7 +1257,7 @@ fn bitstring_bits(t: &Term) -> (&[u8], usize) {
     }
 }
 
-fn cmp_bitstring(a: &Term, b: &Term) -> Ordering {
+pub(crate) fn cmp_bitstring(a: &Term, b: &Term) -> Ordering {
     let (ab, abits) = bitstring_bits(a);
     let (bb, bbits) = bitstring_bits(b);
     let common = abits.min(bbits);

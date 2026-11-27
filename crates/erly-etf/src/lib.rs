@@ -199,6 +199,7 @@ pub mod ei;
 mod encode;
 mod error;
 mod float_literal;
+mod identical;
 #[cfg(feature = "io-lib")]
 pub mod io_lib;
 mod order;
@@ -224,6 +225,8 @@ pub use encode::{
 };
 pub use error::DecodeError;
 pub use float_literal::push_float_literal;
+pub use identical::terms_identical;
+pub(crate) use identical::terms_wire_key_identical;
 pub use order::{compare_terms, compare_terms_exact};
 pub use probe::probe;
 pub use term::{

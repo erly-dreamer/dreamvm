@@ -16,7 +16,7 @@
 //!
 //! Reference grammar: `lib/stdlib/src/erl_parse.yrl` term/atomic productions.
 
-use crate::order::{compare_terms_exact, map_key_indices};
+use crate::order::{CompareMode, compare_terms_exact, map_key_indices};
 use crate::{BigInt, BitBinary, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
@@ -1205,7 +1205,7 @@ fn keep_last_map_values(pairs: &mut Vec<(Term, Term)>) {
     if pairs.len() < 2 {
         return;
     }
-    let order = map_key_indices(pairs);
+    let order = map_key_indices(pairs, CompareMode::Exact);
     let mut keep = vec![true; pairs.len()];
     for adjacent in order.windows(2) {
         let (earlier, later) = (adjacent[0], adjacent[1]);

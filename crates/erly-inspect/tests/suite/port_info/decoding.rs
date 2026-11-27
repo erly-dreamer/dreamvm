@@ -355,16 +355,16 @@ fn port_info_segmented_proper_pid_and_monitor_lists_are_accepted() {
     .expect("a recognized item always yields Some");
     assert_eq!(
         monitored_by,
-        PortInfoItem::MonitoredBy(vec![
-            make_pid(),
-            Pid::new(atom("peer@example"), 7, 0, 2)
-        ])
+        PortInfoItem::MonitoredBy(vec![make_pid(), Pid::new(atom("peer@example"), 7, 0, 2)])
     );
 
     let monitor_first = make_pid();
     let monitor_second = Pid::new(atom("peer@example"), 9, 0, 2);
     let segmented_monitors = Term::List {
-        elements: vec![tuple2(atom_term("process"), Term::Pid(monitor_first.clone()))],
+        elements: vec![tuple2(
+            atom_term("process"),
+            Term::Pid(monitor_first.clone()),
+        )],
         tail: Box::new(Term::List {
             elements: vec![tuple2(
                 atom_term("process"),

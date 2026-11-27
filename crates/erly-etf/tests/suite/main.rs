@@ -28,6 +28,9 @@ mod consult_unit_errors;
 mod consult_unit_numbers;
 #[cfg(feature = "consult")]
 mod consult_unit_strings_chars;
+// The Dbgi fixture is a COMPRESSED ETF payload; decompression requires
+// the `std` feature (flate2), so the module is std-only.
+#[cfg(feature = "std")]
 mod decode_realfixture;
 #[cfg(feature = "std")]
 mod decode_unit;

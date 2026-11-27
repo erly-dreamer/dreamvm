@@ -21,10 +21,10 @@
 
 use crate::deps::erly_rpc::take_badrpc_reason;
 use erly_etf::{
-    Term, compare_terms_exact, decode_string as etf_decode_string, describe_term,
-    expect_atom as etf_expect_atom, expect_bool as etf_expect_bool,
-    expect_list_ref as etf_expect_list_ref, expect_nonneg_integer as etf_expect_nonneg_integer,
-    expect_pid as etf_expect_pid, expect_tuple_ref as etf_expect_tuple_ref,
+    Term, decode_string as etf_decode_string, describe_term, expect_atom as etf_expect_atom,
+    expect_bool as etf_expect_bool, expect_list_ref as etf_expect_list_ref,
+    expect_nonneg_integer as etf_expect_nonneg_integer, expect_pid as etf_expect_pid,
+    expect_tuple_ref as etf_expect_tuple_ref, terms_identical,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -62,7 +62,10 @@ use crate::process_info::{Item, ProcessInfoError};
 /// `requested_items` is the slice passed to `info_items`; empty for `info`.
 /// Used to identify `DictionaryKey(K)` entries by position so their values
 /// land in `ProcessInfo::dictionary_keys` paired with the decoded reply key
-/// (the term the node echoed back).
+/// (the term the node echoed back, validated as the same structural ETF
+/// term via [`terms_identical`], following OTP's `eq`: exact numbers,
+/// fun-table closure identity, bit contents; maps match as unordered
+/// sets of identical `(key, value)` pairs).
 ///
 /// [`QueryForm`]: crate::process_info::QueryForm
 pub fn parse_process_info_reply(
@@ -174,12 +177,16 @@ pub fn parse_process_info_reply(
                     {
                         // `{{dictionary, Key}, Value}` -- route to the per-key
                         // accumulator only when the corresponding requested item
-                        // is a DictionaryKey with the exact same BEAM key term.
+                        // is a DictionaryKey whose key is the same BEAM term
+                        // (`=:=` via `terms_identical`, recursively: closures
+                        // by fun-table identity, `1` != `1.0`, empty list
+                        // segments as `[]`, maps as unordered sets of
+                        // identical pairs).
                         match (form, requested_items.get(i)) {
                             (
                                 crate::process_info::QueryForm::ItemList,
                                 Some(crate::process_info::Item::DictionaryKey(requested_key)),
-                            ) if compare_terms_exact(&kt[1], requested_key).is_eq() => {
+                            ) if terms_identical(&kt[1], requested_key) => {
                                 let returned_key = std::mem::replace(&mut kt[1], Term::Nil);
                                 let value = std::mem::replace(&mut value[0], Term::Nil);
                                 apply_dictionary_key_entry(&mut info, returned_key, value);

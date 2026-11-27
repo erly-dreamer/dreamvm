@@ -1907,6 +1907,184 @@ fn dictionary_key_empty_list_round_trips_through_wire_tags() {
     assert_eq!(info.dictionary_keys[0].value, Some(atom_term("ok")));
 }
 
+// OTP 29.1.2 closure fixture: `term_to_binary/1` of `fun(Y) -> X + Y end`
+// (one captured variable) from a module compiled by the pinned OTP.
+// NEW_FUN_EXT with arity 1, num_free 1, one captured free variable.
+const CLOSURE_ETF: &str = "83700000005a01c902565c4c0d8d57de8bd9cfecfc1b8c0000000000000001770d636c6f737572655f70726f6265610062064812b258770d6e6f6e6f6465406e6f686f73740000000000000000000000006e0801ffffffffffffff07";
+
+// The same bytes with the legacy `old_index`/`old_uniq` integer fields
+// rewritten: the node's fun table keys entries on (module, index, arity,
+// uniq) (`erl_fun.c` `fun_cmp`), so decoding into the entry of the
+// originally loaded closure ignores the wire legacy fields and echoes
+// the entry's stored ones (`external.c` NEW_FUN_EXT decode/encode);
+// live pinned OTP accepts these bytes as `=:=` the original closure.
+const CLOSURE_LEGACY_PATCHED: &str = "83700000006101c902565c4c0d8d57de8bd9cfecfc1b8c0000000000000001770d636c6f737572655f70726f62656200000000620202020258770d6e6f6e6f6465406e6f686f73740000000000000000000000006e0801ffffffffffffff07";
+
+fn decode_closure(hex: &str) -> Term {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid fixture hex"))
+        .collect();
+    decode_with_prefix(&bytes).expect("closure fixture decodes")
+}
+
+fn closure_dictionary_reply(
+    echoed: Term,
+    requested: Item,
+) -> Result<ProcessInfo, ProcessInfoError> {
+    let reply = proper_list(vec![Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("dictionary"), echoed]),
+        atom_term("ok"),
+    ])]);
+    parse_process_info_reply(reply, PROCESS_INFO, QueryForm::ItemList, &[requested])?
+        .ok_or_else(|| panic!("expected Some(info)"))
+}
+
+#[test]
+fn dictionary_key_closure_accepts_legacy_normalized_echo() {
+    // The node echoes a fun whose wire legacy `old_index`/`old_uniq` differ
+    // from the requested key's spelling but whose (module, index, arity,
+    // uniq) identity is the same: exact BEAM identity (`=:=` on the pinned
+    // node) must accept it.
+    let requested = decode_closure(CLOSURE_ETF);
+    let echoed = decode_closure(CLOSURE_LEGACY_PATCHED);
+    if let (Term::NewFun(requested_fun), Term::NewFun(echoed_fun)) = (&requested, &echoed) {
+        assert_eq!(requested_fun.uniq, echoed_fun.uniq, "fixture fun identity");
+        assert_ne!(
+            requested_fun.old_uniq, echoed_fun.old_uniq,
+            "fixture legacy spelling must differ"
+        );
+    } else {
+        panic!("closure fixtures must decode as funs");
+    }
+    let info = closure_dictionary_reply(echoed, Item::DictionaryKey(requested)).unwrap();
+    assert_eq!(info.dictionary_keys.len(), 1);
+    assert_eq!(info.dictionary_keys[0].value, Some(atom_term("ok")));
+}
+
+#[test]
+fn dictionary_key_closure_rejects_different_uniq() {
+    // A different closure: the same legacy fields and free variables but a
+    // `uniq` byte flipped, which is a different fun-table entry and a
+    // distinct term under `=:=`.
+    let requested = decode_closure(CLOSURE_ETF);
+    let echoed = match &requested {
+        Term::NewFun(fun) => {
+            let mut different = fun.clone();
+            different.uniq[0] ^= 1;
+            Term::NewFun(different)
+        }
+        other => panic!("closure fixture must decode as a fun: {other:?}"),
+    };
+    let err = closure_dictionary_reply(echoed, Item::DictionaryKey(requested)).unwrap_err();
+    assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn dictionary_key_map_with_closure_accepts_legacy_normalized_echo() {
+    // `#{Fun => 7}` as the dictionary key: the node re-encodes a fun from
+    // its fun-table entry, so the echoed map's key carries the entry's
+    // canonical legacy `old_index`/`old_uniq` while being the same fun.
+    // Identity matching must align the maps on the fun key.
+    let requested = Term::Map(vec![(decode_closure(CLOSURE_ETF), Term::SmallInteger(7))]);
+    let echoed = Term::Map(vec![(
+        decode_closure(CLOSURE_LEGACY_PATCHED),
+        Term::SmallInteger(7),
+    )]);
+    let info = closure_dictionary_reply(echoed, Item::DictionaryKey(requested)).unwrap();
+    assert_eq!(info.dictionary_keys.len(), 1);
+    assert_eq!(info.dictionary_keys[0].value, Some(atom_term("ok")));
+}
+
+#[test]
+fn dictionary_key_map_with_closure_rejects_flipped_uniq() {
+    // `#{Fun => 7}` with a different closure inside: one flipped `uniq`
+    // byte is a different fun and a different map under `=:=`, even
+    // though ordering cannot separate the two fun keys.
+    let requested = Term::Map(vec![(decode_closure(CLOSURE_ETF), Term::SmallInteger(7))]);
+    let flipped_fun = match &decode_closure(CLOSURE_ETF) {
+        Term::NewFun(fun) => {
+            let mut fun = (**fun).clone();
+            fun.uniq[0] ^= 1;
+            fun
+        }
+        other => panic!("closure fixture must decode as a fun: {other:?}"),
+    };
+    let flipped = Term::Map(vec![(
+        Term::NewFun(Box::new(flipped_fun)),
+        Term::SmallInteger(7),
+    )]);
+    let err = closure_dictionary_reply(flipped, Item::DictionaryKey(requested)).unwrap_err();
+    assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
+}
+
+// OTP 29.1.2 `term_to_binary(erlang:process_info(self(),
+// [{dictionary, WideMap}]))` reply bytes from the pinned node, where
+// the process dictionary holds the atom `marker` under a 34-entry map
+// key: 32 small-integer entries plus two distinct closures with the
+// same index and legacy `old_index`/`old_uniq` but different `uniq`
+// bytes. Wire shape: `[[{{dictionary, WideMap}, marker}]]`.
+const OTP_DICTIONARY_REPLY_ETF: &str = "836c0000000168026802770a64696374696f6e61727974000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178611c61806119617d61016165610f61736109616d6117617b610a616e6108616c700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076102700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076101611f61836107616b61026166610d6171611d618161136177610c6170610461686112617677066d61726b65726a";
+
+// Independent request bytes from the same pinned node: the two
+// closures of the reply's map key as standalone terms (closure one
+// carries the first `uniq` byte, closure two the flipped one; both
+// share the index and legacy `old_index`/`old_uniq`). The requested
+// map key is assembled from these -- not extracted from the reply.
+const OTP_REQUEST_CLOSURE_ONE_ETF: &str = "83700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff07";
+const OTP_REQUEST_CLOSURE_TWO_ETF: &str = "83700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff07";
+
+/// Decode ETF hex bytes into a term.
+fn decode_etf_hex(hex: &str) -> Term {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid fixture hex"))
+        .collect();
+    decode_with_prefix(&bytes).expect("fixture decodes")
+}
+
+#[test]
+fn dictionary_key_map_from_otp_reply_bytes_recovers_marker() {
+    // Real pinned-OTP reply bytes: the decode admits the 34-entry
+    // hashmap key (two closures sharing legacy fields but differing in
+    // `uniq` are distinct fun-table entries). The requested key is
+    // assembled independently from standalone request bytes, with the
+    // closure pairs first and the integer pairs in descending key order
+    // -- the opposite of the reply's stored pair order -- so the
+    // selector validation must match the echoed map as an unordered set
+    // of identical `(key, value)` pairs and recover `marker`.
+    let closure_one = decode_etf_hex(OTP_REQUEST_CLOSURE_ONE_ETF);
+    let closure_two = decode_etf_hex(OTP_REQUEST_CLOSURE_TWO_ETF);
+    let mut entries: Vec<(Term, Term)> = vec![
+        (closure_one, Term::SmallInteger(1)),
+        (closure_two, Term::SmallInteger(2)),
+    ];
+    entries.extend(
+        (0..32)
+            .rev()
+            .map(|k| (Term::SmallInteger(k), Term::SmallInteger(k + 100))),
+    );
+    let requested = Term::Map(entries);
+    let reply = decode_etf_hex(OTP_DICTIONARY_REPLY_ETF);
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(requested)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(info.dictionary_keys.len(), 1);
+    let Term::Map(ref echoed) = info.dictionary_keys[0].key else {
+        panic!(
+            "dictionary key must be the echoed map: {:?}",
+            info.dictionary_keys[0].key
+        );
+    };
+    assert_eq!(echoed.len(), 34);
+    assert_eq!(info.dictionary_keys[0].value, Some(atom_term("marker")));
+}
+
 #[test]
 fn dictionary_key_matches_equivalent_integer_wire_tags() {
     let requested = Term::Integer(7);
@@ -1926,6 +2104,159 @@ fn dictionary_key_matches_equivalent_integer_wire_tags() {
     assert_eq!(info.dictionary_keys.len(), 1);
     assert_eq!(info.dictionary_keys[0].key, returned);
     assert_eq!(info.dictionary_keys[0].value, Some(atom_term("ok")));
+}
+
+// OTP 29.1.2 fun-table-seeded variant of the nested-hashmap
+// witness: `term_to_binary(process_info(self(),
+// [{dictionary, OuterMap}]))` after the node's fun table was seeded with funs of the
+// same `(module, index, arity, uniq)` identity as the standalone
+// request bytes below but legacy `old_index`/`old_uniq` re-spelled to
+// `0`/`16#0DD0`. The reply's echoed funs therefore carry the seeded
+// legacy spellings (`old_uniq == 16#0DD0`, asserted in the test),
+// the outer map maps the two closure maps to distinct values `1` and
+// `2`, and the node still keeps 34 keys (live: map_size=34). Wire
+// shape: `[[{{dictionary, OuterMap}, marker}]]`.
+const OTP_SEEDED_DICTIONARY_REPLY_ETF: &str = "836c0000000168026802770a64696374696f6e617279740000002261de61de61da61da61dd61dd74000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178611c61806119617d61016165610f61736109616d6117617b610a616e6108616c611f61836107616b61026166610d6171611d618161136177610c6170700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076101700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff0761026104616861126176610161d961d961ce61ce61d261d261e761e761d661d661c861c861df61df61e161e161cd61cd61d061d061e361e361e461e461d861d861db61db74000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178611c61806119617d61016165610f61736109616d6117617b610a616e6108616c611f61836107616b61026166610d6171611d618161136177610c6170700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076102700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff0761016104616861126176610261e061e061d161d161cb61cb61dc61dc61d761d761e561e561cc61cc61e661e661c961c961ca61ca61d461d461d561d561cf61cf61d361d361e261e277066d61726b65726a";
+
+#[test]
+fn dictionary_key_nested_hashmap_from_otp_reply_bytes_recovers_marker() {
+    // The caller's OuterMap is assembled independently from the
+    // original standalone closures (`old_uniq == 16#06CC73A5`): M1 and
+    // M2 reverse the integer/closure pair orders of the reply's inner
+    // maps, and the outer pairs run in the opposite order with
+    // descending fillers and distinct outer values `1` and `2`. The
+    // reply's echoed funs carry the seeded legacy spellings
+    // (`old_uniq == 16#0DD0`, asserted below). Structural ETF matching
+    // ignores fun legacy fields and matches maps as unordered pair
+    // sets, so the echoed key validates against the request and the
+    // selector recovers `marker`.
+    let request_old_uniq = match &decode_etf_hex(OTP_REQUEST_CLOSURE_ONE_ETF) {
+        Term::NewFun(fun) => fun.old_uniq,
+        other => panic!("closure fixture must decode as a fun: {other:?}"),
+    };
+    assert_eq!(request_old_uniq, 0x06CC_73A5, "standalone request spelling");
+    let ints: Vec<(Term, Term)> = (0..32)
+        .map(|k| (Term::SmallInteger(k), Term::SmallInteger(k + 100)))
+        .collect();
+    // `Term` implements `Drop`, so decode each use of the fixtures
+    // instead of moving them.
+    let m1 = Term::Map(
+        [
+            vec![
+                (
+                    decode_etf_hex(OTP_REQUEST_CLOSURE_ONE_ETF),
+                    Term::SmallInteger(1),
+                ),
+                (
+                    decode_etf_hex(OTP_REQUEST_CLOSURE_TWO_ETF),
+                    Term::SmallInteger(2),
+                ),
+            ],
+            ints.clone(),
+        ]
+        .concat(),
+    );
+    let m2 = Term::Map(
+        [
+            vec![
+                (
+                    decode_etf_hex(OTP_REQUEST_CLOSURE_TWO_ETF),
+                    Term::SmallInteger(2),
+                ),
+                (
+                    decode_etf_hex(OTP_REQUEST_CLOSURE_ONE_ETF),
+                    Term::SmallInteger(1),
+                ),
+            ],
+            ints,
+        ]
+        .concat(),
+    );
+    let mut outer_pairs: Vec<(Term, Term)> =
+        vec![(m2, Term::SmallInteger(2)), (m1, Term::SmallInteger(1))];
+    outer_pairs.extend(
+        (200..=231)
+            .rev()
+            .map(|n| (Term::SmallInteger(n), Term::SmallInteger(n))),
+    );
+    let requested = Term::Map(outer_pairs);
+    let reply = decode_etf_hex(OTP_SEEDED_DICTIONARY_REPLY_ETF);
+    // Every echoed fun carries the seeded legacy spelling: four
+    // `old_uniq == 16#0DD0` fields and none of the standalone
+    // request's `16#06CC73A5`.
+    let (mut seeded_funs, mut request_funs) = (0, 0);
+    count_echoed_funs_with_old_uniq(&reply, 0x0DD0, &mut seeded_funs);
+    count_echoed_funs_with_old_uniq(&reply, 0x06CC_73A5, &mut request_funs);
+    assert_eq!(seeded_funs, 4, "all four echoed funs use the seeded legacy");
+    assert_eq!(request_funs, 0, "no echoed fun uses the request spelling");
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(requested)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(info.dictionary_keys.len(), 1);
+    assert_eq!(info.dictionary_keys[0].value, Some(atom_term("marker")));
+}
+
+/// Count `NEW_FUN_EXT` funs whose legacy `old_uniq` equals `old_uniq`.
+fn count_echoed_funs_with_old_uniq(term: &Term, old_uniq: i32, count: &mut usize) {
+    match term {
+        Term::NewFun(fun) => {
+            if fun.old_uniq == old_uniq {
+                *count += 1;
+            }
+        }
+        Term::Tuple(items) => {
+            for item in items {
+                count_echoed_funs_with_old_uniq(item, old_uniq, count);
+            }
+        }
+        Term::Map(pairs) => {
+            for (k, v) in pairs {
+                count_echoed_funs_with_old_uniq(k, old_uniq, count);
+                count_echoed_funs_with_old_uniq(v, old_uniq, count);
+            }
+        }
+        Term::List { elements, .. } => {
+            for element in elements {
+                count_echoed_funs_with_old_uniq(element, old_uniq, count);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn dictionary_key_flatmap_with_colliding_closures_is_rejected() {
+    // A `<= 32`-key wire map is a flatmap, whose duplicate-key admission
+    // rejects ordering-equal keys (pinned OTP 29.1.2 returns badarg for
+    // this map): the two closures share module, index, and legacy
+    // `old_index`/`old_uniq`, so the exact order cannot separate them
+    // even though their `uniq` bytes differ. The wire decode rejects the
+    // reply before selector validation sees it.
+    let closure_a = decode_closure(CLOSURE_ETF);
+    let closure_b = match &closure_a {
+        Term::NewFun(fun) => {
+            let mut fun = (**fun).clone();
+            fun.uniq[0] ^= 1;
+            Term::NewFun(Box::new(fun))
+        }
+        other => panic!("closure fixture must decode as a fun: {other:?}"),
+    };
+    let map = Term::Map(vec![
+        (closure_a, Term::SmallInteger(1)),
+        (closure_b, Term::SmallInteger(2)),
+    ]);
+    let reply = proper_list(vec![Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("dictionary"), map]),
+        atom_term("ok"),
+    ])]);
+    let err = decode_with_prefix(&encode_with_prefix(&reply))
+        .expect_err("a flatmap of ordering-equal keys must be rejected");
+    assert!(matches!(err, erly_etf::DecodeError::DuplicateMapKey));
 }
 
 #[test]
@@ -2011,26 +2342,30 @@ fn default_form_rejects_noncanonical_empty_list() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-item undefined in proplist leaves field None
+// Bare `undefined` inside the proplist is rejected
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bare_undefined_in_proplist_leaves_field_none() {
-    // The BIF can return a bare `undefined` atom in place of a {key, value}
-    // tuple for some items. The field should stay None.
+fn bare_undefined_in_proplist_is_unexpected_reply() {
+    // OTP wraps every per-item result in a two-tuple (`erl_bif_info.c`
+    // `process_info_aux` TUPLE2s `{key, value}`, using `undefined` as the
+    // value for unavailable items such as `{current_function, undefined}`);
+    // a bare `undefined` element only ever appears as the top-level
+    // dead-process return. Inside the list it would silently skip a
+    // positional index and shift `DictionaryKey` validation, so it is a
+    // typed `UnexpectedReply`.
     let reply = Term::List {
         elements: vec![Term::Atom(atom("undefined"))],
         tail: Box::new(Term::Nil),
     };
-    let info = parse_process_info_reply(
+    let err = parse_process_info_reply(
         reply,
         PROCESS_INFO,
         QueryForm::ItemList,
         &[Item::CurrentFunction],
     )
-    .unwrap()
-    .unwrap();
-    assert!(info.current_function.is_none());
+    .unwrap_err();
+    assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
 }
 
 // ---------------------------------------------------------------------------

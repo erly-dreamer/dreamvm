@@ -12,7 +12,7 @@
 use erly_etf::DecodeError;
 use erly_etf::{
     BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term, decode_term,
-    decode_term_resolving_cache_refs, decode_with_prefix,
+    decode_term_resolving_cache_refs, decode_with_prefix, encode_with_prefix,
 };
 use erly_symbols::{Atom, Pid, Port, Ref};
 
@@ -2076,6 +2076,313 @@ fn decode_term_rejects_duplicate_keys_in_complete_map() {
         let map = [&[116, 0, 0, 0, 2, 97, 1, 97, 10][..], duplicate, &[97, 20]].concat();
         assert_eq!(decode_term(&map).unwrap_err(), DecodeError::DuplicateMapKey);
     }
+}
+
+#[test]
+fn map_ext_accepts_distinct_closures_sharing_legacy_fields() {
+    // Two closures are distinct map keys when their fun-table identity
+    // (module, index, arity, uniq) differs, even when the legacy
+    // `old_index`/`old_uniq` spellings coincide: identity, not the
+    // legacy ordering fields, decides duplicates. Same module and index,
+    // same legacy fields, one `uniq` byte apart.
+    let closure = |uniq0: u8| {
+        let mut payload = Vec::new();
+        payload.push(0); // arity
+        payload.push(uniq0);
+        payload.extend_from_slice(&[0; 15]); // rest of uniq
+        payload.extend_from_slice(&0u32.to_be_bytes()); // index
+        payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+        payload.extend_from_slice(&make_node_utf8_atom("m")); // module
+        payload.extend_from_slice(&[97, 0]); // old_index
+        payload.extend_from_slice(&[97, 0]); // old_uniq
+        payload.push(88); // NEW_PID_EXT creator
+        payload.extend_from_slice(&make_node_utf8_atom("remote@host"));
+        payload.extend_from_slice(&[0; 12]); // id, serial, creation
+        let mut bytes = vec![112];
+        bytes.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    };
+    let mut map = vec![116];
+    map.extend_from_slice(&34u32.to_be_bytes());
+    for key in 0..32u8 {
+        map.extend_from_slice(&[97, key]); // SMALL_INTEGER_EXT key
+        map.push(106); // nil value
+    }
+    for uniq0 in [0xAA, 0xBB] {
+        map.extend_from_slice(&closure(uniq0));
+        map.push(106); // nil value
+    }
+    let decoded =
+        decode_with_prefix(&with_prefix(map)).expect("distinct closures are distinct keys");
+    let Term::Map(ref pairs) = decoded else {
+        panic!("expected a map: {decoded:?}");
+    };
+    assert_eq!(pairs.len(), 34);
+}
+
+#[test]
+fn map_ext_rejects_flatmap_closures_sharing_legacy_fields() {
+    // A `<= 32`-key wire map is a flatmap, whose duplicate-key admission
+    // sorts by the exact term order and rejects ordering-equal keys
+    // (`erts_validate_and_sort_flatmap`, `erts_cmp_flatmap_keys`): two
+    // closures sharing module, index, and the legacy
+    // `old_index`/`old_uniq` are ordering-equal even though their `uniq`
+    // bytes differ, so pinned OTP's `binary_to_term` rejects the map
+    // (live oracle: badarg on OTP 29.1.2).
+    let closure = |uniq0: u8| {
+        let mut payload = Vec::new();
+        payload.push(0); // arity
+        payload.push(uniq0);
+        payload.extend_from_slice(&[0; 15]); // rest of uniq
+        payload.extend_from_slice(&0u32.to_be_bytes()); // index
+        payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+        payload.extend_from_slice(&make_node_utf8_atom("m")); // module
+        payload.extend_from_slice(&[97, 0]); // old_index
+        payload.extend_from_slice(&[97, 0]); // old_uniq
+        payload.push(88); // NEW_PID_EXT creator
+        payload.extend_from_slice(&make_node_utf8_atom("remote@host"));
+        payload.extend_from_slice(&[0; 12]); // id, serial, creation
+        let mut bytes = vec![112];
+        bytes.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    };
+    let map = [
+        vec![131, 116, 0, 0, 0, 2],
+        closure(0xAA),
+        vec![106],
+        closure(0xBB),
+        vec![106],
+    ]
+    .concat();
+    assert_eq!(
+        decode_with_prefix(&map),
+        Err(DecodeError::DuplicateMapKey),
+        "flatmap wire admission rejects ordering-equal keys"
+    );
+}
+
+// OTP 29.1.2 `term_to_binary(erlang:process_info(self(),
+// [{dictionary, OuterBig}]))` reply bytes, where OuterBig is a
+// 34-entry map keyed by two 34-entry closure maps (M1 and M2 hold
+// the same key/value pairs with the two closure pairs inserted in
+// opposite order; the closures share module, index, and legacy
+// fields and differ in one `uniq` byte). The node keeps both map
+// keys (outer map_size=34): hash-order tree walks of the two inner
+// hashmaps differ, so the pair sequences on the wire differ and the
+// maps are distinct keys. Duplicate admission must not untangle the
+// wire pair order of hashmaps.
+const OTP_NESTED_HASHMAP_REPLY_ETF: &str = "836c0000000168026802770a64696374696f6e617279740000002261de61de61da61da61dd61dd74000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076101700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076102611c61806119617d61016165610f61736109616d6117617b610a616e6108616c611f61836107616b61026166610d6171611d618161136177610c6170610461686112617677066d61726b657261d961d961ce61ce61d261d261e761e761d661d661c861c861df61df61e161e161cd61cd61d061d061e361e361e461e461d861d861db61db61e061e061d161d161cb61cb61dc61dc61d761d761e561e561cc61cc61e661e661c961c961ca61ca61d461d474000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076102700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006206cc73a558770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076101611c61806119617d61016165610f61736109616d6117617b610a616e6108616c611f61836107616b61026166610d6171611d618161136177610c6170610461686112617677066d61726b657261d561d561cf61cf61d361d361e261e277066d61726b65726a";
+
+// The fun-table-seeded variant: before building OuterBig, the
+// node's fun table was seeded with funs of the same
+// `(module, index, arity, uniq)` identity but legacy
+// `old_index`/`old_uniq` re-spelled to `0`/`16#0DD0`, so the echoed
+// funs carry legacy spellings that differ from standalone request
+// bytes while still colliding in the node's hashmap hash. The
+// outer map still keeps 34 keys.
+const OTP_SEEDED_NESTED_HASHMAP_REPLY_ETF: &str = "8368026802770a64696374696f6e617279740000002261de61de61da61da61dd61dd74000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178611c61806119617d61016165610f61736109616d6117617b610a616e6108616c611f61836107616b61026166610d6171611d618161136177610c6170700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076101700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff0761026104616861126176610261d961d961ce61ce61d261d261e761e761d661d661c861c861df61df61e161e161cd61cd61d061d061e361e361e461e461d861d861db61db74000000226116617a611a617e611b617f610061646105616961156179611e61826110617461036167610e61726118617c61116175610b616f6106616a61146178611c61806119617d61016165610f61736109616d6117617b610a616e6108616c611f61836107616b61026166610d6171611d618161136177610c6170700000005501d88e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff076102700000005501d98e74a4d2dfff56ca0e998ad715e0500000000000000001770872385f70726f626561006200000dd058770d6e6f6e6f6465406e6f686f73740000000000000000000000006e08017ceeffffffffff0761016104616861126176610161e061e061d161d161cb61cb61dc61dc61d761d761e561e561cc61cc61e661e661c961c961ca61ca61d461d461d561d561cf61cf61d361d361e261e277066d61726b6572";
+
+fn decode_reply_etf(hex: &str) -> Term {
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("valid fixture hex"))
+        .collect();
+    decode_with_prefix(&bytes).expect("the OTP-emitted reply must decode")
+}
+
+fn reply_outer_map(reply: &Term) -> &[(Term, Term)] {
+    // The witness replies are `{{dictionary, OuterMap}, marker}` (the
+    // `{dictionary, Key}` selector form); the list-form selector wraps
+    // the same 2-tuple in a one-element proplist.
+    // Tuple form: the reply itself is the `{key, value}` entry.
+    let entry = match reply {
+        Term::List { elements, .. } => &elements[0],
+        Term::Tuple(_) => reply,
+        other => panic!("reply is a process_info reply: {other:?}"),
+    };
+    let Term::Tuple(fields) = entry else {
+        panic!("reply entry is a 2-tuple: {reply:?}");
+    };
+    let Term::Tuple(key) = &fields[0] else {
+        panic!("reply key is the dictionary-key tuple: {reply:?}");
+    };
+    let Term::Map(outer) = &key[1] else {
+        panic!("the dictionary key is the outer map: {reply:?}");
+    };
+    outer
+}
+
+#[test]
+fn map_ext_accepts_otp_emitted_nested_hashmap_reply() {
+    let reply = decode_reply_etf(OTP_NESTED_HASHMAP_REPLY_ETF);
+    let outer = reply_outer_map(&reply);
+    assert_eq!(outer.len(), 34, "the outer map keeps both closure maps");
+    let map_keys = outer
+        .iter()
+        .filter(|(k, _)| matches!(k, Term::Map(_)))
+        .count();
+    assert_eq!(map_keys, 2, "both closure maps are keys");
+}
+
+#[test]
+fn map_ext_accepts_otp_emitted_seeded_nested_hashmap_reply() {
+    let reply = decode_reply_etf(OTP_SEEDED_NESTED_HASHMAP_REPLY_ETF);
+    let outer = reply_outer_map(&reply);
+    assert_eq!(outer.len(), 34);
+    let map_keys = outer
+        .iter()
+        .filter(|(k, _)| matches!(k, Term::Map(_)))
+        .count();
+    assert_eq!(map_keys, 2);
+    // Every echoed fun carries the seeded legacy `old_uniq` spelling.
+    let mut seeded_funs = 0;
+    count_funs_with_old_uniq(&reply, 0x0DD0, &mut seeded_funs);
+    assert_eq!(seeded_funs, 4, "all four echoed funs use the seeded legacy");
+    let mut unseeded_funs = 0;
+    count_funs_with_old_uniq(&reply, 0x06CC73A5, &mut unseeded_funs);
+    assert_eq!(unseeded_funs, 0, "no fun echoes the standalone spelling");
+}
+
+/// Count `NEW_FUN_EXT` funs whose legacy `old_uniq` equals `old_uniq`.
+fn count_funs_with_old_uniq(term: &Term, old_uniq: i32, count: &mut usize) {
+    match term {
+        Term::NewFun(fun) => {
+            if fun.old_uniq == old_uniq {
+                *count += 1;
+            }
+        }
+        Term::Tuple(items) => {
+            for item in items {
+                count_funs_with_old_uniq(item, old_uniq, count);
+            }
+        }
+        Term::Map(pairs) => {
+            for (k, v) in pairs {
+                count_funs_with_old_uniq(k, old_uniq, count);
+                count_funs_with_old_uniq(v, old_uniq, count);
+            }
+        }
+        Term::List { elements, .. } => {
+            for element in elements {
+                count_funs_with_old_uniq(element, old_uniq, count);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn map_ext_rejects_rotated_ordinary_hashmap_pairs() {
+    // The same 33-entry integer map serialized twice with rotated wire
+    // pair order decodes to identical terms: ordinary keys canonicalize
+    // during duplicate admission, so an outer map keyed by both copies
+    // is a duplicate-key error (pinned OTP 29.1.2: badarg).
+    let rotated = |rotated: bool| {
+        let mut entries: Vec<(Term, Term)> = (0..=32)
+            .map(|k| (Term::SmallInteger(k), Term::SmallInteger(k)))
+            .collect();
+        if rotated {
+            let first = entries.remove(0);
+            entries.push(first);
+        }
+        Term::Map(entries)
+    };
+    let mut outer: Vec<(Term, Term)> = vec![
+        (rotated(false), Term::SmallInteger(1)),
+        (rotated(true), Term::SmallInteger(2)),
+    ];
+    outer.extend((200..=231).map(|n| (Term::SmallInteger(n), Term::SmallInteger(n))));
+    let bytes = encode_with_prefix(&Term::Map(outer));
+    assert_eq!(
+        decode_with_prefix(&bytes),
+        Err(DecodeError::DuplicateMapKey),
+        "rotated ordinary pairs are duplicates"
+    );
+}
+
+#[test]
+fn map_ext_rejects_reversed_closure_flatmaps_in_outer_hashmap() {
+    // Flatmaps (`<= 32` keys) canonicalize their key order on decode, so two
+    // 2-entry flatmaps holding the same two distinct closures `(C1, 1)` and
+    // `(C2, 2)` in reversed wire order materialize to equal flatmaps and must
+    // be rejected as duplicate keys in a 34-entry outer hashmap (pinned OTP
+    // 29.1.2: badarg).
+    let closure = |uniq0: u8, old_uniq: i32| {
+        Term::NewFun(Box::new(erly_etf::NewFun {
+            size: 90,
+            arity: 0,
+            uniq: [uniq0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            index: 0,
+            module: Atom::known("m"),
+            old_index: 0,
+            old_uniq,
+            pid: erly_symbols::Pid::new(Atom::known("nonode@nohost"), 0, 0, 0),
+            free_vars: Vec::new(),
+        }))
+    };
+    let c1 = closure(0xAA, 1);
+    let c2 = closure(0xBB, 2);
+    let f1 = Term::Map(vec![
+        (c1.clone(), Term::SmallInteger(1)),
+        (c2.clone(), Term::SmallInteger(2)),
+    ]);
+    let f2 = Term::Map(vec![
+        (c2, Term::SmallInteger(2)),
+        (c1, Term::SmallInteger(1)),
+    ]);
+    let mut outer: Vec<(Term, Term)> =
+        vec![(f1, Term::SmallInteger(1)), (f2, Term::SmallInteger(2))];
+    outer.extend((0..32).map(|n| (Term::SmallInteger(n), Term::SmallInteger(n))));
+    let bytes = encode_with_prefix(&Term::Map(outer));
+    assert_eq!(
+        decode_with_prefix(&bytes),
+        Err(DecodeError::DuplicateMapKey),
+        "reversed closure flatmaps canonicalize to duplicate outer keys"
+    );
+}
+
+#[test]
+fn map_ext_rejects_identity_equal_closures_at_flatmap_size() {
+    // Fun-table resolution precedes map validation: two wire funs with
+    // the same `(module, index, arity, uniq)` resolve to the same
+    // fun-table entry even when their legacy `old_index`/`old_uniq`
+    // spellings differ (`erl_fun.c` `fun_cmp` keys the entry; the wire
+    // legacy fields only seed a fresh stub), so pinned OTP 29.1.2
+    // rejects them as duplicate keys in a 2-entry map (live oracle:
+    // badarg).
+    let closure = |uniq0: u8, old_uniq0: u8| {
+        let mut payload = Vec::new();
+        payload.push(0); // arity
+        payload.push(uniq0);
+        payload.extend_from_slice(&[0; 15]); // rest of uniq
+        payload.extend_from_slice(&0u32.to_be_bytes()); // index
+        payload.extend_from_slice(&0u32.to_be_bytes()); // num_free
+        payload.extend_from_slice(&make_node_utf8_atom("m")); // module
+        payload.extend_from_slice(&[97, 0]); // old_index
+        payload.extend_from_slice(&[97, old_uniq0]); // old_uniq
+        payload.push(88); // NEW_PID_EXT creator
+        payload.extend_from_slice(&make_node_utf8_atom("remote@host"));
+        payload.extend_from_slice(&[0; 12]); // id, serial, creation
+        let mut bytes = vec![112];
+        bytes.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    };
+    let map = [
+        vec![131, 116, 0, 0, 0, 2],
+        closure(0xAA, 0x01),
+        vec![106],
+        closure(0xAA, 0x02),
+        vec![106],
+    ]
+    .concat();
+    assert_eq!(
+        decode_with_prefix(&map),
+        Err(DecodeError::DuplicateMapKey),
+        "identity-equal fun spellings are duplicates at every map size"
+    );
 }
 
 #[test]

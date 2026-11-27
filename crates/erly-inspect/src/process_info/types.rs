@@ -340,9 +340,15 @@ pub struct Suspending {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DictionaryEntry {
     /// The dictionary key as decoded from the reply (the term the node
-    /// echoed back). Exact-equal to the requested key by term order;
-    /// the wire spelling may differ (e.g. a `[]` request echoes as
-    /// [`Term::Nil`]).
+    /// echoed back), validated as the same structural ETF term as the
+    /// requested key ([`erly_etf::terms_identical`], following OTP's
+    /// `eq`: exact numbers, fun-table closure identity, bit contents;
+    /// maps match as unordered sets of identical `(key, value)` pairs).
+    /// Wire spellings may still differ from the request's (e.g. a `[]`
+    /// request echoes as [`Term::Nil`], and a fun echoes with the fun
+    /// table's canonical legacy fields), and a request whose map key
+    /// stores its pairs in a different order still validates against
+    /// the echo.
     pub key: Term,
     /// The associated value, or `None` if the key was not present in the
     /// process dictionary.

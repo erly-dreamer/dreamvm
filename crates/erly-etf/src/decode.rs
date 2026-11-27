@@ -14,8 +14,9 @@ use smallvec::SmallVec;
 
 use crate::Term;
 use crate::error::DecodeError;
-use crate::order::{compare_terms_exact, map_key_indices};
+use crate::order::map_key_indices;
 use crate::term::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign};
+use crate::terms_wire_key_identical;
 
 // ETF version prefix byte.
 pub(crate) const VERSION_BYTE: u8 = 131;
@@ -1242,11 +1243,47 @@ impl BuildFrame {
     }
 }
 
+/// Wire maps with at most this many keys decode as flatmaps; larger ones
+/// decode as hashmaps (`erl_map.h` `MAP_SMALL_MAP_LIMIT`, chosen by the
+/// `external.c` MAP_EXT fixup).
+const OTP_FLATMAP_MAX_KEYS: usize = 32;
+
 fn has_duplicate_map_key(pairs: &[(Term, Term)]) -> bool {
-    let order = map_key_indices(pairs);
-    order
-        .windows(2)
-        .any(|adjacent| compare_terms_exact(&pairs[adjacent[0]].0, &pairs[adjacent[1]].0).is_eq())
+    // Mirror OTP 29.1.2's MAP_EXT wire admission. `dec_term` resolves
+    // NEW_FUN_EXT keys through the fun table (keyed by `(module, index,
+    // arity, uniq)`, `erl_fun.c` `fun_cmp`) before the map fixup runs, so
+    // identity-equal keys -- including two wire spellings that differ
+    // only in legacy `old_index`/`old_uniq` -- collapse to one entry and
+    // are duplicates at every map size. The identity pass matches
+    // hashmaps as unordered pairs whose merge sort canonicalizes
+    // ordinary keys while preserving the wire relative order of
+    // fun-collision ties (`terms_wire_key_identical`): two copies of
+    // an ordinary map with rotated wire pair order collapse as
+    // duplicates, while the two distinct closures of the nested-map
+    // witness keep their wire order and stay distinct keys. Flatmaps
+    // (`<= 32` keys) additionally reject keys that are equal in the
+    // exact term order: two distinct closures sharing `(module,
+    // index, old_index, old_uniq)` while differing in `uniq` are
+    // ordering-equal and collide in a flatmap. Live pinned-OTP
+    // oracles: badarg for the rotated ordinary pair map and both
+    // 2-entry collision maps, `map_size == 34` for the nested
+    // closure-map outers.
+    let identity_dupe = {
+        let order = map_key_indices(pairs, crate::order::CompareMode::WireKeyIdentity);
+        order
+            .windows(2)
+            .any(|adjacent| terms_wire_key_identical(&pairs[adjacent[0]].0, &pairs[adjacent[1]].0))
+    };
+    if identity_dupe {
+        return true;
+    }
+    if pairs.len() > OTP_FLATMAP_MAX_KEYS {
+        return false;
+    }
+    let order = map_key_indices(pairs, crate::order::CompareMode::Exact);
+    order.windows(2).any(|adjacent| {
+        crate::compare_terms_exact(&pairs[adjacent[0]].0, &pairs[adjacent[1]].0).is_eq()
+    })
 }
 
 // Map ConstructionError from erly-symbols to DecodeError. Only
