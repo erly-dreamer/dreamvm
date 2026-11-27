@@ -49,20 +49,26 @@ system_flags() ->
     Info0 = erlang:system_info(max_heap_size),
     Gc0 = gc_entry(erlang:system_info(garbage_collection)),
     Old = erlang:system_flag(max_heap_size, #{size => 10000, kill => false}),
-    Rows = [Info0, Gc0, Old,
-            erlang:system_info(max_heap_size),
-            gc_entry(erlang:system_info(garbage_collection)),
-            %% Existing processes keep their setting.
-            process_info(self(), max_heap_size),
-            %% New processes start from the system default.
-            child_settings([]),
-            %% Integer forms take the system default flags.
-            child_flag(8000),
-            t(fun() -> erlang:system_flag(max_heap_size, 100) end),
-            t(fun() -> erlang:system_flag(max_heap_size, #{kill => true}) end),
-            erlang:system_flag(max_heap_size, 0),
-            erlang:system_info(max_heap_size)],
-    erlang:system_flag(max_heap_size, Old),
+    Rows = try
+        [Info0, Gc0, Old,
+         erlang:system_info(max_heap_size),
+         gc_entry(erlang:system_info(garbage_collection)),
+         %% Existing processes keep their setting.
+         process_info(self(), max_heap_size),
+         %% New processes start from the system default.
+         child_settings([]),
+         %% Integer forms take the system default flags.
+         child_flag(8000),
+         t(fun() -> erlang:system_flag(max_heap_size, 100) end),
+         t(fun() -> erlang:system_flag(max_heap_size, #{kill => true}) end),
+         erlang:system_flag(max_heap_size, 0),
+         erlang:system_info(max_heap_size)]
+    after
+        %% Restore the previous default even when an observation above
+        %% fails: the changed VM-wide setting must not leak into the rest
+        %% of the run.
+        erlang:system_flag(max_heap_size, Old)
+    end,
     Rows ++ [erlang:system_info(max_heap_size)].
 
 %% Exit reasons: `killed` with kill => true; a kill => false process survives.
@@ -93,14 +99,52 @@ report() ->
     %% text carries engine-specific sizes.
     {ok, #{level := DefaultLevel}} = logger:get_handler_config(default),
     ok = logger:set_handler_config(default, level, none),
-    ok = logger:add_handler(max_heap_probe, ?MODULE, #{config => self()}),
-    {Pid, Ref} = spawn_opt(fun() -> hold(lists:seq(1, 20000)) end,
-                           [monitor, {max_heap_size, 2000}]),
-    Reason = receive {'DOWN', Ref, process, Pid, R} -> R after 5000 -> timeout end,
-    Event = receive {logged, E} -> E after 5000 -> no_report end,
-    ok = logger:remove_handler(max_heap_probe),
-    ok = logger:set_handler_config(default, level, DefaultLevel),
-    [Reason, report_shape(Pid, Event)].
+    try
+        ok = logger:add_handler(max_heap_probe, ?MODULE, #{config => self()}),
+        try
+            {Pid, Ref} = spawn_opt(fun() -> hold(lists:seq(1, 20000)) end,
+                                   [monitor, {max_heap_size, 2000}]),
+            Reason = receive {'DOWN', Ref, process, Pid, R} -> R after 5000 -> timeout end,
+            Event = collect_report(Pid),
+            [Reason, report_shape(Pid, Event)]
+        after
+            %% Runs only once the probe handler is ours: a failed
+            %% registration must not retire a handler another caller owns.
+            %% A failed removal surfaces instead of being swallowed.
+            ok = logger:remove_handler(max_heap_probe)
+        end
+    after
+        %% Undo whatever the happy path did not reach: a failed registration,
+        %% a missing report or a crash mid-entry must not leave the muted
+        %% default level behind. A failed restoration surfaces instead of
+        %% being swallowed.
+        ok = logger:set_handler_config(default, level, DefaultLevel)
+    end.
+
+%% The handler forwards every logger event, so select only the report this
+%% worker produced. The max-heap report opens with the erl_gc.c
+%% `reached_max_heap_size` format -- the process line, the `maximum heap size
+%% reached` context line, and the max-heap-size line -- and carries the eight
+%% documented fields with the dead worker first, so an unrelated event that
+%% merely starts with the same pid, or that reuses the eight argument types
+%% under its own format, cannot stand in for it. A missing report fails the
+%% entry: the differential must not pass on two identical missing-report
+%% results.
+collect_report(Pid) ->
+    receive
+        {logged, Event = #{msg := {"     Process:            ~p "
+                                   "~n     Context:            maximum heap size reached~n"
+                                   "     Max Heap Size:      ~p~n" ++ _,
+                                   [Reported, Max, Total, _Kill, _Log, _Mq,
+                                    GcInfo, Stack]},
+                           meta := _}}
+            when Reported =:= Pid,
+                 is_integer(Max), is_integer(Total),
+                 is_list(GcInfo), is_list(Stack) ->
+            Event
+    after 5000 ->
+        error(missing_max_heap_report)
+    end.
 
 report_shape(Pid, #{level := Level, msg := {Format, Args}, meta := Meta}) ->
     [Pid1, Max, Total, Kill, Log, Mq, GcInfo, Stack] = Args,
