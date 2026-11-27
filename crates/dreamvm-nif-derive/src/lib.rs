@@ -818,19 +818,24 @@ fn compute_layout_hash_expr(input: &DeriveInput, resources_ident: &Ident) -> Tok
             }
         },
         Data::Enum(e) => {
+            // Explicit discriminants exist only on fieldless enums, so a
+            // `u64` cast is available exactly when a variant carries one.
+            // Feed the compiler-evaluated discriminant (the value the enum
+            // stores in memory) rather than the authored token spelling,
+            // which cannot see an edit to a referenced constant.
+            let c_like = e.variants.iter().any(|v| v.discriminant.is_some());
             for (v_idx, variant) in e.variants.iter().enumerate() {
                 let v_str = variant.ident.unraw().to_string();
+                let v_ident = &variant.ident;
                 let v_idx_u64 = v_idx as u64;
-                steps.push(quote! {
-                    __h = __h.str(#v_str).u64(#v_idx_u64);
-                });
-                // The discriminant value is part of the stored bytes of a
-                // fieldless enum, so a discriminant-only edit must change the
-                // hash even when size and alignment do not move.
-                if let Some((_, disc)) = &variant.discriminant {
-                    let disc_str = canonical_token_string(disc);
+                if c_like {
+                    let value = quote!((#ident :: #v_ident) as u64);
                     steps.push(quote! {
-                        __h = __h.str(#disc_str);
+                        __h = __h.str(#v_str).u64(#v_idx_u64).u64(#value);
+                    });
+                } else {
+                    steps.push(quote! {
+                        __h = __h.str(#v_str).u64(#v_idx_u64);
                     });
                 }
                 for (f_idx, field) in variant.fields.iter().enumerate() {
@@ -925,7 +930,7 @@ fn expand_derive_resource(
         if attr_tokens.is_some() {
             return Err(syn::Error::new_spanned(
                 attr,
-                "duplicate `#[resource(...)]`: a resource has exactly one helper attribute",
+                "duplicate `#[resource(...)]`: a resource takes at most one helper attribute",
             ));
         }
         let syn::Meta::List(list) = &attr.meta else {
@@ -1511,6 +1516,7 @@ fn retire_import_arguments(arg_idents: impl Iterator<Item = Ident>) -> proc_macr
 
 struct SubmoduleImportCtx<'a> {
     fn_vis: &'a Visibility,
+    fn_cfgs: &'a [&'a syn::Attribute],
     fn_attrs: &'a [&'a syn::Attribute],
     fn_name: &'a Ident,
     reg_path: &'a TokenStream2,
@@ -1527,6 +1533,7 @@ fn build_eval_submodule_items(
 ) -> TokenStream2 {
     let SubmoduleImportCtx {
         fn_vis,
+        fn_cfgs,
         fn_attrs,
         fn_name,
         reg_path,
@@ -1566,6 +1573,7 @@ fn build_eval_submodule_items(
     let blocking_arg_decls = arg_decls.to_vec();
 
     quote! {
+        #(#fn_cfgs)*
         #(#fn_attrs)*
         #[doc = ""]
         #[doc = "Evaluate on a crash-isolated BEAM helper process (`Node`). Borrowed arguments encode synchronously before awaiting."]
@@ -1583,6 +1591,8 @@ fn build_eval_submodule_items(
             }
         }
 
+        #(#fn_cfgs)*
+        #(#fn_attrs)*
         #[doc = concat!("Call [`", stringify!(#fn_name), "`] synchronously on an isolated BEAM process from a blocking OS thread.")]
         #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingImportHost>(
             host: &__H,
@@ -1605,6 +1615,7 @@ fn build_apply_submodule_items(
 ) -> TokenStream2 {
     let SubmoduleImportCtx {
         fn_vis,
+        fn_cfgs,
         fn_attrs,
         fn_name,
         reg_path,
@@ -1649,6 +1660,8 @@ fn build_apply_submodule_items(
     let prepare_decls = arg_decls.to_vec();
 
     quote! {
+        #(#fn_cfgs)*
+        #(#fn_attrs)*
         #[doc = "Prepare this typed same-PID call during a serialized callback without retaining any callback borrow."]
         #fn_vis fn #prepare_fn_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
             host: &mut __H,
@@ -1660,6 +1673,7 @@ fn build_apply_submodule_items(
             ::core::result::Result::Ok(dreamvm_nif::imports::ProcessImport::new(#reg_path, __args))
         }
 
+        #(#fn_cfgs)*
         #(#fn_attrs)*
         #[doc = "Run under the caller's own PID (`AsyncCtx`, `CallbackCtx`, or `SerializedServiceContext`). Arguments encode and drop before awaiting."]
         #fn_vis fn #fn_name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
@@ -1675,6 +1689,8 @@ fn build_apply_submodule_items(
             }
         }
 
+        #(#fn_cfgs)*
+        #(#fn_attrs)*
         #[doc = "Run under the caller's own PID on a blocking OS-thread process home (`ThreadCtx`)."]
         #fn_vis fn #blocking_fn_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
             host: &mut __H,
@@ -1695,6 +1711,7 @@ fn build_fiber_submodule_items(
 ) -> TokenStream2 {
     let SubmoduleImportCtx {
         fn_vis,
+        fn_cfgs,
         fn_attrs,
         fn_name,
         reg_path,
@@ -1742,6 +1759,7 @@ fn build_fiber_submodule_items(
     let isolated_decls = arg_decls.to_vec();
 
     quote! {
+        #(#fn_cfgs)*
         #(#fn_attrs)*
         #[doc = "Run under the cooperative [`Fiber`]'s own PID (`self()`, mailbox, and process dictionary preserved)."]
         #fn_vis fn #fn_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
@@ -1755,6 +1773,8 @@ fn build_fiber_submodule_items(
             #decode_expr
         }
 
+        #(#fn_cfgs)*
+        #(#fn_attrs)*
         #[doc = concat!("Evaluate [`", stringify!(#fn_name), "`] from a fiber on a crash-isolated BEAM helper process with `timeout`.")]
         #fn_vis fn #isolated_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
             host: &mut __H,
@@ -1770,6 +1790,120 @@ fn build_fiber_submodule_items(
     }
 }
 
+/// True for the conditional-compilation attributes that gate whether a
+/// declaration participates in this build.
+fn is_cfg_attr(attr: &syn::Attribute) -> bool {
+    matches!(
+        attr.path().get_ident().map(|ident| ident.to_string()).as_deref(),
+        Some("cfg" | "cfg_attr")
+    )
+}
+
+/// The activation predicate tokens of one `cfg`-family attribute, as they may
+/// appear inside `cfg(all(...))`.
+fn meta_predicate_tokens(meta: &syn::Meta) -> TokenStream2 {
+    match meta {
+        syn::Meta::Path(path) => quote!(#path),
+        syn::Meta::List(list) => list.tokens.clone(),
+        syn::Meta::NameValue(nv) => quote!(#nv),
+    }
+}
+
+/// Every `#[cfg(...)]` predicate of a declaration, plus the guards of its
+/// `#[cfg_attr(...)]` attributes. A declaration is active exactly when all of
+/// them hold.
+fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<TokenStream2> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        match attr.path().get_ident().map(|ident| ident.to_string()).as_deref() {
+            Some("cfg") => match &attr.meta {
+                syn::Meta::List(list) => out.push(list.tokens.clone()),
+                syn::Meta::Path(path) => out.push(quote!(#path)),
+                syn::Meta::NameValue(nv) => out.push(quote!(#nv)),
+            },
+            Some("cfg_attr") => {
+                let args = attr.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated,
+                );
+                if let Ok(args) = args
+                    && let Some(guard) = args.first()
+                {
+                    out.push(meta_predicate_tokens(guard));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Defers one collision between two declarations to compile time, so
+/// mutually exclusive `#[cfg]` branches compile while both-active builds
+/// still fail with the collision diagnostic.
+fn deferred_collision_check(
+    lhs: &[TokenStream2],
+    rhs: &[TokenStream2],
+    message: &str,
+) -> TokenStream2 {
+    let predicates = lhs.iter().chain(rhs);
+    quote! {
+        #[allow(unexpected_cfgs)]
+        const _: () = {
+            #[cfg(all(#(#predicates),*))]
+            ::core::compile_error!(#message);
+        };
+    }
+}
+
+/// Translates a declaration visibility for emission one module deeper, so a
+/// route reaches exactly what the top-level wrapper reaches. Relative paths
+/// rebase one module outward; `pub`, `pub(crate)`, and `pub(in crate::...)`
+/// are already depth-independent and stay as authored.
+fn rebase_route_visibility(vis: &Visibility) -> Visibility {
+    match vis {
+        Visibility::Public(_) => syn::parse_quote!(pub),
+        Visibility::Inherited => syn::parse_quote!(pub(super)),
+        Visibility::Restricted(restricted) if restricted.in_token.is_none() => {
+            match restricted
+                .path
+                .segments
+                .first()
+                .map(|segment| segment.ident.to_string())
+                .as_deref()
+            {
+                Some("self") => syn::parse_quote!(pub(super)),
+                Some("super") => syn::parse_quote!(pub(in super::super)),
+                _ => Visibility::Restricted(restricted.clone()),
+            }
+        }
+        Visibility::Restricted(restricted) => {
+            let mut path = restricted.path.clone();
+            let leading = path
+                .segments
+                .first()
+                .map(|segment| segment.ident.to_string());
+            match leading.as_deref() {
+                Some("self") => {
+                    let span = path.segments[0].ident.span();
+                    path.segments[0].ident = Ident::new("super", span);
+                }
+                Some("super") => {
+                    let span = path.segments[0].ident.span();
+                    path.segments.insert(
+                        0,
+                        syn::PathSegment {
+                            ident: Ident::new("super", span),
+                            arguments: syn::PathArguments::None,
+                        },
+                    );
+                }
+                _ => {}
+            }
+            syn::parse_quote!(pub(in #path))
+        }
+    }
+}
+
 fn expand_beam_module(
     lit: LitStr,
     module: BeamModule,
@@ -1781,25 +1915,38 @@ fn expand_beam_module(
     let mod_attrs = &module.attrs;
     let mod_name = &module.name;
     let mod_vis = &module.vis;
-    let declared_names: std::collections::HashSet<String> = module
-        .fns
-        .iter()
-        .map(|function| rust_identifier(&function.sig.ident))
-        .collect();
-    let mut declared_targets = std::collections::HashSet::new();
-    for function in &module.fns {
+    let mut declared_targets: std::collections::HashMap<(String, usize), usize> =
+        std::collections::HashMap::new();
+    let mut deferred_collisions = Vec::new();
+    for (idx, function) in module.fns.iter().enumerate() {
         let wire_name = inferred_wire_name(&function.sig.ident);
         check_atom_length(&wire_name, &function.sig.ident)?;
         let arity = function.sig.inputs.len();
-        if !declared_targets.insert((wire_name.clone(), arity)) {
-            return Err(syn::Error::new_spanned(
-                &function.sig.ident,
-                format!(
-                    "more than one import resolves to the BEAM function `{wire_name}/{arity}`; rename one Rust declaration so each import has a distinct target"
-                ),
-            ));
+        let target = (wire_name.clone(), arity);
+        if let Some(first) = declared_targets.insert(target, idx) {
+            let message = format!(
+                "more than one import resolves to the BEAM function `{wire_name}/{arity}`; \
+                 rename one Rust declaration so each import has a distinct target"
+            );
+            let lhs = cfg_predicates(&module.fns[first].attrs);
+            let rhs = cfg_predicates(&function.attrs);
+            if lhs.is_empty() && rhs.is_empty() {
+                return Err(syn::Error::new_spanned(&function.sig.ident, message));
+            }
+            deferred_collisions.push(deferred_collision_check(&lhs, &rhs, &message));
         }
     }
+
+    let declared_name_indices: std::collections::HashMap<String, Vec<usize>> = module
+        .fns
+        .iter()
+        .enumerate()
+        .fold(std::collections::HashMap::new(), |mut map, (idx, function)| {
+            map.entry(rust_identifier(&function.sig.ident))
+                .or_insert_with(Vec::new)
+                .push(idx);
+            map
+        });
 
     let mut items = Vec::new();
     let mut eval_items = Vec::new();
@@ -1835,37 +1982,46 @@ fn expand_beam_module(
         let isolated_fn_name = format_ident!("{}_isolated", rust_fn_name);
         // The eval, apply, and fiber routes are always emitted, so every
         // generated helper name (blocking, fiber, prepare, isolated) must be
-        // free of a declared declaration with the same Rust name.
+        // free of a declaration with the same Rust name. When either side is
+        // `#[cfg]`-gated, the collision is only real if both are active, so
+        // it defers to a compile-time check instead of rejecting valid
+        // mutually exclusive branches outright.
         for generated_name in [
             &blocking_fn_name,
             &fiber_fn_name,
             &prepare_fn_name,
             &isolated_fn_name,
         ] {
-            if declared_names.contains(&generated_name.to_string()) {
-                return Err(syn::Error::new_spanned(
-                    fn_name,
-                    format!(
+            if let Some(others) = declared_name_indices.get(&generated_name.to_string()) {
+                for other in others {
+                    let message = format!(
                         "cannot generate `{generated_name}` for `{fn_name}` because the module \
                          already declares that name"
-                    ),
-                ));
+                    );
+                    let lhs = cfg_predicates(&f.attrs);
+                    let rhs = cfg_predicates(&module.fns[*other].attrs);
+                    if lhs.is_empty() && rhs.is_empty() {
+                        return Err(syn::Error::new_spanned(fn_name, message));
+                    }
+                    deferred_collisions.push(deferred_collision_check(&lhs, &rhs, &message));
+                }
             }
         }
         let fn_vis = &f.vis;
         // Translate the declaration's visibility for one level of module
         // nesting: routes reach exactly what the top-level wrapper reaches.
-        let sub_vis: Visibility = match &f.vis {
-            Visibility::Public(_) => syn::parse_quote!(pub),
-            Visibility::Restricted(restricted) => Visibility::Restricted(restricted.clone()),
-            Visibility::Inherited => syn::parse_quote!(pub(super)),
-        };
-        // Everything but the consumed `#[import]` marker travels with the
-        // declaration: docs, `cfg`, `deprecated`, and lint attributes.
-        let fn_attrs: Vec<_> = f
+        let sub_vis: Visibility = rebase_route_visibility(fn_vis);
+        // Conditional-compilation attributes gate every generated item for
+        // the declaration; the remaining callable-facing attributes (docs,
+        // `deprecated`, lints, `must_use`) travel only onto the generated
+        // functions, never onto the registration static or the inventory
+        // submission.
+        let fn_cfgs: Vec<&syn::Attribute> =
+            f.attrs.iter().filter(|attr| is_cfg_attr(attr)).collect();
+        let fn_attrs: Vec<&syn::Attribute> = f
             .attrs
             .iter()
-            .filter(|attr| !attr.path().is_ident("import"))
+            .filter(|attr| !attr.path().is_ident("import") && !is_cfg_attr(attr))
             .collect();
         let fn_str = inferred_wire_name(fn_name);
         let rust_fn_str = rust_identifier(fn_name);
@@ -1921,6 +2077,7 @@ fn expand_beam_module(
         let sub_reg_path = quote!(&super::#reg_name);
         let sub_ctx = SubmoduleImportCtx {
             fn_vis: &sub_vis,
+            fn_cfgs: &fn_cfgs,
             fn_attrs: &fn_attrs,
             fn_name,
             reg_path: &sub_reg_path,
@@ -1969,6 +2126,7 @@ fn expand_beam_module(
             quote! {
                 #apply_top
 
+                #(#fn_cfgs)*
                 #(#fn_attrs)*
                 #[doc = "Run under the exclusive cooperative Fiber context."]
                 #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
@@ -2006,6 +2164,7 @@ fn expand_beam_module(
             quote! {
                 #eval_top
 
+                #(#fn_cfgs)*
                 #(#fn_attrs)*
                 #[doc = concat!("Call [`", stringify!(#fn_name), "`] from a scheduler fiber on an isolated BEAM process.")]
                 #fn_vis fn #fiber_fn_name<__H: dreamvm_nif::imports::FiberImportHost>(
@@ -2023,11 +2182,11 @@ fn expand_beam_module(
         };
 
         items.push(quote! {
-            #(#fn_attrs)*
+            #(#fn_cfgs)*
             #[allow(non_upper_case_globals)]
             pub(self) static #reg_name: dreamvm_nif::imports::BeamModuleImportDeclaration = #reg_init;
 
-            #(#fn_attrs)*
+            #(#fn_cfgs)*
             dreamvm_nif::inventory::submit! { #reg_init }
 
             #wrapper
@@ -2070,6 +2229,8 @@ fn expand_beam_module(
 
             #(#items)*
 
+            #(#deferred_collisions)*
+
             #submod_imports
         }
     })
@@ -2105,18 +2266,133 @@ mod tests {
         });
         let cfg_count = out.matches("# [cfg (feature = \"probe_on\")]").count();
         assert!(
-            cfg_count >= 5,
+            cfg_count >= 8,
             "cfg gates static, submit, wrappers, and routes: {out}"
         );
         let deprecated_count = out.matches("# [deprecated]").count();
         assert!(
-            deprecated_count >= 5,
-            "deprecated travels with the declaration: {out}"
+            deprecated_count >= 8,
+            "deprecated travels with every generated function: {out}"
+        );
+        // Callable-facing attributes never land on the registration static or
+        // the inventory submission. The static is the first emitted item, so
+        // everything before it is module prelude plus its own attributes.
+        let static_at = out
+            .find("static GATED_1_IMPORT")
+            .expect("registration static emitted");
+        let prelude = &out[..static_at];
+        assert!(
+            !prelude.contains("# [deprecated]"),
+            "deprecated must stay off the static: {prelude}"
+        );
+        assert!(
+            prelude.contains("# [cfg (feature = \"probe_on\")]"),
+            "cfg still gates the static: {prelude}"
+        );
+        let submit_at = out
+            .find("dreamvm_nif :: inventory :: submit !")
+            .expect("inventory submission emitted");
+        let static_region = &out[static_at..submit_at];
+        assert!(
+            !static_region.contains("# [deprecated]"),
+            "deprecated must stay off the submission: {static_region}"
+        );
+        assert!(
+            static_region.contains("# [cfg (feature = \"probe_on\")]"),
+            "cfg still gates the submission: {static_region}"
         );
     }
 
     #[test]
-    fn route_visibility_matches_declaration_visibility() {
+    fn mutually_exclusive_cfg_collisions_defer_to_compile_time() {
+        // The prepare helper collides only if the gated declaration is ever
+        // active, so the module expands with a deferred compile-time check.
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg(feature = "probe_gated")]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        });
+        assert!(out.contains("pub mod eval"), "got: {out}");
+        assert!(
+            out.contains(":: core :: compile_error !"),
+            "an active collision must still be diagnosed: {out}"
+        );
+        assert!(
+            out.contains(r#"# [cfg (all (feature = "probe_gated"))]"#),
+            "the deferred check carries both declarations' predicates: {out}"
+        );
+    }
+
+    #[test]
+    fn ungated_collisions_fail_at_the_macro() {
+        let error = syn::parse2::<BeamModule>(quote! {
+            mod probe_mod {
+                #[import]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        })
+        .expect("parses");
+        let lit: LitStr = syn::parse_quote!("probe_target");
+        let error = expand_beam_module(lit, error, ExpansionTarget::Component)
+            .expect_err("an ungated collision must fail at the macro");
+        assert!(
+            error
+                .to_string()
+                .contains("cannot generate `probe_prepare` for `probe`"),
+            "got: {error}"
+        );
+
+        // The same rule guards duplicate BEAM targets.
+        let error = syn::parse2::<BeamModule>(quote! {
+            mod probe_mod {
+                #[import]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe(x: i64) -> i64;
+            }
+        })
+        .expect("parses");
+        let lit: LitStr = syn::parse_quote!("probe_target");
+        let error = expand_beam_module(lit, error, ExpansionTarget::Component)
+            .expect_err("a duplicate BEAM target must fail at the macro");
+        assert!(
+            error.to_string().contains("more than one import resolves"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn mutually_exclusive_beam_targets_defer_to_compile_time() {
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg(feature = "probe_gated")]
+                fn probe(x: i64) -> i64;
+                #[import]
+                #[cfg(feature = "probe_other")]
+                fn probe(x: i64) -> i64;
+            }
+        });
+        assert!(
+            out.contains(":: core :: compile_error !"),
+            "an active duplicate target must still be diagnosed: {out}"
+        );
+        assert!(
+            out.contains(
+                r#"# [cfg (all (feature = "probe_gated" , feature = "probe_other"))]"#
+            ),
+            "the deferred check carries both declarations' predicates: {out}"
+        );
+    }
+
+    #[test]
+    fn route_visibility_rebases_for_module_nesting() {
         let out = expand_module_str(quote! {
             mod probe_mod {
                 #[import]
@@ -2125,6 +2401,16 @@ mod tests {
                 pub(crate) fn crate_one(x: i64) -> i64;
                 #[import]
                 fn hidden_one(x: i64) -> i64;
+                #[import]
+                pub(super) fn parent_one(x: i64) -> i64;
+                #[import]
+                pub(self) fn own_one(x: i64) -> i64;
+                #[import]
+                pub(in self::nest) fn nested_one(x: i64) -> i64;
+                #[import]
+                pub(in super::nest) fn sibling_one(x: i64) -> i64;
+                #[import]
+                pub(in crate::nest) fn anchored_one(x: i64) -> i64;
             }
         });
         assert!(out.contains("pub fn open_one"), "got: {out}");
@@ -2132,6 +2418,26 @@ mod tests {
         assert!(
             out.contains("pub (super) fn hidden_one"),
             "private declaration must not widen its routes: {out}"
+        );
+        assert!(
+            out.contains("pub (in super :: super) fn parent_one"),
+            "pub(super) rebases one module outward: {out}"
+        );
+        assert!(
+            out.contains("pub (super) fn own_one"),
+            "pub(self) rebases to pub(super): {out}"
+        );
+        assert!(
+            out.contains("pub (in super :: nest) fn nested_one"),
+            "pub(in self::..) rebases its leading segment: {out}"
+        );
+        assert!(
+            out.contains("pub (in super :: super :: nest) fn sibling_one"),
+            "pub(in super::..) prepends one super: {out}"
+        );
+        assert!(
+            out.contains("pub (in crate :: nest) fn anchored_one"),
+            "crate-anchored visibility is depth-independent: {out}"
         );
     }
 
@@ -2263,19 +2569,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enum_layout_hash_covers_explicit_discriminants() {
-        let input: DeriveInput = syn::parse_quote! {
-            enum ProbeStage {
-                Idle = 1,
-                Running = 4,
+    /// Evaluates the layout-hash expression the derive emits for
+    /// `enum Stage { A = TAG, B = 9 }`. Kept token-for-token in sync with the
+    /// generator by `discriminant_hashes_use_the_evaluated_value`, so the two
+    /// evaluations below run the real generated expression.
+    macro_rules! eval_stage_layout {
+        ($tag:expr) => {{
+            const TAG: u64 = $tag;
+            #[repr(u64)]
+            enum Stage {
+                A = TAG,
+                B = 9,
             }
+            use ::dreamvm_nif::__private::resources as dreamvm_resources;
+            let mut __h = dreamvm_resources::LayoutHasher::new(
+                ::core::concat!(::core::module_path!(), "::", "Stage"),
+            )
+            .u64(::core::mem::size_of::<Stage>() as u64)
+            .u64(::core::mem::align_of::<Stage>() as u64);
+            __h = __h.str("A").u64(0u64).u64((Stage :: A) as u64);
+            __h = __h.str("B").u64(1u64).u64((Stage :: B) as u64);
+            __h = __h.opt_str(::core::option_env!("DREAMVM_LAYOUT_Stage"));
+            __h.finish()
+        }};
+    }
+
+    const ENUM_LAYOUT_EXPR_SNAPSHOT: &str = r#"{
+    let mut __h = dreamvm_resources::LayoutHasher::new(
+        ::core::concat!(::core::module_path!(), "::", "Stage"),
+    )
+    .u64(::core::mem::size_of::<Stage>() as u64)
+    .u64(::core::mem::align_of::<Stage>() as u64);
+    __h = __h.str("A").u64(0u64).u64((Stage :: A) as u64);
+    __h = __h.str("B").u64(1u64).u64((Stage :: B) as u64);
+    __h = __h.opt_str(::core::option_env!("DREAMVM_LAYOUT_Stage"));
+    __h.finish()
+}"#;
+
+    fn normalize_tokens(tokens: &str) -> String {
+        tokens.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    #[test]
+    fn discriminant_hashes_use_the_evaluated_value() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum Stage { A = TAG, B = 9 }
         };
         let resources = Ident::new("dreamvm_resources", Span::call_site());
-        let expr = compute_layout_hash_expr(&input, &resources).to_string();
-        assert!(expr.contains(r#"str ("1")"#), "got: {expr}");
-        assert!(expr.contains(r#"str ("4")"#), "got: {expr}");
-        assert!(expr.contains(r#"str ("Idle")"#), "got: {expr}");
+        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
+
+        // The generated expression evaluates each discriminant through a
+        // `u64` cast instead of hashing the authored token spelling, so an
+        // edit to the referenced constant changes the compiled hash even
+        // though the spelling is unchanged.
+        let normalized = normalize_tokens(&emitted);
+        assert!(normalized.contains("(Stage::A)asu64"), "got: {emitted}");
+        assert!(!normalized.contains(r#"str("TAG")"#), "got: {emitted}");
+
+        // Keep the evaluated snapshot in the macro above in sync with the
+        // generator, so the two evaluations run the real expression.
+        assert_eq!(
+            normalized,
+            normalize_tokens(ENUM_LAYOUT_EXPR_SNAPSHOT),
+            "the evaluated layout-hash snapshot drifted from the generated expression"
+        );
+
+        // `TAG = 1` vs `TAG = 7` at identical spelling produce distinct
+        // compiled layout hashes.
+        let early = eval_stage_layout!(1);
+        let late = eval_stage_layout!(7);
+        assert_ne!(early, late);
+    }
+
+    #[test]
+    fn enums_without_discriminants_keep_the_ordinal_hash() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum Mixed { A(u8), B }
+        };
+        let resources = Ident::new("dreamvm_resources", Span::call_site());
+        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
+        let normalized = normalize_tokens(&emitted);
+        assert!(
+            !normalized.contains("(Mixed::"),
+            "ordinal-only enums must not cast variants: {emitted}"
+        );
+        assert!(normalized.contains(r#"str("A")"#), "got: {emitted}");
     }
 
     #[test]

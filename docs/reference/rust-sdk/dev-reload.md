@@ -74,10 +74,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
    concrete types);
 3. each field's name, canonical token-normalized type, and byte offset
    (`core::mem::offset_of!`); and
-4. each enum variant's name, declaration index, and explicit discriminant
-   tokens when present — a fieldless enum stores its discriminant value in the
-   bytes a reload reborrows, so a discriminant-only edit quarantines old
-   generations even when size and alignment are unchanged.
+4. for an enum with explicit discriminants, each variant's name, declaration
+   index, and the compiler-evaluated discriminant value (a `u64` cast of the
+   variant). A fieldless enum stores its discriminant value in the bytes a
+   reload reborrows, so editing a referenced discriminant constant quarantines
+   old generations even though the authored spelling is unchanged. The
+   development source scanner hashes the authored token spellings (including
+   `#[repr]`) and feeds them to the derive through the environment digest, so
+   the two views cover each other.
 
 Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name,
 layout_hash, dylib_gen }` alongside, and strictly separate from, the table's
