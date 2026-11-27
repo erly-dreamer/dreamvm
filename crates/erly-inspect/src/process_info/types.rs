@@ -339,7 +339,10 @@ pub struct Suspending {
 /// append one entry to `ProcessInfo::dictionary_keys`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DictionaryEntry {
-    /// The key that was requested.
+    /// The dictionary key as decoded from the reply (the term the node
+    /// echoed back). Exact-equal to the requested key by term order;
+    /// the wire spelling may differ (e.g. a `[]` request echoes as
+    /// [`Term::Nil`]).
     pub key: Term,
     /// The associated value, or `None` if the key was not present in the
     /// process dictionary.

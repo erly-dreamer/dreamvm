@@ -185,6 +185,20 @@ fn type_rank(t: &Term) -> u8 {
     }
 }
 
+/// Follow empty list segments to the term they denote: a `Term::List`
+/// with no elements is its tail, so `[]` spelled as a zero-length
+/// segment with a nil tail compares identically to [`Term::Nil`].
+fn peel_empty_segments(mut t: &Term) -> &Term {
+    while let Term::List { elements, tail } = t {
+        if elements.is_empty() {
+            t = tail;
+        } else {
+            break;
+        }
+    }
+    t
+}
+
 /// The full comparator. `exact` selects OTP's exact number ordering
 /// (used for map keys); see the module docs.
 fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
@@ -196,6 +210,12 @@ fn cmp(a: &Term, b: &Term, exact: bool) -> Ordering {
     while let Some(frame) = frames.pop() {
         match frame {
             CompareFrame::Terms { a, b, exact } => {
+                // A zero-element list segment denotes its tail term (an
+                // empty segment with a nil tail encodes as NIL_EXT and
+                // denotes `[]`), so peel such segments before ranking;
+                // otherwise the two spellings of `[]` compare apart.
+                let a = peel_empty_segments(a);
+                let b = peel_empty_segments(b);
                 let rank = type_rank(a);
                 let other_rank = type_rank(b);
                 if rank != other_rank {
@@ -1239,6 +1259,40 @@ mod tests {
             tail: Box::new(Term::Nil),
         };
         lt(&Term::Nil, &cons);
+    }
+
+    #[test]
+    fn empty_list_segments_compare_as_their_tail() {
+        // `Term::List` with no elements and a nil tail encodes as NIL_EXT
+        // and denotes `[]`, the same term as `Term::Nil`; it must compare
+        // as that term, not as a distinct cons cell (rank 10).
+        let empty_segment = Term::List {
+            elements: vec![],
+            tail: Box::new(Term::Nil),
+        };
+        eq(&Term::Nil, &empty_segment);
+        assert_eq!(
+            compare_terms_exact(&empty_segment, &Term::Nil),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_terms_exact(&Term::Nil, &empty_segment),
+            Ordering::Equal
+        );
+
+        // An empty segment prefix of a cons sequence is that sequence.
+        let one = Term::List {
+            elements: vec![Term::SmallInteger(1)],
+            tail: Box::new(Term::Nil),
+        };
+        let segment_prefix = Term::List {
+            elements: vec![],
+            tail: Box::new(Term::List {
+                elements: vec![Term::SmallInteger(1)],
+                tail: Box::new(Term::Nil),
+            }),
+        };
+        eq(&one, &segment_prefix);
     }
 
     #[test]

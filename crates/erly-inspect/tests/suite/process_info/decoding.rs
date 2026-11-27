@@ -3,7 +3,7 @@
 // Suppressed here; this is test code and the size is acceptable.
 
 use dreamvm_test_support::otp_harness::mock::{atom, atom_term, proper_list};
-use erly_etf::Term;
+use erly_etf::{Term, decode_with_prefix, encode_with_prefix};
 use erly_inspect::process_info::{
     Item, LastCall, LastCalls, MessageQueueData, ProcessInfo, ProcessInfoError, ProcessPriority,
     ProcessStatus, QueryForm, parse_process_flag_save_calls_reply, parse_process_info_reply,
@@ -1875,6 +1875,36 @@ fn dictionary_key_mismatch_is_unexpected_reply() {
     )
     .unwrap_err();
     assert!(matches!(err, ProcessInfoError::UnexpectedReply { .. }));
+}
+
+#[test]
+fn dictionary_key_empty_list_round_trips_through_wire_tags() {
+    // A caller-side `[]` may be spelled as a zero-length list segment
+    // (`Term::List` with no elements and a nil tail). That spelling encodes
+    // as NIL_EXT (`erly_etf` `begin_list`), and the node echoes `[]`, which
+    // decodes as `Term::Nil`. The per-key match must treat the two
+    // spellings as the same term, not rank them apart as nil vs cons.
+    let requested = Term::List {
+        elements: vec![],
+        tail: Box::new(Term::Nil),
+    };
+    let echoed = decode_with_prefix(&encode_with_prefix(&requested))
+        .expect("an empty list round trips through the wire");
+    assert_eq!(echoed, Term::Nil);
+    let reply = proper_list(vec![Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("dictionary"), echoed]),
+        atom_term("ok"),
+    ])]);
+    let info = parse_process_info_reply(
+        reply,
+        PROCESS_INFO,
+        QueryForm::ItemList,
+        &[Item::DictionaryKey(requested)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(info.dictionary_keys.len(), 1);
+    assert_eq!(info.dictionary_keys[0].value, Some(atom_term("ok")));
 }
 
 #[test]

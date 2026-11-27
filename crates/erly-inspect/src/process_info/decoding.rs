@@ -61,7 +61,8 @@ use crate::process_info::{Item, ProcessInfoError};
 ///
 /// `requested_items` is the slice passed to `info_items`; empty for `info`.
 /// Used to identify `DictionaryKey(K)` entries by position so their values
-/// land in `ProcessInfo::dictionary_keys` with the original key term.
+/// land in `ProcessInfo::dictionary_keys` paired with the decoded reply key
+/// (the term the node echoed back).
 ///
 /// [`QueryForm`]: crate::process_info::QueryForm
 pub fn parse_process_info_reply(
