@@ -485,8 +485,10 @@ pub fn decode_datetime(term: &Term) -> Result<DateTime, TermDescription> {
 /// - `{ok, no_statistics}` for `get` when stats are not enabled.
 /// - `{ok, [StatTuple]}` for `get` when stats are enabled.
 ///
-/// Unknown extra keys in the statistics proplist are silently tolerated.
-/// Missing required keys surface as `MissingStatisticsKey`.
+/// Unknown extra `{KeyAtom, Value}` entries in the statistics proplist are
+/// silently tolerated. Malformed entries (non-tuples, wrong arity, non-atom
+/// keys) and duplicate required keys surface as `DecodeStatistics`. Missing
+/// required keys surface as `MissingStatisticsKey`.
 ///
 /// Reference: `lib/stdlib/src/sys.erl::statistics/2` spec, lines 639-652.
 pub fn parse_statistics_reply(
@@ -553,28 +555,55 @@ fn decode_statistics_proplist(
 
     for item in elements {
         let Term::Tuple(pair) = item else {
-            continue;
+            return Err(SysError::DecodeStatistics {
+                call,
+                got: describe_term(item),
+            });
         };
         if pair.len() != 2 {
-            continue;
+            return Err(SysError::DecodeStatistics {
+                call,
+                got: describe_term(item),
+            });
         }
         let Term::Atom(key) = &pair[0] else {
-            continue;
+            return Err(SysError::DecodeStatistics {
+                call,
+                got: describe_term(item),
+            });
         };
         match key.as_str() {
             "start_time" => {
+                if start_time.is_some() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(item),
+                    });
+                }
                 start_time = Some(
                     decode_datetime(&pair[1])
                         .map_err(|got| SysError::DecodeStatistics { call, got })?,
                 );
             }
             "current_time" => {
+                if current_time.is_some() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(item),
+                    });
+                }
                 current_time = Some(
                     decode_datetime(&pair[1])
                         .map_err(|got| SysError::DecodeStatistics { call, got })?,
                 );
             }
             "reductions" => {
+                if reductions.is_some() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(item),
+                    });
+                }
                 reductions = term_to_u64(&pair[1]);
                 if reductions.is_none() {
                     return Err(SysError::DecodeStatistics {
@@ -584,6 +613,12 @@ fn decode_statistics_proplist(
                 }
             }
             "messages_in" => {
+                if messages_in.is_some() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(item),
+                    });
+                }
                 messages_in = term_to_u64(&pair[1]);
                 if messages_in.is_none() {
                     return Err(SysError::DecodeStatistics {
@@ -593,6 +628,12 @@ fn decode_statistics_proplist(
                 }
             }
             "messages_out" => {
+                if messages_out.is_some() {
+                    return Err(SysError::DecodeStatistics {
+                        call,
+                        got: describe_term(item),
+                    });
+                }
                 messages_out = term_to_u64(&pair[1]);
                 if messages_out.is_none() {
                     return Err(SysError::DecodeStatistics {
@@ -601,7 +642,7 @@ fn decode_statistics_proplist(
                     });
                 }
             }
-            _ => {} // unknown future key; tolerated per scope doc
+            _ => {} // unknown future `{Atom, Value}` pair; tolerated
         }
     }
 

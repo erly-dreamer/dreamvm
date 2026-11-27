@@ -25,7 +25,9 @@
 //!     &local, &peer, "cookie", &ConnectOptions::default(),
 //! ).unwrap();
 //!
-//! let name = name_local(Atom::known("code_server"));
+//! // `kernel_sup` is a stock OTP gen_server implementing both `get_status`
+//! // and `get_state` (special processes like `code_server` reject `get_state`).
+//! let name = name_local(Atom::known("kernel_sup"));
 //!
 //! let status = client.get_status(name.clone()).unwrap();
 //! eprintln!("module={} state={:?}", status.module.as_str(), status.sys_state);

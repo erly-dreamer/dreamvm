@@ -870,6 +870,91 @@ fn statistics_non_integer_reduction_value_is_decode_statistics() {
     assert!(matches!(err, SysError::DecodeStatistics { .. }));
 }
 
+#[test]
+fn statistics_malformed_rows_are_rejected_even_when_required_keys_present() {
+    let malformed_rows = [
+        ("non-tuple", atom_term("stray")),
+        ("1-tuple", Term::Tuple(vec![atom_term("only_key")])),
+        (
+            "3-tuple",
+            Term::Tuple(vec![
+                atom_term("extra"),
+                Term::SmallInteger(1),
+                Term::SmallInteger(2),
+            ]),
+        ),
+        (
+            "non-atom key",
+            Term::Tuple(vec![Term::SmallInteger(42), Term::SmallInteger(1)]),
+        ),
+    ];
+
+    for (label, bad_row) in malformed_rows {
+        let reply_payload = proper_list(vec![
+            Term::Tuple(vec![atom_term("start_time"), start_time_term()]),
+            Term::Tuple(vec![atom_term("current_time"), current_time_term()]),
+            stat_pair("reductions", 7),
+            stat_pair("messages_in", 3),
+            stat_pair("messages_out", 9),
+            bad_row,
+        ]);
+        let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+        let err = parse_statistics_reply(reply, STATISTICS)
+            .expect_err(&format!("{label} row must fail decoding"));
+        assert!(
+            matches!(
+                err,
+                SysError::DecodeStatistics {
+                    call: STATISTICS,
+                    ..
+                }
+            ),
+            "{label}: expected DecodeStatistics, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn statistics_duplicate_required_keys_are_rejected() {
+    let duplicates = [
+        (
+            "start_time",
+            Term::Tuple(vec![atom_term("start_time"), current_time_term()]),
+        ),
+        (
+            "current_time",
+            Term::Tuple(vec![atom_term("current_time"), start_time_term()]),
+        ),
+        ("reductions", stat_pair("reductions", 99)),
+        ("messages_in", stat_pair("messages_in", 99)),
+        ("messages_out", stat_pair("messages_out", 99)),
+    ];
+
+    for (label, dup_row) in duplicates {
+        let reply_payload = proper_list(vec![
+            Term::Tuple(vec![atom_term("start_time"), start_time_term()]),
+            Term::Tuple(vec![atom_term("current_time"), current_time_term()]),
+            stat_pair("reductions", 7),
+            stat_pair("messages_in", 3),
+            stat_pair("messages_out", 9),
+            dup_row,
+        ]);
+        let reply = Term::Tuple(vec![atom_term("ok"), reply_payload]);
+        let err = parse_statistics_reply(reply, STATISTICS)
+            .expect_err(&format!("duplicate {label} must fail decoding"));
+        assert!(
+            matches!(
+                err,
+                SysError::DecodeStatistics {
+                    call: STATISTICS,
+                    ..
+                }
+            ),
+            "duplicate {label}: expected DecodeStatistics, got {err:?}"
+        );
+    }
+}
+
 // ===========================================================================
 // decode_datetime
 // ===========================================================================
