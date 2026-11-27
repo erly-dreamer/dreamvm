@@ -1597,7 +1597,7 @@ mod loader_distill {
     /// self-hosted OTP / Mix compilation! Returns `None` on unfamiliar ETF tags so callers fall back
     /// cleanly to `ParsedBeam::dbgi()`.
     #[must_use]
-    pub fn decode_slim_dbgi(raw: &[u8], need_file_attr: bool) -> Option<DebugInfo> {
+    pub fn decode_slim_dbgi(raw: &[u8]) -> Option<DebugInfo> {
         use std::io::Read;
 
         if raw.is_empty() {
@@ -1638,8 +1638,7 @@ mod loader_distill {
             || contains_subslice(body, b"behavior")
             || contains_subslice(body, b"struct")
             || contains_subslice(body, b"elixir_v1")
-            || contains_subslice(body, b"dreamvm")
-            || (need_file_attr && contains_subslice(body, b"file"));
+            || contains_subslice(body, b"dreamvm");
         if !has_contracts {
             return Some(DebugInfo::Empty);
         }
@@ -2154,7 +2153,7 @@ mod loader_distill {
         module_spec_verified: bool,
         live_atoms: Option<&AtomTable>,
     ) -> ModuleTypeTable {
-        let Some(dbgi) = decode_slim_dbgi(&seed.raw_dbgi, false) else {
+        let Some(dbgi) = decode_slim_dbgi(&seed.raw_dbgi) else {
             return base_table.clone();
         };
         if matches!(dbgi, DebugInfo::Empty | DebugInfo::Encrypted { .. }) {

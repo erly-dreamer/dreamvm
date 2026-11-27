@@ -78,6 +78,7 @@ mod dream_inline_copy_blowup_diff;
 mod dream_inspect_rustler_compatibility;
 mod dream_intercept_send_trace_diff;
 mod dream_large_heap_need_diff;
+mod dream_line_file_index_zero_diff;
 mod dream_list_to_bitstring_diff;
 mod dream_literal_identity_diff;
 #[cfg(unix)]

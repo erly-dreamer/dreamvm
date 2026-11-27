@@ -514,10 +514,11 @@ pub fn load_beam_module_with(
         None => None,
     };
     let has_debug_table = debug_info.is_some();
-    let cinf_source = extract_cinf_source(compile_info_etf.as_ref());
-    let default_source =
-        resolve_primary_source(&parsed, cinf_source.as_deref(), line_table.as_ref())
-            .unwrap_or_else(|| format!("{}.erl", disasm.module.as_str()));
+    // Match OTP's `beamfile_read_lines` (`erts/emulator/beam/beam_file.c`):
+    // `Line` wire index 0 (`LineFile::Source`) unconditionally resolves to
+    // `{module}.erl`, while explicit `LineFile::Named(_)` entries live in the
+    // `Line` chunk `fname_table`.
+    let default_source = format!("{}.erl", disasm.module.as_str());
     let named_files: std::collections::HashSet<&str> = line_table
         .as_ref()
         .map(|lt| lt.files.iter().map(String::as_str).collect())
@@ -561,9 +562,7 @@ pub fn load_beam_module_with(
             let cur_pc = ctx.insns.len() as u32;
             let resolved_loc: Option<(&str, u32)> = if let Some(loc) = &insn.location {
                 let loc_file: &str = &loc.file;
-                let file = if !loc_file.is_empty()
-                    && (named_files.contains(loc_file) || is_non_erl_source_path(loc_file))
-                {
+                let file = if !loc_file.is_empty() && named_files.contains(loc_file) {
                     loc_file
                 } else {
                     default_source.as_str()
@@ -760,115 +759,6 @@ pub fn load_beam_module_with_gleam_cache(
         .type_table
         .attach_gleam_interface(&iface, &[], &module.exports, atoms);
     Ok(module)
-}
-
-/// Whether a source filename belongs to a non-Erlang BEAM language (`.gleam`, `.ex`, `.exs`)
-/// whose primary source path is carried in `CInf` / `Abst` / `Dbgi` rather than `{module}.erl`.
-fn is_non_erl_source_path(path: &str) -> bool {
-    path.ends_with(".gleam") || path.ends_with(".ex") || path.ends_with(".exs")
-}
-
-fn term_to_utf8_string(term: &Term) -> Option<String> {
-    match term {
-        Term::Binary(bytes) => String::from_utf8(bytes.clone()).ok(),
-        Term::List { elements, tail } if matches!(**tail, Term::Nil) => {
-            let mut out = String::with_capacity(elements.len());
-            for el in elements {
-                let cp_u32 = match el {
-                    Term::SmallInteger(b) => u32::from(*b),
-                    Term::Integer(i) => u32::try_from(*i).ok()?,
-                    _ => return None,
-                };
-                out.push(char::from_u32(cp_u32)?);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn find_file_attr_in_forms(forms: &Term) -> Option<String> {
-    let items: &[Term] = match forms {
-        Term::List { elements, .. } => elements,
-        _ => return None,
-    };
-    for form in items {
-        let Term::Tuple(elems) = form else {
-            continue;
-        };
-        if elems.len() == 4
-            && matches!(&elems[0], Term::Atom(a) if a.as_str() == "attribute")
-            && matches!(&elems[2], Term::Atom(a) if a.as_str() == "file")
-            && let Term::Tuple(pair) = &elems[3]
-            && let Some(path_term) = pair.first()
-            && let Some(path) = term_to_utf8_string(path_term)
-            && is_non_erl_source_path(&path)
-        {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn extract_cinf_source(compile_info: Option<&Term>) -> Option<String> {
-    let Term::List { elements, .. } = compile_info? else {
-        return None;
-    };
-    for item in elements {
-        if let Term::Tuple(pair) = item
-            && pair.len() == 2
-            && matches!(&pair[0], Term::Atom(a) if a.as_str() == "source")
-            && let Some(src) = term_to_utf8_string(&pair[1])
-            && !src.is_empty()
-        {
-            return Some(src);
-        }
-    }
-    None
-}
-
-fn resolve_primary_source(
-    parsed: &ParsedBeam<'_>,
-    cinf_source: Option<&str>,
-    line_table: Option<&erly_beam::LineTable>,
-) -> Option<String> {
-    if let Some(src) = cinf_source
-        && is_non_erl_source_path(src)
-    {
-        return Some(src.to_owned());
-    }
-    if let Some(lt) = line_table {
-        for f in &lt.files {
-            if is_non_erl_source_path(f) {
-                return Some(f.clone());
-            }
-        }
-    }
-    // Ordinary `.erl` modules carry their primary source path in `CInf` --
-    // exactly the key `erly-beam` resolves wire index 0 from (as OTP's
-    // `beam_disasm` does) -- so no `Abst` or `Dbgi` ETF decoding is needed.
-    // Gleam build artefacts keep falling through to the abstract code, whose
-    // `file` attribute names the real `.gleam` source.
-    if let Some(src) = cinf_source
-        && !src.contains("_gleam_artefacts")
-    {
-        return Some(src.to_owned());
-    }
-    if let Some(abst_chunk) = parsed.chunk(b"Abst")
-        && let Ok(Term::Tuple(ref abst)) = erly_etf::decode_with_prefix(abst_chunk.data)
-        && abst.len() == 2
-        && let Some(found) = find_file_attr_in_forms(&abst[1])
-    {
-        return Some(found);
-    }
-    if let Some(raw_dbgi) = parsed.chunk(b"Dbgi")
-        && let Some(erly_beam::DebugInfo::Erlang { abstract_code, .. }) =
-            crate::type_table::decode_slim_dbgi(raw_dbgi.data, true)
-                .or_else(|| parsed.dbgi().and_then(Result::ok))
-    {
-        return find_file_attr_in_forms(&abstract_code);
-    }
-    None
 }
 
 /// Whether a `debug_line` is a line marker rather than a function entry.
@@ -4282,10 +4172,10 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn primary_source_resolution_keeps_the_recorded_erlang_cinf_name() {
-        // `+no_debug_info` strips the `Dbgi` fallback, so the `CInf` `source`
-        // key is the only carrier of the recorded path; a synthesized
-        // `{module}.erl` would drop it.
+    fn default_erlang_line_index_ignores_cinf_source_path() {
+        // OTP's runtime loader (`beamfile_read_lines`) resolves `Line` wire
+        // index 0 (`LineFile::Source`) to `{module}.erl`, never to the compile
+        // host's `CInf` `source` path.
         let dir = tempfile::tempdir().unwrap();
         let src_dir = dir.path().join("src/nested");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -4297,10 +4187,9 @@ mod tests {
         .unwrap();
         let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
         let out = Command::new(otp.executable("erlc").expect("erlc"))
+            .current_dir(&src_dir)
             .arg("+no_debug_info")
-            .arg("-o")
-            .arg(&src_dir)
-            .arg(&erl_path)
+            .arg("cinf_source_probe.erl")
             .env("ERL_CRASH_DUMP", "/dev/null")
             .stdin(std::process::Stdio::null())
             .output()
@@ -4311,15 +4200,22 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let beam = std::fs::read(src_dir.join("cinf_source_probe.beam")).unwrap();
-        let recorded = erl_path.to_str().unwrap();
 
         let parsed = ParsedBeam::parse_executable(&beam).unwrap();
-        let cinf_source = extract_cinf_source(parsed.compile_info().transpose().unwrap().as_ref());
-        let line_table = parsed.lines().transpose().unwrap();
+        let lt = parsed.lines().transpose().unwrap().expect("Line chunk");
+        assert!(lt.files.is_empty(), "fname_table must be empty");
+
+        let atoms = AtomTable::with_bootstrap();
+        let module = load_beam_module(&beam, &atoms).unwrap();
+        let files: Vec<&str> = module
+            .line_files
+            .iter()
+            .filter_map(|file| core::str::from_utf8(file).ok())
+            .collect();
         assert_eq!(
-            resolve_primary_source(&parsed, cinf_source.as_deref(), line_table.as_ref()).as_deref(),
-            Some(recorded),
-            "an ordinary `.erl` module's primary source is its recorded CInf path"
+            files,
+            vec!["cinf_source_probe.erl"],
+            "wire index 0 must resolve to `{{module}}.erl` rather than `CInf`"
         );
     }
 
