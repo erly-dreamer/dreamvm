@@ -1672,40 +1672,58 @@ impl InetPort {
         let host = &self.host;
         let port = cx.port;
         let owner = RawWord(host.table.lookup_probe(port).connected_owner);
-        let trace_one = |to: RawWord, msg: &DetachedTerm| match cx.tracers {
-            // The port table holds the port (a command ran under it): trace
-            // from the snapshot instead of re-entering the held slot.
-            Some(tracers) => {
-                host.table
-                    .trace_send_snapshot(port, to, tracers, host.trap.as_ref(), || msg.clone())
+        // `tracers` is a snapshot when the port table holds the port (a command
+        // ran under it) or the exit below has retired it; tracing then must not
+        // re-enter the slot.
+        let send_all = |sends: Vec<(Option<RawWord>, DetachedTerm)>,
+                        tracers: Option<&[PortTracer]>| {
+            for (to, msg) in sends {
+                let to = to.unwrap_or(owner);
+                match tracers {
+                    Some(tracers) => host.table.trace_send_snapshot(
+                        port,
+                        to,
+                        tracers,
+                        host.trap.as_ref(),
+                        || msg.clone(),
+                    ),
+                    None => host
+                        .table
+                        .trace_send(port, to, || msg.clone(), host.trap.as_ref()),
+                }
+                let _ = host.trap.dir.send_signal(
+                    to,
+                    SignalEnvelope::Message {
+                        from: port,
+                        payload: msg,
+                    },
+                );
             }
-            None => host
-                .table
-                .trace_send(port, to, || msg.clone(), host.trap.as_ref()),
         };
-        for (to, msg) in cx.sends {
-            let to = to.unwrap_or(owner);
-            trace_one(to, &msg);
-            let _ = host.trap.dir.send_signal(
-                to,
-                SignalEnvelope::Message {
-                    from: port,
-                    payload: msg,
-                },
-            );
-        }
-        if cx.unbusy && cx.exit.is_none() {
-            host.table.set_port_busy(port, false, host.trap.as_ref());
+        match cx.exit {
+            // `driver_exit` follows the driver's last messages, but OTP's port is
+            // already `EXITING` when a process acts on one: a send after the
+            // `{error, timeout}` of `send_timeout_close` finds the socket closed.
+            // The table retires the port before these messages go out.
+            Some(exit) => {
+                let reason = term::detach(&exit.reason);
+                let _ = host.table.exit_port_after(
+                    port,
+                    &reason,
+                    exit.unlink_owner,
+                    host.trap.as_ref(),
+                    |tracers| send_all(cx.sends, Some(tracers)),
+                );
+            }
+            None => {
+                send_all(cx.sends, cx.tracers);
+                if cx.unbusy {
+                    host.table.set_port_busy(port, false, host.trap.as_ref());
+                }
+            }
         }
         if cx.finish_close {
             host.table.finish_close(port, host.trap.as_ref());
-        }
-        if let Some(exit) = cx.exit {
-            if exit.unlink_owner && owner.as_pid().is_some() {
-                let _ = host.table.unlink_port(port, owner, host.trap.as_ref());
-            }
-            let reason = term::detach(&exit.reason);
-            let _ = host.table.close_port_now(port, &reason, host.trap.as_ref());
         }
     }
 
@@ -2286,27 +2304,31 @@ mod tests {
 
         let mut drained = Vec::new_in(dreamvm_core_heap::origin_alloc::OriginAlloc::new());
         slot.drain_into(&mut drained);
-        let msgs: Vec<String> = drained
+        // The owner hears both messages, then the unlink, and no exit.
+        let signals: Vec<String> = drained
             .into_iter()
-            .filter_map(|sig| match sig {
-                SignalEnvelope::Message { payload, .. } => Some(harness.render(&payload)),
-                _ => None,
+            .map(|sig| match sig {
+                SignalEnvelope::Message { payload, .. } => harness.render(&payload),
+                SignalEnvelope::Unlink { .. } => "unlink".into(),
+                SignalEnvelope::Exit { .. } => "exit".into(),
+                _ => "other".into(),
             })
             .collect();
         assert_eq!(
-            msgs.len(),
-            2,
-            "expected inet_reply timeout followed by tcp_closed, got {msgs:?}"
+            signals.len(),
+            3,
+            "expected inet_reply timeout, tcp_closed, unlink, got {signals:?}"
         );
+        assert_eq!(signals[2], "unlink", "got {signals:?}");
         assert!(
-            msgs[0].starts_with("{inet_reply,") && msgs[0].ends_with(",{error,timeout},7}"),
+            signals[0].starts_with("{inet_reply,") && signals[0].ends_with(",{error,timeout},7}"),
             "first message must be timeout inet_reply, got {:?}",
-            msgs
+            signals
         );
         assert!(
-            msgs[1].starts_with("{tcp_closed,"),
+            signals[1].starts_with("{tcp_closed,"),
             "second message must be tcp_closed, got {:?}",
-            msgs
+            signals
         );
     }
 

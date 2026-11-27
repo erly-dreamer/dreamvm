@@ -2139,7 +2139,7 @@ impl PortTable {
         reason: &DetachedTerm,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        self.terminate(port, reason, true, host)
+        self.terminate(port, reason, true, false, host, |_| {})
     }
 
     /// Closes `port` at once with `reason`, discarding queued output: `exit(Port, kill)`
@@ -2150,7 +2150,29 @@ impl PortTable {
         reason: &DetachedTerm,
         host: &dyn IoTrapHost,
     ) -> Result<(), PortError> {
-        self.terminate(port, reason, false, host)
+        self.terminate(port, reason, false, false, host, |_| {})
+    }
+
+    /// A driver ending its own port after sending its last messages
+    /// (`driver_exit` / `driver_failure` after `driver_output_term`): closes `port`
+    /// at once with `reason`, discarding queued output, and with `unlink_owner`
+    /// first unlinks the connected process so only other links hear the exit.
+    ///
+    /// `last` delivers the driver's messages, traced from the session snapshot it
+    /// is given. It runs after the port stops answering lookups and before the
+    /// unlink, `'EXIT'` and `'DOWN'` signals: every receiver sees the messages
+    /// first, and a process acting on one finds the port gone, as in OTP, where
+    /// the port is `EXITING` by the time the driver callback that sent them
+    /// returns. When `port` is no longer live, `last` still runs, with no sessions.
+    pub fn exit_port_after(
+        &self,
+        port: RawWord,
+        reason: &DetachedTerm,
+        unlink_owner: bool,
+        host: &dyn IoTrapHost,
+        last: impl FnOnce(&[PortTracer]),
+    ) -> Result<(), PortError> {
+        self.terminate(port, reason, false, unlink_owner, host, last)
     }
 
     /// Ends a port that [`PortDriver::flush`] kept closing, once its output is written.
@@ -2258,17 +2280,23 @@ impl PortTable {
         }
     }
 
+    /// Retires `port`, runs `last` (see [`Self::exit_port_after`]), then delivers
+    /// the exit to the unlinked owner, links, monitors and busy waiters.
     fn terminate(
         &self,
         port: RawWord,
         reason: &DetachedTerm,
         flush: bool,
+        unlink_owner: bool,
         host: &dyn IoTrapHost,
+        last: impl FnOnce(&[PortTracer]),
     ) -> Result<(), PortError> {
         let Some((generation, local_id)) = unpack_local_port(port) else {
+            last(&[]);
             return Err(PortError::BadArg);
         };
         let Some(slot) = self.slot_arc(local_id) else {
+            last(&[]);
             return Err(PortError::BadArg);
         };
 
@@ -2283,13 +2311,22 @@ impl PortTable {
             sched_home,
             tracers,
             closing,
+            unlinked,
         ) = {
             let mut inner = lock_mutex(&slot.inner);
             let sched_home = inner.sched_home;
             if !inner.alive || inner.generation != generation {
+                drop(inner);
+                last(&[]);
                 return Err(PortError::BadArg);
             }
             inner.alive = false;
+            let owner = inner.connected_owner;
+            let unlink = unlink_owner && RawWord(owner).as_pid().is_some();
+            let owner_was_linked = unlink && inner.links.contains(&owner);
+            if unlink {
+                inner.links.retain(|&p| p != owner);
+            }
             let closing = flush && inner.driver.as_ref().is_some_and(|d| d.flush());
             inner.closing = closing;
             inner.close_start_in_progress = closing;
@@ -2318,10 +2355,35 @@ impl PortTable {
             let owner_pid = RawWord(inner.connected_owner);
             slot.sync_probe(&inner);
             (
-                next_gen, links, monitors, waiters, driver, ticket, owner_pid, sched_home, tracers,
+                next_gen,
+                links,
+                monitors,
+                waiters,
+                driver,
+                ticket,
+                owner_pid,
+                sched_home,
+                tracers,
                 closing,
+                unlink.then_some(owner_was_linked),
             )
         };
+
+        last(&tracers);
+        if let Some(was_linked) = unlinked {
+            host.deliver_port_unlink(owner_pid, port);
+            // `port_unlink`: only a removed link is reported.
+            if was_linked {
+                trace(
+                    host,
+                    port,
+                    &tracers,
+                    port_trace::flags::PORTS,
+                    port_trace::ATOM_GETTING_UNLINKED,
+                    || vec![port_trace::word(owner_pid)],
+                );
+            }
+        }
 
         if driver.is_some() {
             write_rw(&self.dir).free_slots.push((local_id, next_gen));
@@ -4668,6 +4730,138 @@ mod terminal_tests {
         let info = table.port_info(port).unwrap();
         assert_eq!(info.input_bytes, 5);
         assert_eq!(info.input_msgs, 1);
+    }
+
+    /// A driver's last messages before `driver_exit` reach their receivers
+    /// after the port stops answering lookups and before any exit signal.
+    #[test]
+    fn exit_port_after_retires_the_port_before_its_last_messages() {
+        type Events = Arc<Mutex<Vec<String>>>;
+        struct ClosingDriver(Events);
+        impl PortDriver for ClosingDriver {
+            fn driver_name(&self) -> &'static str {
+                "exit_test"
+            }
+            fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+                SyncWriteOutcome::Completed
+            }
+            fn control(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+                Ok(Vec::new())
+            }
+            fn call(&self, _command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+                Ok(Vec::new())
+            }
+            fn close(&self) {
+                self.0.lock().unwrap().push("drv_close".into());
+            }
+        }
+        struct RecordingHost(Events);
+        impl RecordingHost {
+            fn push(&self, event: String) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        impl IoTrapHost for RecordingHost {
+            fn register_io_trap(&self, _: IoTrapTicket) {}
+            fn complete_io_trap(&self, _: u64, _: RawWord, _: RawWord, _: u16) {}
+            fn wake_home(&self, _: u16) {}
+            fn deliver_inet_reply(&self, _: RawWord, _: RawWord, _: bool, _: Option<u32>) {}
+            fn deliver_port_data(&self, _: RawWord, _: RawWord, _: PortPacketFormat, _: &[u8]) {}
+            fn deliver_port_down(
+                &self,
+                pid: RawWord,
+                _: u64,
+                _: RawWord,
+                _: u32,
+                _: &DetachedTerm,
+            ) {
+                self.push(format!("down {:?}", pid.as_pid()));
+            }
+            fn deliver_port_exit(&self, pid: RawWord, _: RawWord, _: u32) {
+                self.push(format!("exit {:?}", pid.as_pid()));
+            }
+            fn deliver_port_link(&self, _: RawWord, _: RawWord) -> bool {
+                true
+            }
+            fn deliver_port_unlink(&self, pid: RawWord, _: RawWord) {
+                self.push(format!("unlink {:?}", pid.as_pid()));
+            }
+            fn deliver_port_status(&self, _: RawWord, _: RawWord, _: u32) {}
+            fn resume_busy_waiter(&self, _: RawWord, _: RawWord) {}
+            fn deliver_port_trace(&self, event: PortTraceEvent) {
+                let what = match event.what {
+                    port_trace::ATOM_GETTING_UNLINKED => "getting_unlinked",
+                    port_trace::ATOM_CLOSED => "closed",
+                    _ => "other",
+                };
+                self.push(format!("trace {what}"));
+            }
+        }
+
+        let events: Events = Arc::default();
+        let host = RecordingHost(Arc::clone(&events));
+        let table = PortTable::new(1, 64, ATOM_NORMAL, ATOM_NORMAL);
+        let owner = RawWord::local_pid(0, 0, 1);
+        let linked = RawWord::local_pid(0, 0, 2);
+        let watcher = RawWord::local_pid(0, 0, 3);
+        let tracer = RawWord::local_pid(0, 0, 4);
+        let port = table
+            .open_port(
+                0,
+                owner,
+                PortDriverKind::Custom(Box::new(ClosingDriver(Arc::clone(&events)))),
+                PortConfig::default(),
+                &host,
+            )
+            .unwrap();
+        table.link_port(port, linked, &host).unwrap();
+        assert!(table.monitor_port(port, watcher, 7, 0, &host));
+        assert_eq!(
+            table.set_tracing(port, None, true, port_trace::flags::PORTS, tracer, |_| true),
+            Some(Ok(()))
+        );
+        events.lock().unwrap().clear();
+
+        let reason = DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL));
+        table
+            .exit_port_after(port, &reason, true, &host, |tracers| {
+                assert!(
+                    table.port_info(port).is_none(),
+                    "port still answers port_info"
+                );
+                assert!(table.lookup_probe(port).connected_owner == 0);
+                assert_eq!(
+                    tracers.len(),
+                    1,
+                    "the session snapshot traces the last messages"
+                );
+                host.push("last".into());
+            })
+            .unwrap();
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                "last".to_string(),
+                format!("unlink {:?}", owner.as_pid()),
+                "trace getting_unlinked".into(),
+                "drv_close".into(),
+                "trace closed".into(),
+                format!("exit {:?}", linked.as_pid()),
+                format!("down {:?}", watcher.as_pid()),
+            ]
+        );
+
+        // A port that is already gone still delivers what its driver sent.
+        let mut ran = false;
+        assert_eq!(
+            table.exit_port_after(port, &reason, true, &host, |tracers| {
+                assert!(tracers.is_empty());
+                ran = true;
+            }),
+            Err(PortError::BadArg)
+        );
+        assert!(ran);
     }
 
     #[test]
