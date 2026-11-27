@@ -146,7 +146,6 @@ struct RuntimePaths {
     inventory: TokenStream2,
 }
 
-/// Resolves one direct dependency to its local name, falling back to the
 /// The identifier a dependency is reachable under at the consumer. Cargo
 /// aliases may be Rust keywords (`type = { package = "..." }`), which only
 /// resolve in source as raw identifiers (`r#type`).
@@ -157,6 +156,7 @@ fn dependency_ident(name: &str) -> Ident {
     }
 }
 
+/// Resolves one direct dependency to its local name, falling back to the
 /// canonical crate path when the package is not a dependency. Expanding
 /// inside that crate itself also keeps the canonical path: a crate's own name
 /// resolves through the extern prelude.

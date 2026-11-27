@@ -214,6 +214,48 @@ mod qualified_primitives {
     }
 }
 
+mod boolean_guards {
+    use super::*;
+
+    #[resource]
+    pub enum BoolGated {
+        // `true` guard: the nested cfg applies, so the variant is disabled
+        // while `switch` is off (edition-2024 boolean predicates).
+        #[cfg_attr(true, cfg(feature = "switch"))]
+        GhostOff,
+        // `false` guard: the nested cfg never applies, so the variant stays.
+        #[cfg_attr(false, cfg(feature = "switch"))]
+        Kept,
+        // Nested recursion: `any(not(true), any(not(false), ..))` is true.
+        #[cfg_attr(true, cfg_attr(false, cfg(feature = "switch")))]
+        NestedKept,
+    }
+
+    fn expected() -> u64 {
+        use dreamvm_nif::__private::resources::LayoutHasher;
+        LayoutHasher::new(&format!("{}::{}", module_path!(), "BoolGated"))
+            .u64(core::mem::size_of::<BoolGated>() as u64)
+            .u64(core::mem::align_of::<BoolGated>() as u64)
+            .str("Kept")
+            .u64(1)
+            .bytes(&0isize.to_le_bytes())
+            .str("NestedKept")
+            .u64(2)
+            .bytes(&1isize.to_le_bytes())
+            .opt_str(None)
+            .finish()
+    }
+
+    #[test]
+    fn boolean_gated_variants_hash_the_present_ones() {
+        assert_eq!(
+            <BoolGated as NifResource>::LAYOUT_HASH,
+            expected(),
+            "the true-guarded variant is absent, the false- and nested-guarded variants hash at implicit discriminants 0 and 1"
+        );
+    }
+}
+
 mod gated_variants {
     use super::*;
 

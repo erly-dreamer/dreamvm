@@ -33,7 +33,7 @@ mod inspect_derive;
 use heck::ToSnakeCase;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::visit::Visit;
@@ -769,7 +769,6 @@ fn expand_request(input: DeriveInput, target: ExpansionTarget) -> syn::Result<To
 }
 
 // ===========================================================================
-// ===========================================================================
 // Compile-time `layout_hash: u64` (`ADR 0066`) + `#[resource]` / `#[derive(Resource, Service)]`
 // ===========================================================================
 
@@ -785,9 +784,9 @@ fn canonical_token_string(tokens: impl quote::ToTokens) -> String {
 }
 
 /// The declared primitive integer representation of an enum
-/// (`#[repr(u8)]`, `#[repr(C, i128)]`, ...), if any. Without one, Rust
-/// infers the discriminant type, so hashing tracks it in `i128`, into which
-/// every inferrable discriminant type converts losslessly.
+/// (`#[repr(u8)]`, `#[repr(C, i128)]`, ...), returned fully qualified.
+/// Without one, Rust evaluates discriminant initializers as `isize`, so
+/// hashing tracks them in `::core::primitive::isize`.
 fn enum_repr_type(attrs: &[syn::Attribute]) -> Option<TokenStream2> {
     for attr in attrs {
         if !attr.path().is_ident("repr") {
@@ -1888,54 +1887,77 @@ fn is_gate_attr(attr: &syn::Attribute) -> bool {
     attr.path().is_ident("cfg")
 }
 
-/// The activation predicate tokens of one syntax fragment, as they may appear
-/// inside `cfg(all(...))` / `cfg(any(...))`.
 /// The presence predicates a single `#[cfg_attr(pred, ...)]` contributes:
 /// each nested `cfg(inner)` item contributes `any(not(pred), inner)` because
 /// the nested attribute applies only when `pred` holds and the declaration
 /// stays enabled whenever it does not; each nested `#[cfg_attr(...)]` item
-/// recurses the same way.
+/// recurses the same way. The body is split on top-level commas at the token
+/// level, so edition-2024 boolean guards (`true`, `false`) parse too.
 fn cfg_attr_presence_predicates(attr: &syn::Attribute) -> Vec<TokenStream2> {
-    if !attr.path().is_ident("cfg_attr") {
+    let syn::Meta::List(body) = &attr.meta else {
         return Vec::new();
+    };
+    let slices = split_top_level_commas(body.tokens.clone());
+    let Some(guard) = slices.first() else {
+        return Vec::new();
+    };
+    nested_presence_predicates(&quote!(#guard), slices[1..].iter().cloned())
+}
+
+/// Splits a token stream on its top-level `,` separators. Token trees are
+/// atomic, so commas inside `(...)` groups never surface here; this is what
+/// lets `cfg_attr` bodies carry edition-2024 boolean predicates (`true`,
+/// `false`), which `syn::Meta` rejects.
+fn split_top_level_commas(tokens: TokenStream2) -> Vec<TokenStream2> {
+    let mut slices = Vec::new();
+    let mut current = TokenStream2::new();
+    for token in tokens {
+        match token {
+            TokenTree::Punct(ref punct) if punct.as_char() == ',' => {
+                slices.push(std::mem::take(&mut current));
+            }
+            token => current.extend([token]),
+        }
     }
-    let Ok(args) =
-        attr.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated)
-    else {
-        return Vec::new();
-    };
-    let Some(guard) = args.first() else {
-        return Vec::new();
-    };
-    nested_presence_predicates(&quote!(#guard), args.iter().skip(1))
+    if !current.is_empty() {
+        slices.push(current);
+    }
+    slices
 }
 
 /// The presence predicates of a `cfg_attr` body under one already-resolved
-/// `guard` meta. `cfg` items contribute directly; `cfg_attr` items recurse,
-/// and every predicate is wrapped in `any(not(<guard>), ..)`.
-fn nested_presence_predicates<'a>(
+/// `guard` token slice. A slice spelled `cfg(<predicate>)` contributes
+/// `any(not(<guard>), <predicate>)`; a slice spelled `cfg_attr(...)` recurses
+/// the same way, because a nested attribute applies only when the guard
+/// holds and the declaration stays enabled whenever it does not. Anything
+/// else (a `deprecated`, `allow`, ...) is callable-facing and contributes no
+/// presence predicate.
+fn nested_presence_predicates(
     guard: &TokenStream2,
-    items: impl Iterator<Item = &'a syn::Meta>,
+    items: impl Iterator<Item = TokenStream2>,
 ) -> Vec<TokenStream2> {
     let mut out = Vec::new();
     for item in items {
-        let syn::Meta::List(list) = item else {
+        let mut tokens = item.into_iter();
+        let Some(TokenTree::Ident(lead)) = tokens.next() else {
             continue;
         };
-        if list.path.is_ident("cfg") {
-            let inner = list.tokens.clone();
+        let Some(TokenTree::Group(group)) = tokens.next() else {
+            continue;
+        };
+        if group.delimiter() != proc_macro2::Delimiter::Parenthesis {
+            continue;
+        }
+        if lead == "cfg" {
+            let inner = group.stream();
             out.push(quote!(any(not(#guard), #inner)));
-        } else if list.path.is_ident("cfg_attr") {
-            let Ok(nested) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated,
-            ) else {
-                continue;
-            };
+        } else if lead == "cfg_attr" {
+            let nested = split_top_level_commas(group.stream());
             let Some(nested_guard) = nested.first() else {
                 continue;
             };
             for predicate in
-                nested_presence_predicates(&quote!(#nested_guard), nested.iter().skip(1))
+                nested_presence_predicates(&quote!(#nested_guard), nested[1..].iter().cloned())
             {
                 out.push(quote!(any(not(#guard), #predicate)));
             }
@@ -2607,6 +2629,81 @@ mod tests {
             ),
             "the recursed gate gates the registration: {prelude}"
         );
+    }
+
+    #[test]
+    fn boolean_cfg_attr_gates_parse_and_defer() {
+        // Edition-2024 boolean predicates are not `syn::Meta`, so the body is
+        // split at the token level: `cfg_attr(true, cfg(feature = "switch"))`
+        // lowers to `any(not(true), feature = "switch")`, which is false
+        // while `switch` is off.
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg_attr(true, cfg(feature = "switch"))]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        });
+        assert!(out.contains("pub mod eval"), "got: {out}");
+        assert!(
+            out.contains(r#"# [cfg (all (any (not (true) , feature = "switch")))]"#),
+            "the deferred check carries the boolean-guard predicate: {out}"
+        );
+    }
+
+    #[test]
+    fn nested_boolean_cfg_attr_gates_recurse() {
+        let out = expand_module_str(quote! {
+            mod probe_mod {
+                #[import]
+                #[cfg_attr(true, cfg_attr(false, cfg(feature = "switch")))]
+                fn probe(x: i64) -> i64;
+                #[import]
+                fn probe_prepare(x: i64) -> i64;
+            }
+        });
+        assert!(
+            out.contains(
+                r#"# [cfg (all (any (not (true) , any (not (false) , feature = "switch"))))]"#
+            ),
+            "the recursed predicate mixes boolean and feature guards: {out}"
+        );
+    }
+
+    #[test]
+    fn variant_level_boolean_cfg_attr_gates_the_layout_hash() {
+        let input: DeriveInput = syn::parse_quote! {
+            enum Probed {
+                #[cfg_attr(true, cfg(feature = "switch"))]
+                GhostOff,
+                #[cfg_attr(false, cfg(feature = "switch"))]
+                Kept,
+                #[cfg_attr(true, cfg_attr(false, cfg(feature = "switch")))]
+                NestedKept,
+            }
+        };
+        let resources = Ident::new("dreamvm_resources", Span::call_site());
+        let emitted = compute_layout_hash_expr(&input, &resources).to_string();
+        let normalized = normalize_tokens(&emitted);
+        // `GhostOff` is disabled while `switch` is off, so its block is
+        // cfg-gated away and the implicit discriminants of the kept variants
+        // start at zero.
+        assert!(
+            normalized.contains(r#"#[cfg(all(any(not(true),feature="switch")))]{"#),
+            "the boolean-gated variant block carries its gate: {emitted}"
+        );
+        assert!(
+            normalized.contains(r#"#[cfg(all(any(not(false),feature="switch")))]{"#),
+            "the false-guarded variant stays gated on its inner predicate: {emitted}"
+        );
+        assert!(
+            normalized
+                .contains(r#"#[cfg(all(any(not(true),any(not(false),feature="switch"))))]{"#),
+            "the nested boolean guard recurses: {emitted}"
+        );
+        assert!(normalized.contains(r#"str("Kept")"#), "got: {emitted}");
     }
 
     #[test]
