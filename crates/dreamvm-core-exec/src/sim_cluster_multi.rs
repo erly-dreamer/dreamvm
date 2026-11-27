@@ -481,6 +481,14 @@ pub struct SimNetFabric {
     inner: Arc<Mutex<FabricState>>,
 }
 
+fn normalize_sim_control_node_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains('@') {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(format!("{name}@sim"))
+    }
+}
+
 impl SimNetFabric {
     fn new(rng: SimHierarchyRng) -> Self {
         Self {
@@ -512,11 +520,11 @@ impl SimNetFabric {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let idx_a: Vec<usize> = group_a
             .iter()
-            .filter_map(|n| st.node_idx_by_name(n))
+            .filter_map(|n| st.node_idx_by_name(&normalize_sim_control_node_name(n)))
             .collect();
         let idx_b: Vec<usize> = group_b
             .iter()
-            .filter_map(|n| st.node_idx_by_name(n))
+            .filter_map(|n| st.node_idx_by_name(&normalize_sim_control_node_name(n)))
             .collect();
         for &a in &idx_a {
             for &b in &idx_b {
@@ -546,7 +554,10 @@ impl SimNetFabric {
     /// and delivering `{nodedown, Peer}` + `noconnection` monitor/link notifications.
     pub fn reset_link(&self, node_a: &str, node_b: &str) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some(a), Some(b)) = (st.node_idx_by_name(node_a), st.node_idx_by_name(node_b)) else {
+        let (Some(a), Some(b)) = (
+            st.node_idx_by_name(&normalize_sim_control_node_name(node_a)),
+            st.node_idx_by_name(&normalize_sim_control_node_name(node_b)),
+        ) else {
             return false;
         };
         st.reset_connection(a, b)
@@ -555,8 +566,10 @@ impl SimNetFabric {
     /// Configures one-way propagation delay and causal-FIFO-bounded jitter (`ms`).
     pub fn set_link_delay(&self, from: &str, to: &str, base_delay_ms: u64, jitter_ms: u64) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(a), Some(b)) = (st.node_idx_by_name(from), st.node_idx_by_name(to))
-            && a != b
+        if let (Some(a), Some(b)) = (
+            st.node_idx_by_name(&normalize_sim_control_node_name(from)),
+            st.node_idx_by_name(&normalize_sim_control_node_name(to)),
+        ) && a != b
         {
             let entry = st.links.entry((a, b)).or_default();
             entry.base_delay_ms = base_delay_ms;
@@ -567,8 +580,10 @@ impl SimNetFabric {
     /// Configures one-way packet drop rate in basis points (`0..=10_000`).
     pub fn set_drop_rate_bps(&self, from: &str, to: &str, drop_bps: u16) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let (Some(a), Some(b)) = (st.node_idx_by_name(from), st.node_idx_by_name(to))
-            && a != b
+        if let (Some(a), Some(b)) = (
+            st.node_idx_by_name(&normalize_sim_control_node_name(from)),
+            st.node_idx_by_name(&normalize_sim_control_node_name(to)),
+        ) && a != b
         {
             st.links.entry((a, b)).or_default().drop_bps = drop_bps.min(10_000);
         }
@@ -577,7 +592,7 @@ impl SimNetFabric {
     /// Injects a deterministic VFS fault on `node_name` for paths matching `path_prefix`.
     pub fn inject_fs_fault(&self, node_name: &str, path_prefix: &str, fault: FsFaultKind) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(idx) = st.node_idx_by_name(node_name) else {
+        let Some(idx) = st.node_idx_by_name(&normalize_sim_control_node_name(node_name)) else {
             return false;
         };
         st.fs_faults.insert((idx, path_prefix.to_owned()), fault);
@@ -2257,18 +2272,237 @@ impl MultiNodeSimCluster {
         }
     }
 
-    /// Registers a `.beam` module across all simulated nodes in the cluster.
+    /// Registers a `.beam` module atomically across all simulated nodes in the cluster,
+    /// running any `-on_load` hooks inside the active cluster simulation context before
+    /// publishing exports on any node.
+    ///
+    /// If `.beam` decoding, module staging, or `-on_load` fails on any node, staged
+    /// pending entries across all nodes are rolled back so no node publishes a partial
+    /// installation.
     pub fn load_beam_on_all_nodes(&mut self, beam_bytes: &[u8]) -> Result<(), String> {
-        for (idx, sim) in self.nodes.iter_mut().enumerate() {
+        let mut parsed = Vec::with_capacity(self.nodes.len());
+        for (idx, sim) in self.nodes.iter().enumerate() {
             let module = dreamvm_core_code::beam_loader::load_beam_module_with(
                 beam_bytes,
                 &sim.atoms,
                 sim.code_server.load_options(),
             )
             .map_err(|e| format!("node {} beam load error: {e:?}", self.node_names[idx]))?;
-            let _ = sim.mutate_code_server(|cs| cs.register_module(module));
+            parsed.push(module);
+        }
+
+        let mut staged: Vec<(usize, u32, Option<RawWord>)> = Vec::with_capacity(parsed.len());
+        for (idx, module) in parsed.into_iter().enumerate() {
+            match self.nodes[idx].stage_beam_pending(module) {
+                Ok((mod_atom, owner_opt)) => staged.push((idx, mod_atom, owner_opt)),
+                Err(err) => {
+                    for (prev_idx, prev_atom, prev_owner) in staged {
+                        self.nodes[prev_idx].abort_staged_on_load(prev_atom, prev_owner);
+                    }
+                    return Err(format!(
+                        "node {} beam stage error: {err:?}",
+                        self.node_names[idx]
+                    ));
+                }
+            }
+        }
+
+        let owners: Vec<(usize, RawWord)> = staged
+            .iter()
+            .filter_map(|&(idx, _, owner)| owner.map(|pid| (idx, pid)))
+            .collect();
+        if !owners.is_empty() {
+            let max_turns = 10_000usize.saturating_mul(self.nodes.len().max(1));
+            self.drive_until_targets_complete(&owners, 4_000, max_turns);
+        }
+
+        let mut first_failure: Option<String> = None;
+        for &(idx, _, owner_opt) in &staged {
+            if let Some(owner_pid) = owner_opt
+                && let Err(err) = self.nodes[idx].check_staged_on_load_outcome(owner_pid)
+                && first_failure.is_none()
+            {
+                first_failure = Some(format!(
+                    "node {} on_load failed: {err:?}",
+                    self.node_names[idx]
+                ));
+            }
+        }
+
+        if let Some(err_msg) = first_failure {
+            for (idx, mod_atom, owner_opt) in staged {
+                self.nodes[idx].abort_staged_on_load(mod_atom, owner_opt);
+            }
+            return Err(err_msg);
+        }
+
+        for (idx, mod_atom, _) in &staged {
+            if let Err(err) = self.nodes[*idx].commit_staged_on_load(*mod_atom) {
+                for &(rem_idx, rem_atom, rem_owner) in staged.iter().skip(idx + 1) {
+                    self.nodes[rem_idx].abort_staged_on_load(rem_atom, rem_owner);
+                }
+                return Err(format!(
+                    "node {} on_load commit failed: {err:?}",
+                    self.node_names[*idx]
+                ));
+            }
         }
         Ok(())
+    }
+
+    fn drive_until_targets_complete(
+        &mut self,
+        targets: &[(usize, RawWord)],
+        reduction_budget: u32,
+        max_turns: usize,
+    ) {
+        let _clock_guard = dreamvm_core_heap::clock::enter_virtual_clock_ns(
+            self.virtual_ms.saturating_mul(1_000_000),
+        );
+        let mut turns = 0usize;
+        let mut timer_advances = 0usize;
+        let mut ready: Vec<(usize, usize)> = Vec::new();
+        let mut last_picked: Option<(usize, usize)> = None;
+
+        while turns < max_turns {
+            self.apply_due_scheduled_faults(turns);
+
+            let pending_adv = {
+                let mut st = self.fabric.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let adv = st.pending_advance_ms;
+                st.pending_advance_ms = 0;
+                adv
+            };
+            if pending_adv > 0 {
+                self.advance_virtual_clock_to(self.virtual_ms.saturating_add(pending_adv));
+            }
+
+            let _ = self
+                .fabric
+                .drain_due_frames(self.virtual_ms, &mut self.trace_digest);
+
+            for _ in 0..4_096 {
+                let mut any_progress = false;
+                for sim in &mut self.nodes {
+                    for shard in &mut sim.shards {
+                        shard.drain_spawns_and_signals();
+                    }
+                    if sim.service_code_traps() {
+                        any_progress = true;
+                    }
+                }
+                self.drain_remote_process_exits();
+                if !any_progress
+                    && !self.nodes.iter().any(|sim| {
+                        sim.shards
+                            .iter()
+                            .any(SchedulerShard::has_pending_inbox_work)
+                    })
+                {
+                    break;
+                }
+            }
+
+            if targets
+                .iter()
+                .all(|&(n_idx, pid)| self.nodes[n_idx].completed_record(pid).is_some())
+            {
+                break;
+            }
+
+            ready.clear();
+            for (n_idx, sim) in self.nodes.iter().enumerate() {
+                for (s_idx, shard) in sim.shards.iter().enumerate() {
+                    if !shard.run_queue.is_empty() {
+                        ready.push((n_idx, s_idx));
+                    }
+                }
+            }
+
+            if ready.is_empty() {
+                if self.nodes.iter().any(|sim| {
+                    sim.shards
+                        .iter()
+                        .any(SchedulerShard::has_pending_inbox_work)
+                }) {
+                    continue;
+                }
+                if timer_advances >= max_turns {
+                    break;
+                }
+                let mut earliest: Option<u64> = self.fabric.earliest_delivery_ms();
+                for sim in &self.nodes {
+                    let shard_min = sim
+                        .shards
+                        .iter()
+                        .filter_map(|s| s.timer_wheel.earliest_active_deadline())
+                        .min();
+                    for cand in [shard_min, sim.dir.earliest_bif_timer_deadline()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        earliest = Some(earliest.map_or(cand, |cur| cur.min(cand)));
+                    }
+                }
+                if earliest.is_none()
+                    && let Some(f) = self.scheduled_faults.get(self.next_fault_cursor)
+                    && f.step <= turns
+                {
+                    continue;
+                }
+                let Some(next_ms) = earliest else {
+                    break;
+                };
+                timer_advances += 1;
+                self.advance_virtual_clock_to(next_ms);
+                continue;
+            }
+
+            self.epoch = self.epoch.wrapping_add(1);
+            let draw = self.rng.draw(self.epoch, SimStreamTag::SchedChoice, 0);
+            let (node_idx, sched_idx) = ready[(draw as usize) % ready.len()];
+
+            if last_picked != Some((node_idx, sched_idx)) {
+                if last_picked.is_some() {
+                    self.schedule_switches += 1;
+                }
+                last_picked = Some((node_idx, sched_idx));
+                if self.causal_steps.len() < 24 {
+                    self.causal_steps.push(format!(
+                        "turn {turns} (@{}ms): run {}[sched {sched_idx}]",
+                        self.virtual_ms, self.node_names[node_idx]
+                    ));
+                }
+            }
+
+            let _sim_guard = enter_active_sim_ctx(node_idx, self.fabric.clone());
+            dreamvm_core_heap::clock::set_virtual_clock_ns(
+                self.virtual_ms.saturating_mul(1_000_000),
+            );
+
+            let burst_limit = self.burst_turns.min(max_turns - turns);
+            for _ in 0..burst_limit {
+                if self.nodes[node_idx].shards[sched_idx].run_queue.is_empty() {
+                    break;
+                }
+                if self.nodes[node_idx].shards[sched_idx].step_one_turn_with(reduction_budget, None)
+                {
+                    turns += 1;
+                    mix_digest(&mut self.trace_digest, node_idx as u64);
+                    mix_digest(&mut self.trace_digest, sched_idx as u64);
+                    mix_digest(&mut self.trace_digest, self.virtual_ms);
+                } else {
+                    break;
+                }
+                self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
+                if targets
+                    .iter()
+                    .all(|&(n_idx, pid)| self.nodes[n_idx].completed_record(pid).is_some())
+                {
+                    break;
+                }
+            }
+        }
     }
 
     /// Schedules an ordered list of fault events to fire at their `step` index.
@@ -2283,12 +2517,13 @@ impl MultiNodeSimCluster {
         self.burst_turns = burst_turns.max(1);
     }
 
-    /// Resolves a node index by bare or `@sim`-qualified name.
+    /// Resolves a node index by exact identity or `@sim`-normalized short name.
     #[must_use]
     pub fn node_index(&self, name: &str) -> Option<usize> {
+        let normalized = normalize_sim_control_node_name(name);
         self.node_names
             .iter()
-            .position(|n| n == name || n.split('@').next() == Some(name))
+            .position(|n| n == normalized.as_ref())
     }
 
     fn apply_due_scheduled_faults(&mut self, current_step: usize) {
@@ -2303,16 +2538,8 @@ impl MultiNodeSimCluster {
 
     /// Applies one [`SimFaultEntry`] directly to the cluster and records a causal step.
     pub fn apply_fault_entry(&mut self, fault: &SimFaultEntry) {
-        let resolve_name = |raw: &str, names: &[String]| -> String {
-            if raw.contains('@') {
-                raw.to_owned()
-            } else {
-                names
-                    .iter()
-                    .find(|n| n.split('@').next() == Some(raw))
-                    .cloned()
-                    .unwrap_or_else(|| format!("{raw}@sim"))
-            }
+        let resolve_name = |raw: &str, _names: &[String]| -> String {
+            normalize_sim_control_node_name(raw).into_owned()
         };
         let na = resolve_name(&fault.node_a, &self.node_names);
         let nb = resolve_name(&fault.node_b, &self.node_names);
@@ -3317,5 +3544,55 @@ mod tests {
     #[should_panic(expected = "duplicate node name")]
     fn simulator_rejects_endpoint_names_that_collapse_to_one_routing_key() {
         let _ = MultiNodeSimCluster::new(&["left", "left@sim"], 1, 1);
+    }
+
+    #[test]
+    fn distribution_uses_exact_peer_identity_while_control_normalizes_at_sim() {
+        let sim = MultiNodeSimCluster::new(&["a@one", "a@two", "n1"], 1, 0x51A0);
+        assert_eq!(sim.node_names, ["a@one", "a@two", "n1@sim"]);
+        assert_eq!(sim.node_index("a@one"), Some(0));
+        assert_eq!(sim.node_index("a@two"), Some(1));
+        assert_eq!(sim.node_index("a"), None);
+        assert_eq!(sim.node_index("n1"), Some(2));
+
+        // Distribution `disconnect_node` must require exact `NodeName` match (never prefix-matching
+        // `"a"` onto `"a@one"` or confusing `"a@one"` with `"a@two"`):
+        let n1_hooks = sim.nodes[2]
+            .dir
+            .subsystems()
+            .expect("SimNodeHooks attached on n1@sim");
+        let n1_atoms = &sim.nodes[2].atoms;
+        let bare_a = n1_atoms.intern("a");
+        let exact_a_two = n1_atoms.intern("a@two");
+        assert_eq!(
+            n1_hooks.dist_disconnect_node(bare_a, n1_atoms),
+            Ok(dreamvm_core_word::ATOM_FALSE),
+            "bare `a` must not disconnect `a@one` in distribution"
+        );
+        assert_eq!(
+            n1_hooks.dist_disconnect_node(exact_a_two, n1_atoms),
+            Ok(dreamvm_core_word::ATOM_TRUE),
+            "exact `a@two` must disconnect n1@sim <-> a@two"
+        );
+        let st = sim.fabric.inner.lock().unwrap();
+        assert!(
+            st.is_connected(0, 2),
+            "a@one <-> n1@sim must remain connected when a@two disconnects"
+        );
+        assert!(
+            !st.is_connected(1, 2),
+            "a@two <-> n1@sim must be disconnected"
+        );
+        drop(st);
+
+        // Simulation control normalizes `"n1"` -> `"n1@sim"` while keeping `"a"` unbound:
+        assert!(
+            !sim.fabric.reset_link("a", "n1"),
+            "bare `a` must not match `a@one` when `a@sim` is absent"
+        );
+        assert!(
+            sim.fabric.reset_link("a@one", "n1"),
+            "exact `a@one` and short `n1` (`n1@sim`) must reset their active link"
+        );
     }
 }

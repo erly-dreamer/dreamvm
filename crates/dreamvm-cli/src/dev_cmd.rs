@@ -4,7 +4,7 @@
 //!
 //! Supports both:
 //! - **Topology A (BEAM-Outer):** `mix.exs` (Elixir / Phoenix), `gleam.toml` (Gleam 1.19+),
-//!   `rebar.config` (Erlang), or `dream.toml`, running a persistent in-process `CoreVm`
+//!   `rebar.config` (Erlang), or `dream.toml`, running a persistent in-process `VmIsolate`
 //!   with zero-config `:erlang.load_nif/2` Rustler `cdylib` interception, `.ex`/`.heex`/`.erl`/`.gleam`
 //!   recompilation, 3-rung `config/*.exs` sandbox diffing, and live `deps` hot-mounting.
 //! - **Topology B (Rust-Outer):** Cargo binary crates (`src/main.rs`) embedding `dreamvm`,
@@ -24,7 +24,7 @@ use clap::Args;
 use dreamvm_core_code::{CodePath, RuntimeBundle};
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::Node;
-use dreamvm_host_runtime::core_vm::CoreVm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::{
     DevCompileDiagnostic, DevCrateReloadReport, DevReloadRegistry, DiscoveredLeafCrate,
@@ -209,7 +209,7 @@ fn detect_cargo_bin_target(root: &Path, cargo_toml: &Path) -> Option<(String, St
 // Process-wide Dev Session State & Zero-Config `:erlang.load_nif/2` Hook
 // ============================================================================
 
-/// Live handle to the running in-process VM (`CoreVm` or SDK `Vm`) attached to `dreamvm dev`.
+/// Live handle to the running in-process VM (`VmIsolate` or SDK `Vm`) attached to `dreamvm dev`.
 #[derive(Clone)]
 pub struct LiveVmDevHandle {
     /// SDK `Node` handle capable of `eval_blocking` and `load_beam_bytes`.
@@ -250,9 +250,9 @@ impl GlobalDevSession {
     }
 }
 
-/// Attaches the booted CLI `CoreVm` + `Node` handle to the active `GlobalDevSession` so the
+/// Attaches the booted CLI `VmIsolate` + `Node` handle to the active `GlobalDevSession` so the
 /// background watcher and terminal shortcuts act directly on the live VM.
-pub fn attach_live_node_to_dev_session(vm: &CoreVm, node: Node) {
+pub fn attach_live_node_to_dev_session(vm: &VmIsolate, node: Node) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let Ok(session) = ensure_global_dev_session(&cwd) else {
         return;
@@ -388,7 +388,7 @@ fn alloc_load_nif_error_tuple(
 
 /// Attaches `set_dev_reload_enabled(true)` and the zero-config `:erlang.load_nif/2` builder hook
 /// onto `vm`.
-pub fn install_dev_hooks_on_core_vm(vm: &CoreVm) {
+pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
     let cs = vm.code_server();
     cs.set_dev_reload_enabled(true);
 
@@ -2908,7 +2908,7 @@ fn run_beam_outer(
 
     let companion_ebin = sync_companion_modules_to_dev_ebin(root, &leaves);
 
-    // Precompile Gleam / Rebar3 projects before booting the persistent in-process `CoreVm`!
+    // Precompile Gleam / Rebar3 projects before booting the persistent in-process `VmIsolate`!
     match tool {
         BeamBuildTool::Gleam => {
             if let Err(e) = run_external_producer_tool("gleam", root, "build", &[]) {
@@ -3217,7 +3217,7 @@ fn beam_outer_watch_loop(
             }
         }
 
-        // 1b. Watch `.gleam` / `.erl` sources in Gleam and Rebar3 projects -> recompile & hot-load `.beam` into `CoreVm`!
+        // 1b. Watch `.gleam` / `.erl` sources in Gleam and Rebar3 projects -> recompile & hot-load `.beam` into `VmIsolate`!
         if matches!(tool, BeamBuildTool::Gleam | BeamBuildTool::Rebar3) {
             let next_beam_src = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
             if next_beam_src != beam_src_stamps {

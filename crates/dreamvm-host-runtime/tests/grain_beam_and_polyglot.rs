@@ -23,7 +23,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_host_runtime::core_vm::{CodePath, CoreExecOutcome, CoreVm, CoreVmConfig};
+use dreamvm_host_runtime::core_vm::{CodePath, ExecOutcome, VmIsolate, VmIsolateConfig};
 use dreamvm_host_runtime::grain_host::{
     DurabilityMode, GrainError, GrainHost, GrainKey, GrainOptions, InMemoryGrainStore,
     SnapshotPayloadKind, SnapshotRecord, SyncGrainCtx, SyncGrainSpec,
@@ -117,7 +117,7 @@ fn compile_elixir_file(
     Some(elixir)
 }
 
-fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -> CoreVm {
+fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -> VmIsolate {
     let otp = OtpInstallation::discover().expect("pinned OTP");
     let mut dirs = otp.ebin_dirs().expect("OTP ebin dirs");
     if let Some(elx) = elixir_opt {
@@ -128,10 +128,10 @@ fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -
     }
     dirs.push(ebin.to_path_buf());
 
-    let mut vm = CoreVm::with_config(CoreVmConfig {
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
         schedulers: 2,
         multi_threaded: true,
-        ..CoreVmConfig::default()
+        ..VmIsolateConfig::default()
     });
     vm.enable_real_time_clock();
     vm.configure_code_path(CodePath::from_dirs(dirs));
@@ -150,12 +150,12 @@ fn new_core_vm_with_ebin(ebin: &Path, elixir_opt: Option<&ElixirInstallation>) -
     vm
 }
 
-fn assert_eval_ok(vm: &mut CoreVm, module: &str, func: &str) {
+fn assert_eval_ok(vm: &mut VmIsolate, module: &str, func: &str) {
     match vm
         .run_scheduled_etf(module, func, &[])
         .unwrap_or_else(|e| panic!("{module}:{func}/0 VM error: {e}"))
     {
-        CoreExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok" => {}
+        ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok" => {}
         other => panic!("expected ok from {module}:{func}/0, got {other:?}"),
     }
 }
@@ -422,7 +422,7 @@ end
         "expected Undef or undef Exception in PureScript sandbox, got {indirect_err:?}"
     );
 
-    // 2. Verify Tokio-free `CoreVm` runs Erlang grains, Elixir `DreamVm.Grain`, and Rust `SyncGrainSpec`!
+    // 2. Verify Tokio-free `VmIsolate` runs Erlang grains, Elixir `DreamVm.Grain`, and Rust `SyncGrainSpec`!
     let mut vm = new_core_vm_with_ebin(&ebin, elixir_opt.as_ref());
     let host = GrainHost::get_or_init_for_atoms(vm.atoms());
     host.register_sync_grain::<SyncPricingGrain>(Arc::new(InMemoryGrainStore::new()))
@@ -1127,7 +1127,7 @@ verify_storm_after_sweep() ->
         )
         .unwrap()
     {
-        CoreExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok" => {}
+        ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok" => {}
         other => panic!("run_storm failed: {other:?}"),
     }
     assert!(host.info().total_activations - act_before >= 1050);
@@ -1884,7 +1884,7 @@ check(Dir, Alias) ->
         .run_scheduled_etf("shared_wal_probe", "check", &args)
         .expect("register shared WAL");
     assert!(
-        matches!(outcome, CoreExecOutcome::Value(Term::Atom(ref atom)) if atom.as_str() == "ok"),
+        matches!(outcome, ExecOutcome::Value(Term::Atom(ref atom)) if atom.as_str() == "ok"),
         "{outcome:?}"
     );
 }

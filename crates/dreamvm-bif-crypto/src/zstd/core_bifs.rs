@@ -1,4 +1,4 @@
-//! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for all 24 OTP `zstd` NIF leaves
+//! Direct zero-alloc `CoreBifRegistration` entries for all 24 OTP `zstd` NIF leaves
 //! backed by `CoreBifEnv::resources` (`SharedColdResourceTable`) and `crate::backend`.
 
 use std::sync::Mutex;

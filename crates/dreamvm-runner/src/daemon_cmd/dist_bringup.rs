@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use dreamvm_cluster::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
+use dreamvm_cluster::core_node::{CoreDistributionRuntime, CoreDreamNode, NodeTlsConfig};
 use dreamvm_cluster::{
     EpmdLease, NodeBringup, NodeStartError, NodeStartOptions, PreparedNode, StartedNode,
 };
@@ -188,10 +188,10 @@ impl DistBringup {
         if let Some(tls_params) = &config.dist.tls {
             let core_tls = match tls_params.verify {
                 DistTlsVerify::MutualAuth => {
-                    CoreTlsConfig::mutual_auth(&tls_params.cert, &tls_params.key, &tls_params.ca)
+                    NodeTlsConfig::mutual_auth(&tls_params.cert, &tls_params.key, &tls_params.ca)
                 }
                 DistTlsVerify::ServerAuth => {
-                    CoreTlsConfig::server_auth(&tls_params.cert, &tls_params.key, &tls_params.ca)
+                    NodeTlsConfig::server_auth(&tls_params.cert, &tls_params.key, &tls_params.ca)
                 }
             };
             node = node.with_tls(core_tls);

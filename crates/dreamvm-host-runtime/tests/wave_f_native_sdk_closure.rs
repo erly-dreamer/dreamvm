@@ -7,7 +7,7 @@
 //! 3. Lending serialized `AsyncHandleCall<Req>` (`SerializedServiceContext<'_>`) alongside
 //!    concurrent `TypedCallReply::defer(fut)`.
 //! 4. Atomic `spawn_monitored` (`BirthMonitorReceipt`, `0` `noproc` race on immediate exit,
-//!    clean demonitor on drop) and `Vm::run` / `dreamvm_host_runtime::core_vm::CoreVm::run` bounded shutdown on
+//!    clean demonitor on drop) and `Vm::run` / `dreamvm_host_runtime::core_vm::VmIsolate::run` bounded shutdown on
 //!    both `Ok` and early `?` `Err`.
 //! 5. Zero-ceremony `#[bif(typed)]` (inferred arity, zero dynamic atom interning, `&str`
 //!    borrows, leading `&mut BifCtx`, and `schedule = "dirty_cpu" | "dirty_io"`).
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::{BifCtx, BifErr};
 use dreamvm_host_runtime::{
-    AsyncHandleCall, CallbackCtx, CallbackError, EvalError, FiberExit, Fun, Node, ProcessSpec,
+    AsyncHandleCall, CallbackCtx, CallbackError, EvalError, Fun, Node, ProcessExit, ProcessSpec,
     SerializedServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm,
     VmConfig, async_calls,
 };
@@ -716,15 +716,15 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
     assert_eq!(early_res, Err("early_abort"));
     assert_eq!(early_stop, ShutdownOutcome::Drained);
 
-    // Also verify `dreamvm_host_runtime::core_vm::CoreVm::run` drains cleanly on both `Ok` and `Err`:
-    let (core_ok, core_stop) = dreamvm_host_runtime::core_vm::CoreVm::run(
-        dreamvm_host_runtime::core_vm::CoreVmConfig::default(),
+    // Also verify `dreamvm_host_runtime::core_vm::VmIsolate::run` drains cleanly on both `Ok` and `Err`:
+    let (core_ok, core_stop) = dreamvm_host_runtime::core_vm::VmIsolate::run(
+        dreamvm_host_runtime::core_vm::VmIsolateConfig::default(),
         |_vm| Ok::<i64, &'static str>(99),
     );
     assert_eq!(core_ok, Ok(99));
     assert_eq!(
         core_stop,
-        dreamvm_host_runtime::core_vm::CoreVmShutdownOutcome::Drained
+        dreamvm_host_runtime::core_vm::VmIsolateShutdownOutcome::Drained
     );
 
     // 2. Run full suite inside `Vm::run` (`Ok` path -> `ShutdownOutcome::Drained`):
@@ -813,7 +813,7 @@ async fn async_handle_call_defer_spawn_monitored_vm_run_and_typed_bif_work() {
             let (_child, receipt) = node
                 .spawn_monitored(ProcessSpec::async_task(|mut ctx| async move {
                     ctx.ready();
-                    Err(FiberExit::stop("flash_exit"))
+                    Err(ProcessExit::stop("flash_exit"))
                 }))
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1308,20 +1308,18 @@ async fn dirty_typed_bif_killed_caller_cleanup_and_standalone_core_vm_fallback()
         })
         .expect("with_turn_read");
 
-    // Part 3 (`[P0-1]` Bug B.2): `dreamvm_host_runtime::core_vm::CoreVm` end-to-end execution of dirty `#[bif(typed)]`!
-    let mut core_vm = dreamvm_host_runtime::core_vm::CoreVm::new();
+    // Part 3 (`[P0-1]` Bug B.2): `dreamvm_host_runtime::core_vm::VmIsolate` end-to-end execution of dirty `#[bif(typed)]`!
+    let mut core_vm = dreamvm_host_runtime::core_vm::VmIsolate::new();
     core_vm
         .load_bytes(&probe_beam, "f1_probe")
-        .expect("load f1_probe into CoreVm");
+        .expect("load f1_probe into VmIsolate");
     let peer_etf = erly_etf::Term::Pid(remote_peer);
     let outcome = core_vm
         .run_scheduled_etf("f1_probe", "run_core_vm_dirty_roundtrip", &[peer_etf])
-        .expect("CoreVm run_core_vm_dirty_roundtrip");
+        .expect("VmIsolate run_core_vm_dirty_roundtrip");
     assert_eq!(
         outcome,
-        dreamvm_host_runtime::core_vm::CoreExecOutcome::Value(erly_etf::Term::Atom(Atom::known(
-            "ok"
-        )))
+        dreamvm_host_runtime::core_vm::ExecOutcome::Value(erly_etf::Term::Atom(Atom::known("ok")))
     );
 }
 

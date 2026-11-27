@@ -5,9 +5,8 @@ use dreamvm::__private::core_heap::binary::read_binary;
 use dreamvm::__private::core_word::{
     HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, TAG_BOXED, TAG_MASK,
 };
-use dreamvm::codec::{
-    BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
-};
+use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
+use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
 
 impl<A: Encode> Encode for Component<A> {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, EncodeError> {

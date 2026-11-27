@@ -81,9 +81,9 @@ use erly_symbols::NodeName;
 
 use crate::core_node::{
     CoreCookieResolver, CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts,
-    CoreNodeError, CoreNodeTypeOpt, CoreNodesKind, CorePeerCmd, CorePeerResolver,
-    MAX_MONITOR_NODES_SUBS, MAX_PEER_CMD_QUEUE, MAX_WIRE_FRAME_BYTES, TxAdmission,
-    estimate_cmd_bytes, estimate_detached_term_bytes,
+    CoreNodeTypeOpt, CorePeerCmd, CorePeerResolver, DistNodeError, MAX_MONITOR_NODES_SUBS,
+    MAX_PEER_CMD_QUEUE, MAX_WIRE_FRAME_BYTES, NodeVisibility, TxAdmission, estimate_cmd_bytes,
+    estimate_detached_term_bytes,
 };
 use crate::{EpmdLease, EpmdOwnership};
 
@@ -249,7 +249,7 @@ impl BoundNode {
     /// # Errors
     ///
     /// Returns the listener error when the accept loop cannot start.
-    pub fn accept(self) -> Result<StartedNode, CoreNodeError> {
+    pub fn accept(self) -> Result<StartedNode, DistNodeError> {
         let runtime = CoreDistributionRuntime::start_arc(Arc::clone(&self.node), self.epmd_lease)?;
         Ok(StartedNode {
             node: self.node,
@@ -843,7 +843,7 @@ impl NodeVmHooks {
     /// # Errors
     ///
     /// Returns the listener error when the accept loop cannot start.
-    pub fn ensure_boot_accepting(&self) -> Result<(), CoreNodeError> {
+    pub fn ensure_boot_accepting(&self) -> Result<(), DistNodeError> {
         let mut state = lock_dist(&self.dist.state);
         if let Some(bound) = state.boot_bound.take() {
             state.boot_runtime = Some(bound.accept()?.runtime);
@@ -1080,15 +1080,15 @@ impl NodeVmHooks {
         }
         match node.send_vm_command(peer, cmd, TxAdmission::Admit) {
             Ok(()) => Ok("ok"),
-            Err(CoreNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
-            Err(CoreNodeError::TxQueueFull { .. }) => self
+            Err(DistNodeError::TxQueueFull { .. }) if nosuspend => Ok("nosuspend"),
+            Err(DistNodeError::TxQueueFull { .. }) => self
                 .busy_status(node, peer, caller_pid, false)
                 .unwrap_or_else(|| {
                     // Capacity returned before the sender could register for a wakeup.
                     let _ = self.dir.send_signal(caller_pid, SignalEnvelope::PollHome);
                     Err(ERR_SENDER_SUSPENDED)
                 }),
-            Err(CoreNodeError::NotConnected { .. }) => {
+            Err(DistNodeError::NotConnected { .. }) => {
                 Ok(if noconnect { "noconnect" } else { "ok" })
             }
             Err(_) => Err(self.dist.atoms.intern("system_limit")),
@@ -1331,18 +1331,18 @@ impl CoreSubsystemHooks for NodeVmHooks {
         filter_words: Option<&[RawWord]>,
         atoms: &AtomTable,
     ) -> Result<Vec<u32>, u32> {
-        let kinds: Vec<CoreNodesKind> = match filter_words {
-            None => vec![CoreNodesKind::Visible],
+        let kinds: Vec<NodeVisibility> = match filter_words {
+            None => vec![NodeVisibility::Visible],
             Some(words) => {
                 let mut v = Vec::with_capacity(words.len());
                 for &w in words {
                     let a = w.as_atom().ok_or(ATOM_BADARG)?;
                     let kind = match atoms.resolve(a).as_deref() {
-                        Some("visible") => CoreNodesKind::Visible,
-                        Some("hidden") => CoreNodesKind::Hidden,
-                        Some("connected") => CoreNodesKind::Connected,
-                        Some("this") => CoreNodesKind::This,
-                        Some("known") => CoreNodesKind::Known,
+                        Some("visible") => NodeVisibility::Visible,
+                        Some("hidden") => NodeVisibility::Hidden,
+                        Some("connected") => NodeVisibility::Connected,
+                        Some("this") => NodeVisibility::This,
+                        Some("known") => NodeVisibility::Known,
                         _ => return Err(ATOM_BADARG),
                     };
                     v.push(kind);
@@ -1357,7 +1357,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
                 .collect()
         } else if kinds
             .iter()
-            .any(|k| matches!(k, CoreNodesKind::This | CoreNodesKind::Known))
+            .any(|k| matches!(k, NodeVisibility::This | NodeVisibility::Known))
         {
             let cur = self.dir.local_node_atom();
             vec![if cur != 0 {
@@ -1368,7 +1368,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
         } else {
             Vec::new()
         };
-        if kinds.contains(&CoreNodesKind::Known) {
+        if kinds.contains(&NodeVisibility::Known) {
             let before = lock_dist(&self.dist.state).known_before.clone();
             for name in before {
                 let atom = atoms.intern(&name);
@@ -2108,7 +2108,7 @@ impl CoreSubsystemHooks for NodeVmHooks {
             };
             state.longnames = None;
             if let Some(node) = &state.node {
-                let known = node.nodes_list(&[CoreNodesKind::Known]);
+                let known = node.nodes_list(&[NodeVisibility::Known]);
                 state
                     .known_before
                     .extend(known.into_iter().map(|n| n.as_str().to_owned()));

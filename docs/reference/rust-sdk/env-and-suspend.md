@@ -28,11 +28,11 @@ A DREAM-native function receives the call context and its arguments, and
 returns a result or an error. Declare the BEAM arity explicitly:
 
 ```rust
-use dreamvm::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
+use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
 
 #[bif(module = "demo", arity = 1)]
 fn double<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(n) = args[0].as_small() else {
@@ -45,7 +45,7 @@ fn double<'ctx, 'call, 'vm>(
 }
 ```
 
-`CoreBifEnv` (also aliased as `BifEnv`) lends the
+`BifEnv` lends the
 caller's heap and the VM's atom table, ETS, resources,
 and persistent terms for this call only; a function that needs none of them can
 take a plain `BifCtx`. Neither is a process handle: a native function cannot
@@ -58,7 +58,7 @@ A native function runs on the calling process's scheduler thread. Keep it
 bounded; do not perform a blocking system call, wait on a condition variable,
 call `Handle::block_on`, or spin until another process replies.
 
-Untyped `#[bif]` functions (taking `&mut CoreBifEnv` / `&[BifVal]`) run only on
+Untyped `#[bif]` functions (taking `&mut BifEnv` / `&[BifVal]`) run only on
 the calling process's normal scheduler thread and do not accept a `schedule`
 attribute. When a bounded CPU-heavy or blocking I/O function must leave the
 scheduler thread, use `#[bif(..., typed, schedule = "dirty_cpu")]` or
@@ -96,7 +96,7 @@ fn price_checker() -> FiberProcessSpec {
             Delivery::Info(sku) => {
                 let price = fiber
                     .call("prices", Price { sku }, Duration::from_millis(500))
-                    .map_err(|_| FiberExit::stop("price_unavailable"))?;
+                    .map_err(|_| ProcessExit::stop("price_unavailable"))?;
                 println!("{sku} costs {price}");
             }
             Delivery::Exit { .. } => return Ok(()),

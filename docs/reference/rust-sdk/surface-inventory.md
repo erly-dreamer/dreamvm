@@ -81,34 +81,32 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_native:resource_info/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm_native:resource_info/1` | `experimental` | `dreamvm-host-runtime` |
 
-## The Rust SDK surface: `dreamvm` (265 items, 15 modules)
+## The Rust SDK surface: `dreamvm` (229 items, 14 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm::prelude::*` names 46 common-path items.
+`use dreamvm::prelude::*` names 47 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (46 items)
+### Curated prelude (47 items)
 
 - `AsyncCall`
 - `AsyncHandleCall`
 - `Atom`
 - `AtomLimit`
-- `BeamCohortEncode`
 - `BirthMonitorReceipt`
 - `Bytes`
 - `CallbackCtx`
 - `CallbackError`
 - `CallbackResult`
+- `Child`
 - `Decode`
 - `DecodeFailure`
 - `Delivery`
 - `DownObject`
-- `DynInspect`
 - `Encode`
-- `FiberExit`
 - `Fun`
 - `FunControl`
 - `HandleCall`
@@ -119,6 +117,8 @@ The named modules below remain the complete facade.
 - `NodeName`
 - `OwnedTerm`
 - `Pid`
+- `ProcessDest`
+- `ProcessExit`
 - `ProcessHandle`
 - `ProcessLimit`
 - `ProcessSpec`
@@ -129,6 +129,7 @@ The named modules below remain the complete facade.
 - `ServiceSpec`
 - `ShutdownError`
 - `ShutdownOutcome`
+- `SupervisorSpec`
 - `TypedAction`
 - `TypedCallReply`
 - `TypedGenServer`
@@ -144,14 +145,12 @@ The named modules below remain the complete facade.
 | Item | Owning subsystem |
 | --- | --- |
 
-### `dreamvm::codec` (tier `candidate`, 18 items)
+### `dreamvm::codec` (tier `candidate`, 12 items)
 
 | Item | Owning subsystem |
 | --- | --- |
-| `BeamCohortEncode` | `dreamvm-nif` |
 | `BeamException` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
-| `BrandWord` | `dreamvm-core-word` |
 | `ByteList` | `dreamvm-nif` |
 | `Bytes` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
@@ -162,6 +161,13 @@ The named modules below remain the complete facade.
 | `EncodeError` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
+
+### `dreamvm::codec::raw` (tier `internal`, 6 items)
+
+| Item | Owning subsystem |
+| --- | --- |
+| `BeamCohortEncode` | `dreamvm-nif` |
+| `BrandWord` | `dreamvm-core-word` |
 | `RawWord` | `dreamvm-core-word` |
 | `TermSink` | `dreamvm-nif` |
 | `TurnDecoder` | `dreamvm-nif` |
@@ -179,7 +185,7 @@ The named modules below remain the complete facade.
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `Request` | `dreamvm-nif` |
 
-### `dreamvm::bif` (tier `experimental`, 11 items)
+### `dreamvm::bif` (tier `experimental`, 10 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -189,13 +195,12 @@ The named modules below remain the complete facade.
 | `BifErr` | `dreamvm-core-bif` |
 | `BifRet` | `dreamvm-core-bif` |
 | `BifVal` | `dreamvm-core-bif` |
-| `CoreBifEnv` | `dreamvm-core-bif` |
 | `TypedBifRaiseError` | `dreamvm-nif` |
 | `bif` | `dreamvm-bif-macro` |
 | `bif_module` | `dreamvm-bif-macro` |
 | `register_nif_interception` | `dreamvm-core-code` |
 
-### `dreamvm::embed` (tier `experimental`, 34 items)
+### `dreamvm::embed` (tier `experimental`, 37 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -218,6 +223,7 @@ The named modules below remain the complete facade.
 | `EmbeddedFileType` | `dreamvm-host-runtime` |
 | `LimitError` | `dreamvm-host-runtime` |
 | `MAX_SCHEDULERS` | `dreamvm-host-runtime` |
+| `PrevalidatedBootImage` | `dreamvm-host-runtime` |
 | `ProcessLimit` | `dreamvm-host-runtime` |
 | `RuntimeArchiveError` | `dreamvm-host-runtime` |
 | `RuntimeBundle` | `dreamvm-host-runtime` |
@@ -231,40 +237,21 @@ The named modules below remain the complete facade.
 | `SliceBudgetHandle` | `dreamvm-host-runtime` |
 | `SlicePolicy` | `dreamvm-host-runtime` |
 | `SlicePolicyError` | `dreamvm-host-runtime` |
-| `Vm` | `dreamvm-host-runtime` |
-| `VmConfig` | `dreamvm-host-runtime` |
-
-### `dreamvm::embed::core` (tier `experimental`, 13 items)
-
-| Item | Owning subsystem |
-| --- | --- |
-| `CoreBootError` | `dreamvm-host-runtime` |
-| `CoreSimVm` | `dreamvm-host-runtime` |
-| `CoreSliceBudgetHandle` | `dreamvm-host-runtime` |
-| `CoreSlicePolicy` | `dreamvm-host-runtime` |
-| `CoreSlicePolicyError` | `dreamvm-host-runtime` |
-| `CoreVm` | `dreamvm-host-runtime` |
-| `CoreVmBuilder` | `dreamvm-host-runtime` |
-| `CoreVmConfig` | `dreamvm-host-runtime` |
-| `DEFAULT_SLICE_REDUCTIONS` | `dreamvm-host-runtime` |
-| `PrevalidatedBootImage` | `dreamvm-host-runtime` |
 | `SnapshotCaptureError` | `dreamvm-host-runtime` |
 | `SnapshotDecodeError` | `dreamvm-host-runtime` |
-| `SnapshotVm` | `dreamvm-host-runtime` |
+| `Vm` | `dreamvm-host-runtime` |
+| `VmConfig` | `dreamvm-host-runtime` |
 
 ### `dreamvm::sandbox` (tier `experimental`, 0 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 
-### `dreamvm::distribution` (tier `experimental`, 18 items)
+### `dreamvm::distribution` (tier `experimental`, 16 items)
 
 | Item | Owning subsystem |
 | --- | --- |
-| `CoreNodeError` | `dreamvm-cluster` |
-| `CoreQuicConfig` | `dreamvm-cluster` |
-| `CoreTlsConfig` | `dreamvm-cluster` |
-| `CoreTlsVerifyMode` | `dreamvm-cluster` |
+| `DistNodeError` | `dreamvm-cluster` |
 | `EpmdOwnership` | `dreamvm-cluster` |
 | `EpmdStartError` | `dreamvm-cluster` |
 | `EpmdStrategy` | `dreamvm-cluster` |
@@ -275,12 +262,13 @@ The named modules below remain the complete facade.
 | `NodeTlsConfig` | `dreamvm-cluster` |
 | `QuicDistStats` | `dreamvm-cluster` |
 | `QuicTransportTuning` | `dreamvm-cluster` |
+| `TlsVerifyMode` | `dreamvm-cluster` |
 | `VmCluster` | `dreamvm-host-runtime` |
 | `VmClusterConfig` | `dreamvm-host-runtime` |
 | `VmClusterError` | `dreamvm-host-runtime` |
 | `VmNodeExt` | `dreamvm-host-runtime` |
 
-### `dreamvm::process` (tier `experimental`, 105 items)
+### `dreamvm::process` (tier `experimental`, 100 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -304,11 +292,6 @@ The named modules below remain the complete facade.
 | `ChildType` | `dreamvm-host-runtime` |
 | `CompileError` | `dreamvm-host-runtime` |
 | `CompileStage` | `dreamvm-host-runtime` |
-| `CoreDest` | `dreamvm-host-runtime` |
-| `CoreFiberCoroutine` | `dreamvm-host-runtime` |
-| `CoreFiberCtx` | `dreamvm-host-runtime` |
-| `CoreFiberStep` | `dreamvm-host-runtime` |
-| `CoreNode` | `dreamvm-host-runtime` |
 | `DEFAULT_STACK_BYTES` | `dreamvm-host-runtime` |
 | `DeferredCallReply` | `dreamvm-host-runtime` |
 | `DispatchTypedCalls` | `dreamvm-host-runtime` |
@@ -318,7 +301,6 @@ The named modules below remain the complete facade.
 | `FiberApplyError` | `dreamvm-host-runtime` |
 | `FiberCallError` | `dreamvm-host-runtime` |
 | `FiberDest` | `dreamvm-host-runtime` |
-| `FiberExit` | `dreamvm-host-runtime` |
 | `FiberSendError` | `dreamvm-host-runtime` |
 | `Fun` | `dreamvm-host-runtime` |
 | `FunArgs` | `dreamvm-host-runtime` |
@@ -342,7 +324,9 @@ The named modules below remain the complete facade.
 | `Pid` | `erly-symbols` |
 | `PidScopeError` | `dreamvm-host-runtime` |
 | `Port` | `erly-symbols` |
+| `ProcessDest` | `dreamvm-host-runtime` |
 | `ProcessEffectError` | `dreamvm-host-runtime` |
+| `ProcessExit` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |
 | `ProcessMonitor` | `dreamvm-host-runtime` |
@@ -361,7 +345,6 @@ The named modules below remain the complete facade.
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceInitContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
-| `ServiceStart` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
 | `SignalStream` | `dreamvm-host-runtime` |
 | `SignalTrap` | `dreamvm-host-runtime` |
@@ -409,29 +392,6 @@ The named modules below remain the complete facade.
 | `SystemMessage` | `dreamvm-host-runtime` |
 | `TermConversionError` | `dreamvm-host-runtime` |
 | `Timeout` | `dreamvm-host-runtime` |
-
-### `dreamvm::process::core` (tier `experimental`, 18 items)
-
-| Item | Owning subsystem |
-| --- | --- |
-| `CoreAsyncCtx` | `dreamvm-host-runtime` |
-| `CoreBirthMonitorReceipt` | `dreamvm-host-runtime` |
-| `CoreBoundaryOutcome` | `dreamvm-host-runtime` |
-| `CoreCallFuture` | `dreamvm-host-runtime` |
-| `CoreCallReply` | `dreamvm-host-runtime` |
-| `CoreCastAction` | `dreamvm-host-runtime` |
-| `CoreDeferredReply` | `dreamvm-host-runtime` |
-| `CoreProcessHandle` | `dreamvm-host-runtime` |
-| `CoreProcessSpec` | `dreamvm-host-runtime` |
-| `CoreRecvTimeoutError` | `dreamvm-host-runtime` |
-| `CoreRegisterError` | `dreamvm-host-runtime` |
-| `CoreScopeError` | `dreamvm-host-runtime` |
-| `CoreServiceCtx` | `dreamvm-host-runtime` |
-| `CoreServiceInitCtx` | `dreamvm-host-runtime` |
-| `CoreSpawnError` | `dreamvm-host-runtime` |
-| `CoreThreadCtx` | `dreamvm-host-runtime` |
-| `CoreTypedService` | `dreamvm-host-runtime` |
-| `GenCallFrom` | `dreamvm-host-runtime` |
 
 ### `dreamvm::imports` (tier `experimental`, 7 items)
 

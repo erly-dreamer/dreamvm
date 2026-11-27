@@ -81,6 +81,9 @@ pub mod scheduler_topology;
 pub mod script_sandbox;
 #[cfg(feature = "runtime-base")]
 pub mod sdk;
+#[cfg(feature = "runtime-base")]
+#[doc(hidden)]
+pub use sdk::internal_seams;
 #[cfg(feature = "beam-core")]
 pub mod snapshot;
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
@@ -118,13 +121,19 @@ pub use config_pins::{
 pub use core_host::*;
 #[cfg(feature = "beam-core")]
 pub use core_vm::{
-    CoreExecOutcome, CoreJitBackend, CoreVm as SnapshotVm, CoreVmError,
-    boot_support_modules_fingerprint, retain_core_bif_registrations,
+    BoundedRunError, CoreJitBackend, ExecOutcome, IsolateBootError, VmIsolate, VmIsolateBuilder,
+    VmIsolateConfig, VmIsolateShutdownOutcome, boot_support_modules_fingerprint,
+    retain_core_bif_registrations,
 };
 #[cfg(feature = "beam-core")]
 pub use dreamvm_core_code::{
     ApplicationBundle, ApplicationBundleError, CodePath, EmbeddedApplication, EmbeddedArchive,
     EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+};
+#[doc(hidden)]
+#[cfg(feature = "beam-core")]
+pub use dreamvm_core_exec::sim_cluster_multi::{
+    MultiNodeRunSummary, MultiNodeSimCluster, SimNetFabric,
 };
 #[cfg(feature = "aot")]
 use dreamvm_core_jit as _;
@@ -169,18 +178,18 @@ pub use sdk::{
     BeamEnvironment, BeamEnvironmentError, BirthMonitorReceipt, BoundedEvalError, CallCons,
     CallError, Child, ChildType, DEFAULT_STACK_BYTES, DeferredCallReply, Delivery, Dest,
     DispatchTypedCalls, DownObject, EntryBudget, EvalError, FiberApplyError, FiberCallError,
-    FiberExit, FiberSendError, HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit,
-    IntoStopReason, IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome,
-    NoMessage, Node, NodeDest, NodeDestError, NodeDownReason, NodeInfo, NodeType, OsSignal,
-    PidScopeError, ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit, ProcessMonitor,
-    ProcessScopeError, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
+    FiberSendError, HandleCall, HibernateAfter, IntoNodeDest, IntoServiceInit, IntoStopReason,
+    IntrospectionError, LimitError, MemoryStats, Modules, MultiCallOutcome, NoMessage, Node,
+    NodeDest, NodeDestError, NodeDownReason, NodeInfo, NodeType, OsSignal, PidScopeError,
+    ProcessDest, ProcessEffectError, ProcessExit, ProcessHandle, ProcessHome, ProcessLimit,
+    ProcessMonitor, ProcessScopeError, ProcessSpec, ProcessSummary, RESOLVE_TIMEOUT, RecvTimeout,
     ReferenceMintError, RegisteredNameOwner, ReplyTo, ResolveError, RestartType, SendError,
-    SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, ServiceStart,
-    Shutdown, ShutdownError, ShutdownOutcome, SignalTrap, SliceBudgetHandle, SlicePolicy,
-    SlicePolicyError, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
-    SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle, SupervisorOperationError,
-    SupervisorSpec, SupervisorStrategy, ThreadCtx, TrapSignalError, TryRecvError, TypedAction,
-    TypedCallReply, TypedGenServer, TypedHibernate, TypedImport, Vm, VmConfig, WaitError, atom,
+    SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, Shutdown,
+    ShutdownError, ShutdownOutcome, SignalTrap, SliceBudgetHandle, SlicePolicy, SlicePolicyError,
+    SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+    SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+    SupervisorStrategy, ThreadCtx, TrapSignalError, TryRecvError, TypedAction, TypedCallReply,
+    TypedGenServer, TypedHibernate, TypedImport, Vm, VmConfig, WaitError, atom,
     classify_delivery_slab, home,
 };
 #[cfg(feature = "beam-core")]

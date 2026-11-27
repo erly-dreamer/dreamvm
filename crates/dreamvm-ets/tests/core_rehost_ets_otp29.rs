@@ -1,4 +1,4 @@
-//! Integration and OTP 29 differential tests for re-hosted `dreamvm-ets::core_rehost`.
+//! Integration and OTP 29 differential tests for `dreamvm-ets::registry`.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +17,7 @@ use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_FLOAT,
     HDR_LOCAL_REF, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_ets::core_rehost::{
+use dreamvm_ets::registry::{
     AccessMode, CORE_ETS_BIF_TABLE, CORE_ETS_COMPAT_BIF_TABLE, CoreEtsBifEnv, CoreEtsBifFn,
     CoreEtsOwnerTransfer, CoreEtsRegistry, TableType, bind_core_ets_registry,
     with_active_core_ets_registry,
@@ -1007,7 +1007,7 @@ fn concurrent_write_concurrency_stress() {
     let mut owner_region = RegionOwner::with_capacity(4096, 1024);
     let tab = owner_region
         .with_bif_ctx(|ctx| {
-            let opts = dreamvm_ets::core_rehost::CoreEtsCreateOptions {
+            let opts = dreamvm_ets::registry::CoreEtsCreateOptions {
                 access: AccessMode::Public,
                 table_type: TableType::Set,
                 write_concurrency: dreamvm_ets::WriteConcurrency::On,
@@ -2050,7 +2050,7 @@ fn lazy_tls_cache_resolves_worker_threads_switches_vms_and_drops_cleanly() {
         let stub_a = CoreHeapStubRegistry::new();
         let stub_b = CoreHeapStubRegistry::new();
         let reg_a = Arc::new(CoreEtsRegistry::with_atoms(Arc::clone(&atoms)));
-        reg_a.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
+        reg_a.set_host_hooks(dreamvm_ets::registry::CoreEtsHostHooks {
             is_alive: Some(Arc::new(|_| true)),
             on_transfer: Some(Arc::new(move |tr| {
                 transfers_sink.lock().unwrap().push(tr.recipient);
@@ -3272,7 +3272,7 @@ fn create_table_quota_audit_runs_outside_lock_and_estimates_lock_stripes() {
 fn restore_boot_snapshot_validates_inventory_limit_and_rolls_back_quota() {
     use dreamvm_core_heap::ets::ETS_TID_REF_FLAG;
     use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
-    use dreamvm_ets::core_rehost::EtsTableSnapshot;
+    use dreamvm_ets::registry::EtsTableSnapshot;
 
     let _mem_guard = TEST_MEM_RWLOCK.read().unwrap();
     let atoms = Arc::new(AtomTable::with_bootstrap());

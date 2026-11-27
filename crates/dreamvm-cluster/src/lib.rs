@@ -14,7 +14,7 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use dreamvm_cluster::{CoreDreamNode, CoreNodeError};
+//! use dreamvm_cluster::{CoreDreamNode, DistNodeError};
 //! use dreamvm_core_actor::PidSlotDirectory;
 //! use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 //! use erly_symbols::NodeName;
@@ -31,7 +31,7 @@
 //! let node = CoreDreamNode::start(name, "secret", atoms, nodes, dir)?;
 //! assert_eq!(node.local_name().as_str(), "example@127.0.0.1");
 //! assert_eq!(node.connection_count(), 0);
-//! # Ok::<(), CoreNodeError>(())
+//! # Ok::<(), DistNodeError>(())
 //! ```
 //!
 //! # Main entry points

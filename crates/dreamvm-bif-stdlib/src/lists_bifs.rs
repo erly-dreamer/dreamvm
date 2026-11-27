@@ -1,4 +1,4 @@
-//! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `lists:keymember/3`,
+//! Direct zero-alloc `CoreBifRegistration` entries for `lists:keymember/3`,
 //! `lists:keysearch/3`, `lists:subtract/2`, `lists:reverse/1`, and `lists:seq/2,3`.
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, lists_key_search};

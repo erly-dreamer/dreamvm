@@ -20,7 +20,7 @@ fn spawned_processes_release_their_atomics_and_counters() {
     ))
     .expect("cold_handle_churn.beam must load");
     let live = LiveVm::start(vm).expect("start the churn VM");
-    let table = live.node().core().resource_table();
+    let table = dreamvm_host_runtime::internal_seams::node_core(live.node()).resource_table();
     let _ = live.drain_resource_finalizers();
     let start = table.live_count();
 

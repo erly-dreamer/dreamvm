@@ -1503,7 +1503,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         Req::from_grain_reply(target_reply)
     }
 
-    /// Invoke a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVm.Grain`) grain
+    /// Invoke a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVM.Grain`) grain
     /// while propagating this turn's causal [`ChainId`], [`ReentrancyPolicy::CallChain`]
     /// suspension, and deterministic `EffectCompletion` journal replay.
     ///
@@ -5050,7 +5050,7 @@ static STANDALONE_GRAIN_HOSTS: LazyLock<RwLock<HashMap<usize, StandaloneHostEntr
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Per-VM Virtual Actor runtime coordinator shared across all [`crate::Node`] handles and
-/// standalone [`crate::core_vm::CoreVm`] instances.
+/// standalone [`crate::VmIsolate`] instances.
 pub struct GrainHost {
     core: Option<Weak<CoreNodeInner>>,
     #[cfg(feature = "tokio")]
@@ -5457,7 +5457,7 @@ impl GrainHost {
     }
 
     /// Look up or initialize the singleton [`GrainHost`] attached to `atoms` (supporting
-    /// standalone Tokio-free [`crate::core_vm::CoreVm`] instances as well as full `Vm`s).
+    /// standalone Tokio-free [`crate::VmIsolate`] instances as well as full `Vm`s).
     #[must_use]
     pub fn get_or_init_for_atoms(atoms: &Arc<AtomTable>) -> Arc<Self> {
         #[cfg(feature = "beam-core")]
@@ -5503,7 +5503,7 @@ impl GrainHost {
     }
 
     /// Resolve the [`GrainHost`] associated with `atoms`, lazily initializing one when `atoms`
-    /// belongs to a registered [`crate::core_vm::CoreVm`].
+    /// belongs to a registered [`crate::VmIsolate`].
     #[must_use]
     pub fn for_atoms(atoms: &AtomTable) -> Option<Arc<Self>> {
         #[cfg(feature = "beam-core")]
@@ -6814,7 +6814,7 @@ impl GrainHost {
     }
 
     /// Invoke any registered local or remote grain (`GrainSpec`, `SyncGrainSpec`, Erlang
-    /// `dreamvm_grain`, or Elixir `DreamVm.Grain`) by `(grain_type, id)` (`feature = "tokio"`).
+    /// `dreamvm_grain`, or Elixir `DreamVM.Grain`) by `(grain_type, id)` (`feature = "tokio"`).
     ///
     /// # Errors
     ///

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Next-Gen `dreamvm-core-bif` host for OTP `prim_file`, `erl_prim_loader`, and `file`
+//! `dreamvm-core-bif` host for OTP `prim_file`, `erl_prim_loader`, and `file`
 //! (`#![forbid(unsafe_code)]`).
 //!
 //! Bridges `crate::fs::fs_ops`, `std::fs`, and `rustix::fs` directly onto
@@ -79,7 +79,7 @@ pub enum CoreDirtyIoOp {
 }
 
 /// Compact descriptor stashed in TLS when a caller enables dirty-I/O offload for heavy transfers
-/// and a Next-Gen BIF returns `0x67D` (`BifRet::is_cold_outcome()`).
+/// and a BIF returns `0x67D` (`BifRet::is_cold_outcome()`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreDirtyIoDescriptor {
     /// Operation kind.
@@ -1022,7 +1022,7 @@ impl VfsState {
     }
 }
 
-/// Next-Gen file handle registry backed by [`SharedColdResourceTable`].
+/// File handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreFileRegistry {
     table: SharedColdResourceTable,
     open_count: Arc<AtomicU64>,
@@ -5449,7 +5449,7 @@ pub fn cbif_file_native_name_encoding_0<'ctx, 'call, 'vm>(
 
 macro_rules! declare_core_file_bifs {
     ($(($mod:expr, $name:expr, $arity:expr, $cost:expr, $pub:expr, $func:ident)),* $(,)?) => {
-        /// Static zero-`dyn` table of Next-Gen `prim_file`, `erl_prim_loader`, and `file` BIF entrypoints.
+        /// Static zero-`dyn` table of `prim_file`, `erl_prim_loader`, and `file` BIF entrypoints.
         pub static CORE_FILE_BIF_TABLE: &[CoreBifEntry] = &[
             $(
                 CoreBifEntry {

@@ -1,7 +1,7 @@
 //! Format command results through the VM's real OTP pretty printer.
 
 use dreamvm_core_code::{CodePath, CodePathSources, EmbeddedArchive};
-use dreamvm_host_runtime::core_vm::{CoreExecOutcome, Vm};
+use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use erly_etf::Term;
 
 /// Run `io_lib:format("~p~n", [Result])` after the user entry returns, taking a
@@ -11,7 +11,7 @@ use erly_etf::Term;
 /// nested or wide tuples, floats, binaries, maps, pids, refs, funs) delegates
 /// directly to `io_lib:format("~p~n", [Result])`.
 pub(crate) fn pretty_format_result(
-    vm: &mut Vm,
+    vm: &mut VmIsolate,
     result: &Term,
     embedded_otp: Option<&EmbeddedArchive>,
 ) -> Option<String> {
@@ -24,7 +24,7 @@ pub(crate) fn pretty_format_result(
 }
 
 fn pretty_format_result_via_io_lib(
-    vm: &mut Vm,
+    vm: &mut VmIsolate,
     result: &Term,
     embedded_otp: Option<&EmbeddedArchive>,
 ) -> Option<String> {
@@ -47,8 +47,7 @@ fn pretty_format_result_via_io_lib(
             tail: Box::new(Term::Nil),
         },
     ];
-    let CoreExecOutcome::Value(rendered) = vm.run_scheduled_etf("io_lib", "format", &args).ok()?
-    else {
+    let ExecOutcome::Value(rendered) = vm.run_scheduled_etf("io_lib", "format", &args).ok()? else {
         return None;
     };
     flatten_chardata(&rendered)
@@ -252,7 +251,7 @@ mod tests {
         );
 
         if let Some(archive) = crate::embedded_otp::embedded_otp() {
-            let mut vm = Vm::new();
+            let mut vm = VmIsolate::new();
             for term in &accepted {
                 let fast = try_format_trivial_otp_pretty(term)
                     .unwrap_or_else(|| panic!("expected fast path for {term:?}"));

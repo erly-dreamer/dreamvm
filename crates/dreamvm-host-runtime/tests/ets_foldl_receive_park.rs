@@ -6,7 +6,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::{CodePath, Vm};
+use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
@@ -14,7 +14,7 @@ mod selected_value;
 #[test]
 fn ets_foldl_zero_timeout_callback_returns_each_value() {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     vm.configure_code_path(CodePath::from_dirs(
         otp.ebin_dirs().expect("OTP ebin directories"),
     ));

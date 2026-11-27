@@ -1,7 +1,7 @@
 error: unused `ServiceSpec` that must be used
-  --> tests/ui/supervisor_spec/builder_must_use.rs:27:5
+  --> tests/ui/supervisor_spec/builder_must_use.rs:23:5
    |
-27 |     service_spec();
+23 |     service_spec();
    |     ^^^^^^^^^^^^^^
    |
    = note: a service specification does nothing until it is spawned or added to a supervisor
@@ -12,53 +12,41 @@ note: the lint level is defined here
    |         ^^^^^^^^^^^^^^^
 help: use `let _ = ...` to ignore the resulting value
    |
-27 |     let _ = service_spec();
-   |     +++++++
-
-error: unused `ServiceStart` that must be used
-  --> tests/ui/supervisor_spec/builder_must_use.rs:28:5
-   |
-28 |     service_start();
-   |     ^^^^^^^^^^^^^^^
-   |
-   = note: a service start description does nothing until it is spawned
-help: use `let _ = ...` to ignore the resulting value
-   |
-28 |     let _ = service_start();
+23 |     let _ = service_spec();
    |     +++++++
 
 error: unused `ProcessSpec` that must be used
-  --> tests/ui/supervisor_spec/builder_must_use.rs:29:5
+  --> tests/ui/supervisor_spec/builder_must_use.rs:24:5
    |
-29 |     process_spec();
+24 |     process_spec();
    |     ^^^^^^^^^^^^^^
    |
    = note: a process specification does nothing until it is spawned or added to a supervisor
 help: use `let _ = ...` to ignore the resulting value
    |
-29 |     let _ = process_spec();
+24 |     let _ = process_spec();
    |     +++++++
 
 error: unused `dreamvm_host_runtime::Child` that must be used
-  --> tests/ui/supervisor_spec/builder_must_use.rs:30:5
+  --> tests/ui/supervisor_spec/builder_must_use.rs:25:5
    |
-30 |     child();
+25 |     child();
    |     ^^^^^^^
    |
    = note: a child specification does nothing until it is added to or started by a supervisor
 help: use `let _ = ...` to ignore the resulting value
    |
-30 |     let _ = child();
+25 |     let _ = child();
    |     +++++++
 
 error: unused `SupervisorSpec` that must be used
-  --> tests/ui/supervisor_spec/builder_must_use.rs:31:5
+  --> tests/ui/supervisor_spec/builder_must_use.rs:26:5
    |
-31 |     supervisor_spec();
+26 |     supervisor_spec();
    |     ^^^^^^^^^^^^^^^^^
    |
    = note: a supervisor specification does nothing until it is spawned or nested
 help: use `let _ = ...` to ignore the resulting value
    |
-31 |     let _ = supervisor_spec();
+26 |     let _ = supervisor_spec();
    |     +++++++

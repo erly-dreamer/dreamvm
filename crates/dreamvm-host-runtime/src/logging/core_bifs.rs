@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Micro-Core `CoreBifRegistration` entries for OTP logger forwarding and `error_logger:warning_map/0`.
+//! `CoreBifRegistration` entries for OTP logger forwarding and `error_logger:warning_map/0`.
 
 use dreamvm_bif_macro::bif;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};

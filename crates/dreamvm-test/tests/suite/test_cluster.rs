@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use dreamvm_test::{CoreNodesKind, TestCluster, TestClusterError};
+use dreamvm_test::{NodeVisibility, TestCluster, TestClusterError};
 
 const CONVERGE_DEADLINE: Duration = Duration::from_secs(10);
 const CONVERGE_POLL: Duration = Duration::from_millis(50);
@@ -28,7 +28,7 @@ async fn connected(cluster: &TestCluster, node: &str) -> Vec<String> {
     let mut peers: Vec<String> = cluster
         .on(node, |member| async move {
             member
-                .nodes(CoreNodesKind::Visible)
+                .nodes(NodeVisibility::Visible)
                 .into_iter()
                 .map(|peer| peer.as_str().to_owned())
                 .collect()

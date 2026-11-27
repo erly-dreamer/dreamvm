@@ -4,7 +4,7 @@
 //! (`[rust] companion_modules` in `dream.toml`).
 //!
 //! Wraps [`erly_beam::stub_synth`] and validates every synthesized `.beam`
-//! container through [`crate::core_build::validate_core_beam_bytes`] so Mix,
+//! container through [`crate::archive::validate_beam_bytes`] so Mix,
 //! Gleam, rebar3, `code:which/1`, and `erlang:function_exported/3` discover
 //! linked Rust modules like ordinary `.beam` files.
 
@@ -17,8 +17,8 @@ use erly_release::app_resource::{
 };
 use erly_symbols::Atom;
 
-use crate::core_build::{
-    CorePackError, PackApplicationError, pack_application, validate_core_beam_bytes,
+use crate::archive::{
+    ArchiveValidationError, PackApplicationError, pack_application, validate_beam_bytes,
 };
 
 pub use erly_beam::stub_synth::{is_spec_verified, stamp_spec_verified};
@@ -63,7 +63,7 @@ pub enum CompanionBuildError {
     Synth(#[from] CompanionSynthError),
     /// Synthesized `.beam` failed `dreamvm-core-code` validation.
     #[error("synthesized companion .beam failed validation: {0}")]
-    Validation(#[from] CorePackError),
+    Validation(#[from] ArchiveValidationError),
     /// Updating the application's `.app` manifest failed.
     #[error("failed to update .app manifest: {0}")]
     AppResource(#[from] AppResourceError),
@@ -115,7 +115,7 @@ pub fn synthesize_companion_beam(
         extra_attributes,
     };
     let bytes = erly_beam::stub_synth::synthesize_companion_stub(&spec)?;
-    let _ = validate_core_beam_bytes(&bytes)?;
+    let _ = validate_beam_bytes(&bytes)?;
     Ok(bytes)
 }
 

@@ -1124,7 +1124,7 @@ fn a_child_that_exits_at_once_still_signals_its_link_parent() {
         let _ = node.spawn_process_blocking(
             ProcessSpec::thread(move |ctx| {
                 let _ = pid_tx.send(ctx.self_pid());
-                Err(dreamvm_host_runtime::FiberExit::stop("early"))
+                Err(dreamvm_host_runtime::ProcessExit::stop("early"))
             })
             .link_to_parent(parent.clone()),
         );

@@ -12,7 +12,7 @@ use std::time::Duration;
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, NodeName, Pid};
 
-use crate::core_host::CoreDest;
+use crate::core_host::ProcessDest;
 use crate::errors::{CallError, NodeDestError, ResolveError, SendError};
 use crate::sdk::{Node, ProcessHandle, SupervisorHandle};
 
@@ -111,21 +111,21 @@ impl NodeDest {
 
     /// Resolves non-registry destinations (`Process`, `LocalName`, `NameOnNode`)
     /// synchronously without evaluating BEAM code; returns `None` for `global` / `via`.
-    pub(crate) fn resolve_direct(&self, node: &Node) -> Option<Result<CoreDest, DestError>> {
+    pub(crate) fn resolve_direct(&self, node: &Node) -> Option<Result<ProcessDest, DestError>> {
         match &self.0 {
             Repr::Process(handle) => {
                 if std::sync::Arc::ptr_eq(&handle.node.core.inner, &node.core.inner) {
-                    Some(Ok(CoreDest::RawPid(handle.core.raw_pid())))
+                    Some(Ok(ProcessDest::raw_pid(handle.core.raw_pid())))
                 } else {
                     Some(Err(DestError::Destination(
                         NodeDestError::ForeignProcessHandle { pid: handle.pid() },
                     )))
                 }
             }
-            Repr::LocalName(name) => Some(Ok(CoreDest::Named(name.as_str().to_owned()))),
+            Repr::LocalName(name) => Some(Ok(ProcessDest::named(name.as_str().to_owned()))),
             Repr::NameOnNode(name, on) => {
                 if on.as_atom() == &node.core.inner.node_atom {
-                    Some(Ok(CoreDest::Named(name.as_str().to_owned())))
+                    Some(Ok(ProcessDest::named(name.as_str().to_owned())))
                 } else {
                     Some(Err(DestError::Destination(
                         NodeDestError::RemoteUnsupported {
@@ -141,7 +141,7 @@ impl NodeDest {
 
     /// Resolves this destination for `node`, evaluating `whereis_name/1` for
     /// `global` and `via` within `timeout`.
-    pub(crate) fn resolve(&self, node: &Node, timeout: Duration) -> Result<CoreDest, DestError> {
+    pub(crate) fn resolve(&self, node: &Node, timeout: Duration) -> Result<ProcessDest, DestError> {
         if let Some(direct) = self.resolve_direct(node) {
             return direct;
         }
@@ -158,7 +158,7 @@ impl NodeDest {
         &self,
         node: &Node,
         timeout: Duration,
-    ) -> Result<CoreDest, DestError> {
+    ) -> Result<ProcessDest, DestError> {
         if let Some(direct) = self.resolve_direct(node) {
             return direct;
         }
@@ -176,7 +176,7 @@ fn whereis(
     module: &Atom,
     name: &OwnedTerm,
     timeout: Duration,
-) -> Result<CoreDest, DestError> {
+) -> Result<ProcessDest, DestError> {
     let returned: OwnedTerm = node
         .eval_blocking(
             module.as_str(),
@@ -191,7 +191,7 @@ fn whereis(
             })
         })?;
     match returned.decode::<Pid>() {
-        Ok(pid) => Ok(CoreDest::Pid(pid)),
+        Ok(pid) => Ok(ProcessDest::pid(pid)),
         Err(_) => Err(DestError::Resolve(ResolveError::NotPid {
             module: module.clone(),
             returned,
@@ -204,7 +204,7 @@ async fn whereis_async(
     module: &Atom,
     name: &OwnedTerm,
     timeout: Duration,
-) -> Result<CoreDest, DestError> {
+) -> Result<ProcessDest, DestError> {
     let returned: OwnedTerm = node
         .eval(module.as_str(), "whereis_name", vec![name.clone()], timeout)
         .await
@@ -215,7 +215,7 @@ async fn whereis_async(
             })
         })?;
     match returned.decode::<Pid>() {
-        Ok(pid) => Ok(CoreDest::Pid(pid)),
+        Ok(pid) => Ok(ProcessDest::pid(pid)),
         Err(_) => Err(DestError::Resolve(ResolveError::NotPid {
             module: module.clone(),
             returned,

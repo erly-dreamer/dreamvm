@@ -1,4 +1,4 @@
-//! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `maps:update/3`,
+//! Direct zero-alloc `CoreBifRegistration` entries for `maps:update/3`,
 //! `maps:take/2`, and `maps:from_keys/2`.
 
 use crate::yielding_maps;

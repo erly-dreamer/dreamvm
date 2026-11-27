@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, Delivery, DownObject, FiberExit, Node, ProcessHandle, ProcessSpec,
+    AutoShutdown, Child, Delivery, DownObject, Node, ProcessExit, ProcessHandle, ProcessSpec,
     RestartType, Shutdown, ShutdownOutcome, SupervisorChild, SupervisorChildStatus, SupervisorSpec,
     Vm, VmConfig, atom,
 };
@@ -108,7 +108,7 @@ fn failed_restarts_exhaust_the_intensity_and_stop_the_tree() {
         let first = factory_attempts.fetch_add(1, Ordering::SeqCst) == 0;
         ProcessSpec::async_task(move |mut ctx| async move {
             if !first {
-                return Err(FiberExit::stop("refuses_to_restart"));
+                return Err(ProcessExit::stop("refuses_to_restart"));
             }
             ctx.ready();
             while ctx.recv::<OwnedTerm>().await.is_some() {}
@@ -155,7 +155,7 @@ fn logging(id: &'static str, log: &Arc<Mutex<Vec<&'static str>>>) -> Child {
             while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
                 if let Delivery::Exit { .. } = delivery {
                     log.lock().expect("log").push(id);
-                    return Err(FiberExit::stop("shutdown"));
+                    return Err(ProcessExit::stop("shutdown"));
                 }
             }
             Ok(())

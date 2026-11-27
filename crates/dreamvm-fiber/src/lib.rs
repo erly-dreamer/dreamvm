@@ -26,8 +26,8 @@ pub mod handle;
 
 pub use channel::{FiberDesire, FiberResume, MAX_TEARDOWN_VERBS};
 pub use coroutine::{
-    DEFAULT_STACK_BYTES, FiberBuild, FiberExit, FiberHostContext, FiberSignalTrapper,
-    FiberStepOutcome, FiberTerminal, FiberTimerProvider, IntoFiberExitReason, PinnedCoroutine,
+    DEFAULT_STACK_BYTES, FiberBuild, FiberHostContext, FiberSignalTrapper, FiberStepOutcome,
+    FiberTerminal, FiberTimerProvider, IntoProcessExitReason, PinnedCoroutine, ProcessExit,
 };
 pub use effects::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 pub use handle::{

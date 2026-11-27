@@ -1,5 +1,5 @@
 //! Integration, fail-closed invariant, and `< 200 µs` cold-boot tests for `Batch SNAP-1`
-//! (`PrevalidatedBootImage`, `OldSpace::StaticBorrowed`, `.rodata` codegen, and `CoreVm::from_snapshot`).
+//! (`PrevalidatedBootImage`, `OldSpace::StaticBorrowed`, `.rodata` codegen, and `VmIsolate::from_snapshot`).
 
 #![cfg(feature = "beam")]
 #![forbid(unsafe_code)]
@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use dreamvm_core_code::Insn;
 use dreamvm_core_word::{HeaderSubtag, HeaderWord, RawWord};
 use dreamvm_host_runtime::core_vm::{
-    AlignedBytes, AlignedInsns, AlignedWords, CodePath, CoreExecOutcome, CoreJitBackend, CoreVm,
+    AlignedBytes, AlignedInsns, AlignedWords, CodePath, CoreJitBackend, ExecOutcome,
     PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, StaticActorOldSpec,
-    StaticBootImageSpec, StaticModuleSpec,
+    StaticBootImageSpec, StaticModuleSpec, VmIsolate,
 };
 use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
 use erly_etf::Term;
@@ -456,10 +456,10 @@ fn build_rodata_snapshot_fixture() -> &'static PrevalidatedBootImage {
 
     let otp = OtpInstallation::discover().expect("pinned OTP");
     let otp_cp = CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebins"));
-    let mut boot_vm = CoreVm::with_config(dreamvm_host_runtime::core_vm::CoreVmConfig {
+    let mut boot_vm = VmIsolate::with_config(dreamvm_host_runtime::core_vm::VmIsolateConfig {
         schedulers: 1,
         multi_threaded: false,
-        ..dreamvm_host_runtime::core_vm::CoreVmConfig::default()
+        ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
     });
     boot_vm.configure_code_path(otp_cp.clone());
     boot_vm.ensure_kernel_io().expect("ensure_kernel_io");
@@ -480,7 +480,7 @@ fn build_rodata_snapshot_fixture() -> &'static PrevalidatedBootImage {
         .expect("run setup/0");
     assert_eq!(
         setup_out,
-        CoreExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("ok")))
+        ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("ok")))
     );
 
     let captured = boot_vm
@@ -535,9 +535,9 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
             let image = build_rodata_snapshot_fixture();
             assert!(image.min_next_ref_id() >= 50);
 
-            let mut vm1 = CoreVm::from_snapshot(image).expect("restore vm1");
-            let mut vm2 = CoreVm::from_snapshot(image).expect("restore vm2");
-            let mut vm_jit = CoreVm::from_snapshot(image).expect("restore vm_jit");
+            let mut vm1 = VmIsolate::from_snapshot(image).expect("restore vm1");
+            let mut vm2 = VmIsolate::from_snapshot(image).expect("restore vm2");
+            let mut vm_jit = VmIsolate::from_snapshot(image).expect("restore vm_jit");
             vm_jit.set_jit_backend(Some(Box::new(TestJitBackend::new())));
 
             // 1. Verify resident `snap_server` starts on `OldSpace::StaticBorrowed` (`is_read_only() == true`).
@@ -566,7 +566,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                     .expect("verify_after_restore");
                 assert_eq!(
                     out,
-                    CoreExecOutcome::Value(Term::Tuple(vec![
+                    ExecOutcome::Value(Term::Tuple(vec![
                         Term::Binary(b"DREAM".to_vec()),
                         Term::Binary(b"SNAP".to_vec()),
                         etf_int(119),
@@ -600,14 +600,14 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 .expect("mutate vm1");
             assert_eq!(
                 m_out,
-                CoreExecOutcome::Value(Term::Tuple(vec![etf_int(541), etf_int(9999),]))
+                ExecOutcome::Value(Term::Tuple(vec![etf_int(541), etf_int(9999),]))
             );
             let r_out = vm2
                 .run_scheduled_etf("snap_resident_probe", "read_isolated_state", &[])
                 .expect("read vm2");
             assert_eq!(
                 r_out,
-                CoreExecOutcome::Value(Term::Tuple(vec![
+                ExecOutcome::Value(Term::Tuple(vec![
                     etf_int(41),
                     etf_int(-777),
                     etf_int(12345),
@@ -623,7 +623,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                     &[etf_int(2_500)],
                 )
                 .expect("JIT parse_old_binary_loop");
-            assert_eq!(jit_loop, CoreExecOutcome::Value(etf_int(2_500 * 115)));
+            assert_eq!(jit_loop, ExecOutcome::Value(etf_int(2_500 * 115)));
 
             let _ = vm_jit
                 .run_scheduled_etf("snap_resident_probe", "parse_delayed_subbin_old", &[])
@@ -634,7 +634,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
                 .expect("trigger_minor_and_full_gc");
             assert_eq!(
                 gc_out,
-                CoreExecOutcome::Value(Term::Tuple(vec![
+                ExecOutcome::Value(Term::Tuple(vec![
                     Term::SmallInteger(22),
                     Term::SmallInteger(24),
                 ]))
@@ -657,7 +657,7 @@ fn snapshot_rodata_and_bytes_roundtrip_with_resident_actors_ets_pt_and_cold_hand
             let ref_out = vm1
                 .run_scheduled_etf("snap_resident_probe", "mint_ref_pair", &[])
                 .expect("mint_ref_pair");
-            if let CoreExecOutcome::Value(Term::Tuple(ref elems)) = ref_out {
+            if let ExecOutcome::Value(Term::Tuple(ref elems)) = ref_out {
                 assert_eq!(elems.len(), 2);
                 assert_ne!(elems[0], elems[1]);
             } else {
@@ -742,7 +742,7 @@ park_loop(State) ->
                 let tmp = tempfile::tempdir().expect("tempdir");
                 let probe_path = tmp.path().join("probe.txt");
                 std::fs::write(&probe_path, b"probe-bytes").unwrap();
-                let mut vm = CoreVm::new();
+                let mut vm = VmIsolate::new();
                 vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().unwrap()));
                 vm.ensure_kernel_io().unwrap();
                 vm.load_bytes(&compiled.bytes, "snap_fail_io.beam").unwrap();
@@ -768,7 +768,7 @@ park_loop(State) ->
 
             // 1b. Open port before `before_listen` -> `ExternalIoOpenBeforeSnapshot` (`open_ports >= 1`)!
             {
-                let mut vm = CoreVm::new();
+                let mut vm = VmIsolate::new();
                 vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().unwrap()));
                 vm.ensure_kernel_io().unwrap();
                 vm.load_bytes(&compiled.bytes, "snap_fail_io.beam").unwrap();
@@ -789,7 +789,7 @@ park_loop(State) ->
             // 2. Unserializable opaque `ColdEntry::Resource` on a resident actor's heap ->
             //    `UnsupportedLiveResource` naming `"UnserializableOpaqueState"` and owning `<0.N.0>` PID!
             {
-                let mut vm = CoreVm::new();
+                let mut vm = VmIsolate::new();
                 vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().unwrap()));
                 vm.ensure_kernel_io().unwrap();
                 vm.load_bytes(&compiled.bytes, "snap_fail_io.beam").unwrap();
@@ -978,7 +978,7 @@ fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
 
             // Warm instruction/page caches.
             for _ in 0..20 {
-                let mut vm = CoreVm::from_snapshot(image).expect("warmup restore");
+                let mut vm = VmIsolate::from_snapshot(image).expect("warmup restore");
                 let out = vm
                     .run_scheduled_etf(
                         "snap_resident_probe",
@@ -986,13 +986,13 @@ fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
                         &[Term::SmallInteger(21)],
                     )
                     .expect("warmup fast_entry");
-                assert_eq!(out, CoreExecOutcome::Value(Term::SmallInteger(83)));
+                assert_eq!(out, ExecOutcome::Value(Term::SmallInteger(83)));
             }
 
             let mut samples_ns = Vec::with_capacity(100);
             for _ in 0..100 {
                 let t0 = Instant::now();
-                let mut vm = CoreVm::from_snapshot(image).expect("timed restore");
+                let mut vm = VmIsolate::from_snapshot(image).expect("timed restore");
                 let out = vm
                     .run_scheduled_etf(
                         "snap_resident_probe",
@@ -1001,7 +1001,7 @@ fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
                     )
                     .expect("timed fast_entry");
                 let elapsed = t0.elapsed();
-                assert_eq!(out, CoreExecOutcome::Value(Term::SmallInteger(83)));
+                assert_eq!(out, ExecOutcome::Value(Term::SmallInteger(83)));
                 samples_ns.push(elapsed.as_nanos() as u64);
             }
             samples_ns.sort_unstable();
@@ -1009,18 +1009,18 @@ fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
             let p50_us = samples_ns[samples_ns.len() / 2] as f64 / 1_000.0;
             let p95_us = samples_ns[(samples_ns.len() * 95) / 100] as f64 / 1_000.0;
             eprintln!(
-                "SNAP-1 CoreVm::from_snapshot -> fast_entry/1 latency (n=100): min={min_us:.1} us, p50={p50_us:.1} us, p95={p95_us:.1} us"
+                "SNAP-1 VmIsolate::from_snapshot -> fast_entry/1 latency (n=100): min={min_us:.1} us, p50={p50_us:.1} us, p95={p95_us:.1} us"
             );
 
             if cfg!(not(debug_assertions)) {
                 assert!(
                     p50_us < 200.0,
-                    "release p50 CoreVm::from_snapshot -> eval latency ({p50_us:.1} us) exceeded 200 us target"
+                    "release p50 VmIsolate::from_snapshot -> eval latency ({p50_us:.1} us) exceeded 200 us target"
                 );
             } else {
                 assert!(
                     p50_us < 50_000.0,
-                    "debug p50 CoreVm::from_snapshot -> eval latency ({p50_us:.1} us) exceeded sanity bound"
+                    "debug p50 VmIsolate::from_snapshot -> eval latency ({p50_us:.1} us) exceeded sanity bound"
                 );
             }
         })

@@ -24,7 +24,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::Vm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term;
 use erly_etf::Term as EtfTerm;
 
@@ -35,10 +35,10 @@ mod selected_value;
 // Fixture boot
 // ---------------------------------------------------------------------------
 
-type TestVm = std::cell::RefCell<Vm>;
+type TestVm = std::cell::RefCell<VmIsolate>;
 
 fn build_vm() -> TestVm {
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     for name in [
         "lists",
         "maps",

@@ -21,14 +21,14 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::Vm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
-fn load_pair() -> Vm {
-    let mut vm = Vm::new();
+fn load_pair() -> VmIsolate {
+    let mut vm = VmIsolate::new();
     vm.load_bytes(
         dreamvm_test_support::fixtures::fixture_bytes("cross_module_try_callee"),
         "cross_module_try_callee",

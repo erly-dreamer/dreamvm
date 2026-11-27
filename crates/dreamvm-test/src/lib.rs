@@ -38,22 +38,28 @@
 //!
 //! # Main entry points
 //!
-//! - [`Vm`] collects modules and a code path, then completes one
-//!   `module:function/arity` call at a time. Each call starts a fresh runtime,
-//!   so processes spawned during one call do not survive to the next.
-//! - [`LiveVm`] keeps one runtime alive across operations, for tests that need
-//!   persistent processes, registered names, message assertions, or inline code
-//!   that calls a native service.
-//! - [`stub_server`] installs a typed closure as a registered gen-server using
-//!   the normal runtime paths.
-//! - [`SimVm`] runs modules on seed-deterministic simulated schedulers with
-//!   virtual time; [`assert_deterministic_across_seeds`] checks that a scenario
-//!   does not depend on scheduling.
+//! - [`Vm`] is a stateless per-call runner: it collects modules and a code path,
+//!   and each `module:function/arity` call boots a fresh isolated runtime and
+//!   drives it to completion, so processes or ETS tables created in one call do
+//!   not persist to the next.
+//! - [`LiveVm`] keeps one persistent single-node runtime alive across calls, for
+//!   tests that need long-lived processes, registered names, mailbox assertions,
+//!   or inline BEAM code calling a native Rust service.
+//! - [`stub_server`] installs a typed closure as a registered gen-server on a
+//!   [`LiveVm`] using the normal runtime paths.
+//! - [`SimVm`] runs a single node on seed-deterministic simulated schedulers
+//!   with virtual time (`advance_timers_to`);
+//!   [`assert_deterministic_across_seeds`] checks that a scenario does not
+//!   depend on scheduling.
+//! - [`SimCluster`] runs 1 to 16 simulated nodes deterministically on a single
+//!   OS thread with virtual time and programmable network partitions and link
+//!   delays.
 //! - [`replay`] applies a committed TOML oracle to one loaded function;
 //!   [`OtpOracle`] and [`Vm::assert_matches_otp`] run live differential checks
 //!   against a warm canonical C-BEAM worker pool.
-//! - [`TestCluster`] boots a hermetic in-process full mesh of distribution
-//!   nodes for membership, partition, and message-fault tests.
+//! - [`TestCluster`] boots a hermetic in-process Tokio loopback mesh of
+//!   [`TestNode`] distribution endpoints (`NodeVisibility`) for live membership,
+//!   partition, and message-fault tests.
 //!
 //! # Compile short Erlang test glue
 //!
@@ -128,7 +134,8 @@
 //!
 //! Call deadlines are cooperative. A native operation that blocks inside one
 //! scheduler slot cannot be preempted; keep a test-runner timeout as a final
-//! bound for native code under test. Only [`SimVm`] has virtual time.
+//! bound for native code under test. Only [`SimVm`] and [`SimCluster`] have
+//! virtual time.
 
 #[cfg(feature = "runtime")]
 use std::collections::HashMap;
@@ -160,7 +167,7 @@ mod source;
 pub use cluster::{TestCapability, TestCluster, TestClusterConfig, TestClusterError};
 /// Cluster members and their configuration, as [`TestCluster`] exposes them.
 #[cfg(feature = "runtime")]
-pub use dreamvm_cluster::{CoreDreamNode, CoreNodesKind, LocalClusterNodeConfig};
+pub use dreamvm_cluster::{CoreDreamNode as TestNode, LocalClusterNodeConfig, NodeVisibility};
 /// Embedded archive handle accepted by [`Vm::with_embedded_archives`].
 #[cfg(feature = "runtime")]
 pub use dreamvm_core_code::EmbeddedArchive;
@@ -170,7 +177,7 @@ pub use live::{LiveVm, StubServerError, stub_server};
 pub use oracle::{DifferentialOutcome, OracleCallOutcome, OtpOracle};
 #[cfg(feature = "runtime")]
 pub use sim::{
-    SimVm, assert_deterministic_across_seeds, assert_resource_live_count,
+    SimCluster, SimVm, assert_deterministic_across_seeds, assert_resource_live_count,
     assert_resource_live_delta, live_resource_count,
 };
 #[cfg(feature = "runtime")]
@@ -255,7 +262,7 @@ pub enum TestVmError {
         reason: String,
     },
 
-    /// A [`SimVm`] entry had not returned within its turn budget.
+    /// A [`SimVm`] or [`SimCluster`] entry had not returned within its turn budget.
     #[error("simulated call {module}:{function} did not finish within {max_turns} turns")]
     SimDidNotFinish {
         /// Entry module.
@@ -265,6 +272,10 @@ pub enum TestVmError {
         /// The caller's turn budget.
         max_turns: usize,
     },
+
+    /// A [`SimCluster`] operation referenced a node name that does not exist in the cluster.
+    #[error("unknown simulated node {0:?}")]
+    UnknownSimNode(String),
 
     /// A process the facade needs could not start.
     #[error("could not start test process {0}")]
@@ -1359,7 +1370,7 @@ pub fn replay(
         }
     })?;
 
-    let mut replay_vm = dreamvm_host_runtime::core_vm::Vm::new();
+    let mut replay_vm = dreamvm_host_runtime::core_vm::VmIsolate::new();
     replay_vm.configure_code_path(code_path(&vm.library_dirs, &vm.embedded_archives));
     for (_name, bytes) in &vm.modules {
         replay_vm

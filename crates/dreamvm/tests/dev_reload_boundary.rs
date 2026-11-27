@@ -152,6 +152,13 @@ fn live_leaf_cdylib_reloads_across_three_generations_with_safe_allocator_and_lay
         .expect("tempdir");
     let cache_root = std::env::var_os("CARGO_TARGET_DIR")
         .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| {
+                exe.ancestors()
+                    .find(|dir| dir.join("CACHEDIR.TAG").is_file())
+                    .map(Path::to_path_buf)
+            })
+        })
         .unwrap_or_else(|| tmp.path().join("target"));
     let project_root = cache_root.join("dev-probe-leaf-workspace/sample_project");
     let leaf_dir = project_root.join("native/dev_probe_leaf");
@@ -190,10 +197,9 @@ rustler = {{ path = {:?} }}
 
 use std::sync::atomic::{{AtomicI64, Ordering}};
 
-use dreamvm::bif::{{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif}};
-use dreamvm::codec::{{
-    Decode, DecodeError, Encode, TermSink, encode_to_bif_ctx,
-}};
+use dreamvm::bif::{{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif}};
+use dreamvm::codec::raw::{{TermSink, encode_to_bif_ctx}};
+use dreamvm::codec::{{Decode, DecodeError, Encode}};
 use dreamvm::process::Service;
 use dreamvm::resources::{{Resource, ResourceError, resource}};
 
@@ -231,7 +237,7 @@ rustler::init!("Elixir.DevProbeRustlerNif");
 
 #[bif(module = "dev_probe_mod", name = "make_counter", arity = 1)]
 fn make_counter<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
     let Ok(init) = env.decode::<i64>(args[0]) else {{
@@ -248,7 +254,7 @@ fn make_counter<'ctx, 'call, 'vm>(
 
 #[bif(module = "dev_probe_mod", name = "bump_counter", arity = 1)]
 fn bump_counter<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
     match env.decode::<Resource<DevProbeCounter>>(args[0]) {{
@@ -275,7 +281,7 @@ fn bump_counter<'ctx, 'call, 'vm>(
 
 #[bif(module = "dev_probe_mod", name = "compute", arity = 0)]
 fn compute<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {{
     // Exercise alloc, alloc_zeroed, realloc, and dealloc through DevHostProxyAlloc!

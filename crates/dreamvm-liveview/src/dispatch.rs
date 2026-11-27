@@ -17,7 +17,8 @@ use dreamvm::__private::core_bif::{
 use dreamvm::__private::core_word::erly_bridge::local_raw_word_to_erly_pid;
 use dreamvm::__private::core_word::{ATOM_FALSE, ATOM_TRUE, RawWord};
 use dreamvm::__private::{BifCtxSink, CachedAtomKey, TurnByteScratch};
-use dreamvm::codec::{Decode, EncodeError, TermSink, TurnDecoder};
+use dreamvm::codec::raw::{TermSink, TurnDecoder};
+use dreamvm::codec::{Decode, EncodeError};
 use dreamvm::prelude::{Atom, Pid, atom};
 
 static ATOM_NIL: CachedAtomKey = CachedAtomKey::new("nil");

@@ -579,7 +579,7 @@ dotted or an address is a long name (`-name`); otherwise it is short
 (`-sname`). `hidden(true)`, `net_ticktime`, `tls`, and `peer_cookie` match
 `erl -hidden`, `-kernel net_ticktime`, TLS distribution, and
 `erlang:set_cookie/2`. A start failure is a `NamedNodeError`: the VM's
-`BootError`, an `EpmdStartError`, or a `CoreNodeError` from the listener or
+`BootError`, an `EpmdStartError`, or a `DistNodeError` from the listener or
 the registration.
 
 `NamedVm::stop` ends distribution, closing the listener and peer connections
@@ -800,18 +800,18 @@ This section requires the `beam-core` (or default `full`) profile.
 For synchronous, stateless rule or script evaluation without Tokio or
 background scheduler threads, start with the 10-line
 [`ScriptSandbox`](sandbox.md) ([script sandbox guide](../../guides/script-sandbox.md))
-on `beam-core` before configuring lower-level `SnapshotVm` isolates.
+on `beam-core` before configuring lower-level `VmIsolate` isolates.
 
 When an application instantiates many short-lived or multi-tenant BEAM instances
 that need multi-process isolates, custom `VirtualIoRealm` providers, or
 cross-isolate bridges, `dreamvm::sandbox` provides `PrevalidatedBootImage` and
-`SnapshotVm`:
+`VmIsolate`:
 
 - **Snapshot capture and sub-millisecond restore:** `capture_snapshot_before_listen`
   compacts quiescent actor heaps into read-only old-generation slices, seals boot
   atoms, and freezes module bytecode and literals into a reusable
-  `PrevalidatedBootImage`. `SnapshotVm::from_snapshot` and
-  `SnapshotVm::isolate_from_snapshot` share those immutable buffers zero-copy
+  `PrevalidatedBootImage`. `VmIsolate::from_snapshot` and
+  `VmIsolate::isolate_from_snapshot` share those immutable buffers zero-copy
   while advancing local reference IDs and reseeding fresh OS randomness.
 - **Capability-gated isolates:** `IsolateConfig` bounds per-isolate heap, binary,
   ETS, process, atom-delta, and mailbox usage (`IsolateMemoryQuota`, raising
@@ -831,10 +831,10 @@ use std::sync::Arc;
 use dreamvm::process::raw::EtfTerm;
 use dreamvm::sandbox::{
     AuditSink, CborVecAuditSink, ExhaustionPolicy, IsolateBridge, IsolateConfig, IsolateId,
-    IsolateMemoryQuota, IsolateOutcome, SnapshotVm, VirtualIoRealm,
+    IsolateMemoryQuota, IsolateOutcome, VirtualIoRealm, VmIsolate,
 };
 
-let mut base = SnapshotVm::new();
+let mut base = VmIsolate::new();
 let image = base.capture_snapshot_before_listen()?;
 
 let audit: Arc<dyn AuditSink> = CborVecAuditSink::new();
@@ -847,7 +847,7 @@ let cfg = IsolateConfig::new(IsolateId(1))
     .with_io_realm(VirtualIoRealm::strict_pure())
     .with_audit_sink(Arc::clone(&audit));
 
-let mut isolate = SnapshotVm::isolate_from_snapshot(&image, cfg)?;
+let mut isolate = VmIsolate::isolate_from_snapshot(&image, cfg)?;
 let outcome = isolate.call_with_fuel(
     "erlang",
     "abs",

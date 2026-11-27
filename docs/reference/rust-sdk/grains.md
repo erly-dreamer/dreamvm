@@ -158,7 +158,7 @@ Available when `features = ["grains", "tokio"]` are active.
   crash replay, returns the logged reply directly without contacting `Target`.
 - `call_dynamic_grain<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
   invokes a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
-  `DreamVm.Grain`) grain by `(grain_type, id)`, propagating `chain_id`,
+  `DreamVM.Grain`) grain by `(grain_type, id)`, propagating `chain_id`,
   `ReentrancyPolicy::CallChain` suspension, deterministic `RequestId` minting,
   and `EffectCompletion` journal replay.
 - `cast_dynamic_grain<K: GrainId, Msg: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
@@ -220,7 +220,7 @@ Available on all `grains` builds with zero `tokio` dependency:
 - `node.grain::<G: GrainSpec>(id: &<G::Key as GrainId>::Ref<'_>) -> GrainRef<G>` (and `grain_blocking::<G>`)
 - `node.call_dynamic_grain::<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
   calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
-  `DreamVm.Grain`) grain by `(grain_type, id)`.
+  `DreamVM.Grain`) grain by `(grain_type, id)`.
 - `node.cast_dynamic_grain::<K: GrainId, Msg: GrainCodec>(grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
   sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain.
 - `node.register_sync_grain::<G: SyncGrainSpec>(store: Arc<dyn GrainStorageAdapter>) -> Result<(), GrainError>`
@@ -241,14 +241,14 @@ Available on all `grains` builds with zero `tokio` dependency:
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
   `limit` active grains sorted by `(turns, mailbox_len, memory_bytes)`. Each
   `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
-  `"rust_async"`, or `"rust_sync"`), `pid: Option<dreamvm::codec::RawWord>`
+  `"rust_async"`, or `"rust_sync"`), `pid: Option<dreamvm::codec::raw::RawWord>`
   (`Some` for BEAM grains, `None` for pure-Rust grains), `epoch: u64`,
   `mailbox_len: u64`, `turns: u64`, `reductions: u64`, and `memory_bytes: u64`.
 - `call_dynamic_grain<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
   `call_dynamic_grain_with_id<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, request_id: RequestId, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
   and `cast_dynamic_grain<K, Msg>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>` (`feature = "tokio"`):
   polyglot dynamic dispatch across `GrainSpec`, `SyncGrainSpec`, Erlang
-  `dreamvm_grain`, and Elixir `DreamVm.Grain` types.
+  `dreamvm_grain`, and Elixir `DreamVM.Grain` types.
 - `rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError>`:
   compacts stored old-schema snapshots and journals for a registered grain type
   to its current code schema, returning the number of rewritten grain keys.

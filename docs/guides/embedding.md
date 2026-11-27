@@ -191,7 +191,7 @@ on the minimal `beam-core` profile.
 
 When you need multi-process isolates, custom `VirtualIoRealm` providers,
 cross-isolate bridges, or a shared pre-warmed `PrevalidatedBootImage`,
-`dreamvm::sandbox` also exposes `SnapshotVm` (`VmProfile::SandboxedIsolate`),
+`dreamvm::sandbox` also exposes `VmIsolate` (`VmProfile::SandboxedIsolate`),
 letting you capture a boot snapshot once and instantiate capability-gated
 isolates sharing its immutable bytecode, frozen atoms, and read-only boot heaps
 zero-copy:
@@ -199,12 +199,12 @@ zero-copy:
 ```rust
 use dreamvm::process::raw::EtfTerm;
 use dreamvm::sandbox::{
-    ExhaustionPolicy, IsolateConfig, IsolateId, IsolateMemoryQuota, IsolateOutcome, SnapshotVm,
-    VirtualIoRealm,
+    ExhaustionPolicy, IsolateConfig, IsolateId, IsolateMemoryQuota, IsolateOutcome,
+    VirtualIoRealm, VmIsolate,
 };
 
 fn eval_in_sandbox() -> Result<(), Box<dyn std::error::Error>> {
-    let mut template = SnapshotVm::new();
+    let mut template = VmIsolate::new();
     let image = template.capture_snapshot_before_listen()?;
 
     let cfg = IsolateConfig::new(IsolateId(1))
@@ -215,7 +215,7 @@ fn eval_in_sandbox() -> Result<(), Box<dyn std::error::Error>> {
         })
         .with_io_realm(VirtualIoRealm::strict_pure());
 
-    let mut isolate = SnapshotVm::isolate_from_snapshot(&image, cfg)?;
+    let mut isolate = VmIsolate::isolate_from_snapshot(&image, cfg)?;
     let outcome = isolate.call_with_fuel(
         "erlang",
         "abs",

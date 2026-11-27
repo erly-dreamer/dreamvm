@@ -10,8 +10,8 @@ use dreamvm_alloc::{AllocationCategory, Allocator, VmAccounting};
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use dreamvm_fiber::{
-    DEFAULT_STACK_BYTES, Delivery, FiberBuild, FiberDesire, FiberExit, FiberHostContext,
-    FiberResume, FiberStepOutcome, FiberTerminal, PinnedCoroutine,
+    DEFAULT_STACK_BYTES, Delivery, FiberBuild, FiberDesire, FiberHostContext, FiberResume,
+    FiberStepOutcome, FiberTerminal, PinnedCoroutine, ProcessExit,
 };
 use dreamvm_nif::core_codec::encode_to_detached_slab;
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwnerRegistry};
@@ -256,7 +256,7 @@ fn overlong_fiber_exit_reason_does_not_publish_invalid_atom() {
     let valid_255 = "a".repeat(255);
     let mut ok_coro = PinnedCoroutine::from_body(FiberBuild::default(), {
         let valid = valid_255.clone();
-        move |_fiber| Err(FiberExit::stop(valid))
+        move |_fiber| Err(ProcessExit::stop(valid))
     })
     .unwrap();
     ok_coro.set_host_context(host_ctx.clone());
@@ -271,7 +271,7 @@ fn overlong_fiber_exit_reason_does_not_publish_invalid_atom() {
     // 256-char reason exceeds OTP's atom cap and must not publish as Stopped.
     let invalid_256 = "b".repeat(256);
     let mut bad_coro = PinnedCoroutine::from_body(FiberBuild::default(), move |_fiber| {
-        Err(FiberExit::stop(invalid_256))
+        Err(ProcessExit::stop(invalid_256))
     })
     .unwrap();
     bad_coro.set_host_context(host_ctx);
@@ -346,7 +346,7 @@ fn stackful_non_send_rc_across_yield_and_same_thread_cancellation_drop() {
             local_rc.set(local_rc.get() + v);
         }
         assert_eq!(local_rc.get(), 42);
-        Err(FiberExit::stop("done_42"))
+        Err(ProcessExit::stop("done_42"))
     })
     .unwrap();
     coro.set_host_context(host_ctx.clone());

@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Delivery, DownObject, FiberExit, Node, ProcessEffectError, ProcessHandle, ProcessSpec,
+    Delivery, DownObject, Node, ProcessEffectError, ProcessExit, ProcessHandle, ProcessSpec,
     ShutdownOutcome, ThreadCtx, TryRecvError, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
@@ -141,7 +141,7 @@ fn thread_context_links_monitors_exits_and_times() {
             Ok(())
         })();
         let _ = tx.send(result);
-        Ok::<(), FiberExit>(())
+        Ok::<(), ProcessExit>(())
     }))
     .expect("driver starts");
 

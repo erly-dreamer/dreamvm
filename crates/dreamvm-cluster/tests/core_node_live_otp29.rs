@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use dreamvm_cluster::core_dist::{CoreDistPeer, CoreMonitorTarget};
 use dreamvm_cluster::{
-    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeTypeOpt, CoreNodesKind,
-    EpmdLease, EpmdStrategy,
+    CoreDistributionRuntime, CoreDreamNode, CoreMonitorNodesOpts, CoreNodeTypeOpt, EpmdLease,
+    EpmdStrategy, NodeVisibility,
 };
 use dreamvm_core_actor::kernel::{
     PidSlotDirectory, alloc_local_ref_on_owner, fold_signal_into_actor,
@@ -216,16 +216,19 @@ async fn core_node_to_core_node_live_tcp_cluster_roundtrip() {
             .expect("connect A -> B")
     );
     assert_eq!(
-        rt_a.node().nodes(CoreNodesKind::Visible),
+        rt_a.node().nodes(NodeVisibility::Visible),
         vec![name_b.clone()]
     );
     assert_eq!(
-        rt_a.node().nodes(CoreNodesKind::Connected),
+        rt_a.node().nodes(NodeVisibility::Connected),
         vec![name_b.clone()]
     );
-    assert!(rt_a.node().nodes(CoreNodesKind::Hidden).is_empty());
-    assert_eq!(rt_a.node().nodes(CoreNodesKind::This), vec![name_a.clone()]);
-    assert!(rt_a.node().nodes(CoreNodesKind::Known).contains(&name_b));
+    assert!(rt_a.node().nodes(NodeVisibility::Hidden).is_empty());
+    assert_eq!(
+        rt_a.node().nodes(NodeVisibility::This),
+        vec![name_a.clone()]
+    );
+    assert!(rt_a.node().nodes(NodeVisibility::Known).contains(&name_b));
 
     // Verify `{nodeup, Peer}` AND `{nodeup, Peer, [{node_type, visible}]}`.
     let up1 = recv_next_msg(&mut actor_a, &dir_a, &mut wheel_a, Duration::from_secs(2)).await;
@@ -600,18 +603,18 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
     assert!(rt.node().is_connected(&otp_node_name));
     assert!(
         rt.node()
-            .nodes(CoreNodesKind::Visible)
+            .nodes(NodeVisibility::Visible)
             .contains(&otp_node_name)
     );
     assert_eq!(
         rt.node().nodes_list(&[
-            CoreNodesKind::This,
-            CoreNodesKind::Visible,
-            CoreNodesKind::This
+            NodeVisibility::This,
+            NodeVisibility::Visible,
+            NodeVisibility::This
         ]),
         vec![otp_node_name.clone(), dream_name.clone()]
     );
-    assert!(rt.node().nodes(CoreNodesKind::Known).contains(&dream_name));
+    assert!(rt.node().nodes(NodeVisibility::Known).contains(&dream_name));
 
     let (_, pid_a, _) = dir.reserve_pid_on(0);
     let (_, pid_a2, _) = dir.reserve_pid_on(1);
@@ -1106,7 +1109,7 @@ YZwfxoozZgj+sh4ieSpJuApxeCWzqOE56r1jLIFCCf6F914KyKIr59Qy
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure() {
-    use dreamvm_cluster::{CoreNodeError, CorePeerDirection};
+    use dreamvm_cluster::{CorePeerDirection, DistNodeError};
     use dreamvm_core_heap::term_cmp::map_get_general;
 
     let epmd = EpmdLease::start(
@@ -1215,7 +1218,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
         async move { node.connect_node(&peer).await }
     });
     let committed = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !node_a.nodes(CoreNodesKind::Known).contains(&name_b) {
+    while !node_a.nodes(NodeVisibility::Known).contains(&name_b) {
         assert!(
             tokio::time::Instant::now() < committed,
             "alpha never committed to its dial"
@@ -1300,7 +1303,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
             .node()
             .send_to_pid(&name_b, read, w.raw(), RawWord::small(1), None)
             .expect_err("LocalRef must not be accepted as ExternalPid");
-        assert!(matches!(err, CoreNodeError::CoreDist(_)));
+        assert!(matches!(err, DistNodeError::CoreDist(_)));
     });
 
     // Synchronous `TxQueueFull` backpressure (`max_tx_queue_bytes = 4096`): burst pre-detached
@@ -1342,7 +1345,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
             .reg_send_detached(&name_b, pid_a, echo_atom, detached_64k.clone(), None)
         {
             Ok(()) => {}
-            Err(CoreNodeError::TxQueueFull { .. }) => {
+            Err(DistNodeError::TxQueueFull { .. }) => {
                 saw_tx_full = true;
                 break;
             }
@@ -1388,7 +1391,7 @@ async fn core_node_simultaneous_connect_duplicate_monitor_nodes_and_backpressure
 #[cfg(feature = "tls")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
-    use dreamvm_cluster::CoreTlsConfig;
+    use dreamvm_cluster::NodeTlsConfig;
     use dreamvm_core_heap::term_cmp::map_get_general;
     use erly_dist::{DFlag, Framing, Handshake, HandshakeEvent, HandshakeIdentity, HandshakeRole};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1402,7 +1405,7 @@ async fn core_node_mutual_tls_and_four_tick_silence_timeout() {
     std::fs::write(&ca_path, TEST_TLS_CA_PEM).unwrap();
     std::fs::write(&cert_path, TEST_TLS_CERT_PEM).unwrap();
     std::fs::write(&key_path, TEST_TLS_KEY_PEM).unwrap();
-    let tls_cfg = CoreTlsConfig::mutual_auth(&cert_path, &key_path, &ca_path);
+    let tls_cfg = NodeTlsConfig::mutual_auth(&cert_path, &key_path, &ca_path);
 
     let epmd = EpmdLease::start(
         EpmdStrategy::Embedded,

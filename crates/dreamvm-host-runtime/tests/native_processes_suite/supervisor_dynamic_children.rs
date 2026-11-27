@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, FiberExit, ProcessSpec, RestartType, Shutdown, ShutdownOutcome,
+    AutoShutdown, Child, ProcessExit, ProcessSpec, RestartType, Shutdown, ShutdownOutcome,
     SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
     SupervisorHandle, SupervisorOperationError, SupervisorSpec, Vm, VmConfig, atom, home,
 };
@@ -288,7 +288,7 @@ fn a_failed_dynamic_start_saves_no_specification() {
         .spawn_supervisor_blocking(SupervisorSpec::new())
         .expect("supervisor starts");
     let failing = Child::process(atom("failing"), || {
-        ProcessSpec::async_task(|_ctx| async move { Err(FiberExit::stop("no_config")) })
+        ProcessSpec::async_task(|_ctx| async move { Err(ProcessExit::stop("no_config")) })
     });
 
     let error = supervisor

@@ -68,7 +68,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod core_rehost;
+pub mod registry;
 pub mod types;
 
-pub use core_rehost::*;
+pub use registry::*;

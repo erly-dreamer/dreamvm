@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_cluster::{CoreDreamNode, CoreNodeError, CoreNodesKind};
+use dreamvm_cluster::{CoreDreamNode, DistNodeError, NodeVisibility};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use erly_symbols::NodeName;
@@ -69,7 +69,7 @@ async fn two_core_nodes_connect_without_epmd() {
         accepted.expect("beta accepts"),
         nn("alpha_bypass@127.0.0.1")
     );
-    assert_eq!(alpha.nodes(CoreNodesKind::Visible), vec![beta_name]);
+    assert_eq!(alpha.nodes(NodeVisibility::Visible), vec![beta_name]);
 
     alpha.shutdown().await;
     beta.shutdown().await;
@@ -85,7 +85,7 @@ async fn unresolvable_peer_host_fails_instead_of_dialing_loopback() {
     assert!(
         matches!(
             &res,
-            Err(CoreNodeError::ResolveFailed { host, .. }) if host == "nonexistent.invalid"
+            Err(DistNodeError::ResolveFailed { host, .. }) if host == "nonexistent.invalid"
         ),
         "expected ResolveFailed for nonexistent.invalid, got {res:?}"
     );

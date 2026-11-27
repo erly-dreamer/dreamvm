@@ -4,7 +4,6 @@
 
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
-use dreamvm::process::ServiceStart;
 use dreamvm_liveview::prelude::*;
 use std::collections::HashMap;
 use std::sync::{
@@ -298,22 +297,22 @@ fn typed_host_envelope_and_structural_reply_roundtrip_in_separate_vms() {
         let count = Arc::new(AtomicI64::new(7));
         let service = vm
             .node()
-            .spawn_service_once_blocking(
-                ServiceStart::typed(Service {
+            .spawn_named_service_once_blocking(
+                atom("liveview_contract_host"),
+                Service {
                     app,
                     count: Arc::clone(&count),
-                })
-                .registered(atom("liveview_contract_host")),
+                },
             )
             .unwrap();
         let control = vm
             .node()
-            .spawn_service_once_blocking(
-                ServiceStart::typed(Service {
+            .spawn_named_service_once_blocking(
+                atom("liveview_contract_control"),
+                Service {
                     app,
                     count: Arc::clone(&count),
-                })
-                .registered(atom("liveview_contract_control")),
+                },
             )
             .unwrap();
         let (tag, name, timeout, request, continuation) = view::mount_blocking(
@@ -523,11 +522,11 @@ fn two_apps_in_one_vm_keep_host_capabilities_results_and_notifications_separate(
     let vm = Vm::start_blocking(VmConfig::new()).unwrap();
     let first = vm
         .node()
-        .spawn_service_once_blocking(ServiceStart::typed(AppSubscriber(Vec::new())))
+        .spawn_service_once_blocking(AppSubscriber(Vec::new()))
         .unwrap();
     let second = vm
         .node()
-        .spawn_service_once_blocking(ServiceStart::typed(AppSubscriber(Vec::new())))
+        .spawn_service_once_blocking(AppSubscriber(Vec::new()))
         .unwrap();
     for (name, app, claim, subscriber, count) in [
         (
@@ -546,14 +545,14 @@ fn two_apps_in_one_vm_keep_host_capabilities_results_and_notifications_separate(
         ),
     ] {
         vm.node()
-            .spawn_service_once_blocking(
-                ServiceStart::typed(ScopedAppService {
+            .spawn_named_service_once_blocking(
+                atom(name),
+                ScopedAppService {
                     app,
                     claim,
                     subscriber: subscriber.clone(),
                     count,
-                })
-                .registered(atom(name)),
+                },
             )
             .unwrap();
     }

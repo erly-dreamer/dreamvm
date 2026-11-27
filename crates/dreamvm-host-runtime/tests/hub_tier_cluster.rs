@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dreamvm_cluster::core_dist::CoreMonitorTarget;
 use dreamvm_cluster::{
-    CoreNodesKind, HubRole, LocalCluster, LocalClusterConfig, LocalClusterNodeConfig,
+    HubRole, LocalCluster, LocalClusterConfig, LocalClusterNodeConfig, NodeVisibility,
     TopologyPolicy,
 };
 use dreamvm_core_actor::kernel::{
@@ -20,7 +20,9 @@ use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
-use dreamvm_host_runtime::{Delivery, FiberExit, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
+use dreamvm_host_runtime::{
+    Delivery, NodeDest, ProcessExit, ProcessSpec, ShutdownOutcome, VmConfig,
+};
 use dreamvm_nif::Bytes;
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, NodeName};
@@ -135,7 +137,7 @@ async fn local_cluster_hub_tier_bounds_worker_sockets_relays_2hop_fifo_and_fires
                 ..
             }
         ));
-        let mut direct = node.nodes(CoreNodesKind::Connected);
+        let mut direct = node.nodes(NodeVisibility::Connected);
         direct.sort();
         assert_eq!(
             direct,
@@ -440,7 +442,7 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     );
 
     //    (b) Reverse direction: a process on `w1` links to a trapping watcher on `w3` and
-    //        terminates with `FiberExit::stop("bye_from_w1")`; `w3` receives `{'EXIT', W1Pid, bye_from_w1}`!
+    //        terminates with `ProcessExit::stop("bye_from_w1")`; `w3` receives `{'EXIT', W1Pid, bye_from_w1}`!
     let (link_b_tx, link_b_rx) = tokio::sync::oneshot::channel();
     let watcher_w3 = vm_w3
         .node()
@@ -462,7 +464,7 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
             ctx.ready();
             ctx.link(&watcher_w3).expect("link w1 -> watcher_w3");
             ctx.sleep(Duration::from_millis(50)).await;
-            Err(FiberExit::stop("bye_from_w1"))
+            Err(ProcessExit::stop("bye_from_w1"))
         }))
         .await
         .expect("spawn crashing linker on w1");

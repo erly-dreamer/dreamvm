@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_cluster::{CoreDreamNode, CoreNodesKind, EpmdLease, EpmdOwnership, EpmdStrategy};
+use dreamvm_cluster::{CoreDreamNode, EpmdLease, EpmdOwnership, EpmdStrategy, NodeVisibility};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use erly_symbols::NodeName;
@@ -68,11 +68,11 @@ async fn two_local_nodes_discover_and_connect_through_one_owned_epmd() {
     assert!(connected.expect("alpha connects to beta"));
     assert_eq!(accepted.expect("beta accepts alpha"), nn("alpha@127.0.0.1"));
     assert_eq!(
-        alpha.nodes(CoreNodesKind::Visible),
+        alpha.nodes(NodeVisibility::Visible),
         vec![nn("beta@127.0.0.1")]
     );
     assert_eq!(
-        beta.nodes(CoreNodesKind::Visible),
+        beta.nodes(NodeVisibility::Visible),
         vec![nn("alpha@127.0.0.1")]
     );
 

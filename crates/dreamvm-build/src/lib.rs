@@ -34,15 +34,14 @@
 //!
 //! - [`pack_application`] reads an application directory and returns the
 //!   deterministic `Deflated` archive bytes validated by `dreamvm-core-code`.
-//! - [`pack_core_archive`] packages an application into a deterministic `Stored`
-//!   archive while validating every `ebin/*.beam` module through
-//!   `dreamvm-core-code`.
-//! - [`PackApplicationError`] and [`CorePackError`] describe packaging and
-//!   validation failures.
+//! - [`pack_application_with_options`] selects [`ArchiveCompression::Deflated`]
+//!   or [`ArchiveCompression::Stored`] on the same archive format.
+//! - [`PackApplicationError`] and [`ArchiveValidationError`] describe packaging
+//!   and validation failures.
 //!
 //! # Related crates
 //!
-//! - `dreamvm-cli` implements `dreamvm build`, parsing `dream.toml`,
+//! - `dreamvm-cli` implements `dreamvm build`, parsing the project manifest,
 //!   driving language compilers, and calling [`pack_application`] for each
 //!   application.
 //! - `dreamvm-core-code` validates embedded application archives at runtime
@@ -57,8 +56,8 @@
 //! host.
 
 pub mod aot;
+pub mod archive;
 pub mod companion_stubs;
-pub mod core_build;
 pub mod notices;
 pub mod shake;
 pub mod snapshot;
@@ -68,12 +67,12 @@ pub use aot::{
     compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_build_rs_with_frozen_atoms,
     emit_aot_modules_rs, emit_aot_modules_rs_with_frozen_atoms, parse_aot_target_triple,
 };
+pub use archive::*;
 pub use companion_stubs::{
     CompanionBuildError, CompanionExportSpec, CompanionModuleInput, is_spec_verified,
     pack_application_with_companions, stamp_spec_verified, synthesize_companion_beam,
     write_companion_stubs_to_ebin,
 };
-pub use core_build::*;
 pub use notices::{
     BundledNotices, NOTICE_FILENAME, PackagedApplicationOutput, ROOT_NOTICE,
     THIRD_PARTY_NOTICES_FILENAME, pack_application_to_dir, third_party_notices_text,

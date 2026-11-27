@@ -14066,6 +14066,34 @@ impl SimCluster {
         self.results.lock().unwrap().discard(pid);
     }
 
+    /// Returns `(watched_count, completed_count)` in this cluster's host result table.
+    #[must_use]
+    pub fn result_watch_and_completed_counts(&self) -> (usize, usize) {
+        let guard = self.results.lock().unwrap();
+        (guard.watched.len(), guard.done.len())
+    }
+
+    /// Terminates and reaps an unfinished host-spawned call process and discards its result watch.
+    pub fn abort_call_actor(&mut self, pid: RawWord) {
+        self.discard_completed_record(pid);
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let kill = DetachedTerm::immediate(RawWord::atom(self.dir.atom_kill));
+        let _ = self.exit_external(pid, kill);
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+            shard.run_queue.retain(|&slot_idx| {
+                shard
+                    .slots
+                    .get(slot_idx as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|a| a.hot.pid != pid)
+            });
+        }
+        self.discard_completed_record(pid);
+    }
+
     fn watch_result(&self, pid: RawWord) {
         self.results.lock().unwrap().watch(pid);
     }
@@ -14607,6 +14635,105 @@ impl SimCluster {
     #[must_use]
     pub fn code_server_view(&self) -> CodeServerView {
         CodeServerView(Arc::clone(&self.code_cell))
+    }
+
+    /// Stages `mod_in` into `CodeServer`'s `pending` slot without committing `curr -> old`:
+    /// - If `mod_in.on_load_entry_pc` is `None`, stages `pending` with `RawWord::nil()` owner and
+    ///   returns `Ok((name_atom, None))` for later atomic [`Self::commit_staged_on_load`].
+    /// - If `mod_in.on_load_entry_pc` is `Some(epc)`, stages `pending` and spawns `owner_pid` at
+    ///   `(pend_id, epc)`, returning `Ok((name_atom, Some(owner_pid)))`.
+    pub fn stage_beam_pending(
+        &mut self,
+        mod_in: CodeModule,
+    ) -> Result<(u32, Option<RawWord>), CodeLoadError> {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let name_atom = mod_in.name_atom;
+        let Some(epc) = mod_in.on_load_entry_pc else {
+            self.mutate_code_server(|cs| {
+                cs.stage_on_load(mod_in, RawWord::nil())?;
+                Ok(())
+            })?;
+            return Ok((name_atom, None));
+        };
+
+        let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.watch_result(owner_pid);
+        let staged = self.mutate_code_server(|cs| cs.stage_on_load(mod_in, owner_pid));
+        let (pend_id, pend_arc) = match staged {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.discard_completed_record(owner_pid);
+                self.dir.release_pid(owner_pid);
+                return Err(e);
+            }
+        };
+
+        let shard = &mut self.shards[sched_id as usize];
+        shard.register_active_slot(slot_idx);
+        let mut actor = Actor::new_beam(
+            owner_pid,
+            pend_arc,
+            shard.default_young_cap,
+            shard.default_old_cap,
+        );
+        actor
+            .exec
+            .heap
+            .adopt_literals(&self.code_server.global_literals());
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.active_mod_id = pend_id;
+        }
+        actor.hot.pc = epc;
+        actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
+        shard.slots[slot_idx as usize] = Some(actor);
+        shard.run_queue.push_back(slot_idx);
+        Ok((name_atom, Some(owner_pid)))
+    }
+
+    /// Consumes `owner_pid`'s completion record and verifies that `-on_load` returned `ok`.
+    pub fn check_staged_on_load_outcome(
+        &mut self,
+        owner_pid: RawWord,
+    ) -> Result<(), CodeOnLoadFailure> {
+        let Some(rec) = self.take_completed_record(owner_pid) else {
+            return Err(CodeOnLoadFailure::TimedOut);
+        };
+        if rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK) {
+            Ok(())
+        } else if let Some(ret) = rec.normal_return {
+            Err(CodeOnLoadFailure::ReturnedNonOk(ret))
+        } else {
+            Err(CodeOnLoadFailure::Crashed(rec.exit_reason))
+        }
+    }
+
+    /// Commits a pending module staged by [`Self::stage_beam_pending`] (`curr -> old`,
+    /// `pending -> curr`) and wakes any parked first-load waiters.
+    pub fn commit_staged_on_load(
+        &mut self,
+        mod_atom: u32,
+    ) -> Result<Arc<CodeModule>, CodeLoadError> {
+        let res = self.mutate_code_server(|cs| cs.commit_on_load(mod_atom));
+        for shard in &mut self.shards {
+            shard.wake_on_load_waiters(mod_atom);
+        }
+        res
+    }
+
+    /// Aborts a pending module staged by [`Self::stage_beam_pending`], reaping `owner_pid` if still
+    /// running and leaving any prior `curr`/`old` module generations untouched.
+    pub fn abort_staged_on_load(&mut self, mod_atom: u32, owner_pid: Option<RawWord>) {
+        if let Some(pid) = owner_pid {
+            self.abort_call_actor(pid);
+        }
+        self.mutate_code_server(|cs| {
+            cs.abort_on_load(mod_atom);
+        });
+        for shard in &mut self.shards {
+            shard.wake_on_load_waiters(mod_atom);
+        }
     }
 
     /// Stages a `CodeModule` into `CodeServer`:

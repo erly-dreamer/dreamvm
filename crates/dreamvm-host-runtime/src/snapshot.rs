@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Build-time `.rodata` heap and code snapshots (`PrevalidatedBootImage` & `CoreVm::from_snapshot`).
+//! Build-time `.rodata` heap and code snapshots (`PrevalidatedBootImage` & `VmIsolate::from_snapshot`).
 //!
-//! Captures a booted single-scheduler [`CoreVm`] at the pre-I/O readiness barrier (`before_listen`),
+//! Captures a booted single-scheduler [`VmIsolate`] at the pre-I/O readiness barrier (`before_listen`),
 //! compacting every resident BEAM actor into `SPACE_OLD` (`0` `HDR_MATCH_CTX` words), sealing the
 //! shared [`dreamvm_core_word::FrozenAtomBase`], deduplicating off-heap binaries (`BootBinTable`), serializing
 //! typed cold resources (`BootColdDescriptor`), and recording the reference watermark
@@ -13,7 +13,7 @@
 //!   emitted by `dreamvm build --snapshot` so resident actors start directly on
 //!   [`dreamvm_core_heap::OldSpace::StaticBorrowed`] (`0` `OriginAlloc<Processes>` bytes until tenuring or Full GC), and
 //! - Validated binary serialization (`to_bytes` / `from_bytes`) backed by [`dreamvm_core_heap::OldSpace::SharedSlice`]
-//!   for multi-tenant [`CoreVm`] isolates sharing `Arc<PrevalidatedBootImage>` in memory.
+//!   for multi-tenant [`VmIsolate`] isolates sharing `Arc<PrevalidatedBootImage>` in memory.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -43,10 +43,10 @@ use dreamvm_core_word::{
     current_ref_id_watermark,
 };
 #[cfg(feature = "ets")]
-use dreamvm_ets::core_rehost::{AccessMode, EtsTableSnapshot, TableType, WriteConcurrency};
+use dreamvm_ets::registry::{AccessMode, EtsTableSnapshot, TableType, WriteConcurrency};
 use sha2::{Digest as _, Sha256};
 
-use crate::core_vm::{CoreVm, CoreVmConfig};
+use crate::core_vm::{VmIsolate, VmIsolateConfig};
 
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
@@ -100,7 +100,7 @@ pub struct StaticBootImageSpec {
     pub boot_bins: &'static [&'static [u8]],
 }
 
-/// Errors reported by [`CoreVm::capture_snapshot_before_listen`].
+/// Errors reported by [`VmIsolate::capture_snapshot_before_listen`].
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotCaptureError {
     /// Snapshot capture requires a single-scheduler `SimCluster` VM (`schedulers == 1`, `multi_threaded == false`).
@@ -1339,7 +1339,7 @@ impl PrevalidatedBootImage {
     }
 }
 
-impl CoreVm {
+impl VmIsolate {
     /// Captures a [`PrevalidatedBootImage`] at the pre-I/O readiness barrier (`before_listen`).
     ///
     /// # Errors
@@ -1643,68 +1643,114 @@ impl CoreVm {
         Ok(image)
     }
 
-    /// Instantiates a fresh [`CoreVm`] from a [`PrevalidatedBootImage`] in `< 200 µs` with
-    /// default single-scheduler configuration, advancing `alloc_ref_id()` past `min_next_ref_id`
-    /// and reseeding fresh OS CSPRNG entropy.
+    /// Instantiates a fresh [`VmIsolate`] from a [`PrevalidatedBootImage`] in `< 200 us` with
+    /// default single-scheduler configuration, advancing `alloc_ref_id()` past `min_next_ref_id`,
+    /// reseeding fresh OS CSPRNG entropy, and starting with an empty guest environment.
     ///
     /// # Errors
     /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
     pub fn from_snapshot(image: &PrevalidatedBootImage) -> Result<Self, SnapshotDecodeError> {
-        static CACHED_HOST_ENV: OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
-            OnceLock::new();
-        let host_pairs = CACHED_HOST_ENV.get_or_init(|| std::env::vars_os().collect());
-        let cfg = CoreVmConfig {
+        let cfg = VmIsolateConfig {
             schedulers: 1,
             multi_threaded: false,
             max_turns: 2_000_000,
             unicode_stdio: image.unicode_stdio,
             seed: fresh_os_csprng_u64(),
-            process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
-            atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+            process_limit: crate::sdk::ProcessLimit::DEFAULT,
+            atom_limit: crate::sdk::AtomLimit::DEFAULT,
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
-                host_pairs.iter().cloned(),
+                core::iter::empty::<(&str, &str)>(),
             )),
-            slice_policy: crate::core_vm::CoreSlicePolicy::default(),
+            slice_policy: crate::core_vm::SlicePolicy::default(),
         };
         Self::restore_from_snapshot_inner(image, cfg, None)
     }
 
-    /// Instantiates a [`CoreVm`] from `image` with explicit [`CoreVmConfig`], reseeding fresh OS
-    /// CSPRNG entropy so cloned VMs never share PRNG trajectories.
+    /// Instantiates a [`crate::VmIsolate`] from `image` with explicit [`crate::VmIsolateConfig`].
+    ///
+    /// Preserves an explicit non-default `config.seed`; when `config.seed` equals
+    /// [`crate::VmIsolateConfig::DEFAULT_SEED`], reseeds fresh OS CSPRNG entropy so cloned VMs do
+    /// not accidentally share default PRNG trajectories.
     ///
     /// # Errors
     /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
     pub fn from_snapshot_with_config(
         image: &PrevalidatedBootImage,
-        mut config: CoreVmConfig,
+        mut config: VmIsolateConfig,
     ) -> Result<Self, SnapshotDecodeError> {
-        config.seed = fresh_os_csprng_u64();
+        if config.seed == VmIsolateConfig::DEFAULT_SEED {
+            config.seed = fresh_os_csprng_u64();
+        }
         Self::restore_from_snapshot_inner(image, config, None)
     }
 
     pub(crate) fn restore_from_snapshot_inner(
         image: &PrevalidatedBootImage,
-        config: CoreVmConfig,
+        config: VmIsolateConfig,
         isolate_cfg: Option<crate::isolate::IsolateConfig>,
     ) -> Result<Self, SnapshotDecodeError> {
+        let atom_limit = config.atom_limit.0;
+        Self::restore_from_snapshot_with_host_modules(
+            image,
+            config,
+            isolate_cfg,
+            Some(atom_limit),
+            false,
+            &[],
+        )
+        .map_err(|err| match err {
+            crate::core_vm::IsolateBootError::SnapshotDecode(e) => e,
+            other => SnapshotDecodeError::RehydrateFailed(other.to_string()),
+        })
+    }
+
+    pub(crate) fn restore_from_snapshot_with_host_modules(
+        image: &PrevalidatedBootImage,
+        config: VmIsolateConfig,
+        isolate_cfg: Option<crate::isolate::IsolateConfig>,
+        explicit_atom_limit: Option<dreamvm_core_word::AtomLimit>,
+        preload_boot_support: bool,
+        host_beam_modules: &[(Vec<u8>, String)],
+    ) -> Result<Self, crate::core_vm::IsolateBootError> {
         let _ = crate::core_vm::retain_core_bif_registrations();
         advance_ref_id_past(image.min_next_ref_id);
         let tpl = image.ensure_template()?;
+        let effective_limit = explicit_atom_limit.unwrap_or(config.atom_limit.0);
+
+        let frozen_atoms = if preload_boot_support || !host_beam_modules.is_empty() {
+            Self::preintern_support_and_host_beams(
+                Arc::clone(&tpl.frozen_atoms),
+                effective_limit,
+                preload_boot_support,
+                host_beam_modules,
+            )?
+        } else {
+            Arc::clone(&tpl.frozen_atoms)
+        };
+
+        let cap = effective_limit.capacity() as usize;
+        if frozen_atoms.len() > cap {
+            return Err(crate::core_vm::IsolateBootError::InvalidConfig(format!(
+                "snapshot frozen atoms ({}) exceed atom_limit ({cap})",
+                frozen_atoms.len()
+            )));
+        }
 
         let is_isolate = isolate_cfg.is_some();
-        let (atoms, isolate_state) = if let Some(iso) = isolate_cfg {
-            let (at, st) =
-                crate::isolate::build_isolate_atoms_and_state(Arc::clone(&tpl.frozen_atoms), iso);
+        let (atoms, isolate_state) = if let Some(mut iso) = isolate_cfg {
+            iso.max_delta_atoms = iso.max_delta_atoms.min(cap - frozen_atoms.len());
+            let (at, st) = crate::isolate::build_isolate_atoms_and_state(frozen_atoms, iso);
             (at, Some(st))
         } else {
             let at = Arc::new(AtomTable::with_frozen_base_and_limit(
-                Arc::clone(&tpl.frozen_atoms),
-                config.atom_limit,
+                frozen_atoms,
+                effective_limit,
             ));
             (at, None)
         };
 
-        let run_in_scope = |f: &mut dyn FnMut() -> Result<Self, SnapshotDecodeError>| {
+        let run_in_scope = |f: &mut dyn FnMut()
+            -> Result<Self, crate::core_vm::IsolateBootError>| {
             if let Some(ref st) = isolate_state {
                 st.enter_scope(f)
             } else {
@@ -1724,10 +1770,12 @@ impl CoreVm {
                     resources
                         .restore_boot_descriptor_at(*id, desc)
                         .ok_or_else(|| {
-                            SnapshotDecodeError::RehydrateFailed(format!(
-                                "failed to restore BootColdDescriptor at {:?}",
-                                id
-                            ))
+                            crate::core_vm::IsolateBootError::SnapshotDecode(
+                                SnapshotDecodeError::RehydrateFailed(format!(
+                                    "failed to restore BootColdDescriptor at {:?}",
+                                    id
+                                )),
+                            )
                         })?
                 };
                 cold_map.insert(*id, cref);
@@ -1833,7 +1881,7 @@ impl CoreVm {
 
             #[cfg(feature = "ets")]
             let ets_registry = {
-                let reg = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
+                let reg = Arc::new(dreamvm_ets::registry::CoreEtsRegistry::with_atoms(
                     Arc::clone(&atoms),
                 ));
                 let ets_snaps: Vec<EtsTableSnapshot> = image
@@ -1875,14 +1923,20 @@ impl CoreVm {
                     .collect();
                 reg.restore_boot_snapshot(image.ets_next_id, ets_snaps)
                     .map_err(|e| {
-                        SnapshotDecodeError::RehydrateFailed(format!("ETS restore failed: {e:?}"))
+                        crate::core_vm::IsolateBootError::SnapshotDecode(
+                            SnapshotDecodeError::RehydrateFailed(format!(
+                                "ETS restore failed: {e:?}"
+                            )),
+                        )
                     })?;
                 reg
             };
             #[cfg(not(feature = "ets"))]
             if !image.ets_tables.is_empty() {
-                return Err(SnapshotDecodeError::RehydrateFailed(
-                    "snapshot contains ETS tables, which require feature `ets`".to_owned(),
+                return Err(crate::core_vm::IsolateBootError::SnapshotDecode(
+                    SnapshotDecodeError::RehydrateFailed(
+                        "snapshot contains ETS tables, which require feature `ets`".to_owned(),
+                    ),
                 ));
             }
 
@@ -1911,10 +1965,12 @@ impl CoreVm {
                     .cloned()
                     .or_else(|| fallback_mod.clone())
                     .ok_or_else(|| {
-                        SnapshotDecodeError::RehydrateFailed(format!(
-                            "missing active_mod_id={} for actor {:?}",
-                            a.active_mod_id, a.pid
-                        ))
+                        crate::core_vm::IsolateBootError::SnapshotDecode(
+                            SnapshotDecodeError::RehydrateFailed(format!(
+                                "missing active_mod_id={} for actor {:?}",
+                                a.active_mod_id, a.pid
+                            )),
+                        )
                     })?;
                 let bins = a
                     .bin_slots
@@ -1978,6 +2034,12 @@ impl CoreVm {
                 image.kernel_io_ready,
                 isolate_state.clone(),
             );
+            if preload_boot_support {
+                vm.preload_boot_support_modules()?;
+            }
+            for (bytes, label) in host_beam_modules {
+                vm.load_bytes(bytes, label)?;
+            }
             if let Some(ref st) = isolate_state {
                 st.apply_realm_policies(&mut vm);
             }
@@ -2893,17 +2955,17 @@ mod tests {
 
     #[test]
     fn snapshot_validates_reference_watermark_range() {
-        let mut vm = CoreVm::with_config(CoreVmConfig {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
             schedulers: 1,
             multi_threaded: false,
-            ..CoreVmConfig::default()
+            ..VmIsolateConfig::default()
         });
         let captured = vm.capture_snapshot_before_listen().unwrap();
         let watermark = captured.min_next_ref_id();
         let valid = captured.to_bytes();
         let decoded = PrevalidatedBootImage::from_bytes(&valid).unwrap();
         assert_eq!(decoded.min_next_ref_id(), watermark);
-        assert!(CoreVm::from_snapshot(&decoded).is_ok());
+        assert!(VmIsolate::from_snapshot(&decoded).is_ok());
         let decode_with_watermark = |watermark: u64| {
             let mut bytes = valid.clone();
             bytes[48..56].copy_from_slice(&watermark.to_le_bytes());
@@ -2913,7 +2975,7 @@ mod tests {
         };
         let unaligned = decode_with_watermark(watermark + 1).unwrap();
         assert_eq!(unaligned.min_next_ref_id(), watermark + 1);
-        assert!(CoreVm::from_snapshot(&unaligned).is_ok());
+        assert!(VmIsolate::from_snapshot(&unaligned).is_ok());
         for watermark in [0, REF_ID_LIMIT / 2 + 1, REF_ID_LIMIT, u64::MAX] {
             let result = decode_with_watermark(watermark);
             assert!(

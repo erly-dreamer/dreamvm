@@ -58,9 +58,6 @@ enum ExpansionTarget {
 fn native_facade_path() -> TokenStream2 {
     crate_name("dreamvm")
         .map(|found| found_crate_path(found, "dreamvm"))
-        .or_else(|_| {
-            crate_name("dreamvm-native").map(|found| found_crate_path(found, "dreamvm_native"))
-        })
         .unwrap_or_else(|_| quote!(::dreamvm))
 }
 

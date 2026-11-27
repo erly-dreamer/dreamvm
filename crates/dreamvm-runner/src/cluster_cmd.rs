@@ -30,7 +30,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
-use dreamvm_cluster::core_node::{CoreDreamNode, CoreNodesKind};
+use dreamvm_cluster::core_node::{CoreDreamNode, NodeVisibility};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use erly_dist::AsyncAdapter;
@@ -295,7 +295,7 @@ async fn probe_ping(args: ProbeArgs) -> u8 {
 async fn probe_nodes(args: ProbeArgs) -> u8 {
     match dial(&args).await {
         Ok(node) => {
-            for name in node.nodes_list(&[CoreNodesKind::Connected]) {
+            for name in node.nodes_list(&[NodeVisibility::Connected]) {
                 println!("{name}");
             }
             let _ = node

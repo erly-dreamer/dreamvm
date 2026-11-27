@@ -22,10 +22,10 @@ use dreamvm_core_word::RawWord;
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::EvalError;
 use dreamvm_host_runtime::core_host::{
-    CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreDest, CoreFiberCoroutine,
+    CoreAsyncCtx, CoreCallReply, CoreCastAction, CoreDeferredReply, CoreFiberCoroutine,
     CoreFiberCtx, CoreFiberStep, CoreProcessSpec, CoreRecvTimeoutError, CoreScopeError,
     CoreServiceCtx, CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreTypedService,
-    CoreVm, CoreVmConfig,
+    CoreVm, CoreVmConfig, ProcessDest,
 };
 use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
@@ -142,7 +142,7 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     // Self-call must reject immediately with `CallingSelf`.
                     let self_err: Result<i64, CallError> = ctx
                         .call(
-                            CoreDest::RawPid(ctx.raw_pid()),
+                            ProcessDest::from(ctx.raw_pid()),
                             &1_i64,
                             Duration::from_millis(50),
                         )
@@ -152,7 +152,7 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     // Dead / unknown named target must reject with `NoProc`.
                     let noproc_err: Result<i64, CallError> = ctx
                         .call(
-                            CoreDest::Named("missing_target".to_owned()),
+                            ProcessDest::from("missing_target".to_owned()),
                             &1_i64,
                             Duration::from_millis(50),
                         )
@@ -162,7 +162,7 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     // Normal `$gen_call` succeeds and decodes typed reply.
                     let sum: i64 = ctx
                         .call(
-                            CoreDest::RawPid(echo_pid),
+                            ProcessDest::from(echo_pid),
                             &23_i64,
                             Duration::from_millis(200),
                         )
@@ -174,7 +174,7 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     // First test `LocalTimerWheel` call timeout!
                     let timeout_err: Result<i64, CallError> = ctx
                         .call(
-                            CoreDest::RawPid(echo_pid),
+                            ProcessDest::from(echo_pid),
                             &-999_i64,
                             Duration::from_millis(20),
                         )
@@ -185,7 +185,7 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     // poll once to arm `PendingRequest` and send `{'$gen_call', ...}`, then drop!
                     {
                         let mut fut = Box::pin(ctx.call::<i64, i64>(
-                            CoreDest::RawPid(echo_pid),
+                            ProcessDest::from(echo_pid),
                             &-888_i64,
                             Duration::from_millis(500),
                         ));
@@ -198,13 +198,13 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
                     // Trigger `EchoAddService` via cast to flush any held deferred replies (`-999`
                     // and `-888`) back toward our deactivated aliases; neither may pollute our mailbox!
                     node_for_caller
-                        .cast(CoreDest::RawPid(echo_pid), &777_i64)
+                        .cast(ProcessDest::from(echo_pid), &777_i64)
                         .expect("cast flush");
 
                     // Send ourselves a clean marker message and verify it is the VERY FIRST message
                     // received (zero stale alias replies or `'DOWN'` tuples in mailbox!).
                     ctx.send(
-                        CoreDest::RawPid(ctx.raw_pid()),
+                        ProcessDest::from(ctx.raw_pid()),
                         &("clean_mailbox".to_owned(), 42_i64),
                     )
                     .expect("self send");
@@ -266,7 +266,7 @@ fn core_thread_home_ceiling_drain_idle_probe_and_finalizer() {
                         .expect("receive release");
                     let echoed: i64 = ctx
                         .call(
-                            CoreDest::RawPid(svc_pid),
+                            ProcessDest::from(svc_pid),
                             &gate_val,
                             Duration::from_millis(200),
                         )
@@ -291,7 +291,7 @@ fn core_thread_home_ceiling_drain_idle_probe_and_finalizer() {
         ));
 
         // Release `t1` so it finishes, runs `DrainThreadIdle` + finalizer, and returns its permit!
-        node.send(CoreDest::RawPid(t1.raw_pid()), &32_i64)
+        node.send(ProcessDest::from(t1.raw_pid()), &32_i64)
             .expect("send release to t1");
         assert_eq!(
             t1_done_rx
@@ -512,7 +512,7 @@ fn core_typed_service_resource_owner_deferred_reply_and_stop() {
                 .expect("Add(15)"),
             25
         );
-        node.cast(CoreDest::Named("vault_svc".to_owned()), &10_i64)
+        node.cast(ProcessDest::from("vault_svc".to_owned()), &10_i64)
             .expect("cast +10");
         svc.send(&"bonus".to_owned()).expect("info +5");
 
@@ -619,7 +619,7 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
                 );
 
                 scope
-                    .send(CoreDest::RawPid(scope.raw_pid()), &9_i64)
+                    .send(ProcessDest::from(scope.raw_pid()), &9_i64)
                     .expect("self send");
                 let self_msg: i64 = scope
                     .recv_timeout(Duration::from_millis(100))
@@ -632,7 +632,7 @@ fn core_with_process_non_send_borrow_pdict_and_panic_cleanup() {
 
                 let reply: i64 = scope
                     .call(
-                        CoreDest::RawPid(svc_pid),
+                        ProcessDest::from(svc_pid),
                         &self_msg,
                         Duration::from_millis(200),
                     )
@@ -816,7 +816,7 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
             move |ctx: CoreAsyncCtx| async move {
                 let my_raw_pid = ctx.raw_pid();
                 ctx.send(
-                    CoreDest::RawPid(my_raw_pid),
+                    ProcessDest::from(my_raw_pid),
                     &Bif0GoMsg(my_raw_pid, AtomWrap("polyglot_beam@localhost")),
                 )
                 .expect("pre-seed own mailbox for .beam receive");
@@ -975,7 +975,7 @@ fn core_typed_service_panics_exit_with_rust_panic_message() {
             .spawn_service(FragileCoreService, None)
             .expect("spawn fragile core service 1");
         let call_panic = node.call_blocking::<i64, i64>(
-            CoreDest::RawPid(svc1.raw_pid()),
+            ProcessDest::from(svc1.raw_pid()),
             &1,
             Duration::from_secs(5),
         );
@@ -1038,7 +1038,7 @@ fn core_typed_service_panics_exit_with_rust_panic_message() {
             .spawn_service(FragileCoreService, None)
             .expect("spawn fragile core service 3");
         let stop_through_panic = node.call_blocking::<i64, i64>(
-            CoreDest::RawPid(svc3.raw_pid()),
+            ProcessDest::from(svc3.raw_pid()),
             &3,
             Duration::from_secs(5),
         );

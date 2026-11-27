@@ -63,7 +63,7 @@ fn a_restarted_registered_child_is_reachable_by_name_when_it_reports() {
                 Some(dreamvm_host_runtime::Delivery::Info(msg))
                     if msg.as_atom() == Some(atom("crash")) =>
                 {
-                    Err(dreamvm_host_runtime::FiberExit::stop("crashed"))
+                    Err(dreamvm_host_runtime::ProcessExit::stop("crashed"))
                 }
                 _ => Ok(()),
             }

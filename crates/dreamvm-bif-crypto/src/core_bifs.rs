@@ -1,4 +1,4 @@
-//! Direct Micro-Core `CoreBifRegistration` entries for all 44 OTP `crypto` NIF leaves,
+//! Direct `CoreBifRegistration` entries for all 44 OTP `crypto` NIF leaves,
 //! backed by `CoreBifEnv`, `SharedColdResourceTable` (`HDR_COLD_HANDLE`),
 //! and the crate's pure-Rust cryptographic engines.
 

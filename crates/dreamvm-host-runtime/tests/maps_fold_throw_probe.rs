@@ -24,7 +24,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::Vm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
@@ -32,10 +32,10 @@ mod selected_value;
 
 #[test]
 fn maps_fold_with_throwing_fun_returns_thrown_term() {
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     // maps:fold/3 has no HO intercept any more; its body lives in
     // maps.beam, which runs against the native erts_internal:map_next/3
-    // primitive. Preload the OTP module here so a code-path-free Vm
+    // primitive. Preload the OTP module here so a code-path-free VmIsolate
     // can still dispatch the call.
     vm.load_bytes(
         dreamvm_test_support::fixtures::otp_fixture_bytes("maps")

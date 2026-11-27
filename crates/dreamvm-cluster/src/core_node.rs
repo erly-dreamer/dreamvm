@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Next-Gen zero-AST Erlang distribution coordinator (`core_node`).
+//! Streaming Erlang distribution coordinator (`core_node`).
 //!
 //! [`CoreDreamNode`] and [`CoreDistributionRuntime`] re-host DREAM's node
 //! coordination onto:
@@ -152,7 +152,7 @@ pub fn core_node_can_admit_tx(queued_bytes: usize, max_bytes: usize) -> bool {
 /// Peer certificate verification posture for TLS distribution (`inet_tls_dist`).
 #[cfg(feature = "tls")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreTlsVerifyMode {
+pub enum TlsVerifyMode {
     /// Both ends present certificates verified against `ca_pem`.
     MutualAuth,
     /// Initiator verifies the acceptor's certificate against `ca_pem`.
@@ -164,16 +164,12 @@ pub enum CoreTlsVerifyMode {
 /// `erly_dist::tokio::tls`.
 #[cfg(feature = "tls")]
 #[derive(Debug, Clone)]
-pub struct CoreTlsConfig {
+pub struct NodeTlsConfig {
     inner: erly_dist::tokio::tls::DistTlsConfig,
 }
 
-/// Public SDK alias for [`CoreTlsConfig`].
 #[cfg(feature = "tls")]
-pub type NodeTlsConfig = CoreTlsConfig;
-
-#[cfg(feature = "tls")]
-impl CoreTlsConfig {
+impl NodeTlsConfig {
     /// Mutual-TLS distribution configuration from PEM file paths, with X.509
     /// CN/SAN node-name pinning enabled by default.
     #[must_use]
@@ -215,10 +211,10 @@ impl CoreTlsConfig {
 
     /// Returns the configured peer verification posture.
     #[must_use]
-    pub fn mode(&self) -> CoreTlsVerifyMode {
+    pub fn mode(&self) -> TlsVerifyMode {
         match self.inner.mode() {
-            erly_dist::tokio::tls::PeerVerifyMode::MutualAuth => CoreTlsVerifyMode::MutualAuth,
-            erly_dist::tokio::tls::PeerVerifyMode::ServerAuth => CoreTlsVerifyMode::ServerAuth,
+            erly_dist::tokio::tls::PeerVerifyMode::MutualAuth => TlsVerifyMode::MutualAuth,
+            erly_dist::tokio::tls::PeerVerifyMode::ServerAuth => TlsVerifyMode::ServerAuth,
         }
     }
 
@@ -249,13 +245,13 @@ impl CoreTlsConfig {
     fn build_client_config(
         &self,
         peer_node: NodeName,
-    ) -> Result<Arc<rustls::ClientConfig>, CoreNodeError> {
+    ) -> Result<Arc<rustls::ClientConfig>, DistNodeError> {
         self.inner
             .build_rustls_client_config(peer_node)
             .map_err(map_tls_config_err)
     }
 
-    fn build_server_config(&self) -> Result<Arc<rustls::ServerConfig>, CoreNodeError> {
+    fn build_server_config(&self) -> Result<Arc<rustls::ServerConfig>, DistNodeError> {
         self.inner
             .build_rustls_server_config()
             .map_err(map_tls_config_err)
@@ -263,12 +259,12 @@ impl CoreTlsConfig {
 }
 
 #[cfg(feature = "tls")]
-fn map_tls_config_err(err: erly_dist::tokio::tls::TlsDistTokioError) -> CoreNodeError {
+fn map_tls_config_err(err: erly_dist::tokio::tls::TlsDistTokioError) -> DistNodeError {
     match err {
         erly_dist::tokio::tls::TlsDistTokioError::TlsConfiguration(cfg_err) => {
             map_erly_cfg_err(cfg_err)
         }
-        other => CoreNodeError::TlsConfig {
+        other => DistNodeError::TlsConfig {
             path: "<tls>".to_owned(),
             reason: other.to_string(),
         },
@@ -276,23 +272,23 @@ fn map_tls_config_err(err: erly_dist::tokio::tls::TlsDistTokioError) -> CoreNode
 }
 
 #[cfg(feature = "tls")]
-fn map_erly_cfg_err(cfg_err: erly_dist::tokio::tls::ConfigError) -> CoreNodeError {
+fn map_erly_cfg_err(cfg_err: erly_dist::tokio::tls::ConfigError) -> DistNodeError {
     match cfg_err {
-        erly_dist::tokio::tls::ConfigError::Io { path, source } => CoreNodeError::TlsConfig {
+        erly_dist::tokio::tls::ConfigError::Io { path, source } => DistNodeError::TlsConfig {
             path: path.display().to_string(),
             reason: source.to_string(),
         },
         erly_dist::tokio::tls::ConfigError::InvalidPem { path, reason } => {
-            CoreNodeError::TlsConfig {
+            DistNodeError::TlsConfig {
                 path: path.display().to_string(),
                 reason,
             }
         }
-        erly_dist::tokio::tls::ConfigError::NoCertsInChain { path } => CoreNodeError::TlsConfig {
+        erly_dist::tokio::tls::ConfigError::NoCertsInChain { path } => DistNodeError::TlsConfig {
             path: path.display().to_string(),
             reason: "no certificate found in PEM".to_owned(),
         },
-        other => CoreNodeError::TlsConfig {
+        other => DistNodeError::TlsConfig {
             path: "<tls-config>".to_owned(),
             reason: other.to_string(),
         },
@@ -304,26 +300,22 @@ fn map_erly_cfg_err(cfg_err: erly_dist::tokio::tls::ConfigError) -> CoreNodeErro
 pub use erly_dist::tokio::quic::{QuicDistStats, QuicTransportTuning};
 
 /// Multi-stream QUIC (`inet_quic_dist`) configuration for [`CoreDreamNode`],
-/// combining [`CoreTlsConfig`] TLS 1.3 credentials and CN/SAN pinning with
+/// combining [`NodeTlsConfig`] TLS 1.3 credentials and CN/SAN pinning with
 /// [`QuicTransportTuning`] (`64` causal actor lanes plus `>= 256 KiB` ephemeral
 /// bulk streams by default).
 #[cfg(feature = "quic")]
 #[derive(Debug, Clone)]
-pub struct CoreQuicConfig {
-    tls: CoreTlsConfig,
+pub struct NodeQuicConfig {
+    tls: NodeTlsConfig,
     tuning: QuicTransportTuning,
 }
 
-/// Public SDK alias for [`CoreQuicConfig`].
 #[cfg(feature = "quic")]
-pub type NodeQuicConfig = CoreQuicConfig;
-
-#[cfg(feature = "quic")]
-impl CoreQuicConfig {
+impl NodeQuicConfig {
     /// Constructs a QUIC distribution configuration from `tls` with default
     /// multi-stream [`QuicTransportTuning`].
     #[must_use]
-    pub fn new(tls: CoreTlsConfig) -> Self {
+    pub fn new(tls: NodeTlsConfig) -> Self {
         Self {
             tls,
             tuning: QuicTransportTuning::default(),
@@ -337,7 +329,7 @@ impl CoreQuicConfig {
         key_pem: impl Into<PathBuf>,
         ca_pem: impl Into<PathBuf>,
     ) -> Self {
-        Self::new(CoreTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem))
+        Self::new(NodeTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem))
     }
 
     /// One-way server-auth QUIC distribution configuration from PEM file paths.
@@ -347,7 +339,7 @@ impl CoreQuicConfig {
         key_pem: impl Into<PathBuf>,
         ca_pem: impl Into<PathBuf>,
     ) -> Self {
-        Self::new(CoreTlsConfig::server_auth(cert_pem, key_pem, ca_pem))
+        Self::new(NodeTlsConfig::server_auth(cert_pem, key_pem, ca_pem))
     }
 
     /// Enables or disables X.509 CN/SAN node-name pinning (default `true`).
@@ -381,7 +373,7 @@ impl CoreQuicConfig {
 
     /// Borrows the TLS configuration.
     #[must_use]
-    pub fn tls(&self) -> &CoreTlsConfig {
+    pub fn tls(&self) -> &NodeTlsConfig {
         &self.tls
     }
 
@@ -392,9 +384,9 @@ impl CoreQuicConfig {
     }
 }
 
-/// Errors returned by [`CoreDreamNode`] and [`CoreDistributionRuntime`].
+/// Errors returned when configuring, listening, connecting, or sending on a distributed node (`NamedVm`).
 #[derive(Debug, thiserror::Error)]
-pub enum CoreNodeError {
+pub enum DistNodeError {
     /// Invalid node name or configuration parameter.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
@@ -494,7 +486,7 @@ pub enum CoreNodeError {
     CoreDist(#[from] CoreDistErr),
 }
 
-impl CoreNodeError {
+impl DistNodeError {
     /// EPMD refused to register the node name, OTP's `{error, duplicate_name}`
     /// (`erl_epmd:wait_for_reg_reply/2`).
     #[must_use]
@@ -534,7 +526,7 @@ pub enum CorePeerDirection {
 
 /// Filter argument matching Erlang's `nodes/0,1` BIF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreNodesKind {
+pub enum NodeVisibility {
     /// Connected visible peers (`nodes()` / `nodes(visible)`).
     Visible,
     /// Connected hidden peers (`nodes(hidden)`).
@@ -880,7 +872,7 @@ impl CorePeerHandle {
             .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    fn enqueue_cmd(&self, cmd: CorePeerCmd, check_backpressure: bool) -> Result<(), CoreNodeError> {
+    fn enqueue_cmd(&self, cmd: CorePeerCmd, check_backpressure: bool) -> Result<(), DistNodeError> {
         let admission = if check_backpressure {
             TxAdmission::Refuse
         } else {
@@ -918,10 +910,10 @@ impl CorePeerHandle {
         false
     }
 
-    fn enqueue_with(&self, cmd: CorePeerCmd, admission: TxAdmission) -> Result<(), CoreNodeError> {
+    fn enqueue_with(&self, cmd: CorePeerCmd, admission: TxAdmission) -> Result<(), DistNodeError> {
         let check_backpressure = admission != TxAdmission::Uncounted;
         if self.closed.load(Ordering::Acquire) {
-            return Err(CoreNodeError::NotConnected {
+            return Err(DistNodeError::NotConnected {
                 peer: self.peer_name.clone(),
             });
         }
@@ -944,7 +936,7 @@ impl CorePeerHandle {
                 self.pending_cmd_bytes
                     .fetch_sub(est_bytes, Ordering::AcqRel);
             }
-            return Err(CoreNodeError::TxQueueFull {
+            return Err(DistNodeError::TxQueueFull {
                 peer: self.peer_name.clone(),
                 queued_bytes: queued,
                 max_bytes: self.max_tx_queue_bytes,
@@ -958,13 +950,13 @@ impl CorePeerHandle {
                         .fetch_sub(est_bytes, Ordering::AcqRel);
                 }
                 if check_backpressure {
-                    Err(CoreNodeError::TxQueueFull {
+                    Err(DistNodeError::TxQueueFull {
                         peer: self.peer_name.clone(),
                         queued_bytes: queued.max(self.max_tx_queue_bytes),
                         max_bytes: self.max_tx_queue_bytes,
                     })
                 } else {
-                    Err(CoreNodeError::PeerChannelUnavailable {
+                    Err(DistNodeError::PeerChannelUnavailable {
                         peer: self.peer_name.clone(),
                     })
                 }
@@ -974,15 +966,15 @@ impl CorePeerHandle {
                     self.pending_cmd_bytes
                         .fetch_sub(est_bytes, Ordering::AcqRel);
                 }
-                Err(CoreNodeError::NotConnected {
+                Err(DistNodeError::NotConnected {
                     peer: self.peer_name.clone(),
                 })
             }
         }
     }
 
-    async fn enqueue_pending_send(&self, cmd: CorePeerCmd) -> Result<(), CoreNodeError> {
-        let disconnected = || CoreNodeError::NotConnected {
+    async fn enqueue_pending_send(&self, cmd: CorePeerCmd) -> Result<(), DistNodeError> {
+        let disconnected = || DistNodeError::NotConnected {
             peer: self.peer_name.clone(),
         };
         let permit = self.cmd_tx.reserve().await.map_err(|_| disconnected())?;
@@ -1552,13 +1544,13 @@ impl CoreSharedState {
         &self,
         peer: &NodeName,
         observed_connection_id: Option<u64>,
-    ) -> Result<Option<PeerPoolEntry>, CoreNodeError> {
+    ) -> Result<Option<PeerPoolEntry>, DistNodeError> {
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         if peers
             .get(peer)
             .is_some_and(|entry| Some(entry.handle.connection_id) != observed_connection_id)
         {
-            return Err(CoreNodeError::HandshakeFailed(format!(
+            return Err(DistNodeError::HandshakeFailed(format!(
                 "connection to '{peer}' changed during pending handshake"
             )));
         }
@@ -1883,7 +1875,7 @@ impl CoreSharedState {
         sender_key_u64: u64,
         inner_frames: Vec<Vec<u8>>,
         admission: TxAdmission,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         if inner_frames.is_empty() {
             return Ok(());
         }
@@ -1899,10 +1891,10 @@ impl CoreSharedState {
         &self,
         dst: &NodeName,
         sender_key_u64: u64,
-    ) -> Result<(CorePeerHandle, SenderKey), CoreNodeError> {
+    ) -> Result<(CorePeerHandle, SenderKey), DistNodeError> {
         let cores = self.connected_core_peers();
         let Some(relay_core) = select_hub_relay(sender_key_u64, dst, &cores) else {
-            return Err(CoreNodeError::NotConnected { peer: dst.clone() });
+            return Err(DistNodeError::NotConnected { peer: dst.clone() });
         };
         let handle = self
             .peers
@@ -1911,7 +1903,7 @@ impl CoreSharedState {
             .get(relay_core)
             .filter(|e| !e.handle.is_closed())
             .map(|e| e.handle.clone())
-            .ok_or_else(|| CoreNodeError::NotConnected { peer: dst.clone() })?;
+            .ok_or_else(|| DistNodeError::NotConnected { peer: dst.clone() })?;
         let sender = SenderKey::Routed {
             src_hash: hub_node_hash(self.local_name().as_str().as_bytes()),
             sender_key: sender_key_u64,
@@ -1925,7 +1917,7 @@ impl CoreSharedState {
         sender_key_u64: u64,
         sender: SenderKey,
         inner: &[u8],
-    ) -> Result<CorePeerCmd, CoreNodeError> {
+    ) -> Result<CorePeerCmd, DistNodeError> {
         let body = encode_hub_routed_body(
             MAX_HUB_ROUTE_TTL,
             self.local_name().as_str(),
@@ -1934,7 +1926,7 @@ impl CoreSharedState {
             sender_key_u64,
             inner,
         )
-        .ok_or(CoreNodeError::CoreDist(CoreDistErr::Encode(
+        .ok_or(DistNodeError::CoreDist(CoreDistErr::Encode(
             EtfEncodeErr::SystemLimit,
         )))?;
         Ok(CorePeerCmd::RawRoutedFrame { sender, body })
@@ -1947,7 +1939,7 @@ impl CoreSharedState {
         sender_key_u64: u64,
         admission: TxAdmission,
         f: F,
-    ) -> Result<(), CoreNodeError>
+    ) -> Result<(), DistNodeError>
     where
         F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
     {
@@ -1960,12 +1952,12 @@ impl CoreSharedState {
         dst: &NodeName,
         hint_slot: Option<NodeSlot>,
         f: F,
-    ) -> Result<Vec<Vec<u8>>, CoreNodeError>
+    ) -> Result<Vec<Vec<u8>>, DistNodeError>
     where
         F: FnOnce(&mut CoreDistPeer) -> Result<(), CoreDistErr>,
     {
         if self.connected_core_peers().is_empty() {
-            return Err(CoreNodeError::NotConnected { peer: dst.clone() });
+            return Err(DistNodeError::NotConnected { peer: dst.clone() });
         }
         let mut map = self.routed_peers.lock().unwrap_or_else(|e| e.into_inner());
         let vp = self.ensure_routed_peer_entry(&mut map, dst, hint_slot);
@@ -2059,15 +2051,15 @@ impl CoreSharedState {
 // CoreDreamNode
 // ============================================================================
 
-/// Next-Gen zero-AST Erlang distribution node coordinator.
+/// Zero-AST Erlang distribution node coordinator (`TestNode` in `dreamvm-test`).
 pub struct CoreDreamNode {
     shared: Arc<CoreSharedState>,
     epmd_addr: SocketAddr,
     erl_dist_port: Option<u16>,
     #[cfg(feature = "tls")]
-    tls: Option<CoreTlsConfig>,
+    tls: Option<NodeTlsConfig>,
     #[cfg(feature = "quic")]
-    quic: Option<CoreQuicConfig>,
+    quic: Option<NodeQuicConfig>,
     connect_timeout: Duration,
     handshake_timeout: Duration,
     listener: RwLock<Option<Arc<TcpListener>>>,
@@ -2087,17 +2079,17 @@ impl CoreDreamNode {
     /// [`connect_node`](Self::connect_node) is called.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError::InvalidConfig`] if `default_cookie` contains NUL bytes.
+    /// Returns [`DistNodeError::InvalidConfig`] if `default_cookie` contains NUL bytes.
     pub fn start(
         local_name: NodeName,
         default_cookie: impl Into<String>,
         atoms: Arc<AtomTable>,
         nodes: Arc<NodeIdentityTable>,
         dir: Arc<PidSlotDirectory>,
-    ) -> Result<Self, CoreNodeError> {
+    ) -> Result<Self, DistNodeError> {
         let cookie = default_cookie.into();
         if cookie.as_bytes().contains(&0) {
-            return Err(CoreNodeError::InvalidConfig(
+            return Err(DistNodeError::InvalidConfig(
                 "cookie must not contain NUL bytes".to_owned(),
             ));
         }
@@ -2182,7 +2174,7 @@ impl CoreDreamNode {
     /// Configures TLS distribution (`inet_tls_dist`) for both inbound and outbound links.
     #[cfg(feature = "tls")]
     #[must_use]
-    pub fn with_tls(mut self, tls: CoreTlsConfig) -> Self {
+    pub fn with_tls(mut self, tls: NodeTlsConfig) -> Self {
         self.tls = Some(tls);
         self
     }
@@ -2191,7 +2183,7 @@ impl CoreDreamNode {
     /// and outbound links.
     #[cfg(feature = "quic")]
     #[must_use]
-    pub fn with_quic(mut self, quic: CoreQuicConfig) -> Self {
+    pub fn with_quic(mut self, quic: NodeQuicConfig) -> Self {
         self.quic = Some(quic);
         self
     }
@@ -2314,8 +2306,8 @@ impl CoreDreamNode {
     /// or peer `Core` nodes on a `Core`), returning how many uplinks are connected.
     ///
     /// # Errors
-    /// Returns the last [`CoreNodeError`] if zero uplinks could be connected.
-    pub async fn connect_topology_uplinks(&self) -> Result<usize, CoreNodeError> {
+    /// Returns the last [`DistNodeError`] if zero uplinks could be connected.
+    pub async fn connect_topology_uplinks(&self) -> Result<usize, DistNodeError> {
         let targets = self.selected_core_uplinks();
         if targets.is_empty() {
             return Ok(0);
@@ -2662,14 +2654,14 @@ impl CoreDreamNode {
 
     /// Enumerates nodes matching `kind`, mirroring OTP `erlang:nodes/0,1`.
     #[must_use]
-    pub fn nodes(&self, kind: CoreNodesKind) -> Vec<NodeName> {
+    pub fn nodes(&self, kind: NodeVisibility) -> Vec<NodeName> {
         self.nodes_list(&[kind])
     }
 
     /// Enumerates the deduplicated union of `kinds` in OTP `erlang:nodes/1` category order
     /// (`disconnected_known -> hidden -> visible -> this`).
     #[must_use]
-    pub fn nodes_list(&self, kinds: &[CoreNodesKind]) -> Vec<NodeName> {
+    pub fn nodes_list(&self, kinds: &[NodeVisibility]) -> Vec<NodeName> {
         if kinds.is_empty() {
             return Vec::new();
         }
@@ -2679,14 +2671,14 @@ impl CoreDreamNode {
         let mut want_known = false;
         for kind in kinds {
             match kind {
-                CoreNodesKind::Visible => want_visible = true,
-                CoreNodesKind::Hidden => want_hidden = true,
-                CoreNodesKind::Connected => {
+                NodeVisibility::Visible => want_visible = true,
+                NodeVisibility::Hidden => want_hidden = true,
+                NodeVisibility::Connected => {
                     want_visible = true;
                     want_hidden = true;
                 }
-                CoreNodesKind::This => want_this = true,
-                CoreNodesKind::Known => {
+                NodeVisibility::This => want_this = true,
+                NodeVisibility::Known => {
                     want_known = true;
                     want_hidden = true;
                     want_visible = true;
@@ -2863,15 +2855,15 @@ impl CoreDreamNode {
     /// so this node does not contact EPMD. Must run inside a Tokio runtime.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if already listening or `listener` cannot be adopted.
+    /// Returns [`DistNodeError`] if already listening or `listener` cannot be adopted.
     pub fn adopt_listener(
         &self,
         listener: std::net::TcpListener,
         creation: u32,
-    ) -> Result<SocketAddr, CoreNodeError> {
+    ) -> Result<SocketAddr, DistNodeError> {
         let mut slot = self.listener.write().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
-            return Err(CoreNodeError::AlreadyListening);
+            return Err(DistNodeError::AlreadyListening);
         }
         listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
@@ -2910,10 +2902,10 @@ impl CoreDreamNode {
     /// `erl_dist_port` bypass is configured.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if already listening, socket bind fails, or EPMD registration fails.
-    pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, CoreNodeError> {
+    /// Returns [`DistNodeError`] if already listening, socket bind fails, or EPMD registration fails.
+    pub async fn listen(&self, bind_addr: SocketAddr) -> Result<SocketAddr, DistNodeError> {
         if self.has_bound_listener() {
-            return Err(CoreNodeError::AlreadyListening);
+            return Err(DistNodeError::AlreadyListening);
         }
         self.shared.shutting_down.store(false, Ordering::Release);
         let target_addr = match self.erl_dist_port {
@@ -2965,8 +2957,8 @@ impl CoreDreamNode {
     async fn listen_quic(
         &self,
         target_addr: SocketAddr,
-        quic_cfg: &CoreQuicConfig,
-    ) -> Result<SocketAddr, CoreNodeError> {
+        quic_cfg: &NodeQuicConfig,
+    ) -> Result<SocketAddr, DistNodeError> {
         let mut accept_opts =
             erly_dist::tokio::quic::QuicAcceptOptions::from_dist_tls(quic_cfg.tls.as_dist_tls())
                 .map_err(map_erly_cfg_err)?;
@@ -3038,8 +3030,8 @@ impl CoreDreamNode {
     /// Accepts and completes one inbound peer connection (`5`-step OTP 29 handshake).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if not listening, accept fails, or handshake fails.
-    pub async fn accept_one(&self) -> Result<NodeName, CoreNodeError> {
+    /// Returns [`DistNodeError`] if not listening, accept fails, or handshake fails.
+    pub async fn accept_one(&self) -> Result<NodeName, DistNodeError> {
         #[cfg(feature = "quic")]
         let maybe_ql = {
             let guard = self.quic_listener.read().unwrap_or_else(|e| e.into_inner());
@@ -3050,7 +3042,7 @@ impl CoreDreamNode {
             let conn = ql.lock().await.accept().await.map_err(map_quic_err)?;
             let peer_name = conn.peer().name.clone();
             if !admit_quic_peer(&self.shared, conn, CorePeerDirection::Inbound) {
-                return Err(CoreNodeError::HandshakeFailed(
+                return Err(DistNodeError::HandshakeFailed(
                     "inbound QUIC peer rejected at admission".to_owned(),
                 ));
             }
@@ -3061,7 +3053,7 @@ impl CoreDreamNode {
             let guard = self.listener.read().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(Arc::clone)
         }
-        .ok_or(CoreNodeError::NotListening)?;
+        .ok_or(DistNodeError::NotListening)?;
 
         let (stream, _addr) = tcp_listener.accept().await?;
         accept_socket_and_admit(
@@ -3076,7 +3068,7 @@ impl CoreDreamNode {
 
     /// Where a dial to `peer` connects: the peer resolver's answer when one is
     /// installed, otherwise `ERL_DIST_PORT` or this node's EPMD lookup.
-    async fn peer_address(&self, peer: &NodeName) -> Result<SocketAddr, CoreNodeError> {
+    async fn peer_address(&self, peer: &NodeName) -> Result<SocketAddr, DistNodeError> {
         let resolver = self
             .shared
             .peer_resolver
@@ -3088,7 +3080,7 @@ impl CoreDreamNode {
                 .await
                 .ok()
                 .flatten()
-                .ok_or_else(|| CoreNodeError::PeerNotRegistered { peer: peer.clone() });
+                .ok_or_else(|| DistNodeError::PeerNotRegistered { peer: peer.clone() });
         }
         let peer_port = if let Some(fixed_port) = self.erl_dist_port {
             fixed_port
@@ -3102,7 +3094,7 @@ impl CoreDreamNode {
             match resp {
                 PortResponse::Found(reg) => reg.port,
                 PortResponse::NotFound { .. } => {
-                    return Err(CoreNodeError::PeerNotRegistered { peer: peer.clone() });
+                    return Err(DistNodeError::PeerNotRegistered { peer: peer.clone() });
                 }
             }
         };
@@ -3115,8 +3107,8 @@ impl CoreDreamNode {
     /// `Ok(false)` when admission is refused and there is no live connection to `peer`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if address resolution, TCP/TLS connect, or handshake fails.
-    pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+    /// Returns [`DistNodeError`] if address resolution, TCP/TLS connect, or handshake fails.
+    pub async fn connect_node(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
         if *peer == self.shared.local_name() || self.is_connected(peer) {
             return Ok(true);
         }
@@ -3236,7 +3228,7 @@ impl CoreDreamNode {
         }
     }
 
-    async fn await_simultaneous_inbound(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+    async fn await_simultaneous_inbound(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
         // Our outbound dial yielded to the greater-named peer's simultaneous inbound
         // connection (`nok` or remarked `alive`). Wait boundedly for that inbound
         // handshake to complete and admit the peer, mirroring `net_kernel:reply_waiting`.
@@ -3252,7 +3244,7 @@ impl CoreDreamNode {
                 return if self.is_connected(peer) {
                     Ok(true)
                 } else {
-                    Err(CoreNodeError::HandshakeFailed(
+                    Err(DistNodeError::HandshakeFailed(
                         "simultaneous inbound connection did not complete before timeout"
                             .to_owned(),
                     ))
@@ -3267,8 +3259,8 @@ impl CoreDreamNode {
         peer: &NodeName,
         peer_addr: SocketAddr,
         dial_token: u64,
-        quic_cfg: &CoreQuicConfig,
-    ) -> Result<QuicDialOutcome, CoreNodeError> {
+        quic_cfg: &NodeQuicConfig,
+    ) -> Result<QuicDialOutcome, DistNodeError> {
         let endpoint = {
             let mut guard = self
                 .quic_client_endpoint
@@ -3318,7 +3310,7 @@ impl CoreDreamNode {
             .shared
             .handshake_cookie(peer, self.handshake_timeout)
             .await
-            .map_err(|e| CoreNodeError::HandshakeFailed(format!("cookie for '{peer}': {e}")))?;
+            .map_err(|e| DistNodeError::HandshakeFailed(format!("cookie for '{peer}': {e}")))?;
         let local_id = self.shared.handshake_identity(HandshakeRole::Initiator);
 
         match endpoint
@@ -3343,11 +3335,11 @@ impl CoreDreamNode {
         peer: &NodeName,
         peer_addr: SocketAddr,
         dial_token: u64,
-    ) -> Result<InitiatorDialOutcome, CoreNodeError> {
+    ) -> Result<InitiatorDialOutcome, DistNodeError> {
         let tcp = time::timeout(self.connect_timeout, TcpStream::connect(peer_addr))
             .await
             .map_err(|_| {
-                CoreNodeError::Io(std::io::Error::new(
+                DistNodeError::Io(std::io::Error::new(
                     ErrorKind::TimedOut,
                     "TCP connect timeout",
                 ))
@@ -3372,7 +3364,7 @@ impl CoreDreamNode {
                     time::timeout(self.handshake_timeout, connector.connect(server_name, tcp))
                         .await
                         .map_err(|_| {
-                            CoreNodeError::Io(std::io::Error::new(
+                            DistNodeError::Io(std::io::Error::new(
                                 ErrorKind::TimedOut,
                                 "TLS connect handshake timeout",
                             ))
@@ -3390,7 +3382,7 @@ impl CoreDreamNode {
             .shared
             .handshake_cookie(peer, self.handshake_timeout)
             .await
-            .map_err(|e| CoreNodeError::HandshakeFailed(format!("cookie for '{peer}': {e}")))?;
+            .map_err(|e| DistNodeError::HandshakeFailed(format!("cookie for '{peer}': {e}")))?;
         let local_id = self.shared.handshake_identity(HandshakeRole::Initiator);
         run_initiator_handshake(
             stream,
@@ -3410,8 +3402,8 @@ impl CoreDreamNode {
     /// Returns `Ok(true)` if `peer` was connected and torn down, `Ok(false)` if not connected.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] only on unexpected internal channel errors.
-    pub async fn disconnect_node(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+    /// Returns [`DistNodeError`] only on unexpected internal channel errors.
+    pub async fn disconnect_node(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
         let Some(disconnect) = self.begin_disconnect(peer) else {
             return Ok(false);
         };
@@ -3614,19 +3606,19 @@ impl CoreDreamNode {
     // Zero-AST Outbound Sends & Control Signals (`CoreDistPeer` Bridge)
     // ========================================================================
 
-    fn get_peer_handle(&self, peer: &NodeName) -> Result<CorePeerHandle, CoreNodeError> {
+    fn get_peer_handle(&self, peer: &NodeName) -> Result<CorePeerHandle, DistNodeError> {
         let guard = self.shared.peers.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .get(peer)
             .filter(|e| !e.handle.is_closed())
             .map(|e| e.handle.clone())
-            .ok_or_else(|| CoreNodeError::NotConnected { peer: peer.clone() })
+            .ok_or_else(|| DistNodeError::NotConnected { peer: peer.clone() })
     }
 
     /// Sends a [`DetachedTerm`] to a remote PID (`DOP_SEND` / `DOP_SEND_TT`).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if peer is disconnected, backpressured, or channel closed.
+    /// Returns [`DistNodeError`] if peer is disconnected, backpressured, or channel closed.
     pub fn send_detached_to_pid(
         &self,
         peer: &NodeName,
@@ -3634,7 +3626,7 @@ impl CoreDreamNode {
         remote_id_serial: u64,
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         self.send_detached_to_pid_with(
             peer,
             to_slot,
@@ -3654,7 +3646,7 @@ impl CoreDreamNode {
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
         admission: TxAdmission,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         self.send_vm_command(
             peer,
             CorePeerCmd::SendPid {
@@ -3673,7 +3665,7 @@ impl CoreDreamNode {
         peer: &NodeName,
         cmd: CorePeerCmd,
         admission: TxAdmission,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_with(cmd, admission),
             Err(_) if self.should_route_via_core(peer) => {
@@ -3689,7 +3681,7 @@ impl CoreDreamNode {
         &self,
         peer: &NodeName,
         cmd: CorePeerCmd,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_pending_send(cmd).await,
             Err(_) if self.should_route_via_core(peer) => {
@@ -3715,7 +3707,7 @@ impl CoreDreamNode {
         &self,
         peer: &NodeName,
         cmd: &CorePeerCmd,
-    ) -> Result<(u64, Vec<Vec<u8>>), CoreNodeError> {
+    ) -> Result<(u64, Vec<Vec<u8>>), DistNodeError> {
         let (from, slot, payload, token) = match cmd {
             CorePeerCmd::SendPid {
                 from_local_pid,
@@ -3804,7 +3796,7 @@ impl CoreDreamNode {
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to a remote PID (`DOP_SEND`).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `to_remote_pid` is not an external pid or peer queue is full.
+    /// Returns [`DistNodeError`] if `to_remote_pid` is not an external pid or peer queue is full.
     pub fn send_to_pid(
         &self,
         peer: &NodeName,
@@ -3812,7 +3804,7 @@ impl CoreDreamNode {
         to_remote_pid: RawWord,
         payload: RawWord,
         trace_token: Option<RawWord>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         let (to_slot, remote_id_serial) = read_external_pid_from_source(src, to_remote_pid)?;
         let det_payload = copy_from_source_to_detached(src, payload)?;
         let det_tok = match trace_token {
@@ -3825,7 +3817,7 @@ impl CoreDreamNode {
     /// Sends a [`DetachedTerm`] to a registered name on `peer` (`DOP_REG_SEND` / `DOP_REG_SEND_TT`).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if peer is disconnected or backpressured.
+    /// Returns [`DistNodeError`] if peer is disconnected or backpressured.
     pub fn reg_send_detached(
         &self,
         peer: &NodeName,
@@ -3833,7 +3825,7 @@ impl CoreDreamNode {
         to_name_atom: u32,
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         self.send_vm_command(
             peer,
             CorePeerCmd::RegSend {
@@ -3849,7 +3841,7 @@ impl CoreDreamNode {
     /// Sends a term from `src` (`TurnRead` / `&HeapMut`) to `{RegName, Peer}` (`DOP_REG_SEND`).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if term encoding fails or peer queue is full.
+    /// Returns [`DistNodeError`] if term encoding fails or peer queue is full.
     pub fn reg_send(
         &self,
         peer: &NodeName,
@@ -3858,7 +3850,7 @@ impl CoreDreamNode {
         src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
         payload: RawWord,
         trace_token: Option<RawWord>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         let det_payload = copy_from_source_to_detached(src, payload)?;
         let det_tok = match trace_token {
             Some(tok) => Some(copy_from_source_to_detached(src, tok)?),
@@ -3870,14 +3862,14 @@ impl CoreDreamNode {
     /// Sends `DOP_LINK (1)` establishing a cross-node link.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn link(
         &self,
         peer: &NodeName,
         from_local_pid: RawWord,
         to_slot: NodeSlot,
         remote_id_serial: u64,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::Link {
@@ -3905,7 +3897,7 @@ impl CoreDreamNode {
     /// Sends `DOP_UNLINK_ID (35)`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn unlink_id(
         &self,
         peer: &NodeName,
@@ -3913,7 +3905,7 @@ impl CoreDreamNode {
         from_local_pid: RawWord,
         to_slot: NodeSlot,
         remote_id_serial: u64,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::UnlinkId {
@@ -3955,7 +3947,7 @@ impl CoreDreamNode {
     /// `'DOWN'` starts with `tag` when one is given.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn monitor_p(
         &self,
         peer: &NodeName,
@@ -3963,7 +3955,7 @@ impl CoreDreamNode {
         target: CoreMonitorTarget,
         mon_ref_id: u64,
         tag: Option<DetachedTerm>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::MonitorP {
@@ -4005,14 +3997,14 @@ impl CoreDreamNode {
     /// Sends `DOP_DEMONITOR_P (20)`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn demonitor_p(
         &self,
         peer: &NodeName,
         watcher_local_pid: RawWord,
         target: CoreMonitorTarget,
         mon_ref_id: u64,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::DemonitorP {
@@ -4042,7 +4034,7 @@ impl CoreDreamNode {
     /// Sends `DOP_EXIT` / `DOP_PAYLOAD_EXIT`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn exit(
         &self,
         peer: &NodeName,
@@ -4050,7 +4042,7 @@ impl CoreDreamNode {
         to_slot: NodeSlot,
         remote_id_serial: u64,
         reason: DetachedTerm,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::Exit {
@@ -4091,7 +4083,7 @@ impl CoreDreamNode {
     /// Sends `DOP_EXIT2` / `DOP_PAYLOAD_EXIT2`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn exit2(
         &self,
         peer: &NodeName,
@@ -4099,7 +4091,7 @@ impl CoreDreamNode {
         to_slot: NodeSlot,
         remote_id_serial: u64,
         reason: DetachedTerm,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::Exit2 {
@@ -4141,14 +4133,14 @@ impl CoreDreamNode {
     /// (`DOP_ALTACT_SIG_SEND (37)` with the alias and exit flags).
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    /// Returns [`DistNodeError`] if `peer` is not connected or backpressured.
     pub fn alias_exit(
         &self,
         peer: &NodeName,
         from_local_pid: RawWord,
         remote_alias_ref: RemoteWireRef,
         reason: DetachedTerm,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::AliasExit {
@@ -4187,7 +4179,7 @@ impl CoreDreamNode {
     /// Sends `DOP_ALIAS_SEND (33)`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    /// Returns [`DistNodeError`] if `peer` is not connected or backpressured.
     pub fn alias_send(
         &self,
         peer: &NodeName,
@@ -4195,7 +4187,7 @@ impl CoreDreamNode {
         remote_alias_ref: RemoteWireRef,
         payload: DetachedTerm,
         trace_token: Option<DetachedTerm>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         self.send_vm_command(
             peer,
             CorePeerCmd::AliasSend {
@@ -4212,7 +4204,7 @@ impl CoreDreamNode {
     /// `{reply_tag, ...}`, and `{monitor, [{tag, ...}]}` delivery policies.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected or backpressured.
+    /// Returns [`DistNodeError`] if `peer` is not connected or backpressured.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_request_with_policy(
         &self,
@@ -4229,7 +4221,7 @@ impl CoreDreamNode {
         reply_tag: Option<DetachedTerm>,
         monitor_tag: Option<DetachedTerm>,
         trace_token: Option<DetachedTerm>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::SpawnRequest {
@@ -4318,7 +4310,7 @@ impl CoreDreamNode {
     /// Sends `DOP_SPAWN_REPLY (31)`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if `peer` is not connected.
+    /// Returns [`DistNodeError`] if `peer` is not connected.
     pub fn spawn_reply(
         &self,
         peer: &NodeName,
@@ -4327,7 +4319,7 @@ impl CoreDreamNode {
         to_id_serial: u64,
         flags: u64,
         result: Result<RawWord, u32>,
-    ) -> Result<(), CoreNodeError> {
+    ) -> Result<(), DistNodeError> {
         match self.get_peer_handle(peer) {
             Ok(handle) => handle.enqueue_cmd(
                 CorePeerCmd::SpawnReply {
@@ -4449,22 +4441,22 @@ impl CoreDistributionRuntime {
     /// [`Self::start_with_epmd`].
     ///
     /// # Errors
-    /// Returns [`CoreNodeError::NotListening`] if `node` has no bound listener.
+    /// Returns [`DistNodeError::NotListening`] if `node` has no bound listener.
     pub fn start(
         node: CoreDreamNode,
         epmd_lease: Option<EpmdLease>,
-    ) -> Result<Self, CoreNodeError> {
+    ) -> Result<Self, DistNodeError> {
         Self::start_arc(Arc::new(node), epmd_lease)
     }
 
     /// Starts an inbound accept loop around a shared `Arc<CoreDreamNode>`.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError::NotListening`] if `node` has no bound listener.
+    /// Returns [`DistNodeError::NotListening`] if `node` has no bound listener.
     pub fn start_arc(
         node: Arc<CoreDreamNode>,
         epmd_lease: Option<EpmdLease>,
-    ) -> Result<Self, CoreNodeError> {
+    ) -> Result<Self, DistNodeError> {
         #[cfg(feature = "quic")]
         let maybe_quic_listener = {
             let guard = node.quic_listener.read().unwrap_or_else(|e| e.into_inner());
@@ -4515,7 +4507,7 @@ impl CoreDistributionRuntime {
             let guard = node.listener.read().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().map(Arc::clone)
         }
-        .ok_or(CoreNodeError::NotListening)?;
+        .ok_or(DistNodeError::NotListening)?;
 
         let (accept_stop, mut stop_rx) = watch::channel(false);
         let shared = Arc::clone(&node.shared);
@@ -4585,12 +4577,12 @@ impl CoreDistributionRuntime {
     /// Binds `node` to `listen_addr`, registers with `epmd_lease`, and spawns the accept loop.
     ///
     /// # Errors
-    /// Returns [`CoreNodeError`] if listening fails.
+    /// Returns [`DistNodeError`] if listening fails.
     pub async fn start_with_epmd(
         node: CoreDreamNode,
         listen_addr: SocketAddr,
         epmd_lease: Option<EpmdLease>,
-    ) -> Result<Self, CoreNodeError> {
+    ) -> Result<Self, DistNodeError> {
         let node = if let Some(ref lease) = epmd_lease {
             node.with_epmd(lease.address())
         } else {
@@ -4671,32 +4663,32 @@ enum QuicDialOutcome {
 }
 
 #[cfg(feature = "quic")]
-fn map_quic_err(err: erly_dist::tokio::quic::QuicDistError) -> CoreNodeError {
+fn map_quic_err(err: erly_dist::tokio::quic::QuicDistError) -> DistNodeError {
     match err {
         erly_dist::tokio::quic::QuicDistError::EpmdLookup(e)
-        | erly_dist::tokio::quic::QuicDistError::EpmdRegister(e) => CoreNodeError::Epmd(e),
+        | erly_dist::tokio::quic::QuicDistError::EpmdRegister(e) => DistNodeError::Epmd(e),
         erly_dist::tokio::quic::QuicDistError::PeerNotRegistered { name } => NodeName::parse(&name)
             .map_or_else(
-                |_| CoreNodeError::HandshakeFailed(format!("peer '{name}' not registered")),
-                |peer| CoreNodeError::PeerNotRegistered { peer },
+                |_| DistNodeError::HandshakeFailed(format!("peer '{name}' not registered")),
+                |peer| DistNodeError::PeerNotRegistered { peer },
             ),
         erly_dist::tokio::quic::QuicDistError::TlsConfiguration(cfg_err) => {
             map_erly_cfg_err(cfg_err)
         }
         erly_dist::tokio::quic::QuicDistError::AuthFailed { stage } => {
-            CoreNodeError::AuthFailed { stage }
+            DistNodeError::AuthFailed { stage }
         }
         erly_dist::tokio::quic::QuicDistError::MissingMandatoryFlags { missing } => {
-            CoreNodeError::MissingMandatoryFlags { missing }
+            DistNodeError::MissingMandatoryFlags { missing }
         }
         erly_dist::tokio::quic::QuicDistError::InvalidConfig { reason } => {
-            CoreNodeError::InvalidConfig(reason.to_owned())
+            DistNodeError::InvalidConfig(reason.to_owned())
         }
         erly_dist::tokio::quic::QuicDistError::EndpointBind { source, .. }
         | erly_dist::tokio::quic::QuicDistError::EndpointRebind(source) => {
-            CoreNodeError::Io(source)
+            DistNodeError::Io(source)
         }
-        other => CoreNodeError::HandshakeFailed(other.to_string()),
+        other => DistNodeError::HandshakeFailed(other.to_string()),
     }
 }
 
@@ -4736,25 +4728,25 @@ async fn resolve_peer_socket_addr(
     host: &str,
     port: u16,
     timeout: Duration,
-) -> Result<SocketAddr, CoreNodeError> {
+) -> Result<SocketAddr, DistNodeError> {
     if let Ok(addr) = format!("{host}:{port}").parse::<SocketAddr>() {
         return Ok(addr);
     }
     let mut addrs = time::timeout(timeout, tokio::net::lookup_host((host, port)))
         .await
-        .map_err(|_| CoreNodeError::ResolveFailed {
+        .map_err(|_| DistNodeError::ResolveFailed {
             host: host.to_owned(),
             port,
             reason: "DNS resolution timeout".to_owned(),
         })?
-        .map_err(|e| CoreNodeError::ResolveFailed {
+        .map_err(|e| DistNodeError::ResolveFailed {
             host: host.to_owned(),
             port,
             reason: e.to_string(),
         })?;
     addrs
         .find(SocketAddr::is_ipv4)
-        .ok_or_else(|| CoreNodeError::ResolveFailed {
+        .ok_or_else(|| DistNodeError::ResolveFailed {
             host: host.to_owned(),
             port,
             reason: "no IPv4 address resolved".to_owned(),
@@ -4764,11 +4756,11 @@ async fn resolve_peer_socket_addr(
 async fn accept_socket_and_admit(
     shared: Arc<CoreSharedState>,
     tcp: TcpStream,
-    #[cfg(feature = "tls")] tls: Option<&CoreTlsConfig>,
+    #[cfg(feature = "tls")] tls: Option<&NodeTlsConfig>,
     handshake_timeout: Duration,
-) -> Result<NodeName, CoreNodeError> {
+) -> Result<NodeName, DistNodeError> {
     if shared.shutting_down.load(Ordering::Acquire) {
-        return Err(CoreNodeError::HandshakeFailed(
+        return Err(DistNodeError::HandshakeFailed(
             "node is shutting down".to_owned(),
         ));
     }
@@ -4782,7 +4774,7 @@ async fn accept_socket_and_admit(
             let tls_stream = time::timeout(handshake_timeout, acceptor.accept(tcp))
                 .await
                 .map_err(|_| {
-                    CoreNodeError::Io(std::io::Error::new(
+                    DistNodeError::Io(std::io::Error::new(
                         ErrorKind::TimedOut,
                         "TLS accept handshake timeout",
                     ))
@@ -4805,7 +4797,7 @@ async fn accept_socket_and_admit(
         handshake_timeout,
         #[cfg(feature = "tls")]
         tls.is_some_and(|config| {
-            config.mode() == CoreTlsVerifyMode::MutualAuth && config.node_name_pin()
+            config.mode() == TlsVerifyMode::MutualAuth && config.node_name_pin()
         }),
     )
     .await?;
@@ -4819,7 +4811,7 @@ async fn accept_socket_and_admit(
         remainder,
         CorePeerDirection::Inbound,
     ) {
-        return Err(CoreNodeError::HandshakeFailed(
+        return Err(DistNodeError::HandshakeFailed(
             "inbound peer rejected at admission".to_owned(),
         ));
     }
@@ -4836,7 +4828,7 @@ async fn run_initiator_handshake(
     hs_timeout: Duration,
     shared: &CoreSharedState,
     dial_token: u64,
-) -> Result<InitiatorDialOutcome, CoreNodeError> {
+) -> Result<InitiatorDialOutcome, DistNodeError> {
     let (mut handshake, initial_bytes) =
         Handshake::initiate(local, peer.clone(), cookie, 0, framing);
     write_all_stream(&mut stream, &initial_bytes, hs_timeout).await?;
@@ -4847,7 +4839,7 @@ async fn run_initiator_handshake(
     let (peer_info, negotiated_flags) = 'hs: loop {
         let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
         if n == 0 {
-            return Err(CoreNodeError::HandshakeFailed(
+            return Err(DistNodeError::HandshakeFailed(
                 "EOF during initiator handshake".to_owned(),
             ));
         }
@@ -4863,13 +4855,13 @@ async fn run_initiator_handshake(
                     negotiated_flags,
                 } => break 'hs (peer, negotiated_flags),
                 HandshakeEvent::AuthFailed { stage } => {
-                    return Err(CoreNodeError::AuthFailed { stage });
+                    return Err(DistNodeError::AuthFailed { stage });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
                     missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
-                    return Err(CoreNodeError::MissingMandatoryFlags {
+                    return Err(DistNodeError::MissingMandatoryFlags {
                         missing: missing_flags,
                     });
                 }
@@ -4917,7 +4909,7 @@ async fn run_initiator_handshake(
                     return Err(map_hs_close_reason(reason));
                 }
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
-                    return Err(CoreNodeError::HandshakeFailed(format!(
+                    return Err(DistNodeError::HandshakeFailed(format!(
                         "unsupported distribution version {peer_supports:?}"
                     )));
                 }
@@ -4944,7 +4936,7 @@ async fn run_initiator_handshake(
                     }
                     events.extend(handshake.resolve_dynamic_name(accept));
                     if !accept {
-                        return Err(CoreNodeError::HandshakeFailed(
+                        return Err(DistNodeError::HandshakeFailed(
                             "this node was already named by another peer".to_owned(),
                         ));
                     }
@@ -4956,7 +4948,7 @@ async fn run_initiator_handshake(
 
     let (_, remainder) = handshake
         .into_connection_with_remainder()
-        .map_err(|_| CoreNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
+        .map_err(|_| DistNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
     Ok(InitiatorDialOutcome::Connected {
         stream,
         peer_info,
@@ -4969,11 +4961,11 @@ async fn read_exact_stream(
     stream: &mut CoreStream,
     mut buf: &mut [u8],
     timeout: Duration,
-) -> Result<(), CoreNodeError> {
+) -> Result<(), DistNodeError> {
     while !buf.is_empty() {
         let n = read_stream(stream, buf, timeout).await?;
         if n == 0 {
-            return Err(CoreNodeError::HandshakeFailed(
+            return Err(DistNodeError::HandshakeFailed(
                 "EOF during handshake frame read".to_owned(),
             ));
         }
@@ -4989,14 +4981,14 @@ async fn run_acceptor_handshake(
     framing: Framing,
     hs_timeout: Duration,
     #[cfg(feature = "tls")] pin_peer_name: bool,
-) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), CoreNodeError> {
+) -> Result<(CoreStream, PeerInfo, DFlags, Vec<u8>), DistNodeError> {
     let prefix_len = framing.prefix_len();
     let mut prefix_buf = [0u8; 4];
     let prefix_slice = prefix_buf.get_mut(..prefix_len).unwrap_or(&mut []);
     read_exact_stream(&mut stream, prefix_slice, hs_timeout).await?;
     let frame_len = framing.decode_len(prefix_slice).unwrap_or(0);
     if frame_len == 0 || frame_len > MAX_HANDSHAKE_FRAME_LEN {
-        return Err(CoreNodeError::HandshakeFailed(format!(
+        return Err(DistNodeError::HandshakeFailed(format!(
             "invalid initial send_name frame length {frame_len}"
         )));
     }
@@ -5058,7 +5050,7 @@ async fn run_acceptor_handshake(
             if reject_nok {
                 let nok_frame = framing.frame(b"snok");
                 let _ = write_all_stream(&mut stream, &nok_frame, hs_timeout).await;
-                return Err(CoreNodeError::HandshakeFailed(format!(
+                return Err(DistNodeError::HandshakeFailed(format!(
                     "simultaneous connect from '{peer}' rejected (nok_pending)"
                 )));
             }
@@ -5085,12 +5077,12 @@ async fn run_acceptor_handshake(
                             TlsStream::Client(c) => c.get_ref().1.peer_certificates(),
                         };
                         let leaf = certs.and_then(|c| c.first()).ok_or_else(|| {
-                            CoreNodeError::HandshakeFailed(
+                            DistNodeError::HandshakeFailed(
                                 "mutual TLS acceptor missing client certificate".to_owned(),
                             )
                         })?;
                         erly_dist::tokio::tls::verify_node_name_pin(leaf, &peer)
-                            .map_err(|err| CoreNodeError::HandshakeFailed(err.to_string()))?;
+                            .map_err(|err| DistNodeError::HandshakeFailed(err.to_string()))?;
                     }
                     let cookie = shared.handshake_cookie(&peer, hs_timeout).await;
                     events.extend(handshake.resolve_accept_cookie(cookie.map(Some)));
@@ -5119,13 +5111,13 @@ async fn run_acceptor_handshake(
                     negotiated_flags,
                 } => break 'hs (peer, negotiated_flags),
                 HandshakeEvent::AuthFailed { stage } => {
-                    return Err(CoreNodeError::AuthFailed { stage });
+                    return Err(DistNodeError::AuthFailed { stage });
                 }
                 HandshakeEvent::MissingMandatoryFlag { flag } => {
                     missing_flags = DFlags::from_bits(missing_flags.bits() | flag.bits());
                 }
                 HandshakeEvent::FlagNegotiationFailed { .. } => {
-                    return Err(CoreNodeError::MissingMandatoryFlags {
+                    return Err(DistNodeError::MissingMandatoryFlags {
                         missing: missing_flags,
                     });
                 }
@@ -5133,7 +5125,7 @@ async fn run_acceptor_handshake(
                     return Err(map_hs_close_reason(reason));
                 }
                 HandshakeEvent::UnsupportedVersion { peer_supports } => {
-                    return Err(CoreNodeError::HandshakeFailed(format!(
+                    return Err(DistNodeError::HandshakeFailed(format!(
                         "unsupported distribution version {peer_supports:?}"
                     )));
                 }
@@ -5143,7 +5135,7 @@ async fn run_acceptor_handshake(
 
         let n = read_stream(&mut stream, &mut read_buf, hs_timeout).await?;
         if n == 0 {
-            return Err(CoreNodeError::HandshakeFailed(
+            return Err(DistNodeError::HandshakeFailed(
                 "EOF during acceptor handshake".to_owned(),
             ));
         }
@@ -5153,7 +5145,7 @@ async fn run_acceptor_handshake(
 
     let (_, remainder) = handshake
         .into_connection_with_remainder()
-        .map_err(|_| CoreNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
+        .map_err(|_| DistNodeError::HandshakeFailed("incomplete handshake".to_owned()))?;
     Ok((stream, peer_info, negotiated_flags, remainder))
 }
 
@@ -5161,7 +5153,7 @@ async fn read_stream(
     stream: &mut CoreStream,
     buf: &mut [u8],
     timeout: Duration,
-) -> Result<usize, CoreNodeError> {
+) -> Result<usize, DistNodeError> {
     let fut = async {
         match stream {
             CoreStream::Plain(tcp) => tcp.read(buf).await,
@@ -5170,7 +5162,7 @@ async fn read_stream(
         }
     };
     Ok(time::timeout(timeout, fut).await.map_err(|_| {
-        CoreNodeError::Io(std::io::Error::new(
+        DistNodeError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
             "handshake read timeout",
         ))
@@ -5181,7 +5173,7 @@ async fn write_all_stream(
     stream: &mut CoreStream,
     buf: &[u8],
     timeout: Duration,
-) -> Result<(), CoreNodeError> {
+) -> Result<(), DistNodeError> {
     let fut = async {
         match stream {
             CoreStream::Plain(tcp) => tcp.write_all(buf).await,
@@ -5190,7 +5182,7 @@ async fn write_all_stream(
         }
     };
     time::timeout(timeout, fut).await.map_err(|_| {
-        CoreNodeError::Io(std::io::Error::new(
+        DistNodeError::Io(std::io::Error::new(
             ErrorKind::TimedOut,
             "handshake write timeout",
         ))
@@ -5198,8 +5190,8 @@ async fn write_all_stream(
     Ok(())
 }
 
-fn map_hs_close_reason(reason: CloseReason) -> CoreNodeError {
-    CoreNodeError::HandshakeFailed(format!("closed during handshake: {reason:?}"))
+fn map_hs_close_reason(reason: CloseReason) -> DistNodeError {
+    DistNodeError::HandshakeFailed(format!("closed during handshake: {reason:?}"))
 }
 
 // ============================================================================
@@ -7212,7 +7204,7 @@ fn with_detached_term_read<R>(
 fn copy_from_source_to_detached(
     src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
     word: RawWord,
-) -> Result<DetachedTerm, CoreNodeError> {
+) -> Result<DetachedTerm, DistNodeError> {
     if !word.is_direct_ptr() && (word.0 & 0b110) == 0 {
         return Ok(DetachedTerm::Immediate(word));
     }
@@ -7352,28 +7344,28 @@ fn copy_word_into_etf_slab(
 fn read_external_pid_from_source(
     src: &impl dreamvm_core_heap::etf_wire::RawWordSource,
     word: RawWord,
-) -> Result<(NodeSlot, u64), CoreNodeError> {
+) -> Result<(NodeSlot, u64), DistNodeError> {
     let tail = src
         .read_tail(word, TAG_BOXED)
-        .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+        .ok_or(DistNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
             "expected external pid",
         )))?;
     let hdr = tail
         .first()
-        .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+        .ok_or(DistNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
             "missing external pid hdr",
         )))?
         .0;
     if (hdr & HDR_SUBTAG_MASK) != HDR_EXTERNAL_ID
         || (HeaderWord(hdr).flags() & 0b11) != EXT_KIND_PID
     {
-        return Err(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+        return Err(DistNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
             "boxed term is not an external pid",
         )));
     }
     let id_ser = tail
         .get(1)
-        .ok_or(CoreNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
+        .ok_or(DistNodeError::CoreDist(CoreDistErr::InvalidControlTuple(
             "missing external pid payload",
         )))?
         .0;
@@ -7766,7 +7758,7 @@ mod tests {
         std::fs::write(&ca_path, ca.pem()).unwrap();
         std::fs::write(&cert_path, cert.pem()).unwrap();
         std::fs::write(&key_path, key.serialize_pem()).unwrap();
-        let tls = CoreTlsConfig::mutual_auth(cert_path, key_path, ca_path);
+        let tls = NodeTlsConfig::mutual_auth(cert_path, key_path, ca_path);
 
         let acceptor = test_node("acceptor@127.0.0.1")
             .with_erl_dist_port(0)
@@ -7784,7 +7776,7 @@ mod tests {
         let (_outbound, inbound) =
             tokio::join!(initiator.connect_node(&peer), acceptor.accept_one());
         assert!(
-            matches!(inbound, Err(CoreNodeError::HandshakeFailed(ref reason)) if reason.contains("CN/SAN pin")),
+            matches!(inbound, Err(DistNodeError::HandshakeFailed(ref reason)) if reason.contains("CN/SAN pin")),
             "{inbound:?}"
         );
         assert!(
@@ -7929,8 +7921,8 @@ mod tests {
         assert_eq!(node.cookie_for(&peer), "default_cookie");
         node.set_peer_cookie(&peer, "peer_secret");
         assert_eq!(node.cookie_for(&peer), "peer_secret");
-        assert_eq!(node.nodes(CoreNodesKind::This), vec![local]);
-        assert!(node.nodes(CoreNodesKind::Connected).is_empty());
+        assert_eq!(node.nodes(NodeVisibility::This), vec![local]);
+        assert!(node.nodes(NodeVisibility::Connected).is_empty());
 
         // A watch on a node that is not connected waits on the connection
         // attempt; that attempt failing is its one `{nodedown, Peer}`.
@@ -8102,13 +8094,13 @@ mod tests {
         let rt_b = CoreDistributionRuntime::start(node_b, None).unwrap();
 
         assert!(rt_a.node().connect_node(&name_b).await.unwrap());
-        assert!(rt_a.node().nodes(CoreNodesKind::Visible).is_empty());
+        assert!(rt_a.node().nodes(NodeVisibility::Visible).is_empty());
         assert_eq!(
-            rt_a.node().nodes(CoreNodesKind::Hidden),
+            rt_a.node().nodes(NodeVisibility::Hidden),
             vec![name_b.clone()]
         );
         assert_eq!(
-            rt_a.node().nodes(CoreNodesKind::Connected),
+            rt_a.node().nodes(NodeVisibility::Connected),
             vec![name_b.clone()]
         );
 

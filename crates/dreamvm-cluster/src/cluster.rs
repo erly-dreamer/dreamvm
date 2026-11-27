@@ -24,11 +24,11 @@ use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use erly_symbols::NodeName;
 
 #[cfg(feature = "quic")]
-use crate::core_node::CoreQuicConfig;
+use crate::core_node::NodeQuicConfig;
 #[cfg(feature = "tls")]
-use crate::core_node::CoreTlsConfig;
+use crate::core_node::NodeTlsConfig;
 use crate::core_node::{
-    CoreDistributionRuntime, CoreDreamNode, CoreNodeError, CoreNodesKind, DEFAULT_NET_TICKTIME,
+    CoreDistributionRuntime, CoreDreamNode, DEFAULT_NET_TICKTIME, DistNodeError, NodeVisibility,
 };
 use crate::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 use crate::link_fault::LinkFaultMode;
@@ -43,9 +43,9 @@ pub struct LocalClusterNodeConfig {
     visible: bool,
     net_ticktime: Duration,
     #[cfg(feature = "tls")]
-    tls: Option<CoreTlsConfig>,
+    tls: Option<NodeTlsConfig>,
     #[cfg(feature = "quic")]
-    quic: Option<CoreQuicConfig>,
+    quic: Option<NodeQuicConfig>,
     topology: Option<TopologyPolicy>,
     atoms: Option<Arc<AtomTable>>,
     nodes: Option<Arc<NodeIdentityTable>>,
@@ -113,7 +113,7 @@ impl LocalClusterNodeConfig {
     /// Enable TLS distribution on this member's listener and outbound dials.
     #[cfg(feature = "tls")]
     #[must_use]
-    pub fn tls(mut self, tls: CoreTlsConfig) -> Self {
+    pub fn tls(mut self, tls: NodeTlsConfig) -> Self {
         self.tls = Some(tls);
         self
     }
@@ -121,7 +121,7 @@ impl LocalClusterNodeConfig {
     /// Enable multi-stream QUIC distribution on this member's listener and outbound dials.
     #[cfg(feature = "quic")]
     #[must_use]
-    pub fn quic(mut self, quic: CoreQuicConfig) -> Self {
+    pub fn quic(mut self, quic: NodeQuicConfig) -> Self {
         self.quic = Some(quic);
         self
     }
@@ -302,7 +302,7 @@ pub enum LocalClusterStartError {
         node: NodeName,
         /// The coordinator or listener failure.
         #[source]
-        source: Box<CoreNodeError>,
+        source: Box<DistNodeError>,
     },
     /// One full-mesh connection could not be established.
     #[error("local-cluster connection {from:?} -> {to:?} failed: {source}")]
@@ -313,7 +313,7 @@ pub enum LocalClusterStartError {
         to: NodeName,
         /// The coordinator or transport failure.
         #[source]
-        source: Box<CoreNodeError>,
+        source: Box<DistNodeError>,
     },
     /// Physical dials completed but the peer views did not converge before the deadline.
     #[error(
@@ -1038,7 +1038,7 @@ async fn connect_edge(
         return Err(LocalClusterStartError::Connect {
             from: from_name.clone(),
             to: to_name.clone(),
-            source: Box::new(CoreNodeError::NotConnected {
+            source: Box::new(DistNodeError::NotConnected {
                 peer: to_name.clone(),
             }),
         });
@@ -1079,7 +1079,7 @@ async fn await_cluster_topology(
         for (idx, (name, node, _)) in members.iter().enumerate() {
             let expected = &expected_peers[idx];
 
-            let mut observed = node.nodes(CoreNodesKind::Connected);
+            let mut observed = node.nodes(NodeVisibility::Connected);
             observed.retain(|peer| members.iter().any(|(m, _, _)| m == peer));
             observed.sort();
 

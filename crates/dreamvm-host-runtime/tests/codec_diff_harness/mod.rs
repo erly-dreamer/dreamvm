@@ -1,6 +1,6 @@
 //! Shared harness for app-codec differential probes (snmp / diameter / megaco).
 //!
-//! Compiles an Erlang driver with the pinned `erlc`, boots `CoreVm`, loads the
+//! Compiles an Erlang driver with the pinned `erlc`, boots `VmIsolate`, loads the
 //! driver `.beam`, calls `Module:run/1` with each selector atom on DREAM, and
 //! asserts the returned binary's hex matches the committed OTP 29.0.5 reference.
 
@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dreamvm_host_runtime::core_vm::{CodePath, CoreExecOutcome, Vm};
+use dreamvm_host_runtime::core_vm::{CodePath, ExecOutcome, VmIsolate};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -68,7 +68,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Run a `Probe` on `CoreVm` (`dreamvm_host_runtime::core_vm::Vm`) against the OTP 29.0.5 reference.
+/// Run a `Probe` on `VmIsolate` (`dreamvm_host_runtime::core_vm::VmIsolate`) against the OTP 29.0.5 reference.
 pub fn run_probe_hex(probe: Probe) {
     let Some(otp_root) = support::otp_root(file!()) else {
         return;
@@ -99,7 +99,7 @@ pub fn run_probe_hex(probe: Probe) {
     ebins.push(codec_ebin);
     ebins.push(dir.to_path_buf());
 
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     vm.enable_real_time_clock();
     vm.configure_code_path(CodePath::from_dirs(ebins));
     vm.ensure_kernel_io().expect("kernel I/O setup");
@@ -112,7 +112,7 @@ pub fn run_probe_hex(probe: Probe) {
     let mut failures = Vec::new();
     for (selector, expected_hex) in probe.reference {
         match vm.run_scheduled_etf(probe.module, "run", &[EtfTerm::Atom(atom(selector))]) {
-            Ok(CoreExecOutcome::Value(EtfTerm::Binary(ref bytes))) => {
+            Ok(ExecOutcome::Value(EtfTerm::Binary(ref bytes))) => {
                 let got = hex(bytes);
                 if &got.as_str() != expected_hex {
                     failures.push(format!(

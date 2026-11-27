@@ -1,8 +1,8 @@
-//! Semantic observations for `dreamvm` integration tests over [`dreamvm_host_runtime::core_vm::Vm`].
+//! Semantic observations for `dreamvm` integration tests over [`dreamvm_host_runtime::core_vm::VmIsolate`].
 
 #![allow(dead_code)]
 
-use dreamvm_host_runtime::core_vm::{CoreExecOutcome, Vm, VmError};
+use dreamvm_host_runtime::core_vm::{ExecOutcome, IsolateBootError, VmIsolate};
 use erly_etf::Term as EtfTerm;
 
 /// Value returned by a completed scheduled BEAM entry.
@@ -30,22 +30,22 @@ fn i64_to_etf(v: i64) -> EtfTerm {
 
 /// Run a zero-or-more-arg ETF entry and unwrap a normal return value.
 pub fn run_etf(
-    vm: &mut Vm,
+    vm: &mut VmIsolate,
     module: &str,
     function: &str,
     args: &[EtfTerm],
 ) -> Result<VmRunValue, String> {
     match vm.run_scheduled_etf(module, function, args) {
-        Ok(CoreExecOutcome::Value(val)) => Ok(val),
-        Ok(CoreExecOutcome::Halted(code)) => Err(format!("halted({code})")),
-        Ok(CoreExecOutcome::Exception { class, reason }) => Err(format!("{class}:{reason:?}")),
+        Ok(ExecOutcome::Value(val)) => Ok(val),
+        Ok(ExecOutcome::Halted(code)) => Err(format!("halted({code})")),
+        Ok(ExecOutcome::Exception { class, reason }) => Err(format!("{class}:{reason:?}")),
         Err(err) => Err(err.to_string()),
     }
 }
 
-/// Run an entry with `i64` arguments through [`Vm::run_scheduled_etf`].
+/// Run an entry with `i64` arguments through [`VmIsolate::run_scheduled_etf`].
 pub fn run_i64(
-    vm: &mut Vm,
+    vm: &mut VmIsolate,
     module: &str,
     function: &str,
     args: &[i64],
@@ -97,6 +97,6 @@ pub fn int_list(value: VmRunValue) -> Vec<i64> {
 }
 
 /// Helper to load raw `.beam` bytes without repeating a separate label argument.
-pub fn load_beam(vm: &mut Vm, bytes: &[u8]) -> Result<String, VmError> {
+pub fn load_beam(vm: &mut VmIsolate, bytes: &[u8]) -> Result<String, IsolateBootError> {
     vm.load_bytes(bytes, "<beam>")
 }

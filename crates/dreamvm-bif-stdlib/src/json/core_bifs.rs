@@ -1,4 +1,4 @@
-//! Zero-AST Micro-Core `CoreBifRegistration` entries for `jiffy:encode/1,2` and `jiffy:decode/1,2`,
+//! Zero-AST `CoreBifRegistration` entries for `jiffy:encode/1,2` and `jiffy:decode/1,2`,
 //! streaming JSON directly between `BifCtx` (`FlatMap` / `HAMT` / `Cons` / `Tuple` / `HeapBin` /
 //! `Small` / `BigInt` / `Float` / `Atom`) and UTF-8 bytes without constructing intermediate AST trees.
 

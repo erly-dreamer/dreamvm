@@ -42,7 +42,7 @@
 //!
 //! Each entry is a function in `ho_bif_oracle.erl` compiled against OTP
 //! 29.0.5. The function calls the HO BIF with a concrete fun and returns
-//! the result. DREAM runs it via `Vm::run_scheduled`; the output is
+//! the result. DREAM runs it via `VmIsolate::run_scheduled`; the output is
 //! compared against the OTP-canonical expected value documented in
 //! `sources/ho_bif_oracle.erl` and verified there against OTP 29.0.5.
 //!
@@ -50,7 +50,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::Vm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
@@ -66,8 +66,8 @@ mod selected_value;
 ///   otp/lists -- stdlib lists module; provides lists:map/2, foldl/3, etc.
 ///   otp/maps  -- stdlib maps module; provides maps:map/2, fold/3, etc.
 ///   ho_bif_oracle -- the oracle fixture module itself.
-fn build_vm() -> Vm {
-    let mut vm = Vm::new();
+fn build_vm() -> VmIsolate {
+    let mut vm = VmIsolate::new();
     vm.load_bytes(
         dreamvm_test_support::fixtures::otp_fixture_bytes("lists")
             .expect("otp/lists fixture present"),
@@ -89,7 +89,7 @@ fn build_vm() -> Vm {
 }
 
 /// Run `ho_bif_oracle:F/0` and return the result term.
-fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
+fn run(vm: &mut VmIsolate, fun: &str) -> EtfTerm {
     selected_value::into_etf(
         selected_value::run_etf(vm, "ho_bif_oracle", fun, &[])
             .unwrap_or_else(|e| panic!("ho_bif_oracle:{fun}/0 failed: {e:?}")),
@@ -655,8 +655,8 @@ fn maps_iterator2_fun_keys() {
 // ===========================================================================
 
 /// Boot a fresh VM with the EXPANSION fixture + otp/lists + otp/maps.
-fn build_vm_ext() -> Vm {
-    let mut vm = Vm::new();
+fn build_vm_ext() -> VmIsolate {
+    let mut vm = VmIsolate::new();
     vm.load_bytes(
         dreamvm_test_support::fixtures::otp_fixture_bytes("lists")
             .expect("otp/lists fixture present"),
@@ -678,7 +678,7 @@ fn build_vm_ext() -> Vm {
 }
 
 /// Run `ho_bif_oracle_ext:F/0` and return the result term.
-fn run_ext(vm: &mut Vm, fun: &str) -> EtfTerm {
+fn run_ext(vm: &mut VmIsolate, fun: &str) -> EtfTerm {
     selected_value::into_etf(
         selected_value::run_etf(vm, "ho_bif_oracle_ext", fun, &[])
             .unwrap_or_else(|e| panic!("ho_bif_oracle_ext:{fun}/0 failed: {e:?}")),

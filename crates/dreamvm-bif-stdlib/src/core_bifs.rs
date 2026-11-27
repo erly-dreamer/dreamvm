@@ -1,4 +1,4 @@
-//! Direct Micro-Core `CoreBifRegistration` entries for OTP kernel-boot, runtime, and stdlib BIFs
+//! Direct `CoreBifRegistration` entries for OTP kernel-boot, runtime, and stdlib BIFs
 //! across `os`, `re`, `zlib`, `atomics`, `prim_buffer`, `erlang`, `erts_internal` (including the
 //! `write_concurrency` backend of `counters.erl`), and `code`, backed by `CoreBifEnv` and `SharedColdResourceTable`.
 

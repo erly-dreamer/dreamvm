@@ -21,8 +21,7 @@ Rust code needs state, a receive loop, independent failure, or supervision.
 
 `TypedGenServer` and the `ProcessSpec` homes create ordinary DREAM processes.
 They follow BEAM process semantics even in a Rust-only `actors` (or
-`actors, fiber`) build. `ProcessSpec::fiber_coroutine` adds a stackless home
-for a hand-written `CoreFiberCoroutine` state machine; most code uses `fiber`.
+`actors, fiber`) build.
 
 ## Start with a typed service for state
 
@@ -476,7 +475,7 @@ identity and lifecycle:
 - links, monitors, registered names, timers, and supervision work across
   homes;
 - a body's return value, a stop action, a panic, a link, or VM shutdown decides
-  the exit reason. A body returning `Ok(())` exits `normal`, `Err(FiberExit)`
+  the exit reason. A body returning `Ok(())` exits `normal`, `Err(ProcessExit)`
   exits with its reason, and a panic exits with `{rust_panic, Message}`;
 - dropping a `ProcessHandle` does not stop the process;
 - `ProcessHandle::wait` observes the exit reason without owning the process;

@@ -32,7 +32,7 @@ pub(crate) struct BreakVm {
     pub(crate) atoms: Arc<AtomTable>,
     pub(crate) code: dreamvm_core_exec::CodeServerView,
     #[cfg(feature = "ets")]
-    pub(crate) ets: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    pub(crate) ets: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
     #[cfg(feature = "ports")]
     pub(crate) ports: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
 }

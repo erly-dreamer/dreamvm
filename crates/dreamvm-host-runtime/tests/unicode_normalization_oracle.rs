@@ -25,14 +25,14 @@
 //! reordering by combining class (including the Vietnamese stacked-mark case
 //! where a ccc=220 dot-below sorts before a ccc=230 circumflex).
 //!
-//! # Why `run_scheduled`, not `Vm::call`
+//! # Why `run_scheduled`, not `VmIsolate::call`
 //!
 //! These functions are implemented in OTP's loaded `unicode.beam` /
 //! `unicode_util.beam` bytecode (DREAM runs OTP's real generated tables, not a
 //! Rust reimplementation). `unicode:characters_to_nfc_list/1` cross-module
 //! calls `unicode_util:nfc/1` and `lists:reverse/2`, so the chain needs a
 //! live scheduler context (a populated cross-module module_table). The
-//! convenience `Vm::call` entry runs a single function body with no
+//! convenience `VmIsolate::call` entry runs a single function body with no
 //! `proc_ctx`, so a cross-module call into another loaded *user-module* body
 //! cannot resolve there -- `run_scheduled` is the production-faithful path.
 //!
@@ -40,7 +40,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::Vm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term;
 use erly_etf::Term as EtfTerm;
 
@@ -55,10 +55,10 @@ mod selected_value;
 /// `lists`/`maps`/`binary` (callees of the unicode modules), then
 /// `unicode_util` (the table + algorithm core), `unicode` (the chardata
 /// wrappers), `string` (to_graphemes / equal), `proplists` (string callee).
-type TestVm = std::cell::RefCell<Vm>;
+type TestVm = std::cell::RefCell<VmIsolate>;
 
 fn build_vm() -> TestVm {
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     for name in [
         "lists",
         "maps",

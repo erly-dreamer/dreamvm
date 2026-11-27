@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Child, Delivery, FiberExit, HandleCall, NoMessage, ProcessSpec, RestartType, ServiceContext,
+    Child, Delivery, HandleCall, NoMessage, ProcessExit, ProcessSpec, RestartType, ServiceContext,
     ServiceSpec, ShutdownOutcome, SpawnError, SupervisorSpec, TypedAction, TypedCallReply,
     TypedGenServer, Vm, VmConfig, atom, calls,
 };
@@ -153,7 +153,7 @@ fn stackful_fiber_typed_service_supervision_and_beam_imports_roundtrip() {
             if let Some(Delivery::Info(cmd)) = ctx.recv::<String>()
                 && cmd == "crash"
             {
-                return Err(FiberExit::stop("worker_boom"));
+                return Err(ProcessExit::stop("worker_boom"));
             }
             Ok(())
         })

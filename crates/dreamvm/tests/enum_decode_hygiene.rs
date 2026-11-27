@@ -48,7 +48,7 @@ fn facade_enum_commands_roundtrip_through_the_actual_native_service() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
     let service = vm
         .node()
-        .spawn_typed_gen_server_blocking(Echo)
+        .spawn_service_once_blocking(Echo)
         .expect("start echo");
     for command in [
         Command::Start {

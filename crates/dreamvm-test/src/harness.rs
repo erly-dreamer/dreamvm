@@ -30,7 +30,7 @@
 //! results a reference OTP toolchain produced for them; replaying it against
 //! DREAM catches divergence from OTP behavior. This module owns the shared
 //! mechanics behind that replay: a [`Harness`] wrapping a fresh
-//! [`dreamvm_host_runtime::core_vm::CoreVm`], value and exception assertions over a
+//! [`VmIsolate`], value and exception assertions over a
 //! [`CallResult`], a TOML reader for oracle files, and the term-notation parser
 //! the oracle format stores its values in. Individual crates own their
 //! committed oracle files; the harness does not invoke OTP or generate fixtures.
@@ -66,9 +66,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(feature = "runtime")]
-use dreamvm_host_runtime::core_vm::CoreVm;
+use dreamvm_host_runtime::VmIsolate;
 #[cfg(feature = "runtime")]
-pub use dreamvm_host_runtime::core_vm::{CoreExecOutcome, CoreVmError};
+pub use dreamvm_host_runtime::{ExecOutcome, IsolateBootError};
 pub use erly_etf::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
@@ -127,7 +127,7 @@ pub enum HarnessError {
     /// The VM rejected a load or call.
     #[cfg(feature = "runtime")]
     #[error("VM error: {0}")]
-    VmError(#[from] CoreVmError),
+    VmError(#[from] IsolateBootError),
 
     /// Filesystem error reading an oracle file.
     #[error("oracle IO error: {0}")]
@@ -142,23 +142,23 @@ pub enum HarnessError {
 // Harness
 // ---------------------------------------------------------------------------
 
-/// The test harness: wraps a [`CoreVm`] and loaded module state.
+/// The test harness: wraps a [`VmIsolate`] and loaded module state.
 #[cfg(feature = "runtime")]
 pub struct Harness {
-    vm: RefCell<CoreVm>,
+    vm: RefCell<VmIsolate>,
 }
 
 #[cfg(feature = "runtime")]
 impl Harness {
-    /// Construct a new harness with a fresh, empty [`CoreVm`].
+    /// Construct a new harness with a fresh, empty [`VmIsolate`].
     pub fn new() -> Self {
         init_tracing();
         Self {
-            vm: RefCell::new(CoreVm::new()),
+            vm: RefCell::new(VmIsolate::new()),
         }
     }
 
-    /// Load a `.beam` module from in-memory bytes under `label` into the owned [`CoreVm`].
+    /// Load a `.beam` module from in-memory bytes under `label` into the owned [`VmIsolate`].
     ///
     /// # Errors
     ///
@@ -168,7 +168,7 @@ impl Harness {
         Ok(())
     }
 
-    /// Load a `.beam` module from `path` into the owned [`CoreVm`].
+    /// Load a `.beam` module from `path` into the owned [`VmIsolate`].
     ///
     /// # Errors
     ///
@@ -236,7 +236,7 @@ impl Default for Harness {
 #[cfg(feature = "runtime")]
 pub struct CallResult {
     /// The VM execution outcome or runtime error.
-    pub result: Result<CoreExecOutcome, CoreVmError>,
+    pub result: Result<ExecOutcome, IsolateBootError>,
 }
 
 #[cfg(feature = "runtime")]
@@ -248,11 +248,11 @@ impl CallResult {
     /// Panics if the call raised an exception, halted, or returned a VM error.
     pub fn expect_ok(self) -> Term {
         match self.result {
-            Ok(CoreExecOutcome::Value(value)) => value,
-            Ok(CoreExecOutcome::Exception { class, reason }) => {
+            Ok(ExecOutcome::Value(value)) => value,
+            Ok(ExecOutcome::Exception { class, reason }) => {
                 panic!("expected Ok result, got uncaught exception {class}:{reason:?}")
             }
-            Ok(CoreExecOutcome::Halted(status)) => {
+            Ok(ExecOutcome::Halted(status)) => {
                 panic!("expected Ok result, got VM halt({status})")
             }
             Err(error) => panic!("expected Ok result, got Err: {error}"),
@@ -422,7 +422,7 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
         &entry.expected_value,
         &entry.expected_exception,
     ) {
-        (Ok(CoreExecOutcome::Value(got)), Some(expected_str), None) => {
+        (Ok(ExecOutcome::Value(got)), Some(expected_str), None) => {
             let expected = parse_term_notation(expected_str).unwrap_or_else(|error| {
                 panic!(
                     "oracle entry {:?}: cannot parse expected_value {expected_str:?}: {error}",
@@ -435,7 +435,7 @@ pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
                 entry.name
             );
         }
-        (Ok(CoreExecOutcome::Exception { class, reason }), None, Some(expected_class)) => {
+        (Ok(ExecOutcome::Exception { class, reason }), None, Some(expected_class)) => {
             assert_eq!(
                 class.as_str(),
                 expected_class.as_str(),
@@ -1544,7 +1544,7 @@ mod tests {
         };
         assert_matches_oracle(
             CallResult {
-                result: Ok(CoreExecOutcome::Exception {
+                result: Ok(ExecOutcome::Exception {
                     class: "error".to_string(),
                     reason: Term::Atom(erly_symbols::Atom::known("badarg")),
                 }),

@@ -1,4 +1,4 @@
-//! Re-hosted 4-mode `SPACE_DETACHED` ETS registry, table lifecycle, and v2 BIF surface
+//! Four-mode `SPACE_DETACHED` ETS registry, table lifecycle, and BIF surface
 //! built directly on `dreamvm-core-heap::ets_full` and `dreamvm-core-bif`.
 //!
 //! Zero `OwnedTerm` or `TermDocument` intermediate staging is used: table objects,
@@ -381,7 +381,7 @@ fn resolve_table_with_cause(
     None
 }
 
-/// Re-hosted ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
+/// ETS table wrapping `dreamvm_core_heap::ets_full::EtsTable` with
 /// access control, owner/heir metadata, fixation tracking, and per-table `OriginAlloc<Ets>` memory reporting.
 pub struct CoreEtsTable {
     id: TableId,
@@ -2100,7 +2100,7 @@ pub struct CoreEtsHostHooks {
     pub scheduler_count: usize,
 }
 
-/// VM-wide re-hosted ETS registry owning named/anonymous table indices,
+/// VM-wide ETS registry owning named/anonymous table indices,
 /// access modes, owner/heir transfer lifecycle, compiled match specs, and pagination continuations.
 pub struct CoreEtsRegistry {
     inner: RwLock<CoreEtsRegistryInner>,
@@ -5085,7 +5085,7 @@ fn rewrite_expr_whole_row_iter(
 }
 
 // ============================================================================
-// Direct v2 `CoreEtsBifEnv` & Entrypoints (`0` bounds-check panics, `0` sret)
+// Direct `CoreEtsBifEnv` & Entrypoints (`0` bounds-check panics, `0` sret)
 // ============================================================================
 
 /// Execution environment passed to direct [`CoreEtsBifFn`] entrypoints.
@@ -5096,7 +5096,7 @@ pub struct CoreEtsBifEnv<'ctx, 'call, 'vm> {
     pub self_pid: RawWord,
     /// Shared VM atom table.
     pub atoms: &'vm AtomTable,
-    /// Shared VM re-hosted ETS registry.
+    /// Shared VM ETS registry.
     pub ets: &'vm CoreEtsRegistry,
     /// The VM's cold-handle table, home of compiled match specifications.
     pub cold: &'vm SharedColdResourceTable,
@@ -5129,7 +5129,7 @@ pub struct CoreEtsBifEntry {
     pub name: &'static str,
     /// BEAM arity.
     pub arity: u8,
-    /// Direct v2 function pointer.
+    /// Direct BIF function pointer.
     pub func: CoreEtsBifFn,
 }
 
@@ -7029,7 +7029,7 @@ macro_rules! declare_core_ets_bifs {
             }
         )*
 
-        /// Static `CoreBifEntry` table exposing all re-hosted `ets:*` BIFs via [`CoreBifEnv`].
+        /// Static `CoreBifEntry` table exposing all `ets:*` BIFs via [`CoreBifEnv`].
         pub static CORE_ETS_COMPAT_BIF_TABLE: &[CoreBifEntry] = &[
             $(
                 CoreBifEntry {

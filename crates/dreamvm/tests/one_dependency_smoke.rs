@@ -91,7 +91,7 @@ mod end_to_end {
         let node = vm.node().clone();
 
         let counter = node
-            .spawn_typed_gen_server_blocking(TypedCounter { total: 0 })
+            .spawn_service_once_blocking(TypedCounter { total: 0 })
             .expect("spawn typed counter through the Node");
 
         assert_eq!(

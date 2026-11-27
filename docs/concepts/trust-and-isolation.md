@@ -83,7 +83,7 @@ memory-safety or bounds checks.
 
 For multi-tenant or untrusted BEAM bytecode inside a host Rust process,
 [`ScriptSandbox`](../guides/script-sandbox.md) provides a synchronous,
-Tokio-free rule evaluator over `beam-core`, while `dreamvm::sandbox::SnapshotVm`
+Tokio-free rule evaluator over `beam-core`, while `dreamvm::sandbox::VmIsolate`
 can launch multi-process `VmProfile::SandboxedIsolate` instances from a shared
 read-only `PrevalidatedBootImage`. Each isolate runs on safe-Rust runtime
 primitives with private state and explicit limits:

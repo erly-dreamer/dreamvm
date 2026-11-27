@@ -516,13 +516,13 @@ fn format_decode_path(segs_inner_to_outer: &[DecodePathSeg], truncated: bool) ->
     out
 }
 
-/// Source-preserving decode failure retaining the exact detached return term
-/// alongside a bounded field/index path (`".items[3].price"`).
+/// Source-preserving decode failure returned by `EvalError::ResultDecode`,
+/// `ImportError::ResultDecode`, and `CallError::DecodeRejected`, retaining the
+/// exact detached [`OwnedTerm`] alongside a bounded field/index path (`".items[3].price"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeFailure {
-    /// Exact returned BEAM term (`SPACE_DETACHED` slab + VM tables), preserved so
-    /// callers can log, inspect, or fallback-decode without re-running a
-    /// side-effecting BEAM function.
+    /// Exact returned BEAM term, preserved so callers can log, inspect, or
+    /// fallback-decode without re-running a side-effecting BEAM function.
     pub raw_term: OwnedTerm,
     /// Bounded field/index path from the root value to the failing element
     /// (for example `".items[3].price"`, or `""` when the root value failed).
@@ -2423,8 +2423,7 @@ impl EncodedPayload {
     }
 }
 
-/// Clean author-facing alias for [`CoreBifEnv`]: the VM- and process-aware
-/// execution context passed to stateful `#[bif]` functions.
+/// VM- and process-aware execution context passed to stateful `#[bif]` functions.
 pub type BifEnv<'ctx, 'call, 'vm> = CoreBifEnv<'ctx, 'call, 'vm>;
 
 /// Encode `value` directly into a live [`BifCtx<'call>`] young heap.
@@ -2444,7 +2443,7 @@ pub fn encode_to_bif_ctx<'call, T: BeamEncode>(
 
 /// Typed decoding and encoding on a `#[bif]` environment (`BifEnv` / `CoreBifEnv`).
 ///
-/// Bring the trait into scope (`dreamvm_native::bif::BifEnvDecode`) and call
+/// Bring the trait into scope (`dreamvm::bif::BifEnvDecode`) and call
 /// `env.decode::<T>(args[0])` to decode an argument or `env.encode(&result)` to
 /// allocate a result onto the calling process's heap with full VM atom,
 /// resource, and node-identity tables attached.

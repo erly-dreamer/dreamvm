@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_cluster::core_dist::{CoreDistPeer, CoreMonitorTarget};
-use dreamvm_cluster::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
+use dreamvm_cluster::{CoreDistributionRuntime, CoreDreamNode, NodeTlsConfig};
 use dreamvm_core_actor::kernel::{PidSlotDirectory, fold_signal_into_actor};
 use dreamvm_core_actor::{
     Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, LocalTimerWheel,
@@ -166,7 +166,7 @@ impl MonitorNode {
         .expect("start CoreDreamNode")
         .with_visibility(true)
         .with_epmd(epmd)
-        .with_tls(CoreTlsConfig::mutual_auth(cert, key, ca));
+        .with_tls(NodeTlsConfig::mutual_auth(cert, key, ca));
         node.listen(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .expect("listen and register on private EPMD");

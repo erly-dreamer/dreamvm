@@ -1,18 +1,15 @@
-//! Single-crate consumer smoke test for the lower `embed::core` and
-//! `process::core` layers across both `--no-default-features --features
-//! native-processes` and default `beam` modes.
+//! Smoke test for the lower `core_host` VM and process-home layer across both
+//! `actors` and default `full` feature sets.
 
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
 
-use dreamvm::codec::{Decode, Encode};
-use dreamvm::embed::ShutdownOutcome;
-use dreamvm::embed::core::{CoreVm, CoreVmConfig};
-use dreamvm::process::CoreDest;
-use dreamvm::process::core::{
-    CoreAsyncCtx, CoreCallReply, CoreProcessSpec, CoreServiceCtx, CoreTypedService, GenCallFrom,
+use dreamvm_host_runtime::{
+    CoreAsyncCtx, CoreCallReply, CoreProcessSpec, CoreServiceCtx, CoreTypedService, CoreVm,
+    CoreVmConfig, GenCallFrom, ProcessDest, ShutdownOutcome,
 };
+use dreamvm_nif::{Decode, Encode};
 
 #[derive(Encode, Decode, Debug, PartialEq, Eq)]
 struct FacadePing {
@@ -54,7 +51,7 @@ fn core_layer_derive_codec_and_homes_work_in_all_feature_modes() {
             .schedulers(2)
             .drain_timeout(Duration::from_millis(500)),
     )
-    .expect("start CoreVm through dreamvm-native");
+    .expect("start CoreVm");
     let node = vm.node().clone();
 
     let svc = node
@@ -67,10 +64,10 @@ fn core_layer_derive_codec_and_homes_work_in_all_feature_modes() {
             move |ctx: CoreAsyncCtx| async move {
                 let reply: FacadePong = ctx
                     .call(
-                        CoreDest::Named("facade_echo".to_owned()),
+                        ProcessDest::from("facade_echo".to_owned()),
                         &FacadePing {
                             seq: 21,
-                            label: "via_dreamvm_native".to_owned(),
+                            label: "via_core_host".to_owned(),
                         },
                         Duration::from_millis(300),
                     )
@@ -88,7 +85,7 @@ fn core_layer_derive_codec_and_homes_work_in_all_feature_modes() {
         got,
         FacadePong {
             doubled: 42,
-            echoed: "via_dreamvm_native".to_owned(),
+            echoed: "via_core_host".to_owned(),
         }
     );
 

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 pub use crate::fiber_types::{
     DEFAULT_STACK_BYTES, Delivery, DownObject, FiberApplyError, FiberCallError, FiberDest as Dest,
-    FiberExit, FiberSendError, NodeDownReason, NodeInfo, NodeType, RecvTimeout, ReplyTo,
+    FiberSendError, NodeDownReason, NodeInfo, NodeType, ProcessExit, RecvTimeout, ReplyTo,
     TrapSignalError, classify_delivery_slab,
 };
 pub use dreamvm_core_actor::supervisor::{AutoShutdown, ChildType, Modules, RestartType};
@@ -56,14 +56,12 @@ use crate::boot_error::BeamBootStage;
 use crate::boot_error::{BeamBootError, BootError};
 use crate::child_commands::{ChildCommandGuard, ChildCommandPolicy, install_child_commands};
 use crate::core_host::{
-    CoreAsyncCtx, CoreDest, CoreFiberCoroutine, CoreNode, CoreNodeInner, CoreProcessHandle,
-    CoreProcessSpec, CoreScopeError, CoreShutdownOutcome, CoreSliceBudgetHandle, CoreSlicePolicy,
-    CoreSlicePolicyError, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig, RemoteDest,
+    CoreAsyncCtx, CoreNode, CoreNodeInner, CoreProcessHandle, CoreProcessSpec, CoreScopeError,
+    CoreShutdownOutcome, CoreSpawnError, CoreThreadCtx, CoreVm, CoreVmConfig, RemoteDest,
     ReplyRoute, SendRoute,
 };
 pub use crate::core_host::{
-    CoreSliceBudgetHandle as SliceBudgetHandle, CoreSlicePolicy as SlicePolicy,
-    CoreSlicePolicyError as SlicePolicyError, DEFAULT_SLICE_REDUCTIONS,
+    DEFAULT_SLICE_REDUCTIONS, ProcessDest, SliceBudgetHandle, SlicePolicy, SlicePolicyError,
 };
 pub use crate::errors::{
     AtomInternError, CallError, NodeDestError, PidScopeError, ReferenceMintError, ResolveError,
@@ -562,8 +560,6 @@ pub mod home {
     /// Scheduler-pinned stackful coroutine home (`ProcessSpec::fiber`).
     #[cfg(feature = "fiber")]
     pub struct Fiber;
-    /// Zero-stack state-machine fiber home (`ProcessSpec::fiber_coroutine`).
-    pub struct RawFiber;
 }
 
 mod private_home {
@@ -572,7 +568,6 @@ mod private_home {
     impl Sealed for super::home::Thread {}
     #[cfg(feature = "fiber")]
     impl Sealed for super::home::Fiber {}
-    impl Sealed for super::home::RawFiber {}
 }
 
 /// Sealed marker trait implemented by [`home`] variants.
@@ -581,7 +576,6 @@ impl ProcessHome for home::AsyncTask {}
 impl ProcessHome for home::Thread {}
 #[cfg(feature = "fiber")]
 impl ProcessHome for home::Fiber {}
-impl ProcessHome for home::RawFiber {}
 
 /// Sends a one-shot readiness result. A waiter that is a scheduler fiber
 /// cannot block on the channel, so it is also woken with a `()` message.
@@ -599,7 +593,7 @@ impl<T> ReadySender<T> {
     fn send(&self, value: T) {
         let _ = self.tx.send(value);
         if let Some((node, waiter)) = &self.wake {
-            let _ = node.core.send(CoreDest::RawPid(*waiter), &());
+            let _ = node.core.send(ProcessDest::raw_pid(*waiter), &());
         }
     }
 }
@@ -618,7 +612,7 @@ impl std::task::Wake for FiberPoke {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let _ = self.node.core.send(CoreDest::RawPid(self.pid), &());
+        let _ = self.node.core.send(ProcessDest::raw_pid(self.pid), &());
     }
 }
 
@@ -756,7 +750,7 @@ impl ReadyWait<'_, '_> {
 }
 
 /// A child's one-shot init result: ready, or the exit it failed with.
-type InitResult = Result<(), FiberExit>;
+type InitResult = Result<(), ProcessExit>;
 
 #[derive(Clone)]
 struct InitGate(Arc<Mutex<Option<ReadySender<InitResult>>>>);
@@ -775,7 +769,7 @@ impl InitGate {
         self.finish(Ok(()));
     }
 
-    fn mark_failed(&self, err: FiberExit) {
+    fn mark_failed(&self, err: ProcessExit) {
         self.finish(Err(err));
     }
 
@@ -795,7 +789,7 @@ struct InitPanicGuard(InitGate);
 
 impl Drop for InitPanicGuard {
     fn drop(&mut self) {
-        self.0.mark_failed(FiberExit::stop("rust_panic"));
+        self.0.mark_failed(ProcessExit::stop("rust_panic"));
     }
 }
 
@@ -965,7 +959,7 @@ impl AsyncCtx {
     /// no distribution, and [`SendError::Encode`] for an unencodable message.
     pub async fn send<M: BeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: M,
     ) -> Result<(), SendError> {
         self.inner.send(target, &msg)
@@ -989,7 +983,7 @@ impl AsyncCtx {
     /// Returns [`CallError`] on timeout, `noproc`, server exit, self-call, or codec error.
     pub async fn call<R: Request>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
@@ -1090,7 +1084,7 @@ impl AsyncCtx {
     /// remote, or `msg` cannot be encoded.
     pub fn send_after<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -1104,7 +1098,7 @@ impl AsyncCtx {
     /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
     pub fn start_timer<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -1378,7 +1372,7 @@ impl ThreadCtx<'_, '_> {
     /// no distribution, and [`SendError::Encode`] for an unencodable message.
     pub fn send<M: BeamEncode>(
         &mut self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: M,
     ) -> Result<(), SendError> {
         self.inner.send(target, &msg)
@@ -1402,7 +1396,7 @@ impl ThreadCtx<'_, '_> {
     /// Returns [`CallError`] on timeout, `noproc`, server exit, self-call, or codec error.
     pub fn call<R: Request>(
         &mut self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
@@ -1476,7 +1470,7 @@ impl ThreadCtx<'_, '_> {
     /// remote, or `msg` cannot be encoded.
     pub fn send_after<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -1490,7 +1484,7 @@ impl ThreadCtx<'_, '_> {
     /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
     pub fn start_timer<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -1569,7 +1563,7 @@ impl ProcessSpec<home::AsyncTask> {
     pub fn async_task<F, Fut>(factory: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), FiberExit>> + Send + 'static,
+        Fut: Future<Output = Result<(), ProcessExit>> + Send + 'static,
     {
         Self {
             registered_name: None,
@@ -1618,7 +1612,9 @@ impl ProcessSpec<home::Thread> {
     /// Construct a dedicated bounded OS-thread process specification (`home::Thread`).
     pub fn thread<F>(body: F) -> Self
     where
-        F: for<'ctx, 'raw> FnOnce(ThreadCtx<'ctx, 'raw>) -> Result<(), FiberExit> + Send + 'static,
+        F: for<'ctx, 'raw> FnOnce(ThreadCtx<'ctx, 'raw>) -> Result<(), ProcessExit>
+            + Send
+            + 'static,
     {
         Self {
             registered_name: None,
@@ -1654,7 +1650,7 @@ impl ProcessSpec<home::Fiber> {
     /// Construct a straight-line stackful coroutine process specification (`home::Fiber`).
     pub fn fiber<F>(body: F) -> Self
     where
-        F: FnOnce(&mut Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
+        F: FnOnce(&mut Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
     {
         Self {
             registered_name: None,
@@ -1663,7 +1659,7 @@ impl ProcessSpec<home::Fiber> {
             trap_exit: false,
             init_timeout: None,
             action: ProcessSpecAction::Build(Box::new(move |_node, stack_bytes, init_gate| {
-                let cb = Box::new(move |res: Result<(), FiberExit>| match res {
+                let cb = Box::new(move |res: Result<(), ProcessExit>| match res {
                     Ok(()) => init_gate.mark_ready(),
                     Err(e) => init_gate.mark_failed(e),
                 });
@@ -1678,24 +1674,6 @@ impl ProcessSpec<home::Fiber> {
     pub const fn stack_size(mut self, bytes: usize) -> Self {
         self.stack_bytes = bytes;
         self
-    }
-}
-
-impl ProcessSpec<home::RawFiber> {
-    /// Construct a zero-stack state-machine fiber (`CoreFiberCoroutine`).
-    pub fn fiber_coroutine<C: CoreFiberCoroutine>(coro: C) -> Self {
-        Self {
-            registered_name: None,
-            initial_link: None,
-            stack_bytes: 0,
-            trap_exit: false,
-            init_timeout: None,
-            action: ProcessSpecAction::Build(Box::new(move |_node, _stack, init_gate| {
-                init_gate.mark_ready();
-                (CoreProcessSpec::fiber(coro), false)
-            })),
-            _home: PhantomData,
-        }
     }
 }
 
@@ -1888,7 +1866,7 @@ impl ServiceContext<'_> {
     /// Returns [`SendError`] for an unregistered name or an unencodable message.
     pub fn send<M: BeamEncode>(
         &mut self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
     ) -> Result<(), SendError> {
         let Some(sent) = self.sent.as_deref_mut() else {
@@ -1913,7 +1891,7 @@ impl ServiceContext<'_> {
     ///
     /// Returns [`SendError`] if `msg` cannot be encoded or the VM stopped.
     pub fn send_self<M: BeamEncode>(&mut self, msg: M) -> Result<(), SendError> {
-        self.send(CoreDest::RawPid(self.raw_pid), msg)
+        self.send(ProcessDest::raw_pid(self.raw_pid), msg)
     }
 
     /// `erlang:send_after(Time, Dest, Msg)`.
@@ -1924,7 +1902,7 @@ impl ServiceContext<'_> {
     /// remote, or `msg` cannot be encoded.
     pub fn send_after<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -1938,7 +1916,7 @@ impl ServiceContext<'_> {
     /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
     pub fn start_timer<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -2292,7 +2270,7 @@ impl SerializedServiceContext<'_> {
     /// Returns [`SendError`] for an unregistered name or an unencodable message.
     pub fn send<M: BeamEncode>(
         &mut self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
     ) -> Result<(), SendError> {
         self.async_ctx.send(to, &msg)
@@ -2305,7 +2283,7 @@ impl SerializedServiceContext<'_> {
     /// Returns [`SendError`] if `msg` cannot be encoded or the VM stopped.
     pub fn send_self<M: BeamEncode>(&mut self, msg: M) -> Result<(), SendError> {
         let me = self.raw_pid();
-        self.send(CoreDest::RawPid(me), msg)
+        self.send(ProcessDest::raw_pid(me), msg)
     }
 
     /// Suspends on `LocalTimerWheel` for `duration` while keeping subsequent
@@ -2322,7 +2300,7 @@ impl SerializedServiceContext<'_> {
     /// Returns [`CallError`] on timeout, `noproc`, target exit, or codec failure.
     pub async fn call<R: Request>(
         &mut self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
@@ -2356,7 +2334,7 @@ impl SerializedServiceContext<'_> {
     /// remote, or `msg` cannot be encoded.
     pub fn send_after<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -2370,7 +2348,7 @@ impl SerializedServiceContext<'_> {
     /// Returns [`ProcessEffectError`] as [`Self::send_after`] does.
     pub fn start_timer<M: BeamEncode>(
         &self,
-        to: impl Into<CoreDest>,
+        to: impl Into<ProcessDest>,
         msg: M,
         delay: Duration,
     ) -> Result<Ref, ProcessEffectError> {
@@ -2879,7 +2857,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
 /// A typed service whose state can be compacted while it waits.
 ///
 /// Start it with [`ServiceSpec::hibernating_typed`] or
-/// [`ServiceStart::hibernating_typed`]; it hibernates on
+/// [`Node::spawn_hibernating_service_once`]; it hibernates on
 /// [`TypedCallReply::ReplyHibernate`], [`TypedAction::Hibernate`], or an idle
 /// [`HibernateAfter::After`] deadline, and resumes before its next message.
 pub trait TypedHibernate: TypedGenServer {
@@ -3821,7 +3799,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
                     // A caller whose word is a boxed pid (another node's) gets
                     // its reply routed by its decoded pid, as a raw service's
                     // in-turn reply does; an unreachable caller drops it.
-                    if let Ok(route) = n.send_route(&CoreDest::Pid(route_client)) {
+                    if let Ok(route) = n.send_route(&ProcessDest::pid(route_client)) {
                         let _ = n.deliver(
                             self_pid,
                             route,
@@ -4056,64 +4034,6 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     }
 }
 
-type OneShotServiceSpawner = Box<
-    dyn FnOnce(Node, Placement, &mut ReadyWait<'_, '_>) -> Result<ProcessHandle, SpawnError>
-        + Send
-        + 'static,
->;
-
-/// Single-instance service start description (`Node::spawn_service_once`).
-#[must_use = "a service start description does nothing until it is spawned"]
-pub struct ServiceStart {
-    registered_name: Option<String>,
-    spawner: OneShotServiceSpawner,
-}
-
-impl ServiceStart {
-    /// Construct a one-shot `ServiceStart` from an existing `TypedGenServer` value.
-    pub fn typed<S: TypedGenServer>(service: S) -> Self {
-        Self {
-            registered_name: None,
-            spawner: Box::new(
-                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
-                    spawn_typed_service_inner(&node, placement, None, move |_ctx| Ok(service))
-                },
-            ),
-        }
-    }
-
-    /// One existing [`TypedHibernate`] value that hibernates on a hibernate
-    /// reply or action, or after `hibernate_after` without messages.
-    pub fn hibernating_typed<S: TypedHibernate>(
-        service: S,
-        hibernate_after: HibernateAfter,
-    ) -> Self {
-        Self {
-            registered_name: None,
-            spawner: Box::new(
-                move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
-                    let hibernation = Some(TypedHibernation::new(hibernate_after));
-                    spawn_typed_service_inner(&node, placement, hibernation, move |_ctx| {
-                        Ok(service)
-                    })
-                },
-            ),
-        }
-    }
-
-    /// Register `name` atomically when spawning this service.
-    pub fn registered(mut self, name: Atom) -> Self {
-        self.registered_name = Some(name.as_str().to_owned());
-        self
-    }
-
-    /// Register `name` atomically when spawning this service.
-    pub fn named(mut self, name: impl Into<String>) -> Self {
-        self.registered_name = Some(name.into());
-        self
-    }
-}
-
 type RepeatableServiceSpawner = Arc<
     Mutex<
         dyn FnMut(Node, Placement, &mut ReadyWait<'_, '_>) -> Result<ProcessHandle, SpawnError>
@@ -4143,7 +4063,7 @@ pub struct ServiceSpec {
 /// What a service initializer returns: the service, or `Result<S, E>`.
 ///
 /// An `Err` becomes [`SpawnError::InitFailed`] with the encoded `E` as its exact
-/// reason term, which `dreamvm:spawn_native/2,3` returns as `{error, Reason}`.
+/// reason term, which `dreamvm_native:spawn_link/2,3` returns as `{error, Reason}`.
 pub trait IntoServiceInit<S> {
     /// Converts the initializer's output into the service or its reason term,
     /// encoded against `node`'s VM.
@@ -5629,7 +5549,7 @@ pub(crate) struct ServiceSeat {
 }
 
 /// Where a service spawn goes: its registered name, its link parent, the
-/// `dreamvm:spawn_native` type that started it, and the BEAM parentage it
+/// `dreamvm_native:spawn_link` type that started it, and the BEAM parentage it
 /// starts with.
 #[derive(Default)]
 pub(crate) struct Placement {
@@ -6750,7 +6670,7 @@ fn run_supervisor<H: SupHost>(
     tracker: SubtreeTracker,
     cmd_rx: mpsc::Receiver<SupCommand>,
     startup_tx: ReadySender<Result<(), SpecError>>,
-) -> Result<(), FiberExit> {
+) -> Result<(), ProcessExit> {
     let mut drop_guard = SubtreeDropGuard {
         tracker: tracker.clone(),
         node: node.clone(),
@@ -6982,7 +6902,7 @@ fn run_supervisor<H: SupHost>(
             if stop_reason == "normal" {
                 return Ok(());
             }
-            return Err(FiberExit::shutdown(stop_reason));
+            return Err(ProcessExit::shutdown(stop_reason));
         }
 
         // Find the child entry matching `exited_pid`; ignore unrelated linked processes!
@@ -7026,7 +6946,7 @@ fn run_supervisor<H: SupHost>(
                     shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
                 }
                 drop_guard.disarmed = true;
-                return Err(FiberExit::shutdown("shutdown"));
+                return Err(ProcessExit::shutdown("shutdown"));
             }
             continue;
         }
@@ -7037,7 +6957,7 @@ fn run_supervisor<H: SupHost>(
                 shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
             }
             drop_guard.disarmed = true;
-            return Err(FiberExit::shutdown("shutdown"));
+            return Err(ProcessExit::shutdown("shutdown"));
         }
 
         // Determine group range to shut down (in reverse) and restart (in forward order).
@@ -7119,7 +7039,7 @@ fn run_supervisor<H: SupHost>(
                     shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
                 }
                 drop_guard.disarmed = true;
-                return Err(FiberExit::shutdown("shutdown"));
+                return Err(ProcessExit::shutdown("shutdown"));
             }
 
             if matches!(spec.strategy, SupervisorStrategy::OneForAll) {
@@ -7174,15 +7094,15 @@ impl std::hash::Hash for ProcessHandle {
     }
 }
 
-impl From<&ProcessHandle> for CoreDest {
+impl From<&ProcessHandle> for ProcessDest {
     fn from(h: &ProcessHandle) -> Self {
-        Self::Handle(h.core.clone())
+        Self::handle(h.core.clone())
     }
 }
 
-impl From<ProcessHandle> for CoreDest {
+impl From<ProcessHandle> for ProcessDest {
     fn from(h: ProcessHandle) -> Self {
-        Self::Handle(h.core)
+        Self::handle(h.core)
     }
 }
 
@@ -7353,7 +7273,11 @@ impl ProcessHandle {
         let det = self
             .node
             .core
-            .call_raw_async_until(CoreDest::RawPid(self.core.raw_pid()), req_payload, deadline)
+            .call_raw_async_until(
+                ProcessDest::raw_pid(self.core.raw_pid()),
+                req_payload,
+                deadline,
+            )
             .await?;
         inner
             .decode_detached(&det)
@@ -7590,7 +7514,7 @@ impl Node {
     /// Underlying [`CoreNode`].
     #[inline]
     #[must_use]
-    pub const fn core(&self) -> &CoreNode {
+    pub(crate) const fn core(&self) -> &CoreNode {
         &self.core
     }
 
@@ -7604,14 +7528,14 @@ impl Node {
     /// Returns the shared live slice-budget handle for this VM.
     #[inline]
     #[must_use]
-    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+    pub fn slice_budget_handle(&self) -> SliceBudgetHandle {
         self.core.slice_budget_handle()
     }
 
     /// Returns the active preemption slice policy for this VM.
     #[inline]
     #[must_use]
-    pub fn slice_policy(&self) -> CoreSlicePolicy {
+    pub fn slice_policy(&self) -> SlicePolicy {
         self.core.slice_policy()
     }
 
@@ -7626,11 +7550,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSlicePolicyError::VmStopped`] if the VM has already stopped.
-    pub fn set_slice_reductions(
-        &self,
-        reds: std::num::NonZeroU32,
-    ) -> Result<(), CoreSlicePolicyError> {
+    /// Returns [`SlicePolicyError::VmStopped`] if the VM has already stopped.
+    pub fn set_slice_reductions(&self, reds: std::num::NonZeroU32) -> Result<(), SlicePolicyError> {
         self.core.set_slice_reductions(reds)
     }
 
@@ -7638,8 +7559,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSlicePolicyError::VmStopped`] if the VM has already stopped.
-    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+    /// Returns [`SlicePolicyError::VmStopped`] if the VM has already stopped.
+    pub fn set_slice_policy(&self, policy: SlicePolicy) -> Result<(), SlicePolicyError> {
         self.core.set_slice_policy(policy)
     }
 
@@ -7879,7 +7800,7 @@ impl Node {
         self.grain::<G>(id)
     }
 
-    /// Calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVm.Grain`) grain
+    /// Calls a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVM.Grain`) grain
     /// by `(grain_type, id)` (`features = ["grains", "tokio"]`).
     ///
     /// # Errors
@@ -8733,73 +8654,125 @@ impl Node {
             .map_err(|_| SpawnError::VmStopped)?
     }
 
-    /// Spawns a single-instance [`ServiceStart`] synchronously.
+    /// Spawns a single-instance [`TypedGenServer`] value synchronously.
     ///
     /// # Errors
     ///
-    /// Returns [`SpawnError`] if initialization or name registration fails.
-    pub fn spawn_service_once_blocking(
+    /// Returns [`SpawnError`] if spawning fails.
+    pub fn spawn_service_once_blocking<S: TypedGenServer>(
         &self,
-        start: ServiceStart,
+        service: S,
     ) -> Result<ProcessHandle, SpawnError> {
         crate::blocking::run(|| {
-            (start.spawner)(
-                self.clone(),
+            spawn_typed_service_inner(self, Placement::default(), None, move |_ctx| Ok(service))
+        })
+    }
+
+    /// Spawns a single-instance [`TypedGenServer`] value asynchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if spawning fails.
+    pub async fn spawn_service_once<S: TypedGenServer>(
+        &self,
+        service: S,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let node = self.clone();
+        crate::oneshot::spawn_blocking_async(move || {
+            spawn_typed_service_inner(&node, Placement::default(), None, move |_ctx| Ok(service))
+        })
+        .await
+        .map_err(|_| SpawnError::VmStopped)?
+    }
+
+    /// Spawns a single-instance [`TypedGenServer`] value synchronously under `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpawnError`] if spawning or name registration fails.
+    pub fn spawn_named_service_once_blocking<S: TypedGenServer>(
+        &self,
+        name: Atom,
+        service: S,
+    ) -> Result<ProcessHandle, SpawnError> {
+        let registered_name = Some(name.as_str().to_owned());
+        crate::blocking::run(|| {
+            spawn_typed_service_inner(
+                self,
                 Placement {
-                    name: start.registered_name,
+                    name: registered_name,
                     ..Placement::default()
                 },
-                &mut ReadyWait::Thread,
+                None,
+                move |_ctx| Ok(service),
             )
         })
     }
 
-    /// Spawns a single-instance [`ServiceStart`] asynchronously.
+    /// Spawns a single-instance [`TypedGenServer`] value asynchronously under `name`.
     ///
     /// # Errors
     ///
-    /// Returns [`SpawnError`] if initialization or name registration fails.
-    pub async fn spawn_service_once(
+    /// Returns [`SpawnError`] if spawning or name registration fails.
+    pub async fn spawn_named_service_once<S: TypedGenServer>(
         &self,
-        start: ServiceStart,
+        name: Atom,
+        service: S,
     ) -> Result<ProcessHandle, SpawnError> {
         let node = self.clone();
+        let registered_name = Some(name.as_str().to_owned());
         crate::oneshot::spawn_blocking_async(move || {
-            (start.spawner)(
-                node,
+            spawn_typed_service_inner(
+                &node,
                 Placement {
-                    name: start.registered_name,
+                    name: registered_name,
                     ..Placement::default()
                 },
-                &mut ReadyWait::Thread,
+                None,
+                move |_ctx| Ok(service),
             )
         })
         .await
         .map_err(|_| SpawnError::VmStopped)?
     }
 
-    /// Spawns an anonymous [`TypedGenServer`] value directly.
+    /// Spawns a single-instance [`TypedHibernate`] value synchronously.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError`] if spawning fails.
-    pub fn spawn_typed_gen_server_blocking<S: TypedGenServer>(
+    pub fn spawn_hibernating_service_once_blocking<S: TypedHibernate>(
         &self,
         service: S,
+        hibernate_after: HibernateAfter,
     ) -> Result<ProcessHandle, SpawnError> {
-        self.spawn_service_once_blocking(ServiceStart::typed(service))
+        crate::blocking::run(|| {
+            let hibernation = Some(TypedHibernation::new(hibernate_after));
+            spawn_typed_service_inner(self, Placement::default(), hibernation, move |_ctx| {
+                Ok(service)
+            })
+        })
     }
 
-    /// Async twin of [`Self::spawn_typed_gen_server_blocking`].
+    /// Spawns a single-instance [`TypedHibernate`] value asynchronously.
     ///
     /// # Errors
     ///
     /// Returns [`SpawnError`] if spawning fails.
-    pub async fn spawn_typed_gen_server<S: TypedGenServer>(
+    pub async fn spawn_hibernating_service_once<S: TypedHibernate>(
         &self,
         service: S,
+        hibernate_after: HibernateAfter,
     ) -> Result<ProcessHandle, SpawnError> {
-        self.spawn_service_once(ServiceStart::typed(service)).await
+        let node = self.clone();
+        crate::oneshot::spawn_blocking_async(move || {
+            let hibernation = Some(TypedHibernation::new(hibernate_after));
+            spawn_typed_service_inner(&node, Placement::default(), hibernation, move |_ctx| {
+                Ok(service)
+            })
+        })
+        .await
+        .map_err(|_| SpawnError::VmStopped)?
     }
 
     fn spawn_supervisor_with_parent(
@@ -9870,9 +9843,9 @@ impl VmConfig {
         self
     }
 
-    /// Configures the scheduler preemption [`CoreSlicePolicy`].
+    /// Configures the scheduler preemption [`SlicePolicy`].
     #[must_use]
-    pub fn slice_policy(mut self, policy: CoreSlicePolicy) -> Self {
+    pub fn slice_policy(mut self, policy: SlicePolicy) -> Self {
         self.core = self.core.slice_policy(policy);
         self
     }
@@ -10085,9 +10058,25 @@ impl VmConfig {
 
 /// A live-process limit for [`VmConfig::process_limit`], checked like `erl +P`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProcessLimit(dreamvm_core_actor::ProcessLimit);
+pub struct ProcessLimit(pub(crate) dreamvm_core_actor::ProcessLimit);
+
+impl Default for ProcessLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[doc(hidden)]
+impl From<dreamvm_core_actor::ProcessLimit> for ProcessLimit {
+    fn from(limit: dreamvm_core_actor::ProcessLimit) -> Self {
+        Self(limit)
+    }
+}
 
 impl ProcessLimit {
+    /// Default process table capacity (`1,048,576`, matching `erl +P`).
+    pub const DEFAULT: Self = Self(dreamvm_core_actor::ProcessLimit::DEFAULT);
+
     /// A limit of at least `requested` processes. As `erl` does, the value is
     /// rounded up to a power of two, which `erlang:system_info(process_limit)`
     /// then reports.
@@ -10116,9 +10105,25 @@ impl ProcessLimit {
 
 /// An atom table limit for [`VmConfig::atom_limit`], checked like `erl +t`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AtomLimit(dreamvm_core_word::AtomLimit);
+pub struct AtomLimit(pub(crate) dreamvm_core_word::AtomLimit);
+
+impl Default for AtomLimit {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+#[doc(hidden)]
+impl From<dreamvm_core_word::AtomLimit> for AtomLimit {
+    fn from(limit: dreamvm_core_word::AtomLimit) -> Self {
+        Self(limit)
+    }
+}
 
 impl AtomLimit {
+    /// Default atom table capacity (`1,048,576`, matching `erl +t`).
+    pub const DEFAULT: Self = Self(dreamvm_core_word::AtomLimit::DEFAULT);
+
     /// A limit of `requested` atoms, which `erlang:system_info(atom_limit)`
     /// reports.
     ///
@@ -10504,7 +10509,7 @@ impl Vm {
             shutdown_track: Arc::new(VmShutdownTrack::new(drain_timeout)),
         };
         // The applications booted below may start Rust children through
-        // `dreamvm:spawn_native/2,3`.
+        // `dreamvm_native:spawn_link/2,3`.
         #[cfg(feature = "beam-core")]
         let native_children = runs_beam
             .then(|| crate::native_children::NativeChildHost::register(node.clone(), None));
@@ -10653,7 +10658,7 @@ impl Vm {
     /// Never while the `Vm` is alive: the core is taken only by `stop`, which
     /// consumes the `Vm`.
     #[must_use]
-    pub fn core(&self) -> &CoreVm {
+    pub(crate) fn core(&self) -> &CoreVm {
         self.core.as_ref().expect("a live Vm owns its CoreVm")
     }
 
@@ -10926,6 +10931,19 @@ fn extract_ref_or_alias<'turn>(
         }
     }
     None
+}
+
+#[doc(hidden)]
+pub mod internal_seams {
+    #[must_use]
+    pub const fn node_core(node: &super::Node) -> &crate::CoreNode {
+        node.core()
+    }
+
+    #[must_use]
+    pub fn vm_core(vm: &super::Vm) -> &crate::core_host::CoreVm {
+        vm.core()
+    }
 }
 
 #[cfg(all(test, feature = "beam-core"))]

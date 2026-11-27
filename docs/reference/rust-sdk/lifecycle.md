@@ -26,7 +26,7 @@ selection, see [Where Rust code runs](process-homes.md).
 | `Node::multi_call` | One `MultiCallOutcome` per destination, in order | A `CallError` inside each failed outcome |
 | `ProcessHandle::wait` and its variants | Exit reason as an `OwnedTerm` | `WaitError` |
 | `Node::spawn_process`, `spawn_service` | `ProcessHandle` | `SpawnError` |
-| Process body | `Ok(())` exits `normal` | `Err(FiberExit)` exits with its reason |
+| Process body | `Ok(())` exits `normal` | `Err(ProcessExit)` exits with its reason |
 | `Node::spawn_supervisor` | `SupervisorHandle` | `SpecError` |
 
 Match the error enum instead of parsing its `Display` text. Every error type
@@ -183,7 +183,7 @@ running:
 let (_child, receipt) = node
     .spawn_monitored(ProcessSpec::async_task(|mut ctx| async move {
         ctx.ready();
-        Err(FiberExit::stop("done"))
+        Err(ProcessExit::stop("done"))
     }))
     .await?;
 let reason = receipt.wait().await?;
@@ -223,23 +223,23 @@ suspension](env-and-suspend.md) covers work that has to wait.
 
 ### Process homes
 
-Async, thread, and fiber bodies return `Result<(), FiberExit>`:
+Async, thread, and fiber bodies return `Result<(), ProcessExit>`:
 
 ```rust
 # use dreamvm::prelude::*;
 # fn connect() -> Result<(), std::io::Error> { Ok(()) }
 let worker = ProcessSpec::thread(|mut ctx| {
     ctx.ready();
-    connect().map_err(|_| FiberExit::stop("connection_lost"))?;
+    connect().map_err(|_| ProcessExit::stop("connection_lost"))?;
     Ok(())
 })
 .registered(atom("worker"));
 # let _ = worker;
 ```
 
-`Ok(())` exits with reason `normal`. `FiberExit::stop(reason)` exits with an
-abnormal atom reason, `FiberExit::shutdown("")` with `shutdown`, and
-`FiberExit::normal()` with `normal`. A body's exit reason is always an atom;
+`Ok(())` exits with reason `normal`. `ProcessExit::stop(reason)` exits with an
+abnormal atom reason, `ProcessExit::shutdown("")` with `shutdown`, and
+`ProcessExit::normal()` with `normal`. A body's exit reason is always an atom;
 an `OwnedTerm` reason that is not an atom becomes `stopped`. Use a typed
 service's stop action when the reason must be an arbitrary term.
 
@@ -302,7 +302,7 @@ the provisional process and its name when the deadline passes.
 
 A service with reconstructible caches or buffers can implement
 `TypedHibernate` and start through `ServiceSpec::hibernating_typed`, or
-`ServiceStart::hibernating_typed` for a value started once. The service
+`Node::spawn_hibernating_service_once` for a value started once. The service
 hibernates on `ReplyHibernate`, `TypedAction::Hibernate`, or after a
 `HibernateAfter::After(duration)` idle period, and resumes before its next
 message. A failed `TypedHibernate::resume` exits the service with its reason.
@@ -429,7 +429,7 @@ Match the public enum and decode the owned reason:
 # use dreamvm::prelude::*;
 # use dreamvm::process::SpawnError;
 # fn example(node: &Node) {
-let spec = ProcessSpec::async_task(|_ctx| async { Err(FiberExit::stop("bad_config")) });
+let spec = ProcessSpec::async_task(|_ctx| async { Err(ProcessExit::stop("bad_config")) });
 match node.spawn_process_blocking(spec) {
     Err(SpawnError::InitFailed { reason }) => {
         assert_eq!(reason.as_atom(), Some(atom("bad_config")));

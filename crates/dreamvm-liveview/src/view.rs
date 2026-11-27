@@ -5,9 +5,8 @@ use std::time::Duration;
 use crate::{
     Assigns, Field, InternalRoute, LiveEvent, Payload, ProjectionBudget, Template, Value, ViewError,
 };
-use dreamvm::codec::{
-    BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
-};
+use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
+use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
 use dreamvm::prelude::Pid;
 
 /// Optional acknowledgement of a client event.

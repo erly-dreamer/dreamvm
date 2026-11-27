@@ -23,7 +23,7 @@ fn counted(id: &str, starts: &Arc<AtomicUsize>) -> Child {
                 if matches!(delivery, dreamvm_host_runtime::Delivery::Info(ref t)
                     if t.as_atom() == Some(atom("crash")))
                 {
-                    return Err(dreamvm_host_runtime::FiberExit::stop("crashed"));
+                    return Err(dreamvm_host_runtime::ProcessExit::stop("crashed"));
                 }
             }
             Ok(())

@@ -1,5 +1,5 @@
 //! End-to-end integration and adversarial security tests for `Batch ISO-1`:
-//! Multi-Tenant `CoreVm` Sandboxed Isolates (`SplitAtomTable`, per-isolate IC side-tables,
+//! Multi-Tenant `VmIsolate` Sandboxed Isolates (`SplitAtomTable`, per-isolate IC side-tables,
 //! `IsolateMemoryQuota`, `IsolateFuelBudget`, `IsolateSchedulerPool`, `VirtualIoRealm`,
 //! `Ed25519Signed` code loading, `IsolateBridge`, CBOR `AuditSink`, and redacted crashdumps).
 
@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::core_vm::{
     AuditEvent, BoundedMemFs, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy, CodePath,
-    CoreExecOutcome, CoreJitBackend, CoreVm, ExhaustionPolicy, IpCidr, IsolateBridge,
-    IsolateBridgeError, IsolateConfig, IsolateExitReason, IsolateFuelBudget, IsolateId,
-    IsolateMemoryQuota, IsolateOutcome, IsolateQuotaKind, IsolateSchedulerPool, PortCapability,
-    PrevalidatedBootImage, SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe,
-    VirtualIoRealm, VirtualPortRegistry, attach_signed_beam_envelope, sign_beam_ed25519,
+    CoreJitBackend, ExecOutcome, ExhaustionPolicy, IpCidr, IsolateBridge, IsolateBridgeError,
+    IsolateConfig, IsolateExitReason, IsolateFuelBudget, IsolateId, IsolateMemoryQuota,
+    IsolateOutcome, IsolateQuotaKind, IsolateSchedulerPool, PortCapability, PrevalidatedBootImage,
+    SignedCodeVerifier, SocketProvider, VfsProvider, VirtualDuplexPipe, VirtualIoRealm,
+    VirtualPortRegistry, VmIsolate, attach_signed_beam_envelope, sign_beam_ed25519,
 };
 use dreamvm_host_runtime::logging::crashdump::{crashdump_to_json, write_crashdump};
 use dreamvm_test::toolchain::{OtpInstallation, OtpOracleOutcome, OtpOraclePool};
@@ -441,10 +441,10 @@ fn shared_boot_snapshot() -> &'static PrevalidatedBootImage {
             .expect("compile iso_probe.erl");
         let otp = OtpInstallation::discover().expect("pinned OTP");
         let code_path = CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebins"));
-        let mut vm = CoreVm::with_config(dreamvm_host_runtime::core_vm::CoreVmConfig {
+        let mut vm = VmIsolate::with_config(dreamvm_host_runtime::core_vm::VmIsolateConfig {
             schedulers: 1,
             multi_threaded: false,
-            ..dreamvm_host_runtime::core_vm::CoreVmConfig::default()
+            ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
         });
         vm.configure_code_path(code_path.clone());
         vm.ensure_kernel_io().expect("ensure_kernel_io");
@@ -495,7 +495,7 @@ fn shared_boot_snapshot() -> &'static PrevalidatedBootImage {
 fn is_system_limit(out: &IsolateOutcome) -> bool {
     matches!(
         out,
-        IsolateOutcome::Completed(CoreExecOutcome::Exception { class, reason })
+        IsolateOutcome::Completed(ExecOutcome::Exception { class, reason })
             if class == "error"
                 && matches!(reason, Term::Atom(a) if a.as_str() == "system_limit")
     )
@@ -519,8 +519,8 @@ fn split_atom_table_caps_delta_and_isolates_siblings() {
                 .with_io_realm(VirtualIoRealm::strict_pure())
                 .with_audit_sink(audit_b.clone());
 
-            let mut iso_a = CoreVm::isolate_from_snapshot(snap, cfg_a).expect("iso_a");
-            let mut iso_b = CoreVm::isolate_from_snapshot(snap, cfg_b).expect("iso_b");
+            let mut iso_a = VmIsolate::isolate_from_snapshot(snap, cfg_a).expect("iso_a");
+            let mut iso_b = VmIsolate::isolate_from_snapshot(snap, cfg_b).expect("iso_b");
 
             // Flooding 32 new atoms in Isolate A (`max_delta_atoms = 16`) must raise `error:system_limit`.
             let out_a = iso_a
@@ -566,7 +566,7 @@ fn split_atom_table_caps_delta_and_isolates_siblings() {
             assert!(
                 matches!(
                     &out_b,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(a)))
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(a)))
                         if a.as_str() == "tenant_b_dyn_40"
                 ),
                 "Isolate B should intern its own delta atoms cleanly, got {out_b:?}"
@@ -588,10 +588,12 @@ fn per_isolate_inline_caches_prevent_cross_tenant_pollution() {
         .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
             let snap = shared_boot_snapshot();
-            let mut iso_1 = CoreVm::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(201)))
-                .expect("iso_1");
-            let mut iso_2 = CoreVm::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(202)))
-                .expect("iso_2");
+            let mut iso_1 =
+                VmIsolate::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(201)))
+                    .expect("iso_1");
+            let mut iso_2 =
+                VmIsolate::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(202)))
+                    .expect("iso_2");
 
             // Verify underlying `.rodata` / shared `Insn` stream is shared zero-copy while `ExportIC`
             // and `MapKeyIC` slices have distinct addresses across isolates!
@@ -655,13 +657,13 @@ fn per_isolate_inline_caches_prevent_cross_tenant_pollution() {
                 .unwrap();
             assert_eq!(
                 r1,
-                IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(
                     erly_symbols::Atom::known("ok")
                 )))
             );
             assert_eq!(
                 r2,
-                IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(
                     erly_symbols::Atom::known("ok")
                 )))
             );
@@ -691,7 +693,7 @@ fn isolate_memory_quota_enforces_binary_ets_process_and_mailbox_ceilings_without
                     .with_memory_quota(quota)
                     .with_io_realm(VirtualIoRealm::strict_pure())
                     .with_audit_sink(audit.clone());
-                let mut iso = CoreVm::isolate_from_snapshot(snap, cfg).unwrap();
+                let mut iso = VmIsolate::isolate_from_snapshot(snap, cfg).unwrap();
                 let out = iso
                     .call_with_fuel(
                         "iso_probe",
@@ -723,7 +725,7 @@ fn isolate_memory_quota_enforces_binary_ets_process_and_mailbox_ceilings_without
                     ..IsolateMemoryQuota::default()
                 };
                 let cfg = IsolateConfig::new(IsolateId(302)).with_memory_quota(quota);
-                let mut iso = CoreVm::isolate_from_snapshot(snap, cfg).unwrap();
+                let mut iso = VmIsolate::isolate_from_snapshot(snap, cfg).unwrap();
                 let out = iso
                     .call_with_fuel(
                         "iso_probe",
@@ -750,7 +752,7 @@ fn isolate_memory_quota_enforces_binary_ets_process_and_mailbox_ceilings_without
                     on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
                     ..IsolateMemoryQuota::default()
                 };
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(303)).with_memory_quota(quota),
                 )
@@ -774,7 +776,7 @@ fn isolate_memory_quota_enforces_binary_ets_process_and_mailbox_ceilings_without
                     on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
                     ..IsolateMemoryQuota::default()
                 };
-                let mut iso_b = CoreVm::isolate_from_snapshot(
+                let mut iso_b = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(304)).with_memory_quota(quota_bytes),
                 )
@@ -806,7 +808,7 @@ fn isolate_memory_quota_enforces_binary_ets_process_and_mailbox_ceilings_without
                     .with_memory_quota(quota)
                     .with_io_realm(VirtualIoRealm::strict_pure())
                     .with_audit_sink(audit.clone());
-                let mut iso = CoreVm::isolate_from_snapshot(snap, cfg).unwrap();
+                let mut iso = VmIsolate::isolate_from_snapshot(snap, cfg).unwrap();
                 let mb_out = iso
                     .call_with_fuel(
                         "iso_probe",
@@ -815,7 +817,7 @@ fn isolate_memory_quota_enforces_binary_ets_process_and_mailbox_ceilings_without
                         200_000,
                     )
                     .unwrap();
-                if let IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(ref parts))) =
+                if let IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(ref parts))) =
                     mb_out
                 {
                     assert_eq!(
@@ -881,7 +883,7 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
             let snap = shared_boot_snapshot();
 
             // 1. Infinite loop preempted cleanly at reduction slice boundary -> `FuelExhausted`.
-            let mut runaway = CoreVm::isolate_from_snapshot(
+            let mut runaway = VmIsolate::isolate_from_snapshot(
                 snap,
                 IsolateConfig::new(IsolateId(401)).with_fuel(IsolateFuelBudget {
                     reds_per_slice: 4_000,
@@ -905,7 +907,7 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
 
             // 2. Bounded computation preempted on initial slice and resumed across tranches to exact result!
             let mut resumable =
-                CoreVm::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(402))).unwrap();
+                VmIsolate::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(402))).unwrap();
             let first = resumable
                 .call_with_fuel(
                     "iso_probe",
@@ -923,7 +925,7 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
                 let step = resumable.resume_with_fuel(8_000).unwrap();
                 match step {
                     IsolateOutcome::FuelExhausted { .. } => continue,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(val)) => {
+                    IsolateOutcome::Completed(ExecOutcome::Value(val)) => {
                         final_res = Some(val);
                         break;
                     }
@@ -938,7 +940,7 @@ fn fuel_budget_preemption_resumption_and_scheduler_pool_fairness() {
 
             // 3. `IsolateSchedulerPool` steps runaway Tenant 1 alongside healthy Tenant 2 without starvation!
             let mut healthy =
-                CoreVm::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(403))).unwrap();
+                VmIsolate::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(403))).unwrap();
             let _ = healthy.spawn_background_beam_mfa(
                 "iso_probe",
                 "sum_seq",
@@ -975,7 +977,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                 .expect("compile iso_signed_plugin");
 
             let err_eacces = || {
-                IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                     Term::Atom(erly_symbols::Atom::known("error")),
                     Term::Atom(erly_symbols::Atom::known("eacces")),
                 ])))
@@ -987,7 +989,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                 let cfg = IsolateConfig::new(IsolateId(501))
                     .with_io_realm(VirtualIoRealm::strict_pure())
                     .with_audit_sink(audit.clone());
-                let mut iso = CoreVm::isolate_from_snapshot(snap, cfg).unwrap();
+                let mut iso = VmIsolate::isolate_from_snapshot(snap, cfg).unwrap();
 
                 let vfs_r = iso
                     .call_with_fuel(
@@ -1015,7 +1017,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                 assert!(
                     matches!(
                         &port_r,
-                        IsolateOutcome::Completed(CoreExecOutcome::Exception { class, .. }) if class == "error"
+                        IsolateOutcome::Completed(ExecOutcome::Exception { class, .. }) if class == "error"
                     ),
                     "open_port({{spawn, ...}}) must fail in DenySubprocess realm, got {port_r:?}"
                 );
@@ -1030,7 +1032,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert!(matches!(
                     &exec_r,
-                    IsolateOutcome::Completed(CoreExecOutcome::Exception { class, .. }) if class == "error"
+                    IsolateOutcome::Completed(ExecOutcome::Exception { class, .. }) if class == "error"
                 ));
 
                 let nif_r = iso
@@ -1043,7 +1045,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     nif_r,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("error")),
                         Term::Atom(erly_symbols::Atom::known("capability_denied")),
                     ])))
@@ -1063,7 +1065,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                 assert!(
                     matches!(
                         &code_r,
-                        IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(parts)))
+                        IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(parts)))
                             if parts.first() == Some(&Term::Atom(erly_symbols::Atom::known("error")))
                     ),
                     "FrozenBootOnly must reject dynamic code:load_binary, got {code_r:?}"
@@ -1105,7 +1107,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                 };
                 realm.ports = PortCapability::VirtualRustPorts { registry: vports };
 
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(502)).with_io_realm(realm),
                 )
@@ -1124,7 +1126,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     w_ok,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(
                         erly_symbols::Atom::known("ok")
                     )))
                 );
@@ -1139,7 +1141,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     r_ok,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("ok")),
                         Term::Binary(b"hello-memfs".to_vec()),
                     ])))
@@ -1158,7 +1160,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     w_full,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("error")),
                         Term::Atom(erly_symbols::Atom::known("enospc")),
                     ])))
@@ -1177,7 +1179,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     vp_reply,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Binary(
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Binary(
                         b"ACK:ping".to_vec()
                     )))
                 );
@@ -1200,7 +1202,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     root: preopen.clone(),
                     read_only: true,
                 };
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(503))
                         .with_io_realm(realm)
@@ -1218,7 +1220,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     ok_in,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("ok")),
                         Term::Binary(b"ALLOWED_CONTENT".to_vec()),
                     ])))
@@ -1258,7 +1260,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     allow_loopback_bind: false,
                     max_connects: 8,
                 };
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(504))
                         .with_io_realm(realm)
@@ -1309,7 +1311,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     assert!(
                         matches!(
                             &tcp_res,
-                            IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(elems)))
+                            IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(elems)))
                                 if elems.first() == Some(&Term::Atom(erly_symbols::Atom::known("error")))
                         ),
                         "gen_tcp:connect({a}.{b}.{c}.{d}:{port}) must be blocked pre-connect, got {tcp_res:?}"
@@ -1339,7 +1341,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     resolution_ns: 100_000,
                 };
 
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(505))
                         .with_io_realm(realm)
@@ -1361,7 +1363,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert!(matches!(
                     &unsigned_res,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(elems)))
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(elems)))
                         if elems.first() == Some(&Term::Atom(erly_symbols::Atom::known("error")))
                 ));
 
@@ -1385,7 +1387,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert!(matches!(
                     &shadow_res,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(elems)))
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(elems)))
                         if elems.first() == Some(&Term::Atom(erly_symbols::Atom::known("error")))
                 ));
                 let recs = audit.decode_records().unwrap();
@@ -1411,7 +1413,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     load_ok,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::known("module")),
                         Term::Atom(erly_symbols::Atom::known("iso_signed_plugin")),
                     ])))
@@ -1430,14 +1432,14 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                     .unwrap();
                 assert_eq!(
                     call_ok,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::SmallInteger(50)))
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::SmallInteger(50)))
                 );
 
                 // Verify `CoarsenedClock` quantizes `monotonic_time(nanosecond)` to 100_000 ns multiples!
                 let clk = iso
                     .call_with_fuel("iso_probe", "sample_clock_and_entropy", &[], 100_000)
                     .unwrap();
-                if let IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(ref vals))) = clk {
+                if let IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(ref vals))) = clk {
                     let t1: i64 = match &vals[0] {
                         Term::SmallInteger(u) => i64::from(*u),
                         Term::Integer(i) => i64::from(*i),
@@ -1471,7 +1473,7 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
                         step_ns: 250,
                         entropy_seed: 0xDEAD_BEEF_CAFE_2026,
                     };
-                    CoreVm::isolate_from_snapshot(
+                    VmIsolate::isolate_from_snapshot(
                         snap,
                         IsolateConfig::new(IsolateId(id)).with_io_realm(r),
                     )
@@ -1504,7 +1506,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
             let snap = shared_boot_snapshot();
             let audit = CborVecAuditSink::new();
 
-            let mut iso_a = CoreVm::isolate_from_snapshot(
+            let mut iso_a = VmIsolate::isolate_from_snapshot(
                 snap,
                 IsolateConfig::new(IsolateId(601))
                     .with_max_delta_atoms(64)
@@ -1512,7 +1514,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
                     .with_audit_sink(audit.clone()),
             )
             .unwrap();
-            let mut iso_b = CoreVm::isolate_from_snapshot(
+            let mut iso_b = VmIsolate::isolate_from_snapshot(
                 snap,
                 IsolateConfig::new(IsolateId(602))
                     .with_max_delta_atoms(64)
@@ -1540,7 +1542,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
                     50_000,
                 )
                 .unwrap();
-            let IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(ref delta_atom_ref))) =
+            let IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(ref delta_atom_ref))) =
                 a_atom_out
             else {
                 panic!("expected delta atom");
@@ -1582,7 +1584,7 @@ fn isolate_bridge_delta_atoms_and_redacted_crashdumps() {
                 .unwrap();
             assert_eq!(
                 received,
-                IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                     Term::Atom(erly_symbols::Atom::from_utf8(b"tenant_a_private_tag_xyz").unwrap()),
                     Term::Binary(b"bridge-payload".to_vec()),
                     Term::Atom(erly_symbols::Atom::known("undefined")),
@@ -1698,7 +1700,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
             //    BOTH `RaiseSystemLimit` and `TerminateIsolate` (and with JIT enabled)!
             let boot_baseline_bytes = {
                 let probe =
-                    CoreVm::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(700)))
+                    VmIsolate::isolate_from_snapshot(snap, IsolateConfig::new(IsolateId(700)))
                         .unwrap();
                 probe.isolate_quota_snapshot().unwrap().total_bytes()
             };
@@ -1709,7 +1711,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
                     ..IsolateMemoryQuota::default()
                 };
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(701)).with_memory_quota(quota_raise),
                 )
@@ -1724,7 +1726,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     .unwrap();
                 assert_eq!(
                     caught,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(erly_symbols::Atom::from_utf8(b"caught_system_limit").unwrap()),
                         Term::Atom(erly_symbols::Atom::known("true")),
                     ]))),
@@ -1742,7 +1744,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     .unwrap();
                 assert_eq!(
                     caught_pp,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                         Term::Atom(
                             erly_symbols::Atom::from_utf8(b"caught_plusplus_limit").unwrap()
                         ),
@@ -1763,7 +1765,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                         .unwrap();
                     assert_eq!(
                         caught_seq,
-                        IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                        IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(
                             erly_symbols::Atom::from_utf8(b"caught_seq_limit").unwrap()
                         ))),
                         "lists:seq(1, {seq_len}) (jit={enable_jit}) must raise catchable error:system_limit"
@@ -1776,7 +1778,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     .unwrap();
                 assert_eq!(
                     healthy_sum,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(etf_int(5_050)))
+                    IsolateOutcome::Completed(ExecOutcome::Value(etf_int(5_050)))
                 );
 
                 // Under `TerminateIsolate`: both infinite `[N | Acc]` bomb and `lists:seq(1, 5_000_000)` halt isolate!
@@ -1785,7 +1787,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     on_exhaustion: ExhaustionPolicy::TerminateIsolate,
                     ..IsolateMemoryQuota::default()
                 };
-                let mut iso_term_bomb = CoreVm::isolate_from_snapshot(
+                let mut iso_term_bomb = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(702)).with_memory_quota(quota_term),
                 )
@@ -1809,7 +1811,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     "bomb_list_forever (jit={enable_jit}) under TerminateIsolate must halt with TotalBytes"
                 );
 
-                let mut iso_term_seq = CoreVm::isolate_from_snapshot(
+                let mut iso_term_seq = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(703)).with_memory_quota(quota_term),
                 )
@@ -1833,7 +1835,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     "lists:seq(1, 5_000_000) (jit={enable_jit}) under TerminateIsolate must halt with TotalBytes"
                 );
 
-                let mut iso_term_pp = CoreVm::isolate_from_snapshot(
+                let mut iso_term_pp = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(709)).with_memory_quota(quota_term),
                 )
@@ -1869,7 +1871,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
                     ..IsolateMemoryQuota::default()
                 };
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(704))
                         .with_memory_quota(quota)
@@ -1888,7 +1890,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     .unwrap();
                 assert_eq!(
                     churn_ok,
-                    IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                    IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(
                         erly_symbols::Atom::known("ok")
                     ))),
                     "dead RefcBin churn must succeed via pre-refusal shrinking full GC, got {churn_ok:?}"
@@ -1971,7 +1973,7 @@ fn isolate_heap_bomb_lists_seq_dead_refc_gc_bif_binaries_and_exact_ets_quotas() 
                     on_exhaustion: ExhaustionPolicy::RaiseSystemLimit,
                     ..IsolateMemoryQuota::default()
                 };
-                let mut iso = CoreVm::isolate_from_snapshot(
+                let mut iso = VmIsolate::isolate_from_snapshot(
                     snap,
                     IsolateConfig::new(IsolateId(705)).with_memory_quota(quota),
                 )
@@ -2050,7 +2052,7 @@ fn egress_allowlist_blocks_sendmsg_ctrl_sendmmsg_fdopen_netns_unspecified_bind_a
                 allow_loopback_bind: true,
                 max_connects: 16,
             };
-            let mut iso = CoreVm::isolate_from_snapshot(
+            let mut iso = VmIsolate::isolate_from_snapshot(
                 snap,
                 IsolateConfig::new(IsolateId(801))
                     .with_io_realm(realm)
@@ -2058,7 +2060,7 @@ fn egress_allowlist_blocks_sendmsg_ctrl_sendmmsg_fdopen_netns_unspecified_bind_a
             )
             .unwrap();
 
-            let err_eacces = IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Tuple(vec![
+            let err_eacces = IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(vec![
                 Term::Atom(erly_symbols::Atom::known("error")),
                 Term::Atom(erly_symbols::Atom::known("eacces")),
             ])));
@@ -2147,7 +2149,7 @@ fn egress_allowlist_blocks_sendmsg_ctrl_sendmmsg_fdopen_netns_unspecified_bind_a
                 .unwrap();
             assert_eq!(
                 loopback_ok,
-                IsolateOutcome::Completed(CoreExecOutcome::Value(Term::Atom(
+                IsolateOutcome::Completed(ExecOutcome::Value(Term::Atom(
                     erly_symbols::Atom::known("ok")
                 )))
             );
@@ -2155,4 +2157,74 @@ fn egress_allowlist_blocks_sendmsg_ctrl_sendmmsg_fdopen_netns_unspecified_bind_a
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn vm_isolate_builder_rejects_ed25519_signed_shadow_of_builder_beam_module() {
+    use dreamvm_host_runtime::{VmIsolate, attach_signed_beam_envelope};
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let pub_bytes: [u8; 32] = kp
+        .public_key()
+        .as_ref()
+        .try_into()
+        .expect("32-byte Ed25519 public key");
+
+    let verifier = SignedCodeVerifier::new(vec![pub_bytes]);
+    let audit = CborVecAuditSink::new();
+    let mut realm = VirtualIoRealm::strict_pure();
+    realm.code_load = CodeLoadPolicy::Ed25519Signed {
+        verifier: Arc::clone(&verifier),
+    };
+
+    let arith_beam = dreamvm_test_support::fixtures::fixture_bytes("arith");
+    let mut iso = VmIsolate::builder()
+        .isolate_config(
+            IsolateConfig::new(IsolateId(612))
+                .with_max_delta_atoms(4)
+                .with_io_realm(realm)
+                .with_audit_sink(audit.clone()),
+        )
+        .with_beam_module(arith_beam, "arith.beam")
+        .build()
+        .expect("build VmIsolate with host arith.beam");
+
+    assert_eq!(
+        iso.atoms().delta_len(),
+        0,
+        "host .with_beam_module must burn zero tenant delta atoms"
+    );
+
+    let sig = sign_beam_ed25519(&kp, "arith", arith_beam);
+    let signed_shadow = attach_signed_beam_envelope(arith_beam, &sig);
+    let shadow_res = iso
+        .call_with_fuel(
+            "erlang",
+            "load_module",
+            &[
+                Term::Atom(erly_symbols::Atom::known("arith")),
+                Term::Binary(signed_shadow),
+            ],
+            50_000,
+        )
+        .expect("call erlang:load_module");
+    assert!(
+        matches!(
+            &shadow_res,
+            IsolateOutcome::Completed(ExecOutcome::Value(Term::Tuple(elems)))
+                if elems.first() == Some(&Term::Atom(erly_symbols::Atom::known("error")))
+        ),
+        "validly Ed25519-signed module must still fail to shadow builder-supplied arith.beam, got {shadow_res:?}"
+    );
+    let records = audit.decode_records().expect("decode audit records");
+    assert!(
+        records.iter().any(|r| matches!(
+            &r.event,
+            AuditEvent::CodeLoadRejected { module, reason }
+                if module == "arith" && reason == "boot_module_shadow"
+        )),
+        "expected boot_module_shadow audit record, got {records:?}"
+    );
 }

@@ -60,53 +60,53 @@ impl IntoStopReason for String {
     }
 }
 
-/// Accepted exit-reason types for [`FiberExit::stop`] and [`FiberExit::shutdown`].
-pub trait IntoFiberExitReason {
+/// Accepted exit-reason types for [`ProcessExit::stop`] and [`ProcessExit::shutdown`].
+pub trait IntoProcessExitReason {
     /// Convert into an exit reason atom name.
-    fn into_fiber_exit_reason(self) -> String;
+    fn into_process_exit_reason(self) -> String;
 }
 
-impl IntoFiberExitReason for &str {
-    fn into_fiber_exit_reason(self) -> String {
+impl IntoProcessExitReason for &str {
+    fn into_process_exit_reason(self) -> String {
         self.to_owned()
     }
 }
 
-impl IntoFiberExitReason for String {
-    fn into_fiber_exit_reason(self) -> String {
+impl IntoProcessExitReason for String {
+    fn into_process_exit_reason(self) -> String {
         self
     }
 }
 
-impl IntoFiberExitReason for Atom {
-    fn into_fiber_exit_reason(self) -> String {
+impl IntoProcessExitReason for Atom {
+    fn into_process_exit_reason(self) -> String {
         self.as_str().to_owned()
     }
 }
 
-impl IntoFiberExitReason for &Atom {
-    fn into_fiber_exit_reason(self) -> String {
+impl IntoProcessExitReason for &Atom {
+    fn into_process_exit_reason(self) -> String {
         self.as_str().to_owned()
     }
 }
 
-impl IntoFiberExitReason for OwnedTerm {
-    fn into_fiber_exit_reason(self) -> String {
+impl IntoProcessExitReason for OwnedTerm {
+    fn into_process_exit_reason(self) -> String {
         self.as_portable_atom()
             .map(|a| a.as_str().to_owned())
             .unwrap_or_else(|| "stopped".to_owned())
     }
 }
 
-/// Explicit exit reason returned by a process body (`Err(FiberExit)`).
+/// Explicit exit reason returned by a process body (`Err(ProcessExit)`).
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
-#[error("fiber exited with reason '{reason_atom}'")]
-pub struct FiberExit {
+#[error("process exited with reason '{reason_atom}'")]
+pub struct ProcessExit {
     /// Canonical exit reason atom name.
     pub reason_atom: String,
 }
 
-impl FiberExit {
+impl ProcessExit {
     /// Normal OTP process exit (`:normal`).
     #[must_use]
     pub fn normal() -> Self {
@@ -117,8 +117,8 @@ impl FiberExit {
 
     /// Orderly OTP shutdown exit (`:shutdown`).
     #[must_use]
-    pub fn shutdown(detail: impl IntoFiberExitReason) -> Self {
-        let s = detail.into_fiber_exit_reason();
+    pub fn shutdown(detail: impl IntoProcessExitReason) -> Self {
+        let s = detail.into_process_exit_reason();
         Self {
             reason_atom: if s.is_empty() {
                 "shutdown".to_owned()
@@ -130,26 +130,26 @@ impl FiberExit {
 
     /// Abnormal stop with an explicit reason (`&str`, `String`, `Atom`, or `OwnedTerm`).
     #[must_use]
-    pub fn stop(reason: impl IntoFiberExitReason) -> Self {
+    pub fn stop(reason: impl IntoProcessExitReason) -> Self {
         Self {
-            reason_atom: reason.into_fiber_exit_reason(),
+            reason_atom: reason.into_process_exit_reason(),
         }
     }
 }
 
-impl From<&str> for FiberExit {
+impl From<&str> for ProcessExit {
     fn from(s: &str) -> Self {
         Self::stop(s)
     }
 }
 
-impl From<String> for FiberExit {
+impl From<String> for ProcessExit {
     fn from(s: String) -> Self {
         Self::stop(s)
     }
 }
 
-impl From<Atom> for FiberExit {
+impl From<Atom> for ProcessExit {
     fn from(a: Atom) -> Self {
         Self::stop(a.as_str())
     }

@@ -305,17 +305,17 @@ async fn current_thread_vm_stop_and_drop_release_wal_store() {
 #[test]
 fn dropping_standalone_core_vm_releases_wal_store() {
     use dreamvm_core_actor::grain::FsWalGrainStore;
-    use dreamvm_host_runtime::core_vm::CoreVm;
+    use dreamvm_host_runtime::core_vm::VmIsolate;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let store: Arc<dyn GrainStorageAdapter> =
         Arc::new(FsWalGrainStore::open(tmp.path()).expect("open initial FsWalGrainStore"));
 
-    let vm = CoreVm::new();
+    let vm = VmIsolate::new();
     let host = vm.grain_host();
     let host_weak = Arc::downgrade(&host);
     host.register_sync_grain::<ReminderGrain>(Arc::clone(&store))
-        .expect("register sync grain on CoreVm");
+        .expect("register sync grain on VmIsolate");
     let grain = host
         .sync_grain::<ReminderGrain>("standalone-drop")
         .expect("sync grain ref");
@@ -330,24 +330,24 @@ fn dropping_standalone_core_vm_releases_wal_store() {
 
     assert!(
         Arc::strong_count(&store) > 1,
-        "standalone CoreVm grain host must retain store before drop"
+        "standalone VmIsolate grain host must retain store before drop"
     );
 
-    // Drop CoreVm without calling `.stop()` — Drop must evict and release the store.
+    // Drop VmIsolate without calling `.stop()`: Drop must evict and release the store.
     drop(vm);
     assert_eq!(
         Arc::strong_count(&store),
         1,
-        "dropping standalone CoreVm must release every grain host store reference"
+        "dropping standalone VmIsolate must release every grain host store reference"
     );
     assert!(
         host_weak.upgrade().is_none(),
-        "standalone GrainHost must drop when CoreVm drops"
+        "standalone GrainHost must drop when VmIsolate drops"
     );
 
     drop(store);
     let reopened =
-        FsWalGrainStore::open(tmp.path()).expect("reopen FsWalGrainStore after CoreVm drop");
+        FsWalGrainStore::open(tmp.path()).expect("reopen FsWalGrainStore after VmIsolate drop");
     drop(reopened);
 }
 

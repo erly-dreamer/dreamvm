@@ -25,13 +25,13 @@ already specified somewhere else.
 
 ## Normal and abnormal exits
 
-A native process body returns `Result<(), FiberExit>`, and the return value
+A native process body returns `Result<(), ProcessExit>`, and the return value
 decides how the process terminates:
 
 - `Ok(())` exits with reason `normal`.
-- `Err(FiberExit::stop(reason))` exits with that abnormal reason. This is the
+- `Err(ProcessExit::stop(reason))` exits with that abnormal reason. This is the
   general let-it-crash exit.
-- `Err(FiberExit::shutdown(""))` exits with `shutdown`, which supervisors read
+- `Err(ProcessExit::shutdown(""))` exits with `shutdown`, which supervisors read
   as a deliberate stop rather than a failure.
 
 ```rust
@@ -42,7 +42,7 @@ let worker = ProcessSpec::thread(move |mut ctx| {
     ctx.ready();
 
     if connection_lost {
-        return Err(FiberExit::stop(atom("connection_lost")));
+        return Err(ProcessExit::stop(atom("connection_lost")));
     }
 
     Ok(())

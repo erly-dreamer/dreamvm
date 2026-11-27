@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Next-Gen zero-AST Erlang distribution wire engine (`core_dist`).
+//! Streaming Erlang distribution wire engine (`core_dist`).
 //!
 //! Bridges `erly-dist` (`DFlags`, `NodeDownReason`) and `NodeIdentityTable`
 //! (`dreamvm_core_word::erly_bridge`) directly onto `dreamvm_core_heap::etf_wire`

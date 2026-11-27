@@ -29,7 +29,7 @@
 //!
 //! # Members
 //!
-//! Each member is a [`CoreDreamNode`]: a distribution endpoint with its own
+//! Each member is a [`TestNode`]: a distribution endpoint with its own
 //! atom table, node identity table, and pid directory. [`TestCluster::on`]
 //! hands a closure that node, so a test can read `nodes()`, monitor nodes, or
 //! send to a remote pid. Bind a VM's tables with
@@ -39,7 +39,7 @@
 use std::future::Future;
 
 use dreamvm_cluster::{
-    CoreDreamNode, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
+    CoreDreamNode as TestNode, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
     LocalClusterNodeConfig, LocalClusterStartError,
 };
 use erly_symbols::NodeName;
@@ -263,7 +263,7 @@ impl TestCluster {
         resolve_name(node).is_ok_and(|name| self.inner.is_member_running(&name))
     }
 
-    /// Run `f` against one member's [`CoreDreamNode`] and return its result.
+    /// Run `f` against one member's [`TestNode`] and return its result.
     ///
     /// The closure receives the member's node and returns a future. This is the
     /// Rust analogue of `Cluster.on(c, :a, fn -> ... end)`: run work in the
@@ -282,7 +282,7 @@ impl TestCluster {
         f: F,
     ) -> Result<R, TestClusterError>
     where
-        F: FnOnce(&'cluster CoreDreamNode) -> Fut,
+        F: FnOnce(&'cluster TestNode) -> Fut,
         Fut: Future<Output = R>,
     {
         self.require_capability()?;
@@ -468,7 +468,7 @@ impl TestCluster {
         self.capability.ok_or(TestClusterError::CapabilityRequired)
     }
 
-    fn running_node(&self, node: &str) -> Result<&CoreDreamNode, TestClusterError> {
+    fn running_node(&self, node: &str) -> Result<&TestNode, TestClusterError> {
         let name = resolve_name(node)?;
         if !self.names.contains(&name) {
             return Err(TestClusterError::UnknownMember { node: name });

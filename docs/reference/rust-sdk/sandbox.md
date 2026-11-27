@@ -8,7 +8,7 @@ in-process isolation surfaces:
 
 - [`ScriptSandbox`](#scriptsandbox): synchronous, single-threaded BEAM script
   evaluator with zero Tokio dependency and zero background scheduler threads.
-- [`SnapshotVm`](#snapshotvm-isolates) (`VmProfile::SandboxedIsolate`): full
+- [`VmIsolate`](#vmisolate-isolates) (`VmProfile::SandboxedIsolate`): full
   multi-process sandboxed isolate API supporting `VirtualIoRealm`,
   `IsolateBridge`, and `IsolateSchedulerPool`.
 
@@ -71,8 +71,8 @@ in-process isolation surfaces:
 | `MemoryQuotaExceeded` | Allocation exceeded `IsolateMemoryQuota` |
 | `AtomLimitExceeded` | New atom creation exceeded `atom_delta_limit` or atom byte quota |
 | `Exception { class, reason }` | Uncaught BEAM exception (`error`, `exit`, or `throw`) |
-| `Encode(CoreEncodeError)` | Rust argument encoding failed |
-| `Decode(CoreDecodeError)` | BEAM return term did not match `Out` |
+| `Encode(EncodeError)` | Rust argument encoding failed |
+| `Decode(DecodeError)` | BEAM return term did not match `Out` |
 | `InvalidInput(String)` | Empty or oversized module/function name or arity over `255` |
 
 ## Capability rings (`SandboxSurface`)
@@ -89,12 +89,12 @@ in-process isolation surfaces:
    (`SocketProvider`), port (`PortCapability`), and logging realms.
 5. `TrustedNode`: unrestricted OTP node surface.
 
-## `SnapshotVm` isolates
+## `VmIsolate` isolates
 
 For multi-process or bridge-connected isolates that require custom
 `VirtualIoRealm` providers (`BoundedMemFs`, `EgressAllowlist`,
 `VirtualPortRegistry`) or `IsolateBridge` channels, configure `IsolateConfig`
-with `SnapshotVm::new_sandboxed_isolate` or `SnapshotVm::isolate_from_snapshot`,
+with `VmIsolate::new_sandboxed_isolate` or `VmIsolate::isolate_from_snapshot`,
 and schedule rounds through `IsolateSchedulerPool`. See
 [trust and isolation boundaries](../../concepts/trust-and-isolation.md) for the
 full threat model.

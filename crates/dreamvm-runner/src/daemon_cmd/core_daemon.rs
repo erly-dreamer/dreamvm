@@ -1,4 +1,4 @@
-//! `CoreVm` sole-authority daemon and `erl` runtime driver.
+//! `VmIsolate` sole-authority daemon and `erl` runtime driver.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use dreamvm_core_code::{
     CodePath, CodePathSources, EMBEDDED_OTP_ROOT, EmbeddedArchive, RuntimeBundle, vm_args_code_dirs,
 };
 use dreamvm_host_runtime::config::VmConfig;
-use dreamvm_host_runtime::core_vm::CoreVm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName};
 
@@ -1833,7 +1833,7 @@ const SNAPSHOT_ELIXIR_EVAL_MODULES: &[&str] = &[
 ];
 
 fn prewarm_module_list_parallel(
-    vm: &dreamvm_host_runtime::core_vm::CoreVm,
+    vm: &dreamvm_host_runtime::core_vm::VmIsolate,
     code_path: &CodePath,
     mods: &[&str],
 ) {
@@ -2009,18 +2009,18 @@ fn capture_standard_boot_snapshot(
         .to_owned(),
     ]);
 
-    let cfg = dreamvm_host_runtime::core_vm::CoreVmConfig {
+    let cfg = dreamvm_host_runtime::core_vm::VmIsolateConfig {
         schedulers: 1,
         multi_threaded: false,
         max_turns: 1_000_000,
         unicode_stdio,
         seed: 0x5EED_C0DE_2912,
-        process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
-        atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
+        process_limit: dreamvm_host_runtime::ProcessLimit::DEFAULT,
+        atom_limit: dreamvm_host_runtime::AtomLimit::DEFAULT,
         environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(std::ffi::OsString, std::ffi::OsString)>(),
         )),
-        slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy::default(),
+        slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy::default(),
     };
     let mut vm = {
         #[cfg(feature = "embedded-otp")]
@@ -2028,8 +2028,8 @@ fn capture_standard_boot_snapshot(
         #[cfg(not(feature = "embedded-otp"))]
         let frozen: Option<Arc<dreamvm_core_word::FrozenAtomBase>> = None;
         match frozen {
-            Some(base) => CoreVm::with_config_and_frozen_atoms(cfg, base),
-            None => CoreVm::with_config(cfg),
+            Some(base) => VmIsolate::with_config_and_frozen_atoms(cfg, base),
+            None => VmIsolate::with_config(cfg),
         }
     };
     vm.configure_code_path(code_path.clone());
@@ -2073,7 +2073,7 @@ fn capture_standard_boot_snapshot(
         return None;
     }
     match vm.run_scheduled_etf("dreamvm_boot", "await_snapshot_ready", &[]) {
-        Ok(dreamvm_host_runtime::core_vm::CoreExecOutcome::Value(_)) => {}
+        Ok(dreamvm_host_runtime::core_vm::ExecOutcome::Value(_)) => {}
         _ => return None,
     }
     match vm.capture_snapshot_before_listen() {
@@ -2086,7 +2086,7 @@ fn capture_standard_boot_snapshot(
 }
 
 fn prewarm_boot_and_elixir_modules(
-    vm: &dreamvm_host_runtime::core_vm::CoreVm,
+    vm: &dreamvm_host_runtime::core_vm::VmIsolate,
     code_path: &dreamvm_core_code::CodePath,
     otp_root_str: &str,
     boot_args: &[String],
@@ -2295,7 +2295,7 @@ fn resolve_process_limit(
 
 /// Maps a VM halt to the process exit code. A halt that carried a crash-dump slogan prints it
 /// and writes the dump first, as `erlang:halt(Slogan)` does.
-pub(crate) fn halt_code_for_exit(vm: &CoreVm, code: i32) -> u8 {
+pub(crate) fn halt_code_for_exit(vm: &VmIsolate, code: i32) -> u8 {
     if let Some(slogan) = vm.code_server().take_halt_slogan() {
         write_halt_crashdump(&slogan);
     }

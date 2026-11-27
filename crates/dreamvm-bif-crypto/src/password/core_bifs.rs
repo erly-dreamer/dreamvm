@@ -1,4 +1,4 @@
-//! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `:bcrypt_elixir`
+//! Direct zero-alloc `CoreBifRegistration` entries for `:bcrypt_elixir`
 //! (`Elixir.Bcrypt.Base`) and `:argon2_elixir` (`Elixir.Argon2.Base`).
 
 use argon2::{Argon2, Block, Params, Version};

@@ -2,13 +2,13 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::{CodePath, Vm};
+use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
 fn check(len: i64) {
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
     vm.configure_code_path(CodePath::from_dirs(
         otp.ebin_dirs().expect("pinned OTP code path"),

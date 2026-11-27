@@ -337,10 +337,11 @@ fn a_busy_vm_keeps_its_speed_with_an_idle_peer_connected() -> Result<(), Box<dyn
     // `ring:run(2, 2000)` leaves the second ring worker parked in `receive`
     // after the first worker receives `{token, 0}` and replies. Retire those
     // anonymous ring workers before graceful VM drain.
-    let dir = vm.vm().core().dir();
+    let vm_core = dreamvm_host_runtime::internal_seams::vm_core(vm.vm());
+    let dir = vm_core.dir();
     for raw in dir.all_live_pids() {
         if dir.registered_name_of(raw).is_none() {
-            let _ = vm.vm().core().node().exit_raw(raw, "kill");
+            let _ = vm_core.node().exit_raw(raw, "kill");
         }
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

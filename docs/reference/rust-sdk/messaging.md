@@ -328,7 +328,7 @@ returns `PidScopeError::NotLocal`. `handle.pid()` returns the pid to send to BEA
 code. It is built from the node's current identity each time, so it stays valid
 after the node registers with EPMD.
 
-Inside a process, async and thread contexts take any `Into<CoreDest>`: a
+Inside a process, async and thread contexts take any `Into<ProcessDest>`: a
 `ProcessHandle`, a `Pid`, or a registered name as an `Atom` or `&str`. A fiber
 takes the equivalent `Into<FiberDest>`.
 

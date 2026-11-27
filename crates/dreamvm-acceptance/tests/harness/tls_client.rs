@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use dreamvm_acceptance::ws::{https_client_config, open_tls};
-use dreamvm_cluster::{CoreDreamNode, CoreTlsConfig};
+use dreamvm_cluster::{CoreDreamNode, NodeTlsConfig};
 use dreamvm_core_actor::PidSlotDirectory;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable};
 use rustls::pki_types::ServerName;
@@ -50,7 +50,7 @@ pub async fn dist_tls_handshake_ok(
     cert_pem: &Path,
     key_pem: &Path,
 ) -> bool {
-    let tls = CoreTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
+    let tls = NodeTlsConfig::mutual_auth(cert_pem, key_pem, ca_pem);
     let epmd = std::net::SocketAddr::from(([127, 0, 0, 1], epmd_port));
     let probe_name = match erly_symbols::NodeName::parse("dream_tls_probe@127.0.0.1") {
         Ok(name) => name,

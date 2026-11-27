@@ -1,13 +1,9 @@
 #![deny(unused_must_use)]
 
 use dreamvm_host_runtime::home::AsyncTask;
-use dreamvm_host_runtime::{Child, ProcessSpec, ServiceSpec, ServiceStart, SupervisorSpec};
+use dreamvm_host_runtime::{Child, ProcessSpec, ServiceSpec, SupervisorSpec};
 
 fn service_spec() -> ServiceSpec {
-    unimplemented!()
-}
-
-fn service_start() -> ServiceStart {
     unimplemented!()
 }
 
@@ -25,7 +21,6 @@ fn supervisor_spec() -> SupervisorSpec {
 
 fn main() {
     service_spec();
-    service_start();
     process_spec();
     child();
     supervisor_spec();

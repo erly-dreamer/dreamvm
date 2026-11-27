@@ -5,7 +5,7 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::Vm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_etf::Term as EtfTerm;
 
 #[path = "support/selected_value.rs"]
@@ -13,7 +13,7 @@ mod selected_value;
 
 /// Proper-list length via an iterative cons walk (the result itself can be long;
 /// no native recursion in the checker).
-fn list_len(t: dreamvm_host_runtime::core_vm::VmRunValue) -> usize {
+fn list_len(t: erly_etf::Term) -> usize {
     let value = selected_value::into_etf(t);
     match &value {
         EtfTerm::Nil => 0,
@@ -71,7 +71,7 @@ fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
         .name("sieve-deep-recursion".into())
         .stack_size(run_stack_bytes())
         .spawn(move || {
-            let mut vm = Vm::new();
+            let mut vm = VmIsolate::new();
             // `lists:seq/2` runs from OTP's lists.beam.
             vm.load_bytes(
                 dreamvm_test_support::fixtures::fixture_bytes("otp/lists"),

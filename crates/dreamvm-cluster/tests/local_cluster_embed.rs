@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_cluster::{
-    CoreNodesKind, EpmdOwnership, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
-    LocalClusterNodeConfig, LocalClusterStartError,
+    EpmdOwnership, LocalCluster, LocalClusterConfig, LocalClusterMemberError,
+    LocalClusterNodeConfig, LocalClusterStartError, NodeVisibility,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, fold_signal_into_actor};
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
@@ -116,7 +116,7 @@ async fn three_member_mesh_kill_restart_partition_and_heal() {
         cluster
             .node(&a)
             .unwrap()
-            .nodes(CoreNodesKind::Visible)
+            .nodes(NodeVisibility::Visible)
             .len(),
         2
     );
@@ -124,7 +124,7 @@ async fn three_member_mesh_kill_restart_partition_and_heal() {
         cluster
             .node(&b)
             .unwrap()
-            .nodes(CoreNodesKind::Visible)
+            .nodes(NodeVisibility::Visible)
             .len(),
         2
     );
@@ -132,7 +132,7 @@ async fn three_member_mesh_kill_restart_partition_and_heal() {
         cluster
             .node(&c)
             .unwrap()
-            .nodes(CoreNodesKind::Visible)
+            .nodes(NodeVisibility::Visible)
             .len(),
         2
     );

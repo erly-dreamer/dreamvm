@@ -127,7 +127,7 @@ let fiber_proc = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
     if let Delivery::Call { msg, from } = fiber.recv::<Job>() {
         let doubled = fiber
             .call(doubler, Job { input: msg.input }, Duration::from_secs(1))
-            .map_err(|error| FiberExit::stop(error.to_string()))?;
+            .map_err(|error| ProcessExit::stop(error.to_string()))?;
         let _ = fiber.reply(from, doubled);
     }
     Ok(())
@@ -138,7 +138,7 @@ let fiber_proc = node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
 Only `Fiber` methods yield. `std::thread::sleep`, a synchronous file read, or a
 blocking mutex inside a fiber blocks the whole scheduler thread and every
 process queued on it. The home gives you a sequential *style*, not permission
-to block. A fiber body returns `Err(FiberExit)` to exit with a reason.
+to block. A fiber body returns `Err(ProcessExit)` to exit with a reason.
 
 ## Keep the calling process when entering BEAM
 

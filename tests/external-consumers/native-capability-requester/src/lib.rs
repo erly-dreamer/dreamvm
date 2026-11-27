@@ -12,8 +12,8 @@ use sdk::process::raw::Context as Ctx;
 use sdk::embed::BootError;
 use sdk::prelude::*;
 use sdk::process::{
-    AsyncProcessSpec, AtomInternError, CallError, Child, EvalError, FiberProcessSpec, NodeDest,
-    ProcessHome, ResolveError, SendError, ServiceStart, ThreadProcessSpec,
+    AsyncProcessSpec, AtomInternError, CallError, EvalError, FiberProcessSpec, NodeDest,
+    ProcessHome, ResolveError, SendError, ThreadProcessSpec,
 };
 
 /// Classify atom interning failures without depending on implementation crates.
@@ -206,8 +206,8 @@ pub fn process_specs() {
     );
     let _reusable_child = reusable_process_child();
     let service = ServiceSpec::typed(|| Echo).registered(atom("native_echo"));
-    let _child = sdk::process::Child::service(atom("echo_slot"), service);
-    let _one_shot = ServiceStart::typed(Echo).registered(atom("one_shot_echo"));
+    let _child = Child::service(atom("echo_slot"), service);
+    let _one_shot = |node: &Node| node.spawn_named_service_once_blocking(atom("one_shot_echo"), Echo);
 }
 
 #[cfg(test)]
@@ -1011,10 +1011,10 @@ mod tests {
     }
     struct FaultyImportSource(Arc<AtomicUsize>);
     impl Encode for FaultyImportSource {
-        fn encode_beam<S: sdk::codec::TermSink>(
+        fn encode_beam<S: sdk::codec::raw::TermSink>(
             &self,
             sink: &mut S,
-        ) -> Result<sdk::codec::RawWord, sdk::codec::EncodeError> {
+        ) -> Result<sdk::codec::raw::RawWord, sdk::codec::EncodeError> {
             7_u64.encode_beam(sink)
         }
     }

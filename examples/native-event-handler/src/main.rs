@@ -3,8 +3,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dreamvm::bif::{BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
-use dreamvm::codec::{Encode, RawWord, encode_to_bif_ctx};
+use dreamvm::bif::{BifEnv, BifErr, BifRet, BifVal, bif, bif_module};
+use dreamvm::codec::Encode;
+use dreamvm::codec::raw::{RawWord, encode_to_bif_ctx};
 use dreamvm::imports::beam_module;
 use dreamvm::prelude::*;
 
@@ -20,12 +21,7 @@ fn count(args: &[BifVal<'_>], index: usize) -> Option<i64> {
 }
 
 /// Whether argument `index` is the atom `expected`.
-fn is_atom(
-    env: &CoreBifEnv<'_, '_, '_>,
-    args: &[BifVal<'_>],
-    index: usize,
-    expected: &str,
-) -> bool {
+fn is_atom(env: &BifEnv<'_, '_, '_>, args: &[BifVal<'_>], index: usize, expected: &str) -> bool {
     args[index]
         .as_atom()
         .and_then(|id| env.atoms.with_str(id, |name| name == expected))
@@ -33,7 +29,7 @@ fn is_atom(
 }
 
 /// Build `value` on the calling process heap and return it.
-fn reply<'call, T: Encode>(env: &mut CoreBifEnv<'_, 'call, '_>, value: &T) -> BifRet<'call> {
+fn reply<'call, T: Encode>(env: &mut BifEnv<'_, 'call, '_>, value: &T) -> BifRet<'call> {
     match encode_to_bif_ctx(value, env.ctx, env.atoms) {
         Ok(term) => BifRet::ok(term),
         Err(_) => BifRet::err(BifErr::SystemLimit),
@@ -42,7 +38,7 @@ fn reply<'call, T: Encode>(env: &mut CoreBifEnv<'_, 'call, '_>, value: &T) -> Bi
 
 #[bif(arity = 1)]
 fn init<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(state) = count(args, 0) else {
@@ -53,7 +49,7 @@ fn init<'ctx, 'call, 'vm>(
 
 #[bif(arity = 2)]
 fn handle_event<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(next) = count(args, 1).and_then(|value| value.checked_add(1)) else {
@@ -68,7 +64,7 @@ fn handle_event<'ctx, 'call, 'vm>(
 /// `env.self_pid` is the calling process: the original gen_event manager.
 #[bif(arity = 2)]
 fn handle_call<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(state) = count(args, 1) else {
@@ -83,7 +79,7 @@ fn handle_call<'ctx, 'call, 'vm>(
 
 #[bif(arity = 2)]
 fn handle_info<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(state) = count(args, 1) else {
@@ -98,7 +94,7 @@ fn handle_info<'ctx, 'call, 'vm>(
 // error tuple.
 #[bif(arity = 2)]
 fn terminate<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let normal = is_atom(env, args, 0, "normal");

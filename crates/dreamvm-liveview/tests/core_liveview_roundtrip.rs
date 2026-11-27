@@ -24,7 +24,8 @@ use dreamvm::__private::core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, BrandWord, HDR_FLATMAP, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
     TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm::codec::{Decode, Encode, TurnDecoder};
+use dreamvm::codec::raw::TurnDecoder;
+use dreamvm::codec::{Decode, Encode};
 use dreamvm_liveview::lookup_core_liveview_bif;
 use dreamvm_liveview::prelude::*;
 
@@ -1510,7 +1511,7 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
     let mount_res = owner
         .with_bif_ctx(|ctx| {
             use dreamvm::__private::BifCtxSink;
-            use dreamvm::codec::TermSink;
+            use dreamvm::codec::raw::TermSink;
             let mut sink = BifCtxSink::new(ctx, &atoms);
             // Build list: 1025 valid rows followed by a malformed integer at index 1025.
             let mut list = sink
@@ -1560,7 +1561,8 @@ fn sub_bin_shifted_projection_oob_key_refusal_and_scoped_row_cap() {
 #[test]
 fn native_codecs_enforce_row_and_route_limits_before_materialization() {
     use dreamvm::__private::BifCtxSink;
-    use dreamvm::codec::{DecodeError, TermSink};
+    use dreamvm::codec::DecodeError;
+    use dreamvm::codec::raw::TermSink;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DECODED_ROWS: AtomicUsize = AtomicUsize::new(0);

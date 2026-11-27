@@ -82,9 +82,9 @@ every field inside it. If a field is a `Vec<u8>` that should be a binary, use
 `Bytes`: `Vec<u8>` encodes as a list of integers, which is valid but rarely
 what you meant.
 
-### `FiberExit` is not found
+### `ProcessExit` is not found
 
-Process bodies return `Result<(), FiberExit>`, and `FiberExit` is in the
+Process bodies return `Result<(), ProcessExit>`, and `ProcessExit` is in the
 prelude, so `use dreamvm::prelude::*;` is usually the fix.
 
 ## Assembling an application

@@ -6,7 +6,7 @@
 //! reach the VM's implementation rather than the stub's `nif_error(undefined)`.
 
 use dreamvm_core_bif::registry::CoreBifRegistry;
-use dreamvm_host_runtime::core_vm::{CoreExecOutcome, CoreVm};
+use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -14,22 +14,22 @@ fn atom(name: &str) -> Term {
     Term::Atom(Atom::known(name))
 }
 
-fn value(outcome: CoreExecOutcome) -> Term {
+fn value(outcome: ExecOutcome) -> Term {
     match outcome {
-        CoreExecOutcome::Value(term) => term,
+        ExecOutcome::Value(term) => term,
         other => panic!("expected a value, got {other:?}"),
     }
 }
 
-fn loaded_vm() -> CoreVm {
-    let mut vm = CoreVm::new();
+fn loaded_vm() -> VmIsolate {
+    let mut vm = VmIsolate::new();
     vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
         .expect("support module loads");
     vm
 }
 
 /// `dreamvm:module_info(exports)` as sorted `(name, arity)` pairs.
-fn exports(vm: &mut CoreVm) -> Vec<(String, u8)> {
+fn exports(vm: &mut VmIsolate) -> Vec<(String, u8)> {
     let list = value(
         vm.run_scheduled_etf("dreamvm", "module_info", &[atom("exports")])
             .expect("module_info runs"),

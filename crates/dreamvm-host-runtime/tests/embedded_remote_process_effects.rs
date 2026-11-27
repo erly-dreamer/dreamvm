@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
-use dreamvm_host_runtime::{Delivery, FiberExit, Node, ProcessSpec, VmConfig};
+use dreamvm_host_runtime::{Delivery, Node, ProcessExit, ProcessSpec, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, NodeName, Pid};
 use tokio::sync::mpsc;
@@ -178,7 +178,7 @@ async fn rust_processes_link_monitor_and_exit_across_nodes() {
             ctx.link(&watcher).expect("link");
             // Let the link reach b before this process exits.
             ctx.sleep(Duration::from_millis(100)).await;
-            Err(FiberExit::stop("bye"))
+            Err(ProcessExit::stop("bye"))
         }))
         .await
         .expect("leaver starts");

@@ -7,8 +7,8 @@
 //! Explicit close drops the wrapped value immediately; natural collection drops
 //! it when the last typed handle and heap slot disappear.
 //!
-//! Most application authors depend on `dreamvm-native` rather than using this
-//! crate directly.
+//! Most application authors depend on the `dreamvm` crate (`dreamvm::resources`)
+//! rather than using this crate directly.
 //!
 //! # Example
 //!

@@ -73,13 +73,13 @@ A native crate depends on `dreamvm`. DREAM calls a runtime-implemented
 BEAM function a BIF, or built-in function. This one adds two integers:
 
 ```rust
-use dreamvm::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif, bif_module};
+use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif, bif_module};
 
 bif_module!("native_math");
 
 #[bif(arity = 2)]
 fn add<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let (Some(left), Some(right)) = (args[0].as_small(), args[1].as_small()) else {
@@ -113,13 +113,13 @@ Choose the first parameter by what the function needs:
 | Parameter | Use it when |
 | --- | --- |
 | `&mut BifCtx<'call>` | The result is one of the arguments, or the function only inspects them |
-| `&mut BifEnv<'ctx, 'call, 'vm>` (`CoreBifEnv`) | The function needs the VM: the atom table, ETS, resources, persistent terms, or the caller's pid |
+| `&mut BifEnv<'ctx, 'call, 'vm>` | The function needs the VM: the atom table, ETS, resources, persistent terms, or the caller's pid |
 
 A `BifVal<'call>` is a term handle valid only during this call.
 `BifVal::as_small` reads a small integer and `BifVal::as_atom` an atom's index;
 `env.atoms` resolves that index to its name. With `BifEnvDecode` in scope,
 `env.encode(&value)` writes any [`Encode`](terms-and-codec.md) value onto the
-caller's heap (`encode_to_bif_ctx(&value, env.ctx, env.atoms)` is also available
+caller's heap (`dreamvm::codec::raw::encode_to_bif_ctx(&value, env.ctx, env.atoms)` is also available
 when holding split fields), and `env.decode::<T>(args[0])` decodes an argument
 into any owned
 [`Decode`](terms-and-codec.md) type, such as a nested tuple or a derived struct,
@@ -141,7 +141,7 @@ application](assembly.md#link-native-rust-crates) for crate entries.
 When a BIF has fixed argument and return types rather than polymorphic `BifVal`
 inspection, add `typed` to `#[bif(...)]`. DREAM infers the BEAM arity from the
 Rust parameter list (excluding an optional leading `&mut BifCtx` or
-`&mut CoreBifEnv`), decodes arguments directly via `TurnDecoder` without
+`&mut BifEnv`), decodes arguments directly via `TurnDecoder` without
 interning dynamic atoms, and encodes the return value onto the caller's heap:
 
 ```rust
@@ -185,7 +185,7 @@ take `Bytes`, `String`, or `Vec<u8>` instead.
 
 ### Keep synchronous work bounded
 
-Untyped `#[bif]` callbacks (taking `&mut BifCtx` or `&mut CoreBifEnv`) run on
+Untyped `#[bif]` callbacks (taking `&mut BifCtx` or `&mut BifEnv`) run on
 the calling process's normal scheduler thread only and must not block, sleep, or
 wait for another process. Use `#[bif(..., typed, schedule = "dirty_cpu" | "dirty_io")]`
 with owned parameter types for bounded off-scheduler function calls, an async or

@@ -14,7 +14,7 @@ use dreamvm_build::{
     emit_aot_modules_rs_with_frozen_atoms, pack_application, shake_bundle_archives,
 };
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle, RuntimeProfile};
-use dreamvm_host_runtime::core_vm::CoreVm;
+use dreamvm_host_runtime::core_vm::VmIsolate;
 use erly_beam::ParsedBeam;
 
 /// Compiles `src` with the fixture's canonically checked `erlc` (resolved once per test).
@@ -381,12 +381,12 @@ never_called() ->
 
     let static_snap: &'static dreamvm_host_runtime::core_vm::PrevalidatedBootImage =
         Box::leak(Box::new(snap));
-    let mut vm = CoreVm::from_snapshot(static_snap).expect("restore snapshot");
+    let mut vm = VmIsolate::from_snapshot(static_snap).expect("restore snapshot");
     let outcome = vm
         .run_scheduled_etf("shake_entry", "run_probe", &[])
         .expect("run shake_entry:run_probe/0 on deep-shaken snapshot");
     match outcome {
-        dreamvm_host_runtime::core_vm::CoreExecOutcome::Value(val) => {
+        dreamvm_host_runtime::core_vm::ExecOutcome::Value(val) => {
             assert_eq!(val, erly_etf::Term::SmallInteger(147));
         }
         other => panic!("expected Value(147), got {other:?}"),

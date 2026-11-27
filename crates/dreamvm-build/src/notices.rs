@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::core_build::{PackApplicationError, pack_application};
+use crate::archive::{PackApplicationError, pack_application};
 
 /// Filename of the top-level attribution file written beside packaged outputs.
 pub const NOTICE_FILENAME: &str = "NOTICE";

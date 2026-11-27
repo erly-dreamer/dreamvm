@@ -23,9 +23,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! ## Capability-gated VM isolates (`SnapshotVm`)
+//! ## Capability-gated VM isolates (`VmIsolate`)
 //!
-//! A [`SnapshotVm`](crate::sandbox::SnapshotVm) configured with [`IsolateConfig`](crate::sandbox::IsolateConfig) executes in [`VmProfile::SandboxedIsolate`](crate::sandbox::VmProfile::SandboxedIsolate)
+//! A [`VmIsolate`](crate::sandbox::VmIsolate) configured with [`IsolateConfig`](crate::sandbox::IsolateConfig) executes in [`VmProfile::SandboxedIsolate`](crate::sandbox::VmProfile::SandboxedIsolate)
 //! mode:
 //! - **Immutable shared boot state:** multiple isolates share one [`PrevalidatedBootImage`](crate::sandbox::PrevalidatedBootImage)
 //!   (`FrozenAtomBase`, `BytecodeStream`, `SPACE_LITERAL`, and `.rodata` `OldSpace` actor
@@ -46,7 +46,7 @@
 //! ```
 //! use dreamvm::sandbox::{
 //!     CborVecAuditSink, ExhaustionPolicy, IsolateConfig, IsolateId, IsolateMemoryQuota,
-//!     SnapshotVm, VirtualIoRealm,
+//!     VirtualIoRealm, VmIsolate,
 //! };
 //!
 //! let audit = CborVecAuditSink::new();
@@ -58,7 +58,7 @@
 //!     })
 //!     .with_io_realm(VirtualIoRealm::strict_pure())
 //!     .with_audit_sink(audit);
-//! let isolate = SnapshotVm::new_sandboxed_isolate(cfg)?;
+//! let isolate = VmIsolate::new_sandboxed_isolate(cfg)?;
 //! assert_eq!(isolate.isolate_id(), Some(IsolateId(1)));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -72,12 +72,13 @@ pub use dreamvm_host_runtime::script_sandbox::{
 #[cfg(feature = "crypto")]
 pub use dreamvm_host_runtime::sign_beam_ed25519;
 pub use dreamvm_host_runtime::{
-    AuditEvent, AuditRecord, AuditSink, BoundedMemFs, CapabilityChannel, CborVecAuditSink,
-    ClockEntropyProvider, CodeLoadPolicy, ExhaustionPolicy, IpCidr, IsolateBridge,
-    IsolateBridgeError, IsolateConfig, IsolateEndpoint, IsolateExitReason, IsolateFuelBudget,
-    IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome, IsolateSchedulerPool,
+    AuditEvent, AuditRecord, AuditSink, BeamExportVerificationError, BoundedMemFs, BoundedRunError,
+    CapabilityChannel, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy, EntryBudget,
+    ExecOutcome, ExhaustionPolicy, IpCidr, IsolateBootError, IsolateBridge, IsolateBridgeError,
+    IsolateConfig, IsolateEndpoint, IsolateExitReason, IsolateFuelBudget, IsolateId,
+    IsolateMemoryQuota, IsolateMemorySnapshot, IsolateOutcome, IsolateSchedulerPool,
     PortCapability, PrevalidatedBootImage, SignedCodeVerifier, SnapshotCaptureError,
-    SnapshotDecodeError, SnapshotVm, SocketProvider, VfsProvider, VirtualDuplexPipe,
-    VirtualIoRealm, VirtualPipeRegistry, VirtualPortRegistry, VmProfile,
-    attach_signed_beam_envelope,
+    SnapshotDecodeError, SocketProvider, VfsProvider, VirtualDuplexPipe, VirtualIoRealm,
+    VirtualPipeRegistry, VirtualPortRegistry, VmIsolate, VmIsolateBuilder, VmIsolateConfig,
+    VmIsolateShutdownOutcome, VmProfile, attach_signed_beam_envelope,
 };

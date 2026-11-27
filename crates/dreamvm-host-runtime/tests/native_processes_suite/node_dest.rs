@@ -113,7 +113,9 @@ fn destinations_follow_otp_naming() {
                 {
                     Ok(())
                 }
-                other => Err(dreamvm_host_runtime::FiberExit::stop(format!("{other:?}"))),
+                other => Err(dreamvm_host_runtime::ProcessExit::stop(format!(
+                    "{other:?}"
+                ))),
             }
         }))
         .expect("sender starts");

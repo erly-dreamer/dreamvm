@@ -28,9 +28,9 @@ use dreamvm_host_runtime::logging::crashdump::{
     SnapshotTier, query_crashdump_json, read_crashdump,
 };
 use dreamvm_host_runtime::{
-    CompiledNativeChildRegistration, FiberExit, HandleCall, NoMessage, ProcessSpec, ServiceContext,
-    ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
-    prepare_registered_service,
+    CompiledNativeChildRegistration, HandleCall, NoMessage, ProcessExit, ProcessSpec,
+    ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig,
+    atom, prepare_registered_service,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use dreamvm_nif::{
@@ -416,7 +416,7 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
             let lease = Resource::new(Dbg1Lease { slot: 77 });
             *kept_writer.lock().unwrap() = Some(lease.clone());
             let _ = ctx.recv::<Atom>().await;
-            Ok::<(), FiberExit>(())
+            Ok::<(), ProcessExit>(())
         }))
         .expect("spawn owner_proc");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -511,7 +511,7 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
         .expect("i64");
     assert!(inc_id >= 1);
 
-    let dir = node.core().inner_dir_for_diagnostics();
+    let dir = dreamvm_host_runtime::internal_seams::node_core(node).inner_dir_for_diagnostics();
     let mut total_flight_events = 0usize;
     for ring in &dir.shard_flight_rings {
         assert_eq!(ring.capacity(), 65_536);

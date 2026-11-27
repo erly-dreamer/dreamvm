@@ -17,7 +17,7 @@
 //   historical row's: the pre-lowered BootImage it was compared against is retired.
 //
 // `BatchSize::PerIteration` makes Criterion end each measurement before it
-// drops the returned `Vm`, so VM teardown is outside the boot rows.
+// drops the returned `VmIsolate`, so VM teardown is outside the boot rows.
 
 #![allow(missing_docs)]
 
@@ -28,7 +28,7 @@ use std::sync::atomic::AtomicBool;
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_cli::{ApplicationBundle, RuntimeBundle, RuntimeProfile, compiled_runtime_bundle};
 use dreamvm_core_code::EMBEDDED_OTP_ROOT;
-use dreamvm_host_runtime::core_vm::{CodePath, Vm};
+use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;
 
 fn embedded_otp_bundle() -> RuntimeBundle {
@@ -88,7 +88,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         b.iter_batched(
             || disk_ebins.clone(),
             |ebins| {
-                let mut vm = Vm::new();
+                let mut vm = VmIsolate::new();
                 vm.configure_code_path(CodePath::from_dirs(ebins));
                 boot_to_halt(&mut vm, otp.root(), &disk_bindir);
                 vm
@@ -105,7 +105,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
         b.iter_batched(
             || runtime_bundle(production.clone()),
             |code_path| {
-                let mut vm = Vm::new();
+                let mut vm = VmIsolate::new();
                 vm.configure_code_path(code_path);
                 boot_to_halt(&mut vm, Path::new(EMBEDDED_OTP_ROOT), &embedded_bindir);
                 vm
@@ -120,7 +120,7 @@ fn bench_integrated_cold_start(c: &mut Criterion) {
 /// Boots through OTP's `init:boot/1` with the `no_dot_erlang` script and halts from
 /// `-eval`: the boot script, `init`'s argument handling and its start instructions.
 /// `bindir` is the `-bindir` `erl` passes for `root`.
-fn boot_to_halt(vm: &mut Vm, root: &Path, bindir: &Path) {
+fn boot_to_halt(vm: &mut VmIsolate, root: &Path, bindir: &Path) {
     let root = root.to_string_lossy();
     let args: Vec<String> = [
         "-root".to_owned(),

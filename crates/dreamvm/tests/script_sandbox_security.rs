@@ -10,11 +10,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dreamvm::codec::{Bytes, OwnedTerm};
-use dreamvm::embed::core::SnapshotVm;
 use dreamvm::prelude::{Atom, Pid};
 use dreamvm::sandbox::{
     AllowedModules, ClockEntropyProvider, ExhaustionPolicy, IsolateMemoryQuota,
     PrevalidatedBootImage, SandboxSurface, ScriptEvalError, ScriptSandbox, ScriptSandboxError,
+    VmIsolate,
 };
 use dreamvm_test::toolchain::OtpOraclePool;
 
@@ -528,11 +528,11 @@ fn app_zip_bytes_and_shared_boot_image_work_across_instances() {
     );
 
     // PrevalidatedBootImage shares immutable boot state across multiple sandboxes.
-    let mut vm = SnapshotVm::new();
-    vm.preload_boot_support_modules()
-        .expect("preload boot support modules");
-    vm.load_bytes(extra_helper_beam(), "extra_helper.beam")
-        .expect("load extra_helper into snapshot VM");
+    let mut vm = VmIsolate::builder()
+        .preload_boot_support(true)
+        .with_beam_module(extra_helper_beam(), "extra_helper.beam")
+        .build()
+        .expect("build VmIsolate for boot snapshot");
     let boot_image = Arc::new(
         PrevalidatedBootImage::from_bytes(
             &vm.capture_snapshot_before_listen()
@@ -595,5 +595,255 @@ fn script_sandbox_5100_cycle_create_eval_drop_churn_is_bounded() {
         snap.total_bytes() < 16 * 1024 * 1024,
         "churn sandbox memory must stay bounded, got {} bytes",
         snap.total_bytes()
+    );
+}
+
+#[test]
+fn vm_isolate_builder_seals_host_modules_before_boot_atoms_and_zero_delta_burn() {
+    use dreamvm::embed::AtomLimit;
+    use dreamvm::embed::{SlicePolicy, SlicePolicyError};
+    use dreamvm::process::Atom;
+    use dreamvm::process::raw::EtfTerm;
+    use dreamvm::sandbox::{
+        AuditEvent, AuditSink, CborVecAuditSink, ClockEntropyProvider, CodeLoadPolicy, ExecOutcome,
+        IsolateBootError, IsolateConfig, IsolateId, IsolateOutcome, SignedCodeVerifier,
+        VirtualIoRealm, VmIsolate, VmIsolateConfig,
+    };
+
+    // 1. Reject `SlicePolicy::Cooperative` when `.isolate_config(...)` is set (both fresh and snapshot).
+    let coop_err = VmIsolate::builder()
+        .isolate_config(IsolateConfig::new(IsolateId(401)))
+        .slice_policy(SlicePolicy::Cooperative)
+        .build()
+        .err()
+        .expect("cooperative slice policy must be rejected in SandboxedIsolate");
+    assert!(
+        matches!(
+            coop_err,
+            IsolateBootError::SlicePolicy(SlicePolicyError::CooperativeUnsupportedInIsolate)
+        ),
+        "expected CooperativeUnsupportedInIsolate, got {coop_err:?}"
+    );
+
+    // 2. Host `.with_beam_module(...)` burns 0 tenant `max_delta_atoms` and cannot be shadowed
+    //    under `CodeLoadPolicy::Ed25519Signed` (`boot_module_shadow` fires before signature verification).
+    let verifier = SignedCodeVerifier::new(vec![[0x5A_u8; 32]]);
+    let audit = CborVecAuditSink::new();
+    let audit_sink: Arc<dyn AuditSink> = audit.clone();
+    let realm = VirtualIoRealm {
+        code_load: CodeLoadPolicy::Ed25519Signed { verifier },
+        ..VirtualIoRealm::strict_pure()
+    };
+    let iso_cfg = IsolateConfig::new(IsolateId(402))
+        .with_max_delta_atoms(4)
+        .with_io_realm(realm)
+        .with_audit_sink(audit_sink);
+
+    let host_beam = extra_helper_beam();
+    let mut isolate = VmIsolate::builder()
+        .isolate_config(iso_cfg)
+        .with_beam_module(host_beam, "extra_helper.beam")
+        .max_turns(123_456)
+        .seed(0xDEAD_BEEF_1234_5678)
+        .build()
+        .expect("build sandboxed isolate with host module");
+
+    assert_eq!(
+        isolate.atoms().delta_len(),
+        0,
+        "host-supplied .beam module and boot support must burn zero tenant delta atoms"
+    );
+    assert_eq!(isolate.config().max_turns, 123_456);
+    assert_eq!(isolate.config().seed, 0xDEAD_BEEF_1234_5678);
+
+    // Attempt to dynamically load a module shadowing `extra_helper` via `erlang:load_module/2`:
+    let shadow_outcome = isolate
+        .call_with_fuel(
+            "erlang",
+            "load_module",
+            &[
+                EtfTerm::Atom(Atom::known("extra_helper")),
+                EtfTerm::Binary(host_beam.to_vec()),
+            ],
+            50_000,
+        )
+        .expect("call erlang:load_module");
+    let IsolateOutcome::Completed(ExecOutcome::Value(EtfTerm::Tuple(elems))) = &shadow_outcome
+    else {
+        panic!("expected tuple error from erlang:load_module, got {shadow_outcome:?}");
+    };
+    assert_eq!(
+        elems.first(),
+        Some(&EtfTerm::Atom(Atom::known("error"))),
+        "host-supplied .with_beam_module must be protected in boot_atoms against tenant shadowing"
+    );
+    let records = audit.decode_records().expect("decode audit records");
+    assert!(
+        records.iter().any(|r| matches!(
+            &r.event,
+            AuditEvent::CodeLoadRejected { module, reason }
+                if module == "extra_helper" && reason == "boot_module_shadow"
+        )),
+        "audit log must record boot_module_shadow rejection, got {records:?}"
+    );
+
+    // 3. Explicit `.seed(...)` and `.max_turns(...)` are preserved with `.boot_image(...)`,
+    //    and `.slice_policy(Cooperative)` is rejected on snapshot + isolate_config too.
+    let mut base_vm = VmIsolate::new();
+    let image = Arc::new(
+        base_vm
+            .capture_snapshot_before_listen()
+            .expect("capture boot snapshot"),
+    );
+    let snap_coop_err = VmIsolate::builder()
+        .boot_image(Arc::clone(&image))
+        .isolate_config(IsolateConfig::new(IsolateId(403)))
+        .slice_policy(SlicePolicy::Cooperative)
+        .build()
+        .err()
+        .expect("cooperative slice policy must be rejected on snapshot isolate");
+    assert!(matches!(
+        snap_coop_err,
+        IsolateBootError::SlicePolicy(SlicePolicyError::CooperativeUnsupportedInIsolate)
+    ));
+
+    let restored = VmIsolate::builder()
+        .boot_image(Arc::clone(&image))
+        .seed(0x0102_0304_0506_0708)
+        .max_turns(42_424)
+        .build()
+        .expect("restore snapshot with explicit seed");
+    assert_eq!(restored.config().seed, 0x0102_0304_0506_0708);
+    assert_eq!(restored.config().max_turns, 42_424);
+
+    // 4. `VmIsolateConfig::default()` starts with an empty environment so passing `.vm_config(...)`
+    //    into `.isolate_config(...)` never leaks host OS environment variables into `os:getenv/0,1`.
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "host test process has CARGO_MANIFEST_DIR set"
+    );
+    let mut env_iso = VmIsolate::builder()
+        .vm_config(VmIsolateConfig {
+            schedulers: 1,
+            max_turns: 50_000,
+            ..VmIsolateConfig::default()
+        })
+        .isolate_config(IsolateConfig::new(IsolateId(404)))
+        .build()
+        .expect("build isolate with VmIsolateConfig::default()");
+    let all_env = env_iso
+        .call_with_fuel("os", "env", &[], 20_000)
+        .expect("call os:env/0");
+    assert_eq!(
+        all_env,
+        IsolateOutcome::Completed(ExecOutcome::Value(EtfTerm::Nil)),
+        "sandboxed isolate must start with an empty os:env/0 table"
+    );
+    let key_chars = EtfTerm::List {
+        elements: b"CARGO_MANIFEST_DIR"
+            .iter()
+            .map(|&b| EtfTerm::SmallInteger(b))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let one_env = env_iso
+        .call_with_fuel("os", "getenv", std::slice::from_ref(&key_chars), 20_000)
+        .expect("call os:getenv/1");
+    assert_eq!(
+        one_env,
+        IsolateOutcome::Completed(ExecOutcome::Value(EtfTerm::Atom(Atom::known("false")))),
+        "sandboxed isolate must not expose host CARGO_MANIFEST_DIR"
+    );
+    let inherit_err = VmIsolate::builder()
+        .inherit_host_env()
+        .isolate_config(IsolateConfig::new(IsolateId(405)))
+        .build()
+        .err()
+        .expect("inherit_host_env must be rejected in SandboxedIsolate");
+    assert!(matches!(inherit_err, IsolateBootError::InvalidConfig(_)));
+
+    let mut host_env_vm = VmIsolate::builder()
+        .inherit_host_env()
+        .build()
+        .expect("non-sandboxed VmIsolate with explicit inherit_host_env");
+    let host_one = host_env_vm
+        .run_scheduled_etf("os", "getenv", &[key_chars])
+        .expect("os:getenv/1 with inherit_host_env");
+    assert!(
+        matches!(host_one, ExecOutcome::Value(EtfTerm::List { .. })),
+        "explicit inherit_host_env must expose host env to non-sandboxed VmIsolate, got {host_one:?}"
+    );
+
+    // 5. Effective builder resolution on snapshot restore:
+    //    - `.multi_threaded(false)` overrides a base `.vm_config(...)` with `multi_threaded: true`
+    //    - base `.vm_config(...)` `atom_limit` is validated against snapshot `frozen_atoms`
+    //    - default `DEFAULT_SEED` on `.vm_config(...)` does NOT override `DeterministicSim` seed or
+    //      skip fresh snapshot reseeding.
+    let mt_overridden = VmIsolate::builder()
+        .boot_image(Arc::clone(&image))
+        .vm_config(VmIsolateConfig {
+            multi_threaded: true,
+            max_turns: 77_777,
+            ..VmIsolateConfig::default()
+        })
+        .multi_threaded(false)
+        .build()
+        .expect(".multi_threaded(false) must override base vm_config.multi_threaded = true");
+    assert!(!mt_overridden.config().multi_threaded);
+    assert_eq!(mt_overridden.config().max_turns, 77_777);
+    assert_ne!(
+        mt_overridden.config().seed,
+        VmIsolateConfig::DEFAULT_SEED,
+        "DEFAULT_SEED in base vm_config must still reseed fresh entropy on snapshot restore"
+    );
+
+    let tiny_atom_limit = AtomLimit::new(8_192).expect("minimum AtomLimit");
+    // Pre-intern > 8,192 frozen atoms into a snapshot image and verify base `vm_config.atom_limit` rejects it:
+    let mut many_atoms_vm = VmIsolate::new();
+    for idx in 0..8_300 {
+        let _ = many_atoms_vm
+            .atoms()
+            .intern(&format!("snap_atom_cap_probe_{idx}"));
+    }
+    let big_atom_image = Arc::new(
+        many_atoms_vm
+            .capture_snapshot_before_listen()
+            .expect("capture snapshot with >8192 atoms"),
+    );
+    let atom_cap_err = VmIsolate::builder()
+        .boot_image(Arc::clone(&big_atom_image))
+        .vm_config(VmIsolateConfig {
+            atom_limit: tiny_atom_limit,
+            ..VmIsolateConfig::default()
+        })
+        .build()
+        .err()
+        .expect("base vm_config.atom_limit must reject oversized snapshot frozen_atoms");
+    assert!(
+        matches!(atom_cap_err, IsolateBootError::InvalidConfig(ref msg) if msg.contains("atom_limit")),
+        "expected atom_limit InvalidConfig error, got {atom_cap_err:?}"
+    );
+
+    let det_iso = VmIsolate::builder()
+        .vm_config(VmIsolateConfig {
+            max_turns: 10_000,
+            ..VmIsolateConfig::default()
+        })
+        .isolate_config(
+            IsolateConfig::new(IsolateId(406)).with_io_realm(VirtualIoRealm {
+                clock_entropy: ClockEntropyProvider::DeterministicSim {
+                    initial_ns: 1_000_000,
+                    step_ns: 1_000,
+                    entropy_seed: 0xCAFE_BEEF_9999_1111,
+                },
+                ..VirtualIoRealm::strict_pure()
+            }),
+        )
+        .build()
+        .expect("build DeterministicSim isolate with base vm_config");
+    assert_eq!(
+        det_iso.config().seed,
+        0xCAFE_BEEF_9999_1111,
+        "DEFAULT_SEED in base vm_config must not override DeterministicSim entropy_seed"
     );
 }

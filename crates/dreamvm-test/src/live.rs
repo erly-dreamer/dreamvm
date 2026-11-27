@@ -10,8 +10,7 @@ use dreamvm_core_heap::cold_resources::FinalizerDrainStats;
 use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
 use dreamvm_host_runtime::{
     CoreProcessHandle, CoreProcessSpec, HandleCall, NoMessage, Node, ProcessHandle, ServiceContext,
-    ServiceStart, ShutdownOutcome, SpawnError, TypedCallReply, TypedGenServer,
-    decode_from_detached,
+    ShutdownOutcome, SpawnError, TypedCallReply, TypedGenServer, decode_from_detached,
 };
 use dreamvm_nif::{Decode, OwnedTerm, Request};
 use dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught;
@@ -124,8 +123,7 @@ impl LiveVm {
             .map_err(|error| TestVmError::Boot(Box::new(error)))?;
         let node = runtime.node().clone();
         let (tx, sink_rx) = mpsc::channel();
-        let sink = node
-            .core()
+        let sink = dreamvm_host_runtime::internal_seams::node_core(&node)
             .spawn_process(
                 CoreProcessSpec::async_fn(move |ctx| async move {
                     loop {
@@ -310,7 +308,7 @@ impl LiveVm {
         }
         let raw = erly_pid_to_local_raw_word(pid, pid.node().as_str(), pid.creation())
             .ok_or_else(|| TestVmError::NotLocalPid(pid.clone()))?;
-        if self.node.core().exit_raw(raw, "kill") {
+        if dreamvm_host_runtime::internal_seams::node_core(&self.node).exit_raw(raw, "kill") {
             Ok(())
         } else {
             Err(TestVmError::SchedulerStopped)
@@ -463,7 +461,8 @@ impl LiveVm {
     ///
     /// Call this before asserting a resource count after dropping handles.
     pub fn drain_resource_finalizers(&self) -> FinalizerDrainStats {
-        drain_shared_cold_finalizers_caught(self.node.core().resource_table())
+        let core = dreamvm_host_runtime::internal_seams::node_core(&self.node);
+        drain_shared_cold_finalizers_caught(core.resource_table())
     }
 
     /// Stop the VM, draining its processes, and report how shutdown ended.
@@ -480,7 +479,7 @@ impl LiveVm {
     where
         T: for<'a> Decode<'a>,
     {
-        let core = self.node.core();
+        let core = dreamvm_host_runtime::internal_seams::node_core(&self.node);
         Ok(decode_from_detached(
             message,
             core.atoms(),
@@ -569,12 +568,12 @@ where
         .parse::<Atom>()
         .map_err(|source| StubServerError::InvalidName { source })?;
     vm.node()
-        .spawn_service_once_blocking(
-            ServiceStart::typed(Stub::<R, _> {
+        .spawn_named_service_once_blocking(
+            atom,
+            Stub::<R, _> {
                 handler,
                 request: PhantomData,
-            })
-            .registered(atom),
+            },
         )
         .map_err(|source| StubServerError::Spawn {
             name: name.to_owned(),

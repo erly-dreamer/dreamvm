@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dreamvm_build::{capture_bundle_snapshot, capture_bundle_snapshot_rodata, pack_application};
 use dreamvm_core_code::{ApplicationBundle, EmbeddedApplication, RuntimeBundle};
-use dreamvm_host_runtime::core_vm::{CoreExecOutcome, CoreVm};
+use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use dreamvm_test::toolchain::OtpOraclePool;
 use erly_etf::Term;
 
@@ -58,12 +58,12 @@ fn pack_application_and_capture_bundle_snapshot_rodata_end_to_end() {
         rodata_rs.contains("pub static BOOT_SNAPSHOT: std::sync::LazyLock<PrevalidatedBootImage>")
     );
 
-    // Restore a fresh CoreVm directly from `image` without loading any `.beam` files at runtime:
+    // Restore a fresh VmIsolate directly from `image` without loading any `.beam` files at runtime:
     // both `bundle_snap_app` and its `-on_load` `persistent_term` cache are already live!
     std::thread::Builder::new()
         .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
-            let mut vm = CoreVm::from_snapshot(&image).expect("from_snapshot");
+            let mut vm = VmIsolate::from_snapshot(&image).expect("from_snapshot");
             assert!(
                 vm.atoms()
                     .lookup("bundle_snap_app")
@@ -74,7 +74,7 @@ fn pack_application_and_capture_bundle_snapshot_rodata_end_to_end() {
             let out = vm
                 .run_scheduled_etf("bundle_snap_app", "compute", &[Term::SmallInteger(6)])
                 .expect("compute/1");
-            assert_eq!(out, CoreExecOutcome::Value(Term::SmallInteger(43)));
+            assert_eq!(out, ExecOutcome::Value(Term::SmallInteger(43)));
         })
         .unwrap()
         .join()

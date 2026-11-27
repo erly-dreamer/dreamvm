@@ -43,7 +43,7 @@ use dreamvm_nif::core_codec::{
 };
 use erly_symbols::{Atom, Pid};
 
-use crate::core_host::{CoreAsyncCtx, CoreDest, CoreNodeInner};
+use crate::core_host::{CoreAsyncCtx, CoreNodeInner, ProcessDest};
 use crate::sdk::{AsyncCtx, CallError, EvalError, Node, SendError, ServiceContext};
 
 static NEXT_NATIVE_FUN_UNIQ: AtomicU64 = AtomicU64::new(1);
@@ -804,7 +804,7 @@ impl CallbackCtx {
     /// Returns [`SendError`] if destination resolution or encoding fails.
     pub fn send<M: BeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: M,
     ) -> Result<(), SendError> {
         self.core.send(target, &msg)

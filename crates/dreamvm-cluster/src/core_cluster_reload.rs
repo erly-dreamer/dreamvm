@@ -1,4 +1,4 @@
-//! Zero-legacy-spine 2PC hot-code-reload state machine, zero-AST `etf_wire`
+//! Two-phase-commit cluster hot-code-reload state machine, `etf_wire`
 //! control codec, canary/epoch tracker, and [`dreamvm_core_code::CodeServer`]
 //! driver.
 //!

@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "quic")]
-use dreamvm_cluster::core_node::CoreQuicConfig;
+use dreamvm_cluster::core_node::NodeQuicConfig;
 #[cfg(feature = "tls")]
-use dreamvm_cluster::core_node::CoreTlsConfig;
-use dreamvm_cluster::core_node::{CoreDreamNode, CoreNodeError, CoreNodesKind};
+use dreamvm_cluster::core_node::NodeTlsConfig;
+use dreamvm_cluster::core_node::{CoreDreamNode, DistNodeError, NodeVisibility};
 use dreamvm_cluster::epmd::{EpmdLease, EpmdOwnership, EpmdStartError, EpmdStrategy};
 use dreamvm_cluster::topology::{TopologyPolicy, select_worker_core_uplinks};
 use dreamvm_cluster::vm_hooks::{BootNode, BoundNode, NodeVmHooks, NodeVmIdentity, NodeVmParts};
@@ -108,9 +108,9 @@ pub struct NamedNodeConfig {
     hidden: bool,
     net_ticktime: Option<Duration>,
     #[cfg(feature = "tls")]
-    tls: Option<CoreTlsConfig>,
+    tls: Option<NodeTlsConfig>,
     #[cfg(feature = "quic")]
-    quic: Option<CoreQuicConfig>,
+    quic: Option<NodeQuicConfig>,
     topology: TopologyPolicy,
     peer_cookies: Vec<(NodeName, String)>,
 }
@@ -177,7 +177,7 @@ impl NamedNodeConfig {
     /// Runs distribution over TLS.
     #[cfg(feature = "tls")]
     #[must_use]
-    pub fn tls(mut self, tls: CoreTlsConfig) -> Self {
+    pub fn tls(mut self, tls: NodeTlsConfig) -> Self {
         self.tls = Some(tls);
         self
     }
@@ -185,7 +185,7 @@ impl NamedNodeConfig {
     /// Runs distribution over multi-stream QUIC (`inet_quic_dist`).
     #[cfg(feature = "quic")]
     #[must_use]
-    pub fn quic(mut self, quic: CoreQuicConfig) -> Self {
+    pub fn quic(mut self, quic: NodeQuicConfig) -> Self {
         self.quic = Some(quic);
         self
     }
@@ -227,7 +227,7 @@ pub enum NamedNodeError {
     Epmd(#[from] EpmdStartError),
     /// The node configuration, listener, or EPMD registration failed.
     #[error("{0}")]
-    Node(#[from] CoreNodeError),
+    Node(#[from] DistNodeError),
 }
 
 /// A VM running as a distributed Erlang node.
@@ -346,15 +346,15 @@ impl NamedVm {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreNodeError`] for a handshake or configuration failure.
-    pub async fn connect(&self, peer: &NodeName) -> Result<bool, CoreNodeError> {
+    /// Returns [`DistNodeError`] for a handshake or configuration failure.
+    pub async fn connect(&self, peer: &NodeName) -> Result<bool, DistNodeError> {
         self.node.connect_node(peer).await
     }
 
     /// The peers this node is connected to, as `nodes(connected)` reports them.
     #[must_use]
     pub fn connected_nodes(&self) -> Vec<NodeName> {
-        self.node.nodes_list(&[CoreNodesKind::Connected])
+        self.node.nodes_list(&[NodeVisibility::Connected])
     }
 
     /// Full cluster membership view (`dreamvm_cluster:members/0`), including `hub_tier`
@@ -459,7 +459,7 @@ async fn attach(
     vm.core()
         .install_external_subsystem_hooks(Arc::clone(&hooks) as Arc<dyn CoreSubsystemHooks>)
         .map_err(|_| {
-            CoreNodeError::InvalidConfig("the VM already has upper-layer hooks".to_owned())
+            DistNodeError::InvalidConfig("the VM already has upper-layer hooks".to_owned())
         })?;
     hooks.ensure_boot_accepting()?;
     let weak_node = Arc::downgrade(&node);

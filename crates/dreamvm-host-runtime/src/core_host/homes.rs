@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Unified Next-Gen VM (`CoreVm` / `CoreVmBuilder` / `CoreNode`) and all 5
-//! same-PID polyglot Rust process homes (`CoreAsyncCtx`, `CoreThreadCtx`,
-//! `CoreFiberCtx`, `CoreTypedService`, and the external `CoreAsyncCtx` of
-//! `with_process`).
+//! Embedded VM and process-home runtime (`CoreVm` / `CoreVmBuilder` /
+//! `CoreNode`) across async, thread, fiber, typed service, and `with_process`
+//! process homes.
 
 use core::future::Future;
 use core::num::NonZeroU32;
@@ -23,7 +22,7 @@ use crate::fiber_types::FiberDest;
 #[cfg(feature = "fiber")]
 use crate::fiber_types::FiberTimerProvider;
 #[cfg(feature = "fiber")]
-use crate::fiber_types::{FiberCallError, FiberExit, FiberSendError, ProcessEffectError};
+use crate::fiber_types::{FiberCallError, FiberSendError, ProcessEffectError, ProcessExit};
 #[cfg(feature = "fiber")]
 use crate::process_effects::{
     EffectTarget, effect_target, exit_remote, link_remote, monitor_remote, unlink_remote,
@@ -143,7 +142,7 @@ impl Drop for OwnerDownOnDrop {
 
 #[cfg(feature = "beam-core")]
 pub use crate::core_vm::{
-    CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, DEFAULT_SLICE_REDUCTIONS,
+    DEFAULT_SLICE_REDUCTIONS, SliceBudgetHandle, SlicePolicy, SlicePolicyError,
 };
 
 #[cfg(not(feature = "beam-core"))]
@@ -153,7 +152,7 @@ pub const DEFAULT_SLICE_REDUCTIONS: u32 = 4_000;
 #[cfg(not(feature = "beam-core"))]
 /// Per-VM scheduler preemption slice policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoreSlicePolicy {
+pub enum SlicePolicy {
     /// Preempt processes after `N` reductions per turn (default `4000`).
     Preemptive(NonZeroU32),
     /// Run cooperatively until yield, wait, exit, or halt (`u32::MAX` turn budget).
@@ -161,14 +160,14 @@ pub enum CoreSlicePolicy {
 }
 
 #[cfg(not(feature = "beam-core"))]
-impl Default for CoreSlicePolicy {
+impl Default for SlicePolicy {
     fn default() -> Self {
         Self::Preemptive(NonZeroU32::new(DEFAULT_SLICE_REDUCTIONS).expect("4000 is non-zero"))
     }
 }
 
 #[cfg(not(feature = "beam-core"))]
-impl CoreSlicePolicy {
+impl SlicePolicy {
     /// Returns `true` when cooperative scheduling is selected.
     #[must_use]
     pub const fn is_cooperative(self) -> bool {
@@ -196,22 +195,22 @@ impl CoreSlicePolicy {
 #[cfg(not(feature = "beam-core"))]
 /// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
 #[derive(Clone, Debug)]
-pub struct CoreSliceBudgetHandle {
+pub struct SliceBudgetHandle {
     raw: Arc<AtomicU32>,
 }
 
 #[cfg(not(feature = "beam-core"))]
-impl Default for CoreSliceBudgetHandle {
+impl Default for SliceBudgetHandle {
     fn default() -> Self {
-        Self::new(CoreSlicePolicy::default())
+        Self::new(SlicePolicy::default())
     }
 }
 
 #[cfg(not(feature = "beam-core"))]
-impl CoreSliceBudgetHandle {
+impl SliceBudgetHandle {
     /// Creates a new handle initialized from `policy`.
     #[must_use]
-    pub fn new(policy: CoreSlicePolicy) -> Self {
+    pub fn new(policy: SlicePolicy) -> Self {
         Self {
             raw: Arc::new(AtomicU32::new(policy.as_encoded_u32())),
         }
@@ -225,17 +224,17 @@ impl CoreSliceBudgetHandle {
         if v == 0 { u32::MAX } else { v }
     }
 
-    /// Returns the active [`CoreSlicePolicy`].
+    /// Returns the active [`SlicePolicy`].
     #[inline]
     #[must_use]
-    pub fn policy(&self) -> CoreSlicePolicy {
+    pub fn policy(&self) -> SlicePolicy {
         NonZeroU32::new(self.raw.load(Ordering::Relaxed))
-            .map_or(CoreSlicePolicy::Cooperative, CoreSlicePolicy::Preemptive)
+            .map_or(SlicePolicy::Cooperative, SlicePolicy::Preemptive)
     }
 
     /// Updates the live slice policy.
     #[inline]
-    pub fn store_policy(&self, policy: CoreSlicePolicy) {
+    pub fn store_policy(&self, policy: SlicePolicy) {
         self.raw.store(policy.as_encoded_u32(), Ordering::Relaxed);
     }
 
@@ -247,9 +246,9 @@ impl CoreSliceBudgetHandle {
 }
 
 #[cfg(not(feature = "beam-core"))]
-/// Errors produced when configuring or updating a VM's [`CoreSlicePolicy`].
+/// Errors produced when configuring or updating a VM's [`SlicePolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum CoreSlicePolicyError {
+pub enum SlicePolicyError {
     /// Cooperative scheduling cannot be combined with a finite-fuel sandboxed isolate.
     #[error("cooperative scheduling is incompatible with a sandboxed isolate's finite fuel budget")]
     CooperativeUnsupportedInIsolate,
@@ -381,27 +380,27 @@ fn resolve_local_dest(
     local_node: &Atom,
     creation: u32,
     owner: Option<&CoreNodeInner>,
-    dest: &CoreDest,
+    dest: &ProcessDest,
 ) -> Option<RawWord> {
-    match dest {
-        CoreDest::RawPid(raw) => dir.is_alive(*raw).then_some(*raw),
-        CoreDest::Handle(handle) => {
+    match &dest.0 {
+        ProcessDestRepr::RawPid(raw) => dir.is_alive(*raw).then_some(*raw),
+        ProcessDestRepr::Handle(handle) => {
             if !owner.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&handle.node.inner))) {
                 return None;
             }
             dir.is_alive(handle.raw_pid).then_some(handle.raw_pid)
         }
-        CoreDest::VmPid { vm_id, raw_pid, .. } => {
+        ProcessDestRepr::VmPid { vm_id, raw_pid, .. } => {
             if !owner.is_some_and(|o| o.vm_id == *vm_id) {
                 return None;
             }
             dir.is_alive(*raw_pid).then_some(*raw_pid)
         }
-        CoreDest::Pid(epid) => {
+        ProcessDestRepr::Pid(epid) => {
             let raw = erly_pid_to_local_raw_word(epid, local_node.as_str(), creation)?;
             dir.is_alive(raw).then_some(raw)
         }
-        CoreDest::Named(name) => dir.whereis_name(lookup_atom_existing(atoms, name)?),
+        ProcessDestRepr::Named(name) => dir.whereis_name(lookup_atom_existing(atoms, name)?),
     }
 }
 
@@ -438,99 +437,121 @@ pub(crate) enum RemoteDest {
     Name { name: Atom, node: NodeName },
 }
 
-/// Destination accepted by `send` and `call` on [`CoreNode`] and process contexts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CoreDest {
-    /// Direct immediate local PID `RawWord`.
+pub(crate) enum ProcessDestRepr {
     RawPid(RawWord),
-    /// VM-bound process handle whose originating VM is checked at resolution.
     Handle(CoreProcessHandle),
-    /// VM-bound local PID preserved across [`FiberDest`] conversion.
-    #[doc(hidden)]
     VmPid {
-        /// Owning VM identity token validated against the target VM.
         vm_id: u64,
-        /// Immediate local `RawWord` PID in the owning VM.
         raw_pid: RawWord,
-        /// Canonical `erly_symbols::Pid` of the target process.
         pid: ErlPid,
     },
-    /// Canonical `erly_symbols::Pid`.
     Pid(ErlPid),
-    /// Locally registered process name.
     Named(String),
 }
 
-impl From<FiberDest> for CoreDest {
+/// Destination accepted by `send`, `call`, and timer operations on process contexts.
+///
+/// Convert from a [`ProcessHandle`](crate::ProcessHandle), [`Pid`](erly_symbols::Pid),
+/// [`Atom`], `&str`, or `String`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessDest(pub(crate) ProcessDestRepr);
+
+impl ProcessDest {
+    #[inline]
+    pub(crate) const fn raw_pid(raw: RawWord) -> Self {
+        Self(ProcessDestRepr::RawPid(raw))
+    }
+
+    #[inline]
+    pub(crate) const fn handle(handle: CoreProcessHandle) -> Self {
+        Self(ProcessDestRepr::Handle(handle))
+    }
+
+    #[inline]
+    pub(crate) const fn pid(pid: ErlPid) -> Self {
+        Self(ProcessDestRepr::Pid(pid))
+    }
+
+    #[inline]
+    pub(crate) const fn named(name: String) -> Self {
+        Self(ProcessDestRepr::Named(name))
+    }
+}
+
+impl From<FiberDest> for ProcessDest {
     fn from(dest: FiberDest) -> Self {
         match dest {
-            FiberDest::RawPid(raw) => Self::RawPid(raw),
-            FiberDest::Pid(pid) => Self::Pid(pid),
-            FiberDest::Named(name) => Self::Named(name),
+            FiberDest::RawPid(raw) => Self(ProcessDestRepr::RawPid(raw)),
+            FiberDest::Pid(pid) => Self(ProcessDestRepr::Pid(pid)),
+            FiberDest::Named(name) => Self(ProcessDestRepr::Named(name)),
             FiberDest::VmPid {
                 raw_pid,
                 pid,
                 vm_id,
-            } => Self::VmPid {
+            } => Self(ProcessDestRepr::VmPid {
                 vm_id,
                 raw_pid,
                 pid,
-            },
+            }),
         }
     }
 }
 
-impl From<RawWord> for CoreDest {
+#[doc(hidden)]
+impl From<RawWord> for ProcessDest {
     fn from(w: RawWord) -> Self {
-        Self::RawPid(w)
+        Self(ProcessDestRepr::RawPid(w))
     }
 }
 
-impl From<ErlPid> for CoreDest {
+impl From<ErlPid> for ProcessDest {
     fn from(p: ErlPid) -> Self {
-        Self::Pid(p)
+        Self(ProcessDestRepr::Pid(p))
     }
 }
 
-impl From<&ErlPid> for CoreDest {
+impl From<&ErlPid> for ProcessDest {
     fn from(p: &ErlPid) -> Self {
-        Self::Pid(p.clone())
+        Self(ProcessDestRepr::Pid(p.clone()))
     }
 }
 
-impl From<&CoreProcessHandle> for CoreDest {
+#[doc(hidden)]
+impl From<&CoreProcessHandle> for ProcessDest {
     fn from(h: &CoreProcessHandle) -> Self {
-        Self::Handle(h.clone())
+        Self(ProcessDestRepr::Handle(h.clone()))
     }
 }
 
-impl From<CoreProcessHandle> for CoreDest {
+#[doc(hidden)]
+impl From<CoreProcessHandle> for ProcessDest {
     fn from(h: CoreProcessHandle) -> Self {
-        Self::Handle(h)
+        Self(ProcessDestRepr::Handle(h))
     }
 }
 
-impl From<&str> for CoreDest {
+impl From<&str> for ProcessDest {
     fn from(s: &str) -> Self {
-        Self::Named(s.to_owned())
+        Self(ProcessDestRepr::Named(s.to_owned()))
     }
 }
 
-impl From<String> for CoreDest {
+impl From<String> for ProcessDest {
     fn from(s: String) -> Self {
-        Self::Named(s)
+        Self(ProcessDestRepr::Named(s))
     }
 }
 
-impl From<Atom> for CoreDest {
+impl From<Atom> for ProcessDest {
     fn from(a: Atom) -> Self {
-        Self::Named(a.as_str().to_owned())
+        Self(ProcessDestRepr::Named(a.as_str().to_owned()))
     }
 }
 
-impl From<&Atom> for CoreDest {
+impl From<&Atom> for ProcessDest {
     fn from(a: &Atom) -> Self {
-        Self::Named(a.as_str().to_owned())
+        Self(ProcessDestRepr::Named(a.as_str().to_owned()))
     }
 }
 
@@ -852,7 +873,7 @@ impl HostTimerService {
             &self.local_node,
             self.creation.load(Ordering::Acquire),
             None,
-            &CoreDest::from(dest.clone()),
+            &ProcessDest::from(dest.clone()),
         )
     }
 
@@ -1206,7 +1227,7 @@ pub(crate) struct CoreNodeInner {
     #[cfg(feature = "beam-core")]
     pub(crate) rustler_lease: Mutex<Option<Arc<dyn CoreVmRustlerLease>>>,
     #[cfg(all(feature = "beam-core", feature = "ets"))]
-    pub(crate) _ets_guard: Option<dreamvm_ets::core_rehost::CoreEtsBindingGuard>,
+    pub(crate) _ets_guard: Option<dreamvm_ets::registry::CoreEtsBindingGuard>,
     #[cfg(feature = "beam-core")]
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
     pub(crate) external_native_hooks: std::sync::OnceLock<()>,
@@ -1216,7 +1237,7 @@ pub(crate) struct CoreNodeInner {
     shutdown_state: Mutex<ShutdownPhase>,
     shutdown_cvar: Condvar,
     pub(crate) backend: CorePoolBackend,
-    pub(crate) slice_budget: CoreSliceBudgetHandle,
+    pub(crate) slice_budget: SliceBudgetHandle,
     #[cfg_attr(not(feature = "beam-core"), allow(dead_code))]
     pub(crate) initial_beam_slice_budget: u32,
     pub(crate) thread_joins: Mutex<Vec<JoinHandle<()>>>,
@@ -1326,19 +1347,21 @@ impl CoreNodeInner {
         Ok(DetachedTerm::from_owner(&mut temp, root))
     }
 
-    pub(crate) fn check_dest_owner(&self, dst: &CoreDest) -> Result<(), NodeDestError> {
-        match dst {
-            CoreDest::Handle(handle) if !core::ptr::eq(self, Arc::as_ptr(&handle.node.inner)) => {
+    pub(crate) fn check_dest_owner(&self, dst: &ProcessDest) -> Result<(), NodeDestError> {
+        match &dst.0 {
+            ProcessDestRepr::Handle(handle)
+                if !core::ptr::eq(self, Arc::as_ptr(&handle.node.inner)) =>
+            {
                 Err(NodeDestError::ForeignProcessHandle { pid: handle.pid() })
             }
-            CoreDest::VmPid { vm_id, pid, .. } if *vm_id != self.vm_id => {
+            ProcessDestRepr::VmPid { vm_id, pid, .. } if *vm_id != self.vm_id => {
                 Err(NodeDestError::ForeignProcessHandle { pid: pid.clone() })
             }
             _ => Ok(()),
         }
     }
 
-    pub(crate) fn resolve_dest(&self, dest: &CoreDest) -> Option<RawWord> {
+    pub(crate) fn resolve_dest(&self, dest: &ProcessDest) -> Option<RawWord> {
         resolve_local_dest(
             &self.dir,
             &self.atoms,
@@ -1350,16 +1373,16 @@ impl CoreNodeInner {
     }
 
     /// Where a send to `dst` goes: a pid of another node needs distribution.
-    pub(crate) fn send_route(&self, dst: &CoreDest) -> Result<SendRoute, SendError> {
+    pub(crate) fn send_route(&self, dst: &ProcessDest) -> Result<SendRoute, SendError> {
         self.check_dest_owner(dst).map_err(SendError::Destination)?;
-        if let CoreDest::Pid(pid) = dst
+        if let ProcessDestRepr::Pid(pid) = &dst.0
             && pid.node() != &self.node_atom
         {
             return self.remote_route(RemoteDest::Pid(pid.clone()));
         }
         Ok(match self.send_target(dst)? {
-            Some(pid) => SendRoute::Local(match dst {
-                CoreDest::Named(name) => lookup_atom_existing(&self.atoms, name)
+            Some(pid) => SendRoute::Local(match &dst.0 {
+                ProcessDestRepr::Named(name) => lookup_atom_existing(&self.atoms, name)
                     .map_or(SentTo::Process(pid), |name| SentTo::Name { name, pid }),
                 _ => SentTo::Process(pid),
             }),
@@ -1430,7 +1453,7 @@ impl CoreNodeInner {
                 SentTo::Process(to.raw_client),
             ))),
             _ => self
-                .send_route(&CoreDest::Pid(to.client_pid.clone()))
+                .send_route(&ProcessDest::pid(to.client_pid.clone()))
                 .ok()
                 .map(ReplyRoute::Process),
         }
@@ -1476,10 +1499,10 @@ impl CoreNodeInner {
 
     /// The process a send to `dst` reaches: `None` for a dead pid, whose
     /// message OTP drops, and [`SendError::NotRegistered`] for an unregistered name.
-    pub(crate) fn send_target(&self, dst: &CoreDest) -> Result<Option<RawWord>, SendError> {
-        match (self.resolve_dest(dst), dst) {
+    pub(crate) fn send_target(&self, dst: &ProcessDest) -> Result<Option<RawWord>, SendError> {
+        match (self.resolve_dest(dst), &dst.0) {
             (Some(target), _) => Ok(Some(target)),
-            (None, CoreDest::Named(name)) => Err(SendError::NotRegistered {
+            (None, ProcessDestRepr::Named(name)) => Err(SendError::NotRegistered {
                 name: Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")),
             }),
             (None, _) => Ok(None),
@@ -2641,7 +2664,7 @@ impl CoreAsyncCtx {
     /// Sends a typed `BeamEncode` message to `target`.
     pub fn send<M: NifBeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: &M,
     ) -> Result<(), SendError> {
         let route = self.inner.send_route(&target.into())?;
@@ -2748,7 +2771,7 @@ impl CoreAsyncCtx {
     /// Performs a Drop-safe OTP `$gen_call` (`monitor` + one-shot `alias` + `LocalTimerWheel`).
     pub fn call<'a, Req, Resp>(
         &'a self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         req: &Req,
         timeout: Duration,
     ) -> CoreCallFuture<'a, Resp>
@@ -2765,7 +2788,7 @@ impl CoreAsyncCtx {
     /// scheduler timer, for a body its host thread polls until then.
     fn call_until<'a, Req, Resp>(
         &'a self,
-        target: CoreDest,
+        target: ProcessDest,
         req: &Req,
         deadline: Instant,
     ) -> CoreCallFuture<'a, Resp>
@@ -2778,7 +2801,7 @@ impl CoreAsyncCtx {
 
     fn start_call<'a, Req, Resp>(
         &'a self,
-        dst: CoreDest,
+        dst: ProcessDest,
         req: &Req,
         timeout: impl FnOnce() -> CallTimeout<'a>,
     ) -> CoreCallFuture<'a, Resp>
@@ -3061,7 +3084,7 @@ impl CoreThreadCtx<'_> {
     /// Sends a `BeamEncode` message to `target`.
     pub fn send<M: NifBeamEncode>(
         &mut self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: &M,
     ) -> Result<(), SendError> {
         let route = self.inner.send_route(&target.into())?;
@@ -3143,7 +3166,7 @@ impl CoreThreadCtx<'_> {
     /// unrelated messages that arrive while waiting.
     pub fn call<Req, Resp>(
         &mut self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         req: &Req,
         timeout: Duration,
     ) -> Result<Resp, CallError>
@@ -3705,7 +3728,7 @@ enum StackfulWaitState {
 }
 
 #[cfg(feature = "fiber")]
-pub(crate) type FiberInitCallback = Box<dyn FnOnce(Result<(), FiberExit>) + Send>;
+pub(crate) type FiberInitCallback = Box<dyn FnOnce(Result<(), ProcessExit>) + Send>;
 
 #[cfg(feature = "fiber")]
 struct StackfulFiberDriver {
@@ -3733,7 +3756,7 @@ impl Drop for StackfulFiberDriver {
             self.inner.discard_eval_runner(runner_pid);
         }
         if let Some(cb) = self.on_init.take() {
-            cb(Err(FiberExit::stop("killed")));
+            cb(Err(ProcessExit::stop("killed")));
         }
     }
 }
@@ -3806,7 +3829,7 @@ impl StackfulFiberDriver {
             }
             return Ok(self.inner.dir.is_alive(*raw_pid).then_some(*raw_pid));
         }
-        Ok(self.inner.resolve_dest(&CoreDest::from(dest.clone())))
+        Ok(self.inner.resolve_dest(&ProcessDest::from(dest.clone())))
     }
 
     /// A fiber's send: a dead pid or unregistered name is `NoProc`, a pid on
@@ -3858,7 +3881,7 @@ impl StackfulFiberDriver {
         dest: FiberDest,
         encode: impl FnOnce() -> Result<DetachedTerm, SendError>,
     ) -> Result<(), FiberSendError> {
-        let route = match self.inner.send_route(&CoreDest::from(dest)) {
+        let route = match self.inner.send_route(&ProcessDest::from(dest)) {
             Ok(SendRoute::Dropped) => return Err(FiberSendError::NoProc),
             Ok(route) => route,
             Err(SendError::Destination(NodeDestError::ForeignProcessHandle { pid })) => {
@@ -3943,14 +3966,14 @@ impl StackfulFiberDriver {
             }
             FiberTerminal::Stopped(reason) => {
                 if let Some(cb) = self.on_init.take() {
-                    cb(Err(FiberExit::stop(reason.clone())));
+                    cb(Err(ProcessExit::stop(reason.clone())));
                 }
                 let atom_id = self.inner.atoms.intern(&reason);
                 self.emit_raise_exit_step(heap, RawWord::atom(atom_id))
             }
             FiberTerminal::Panicked(msg) => {
                 if let Some(cb) = self.on_init.take() {
-                    cb(Err(FiberExit::stop("rust_panic")));
+                    cb(Err(ProcessExit::stop("rust_panic")));
                 }
                 let tag = RawWord::atom(self.inner.atoms.intern("rust_panic"));
                 let msg_bytes = msg.into_bytes();
@@ -5153,7 +5176,7 @@ impl CoreProcessSpec {
     #[cfg(feature = "fiber")]
     pub fn stackful_fiber<F>(stack_bytes: usize, body: F) -> Self
     where
-        F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
+        F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
     {
         Self::stackful_fiber_with_init(stack_bytes, None, body)
     }
@@ -5165,7 +5188,7 @@ impl CoreProcessSpec {
         body: F,
     ) -> Self
     where
-        F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), FiberExit> + Send + 'static,
+        F: FnOnce(&mut dreamvm_fiber::Fiber<'_>) -> Result<(), ProcessExit> + Send + 'static,
     {
         Self {
             registered_name: None,
@@ -5400,7 +5423,7 @@ impl CoreNode {
     /// Sends a typed `BeamEncode` message to `target`.
     pub fn send<M: NifBeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: &M,
     ) -> Result<(), SendError> {
         let route = self.inner.send_route(&target.into())?;
@@ -5427,7 +5450,7 @@ impl CoreNode {
     /// Sends an OTP `$gen_cast` (`{'$gen_cast', Msg}`) to `target`.
     pub fn cast<M: NifBeamEncode>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         msg: &M,
     ) -> Result<(), SendError> {
         let route = self.inner.send_route(&target.into())?;
@@ -5527,14 +5550,14 @@ impl CoreNode {
     /// Returns the shared live slice-budget handle for this VM.
     #[inline]
     #[must_use]
-    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+    pub fn slice_budget_handle(&self) -> SliceBudgetHandle {
         self.inner.slice_budget.clone()
     }
 
     /// Returns the active preemption slice policy for this VM.
     #[inline]
     #[must_use]
-    pub fn slice_policy(&self) -> CoreSlicePolicy {
+    pub fn slice_policy(&self) -> SlicePolicy {
         self.inner.slice_budget.policy()
     }
 
@@ -5543,20 +5566,20 @@ impl CoreNode {
     #[must_use]
     pub fn slice_reductions(&self) -> Option<NonZeroU32> {
         match self.slice_policy() {
-            CoreSlicePolicy::Preemptive(n) => Some(n),
-            CoreSlicePolicy::Cooperative => None,
+            SlicePolicy::Preemptive(n) => Some(n),
+            SlicePolicy::Cooperative => None,
         }
     }
 
     /// Dynamically updates the preemptive slice reduction budget for subsequent scheduler turns.
-    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), CoreSlicePolicyError> {
-        self.set_slice_policy(CoreSlicePolicy::Preemptive(reds))
+    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), SlicePolicyError> {
+        self.set_slice_policy(SlicePolicy::Preemptive(reds))
     }
 
     /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
-    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+    pub fn set_slice_policy(&self, policy: SlicePolicy) -> Result<(), SlicePolicyError> {
         if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(CoreSlicePolicyError::VmStopped);
+            return Err(SlicePolicyError::VmStopped);
         }
         self.inner.slice_budget.store_policy(policy);
         #[cfg(feature = "beam-core")]
@@ -6658,7 +6681,7 @@ impl CoreNode {
     /// or `timeout`, which its own clock measures.
     pub fn call_blocking<Req, Resp>(
         &self,
-        target: impl Into<CoreDest>,
+        target: impl Into<ProcessDest>,
         req: &Req,
         timeout: Duration,
     ) -> Result<Resp, CallError>
@@ -6725,7 +6748,7 @@ impl CoreNode {
     /// instant cancellation cleanup if the caller's future is dropped.
     pub(crate) async fn call_raw_async_until(
         &self,
-        dst: CoreDest,
+        dst: ProcessDest,
         req_payload: DetachedTerm,
         deadline: Instant,
     ) -> Result<DetachedTerm, CallError> {
@@ -7257,7 +7280,7 @@ pub struct CoreVmConfig {
     code_path: Option<CodePath>,
     #[cfg(feature = "beam-core")]
     unicode_printable_range: bool,
-    slice_policy: CoreSlicePolicy,
+    slice_policy: SlicePolicy,
 }
 
 impl Default for CoreVmConfig {
@@ -7294,7 +7317,7 @@ impl CoreVmConfig {
             code_path: None,
             #[cfg(feature = "beam-core")]
             unicode_printable_range: false,
-            slice_policy: CoreSlicePolicy::default(),
+            slice_policy: SlicePolicy::default(),
         }
     }
 
@@ -7453,20 +7476,20 @@ impl CoreVmConfig {
     /// Sets the preemptive reduction slice budget per scheduler turn (`default: 4000`).
     #[must_use]
     pub const fn slice_reductions(mut self, reds: NonZeroU32) -> Self {
-        self.slice_policy = CoreSlicePolicy::Preemptive(reds);
+        self.slice_policy = SlicePolicy::Preemptive(reds);
         self
     }
 
     /// Enables cooperative scheduling (`u32::MAX` turn budget without reduction preemption).
     #[must_use]
     pub const fn cooperative_scheduling(mut self) -> Self {
-        self.slice_policy = CoreSlicePolicy::Cooperative;
+        self.slice_policy = SlicePolicy::Cooperative;
         self
     }
 
-    /// Configures the scheduler preemption [`CoreSlicePolicy`].
+    /// Configures the scheduler preemption [`SlicePolicy`].
     #[must_use]
-    pub const fn slice_policy(mut self, policy: CoreSlicePolicy) -> Self {
+    pub const fn slice_policy(mut self, policy: SlicePolicy) -> Self {
         self.slice_policy = policy;
         self
     }
@@ -7556,9 +7579,9 @@ impl CoreVmBuilder {
         self
     }
 
-    /// Configures the scheduler preemption [`CoreSlicePolicy`].
+    /// Configures the scheduler preemption [`SlicePolicy`].
     #[must_use]
-    pub fn slice_policy(mut self, policy: CoreSlicePolicy) -> Self {
+    pub fn slice_policy(mut self, policy: SlicePolicy) -> Self {
         self.config = self.config.slice_policy(policy);
         self
     }
@@ -7682,7 +7705,7 @@ fn install_tty_select_sink(dir: &Arc<PidSlotDirectory>, atoms: &Arc<AtomTable>) 
 #[cfg(feature = "beam-core")]
 pub(crate) struct HostBeamSubsystems {
     #[cfg(feature = "ets")]
-    ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
     #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     #[cfg(feature = "net")]
@@ -8269,7 +8292,7 @@ pub struct AttachedVm {
     pub code_server_view: Option<dreamvm_core_exec::CodeServerView>,
 }
 
-/// Persistent owner of a Next-Gen DREAM virtual machine (`MultiSchedulerPool`
+/// Persistent owner of a DREAM virtual machine (`MultiSchedulerPool`
 /// when `beam-core` is enabled, or pure-Rust `NativeActorPool` in `actors` mode).
 pub struct CoreVm {
     node: CoreNode,
@@ -8447,14 +8470,12 @@ impl CoreVm {
             #[cfg_attr(not(any(feature = "ets", feature = "net")), allow(unused_variables))]
             let shared_lits = cs.global_literals();
             #[cfg(feature = "ets")]
-            let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
+            let ets_registry = Arc::new(dreamvm_ets::registry::CoreEtsRegistry::with_atoms(
                 Arc::clone(&atoms),
             ));
             #[cfg(feature = "ets")]
-            let ets_guard = dreamvm_ets::core_rehost::bind_core_ets_registry(
-                &cs.ets,
-                Arc::clone(&ets_registry),
-            );
+            let ets_guard =
+                dreamvm_ets::registry::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
             #[cfg(not(feature = "ets"))]
             let ets_guard = ();
             let cs_arc = Arc::new(cs);
@@ -8490,7 +8511,7 @@ impl CoreVm {
                 let lits_transfer = shared_lits.clone();
                 let dir_self = Arc::clone(&dir);
                 let lits_self = shared_lits.clone();
-                ets_registry.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
+                ets_registry.set_host_hooks(dreamvm_ets::registry::CoreEtsHostHooks {
                     is_alive: Some(Arc::new(move |pid| dir_alive.is_alive(pid))),
                     on_transfer: Some(Arc::new(move |transfer| {
                         let mut owner = RegionOwner::with_literals(256, 64, lits_transfer.clone());
@@ -8901,7 +8922,7 @@ impl CoreVm {
             shutdown_state: Mutex::new(ShutdownPhase::Running),
             shutdown_cvar: Condvar::new(),
             backend,
-            slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
+            slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
@@ -9013,7 +9034,7 @@ impl CoreVm {
             shutdown_state: Mutex::new(ShutdownPhase::Running),
             shutdown_cvar: Condvar::new(),
             backend: CorePoolBackend::Native(Mutex::new(Some(pool))),
-            slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
+            slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
@@ -9091,7 +9112,7 @@ impl CoreVm {
             shutdown_state: Mutex::new(ShutdownPhase::Running),
             shutdown_cvar: Condvar::new(),
             backend: CorePoolBackend::Beam(Mutex::new(None)),
-            slice_budget: CoreSliceBudgetHandle::new(config.slice_policy),
+            slice_budget: SliceBudgetHandle::new(config.slice_policy),
             initial_beam_slice_budget: config.slice_policy.turn_budget_or_max(),
             thread_joins: Mutex::new(Vec::new()),
             cohort_accounts: Mutex::new(HashMap::new()),
@@ -9114,14 +9135,14 @@ impl CoreVm {
     /// Returns the shared live slice-budget handle for this VM.
     #[inline]
     #[must_use]
-    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+    pub fn slice_budget_handle(&self) -> SliceBudgetHandle {
         self.node.slice_budget_handle()
     }
 
     /// Returns the active preemption slice policy for this VM.
     #[inline]
     #[must_use]
-    pub fn slice_policy(&self) -> CoreSlicePolicy {
+    pub fn slice_policy(&self) -> SlicePolicy {
         self.node.slice_policy()
     }
 
@@ -9133,12 +9154,12 @@ impl CoreVm {
     }
 
     /// Dynamically updates the preemptive slice reduction budget for subsequent scheduler turns.
-    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), CoreSlicePolicyError> {
+    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), SlicePolicyError> {
         self.node.set_slice_reductions(reds)
     }
 
     /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
-    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+    pub fn set_slice_policy(&self, policy: SlicePolicy) -> Result<(), SlicePolicyError> {
         self.node.set_slice_policy(policy)
     }
 
@@ -9442,6 +9463,18 @@ pub struct CoreSimVm {
     pub cluster: SimCluster,
 }
 
+/// Why [`CoreSimVm::load_beam_bytes`] rejected a `.beam` module.
+#[cfg(feature = "beam-core")]
+#[derive(Debug, thiserror::Error)]
+pub enum SimBeamLoadError {
+    /// Bytecode container or chunk validation failed.
+    #[error("{0:?}")]
+    Beam(dreamvm_core_code::beam_loader::BeamLoadError),
+    /// Code registration or `-on_load` execution failed.
+    #[error("{0:?}")]
+    OnLoad(dreamvm_core_exec::cluster::CodeOnLoadFailure),
+}
+
 #[cfg(feature = "beam-core")]
 impl CoreSimVm {
     /// Creates a deterministic `CoreSimVm` with `num_schedulers` shards and `seed`.
@@ -9453,16 +9486,12 @@ impl CoreSimVm {
     }
 
     /// Parses and loads `.beam` bytes (including `-on_load` hooks) into `SimCluster`.
-    pub fn load_beam_bytes(&mut self, bytes: &[u8]) -> Result<Arc<CodeModule>, BeamLoadError> {
-        let code_mod = load_beam_module(bytes, &self.cluster.atoms)?;
-        let _ = self.cluster.load_beam_module(code_mod, 4_000, 10_000);
-        let mod_atom = load_beam_module(bytes, &self.cluster.atoms)?.name_atom;
-        Ok(Arc::clone(
-            self.cluster
-                .code_server
-                .get_active(mod_atom)
-                .expect("module active after load_beam_bytes"),
-        ))
+    pub fn load_beam_bytes(&mut self, bytes: &[u8]) -> Result<Arc<CodeModule>, SimBeamLoadError> {
+        let code_mod =
+            load_beam_module(bytes, &self.cluster.atoms).map_err(SimBeamLoadError::Beam)?;
+        self.cluster
+            .load_beam_module(code_mod, 4_000, 10_000)
+            .map_err(SimBeamLoadError::OnLoad)
     }
 
     /// Runs deterministic cluster turns until quiescent or `max_turns` is reached.
@@ -10358,7 +10387,7 @@ mod custody_unit_tests {
         let req = node.inner.encode_detached(&1_i64).unwrap();
         {
             let mut fut = Box::pin(node.call_raw_async_until(
-                CoreDest::RawPid(child.raw_pid()),
+                ProcessDest::raw_pid(child.raw_pid()),
                 req,
                 Instant::now() + Duration::from_secs(60),
             ));
@@ -11052,8 +11081,11 @@ mod custody_unit_tests {
         let _caller = node
             .spawn_process(CoreProcessSpec::thread(move |ctx| {
                 for _ in 0..512 {
-                    let res =
-                        ctx.call::<i64, i64>(CoreDest::RawPid(target_raw), &1_i64, Duration::ZERO);
+                    let res = ctx.call::<i64, i64>(
+                        ProcessDest::raw_pid(target_raw),
+                        &1_i64,
+                        Duration::ZERO,
+                    );
                     assert!(matches!(res, Err(CallError::Timeout)), "{res:?}");
                 }
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -11090,8 +11122,11 @@ mod custody_unit_tests {
         let _caller = node
             .spawn_process(CoreProcessSpec::thread(move |ctx| {
                 for _ in 0..512 {
-                    let res =
-                        ctx.call::<i64, i64>(CoreDest::RawPid(target_raw), &1_i64, Duration::ZERO);
+                    let res = ctx.call::<i64, i64>(
+                        ProcessDest::raw_pid(target_raw),
+                        &1_i64,
+                        Duration::ZERO,
+                    );
                     assert!(matches!(res, Err(CallError::Timeout)), "{res:?}");
                 }
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -11164,7 +11199,11 @@ mod custody_unit_tests {
             .core()
             .spawn_process(CoreProcessSpec::thread(move |ctx| {
                 let reply: i64 = ctx
-                    .call(CoreDest::RawPid(target_raw), &1_i64, Duration::from_secs(2))
+                    .call(
+                        ProcessDest::raw_pid(target_raw),
+                        &1_i64,
+                        Duration::from_secs(2),
+                    )
                     .expect("call succeeds");
                 assert_eq!(reply, 100);
                 // Immediately run same-PID BEAM apply that reads the process mailbox.

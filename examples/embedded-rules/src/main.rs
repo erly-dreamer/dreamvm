@@ -72,8 +72,8 @@ struct ProcessReport {
     result: Quote,
 }
 
-fn process_failure(error: impl std::fmt::Display) -> FiberExit {
-    FiberExit::shutdown(error.to_string())
+fn process_failure(error: impl std::fmt::Display) -> ProcessExit {
+    ProcessExit::shutdown(error.to_string())
 }
 
 fn check_caught(error: EvalError) -> Result<(), io::Error> {

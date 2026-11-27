@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Multi-tenant sandboxed [`CoreVm`] isolates, memory quotas, reduction fuel preemption,
+//! Multi-tenant sandboxed [`VmIsolate`] isolates, memory quotas, reduction fuel preemption,
 //! default-deny [`VirtualIoRealm`], Ed25519-signed code admission, append-only CBOR
 //! [`AuditSink`], explicit [`IsolateBridge`] channels, [`IsolateSchedulerPool`], and
 //! partitioned redacted isolate crashdumps.
@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::core_vm::{
-    CoreExecOutcome, CoreSlicePolicy, CoreSlicePolicyError, CoreVm, CoreVmConfig, CoreVmError,
+    ExecOutcome, IsolateBootError, SlicePolicy, SlicePolicyError, VmIsolate, VmIsolateConfig,
 };
 use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
 
@@ -209,7 +209,7 @@ pub const ED25519_BEAM_TRAILER_MAGIC: &[u8; 8] = b"DRMSIG01";
 )]
 pub struct IsolateId(pub u64);
 
-/// Execution trust profile for a [`CoreVm`] instance.
+/// Execution trust profile for a [`VmIsolate`] instance.
 #[derive(Clone, Debug, Default)]
 pub enum VmProfile {
     /// Standard unrestricted host node (`dreamvm run`, `erl`, `elixir`, `daemon`).
@@ -258,18 +258,18 @@ pub enum IsolateExitReason {
     },
 }
 
-/// Structured result of stepping a sandboxed [`CoreVm`] under a finite reduction fuel budget.
+/// Structured result of stepping a sandboxed [`VmIsolate`] under a finite reduction fuel budget.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IsolateOutcome {
     /// The watched entry call completed before exhausting `max_reds`.
-    Completed(CoreExecOutcome),
+    Completed(ExecOutcome),
     /// All runnable processes inside the isolate reached quiescence (`WaitingRecv` / `WaitingTimer` / exited).
     Idle {
         /// Reductions consumed during this tranche.
         consumed_reds: u64,
     },
-    /// Preempted cleanly at a turn boundary after exhausting `max_reds`; call [`CoreVm::resume_with_fuel`]
-    /// or [`CoreVm::run_with_fuel`] to grant another fuel tranche.
+    /// Preempted cleanly at a turn boundary after exhausting `max_reds`; call [`VmIsolate::resume_with_fuel`]
+    /// or [`VmIsolate::run_with_fuel`] to grant another fuel tranche.
     FuelExhausted {
         /// Reductions consumed before preemption.
         consumed_reds: u64,
@@ -958,7 +958,7 @@ pub enum CodeLoadPolicy {
     },
 }
 
-/// Complete capability-based I/O, clock, and code-loading realm for a sandboxed [`CoreVm`] isolate.
+/// Complete capability-based I/O, clock, and code-loading realm for a sandboxed [`VmIsolate`] isolate.
 #[derive(Clone, Debug, Default)]
 pub struct VirtualIoRealm {
     /// Filesystem capability policy (`DenyAll` default).
@@ -982,7 +982,7 @@ impl VirtualIoRealm {
     }
 }
 
-/// Full configuration for [`CoreVm::new_sandboxed_isolate`] and [`CoreVm::isolate_from_snapshot`].
+/// Full configuration for [`VmIsolate::new_sandboxed_isolate`] and [`VmIsolate::isolate_from_snapshot`].
 #[derive(Clone)]
 pub struct IsolateConfig {
     /// Unique tenant/isolate ID.
@@ -995,8 +995,8 @@ pub struct IsolateConfig {
     pub fuel: IsolateFuelBudget,
     /// Per-turn scheduler slice preemption policy (`Preemptive(4000)` by default).
     ///
-    /// [`CoreSlicePolicy::Cooperative`] is rejected when combined with a finite-fuel isolate.
-    pub slice_policy: CoreSlicePolicy,
+    /// [`SlicePolicy::Cooperative`] is rejected when combined with a finite-fuel isolate.
+    pub slice_policy: SlicePolicy,
     /// Default-deny capability realm.
     pub io_realm: VirtualIoRealm,
     /// Optional structured CBOR / host [`AuditSink`].
@@ -1034,9 +1034,9 @@ impl IsolateConfig {
         self
     }
 
-    /// Sets the per-turn [`CoreSlicePolicy`].
+    /// Sets the per-turn [`SlicePolicy`].
     #[must_use]
-    pub const fn with_slice_policy(mut self, slice_policy: CoreSlicePolicy) -> Self {
+    pub const fn with_slice_policy(mut self, slice_policy: SlicePolicy) -> Self {
         self.slice_policy = slice_policy;
         self
     }
@@ -1063,7 +1063,7 @@ impl Default for IsolateConfig {
             max_delta_atoms: 4_096,
             memory_quota: IsolateMemoryQuota::default(),
             fuel: IsolateFuelBudget::default(),
-            slice_policy: CoreSlicePolicy::default(),
+            slice_policy: SlicePolicy::default(),
             io_realm: VirtualIoRealm::default(),
             audit_sink: None,
         }
@@ -1119,7 +1119,7 @@ impl ActiveIsolateState {
         })
     }
 
-    pub(crate) fn apply_realm_policies(self: &Arc<Self>, vm: &mut CoreVm) {
+    pub(crate) fn apply_realm_policies(self: &Arc<Self>, vm: &mut VmIsolate) {
         // Registries and code views can outlive the isolate that installed them.
         let this = Arc::downgrade(self);
 
@@ -1378,7 +1378,7 @@ mod tests {
         let sink = CborVecAuditSink::new();
         let weak_sink = Arc::downgrade(&sink);
         let config = IsolateConfig::default().with_audit_sink(sink.clone());
-        let vm = CoreVm::new_sandboxed_isolate(config).unwrap();
+        let vm = VmIsolate::new_sandboxed_isolate(config).unwrap();
         let state = vm.isolate_state().unwrap();
         let weak_state = Arc::downgrade(state);
         let quota = Arc::clone(&state.quota_account);
@@ -1395,29 +1395,21 @@ mod tests {
 }
 
 // ============================================================================
-// `CoreVm` Sandboxed Isolate Constructors, Fuel Stepper, & Redacted Crashdumps
+// `VmIsolate` Sandboxed Isolate Constructors, Fuel Stepper, & Redacted Crashdumps
 // ============================================================================
 
-impl CoreVm {
-    /// Creates a fresh sandboxed [`CoreVm`] isolate from `config` (sealing bootstrap atoms into
+impl VmIsolate {
+    /// Creates a fresh sandboxed [`crate::VmIsolate`] from `config` (sealing bootstrap atoms into
     /// a `FrozenAtomBase` and enforcing `SplitAtomTable`, `IsolateMemoryQuota`, and `VirtualIoRealm`).
     ///
     /// # Errors
-    /// Returns [`CoreVmError`] if boot support module loading fails.
-    pub fn new_sandboxed_isolate(config: IsolateConfig) -> Result<Self, CoreVmError> {
+    /// Returns [`crate::IsolateBootError`] if slice policy validation or boot support module loading fails.
+    pub fn new_sandboxed_isolate(config: IsolateConfig) -> Result<Self, IsolateBootError> {
         if config.slice_policy.is_cooperative() {
-            return Err(CoreVmError::SlicePolicy(
-                CoreSlicePolicyError::CooperativeUnsupportedInIsolate,
+            return Err(IsolateBootError::SlicePolicy(
+                SlicePolicyError::CooperativeUnsupportedInIsolate,
             ));
         }
-        let _ = crate::core_vm::retain_core_bif_registrations();
-        let boot_atoms = AtomTable::with_limit(AtomLimit::DEFAULT);
-        let frozen_base = boot_atoms
-            .seal_to_frozen_base()
-            .map_err(|e| CoreVmError::BeamLoad {
-                label: "frozen_atoms".to_owned(),
-                detail: e.to_string(),
-            })?;
         let seed = match config.io_realm.clock_entropy {
             ClockEntropyProvider::DeterministicSim { entropy_seed, .. } => entropy_seed,
             _ => fresh_os_csprng_u64(),
@@ -1426,29 +1418,67 @@ impl CoreVm {
             config.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
         )
         .unwrap_or(dreamvm_core_actor::ProcessLimit::DEFAULT);
-        let vm_cfg = CoreVmConfig {
+        let vm_cfg = VmIsolateConfig {
             schedulers: 1,
             multi_threaded: false,
             max_turns: 2_000_000,
             unicode_stdio: true,
             seed,
-            process_limit: proc_limit,
-            atom_limit: AtomLimit::DEFAULT,
+            process_limit: proc_limit.into(),
+            atom_limit: crate::sdk::AtomLimit::DEFAULT,
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 core::iter::empty::<(&str, &str)>(),
             )),
             slice_policy: config.slice_policy,
         };
+        Self::build_sandboxed_isolate_with(vm_cfg, config, None, true, &[])
+    }
+
+    pub(crate) fn build_sandboxed_isolate_with(
+        vm_cfg: VmIsolateConfig,
+        mut config: IsolateConfig,
+        explicit_atom_limit: Option<AtomLimit>,
+        preload_boot_support: bool,
+        host_beam_modules: &[(Vec<u8>, String)],
+    ) -> Result<Self, IsolateBootError> {
+        if vm_cfg.slice_policy.is_cooperative() || config.slice_policy.is_cooperative() {
+            return Err(IsolateBootError::SlicePolicy(
+                SlicePolicyError::CooperativeUnsupportedInIsolate,
+            ));
+        }
+        let _ = crate::core_vm::retain_core_bif_registrations();
+        let frozen_base = Self::preintern_support_and_host_beams(
+            Self::cached_vm_boot_frozen_atoms()?,
+            vm_cfg.atom_limit.0,
+            preload_boot_support,
+            host_beam_modules,
+        )?;
+        if let Some(limit) = explicit_atom_limit {
+            let cap = limit.capacity() as usize;
+            if frozen_base.len() > cap {
+                return Err(IsolateBootError::InvalidConfig(format!(
+                    "boot frozen atoms ({}) exceed atom_limit ({cap})",
+                    frozen_base.len()
+                )));
+            }
+            config.max_delta_atoms = config.max_delta_atoms.min(cap - frozen_base.len());
+        }
         let (atoms, st) = build_isolate_atoms_and_state(frozen_base, config);
         let mut vm =
             st.enter_scope(|| Self::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st))));
-        st.enter_scope(|| vm.preload_boot_support_modules())?;
-        // Re-apply realm policies so preloaded support modules are recorded as non-shadowable boot modules!
+        if preload_boot_support {
+            st.enter_scope(|| vm.preload_boot_support_modules())?;
+        }
+        for (bytes, label) in host_beam_modules {
+            st.enter_scope(|| vm.load_bytes(bytes, label))?;
+        }
+        // Apply realm policies AFTER preloaded support and builder-supplied host `.beam` modules
+        // are registered so all host modules are non-shadowable in `boot_atoms`.
         st.apply_realm_policies(&mut vm);
         Ok(vm)
     }
 
-    /// Instantiates a lightweight sandboxed [`CoreVm`] isolate sharing `image`'s `.rodata`
+    /// Instantiates a lightweight sandboxed [`crate::VmIsolate`] sharing `image`'s `.rodata`
     /// `FrozenAtomBase`, `BytecodeStream`, `LiteralPool`, and `OldSpace` slices zero-copy,
     /// while giving this isolate private mutable `ExportIC`/`MapKeyIC`/`BifIC` side-tables,
     /// a private `SplitAtomTable` delta, `IsolateMemoryQuota`, and default-deny `VirtualIoRealm`.
@@ -1461,7 +1491,7 @@ impl CoreVm {
     ) -> Result<Self, SnapshotDecodeError> {
         if config.slice_policy.is_cooperative() {
             return Err(SnapshotDecodeError::RehydrateFailed(
-                CoreSlicePolicyError::CooperativeUnsupportedInIsolate.to_string(),
+                SlicePolicyError::CooperativeUnsupportedInIsolate.to_string(),
             ));
         }
         let seed = match config.io_realm.clock_entropy {
@@ -1472,14 +1502,14 @@ impl CoreVm {
             config.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
         )
         .unwrap_or(dreamvm_core_actor::ProcessLimit::DEFAULT);
-        let vm_cfg = CoreVmConfig {
+        let vm_cfg = VmIsolateConfig {
             schedulers: 1,
             multi_threaded: false,
             max_turns: 2_000_000,
             unicode_stdio: image.unicode_stdio,
             seed,
-            process_limit: proc_limit,
-            atom_limit: AtomLimit::DEFAULT,
+            process_limit: proc_limit.into(),
+            atom_limit: crate::sdk::AtomLimit::DEFAULT,
             environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 core::iter::empty::<(&str, &str)>(),
             )),
@@ -1507,14 +1537,14 @@ impl CoreVm {
     /// additional reduction tranches until [`IsolateOutcome::Completed`] or [`IsolateOutcome::Terminated`].
     ///
     /// # Errors
-    /// Returns [`CoreVmError`] if cluster execution fails.
+    /// Returns [`IsolateBootError`] if cluster execution fails.
     pub fn call_with_fuel(
         &mut self,
         module: &str,
         function: &str,
         args: &[EtfTerm],
         max_reds: u64,
-    ) -> Result<IsolateOutcome, CoreVmError> {
+    ) -> Result<IsolateOutcome, IsolateBootError> {
         let pid = if let Some(st) = self.isolate_state().cloned() {
             let p = st.enter_scope(|| self.spawn_background_beam_mfa(module, function, args));
             *st.pending_call_pid
@@ -1535,8 +1565,8 @@ impl CoreVm {
     /// background processes) for up to `max_reds` additional reductions.
     ///
     /// # Errors
-    /// Returns [`CoreVmError`] if cluster execution fails.
-    pub fn resume_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, CoreVmError> {
+    /// Returns [`IsolateBootError`] if cluster execution fails.
+    pub fn resume_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, IsolateBootError> {
         let target_pid = self.isolate_state().and_then(|st| {
             *st.pending_call_pid
                 .lock()
@@ -1551,8 +1581,8 @@ impl CoreVm {
     /// Steps all runnable processes in this VM/isolate for up to `max_reds` reductions.
     ///
     /// # Errors
-    /// Returns [`CoreVmError`] if cluster execution fails.
-    pub fn run_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, CoreVmError> {
+    /// Returns [`IsolateBootError`] if cluster execution fails.
+    pub fn run_with_fuel(&mut self, max_reds: u64) -> Result<IsolateOutcome, IsolateBootError> {
         let target_pid = self.isolate_state().and_then(|st| {
             *st.pending_call_pid
                 .lock()
@@ -1568,7 +1598,7 @@ impl CoreVm {
         &mut self,
         max_reds: u64,
         target_pid: Option<RawWord>,
-    ) -> Result<IsolateOutcome, CoreVmError> {
+    ) -> Result<IsolateOutcome, IsolateBootError> {
         let step = self.drive_cluster_with_fuel(max_reds)?;
         let clear_pending = || {
             if let Some(st) = self.isolate_state() {
@@ -1677,10 +1707,10 @@ impl CoreVm {
                     .resolve(t.name_atom)
                     .unwrap_or_else(|| format!("ets_{}", t.id_num));
                 let table_type = match t.table_type {
-                    dreamvm_ets::core_rehost::TableType::Set => "set",
-                    dreamvm_ets::core_rehost::TableType::OrderedSet => "ordered_set",
-                    dreamvm_ets::core_rehost::TableType::Bag => "bag",
-                    dreamvm_ets::core_rehost::TableType::DuplicateBag => "duplicate_bag",
+                    dreamvm_ets::registry::TableType::Set => "set",
+                    dreamvm_ets::registry::TableType::OrderedSet => "ordered_set",
+                    dreamvm_ets::registry::TableType::Bag => "bag",
+                    dreamvm_ets::registry::TableType::DuplicateBag => "duplicate_bag",
                 }
                 .to_owned();
                 dump.ets_tables.push(EtsTableInfo {
@@ -2061,7 +2091,7 @@ impl IsolateEndpoint {
     /// `dest_vm`'s atom/memory quota rejects materializing the message.
     pub fn deliver_next_to_registered(
         &self,
-        dest_vm: &mut CoreVm,
+        dest_vm: &mut VmIsolate,
         registered_target: &str,
     ) -> Result<bool, IsolateBridgeError> {
         let Some((_sender_iso, bytes)) = self
@@ -2182,13 +2212,13 @@ fn try_etf_to_detached_checked(
 // ============================================================================
 
 struct PoolSlot {
-    vm: CoreVm,
+    vm: VmIsolate,
     remaining_window_reds: u64,
     terminated: Option<IsolateExitReason>,
     last_outcome: Option<IsolateOutcome>,
 }
 
-/// Multi-tenant turn-slicing scheduler multiplexing `N` sandboxed [`CoreVm`] isolates
+/// Multi-tenant turn-slicing scheduler multiplexing `N` sandboxed [`VmIsolate`] isolates
 /// fairly without allowing a runaway loop in one tenant to starve siblings.
 #[derive(Default)]
 pub struct IsolateSchedulerPool {
@@ -2211,8 +2241,8 @@ impl IsolateSchedulerPool {
         Self::default()
     }
 
-    /// Registers a sandboxed [`CoreVm`] in the pool and returns its slot index.
-    pub fn add_isolate(&mut self, vm: CoreVm) -> usize {
+    /// Registers a sandboxed [`VmIsolate`] in the pool and returns its slot index.
+    pub fn add_isolate(&mut self, vm: VmIsolate) -> usize {
         let max_win = vm
             .isolate_state()
             .map_or(200_000, |st| st.config.fuel.max_reds_per_window);
@@ -2228,12 +2258,12 @@ impl IsolateSchedulerPool {
 
     /// Borrows isolate at `slot_idx`.
     #[must_use]
-    pub fn get(&self, slot_idx: usize) -> Option<&CoreVm> {
+    pub fn get(&self, slot_idx: usize) -> Option<&VmIsolate> {
         self.slots.get(slot_idx).map(|s| &s.vm)
     }
 
     /// Mutably borrows isolate at `slot_idx`.
-    pub fn get_mut(&mut self, slot_idx: usize) -> Option<&mut CoreVm> {
+    pub fn get_mut(&mut self, slot_idx: usize) -> Option<&mut VmIsolate> {
         self.slots.get_mut(slot_idx).map(|s| &mut s.vm)
     }
 
@@ -2259,8 +2289,8 @@ impl IsolateSchedulerPool {
     /// returning the number of isolates that executed runnable work during this pass.
     ///
     /// # Errors
-    /// Returns [`CoreVmError`] if any isolate encounters an internal JIT/VM error.
-    pub fn step_round(&mut self) -> Result<usize, CoreVmError> {
+    /// Returns [`IsolateBootError`] if any isolate encounters an internal JIT/VM error.
+    pub fn step_round(&mut self) -> Result<usize, IsolateBootError> {
         let n = self.slots.len();
         if n == 0 {
             return Ok(0);

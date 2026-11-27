@@ -186,7 +186,7 @@ fn resolved_runtime_paths() -> RuntimePaths {
 
     // Facade-only consumers route every runtime path through the facade's
     // `__private` module, including when Cargo renames that dependency.
-    for facade_pkg in ["dreamvm", "dreamvm-native", "rustler"] {
+    for facade_pkg in ["dreamvm", "rustler"] {
         if let Ok(FoundCrate::Name(name)) = crate_name(facade_pkg) {
             let facade = dependency_ident(&name);
             return RuntimePaths {

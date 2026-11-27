@@ -105,11 +105,12 @@
 //!
 //! ## Runtime ownership and shutdown
 //!
-//! [`Vm`](crate::embed::Vm) owns one VM, its scheduler threads, and its
-//! configured runtime resources. [`Node`](crate::process::Node) and
-//! [`ProcessHandle`](crate::process::ProcessHandle) are cloneable, non-owning
-//! routes into that VM: dropping either handle does not stop a process or keep
-//! the VM alive.
+//! [`Vm`](crate::embed::Vm) owns the runtime threads and graceful shutdown;
+//! `vm.node()` returns a cheap, cloneable [`Node`](crate::process::Node) handle
+//! for spawning and calling actors. [`Node`](crate::process::Node) and
+//! [`ProcessHandle`](crate::process::ProcessHandle) are non-owning routes into
+//! that VM: dropping either handle does not stop a process or keep the VM
+//! alive.
 //!
 //! Call [`Vm::stop`](crate::embed::Vm::stop) or
 //! [`Vm::stop_blocking`](crate::embed::Vm::stop_blocking) for a bounded
@@ -130,7 +131,7 @@
 //! # 2. Multi-node distributed pure-Rust actors (TCP Erlang dist + supervision)
 //! dreamvm = { version = "0.1", default-features = false, features = ["actors", "cluster"] }
 //!
-//! # 3. Minimal embedded / sandboxed BEAM interpreter (CoreVm isolates, 0 Tokio)
+//! # 3. Minimal embedded / sandboxed BEAM interpreter (ScriptSandbox and VmIsolate, synchronous on calling thread)
 //! dreamvm = { version = "0.1", default-features = false, features = ["beam-core"] }
 //!
 //! # 4. Full OTP + Elixir + Cranelift JIT + mTLS + Rustler SDK (default)
@@ -142,11 +143,11 @@
 //!
 //! ## Guides
 //!
-//! - [Coming from Rust](https://github.com/dreamvm/dreamvm/blob/main/docs/guides/coming-from-rust.md)
+//! - [Coming from Rust](https://github.com/erly-dreamer/dreamvm/blob/main/docs/guides/coming-from-rust.md)
 //!   introduces services, process homes, ownership, and testing.
-//! - [Embedding DREAM](https://github.com/dreamvm/dreamvm/blob/main/docs/reference/rust-sdk/embedding.md) covers runtime
+//! - [Embedding DREAM](https://github.com/erly-dreamer/dreamvm/blob/main/docs/reference/rust-sdk/embedding.md) covers runtime
 //!   bundles, multiple VMs, and shutdown.
-//! - [SDK surface inventory](https://github.com/dreamvm/dreamvm/blob/main/docs/reference/rust-sdk/surface-inventory.md)
+//! - [SDK surface inventory](https://github.com/erly-dreamer/dreamvm/blob/main/docs/reference/rust-sdk/surface-inventory.md)
 //!   lists the prelude and every named-module export.
 //!
 //! ## Testing
@@ -166,8 +167,6 @@
 compile_error!("enable at least one profile feature such as `actors`, `beam-core`, or `full`");
 
 extern crate self as dreamvm;
-#[doc(hidden)]
-extern crate self as dreamvm_native;
 
 /// Implementation paths used by macros re-exported through this facade.
 ///
@@ -195,7 +194,8 @@ pub mod __private {
 /// Register a typed Rust service that BEAM application code can start.
 ///
 /// `type_name` is an exact atom name matched by
-/// `dreamvm:spawn_native(Type, Arguments, Name)`. The constructor borrows a
+/// `dreamvm_native:spawn_link(Type, Arguments)` and
+/// `dreamvm_native:spawn_link(Type, Arguments, Name)`. The constructor borrows a
 /// decoded initialization value and returns the ordinary [`process::ServiceSpec`].
 /// Choose a unique type name in the executable. Keep this synchronous
 /// constructor short; use `ServiceSpec::typed_async` for asynchronous
@@ -284,13 +284,13 @@ pub mod codec {
     //! an arbitrary detached term across threads or suspension. [`BigInt`]
     //! represents integers outside Rust's primitive ranges.
     //!
-    //! [`Encode`] writes a value directly into a [`TermSink`] and returns the
-    //! root [`RawWord`]. [`Decode`] reads a value from a [`TurnDecoder`]
-    //! borrowed for one decoding turn, so `&str` and `&[u8]` fields can borrow
-    //! binary payloads without copying. Most protocol types should derive
-    //! both traits; a manual implementation uses the same sink and decoder
-    //! vocabulary as the derives. Failures are reported as [`EncodeError`] and
-    //! [`DecodeError`].
+    //! [`Encode`] writes a value directly into a [`raw::TermSink`] and returns
+    //! the root [`raw::RawWord`]. [`Decode`] reads a value from a
+    //! [`raw::TurnDecoder`] borrowed for one decoding turn, so `&str` and
+    //! `&[u8]` fields can borrow binary payloads without copying. Most protocol
+    //! types should derive both traits; a manual implementation uses the sink
+    //! and decoder types in [`raw`]. Failures are reported as [`EncodeError`]
+    //! and [`DecodeError`].
     //!
     //! ```
     //! use dreamvm::codec::{Bytes, Decode, Encode};
@@ -303,16 +303,24 @@ pub mod codec {
     //! }
     //! # let _ = Upload { name: String::new(), body: Bytes::from(vec![1, 2, 3]) };
     //! ```
-    pub use dreamvm_core_word::{BrandWord, RawWord};
     pub use dreamvm_nif::core_codec::{
-        BeamCohortEncode, BeamDecode as Decode, BeamEncode as Encode,
-        CoreDecodeError as DecodeError, CoreEncodeError as EncodeError, DecodeFailure, TermSink,
-        TurnDecoder, encode_to_bif_ctx,
+        BeamDecode as Decode, BeamEncode as Encode, CoreDecodeError as DecodeError,
+        CoreEncodeError as EncodeError, DecodeFailure,
     };
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ExceptionClass, OwnedTerm,
     };
     pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
+
+    pub mod raw {
+        //! Low-level word and sink primitives used by derive expansions and manual codecs.
+        //!
+        //! **Stability: internal.**
+        pub use dreamvm_core_word::{BrandWord, RawWord};
+        pub use dreamvm_nif::core_codec::{
+            BeamCohortEncode, TermSink, TurnDecoder, encode_to_bif_ctx,
+        };
+    }
 }
 
 pub mod messaging {
@@ -351,19 +359,37 @@ pub mod bif {
     //! the dispatch shim. The runtime owns reduction accounting and panic
     //! isolation.
     //!
-    //! Declare the BEAM `arity` explicitly: the Rust callback takes the call
-    //! context and an argument slice rather than one parameter per BEAM
-    //! argument. `name` defaults to the Rust function name, and `cost`
-    //! defaults to one reduction. [`macro@bif_module`] supplies the module
-    //! name for a group of declarations.
+    //! Most functions use `#[bif(module = "...", typed)]`, which infers the
+    //! BEAM arity from the Rust parameters, decodes arguments via
+    //! [`Decode`](crate::codec::Decode), and encodes return values via
+    //! [`Encode`](crate::codec::Encode) (turning `Result<T, E>` into `{ok, T}`
+    //! or `{error, E}`, or raising a BEAM error on `Result<T, BifErr>`):
     //!
-    //! A stateless callback receives a [`BifCtx`] and its [`BifVal`]
-    //! arguments and returns a [`BifRet`]. A callback that needs VM services
-    //! such as ETS or resources takes a [`BifEnv`] (also available under its
-    //! lower-layer name [`CoreBifEnv`]) instead. With [`BifEnvDecode`] in
-    //! scope, `env.decode::<T>(args[0])` decodes an argument into any owned
-    //! [`Decode`](crate::codec::Decode) type and `env.encode(&value)` encodes a
-    //! Rust result onto the calling process's heap.
+    //! ```
+    //! use dreamvm::bif::bif;
+    //! use dreamvm::codec::Encode;
+    //!
+    //! #[derive(Encode)]
+    //! pub enum DiscountError {
+    //!     InvalidPercent,
+    //! }
+    //!
+    //! #[bif(module = "native_example", typed)]
+    //! pub fn apply_discount(cents: u64, percent: u8) -> Result<u64, DiscountError> {
+    //!     if percent > 100 {
+    //!         return Err(DiscountError::InvalidPercent);
+    //!     }
+    //!     Ok(cents - cents.saturating_mul(u64::from(percent)) / 100)
+    //! }
+    //! ```
+    //!
+    //! For low-level term inspection or custom arity dispatch, omit `typed` and
+    //! declare `arity` explicitly: the callback takes a [`BifCtx`] (stateless)
+    //! or [`BifEnv`] (when accessing VM tables such as atoms, ETS, or
+    //! resources) and a [`BifVal`] argument slice, returning a [`BifRet`].
+    //! `name` defaults to the Rust function name, and `cost` defaults to one
+    //! reduction. [`macro@bif_module`] supplies the module name for a group of
+    //! declarations.
     //!
     //! ```
     //! use dreamvm::bif::{BifCtx, BifRet, BifVal, bif};
@@ -374,15 +400,18 @@ pub mod bif {
     //! }
     //! ```
     //!
-    //! Decode a nested argument and encode the result with the codec:
+    //! With [`BifEnvDecode`] in scope, `env.decode::<T>(args[0])` decodes an
+    //! argument into any [`Decode`](crate::codec::Decode) type and
+    //! `env.encode(&value)` encodes a Rust result onto the calling process's
+    //! heap:
     //!
     //! ```
-    //! use dreamvm::bif::{BifEnvDecode, BifErr, BifRet, BifVal, CoreBifEnv, bif};
+    //! use dreamvm::bif::{BifEnv, BifEnvDecode, BifErr, BifRet, BifVal, bif};
     //!
     //! /// `native_example:sum_pair({Label, {A, B}})` answers `A + B`.
     //! #[bif(module = "native_example", arity = 1)]
     //! fn sum_pair<'ctx, 'call, 'vm>(
-    //!     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    //!     env: &mut BifEnv<'ctx, 'call, 'vm>,
     //!     args: &[BifVal<'call>],
     //! ) -> BifRet<'call> {
     //!     let Ok((_label, (a, b))) = env.decode::<(String, (i64, i64))>(args[0]) else {
@@ -400,7 +429,7 @@ pub mod bif {
     //! checked as an exact function set when the VM starts, so a mistyped
     //! module or omitted native function fails before the wrapper is loaded.
     pub use dreamvm_bif_macro::{bif, bif_module};
-    pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv};
+    pub use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal};
     pub use dreamvm_core_code::register_nif_interception;
     pub use dreamvm_nif::core_codec::{BifEnv, BifEnvDecode};
     pub use dreamvm_nif::typed_bif::TypedBifRaiseError;
@@ -440,9 +469,11 @@ pub mod embed {
     //! }
     //! ```
     //!
-    //! `Node` clones are non-owning. They remain valid values after shutdown,
-    //! but operations which need the stopped VM return a typed `VmStopped`
-    //! error.
+    //! [`Vm`] owns the runtime threads and graceful shutdown; `vm.node()`
+    //! returns a cheap, cloneable [`Node`](crate::process::Node) handle for
+    //! spawning and calling actors. `Node` clones are non-owning: they remain
+    //! valid values after shutdown, and operations that need the stopped VM
+    //! return a typed `VmStopped` error.
     //!
     //! The Cargo feature selects which capabilities can be configured; the
     //! [`VmConfig`] selects what each VM actually loads. A fresh config has an
@@ -455,8 +486,6 @@ pub mod embed {
     //!
     //! With the `cluster` feature, the `distribution` module runs a VM as a named
     //! node that other Erlang nodes connect to.
-    //!
-    //! [`core`] holds the lower VM owner that [`Vm`] is built on.
     /// Why the `kernel` application's keys could not be loaded, from
     /// [`BeamBootError::as_kernel_application_source`].
     #[cfg(feature = "beam-core")]
@@ -465,7 +494,8 @@ pub mod embed {
     #[cfg(feature = "beam-core")]
     pub use dreamvm_host_runtime::{
         ApplicationBundle, ApplicationBundleError, EmbeddedApplication, EmbeddedArchive,
-        EmbeddedFileType, RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeProfile,
+        EmbeddedFileType, PrevalidatedBootImage, RuntimeArchiveError, RuntimeBundle,
+        RuntimeBundleError, RuntimeProfile, SnapshotCaptureError, SnapshotDecodeError,
     };
     pub use dreamvm_host_runtime::{
         AtomLimit, BeamBootError, BeamBootStage, BeamEnvironment, BeamEnvironmentError, BootError,
@@ -474,25 +504,6 @@ pub mod embed {
         SchedulerTopologyError, ShutdownError, ShutdownOutcome, SliceBudgetHandle, SlicePolicy,
         SlicePolicyError, Vm, VmConfig,
     };
-
-    pub mod core {
-        //! The lower VM owner beneath [`Vm`](super::Vm).
-        //!
-        //! **Stability: experimental.**
-        //!
-        //! [`CoreVm`] boots from a [`CoreVmConfig`] or [`CoreVmBuilder`] and hands
-        //! out a [`CoreNode`](crate::process::CoreNode) instead of the typed
-        //! [`Node`](crate::process::Node). Prefer [`Vm`](super::Vm) unless a test
-        //! or runtime integration needs that lower layer directly.
-        pub use dreamvm_host_runtime::{
-            CoreBootError, CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, CoreVm,
-            CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS,
-        };
-        #[cfg(feature = "beam-core")]
-        pub use dreamvm_host_runtime::{
-            CoreSimVm, PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, SnapshotVm,
-        };
-    }
 }
 
 /// Run untrusted or multi-tenant BEAM workloads inside capability-gated isolates and synchronous script sandboxes.
@@ -560,9 +571,8 @@ pub mod distribution {
     //! BEAM code on a named VM sees `node()`, `nodes()`, and remote pids as on
     //! an `erl -name` node. [`NamedNodeConfig`] sets the cookie, the EPMD
     //! [`EpmdStrategy`] and address, the listener, hidden-node mode,
-    //! `net_ticktime`, TLS through `NodeTlsConfig` (also exported as
-    //! `CoreTlsConfig` with `tls`), multi-stream QUIC through
-    //! `NodeQuicConfig` (`quic`), and per-peer cookies.
+    //! `net_ticktime`, TLS through `NodeTlsConfig` (`tls`), multi-stream QUIC
+    //! through `NodeQuicConfig` (`quic`), and per-peer cookies.
     //! [`VmNodeExt::named_node_epmd`] reports the EPMD address a running VM
     //! registered with and its [`EpmdOwnership`]. [`NamedVm::stop`] and
     //! [`VmCluster::stop`] close the listener and peer connections and release
@@ -570,14 +580,14 @@ pub mod distribution {
     //!
     //! A start failure is a [`NamedNodeError`] carrying the VM's
     //! [`BootError`](crate::embed::BootError), an [`EpmdStartError`], or a
-    //! [`CoreNodeError`] from the listener or EPMD registration. A cluster
+    //! [`DistNodeError`] from the listener or EPMD registration. A cluster
     //! failure is a [`VmClusterError`] that names the member or the pair of
     //! members that did not connect.
-    pub use dreamvm_cluster::{CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
+    pub use dreamvm_cluster::{DistNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
     #[cfg(feature = "quic")]
-    pub use dreamvm_cluster::{CoreQuicConfig, NodeQuicConfig, QuicDistStats, QuicTransportTuning};
+    pub use dreamvm_cluster::{NodeQuicConfig, QuicDistStats, QuicTransportTuning};
     #[cfg(feature = "tls")]
-    pub use dreamvm_cluster::{CoreTlsConfig, CoreTlsVerifyMode, NodeTlsConfig};
+    pub use dreamvm_cluster::{NodeTlsConfig, TlsVerifyMode};
     pub use dreamvm_host_runtime::embedded::{
         NamedNodeConfig, NamedNodeError, NamedVm, VmCluster, VmClusterConfig, VmClusterError,
         VmNodeExt,
@@ -590,13 +600,15 @@ pub mod process {
     //! **Stability: experimental.** Typed services plus the async, thread, and
     //! fiber process tiers are available and still evolving.
     //!
-    //! [`Node`] spawn methods return a [`ProcessHandle`]. Call, cast, or send
-    //! through the handle directly, or give the `Node` that created it any
-    //! [`IntoNodeDest`] destination: a handle, a registered name as an
-    //! [`Atom`] or `&str`, an `(Atom, NodeName)` pair, or a [`NodeDest`] for
-    //! OTP's `{global, Name}` and `{via, Module, Name}` forms. A `global` or
-    //! `via` name resolves through `Module:whereis_name/1` on each use; a send
-    //! waits at most [`RESOLVE_TIMEOUT`] for that lookup.
+    //! [`Vm`](crate::embed::Vm) owns the runtime threads and graceful shutdown;
+    //! `vm.node()` returns a cheap, cloneable [`Node`] handle for spawning and
+    //! calling actors. [`Node`] spawn methods return a [`ProcessHandle`]. Call,
+    //! cast, or send through the handle directly, or give the `Node` that
+    //! created it any [`IntoNodeDest`] destination: a handle, a registered name
+    //! as an [`Atom`] or `&str`, an `(Atom, NodeName)` pair, or a [`NodeDest`]
+    //! for OTP's `{global, Name}` and `{via, Module, Name}` forms. A `global`
+    //! or `via` name resolves through `Module:whereis_name/1` on each use; a
+    //! send waits at most [`RESOLVE_TIMEOUT`] for that lookup.
     //!
     //! Errors follow what Erlang code observes. A send to a dead pid succeeds
     //! and a send to an unregistered name fails, so send and cast report
@@ -642,11 +654,12 @@ pub mod process {
     //! monitor ([`ProcessMonitor`]), send exit signals, and start or cancel
     //! timers, reporting [`ProcessEffectError`]. With `fiber` enabled, a fiber
     //! body receives a `Fiber` with straight-line `recv`, `recv_timeout`,
-    //! `sleep`, link, monitor, and timer operations and returns a [`FiberExit`]
-    //! on failure. [`Node::with_process`] runs an async body on the caller's
-    //! own task as a real process with an [`AsyncCtx`]; the body may borrow
-    //! locals and hold non-`Send` values, and [`ProcessScopeError`] reports why
-    //! it returned no value.
+    //! `sleep`, link, monitor, and timer operations. Every process body returns
+    //! `Result<(), `[`ProcessExit`]`>` to exit `normal` on `Ok(())` or with an
+    //! explicit reason atom on `Err`. [`Node::with_process`] runs an async body
+    //! on the caller's own task as a real process with an [`AsyncCtx`]; the
+    //! body may borrow locals and hold non-`Send` values, and
+    //! [`ProcessScopeError`] reports why it returned no value.
     //!
     //! ## Supervision
     //!
@@ -663,16 +676,21 @@ pub mod process {
     //!
     //! ## Typed callbacks
     //!
-    //! Implement [`TypedGenServer`], construct a [`ServiceSpec::typed`]
-    //! factory, and pass it to [`Node::spawn_service`]: the callbacks speak the
-    //! [`codec`](crate::codec), not raw terms. List request types with
-    //! [`calls!`](calls), then implement [`HandleCall<R>`](HandleCall) for each
-    //! one; its [`Request`](crate::messaging::Request) determines the
-    //! [`TypedCallReply`] type. Casts reach `handle_cast` and plain messages
-    //! reach `handle_info`. [`NoMessage`] marks an unsupported channel. A
-    //! preconstructed value starts once through [`ServiceStart::typed`] and
-    //! [`Node::spawn_service_once`]. [`TypedHibernate`] with
-    //! [`HibernateAfter`] lets an idle service keep a smaller dormant state.
+    //! A service in DREAM is a stateful Rust [`TypedGenServer`] or
+    //! [`raw::GenServer`] process. Implement [`TypedGenServer`], construct a
+    //! [`ServiceSpec::typed`] factory, and pass it to [`Node::spawn_service`]:
+    //! the callbacks speak the [`codec`](crate::codec), not raw terms. List
+    //! request types with [`calls!`](calls), then implement
+    //! [`HandleCall<R>`](HandleCall) for each one; its
+    //! [`Request`](crate::messaging::Request) determines the [`TypedCallReply`]
+    //! type. Casts reach `handle_cast` and plain messages reach `handle_info`.
+    //! [`NoMessage`] marks an unsupported channel. A preconstructed value
+    //! starts once directly through [`Node::spawn_service_once`] (or under a
+    //! registered atom name via [`Node::spawn_named_service_once`]).
+    //! [`TypedHibernate`] with [`HibernateAfter`] (via
+    //! [`ServiceSpec::hibernating_typed`] or
+    //! [`Node::spawn_hibernating_service_once`]) lets an idle service keep a
+    //! smaller dormant state.
     //! A callback that needs a BEAM function's result returns
     //! `TypedCallReply::import` or `TypedAction::import`, carrying a
     //! [`TypedImport`], and resumes with the result once the call completes.
@@ -708,8 +726,6 @@ pub mod process {
     //! on the VM's code path. A VM without BEAM execution reports
     //! [`EvalError::Unavailable`], which a compile wraps in
     //! [`CompileError::Eval`].
-    //!
-    //! [`core`] holds the lower process layer reached through [`Node::core`].
     pub use crate::fixed_atom::atom;
     pub use crate::mfa;
     #[cfg(feature = "beam-core")]
@@ -722,16 +738,15 @@ pub mod process {
     pub use dreamvm_host_runtime::{
         AsyncCall, AsyncCallStep, AsyncCtx, AsyncHandleCall, AtomInternError, AutoShutdown,
         BirthMonitorReceipt, BoundedEvalError, CallCons, CallError, CallbackCtx, CallbackError,
-        CallbackResult, CallbackScope, Child, ChildType, CompileError, CompileStage, CoreDest,
-        CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, DEFAULT_STACK_BYTES,
-        DeferredCallReply, DispatchTypedCalls, EntryBudget, EvalError, FiberApplyError,
-        FiberCallError, FiberExit, FiberSendError, Fun, FunArgs, FunControl, HandleCall,
+        CallbackResult, CallbackScope, Child, ChildType, CompileError, CompileStage,
+        DEFAULT_STACK_BYTES, DeferredCallReply, DispatchTypedCalls, EntryBudget, EvalError,
+        FiberApplyError, FiberCallError, FiberSendError, Fun, FunArgs, FunControl, HandleCall,
         HibernateAfter, IntoCallbackReturn, IntoNodeDest, IntoServiceInit, IntoStopReason, Modules,
-        MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError, PidScopeError,
-        ProcessEffectError, ProcessHandle, ProcessHome, ProcessMonitor, ProcessScopeError,
-        ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError, RegisteredNameOwner,
-        ResolveError, RestartType, SendError, SerializedServiceContext, ServiceContext,
-        ServiceInitContext, ServiceSpec, ServiceStart, Shutdown, SpawnError, SpecError,
+        MultiCallOutcome, NoMessage, Node, NodeDest, NodeDestError, PidScopeError, ProcessDest,
+        ProcessEffectError, ProcessExit, ProcessHandle, ProcessHome, ProcessMonitor,
+        ProcessScopeError, ProcessSpec, RESOLVE_TIMEOUT, RecvTimeout, ReferenceMintError,
+        RegisteredNameOwner, ResolveError, RestartType, SendError, SerializedServiceContext,
+        ServiceContext, ServiceInitContext, ServiceSpec, Shutdown, SpawnError, SpecError,
         SupervisorChild, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
         SupervisorHandle, SupervisorOperationError, SupervisorSpec, SupervisorStrategy, ThreadCtx,
         TryRecvError, TypedAction, TypedCallReply, TypedGenServer, TypedHibernate, TypedImport,
@@ -750,9 +765,6 @@ pub mod process {
     /// A reusable specification for a process hosted on a VM-owned fiber stack.
     #[cfg(feature = "fiber")]
     pub type FiberProcessSpec = ProcessSpec<dreamvm_host_runtime::home::Fiber>;
-
-    /// A specification for a stackless state-machine fiber.
-    pub type CoroutineProcessSpec = ProcessSpec<dreamvm_host_runtime::home::RawFiber>;
 
     pub mod raw {
         //! OTP `gen_server` callbacks over raw Erlang terms.
@@ -778,24 +790,6 @@ pub mod process {
         pub use dreamvm_host_runtime::raw_gen_server::{
             Action, Apply, Call, CallReply, Context, EffectError, EtfTerm, GenServer, Hibernate,
             ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
-        };
-    }
-
-    pub mod core {
-        //! The lower process layer reached through [`Node::core`](super::Node::core).
-        //!
-        //! **Stability: experimental.**
-        //!
-        //! [`CoreNode`](super::CoreNode) spawns a [`CoreProcessSpec`] or a
-        //! [`CoreTypedService`] and returns a [`CoreProcessHandle`]. These types
-        //! expose raw pid words and the gen_call reply tag ([`GenCallFrom`]).
-        //! Prefer the typed [`Node`](super::Node) API unless a runtime integration
-        //! needs this layer.
-        pub use dreamvm_host_runtime::{
-            CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBoundaryOutcome, CoreCallFuture,
-            CoreCallReply, CoreCastAction, CoreDeferredReply, CoreProcessHandle, CoreProcessSpec,
-            CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreServiceCtx,
-            CoreServiceInitCtx, CoreSpawnError, CoreThreadCtx, CoreTypedService, GenCallFrom,
         };
     }
 }
@@ -1015,16 +1009,17 @@ mod doc_pages {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{BeamCohortEncode, Bytes, Decode, DecodeFailure, Encode, OwnedTerm};
+    pub use crate::codec::{Bytes, Decode, DecodeFailure, Encode, OwnedTerm};
     pub use crate::embed::{
         AtomLimit, LimitError, ProcessLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig,
     };
-    pub use crate::introspection::{DynInspect, Inspect};
+    pub use crate::introspection::Inspect;
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
         AsyncCall, AsyncHandleCall, Atom, BirthMonitorReceipt, CallbackCtx, CallbackError,
-        CallbackResult, FiberExit, Fun, FunControl, HandleCall, NoMessage, Node, NodeName, Pid,
-        ProcessHandle, ProcessSpec, SerializedServiceContext, ServiceContext, ServiceInitContext,
-        ServiceSpec, TypedAction, TypedCallReply, TypedGenServer, async_calls, atom, calls, mfa,
+        CallbackResult, Child, Fun, FunControl, HandleCall, NoMessage, Node, NodeName, Pid,
+        ProcessDest, ProcessExit, ProcessHandle, ProcessSpec, SerializedServiceContext,
+        ServiceContext, ServiceInitContext, ServiceSpec, SupervisorSpec, TypedAction,
+        TypedCallReply, TypedGenServer, async_calls, atom, calls, mfa,
     };
 }

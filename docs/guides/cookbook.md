@@ -218,7 +218,7 @@ fresh process body because the body closure is consumed when it starts:
 # use dreamvm::prelude::*;
 # #[derive(Decode)]
 # enum Command { Work(u64) }
-# fn handle(_: Delivery<Command>) -> Result<(), FiberExit> { Ok(()) }
+# fn handle(_: Delivery<Command>) -> Result<(), ProcessExit> { Ok(()) }
 use dreamvm::process::{Child, RestartType, Shutdown, SupervisorSpec};
 use std::time::Duration;
 

@@ -464,7 +464,7 @@ pub(crate) fn run_as_erl_tool_with_bundle(
 }
 
 /// Discover OTP `ebin` directories (including `erts-*/ebin` when on disk) and optional
-/// embedded OTP archive for [`dreamvm_host_runtime::core_vm::CoreVm`].
+/// embedded OTP archive for [`dreamvm_host_runtime::VmIsolate`].
 pub(crate) fn discover_otp_ebins_for_core_vm(
     otp_root: Option<&str>,
     bundle: &RuntimeBundle,

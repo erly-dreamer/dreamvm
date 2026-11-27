@@ -95,7 +95,7 @@ let worker = Child::process(atom("job_worker"), || {
                 let _ = ctx.reply(from, Completed { value: msg.value * 2 });
 
                 // Crash on purpose, to watch the restart.
-                return Err(FiberExit::stop(atom("simulated_failure")));
+                return Err(ProcessExit::stop(atom("simulated_failure")));
             }
         }
         Ok(())
@@ -146,7 +146,7 @@ The pieces:
 #             while let Some(delivery) = ctx.recv::<Run>().await {
 #                 if let Delivery::Call { msg, from } = delivery {
 #                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-#                     return Err(FiberExit::stop(atom("simulated_failure")));
+#                     return Err(ProcessExit::stop(atom("simulated_failure")));
 #                 }
 #             }
 #             Ok(())
@@ -175,7 +175,7 @@ before `start_child_blocking` returns. Callers then reach it by name.
 
 ## Survive the crash
 
-The body above returns `Err(FiberExit::stop(...))` right after answering its
+The body above returns `Err(ProcessExit::stop(...))` right after answering its
 first call, so the worker dies as soon as it has done one unit of work.
 
 Because the child is `Transient` and the exit was abnormal, the supervisor
@@ -195,7 +195,7 @@ and the same registered name:
 #             while let Some(delivery) = ctx.recv::<Run>().await {
 #                 if let Delivery::Call { msg, from } = delivery {
 #                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-#                     return Err(FiberExit::stop(atom("simulated_failure")));
+#                     return Err(ProcessExit::stop(atom("simulated_failure")));
 #                 }
 #             }
 #             Ok(())
@@ -276,7 +276,7 @@ Children can be stopped, restarted, and removed by their identifier:
 #             while let Some(delivery) = ctx.recv::<Run>().await {
 #                 if let Delivery::Call { msg, from } = delivery {
 #                     let _ = ctx.reply(from, Completed { value: msg.value * 2 });
-#                     return Err(FiberExit::stop(atom("simulated_failure")));
+#                     return Err(ProcessExit::stop(atom("simulated_failure")));
 #                 }
 #             }
 #             Ok(())
@@ -329,14 +329,14 @@ process exited on its own rather than being abandoned at a deadline.
 ## Supervision from BEAM code
 
 A Rust service registered with `register_service!` can be started from an
-ordinary Erlang or Elixir supervision tree. `dreamvm:spawn_native(Type,
+ordinary Erlang or Elixir supervision tree. `dreamvm_native:spawn_link(Type,
 Arguments, Name)` decodes `Arguments` into the service's init type, starts it
 linked to the caller, and returns `{ok, Pid}` once it is initialized, so it
 fits an OTP child spec's `start` entry:
 
 ```erlang
 #{id => counter,
-  start => {dreamvm, spawn_native, [counter, {init, 0}, counter]}}
+  start => {dreamvm_native, spawn_link, [counter, {init, 0}, counter]}}
 ```
 
 From the BEAM side the service is a `gen_server`, started as `proc_lib`

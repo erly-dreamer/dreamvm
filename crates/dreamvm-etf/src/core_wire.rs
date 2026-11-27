@@ -48,7 +48,7 @@ pub const TAG_LOCAL_EXT: u8 = 121;
 /// Default zip-bomb cap on declared and actual decompressed ETF payload size (`64 MiB`).
 pub const MAX_DECOMPRESSED_ETF_BYTES: usize = 64 * 1024 * 1024;
 
-/// Supported OTP `term_to_binary/2` minor versions for the next-gen wire encoder.
+/// Supported OTP `term_to_binary/2` minor versions for the wire encoder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CoreMinorVersion {
     /// Minor version 0: as version 1, with floats as 31-byte `FLOAT_EXT` text.

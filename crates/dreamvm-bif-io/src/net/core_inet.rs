@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Next-Gen `dreamvm-core-bif` host for OTP `prim_socket`, `prim_net`, `inet`, `gen_tcp`,
+//! `dreamvm-core-bif` host for OTP `prim_socket`, `prim_net`, `inet`, `gen_tcp`,
 //! and `gen_udp` (`#![forbid(unsafe_code)]`).
 //!
-//! Re-hosts the modern and classic socket/network BIF surfaces directly onto
+//! Implements the modern and classic socket/network BIF surfaces directly on
 //! `BifCtx<'call>`, `CoreBifEnv`, `BifRet<'call>`, and `SharedColdResourceTable` with:
 //! - Synchronous nonblocking `socket2` fast paths writing `{ok, ...}` / `ok` / `{error, Posix}`
 //!   and `<= 64 B` `HeapBin` / `> 64 B` zero-copy `RefcBin` straight into `BifCtx<'call>`,
@@ -1329,7 +1329,7 @@ impl core::fmt::Debug for CoreNetPolicy {
     }
 }
 
-/// Next-Gen socket handle registry backed by [`SharedColdResourceTable`].
+/// Socket handle registry backed by [`SharedColdResourceTable`].
 pub struct CoreSocketRegistry {
     table: SharedColdResourceTable,
     open_count: Arc<AtomicU64>,
@@ -3965,7 +3965,7 @@ fn handle_socket_would_block<'call>(
     // OTP 29 `prim_socket` NIFs return bare atom `select` whenever a real `SelectRef`
     // (`HDR_LOCAL_REF`) was supplied, registering a select waiter that delivers
     // `{'$socket', {'$socket', Sock}, select, SelectRef}` on readiness.
-    // Direct `nowait` micro-core callers continue receiving `0x77D` (`BifRet::cold_outcome()`),
+    // Direct `nowait` callers continue receiving `0x77D` (`BifRet::cold_outcome()`),
     // and only that cold path stashes a pending `CoreTrapIoDescriptor`.
     if let Some(ref_id) = select_ref {
         if !res.register_select(CorePendingSelect {
@@ -4150,7 +4150,7 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
         Err(ret) => return ret,
     };
     // Canonical OTP 29 `prim_socket:nif_connect(SockRef, ConnectRef, SockAddr)` passes `SockAddr`
-    // in `args[2]`; also accept `(SockRef, SockAddr, nowait)` for direct micro-core callers.
+    // in `args[2]`; also accept `(SockRef, SockAddr, nowait)` for direct callers.
     let (ref_raw, addr_raw) = {
         let read = turn_read_for(&env.ctx.heap);
         if !collect_map_pairs(&read, a2_v.raw()).is_empty() {
@@ -8710,7 +8710,7 @@ macro_rules! declare_core_inet_bifs {
         inventory: [$(($mod:expr, $name:expr, $arity:expr, $cost:expr, $pub:expr, $func:ident)),* $(,)?],
         table_only: [$(($tmod:expr, $tname:expr, $tarity:expr, $tcost:expr, $tpub:expr, $tfunc:ident)),* $(,)?]
     ) => {
-        /// Static zero-`dyn` table of Next-Gen `prim_socket`, `prim_net`, `inet`, `gen_tcp`, and `gen_udp` entrypoints.
+        /// Static zero-`dyn` table of `prim_socket`, `prim_net`, `inet`, `gen_tcp`, and `gen_udp` entrypoints.
         pub static CORE_INET_BIF_TABLE: &[CoreBifEntry] = &[
             $(
                 CoreBifEntry {

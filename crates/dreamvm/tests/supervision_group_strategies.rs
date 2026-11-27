@@ -53,7 +53,7 @@ fn process_child(
                 match ctx.recv::<Crash>().await {
                     Some(Delivery::Call { from, .. }) => {
                         let _ = ctx.reply(from, true);
-                        return Err(FiberExit::stop("requested_crash".to_owned()));
+                        return Err(ProcessExit::stop("requested_crash".to_owned()));
                     }
                     Some(Delivery::Exit { .. }) => match behavior {
                         ShutdownBehavior::Graceful(delay) => {
@@ -130,7 +130,7 @@ fn group_strategies_keep_transactional_initial_start() {
         let failed_process_name = failed_id.clone();
         let failed = Child::process(failed_id.clone(), move || {
             ProcessSpec::async_task(|_ctx| async move {
-                Err(FiberExit::stop("invalid_configuration".to_owned()))
+                Err(ProcessExit::stop("invalid_configuration".to_owned()))
             })
             .registered(failed_process_name.clone())
         });
@@ -204,7 +204,7 @@ fn failed_initial_start_rolls_back_a_started_nested_subtree() {
     );
     let failed = Child::process(atom("rollback_failure"), || {
         ProcessSpec::async_task(|_ctx| async move {
-            Err(FiberExit::stop("invalid_configuration".to_owned()))
+            Err(ProcessExit::stop("invalid_configuration".to_owned()))
         })
         .registered(atom("rollback_failure"))
     });
@@ -261,7 +261,7 @@ fn an_exit_from_an_unrelated_linked_process_does_not_stop_the_supervisor() {
     node.spawn_process_blocking(
         ProcessSpec::async_task(|mut ctx| async move {
             ctx.ready();
-            Err(FiberExit::stop("peer_failed".to_owned()))
+            Err(ProcessExit::stop("peer_failed".to_owned()))
         })
         .registered(atom("unrelated_linked_peer"))
         .link_to_parent(supervisor.process().clone()),

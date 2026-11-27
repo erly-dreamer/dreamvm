@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Next-Gen port host bridging OS subprocesses (`{spawn, Cmd}`, `{spawn_executable, Path}`)
+//! Port host bridging OS subprocesses (`{spawn, Cmd}`, `{spawn_executable, Path}`)
 //! and socket/pipe drivers directly onto `dreamvm_core_actor::io_port_driver`
 //! (`PortTable`, synchronous nonblocking `port_command`, `DirectoryIoTrapHost`,
 //! `{Port, {data, ...}}`, `{Port, {exit_status, Code}}`, `{Port, eof}`, `{Port, closed}`,

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use dreamvm_host_runtime::internal_seams::vm_core;
 use dreamvm_host_runtime::{ProcessSpec, ShutdownOutcome, Vm, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::Atom;
@@ -21,7 +22,7 @@ fn a_named_vm_reports_its_name_and_adopted_creation_to_beam_and_rust() {
     let vm = Vm::start_blocking(VmConfig::new().named_node("seams@127.0.0.1")).expect("VM boots");
     assert_eq!(erlang::<Atom>(&vm, "node"), Atom::known("seams@127.0.0.1"));
 
-    vm.core().adopt_creation(0x1234_5678);
+    vm_core(&vm).adopt_creation(0x1234_5678);
     let creation: i64 = vm
         .node()
         .eval_blocking(
@@ -85,7 +86,7 @@ fn run_one_process(vm: &Vm) {
 fn installed_subsystem_hooks_see_process_exits_and_install_once() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let hooks = Arc::new(ExitCounter::default());
-    vm.core()
+    vm_core(&vm)
         .install_external_subsystem_hooks(
             Arc::clone(&hooks) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
         )
@@ -104,7 +105,9 @@ fn installed_subsystem_hooks_see_process_exits_and_install_once() {
 
     let second = Arc::new(ExitCounter::default());
     assert!(
-        vm.core().install_external_subsystem_hooks(second).is_err(),
+        vm_core(&vm)
+            .install_external_subsystem_hooks(second)
+            .is_err(),
         "hooks install once per VM"
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -153,7 +156,7 @@ fn every_home_reads_the_adopted_creation_live() {
         }))
         .expect("fiber");
 
-    vm.core().adopt_creation(0x0bad_cafe);
+    vm_core(&vm).adopt_creation(0x0bad_cafe);
     fiber.send_blocking(atom("go")).expect("wake the fiber");
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
         ctx.ready();
@@ -195,7 +198,7 @@ fn a_handle_kept_across_adopt_creation_returns_a_live_pid() {
             Ok(())
         }))
         .expect("process starts");
-    vm.core().adopt_creation(0x0dd_ba11);
+    vm_core(&vm).adopt_creation(0x0dd_ba11);
     let pid = kept.pid();
     assert_eq!(pid.creation(), 0x0dd_ba11);
     node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {

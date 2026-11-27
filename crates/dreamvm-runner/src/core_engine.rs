@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Runner runtime execution adapter over [`CoreVm`] (`ADR 0048` single runtime authority).
+//! Runner runtime execution adapter over [`VmIsolate`] (`ADR 0048` single runtime authority).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,7 +19,8 @@ use dreamvm_core_code::{CodePath, CodeServer, RuntimeBundle};
 #[cfg(feature = "distribution")]
 use dreamvm_core_heap::etf_wire::VmIdentity;
 use dreamvm_host_runtime::core_vm::{
-    CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError, PrevalidatedBootImage,
+    CoreJitBackend, ExecOutcome, IsolateBootError, PrevalidatedBootImage, VmIsolate,
+    VmIsolateConfig,
 };
 use dreamvm_host_runtime::{AttachedVm, NativeChildAttachment, VmNativeChildren};
 
@@ -69,10 +70,10 @@ pub struct DevModeHooks {
     pub is_active: fn() -> bool,
     /// Activates implicit Mix IEx development mode when `iex` runs inside a Mix project.
     pub activate_implicit_mix_iex: fn(),
-    /// Installs code-reload hooks onto a newly created [`CoreVm`].
-    pub install_on_core_vm: fn(&CoreVm),
+    /// Installs code-reload hooks onto a newly created [`VmIsolate`].
+    pub install_on_core_vm: fn(&VmIsolate),
     /// Attaches the live [`dreamvm_host_runtime::Node`] to the active dev session.
-    pub attach_live_node: fn(&CoreVm, dreamvm_host_runtime::Node),
+    pub attach_live_node: fn(&VmIsolate, dreamvm_host_runtime::Node),
 }
 
 static DEV_MODE_HOOKS: OnceLock<DevModeHooks> = OnceLock::new();
@@ -146,7 +147,7 @@ fn bind_preloaded_aot_modules(cs: &CodeServer) {
     }
 }
 
-/// Execution tier selected for [`CoreVm`].
+/// Execution tier selected for [`VmIsolate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoreEngineMode {
     /// Bytecode interpreter over `dreamvm-core-exec`.
@@ -257,10 +258,10 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
         reduction_budget: u32,
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
         self.multi_pool_beam_factory_with_handle(
-            dreamvm_host_runtime::core_vm::CoreSliceBudgetHandle::new(
+            dreamvm_host_runtime::core_vm::SliceBudgetHandle::new(
                 std::num::NonZeroU32::new(reduction_budget).map_or(
-                    dreamvm_host_runtime::core_vm::CoreSlicePolicy::Cooperative,
-                    dreamvm_host_runtime::core_vm::CoreSlicePolicy::Preemptive,
+                    dreamvm_host_runtime::core_vm::SlicePolicy::Cooperative,
+                    dreamvm_host_runtime::core_vm::SlicePolicy::Preemptive,
                 ),
             ),
         )
@@ -268,7 +269,7 @@ impl CoreJitBackend for CraneliftCoreJitBackend {
 
     fn multi_pool_beam_factory_with_handle(
         &self,
-        slice_budget: dreamvm_host_runtime::core_vm::CoreSliceBudgetHandle,
+        slice_budget: dreamvm_host_runtime::core_vm::SliceBudgetHandle,
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
         let initial_pool_budget = slice_budget.load_turn_budget();
         let grace = self.startup_grace.clone();
@@ -564,18 +565,18 @@ impl CoreJitBackend for AotOnlyCoreBackend {
 pub(crate) struct CoreVmLimits {
     pub process: dreamvm_core_actor::ProcessLimit,
     pub atom: dreamvm_core_word::AtomLimit,
-    pub slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy,
+    pub slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
 }
 
 pub(crate) const fn core_slice_policy_from_config(
     cfg: dreamvm_host_runtime::config::SlicePolicyConfig,
-) -> dreamvm_host_runtime::core_vm::CoreSlicePolicy {
+) -> dreamvm_host_runtime::core_vm::SlicePolicy {
     match cfg {
         dreamvm_host_runtime::config::SlicePolicyConfig::Preemptive(n) => {
-            dreamvm_host_runtime::core_vm::CoreSlicePolicy::Preemptive(n)
+            dreamvm_host_runtime::core_vm::SlicePolicy::Preemptive(n)
         }
         dreamvm_host_runtime::config::SlicePolicyConfig::Cooperative => {
-            dreamvm_host_runtime::core_vm::CoreSlicePolicy::Cooperative
+            dreamvm_host_runtime::core_vm::SlicePolicy::Cooperative
         }
     }
 }
@@ -586,7 +587,7 @@ pub(crate) fn build_core_vm_configured(
     schedulers_online: usize,
     limits: CoreVmLimits,
     environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
-) -> Result<CoreVm, String> {
+) -> Result<VmIsolate, String> {
     build_core_vm_configured_with_jit_grace(
         mode,
         schedulers_total,
@@ -604,22 +605,22 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
     limits: CoreVmLimits,
     environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
-) -> Result<CoreVm, String> {
+) -> Result<VmIsolate, String> {
     let total = schedulers_total.clamp(1, 1024);
     let online = schedulers_online.clamp(1, total);
-    let cfg = CoreVmConfig {
+    let cfg = VmIsolateConfig {
         schedulers: total,
         multi_threaded: total > 1,
         max_turns: usize::MAX,
         unicode_stdio: dreamvm_host_runtime::core_vm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,
-        process_limit: limits.process,
-        atom_limit: limits.atom,
+        process_limit: limits.process.into(),
+        atom_limit: limits.atom.into(),
         environment,
         slice_policy: limits.slice_policy,
     };
     let vm = if let Some(&snapshot) = ACTIVE_BOOT_SNAPSHOT.get() {
-        CoreVm::from_snapshot_with_config(snapshot, cfg)
+        VmIsolate::from_snapshot_with_config(snapshot, cfg)
             .map_err(|e| format!("failed to restore compiled boot snapshot: {e}"))?
     } else {
         #[cfg(feature = "aot")]
@@ -648,8 +649,8 @@ pub(crate) fn build_core_vm_configured_with_jit_grace(
             }
         });
         match base_frozen {
-            Some(frozen) => CoreVm::with_config_and_frozen_atoms(cfg, frozen),
-            None => CoreVm::with_config(cfg),
+            Some(frozen) => VmIsolate::with_config_and_frozen_atoms(cfg, frozen),
+            None => VmIsolate::with_config(cfg),
         }
     };
     finish_core_vm_setup(vm, mode, online, jit_startup_grace)
@@ -663,31 +664,31 @@ pub(crate) fn build_core_vm_from_boot_snapshot(
     limits: CoreVmLimits,
     environment: std::sync::Arc<dreamvm_resources::env_store::EnvStore>,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
-) -> Result<CoreVm, String> {
+) -> Result<VmIsolate, String> {
     let total = schedulers_total.clamp(1, 1024);
     let online = schedulers_online.clamp(1, total);
-    let cfg = CoreVmConfig {
+    let cfg = VmIsolateConfig {
         schedulers: total,
         multi_threaded: false,
         max_turns: usize::MAX,
         unicode_stdio: dreamvm_host_runtime::core_vm::host_locale_is_utf8(),
         seed: 0xC0DE_2905_2026,
-        process_limit: limits.process,
-        atom_limit: limits.atom,
+        process_limit: limits.process.into(),
+        atom_limit: limits.atom.into(),
         environment,
         slice_policy: limits.slice_policy,
     };
-    let vm = CoreVm::from_snapshot_with_config(snapshot, cfg)
+    let vm = VmIsolate::from_snapshot_with_config(snapshot, cfg)
         .map_err(|e| format!("failed to restore cached boot snapshot: {e}"))?;
     finish_core_vm_setup(vm, mode, online, jit_startup_grace)
 }
 
 fn finish_core_vm_setup(
-    mut vm: CoreVm,
+    mut vm: VmIsolate,
     mode: CoreEngineMode,
     online: usize,
     jit_startup_grace: Option<Arc<core::sync::atomic::AtomicBool>>,
-) -> Result<CoreVm, String> {
+) -> Result<VmIsolate, String> {
     vm.claim_os_signals(daemon_cmd::undelivered_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;
     if vm
@@ -845,7 +846,7 @@ pub(crate) struct CoreVmSubsystems {
     /// Distribution.
     #[cfg(feature = "distribution")]
     pub(crate) node: Arc<NodeVmHooks>,
-    /// The `dreamvm:spawn_native/2,3` host of registered services and native `os_mon` workers.
+    /// The `dreamvm_native:spawn_link/2,3` host of registered services and native `os_mon` workers.
     _native_children: NativeChildAttachment,
 }
 
@@ -867,9 +868,9 @@ impl NodeVmIdentity for CoreVmNodeIdentity {
     }
 }
 
-/// Installs distribution (when enabled) and `dreamvm:spawn_native/2,3` host onto `vm`.
+/// Installs distribution (when enabled) and `dreamvm_native:spawn_link/2,3` host onto `vm`.
 pub(crate) fn install_core_vm_subsystems(
-    vm: &CoreVm,
+    vm: &VmIsolate,
     attachment: CoreDistAttachment,
     tokio_handle: Option<tokio::runtime::Handle>,
 ) -> CoreVmSubsystems {
@@ -961,7 +962,7 @@ pub(crate) fn run_cmd_on_core_vm(
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
-    slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy,
+    slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
 ) -> ExitCode {
     std::thread::scope(|s| {
         match std::thread::Builder::new()
@@ -1007,7 +1008,7 @@ fn run_cmd_on_core_vm_inner(
     bundle: &RuntimeBundle,
     boot_args: Option<Vec<String>>,
     mode: CoreEngineMode,
-    slice_policy: dreamvm_host_runtime::core_vm::CoreSlicePolicy,
+    slice_policy: dreamvm_host_runtime::core_vm::SlicePolicy,
 ) -> ExitCode {
     let Ok(arity_u8) = u8::try_from(arity) else {
         eprintln!("error: MFA arity {arity} exceeds maximum BEAM arity (255)");
@@ -1127,7 +1128,7 @@ fn run_cmd_on_core_vm_inner(
         },
     };
     match outcome {
-        Ok(CoreExecOutcome::Value(result)) => {
+        Ok(ExecOutcome::Value(result)) => {
             if let Some(rendered) =
                 crate::result_format::pretty_format_result(&mut vm, &result, bundle.otp_archive())
             {
@@ -1137,17 +1138,15 @@ fn run_cmd_on_core_vm_inner(
             }
             ExitCode::from(EXIT_SUCCESS)
         }
-        Ok(CoreExecOutcome::Halted(code)) => {
-            ExitCode::from(daemon_cmd::halt_code_for_exit(&vm, code))
-        }
-        Ok(CoreExecOutcome::Exception { class, reason }) => {
+        Ok(ExecOutcome::Halted(code)) => ExitCode::from(daemon_cmd::halt_code_for_exit(&vm, code)),
+        Ok(ExecOutcome::Exception { class, reason }) => {
             eprintln!(
                 "error: runtime exception: {class}:{}\n[]",
                 erly_syntax::dialect::Dialect::Erlang.term(&reason),
             );
             ExitCode::from(EXIT_EXCEPTION)
         }
-        Err(CoreVmError::BeamLoad { label, detail }) => {
+        Err(IsolateBootError::BeamLoad { label, detail }) => {
             eprintln!("error: load error ({label}): {detail}");
             ExitCode::from(EXIT_LOAD_ERROR)
         }

@@ -5,12 +5,254 @@ use std::sync::Arc;
 
 use dreamvm_core_code::CodeModule;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
-use dreamvm_host_runtime::{CoreSimVm, decode_from_detached, encode_to_detached};
+use dreamvm_host_runtime::{
+    CoreSimVm, DEFAULT_SLICE_REDUCTIONS, MultiNodeSimCluster, decode_from_detached,
+    encode_to_detached,
+};
 use dreamvm_nif::{Decode, Encode, NifResource};
 use dreamvm_resources::core_resource::load_count;
 use erly_etf::Term as EtfTerm;
 
 use crate::TestVmError;
+
+/// Multi-node deterministic simulation cluster stepped on a single OS thread
+/// with virtual time and programmable network partitions and link delays.
+///
+/// Supports `1..=16` simulated nodes; bare node names such as `"a"` normalize
+/// to `"a@sim"`.
+pub struct SimCluster {
+    inner: MultiNodeSimCluster,
+    resources: Arc<SharedColdResourceTable>,
+}
+
+impl SimCluster {
+    /// Construct a multi-node simulation cluster with `schedulers_per_node`
+    /// simulated schedulers on each node and a deterministic `seed`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `node_names` is empty, has more than 16 nodes, or contains
+    /// duplicate normalized routing names.
+    #[must_use]
+    pub fn new(node_names: &[&str], schedulers_per_node: usize, seed: u64) -> Self {
+        Self {
+            inner: MultiNodeSimCluster::new(node_names, schedulers_per_node.max(1), seed),
+            resources: Arc::new(SharedColdResourceTable::new()),
+        }
+    }
+
+    fn resolve_node_idx_and_name(&self, node: &str) -> Result<(usize, String), TestVmError> {
+        let normalized = if node.contains('@') {
+            node.to_owned()
+        } else {
+            format!("{node}@sim")
+        };
+        let Some(idx) = self.inner.node_names.iter().position(|n| n == &normalized) else {
+            return Err(TestVmError::UnknownSimNode(node.to_owned()));
+        };
+        Ok((idx, normalized))
+    }
+
+    /// Load a `.beam` module atomically across all simulated nodes, running its `-on_load` hook
+    /// on each node inside the active cluster simulation context (`dreamvm_sim` / `DreamVM.Sim`).
+    ///
+    /// Module publication is staged across all nodes: if decoding or `-on_load` fails on any
+    /// node, staged entries on every node are rolled back so no partial installation remains.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::BeamLoad`] when the image is invalid or its `-on_load` hook fails.
+    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
+        self.inner
+            .load_beam_on_all_nodes(bytes)
+            .map_err(TestVmError::BeamLoad)
+    }
+
+    /// Read and load a `.beam` file across all simulated nodes.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::BeamRead`] or [`TestVmError::BeamLoad`].
+    pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), TestVmError> {
+        let bytes = std::fs::read(path).map_err(TestVmError::BeamRead)?;
+        self.load_beam(&bytes)
+    }
+
+    /// Normalized node names (`name@sim`) in declaration order.
+    #[must_use]
+    pub fn node_names(&self) -> &[String] {
+        &self.inner.node_names
+    }
+
+    /// Current virtual monotonic clock in milliseconds.
+    #[must_use]
+    pub const fn virtual_ms(&self) -> u64 {
+        self.inner.virtual_ms
+    }
+
+    /// Advance the cluster virtual clock to `target_ms` and wake due timers.
+    pub fn advance_timers_to(&mut self, target_ms: u64) {
+        self.inner.advance_virtual_clock_to(target_ms);
+    }
+
+    /// Partition `group_a` from `group_b` (one-way `group_a -> group_b` when `asymmetric` is `true`).
+    ///
+    /// Bare names such as `"a"` normalize to `"a@sim"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::UnknownSimNode`] if any name in `group_a` or `group_b` is unknown.
+    pub fn partition(
+        &self,
+        group_a: &[&str],
+        group_b: &[&str],
+        asymmetric: bool,
+    ) -> Result<(), TestVmError> {
+        let norm_a: Vec<String> = group_a
+            .iter()
+            .map(|n| self.resolve_node_idx_and_name(n).map(|(_, name)| name))
+            .collect::<Result<_, _>>()?;
+        let norm_b: Vec<String> = group_b
+            .iter()
+            .map(|n| self.resolve_node_idx_and_name(n).map(|(_, name)| name))
+            .collect::<Result<_, _>>()?;
+        let refs_a: Vec<&str> = norm_a.iter().map(String::as_str).collect();
+        let refs_b: Vec<&str> = norm_b.iter().map(String::as_str).collect();
+        self.inner.fabric.partition(&refs_a, &refs_b, asymmetric);
+        Ok(())
+    }
+
+    /// Heal all simulated network partitions and link drop/delay policies.
+    pub fn heal_network(&self) {
+        self.inner.fabric.heal_network();
+    }
+
+    /// Reset link faults and drop active distribution state between `node_a` and `node_b`.
+    ///
+    /// Bare names such as `"a"` normalize to `"a@sim"`. Returns `Ok(true)` if an active
+    /// connection existed and was torn down.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::UnknownSimNode`] if `node_a` or `node_b` is unknown.
+    pub fn reset_link(&self, node_a: &str, node_b: &str) -> Result<bool, TestVmError> {
+        let (_, norm_a) = self.resolve_node_idx_and_name(node_a)?;
+        let (_, norm_b) = self.resolve_node_idx_and_name(node_b)?;
+        Ok(self.inner.fabric.reset_link(&norm_a, &norm_b))
+    }
+
+    /// Configure one-way virtual propagation delay and jitter from `from` to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::UnknownSimNode`] if `from` or `to` is unknown.
+    pub fn set_link_delay(
+        &self,
+        from: &str,
+        to: &str,
+        base_delay_ms: u64,
+        jitter_ms: u64,
+    ) -> Result<(), TestVmError> {
+        let (_, norm_from) = self.resolve_node_idx_and_name(from)?;
+        let (_, norm_to) = self.resolve_node_idx_and_name(to)?;
+        self.inner
+            .fabric
+            .set_link_delay(&norm_from, &norm_to, base_delay_ms, jitter_ms);
+        Ok(())
+    }
+
+    /// Configure one-way packet drop rate (`0..=10_000` basis points) from `from` to `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::UnknownSimNode`] if `from` or `to` is unknown.
+    pub fn set_drop_rate_bps(
+        &self,
+        from: &str,
+        to: &str,
+        drop_bps: u16,
+    ) -> Result<(), TestVmError> {
+        let (_, norm_from) = self.resolve_node_idx_and_name(from)?;
+        let (_, norm_to) = self.resolve_node_idx_and_name(to)?;
+        self.inner
+            .fabric
+            .set_drop_rate_bps(&norm_from, &norm_to, drop_bps);
+        Ok(())
+    }
+
+    /// Drive all nodes and simulated network channels until quiescence or `max_turns`,
+    /// returning the number of scheduler turns executed.
+    pub fn run_until_quiescent(&mut self, max_turns: usize) -> usize {
+        self.inner
+            .run_until_quiescent(DEFAULT_SLICE_REDUCTIONS, max_turns)
+            .turns
+    }
+
+    /// Spawn `module:function(args)` on `node`, run the cluster until quiescence
+    /// (up to `max_turns`), and decode the return value as `R`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TestVmError::UnknownSimNode`] when `node` is unknown,
+    /// [`TestVmError::Encode`] or [`TestVmError::Decode`] for codec failures,
+    /// [`TestVmError::Raised`] when the entry raises or exits abnormally, and
+    /// [`TestVmError::SimDidNotFinish`] when `max_turns` elapses before completion.
+    pub fn call_on<A, R>(
+        &mut self,
+        node: &str,
+        module: &str,
+        function: &str,
+        args: &[A],
+        max_turns: usize,
+    ) -> Result<R, TestVmError>
+    where
+        A: Encode,
+        R: for<'a> Decode<'a>,
+    {
+        let (idx, _) = self.resolve_node_idx_and_name(node)?;
+        let encoded = {
+            let sim_node = &self.inner.nodes[idx];
+            args.iter()
+                .map(|arg| encode_to_detached(arg, &sim_node.atoms, Some(&self.resources)))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let pid = self.inner.nodes[idx].spawn_beam_mfa(module, function, &encoded);
+        let _ = self
+            .inner
+            .run_until_quiescent(DEFAULT_SLICE_REDUCTIONS, max_turns);
+        let Some(done) = self.inner.nodes[idx].take_completed_record(pid) else {
+            self.inner.nodes[idx].abort_call_actor(pid);
+            return Err(TestVmError::SimDidNotFinish {
+                module: module.to_owned(),
+                function: function.to_owned(),
+                max_turns,
+            });
+        };
+        let sim_node = &self.inner.nodes[idx];
+        if let Some(value) = done.normal_return {
+            return Ok(decode_from_detached(
+                &value,
+                &sim_node.atoms,
+                Some(&self.resources),
+            )?);
+        }
+        let (class, reason) = match done.uncaught_exception {
+            Some((class, reason)) => (sim_node.atoms.resolve(class), reason),
+            None => (Some("exit".to_owned()), done.exit_reason),
+        };
+        Err(TestVmError::Raised {
+            class: class.unwrap_or_else(|| "error".to_owned()),
+            reason: reason
+                .as_atom()
+                .and_then(|id| sim_node.atoms.resolve(id))
+                .unwrap_or_else(|| {
+                    decode_from_detached::<EtfTerm>(&reason, &sim_node.atoms, Some(&self.resources))
+                        .map(|term| format!("{term:?}"))
+                        .unwrap_or_else(|_| format!("{reason:?}"))
+                }),
+        })
+    }
+}
 
 /// A single-threaded VM whose scheduling is fixed by a seed.
 ///
@@ -105,15 +347,15 @@ impl SimVm {
             .collect::<Result<Vec<_>, _>>()?;
         let pid = cluster.spawn_beam_mfa(module, function, &args);
         let _ = self.sim.run_until_quiescent(max_turns);
-        let cluster = &self.sim.cluster;
-        let Some(done) = cluster.take_completed_record(pid) else {
-            cluster.discard_completed_record(pid);
+        let Some(done) = self.sim.cluster.take_completed_record(pid) else {
+            self.sim.cluster.abort_call_actor(pid);
             return Err(TestVmError::SimDidNotFinish {
                 module: module.to_owned(),
                 function: function.to_owned(),
                 max_turns,
             });
         };
+        let cluster = &self.sim.cluster;
         if let Some(value) = done.normal_return {
             return Ok(decode_from_detached(
                 &value,
@@ -322,6 +564,7 @@ pub fn assert_resource_live_delta<T: NifResource, R>(
 mod tests {
     use super::*;
     use dreamvm_core_word::RawWord;
+    use erly_symbols::Atom;
 
     fn assert_no_retained_completed_records(sim: &SimVm) {
         for slot in 0..32_u32 {
@@ -365,5 +608,67 @@ mod tests {
         assert!(matches!(unfinished, TestVmError::SimDidNotFinish { .. }));
         let _ = sim.run_until_quiescent(500);
         assert_no_retained_completed_records(&sim);
+    }
+
+    #[test]
+    fn call_on_and_sim_vm_call_consume_completed_records_and_reap_timed_out_calls() {
+        let mut cluster = SimCluster::new(&["a"], 1, 0xCAFE);
+        let node_out: Atom = cluster
+            .call_on::<i64, Atom>("a", "erlang", "node", &[], 100)
+            .expect("erlang:node/0 on a@sim");
+        assert_eq!(node_out.as_str(), "a@sim");
+        assert_eq!(
+            cluster.inner.nodes[0].result_watch_and_completed_counts(),
+            (0, 0),
+            "completed call_on record must be consumed rather than retained"
+        );
+
+        let err = cluster
+            .call_on::<Atom, Atom>("a", "erlang", "error", &[Atom::known("boom")], 100)
+            .expect_err("erlang:error(boom) raises");
+        assert!(matches!(err, TestVmError::Raised { ref class, .. } if class == "error"));
+        assert_eq!(
+            cluster.inner.nodes[0].result_watch_and_completed_counts(),
+            (0, 0),
+            "raised call_on record must also be consumed"
+        );
+
+        let timed_out = cluster
+            .call_on::<i64, Atom>("a", "erlang", "node", &[], 0)
+            .expect_err("max_turns = 0 must time out");
+        assert!(matches!(
+            timed_out,
+            TestVmError::SimDidNotFinish { max_turns: 0, .. }
+        ));
+        assert_eq!(
+            cluster.inner.nodes[0].result_watch_and_completed_counts(),
+            (0, 0),
+            "timed-out call_on must discard its result watch and record"
+        );
+        assert_eq!(
+            cluster.run_until_quiescent(100),
+            0,
+            "timed-out call_on actor must be reaped before subsequent steps"
+        );
+
+        let mut sim = SimVm::new(1, 0xCAFE);
+        let sum: i64 = sim
+            .call("erlang", "+", &[20_i64, 22_i64], 100)
+            .expect("erlang:+/2");
+        assert_eq!(sum, 42);
+        assert_eq!(
+            sim.sim.cluster.result_watch_and_completed_counts(),
+            (0, 0),
+            "SimVm::call must also consume completed records"
+        );
+        let sim_timeout = sim
+            .call::<i64, i64>("erlang", "+", &[1_i64, 2_i64], 0)
+            .expect_err("SimVm::call max_turns = 0");
+        assert!(matches!(
+            sim_timeout,
+            TestVmError::SimDidNotFinish { max_turns: 0, .. }
+        ));
+        assert_eq!(sim.sim.cluster.result_watch_and_completed_counts(), (0, 0));
+        assert_eq!(sim.run_until_quiescent(100), 0);
     }
 }

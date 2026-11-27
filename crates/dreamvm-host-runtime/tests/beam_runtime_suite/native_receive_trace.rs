@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, EtfTerm, GenServer};
 use dreamvm_host_runtime::{
-    CoreDest, Delivery, Dest, EvalError, HandleCall, NoMessage, ProcessHandle, ProcessSpec,
+    Delivery, Dest, EvalError, HandleCall, NoMessage, ProcessDest, ProcessHandle, ProcessSpec,
     ServiceContext, ServiceSpec, ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig,
     atom,
 };
@@ -37,10 +37,10 @@ impl TraceReq {
     }
 
     /// Where `{before_reply, N}` goes.
-    fn caller(&self) -> CoreDest {
+    fn caller(&self) -> ProcessDest {
         match self.caller.as_atom() {
-            Some(name) => CoreDest::from(name),
-            None => CoreDest::from(self.caller.decode::<Pid>().expect("a pid or a name")),
+            Some(name) => ProcessDest::from(name),
+            None => ProcessDest::from(self.caller.decode::<Pid>().expect("a pid or a name")),
         }
     }
 

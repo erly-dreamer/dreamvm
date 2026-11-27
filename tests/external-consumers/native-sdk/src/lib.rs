@@ -10,14 +10,12 @@ use sdk::process::raw::Context as Ctx;
 
 use sdk::bif::BifEnvDecode;
 use sdk::bif::register_nif_interception;
-use sdk::bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, bif};
-use sdk::codec::{
-    BeamException, BrandWord, ConvError, DecodeError, EncodeError, RawWord, TermSink, TurnDecoder,
-    encode_to_bif_ctx,
-};
+use sdk::bif::{BifCtx, BifEnv, BifErr, BifRet, BifVal, bif};
+use sdk::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder, encode_to_bif_ctx};
+use sdk::codec::{BeamException, ConvError, DecodeError, EncodeError};
 use sdk::dev::{ResourceReloadAction, ServiceReloadAction, take_or_bind_listener};
 use sdk::distribution::{
-    CoreNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError,
+    DistNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy, NamedNodeConfig, NamedNodeError,
     NamedVm, VmCluster, VmClusterConfig, VmClusterError, VmNodeExt,
 };
 use sdk::embed::{
@@ -32,11 +30,11 @@ use sdk::messaging::{NodeDownReason, ReplyTo};
 use sdk::prelude::*;
 use sdk::process::raw::{Action, Call, CallReply, EffectError, EtfTerm, GenServer};
 use sdk::process::{
-    AsyncCtx, AtomError, AtomInternError, CallError, Child, CompileError, CompileStage, EvalError,
-    Fiber, FiberApplyError, FiberCallError, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome,
-    NodeDest, NodeDestError, Port, ProcessEffectError, ProcessMonitor, RecvTimeout, Ref,
-    RegisteredNameOwner, ResolveError, SendError, ServiceStart, Shutdown, SpawnError, SpecError,
-    SupervisorChildStartError, SupervisorOperationError, ThreadCtx, TryRecvError, WaitError, atom,
+    AsyncCtx, AtomError, AtomInternError, CallError, CompileError, CompileStage, EvalError, Fiber,
+    FiberApplyError, FiberCallError, IntoNodeDest, Mfa, MfaParseError, MultiCallOutcome, NodeDest,
+    NodeDestError, Port, ProcessEffectError, ProcessMonitor, RecvTimeout, Ref, RegisteredNameOwner,
+    ResolveError, SendError, Shutdown, SpawnError, SpecError, SupervisorChildStartError,
+    SupervisorOperationError, ThreadCtx, TryRecvError, WaitError, atom,
 };
 use sdk::process::{OsSignal, TrapSignalError};
 use sdk::resources::{
@@ -167,13 +165,11 @@ pub fn raw_callback_monitor(context: &mut Ctx<'_>, target: Pid) -> Result<Ref, E
     Ok(monitor)
 }
 
-/// Build reusable, one-shot, and supervised service specifications through
-/// the public facade.
-pub fn service_facade_contract() -> (ServiceSpec, ServiceStart, Child) {
+/// Build reusable and supervised service specifications through the public facade.
+pub fn service_facade_contract() -> (ServiceSpec, Child) {
     let spec = ServiceSpec::typed(|| Counter { calls: 0 }).registered(atom("sdk_counter"));
     (
         spec.clone(),
-        ServiceStart::typed(Counter { calls: 0 }).registered(atom("sdk_counter_once")),
         Child::service(atom("counter_slot"), spec)
             .shutdown(Shutdown::Timeout(std::time::Duration::from_secs(5))),
     )
@@ -229,7 +225,7 @@ fn echo<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call
     arity = 1
 )]
 fn increment<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let Some(value) = args[0]
@@ -256,7 +252,7 @@ pub fn current_process_from_context(context: &AsyncCtx) -> Pid {
     arity = 1
 )]
 fn list_size<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     // A proper list of non-negative integers; anything else is `badarg`.
@@ -275,7 +271,7 @@ fn list_size<'ctx, 'call, 'vm>(
     arity = 1
 )]
 fn byte_count<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    env: &mut BifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     match env.decode::<Bytes>(args[0]) {
@@ -435,8 +431,8 @@ pub fn named_node_distribution_source(error: &NamedNodeError) -> &'static str {
             EpmdStartError::LocalAddress { .. } => "epmd_local_address",
         },
         NamedNodeError::Node(source) => match source {
-            CoreNodeError::NotListening => "not_listening",
-            CoreNodeError::Epmd(_) => "epmd_registration",
+            DistNodeError::NotListening => "not_listening",
+            DistNodeError::Epmd(_) => "epmd_registration",
             _ => "node",
         },
         _ => "other",
@@ -1054,7 +1050,7 @@ pub fn assert_public_error_contracts() {
     assert_error::<MfaParseError>();
     assert_error::<VmClusterError>();
     assert_error::<NodeDestError>();
-    assert_error::<CoreNodeError>();
+    assert_error::<DistNodeError>();
     assert_error::<NamedNodeError>();
     assert_error::<ProcessEffectError>();
     assert_error::<RecvTimeout>();
@@ -1363,7 +1359,7 @@ pub fn planner_service(initial: i32) -> ServiceSpec {
 
 /// Construct a VM-owned fiber using the current native terminal contract.
 pub fn watcher_process() -> sdk::process::FiberProcessSpec {
-    ProcessSpec::fiber(|_fiber| -> Result<(), sdk::process::FiberExit> { Ok(()) })
+    ProcessSpec::fiber(|_fiber| -> Result<(), sdk::process::ProcessExit> { Ok(()) })
 }
 
 #[cfg(test)]
@@ -1379,7 +1375,7 @@ mod tests {
     };
     use sdk::codec::DecodeError;
     use sdk::distribution::{
-        CoreNodeError, EpmdStrategy, NamedNodeConfig, NamedNodeError, NamedVm, VmClusterError,
+        DistNodeError, EpmdStrategy, NamedNodeConfig, NamedNodeError, NamedVm, VmClusterError,
     };
     use sdk::embed::{
         ApplicationBundle, BootError, RuntimeArchiveError, RuntimeBundle, SchedulerRuntimeError,
@@ -1892,16 +1888,16 @@ mod tests {
             crate::vm_cluster_mesh_failure(&cluster_error),
             Some(("a@127.0.0.1", "b@127.0.0.1"))
         );
-        let named = NamedNodeError::Node(CoreNodeError::NotListening);
+        let named = NamedNodeError::Node(DistNodeError::NotListening);
         assert_eq!(
             crate::named_node_distribution_source(&named),
             "not_listening"
         );
-        assert_eq!(named.to_string(), CoreNodeError::NotListening.to_string());
+        assert_eq!(named.to_string(), DistNodeError::NotListening.to_string());
         assert!(
             named
                 .source()
-                .is_some_and(|error| error.is::<CoreNodeError>())
+                .is_some_and(|error| error.is::<DistNodeError>())
         );
 
         let member_error = VmClusterError::Member {
@@ -1913,7 +1909,7 @@ mod tests {
         assert_eq!(name, "a@127.0.0.1");
         assert!(matches!(
             source,
-            NamedNodeError::Node(CoreNodeError::NotListening)
+            NamedNodeError::Node(DistNodeError::NotListening)
         ));
         assert!(
             member_error
@@ -2022,8 +2018,11 @@ mod wave_f_sdk_facade_contracts {
         erl_math::fiber::abs(fiber, -12)
     }
 
+    const _: fn(&mut Fiber<'_>) -> Result<i64, ImportError> = fiber_cohort_contract;
+
     #[test]
     fn facade_run_monitored_cohort_and_typed_bif_work() {
+        let _ = fiber_cohort_contract as fn(&mut Fiber<'_>) -> Result<i64, ImportError>;
         let (res, stop) = Vm::run_blocking(VmConfig::new(), |node| -> Result<i64, String> {
             let timeout = Duration::from_secs(5);
             let doubled: i64 = node

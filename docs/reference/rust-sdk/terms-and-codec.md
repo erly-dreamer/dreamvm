@@ -268,13 +268,12 @@ worker.send(tag).await?;
 ## Implement the codec by hand
 
 Most types derive both traits. A manual implementation writes into a
-`TermSink` and reads from a `TurnDecoder` lent for one decoding turn; both use
-the codec's own error types:
+`dreamvm::codec::raw::TermSink` and reads from a `TurnDecoder` lent for one
+decoding turn; both use the codec's own error types:
 
 ```rust
-use dreamvm::codec::{
-    BrandWord, Decode, DecodeError, Encode, EncodeError, RawWord, TermSink, TurnDecoder,
-};
+use dreamvm::codec::raw::{BrandWord, RawWord, TermSink, TurnDecoder};
+use dreamvm::codec::{Decode, DecodeError, Encode, EncodeError};
 
 /// Milliseconds on the wire, `std::time::Duration` in Rust.
 struct Millis(std::time::Duration);

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use dreamvm_acceptance::pki::ClusterPki;
 use dreamvm_cluster::{
-    CoreMonitorNodesOpts, CoreNodesKind, CoreTlsConfig, EpmdStrategy, LocalCluster,
-    LocalClusterConfig, LocalClusterNodeConfig,
+    CoreMonitorNodesOpts, EpmdStrategy, LocalCluster, LocalClusterConfig, LocalClusterNodeConfig,
+    NodeTlsConfig, NodeVisibility,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, PidSlotDirectory, fold_signal_into_actor};
 use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
@@ -93,7 +93,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             .node_with(
                 n1.clone(),
                 LocalClusterNodeConfig::new()
-                    .tls(CoreTlsConfig::mutual_auth(
+                    .tls(NodeTlsConfig::mutual_auth(
                         &pki.node_dist[0].cert_pem,
                         &pki.node_dist[0].key_pem,
                         &pki.ca_pem,
@@ -102,7 +102,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             )
             .node_with(
                 n2.clone(),
-                LocalClusterNodeConfig::new().tls(CoreTlsConfig::mutual_auth(
+                LocalClusterNodeConfig::new().tls(NodeTlsConfig::mutual_auth(
                     &pki.node_dist[1].cert_pem,
                     &pki.node_dist[1].key_pem,
                     &pki.ca_pem,
@@ -110,7 +110,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             )
             .node_with(
                 n3.clone(),
-                LocalClusterNodeConfig::new().tls(CoreTlsConfig::mutual_auth(
+                LocalClusterNodeConfig::new().tls(NodeTlsConfig::mutual_auth(
                     &pki.node_dist[2].cert_pem,
                     &pki.node_dist[2].key_pem,
                     &pki.ca_pem,
@@ -125,7 +125,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
             cluster
                 .node(member)
                 .unwrap()
-                .nodes(CoreNodesKind::Visible)
+                .nodes(NodeVisibility::Visible)
                 .len(),
             2,
             "member {member:?} must see both TLS peers"
@@ -185,7 +185,7 @@ async fn three_node_tls_mesh_forms_converges_and_nodedowns() {
         .unwrap();
 
     assert_eq!(
-        cluster.node(&n1).unwrap().nodes(CoreNodesKind::Visible),
+        cluster.node(&n1).unwrap().nodes(NodeVisibility::Visible),
         vec![n2.clone()]
     );
 

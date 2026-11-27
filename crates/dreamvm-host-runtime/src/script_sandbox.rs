@@ -29,7 +29,7 @@ use dreamvm_nif::core_codec::{
 
 #[cfg(feature = "jit")]
 use crate::core_vm::CoreJitBackend;
-use crate::core_vm::{CoreVm, CoreVmConfig, CoreVmError, retain_core_bif_registrations};
+use crate::core_vm::{IsolateBootError, VmIsolate, VmIsolateConfig, retain_core_bif_registrations};
 use crate::isolate::{
     AuditEvent, AuditRecord, AuditSink, ClockEntropyProvider, ExhaustionPolicy, IsolateConfig,
     IsolateId, IsolateMemoryQuota, IsolateMemorySnapshot, VirtualIoRealm,
@@ -57,7 +57,7 @@ fn cached_base_frozen_atoms() -> Result<Arc<FrozenAtomBase>, ScriptSandboxError>
     });
     match res {
         Ok(base) => Ok(Arc::clone(base)),
-        Err(detail) => Err(ScriptSandboxError::Vm(CoreVmError::BeamLoad {
+        Err(detail) => Err(ScriptSandboxError::Vm(IsolateBootError::BeamLoad {
             label: "frozen_atoms".to_owned(),
             detail: detail.clone(),
         })),
@@ -81,7 +81,7 @@ pub enum ScriptSandboxError {
     Snapshot(#[from] SnapshotDecodeError),
     /// Loading `.beam` bytecode or creating the underlying isolate failed.
     #[error("failed to initialize sandbox VM: {0}")]
-    Vm(#[from] CoreVmError),
+    Vm(#[from] IsolateBootError),
     /// Cranelift JIT execution was requested without the `jit` Cargo feature enabled.
     #[error("Cranelift JIT execution requires the `jit` feature on `dreamvm`")]
     JitUnavailable,
@@ -440,7 +440,7 @@ impl ScriptSandboxBuilder {
             .with_audit_sink(audit_bridge);
 
         let mut vm = if let Some(image) = &self.boot_image {
-            CoreVm::isolate_from_snapshot(image, iso_cfg)?
+            VmIsolate::isolate_from_snapshot(image, iso_cfg)?
         } else {
             let _ = retain_core_bif_registrations();
             let frozen_base = cached_base_frozen_atoms()?;
@@ -452,14 +452,14 @@ impl ScriptSandboxBuilder {
                 iso_cfg.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
             )
             .unwrap_or(ProcessLimit::DEFAULT);
-            let vm_cfg = CoreVmConfig {
+            let vm_cfg = VmIsolateConfig {
                 schedulers: 1,
                 multi_threaded: false,
                 max_turns: 2_000_000,
                 unicode_stdio: true,
                 seed,
-                process_limit: proc_limit,
-                atom_limit: AtomLimit::DEFAULT,
+                process_limit: proc_limit.into(),
+                atom_limit: crate::sdk::AtomLimit::DEFAULT,
                 environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                     core::iter::empty::<(&str, &str)>(),
                 )),
@@ -467,7 +467,7 @@ impl ScriptSandboxBuilder {
             };
             let (atoms, st) = build_isolate_atoms_and_state(frozen_base, iso_cfg);
             let mut vm = st.enter_scope(|| {
-                CoreVm::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st)))
+                VmIsolate::with_config_and_atoms(vm_cfg, atoms, Some(Arc::clone(&st)))
             });
             if self.policy.surface >= SandboxSurface::VirtualNode {
                 st.enter_scope(|| vm.preload_boot_support_modules())?;
@@ -779,11 +779,11 @@ impl_script_call_args_tuple!(8 => (0, T0), (1, T1), (2, T2), (3, T3), (4, T4), (
 
 /// Synchronous, Tokio-free BEAM script sandbox executing on the calling Rust thread.
 ///
-/// A `ScriptSandbox` owns one isolated single-scheduler [`CoreVm`] configured with a
+/// A `ScriptSandbox` owns one isolated single-scheduler [`VmIsolate`] configured with a
 /// capability-bounded [`SandboxPolicy`], [`IsolateMemoryQuota`], and split atom table,
 /// requiring zero Tokio runtime and spawning zero background VM threads.
 pub struct ScriptSandbox {
-    vm: CoreVm,
+    vm: VmIsolate,
     counters: Arc<SandboxAuditCounters>,
 }
 
@@ -1242,5 +1242,5 @@ impl ScriptSandbox {
 }
 
 /// Type-level proof helper ensuring `NodeIdentityTable` / `SharedColdResourceTable` imports
-/// stay aligned with [`CoreVm`].
+/// stay aligned with [`VmIsolate`].
 const _: fn(&NodeIdentityTable, &SharedColdResourceTable) = |_, _| {};

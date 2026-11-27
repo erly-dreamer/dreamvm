@@ -1,4 +1,4 @@
-//! Direct zero-copy Micro-Core `CoreBifRegistration` entries for `asn1rt_nif`:
+//! Direct zero-copy `CoreBifRegistration` entries for `asn1rt_nif`:
 //! `decode_ber_tlv/1`, `encode_ber_tlv/1`, and `encode_per_complete/1`.
 
 use std::sync::Arc;

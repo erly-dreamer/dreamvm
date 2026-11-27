@@ -7,8 +7,7 @@ use std::path::Path;
 use dreamvm_core_code::{CodePath, RuntimeBundle, RuntimeProfile};
 use dreamvm_core_exec::BEAM_INTERP_STACK_SIZE;
 use dreamvm_host_runtime::{
-    PrevalidatedBootImage, SnapshotCaptureError,
-    core_vm::{CoreVm, CoreVmConfig, CoreVmError},
+    IsolateBootError, PrevalidatedBootImage, SnapshotCaptureError, VmIsolate, VmIsolateConfig,
 };
 
 /// Failure modes when capturing a build-time [`PrevalidatedBootImage`] from a [`RuntimeBundle`].
@@ -16,7 +15,7 @@ use dreamvm_host_runtime::{
 pub enum SnapshotBuildError {
     /// Initializing or loading a bundled `.beam` module failed.
     #[error("failed to warm runtime bundle for snapshot capture: {0}")]
-    Warmup(#[from] CoreVmError),
+    Warmup(#[from] IsolateBootError),
     /// Pre-listen snapshot capture failed closed.
     #[error("snapshot capture refused at before_listen barrier: {0}")]
     Capture(#[from] SnapshotCaptureError),
@@ -97,7 +96,7 @@ const ELIXIR_SNAPSHOT_CORE_MODULES: &[&str] = &[
     "Elixir.Logger",
 ];
 
-/// Pre-warms `bundle` on an isolated single-scheduler [`CoreVm`] up to the pre-I/O readiness
+/// Pre-warms `bundle` on an isolated single-scheduler [`VmIsolate`] up to the pre-I/O readiness
 /// barrier (`before_listen`) and returns a validated [`PrevalidatedBootImage`].
 ///
 /// # Errors
@@ -171,15 +170,15 @@ fn capture_inner(
     bundle: &RuntimeBundle,
     extra_support_modules: &[(&str, &[u8])],
 ) -> Result<PrevalidatedBootImage, SnapshotBuildError> {
-    let cfg = CoreVmConfig {
+    let cfg = VmIsolateConfig {
         schedulers: 1,
         multi_threaded: false,
         max_turns: 1_000_000,
         unicode_stdio: true,
         seed: 0x5EED_5A91_2026_0001,
-        ..CoreVmConfig::default()
+        ..VmIsolateConfig::default()
     };
-    let mut vm = CoreVm::with_config(cfg);
+    let mut vm = VmIsolate::with_config(cfg);
 
     let mut code_path = CodePath::new();
     bundle.install(&mut code_path);

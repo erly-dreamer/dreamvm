@@ -8,13 +8,13 @@
 
 #![cfg(feature = "beam")]
 
-use dreamvm_host_runtime::core_vm::{CodePath, Vm};
+use dreamvm_host_runtime::core_vm::{CodePath, VmIsolate};
 use dreamvm_test::toolchain::OtpInstallation;
 use erly_etf::Term;
 #[path = "support/selected_value.rs"]
 mod selected_value;
 
-fn run_cycles(vm: &mut Vm, target: &[u8], cycles: u8) {
+fn run_cycles(vm: &mut VmIsolate, target: &[u8], cycles: u8) {
     let result = selected_value::run_etf(
         vm,
         "literal_reload_probe",
@@ -31,7 +31,7 @@ fn run_cycles(vm: &mut Vm, target: &[u8], cycles: u8) {
 #[test]
 fn reload_cycles_reclaim_purged_module_literals() {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
-    let mut vm = Vm::new();
+    let mut vm = VmIsolate::new();
     vm.configure_code_path(CodePath::from_dirs(
         otp.ebin_dirs().expect("OTP ebin directories"),
     ));
@@ -64,6 +64,6 @@ fn reload_cycles_reclaim_purged_module_literals() {
     );
 }
 
-fn vm_pool_stats(vm: &Vm) -> dreamvm_core_heap::literal_pool::LiteralPoolStats {
+fn vm_pool_stats(vm: &VmIsolate) -> dreamvm_core_heap::literal_pool::LiteralPoolStats {
     vm.code_server().literal_pool().stats()
 }

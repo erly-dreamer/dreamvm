@@ -149,9 +149,7 @@ impl TypedGenServer for ReportingFinisher {
 
     fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
         if let Some(observer) = self.observer {
-            context
-                .node()
-                .core()
+            dreamvm_host_runtime::internal_seams::node_core(context.node())
                 .send(observer, &atom("terminated"))
                 .expect("observer is alive");
         }
@@ -235,7 +233,7 @@ fn typed_stop_with_reply_terminates_before_replying_like_otp() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
-/// Started by `dreamvm:spawn_native/2` with the pid its `terminate` tells;
+/// Started by `dreamvm_native:spawn_link/2` with the pid its `terminate` tells;
 /// traps exits when `TRAP` is true.
 struct ParentLinked<const TRAP: bool> {
     observer: Pid,
@@ -251,9 +249,7 @@ impl<const TRAP: bool> TypedGenServer for ParentLinked<TRAP> {
     }
 
     fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
-        context
-            .node()
-            .core()
+        dreamvm_host_runtime::internal_seams::node_core(context.node())
             .send(self.observer, &atom("terminated"))
             .expect("observer is alive");
     }
@@ -523,5 +519,106 @@ fn typed_services_answer_sys_like_a_gen_server() {
         service.call_blocking(Count, Duration::from_secs(5)),
         Err(dreamvm_host_runtime::CallError::ServerDown(_))
     ));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+struct DormantCounter(i64);
+
+impl dreamvm_host_runtime::TypedHibernate for DormantCounter {
+    type Dormant = i64;
+
+    fn hibernate(self) -> Self::Dormant {
+        self.0
+    }
+
+    fn resume(dormant: Self::Dormant) -> Result<Self, OwnedTerm> {
+        Ok(Self(dormant))
+    }
+}
+
+impl TypedGenServer for DormantCounter {
+    type Calls = Count;
+    type Cast = Atom;
+    type Info = NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        cast: Atom,
+        _: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        if cast == atom("bump") {
+            self.0 += 1;
+        }
+        dreamvm_host_runtime::TypedAction::Hibernate
+    }
+}
+
+impl HandleCall<Count> for DormantCounter {
+    fn handle_call(&mut self, _: Count, _: &mut ServiceContext<'_>) -> TypedCallReply<i64, Self> {
+        TypedCallReply::Reply(self.0)
+    }
+}
+
+#[test]
+fn hibernating_service_spec_is_repeatable_and_once_spawns_work_directly() {
+    let vm = boot();
+    let node = vm.node();
+    let spec = ServiceSpec::hibernating_typed(
+        || DormantCounter(41),
+        dreamvm_host_runtime::HibernateAfter::After(Duration::from_millis(5)),
+    )
+    .registered(atom("repeatable_hib_counter"));
+
+    let handle = node
+        .spawn_service_blocking(spec.clone())
+        .expect("first spawn of hibernating_typed succeeds");
+    assert_eq!(
+        node.whereis("repeatable_hib_counter").map(|h| h.pid()),
+        Some(handle.pid())
+    );
+
+    node.cast_blocking(atom("repeatable_hib_counter"), atom("bump"))
+        .expect("cast registered hibernating service");
+    let total: i64 = node
+        .call_blocking(
+            atom("repeatable_hib_counter"),
+            Count,
+            Duration::from_secs(5),
+        )
+        .expect("call registered hibernating service after wake");
+    assert_eq!(total, 42);
+
+    let second = node
+        .spawn_service_blocking(spec.named("repeatable_hib_counter_2"))
+        .expect("cloning a ServiceSpec spawns a fresh independent instance");
+    assert_ne!(second.pid(), handle.pid());
+    let second_total: i64 = node
+        .call_blocking(
+            atom("repeatable_hib_counter_2"),
+            Count,
+            Duration::from_secs(5),
+        )
+        .expect("call second hibernating service");
+    assert_eq!(second_total, 41);
+
+    let hib_once = node
+        .spawn_hibernating_service_once_blocking(
+            DormantCounter(10),
+            dreamvm_host_runtime::HibernateAfter::After(Duration::from_millis(5)),
+        )
+        .expect("spawn_hibernating_service_once_blocking succeeds");
+    let hib_once_val: i64 = hib_once
+        .call_blocking(Count, Duration::from_secs(5))
+        .expect("call direct hibernating once service");
+    assert_eq!(hib_once_val, 10);
+
+    let _plain = node
+        .spawn_named_service_once_blocking(atom("once_plain_tally"), Tally { count: 7 })
+        .expect("spawn_named_service_once_blocking succeeds");
+    let plain_val: i64 = node
+        .call_blocking(atom("once_plain_tally"), Count, Duration::from_secs(5))
+        .expect("call registered one-shot service");
+    assert_eq!(plain_val, 7);
+
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

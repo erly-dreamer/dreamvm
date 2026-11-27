@@ -2,7 +2,7 @@
 
 //! Assembled virtual machine over the generational `dreamvm-core-*` runtime.
 //!
-//! [`CoreVm`] pairs a multi-scheduler [`SimCluster`] with the two-generation
+//! [`VmIsolate`] pairs a multi-scheduler [`SimCluster`] with the two-generation
 //! `dreamvm-core-code` [`CodeServer`], lazy `.beam`
 //! autoloading from [`CodePath`] (including embedded OTP and Elixir archives),
 //! non-interactive kernel I/O (`user`, `standard_error`, `init`, `user_drv`),
@@ -44,7 +44,8 @@ const DREAMVM_DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.
 const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_kernel.beam");
 
 /// Returns a deterministic SHA-256 fingerprint over all embedded boot-support `.beam` blobs
-/// preloaded by [`CoreVm::preload_boot_support_modules`].
+/// preloaded by [`VmIsolate::preload_boot_support_modules`].
+#[doc(hidden)]
 #[must_use]
 pub fn boot_support_modules_fingerprint() -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -129,12 +130,12 @@ pub trait CoreJitBackend: Send + Sync {
         None
     }
 
-    /// Returns a per-worker BEAM runner factory backed by a live [`CoreSliceBudgetHandle`].
+    /// Returns a per-worker BEAM runner factory backed by a live [`SliceBudgetHandle`].
     ///
     /// Defaults to [`Self::multi_pool_beam_factory`] with the handle's current budget.
     fn multi_pool_beam_factory_with_handle(
         &self,
-        slice_budget: CoreSliceBudgetHandle,
+        slice_budget: SliceBudgetHandle,
     ) -> Option<dreamvm_core_exec::cluster::CustomBeamFactory> {
         self.multi_pool_beam_factory(slice_budget.load_turn_budget())
     }
@@ -145,20 +146,20 @@ pub const DEFAULT_SLICE_REDUCTIONS: u32 = dreamvm_core_actor::CONTEXT_REDS;
 
 /// Per-VM scheduler preemption slice policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoreSlicePolicy {
+pub enum SlicePolicy {
     /// Preempt BEAM processes after `N` reductions per turn (default `4000`).
     Preemptive(NonZeroU32),
     /// Run cooperatively until yield, wait, exit, or halt (`u32::MAX` turn budget).
     Cooperative,
 }
 
-impl Default for CoreSlicePolicy {
+impl Default for SlicePolicy {
     fn default() -> Self {
         Self::Preemptive(NonZeroU32::new(DEFAULT_SLICE_REDUCTIONS).expect("4000 is non-zero"))
     }
 }
 
-impl CoreSlicePolicy {
+impl SlicePolicy {
     /// Returns `true` when cooperative scheduling is selected.
     #[must_use]
     pub const fn is_cooperative(self) -> bool {
@@ -185,20 +186,20 @@ impl CoreSlicePolicy {
 
 /// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
 #[derive(Clone, Debug)]
-pub struct CoreSliceBudgetHandle {
+pub struct SliceBudgetHandle {
     raw: Arc<AtomicU32>,
 }
 
-impl Default for CoreSliceBudgetHandle {
+impl Default for SliceBudgetHandle {
     fn default() -> Self {
-        Self::new(CoreSlicePolicy::default())
+        Self::new(SlicePolicy::default())
     }
 }
 
-impl CoreSliceBudgetHandle {
+impl SliceBudgetHandle {
     /// Creates a new handle initialized from `policy`.
     #[must_use]
-    pub fn new(policy: CoreSlicePolicy) -> Self {
+    pub fn new(policy: SlicePolicy) -> Self {
         Self {
             raw: Arc::new(AtomicU32::new(policy.as_encoded_u32())),
         }
@@ -212,17 +213,17 @@ impl CoreSliceBudgetHandle {
         if v == 0 { u32::MAX } else { v }
     }
 
-    /// Returns the active [`CoreSlicePolicy`].
+    /// Returns the active [`SlicePolicy`].
     #[inline]
     #[must_use]
-    pub fn policy(&self) -> CoreSlicePolicy {
+    pub fn policy(&self) -> SlicePolicy {
         NonZeroU32::new(self.raw.load(Ordering::Relaxed))
-            .map_or(CoreSlicePolicy::Cooperative, CoreSlicePolicy::Preemptive)
+            .map_or(SlicePolicy::Cooperative, SlicePolicy::Preemptive)
     }
 
     /// Updates the live slice policy.
     #[inline]
-    pub fn store_policy(&self, policy: CoreSlicePolicy) {
+    pub fn store_policy(&self, policy: SlicePolicy) {
         self.raw.store(policy.as_encoded_u32(), Ordering::Relaxed);
     }
 
@@ -233,9 +234,9 @@ impl CoreSliceBudgetHandle {
     }
 }
 
-/// Errors produced when configuring or updating a VM's [`CoreSlicePolicy`].
+/// Errors produced when configuring or updating a VM's [`SlicePolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum CoreSlicePolicyError {
+pub enum SlicePolicyError {
     /// Cooperative scheduling cannot be combined with a finite-fuel sandboxed isolate.
     #[error("cooperative scheduling is incompatible with a sandboxed isolate's finite fuel budget")]
     CooperativeUnsupportedInIsolate,
@@ -248,7 +249,7 @@ pub enum CoreSlicePolicyError {
 #[doc(hidden)]
 #[must_use]
 pub fn make_live_interp_beam_factory(
-    slice_budget: CoreSliceBudgetHandle,
+    slice_budget: SliceBudgetHandle,
     initial_pool_budget: u32,
 ) -> dreamvm_core_exec::cluster::CustomBeamFactory {
     Arc::new(move || {
@@ -357,8 +358,9 @@ pub fn make_live_interp_beam_factory(
 }
 
 /// Live and peak byte counts reported by `OriginAlloc` across runtime categories.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CoreMemorySnapshot {
+pub struct VmMemorySnapshot {
     /// Live bytes held by actor heaps, mailboxes, and signal queues.
     pub processes_bytes: usize,
     /// Peak bytes held by actor heaps, mailboxes, and signal queues.
@@ -377,7 +379,7 @@ pub struct CoreMemorySnapshot {
     pub ets_peak_bytes: usize,
 }
 
-impl CoreMemorySnapshot {
+impl VmMemorySnapshot {
     /// Reads the current process-wide `OriginAlloc` counters.
     #[must_use]
     pub fn capture() -> Self {
@@ -403,9 +405,9 @@ impl CoreMemorySnapshot {
     }
 }
 
-/// Runtime configuration for [`CoreVm`].
+/// Runtime configuration for [`VmIsolate`].
 #[derive(Clone, Debug)]
-pub struct CoreVmConfig {
+pub struct VmIsolateConfig {
     /// Number of scheduler shards (`>= 1`).
     pub schedulers: usize,
     /// When `true` and `schedulers > 1`, spawns real OS worker threads (`MultiSchedulerPool`).
@@ -420,17 +422,38 @@ pub struct CoreVmConfig {
     /// Deterministic scheduler PRNG seed.
     pub seed: u64,
     /// Process-table capacity (`erl +P`). Spawning past it raises `system_limit`.
-    pub process_limit: dreamvm_core_actor::ProcessLimit,
+    pub process_limit: crate::sdk::ProcessLimit,
     /// Atom-table capacity (`erl +t`). A new atom past it stops the VM with status 1.
-    pub atom_limit: dreamvm_core_word::AtomLimit,
+    pub atom_limit: crate::sdk::AtomLimit,
     /// The VM's environment table: what `os:getenv/1` reads, `os:putenv/2`
     /// writes, and every child process starts from.
+    ///
+    /// [`VmIsolateConfig::default`] starts with an empty environment so isolates do not
+    /// inherit host OS environment variables unless configured explicitly.
     pub environment: Arc<dreamvm_resources::env_store::EnvStore>,
     /// Per-VM scheduler preemption slice policy (`Preemptive(4000)` by default).
-    pub slice_policy: CoreSlicePolicy,
+    pub slice_policy: SlicePolicy,
 }
 
-impl Default for CoreVmConfig {
+impl VmIsolateConfig {
+    /// Default deterministic scheduler PRNG seed when none is specified.
+    pub const DEFAULT_SEED: u64 = 0xC0DE_2905_2026;
+
+    /// Returns [`Self::default`] populated with a snapshot of the host OS environment.
+    #[must_use]
+    pub fn with_host_env() -> Self {
+        Self::default().inherit_host_env()
+    }
+
+    /// Replaces `self.environment` with a snapshot of the host OS environment.
+    #[must_use]
+    pub fn inherit_host_env(mut self) -> Self {
+        self.environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_host());
+        self
+    }
+}
+
+impl Default for VmIsolateConfig {
     fn default() -> Self {
         let schedulers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
         Self {
@@ -438,11 +461,13 @@ impl Default for CoreVmConfig {
             multi_threaded: false,
             max_turns: 2_000_000,
             unicode_stdio: host_locale_is_utf8(),
-            seed: 0xC0DE_2905_2026,
-            process_limit: dreamvm_core_actor::ProcessLimit::DEFAULT,
-            atom_limit: dreamvm_core_word::AtomLimit::DEFAULT,
-            environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
-            slice_policy: CoreSlicePolicy::default(),
+            seed: Self::DEFAULT_SEED,
+            process_limit: crate::sdk::ProcessLimit::DEFAULT,
+            atom_limit: crate::sdk::AtomLimit::DEFAULT,
+            environment: Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                core::iter::empty::<(&str, &str)>(),
+            )),
+            slice_policy: SlicePolicy::default(),
         }
     }
 }
@@ -464,9 +489,9 @@ pub fn host_locale_is_utf8() -> bool {
     false
 }
 
-/// Outcome of executing an entry call or boot action on [`CoreVm`].
+/// Outcome of executing an entry call or boot action on [`VmIsolate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CoreExecOutcome {
+pub enum ExecOutcome {
     /// The entry process returned normally with an Erlang term.
     Value(EtfTerm),
     /// The VM halted explicitly via `erlang:halt` or `init:stop` with `status`.
@@ -480,9 +505,9 @@ pub enum CoreExecOutcome {
     },
 }
 
-/// Errors produced when loading bytecode or driving [`CoreVm`].
+/// Errors produced when configuring, booting, loading bytecode into, or driving a [`VmIsolate`].
 #[derive(Debug, thiserror::Error)]
-pub enum CoreVmError {
+pub enum IsolateBootError {
     /// Reading a `.beam` file from disk failed.
     #[error("failed to read {path}: {source}")]
     Io {
@@ -518,33 +543,368 @@ pub enum CoreVmError {
     },
     /// Invalid or incompatible slice preemption policy configuration.
     #[error(transparent)]
-    SlicePolicy(#[from] CoreSlicePolicyError),
+    SlicePolicy(#[from] SlicePolicyError),
+    /// Decoding or rehydrating a [`crate::snapshot::PrevalidatedBootImage`] failed.
+    #[error(transparent)]
+    SnapshotDecode(#[from] crate::snapshot::SnapshotDecodeError),
+    /// Incompatible builder or isolate configuration options were combined.
+    #[error("invalid isolate configuration: {0}")]
+    InvalidConfig(String),
 }
 
-/// Reduction and idle-wait budget for [`CoreVm::run_scheduled_etf_bounded`].
-///
-/// - `max_reductions` bounds cumulative reductions across the entry process and
-///   any processes running while it is active, checked between scheduler turns.
-/// - `max_idle` bounds time spent with nothing runnable. Each VM timer wait is
-///   charged before sleeping, so a timer further away than what remains ends
-///   the run immediately without sleeping. Runnable processes never consume the
-///   idle budget.
-/// - Neither limit interrupts native code that does not yield, and neither
-///   bounds memory.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct EntryBudget {
-    /// Maximum reductions the run may consume.
-    pub max_reductions: u64,
-    /// Maximum time the run may wait with nothing runnable.
-    pub max_idle: std::time::Duration,
+/// Builder for configuring and booting a [`VmIsolate`].
+#[derive(Debug, Default)]
+#[must_use = "a VM isolate builder does nothing until `.build()` is called"]
+pub struct VmIsolateBuilder {
+    vm_config_override: Option<VmIsolateConfig>,
+    schedulers: Option<usize>,
+    multi_threaded: Option<bool>,
+    max_turns: Option<usize>,
+    seed: Option<u64>,
+    process_limit: Option<crate::sdk::ProcessLimit>,
+    atom_limit: Option<crate::sdk::AtomLimit>,
+    slice_policy: Option<SlicePolicy>,
+    inherit_host_env: bool,
+    isolate_config: Option<crate::isolate::IsolateConfig>,
+    boot_image: Option<Arc<crate::snapshot::PrevalidatedBootImage>>,
+    beam_modules: Vec<(Vec<u8>, String)>,
+    preload_boot_support: Option<bool>,
 }
 
-/// Why [`CoreVm::run_scheduled_etf_bounded`] ended without returning a [`CoreExecOutcome`].
+impl VmIsolateBuilder {
+    /// Creates a new builder with [`VmIsolateConfig::default`] (empty guest environment).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replaces the base [`VmIsolateConfig`].
+    ///
+    /// Any per-field setter called after [`Self::vm_config`] overrides the corresponding field
+    /// on `config`; calling [`Self::vm_config`] resets earlier per-field overrides to `config`.
+    pub fn vm_config(mut self, config: VmIsolateConfig) -> Self {
+        self.vm_config_override = Some(config);
+        self.schedulers = None;
+        self.multi_threaded = None;
+        self.max_turns = None;
+        self.seed = None;
+        self.process_limit = None;
+        self.atom_limit = None;
+        self.slice_policy = None;
+        self.inherit_host_env = false;
+        self
+    }
+
+    /// Snapshots the host OS environment into the non-sandboxed [`VmIsolate`] environment store.
+    ///
+    /// Unsupported when [`Self::isolate_config`] is active (`SandboxedIsolate` keeps guest
+    /// environment empty unless explicitly populated via [`VmIsolateConfig::environment`]).
+    pub fn inherit_host_env(mut self) -> Self {
+        self.inherit_host_env = true;
+        self
+    }
+
+    /// Configures capability-gated [`crate::isolate::VmProfile::SandboxedIsolate`] execution.
+    pub fn isolate_config(mut self, config: crate::isolate::IsolateConfig) -> Self {
+        self.isolate_config = Some(config);
+        self
+    }
+
+    /// Rehydrates the isolate zero-copy from a shared [`crate::snapshot::PrevalidatedBootImage`].
+    pub fn boot_image(mut self, image: Arc<crate::snapshot::PrevalidatedBootImage>) -> Self {
+        self.boot_image = Some(image);
+        self
+    }
+
+    /// Loads an additional host-trusted compiled `.beam` module during `.build()`.
+    ///
+    /// When [`Self::isolate_config`] is active, module atoms are sealed into the shared
+    /// [`dreamvm_core_word::FrozenAtomBase`] before the tenant atom delta starts (burning zero
+    /// tenant `max_delta_atoms`), and the module is recorded in the non-shadowable boot module
+    /// set before tenant `CodeLoadPolicy` hooks attach.
+    pub fn with_beam_module(mut self, bytes: impl Into<Vec<u8>>, label: impl Into<String>) -> Self {
+        self.beam_modules.push((bytes.into(), label.into()));
+        self
+    }
+
+    /// Controls whether embedded boot-support `.beam` modules are preloaded during `.build()`.
+    pub fn preload_boot_support(mut self, preload: bool) -> Self {
+        self.preload_boot_support = Some(preload);
+        self
+    }
+
+    /// Sets the number of scheduler shards (`>= 1`).
+    pub fn schedulers(mut self, schedulers: usize) -> Self {
+        self.schedulers = Some(schedulers);
+        self
+    }
+
+    /// Enables OS worker threads when `schedulers > 1` (unsupported in sandboxed isolates and
+    /// snapshot rehydration).
+    pub fn multi_threaded(mut self, multi_threaded: bool) -> Self {
+        self.multi_threaded = Some(multi_threaded);
+        self
+    }
+
+    /// Sets the hard turn ceiling per top-level invocation.
+    pub fn max_turns(mut self, max_turns: usize) -> Self {
+        self.max_turns = Some(max_turns);
+        self
+    }
+
+    /// Sets the deterministic scheduler PRNG seed.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    /// Sets the live process-table capacity (`erl +P`).
+    pub fn process_limit(mut self, limit: impl Into<crate::sdk::ProcessLimit>) -> Self {
+        self.process_limit = Some(limit.into());
+        self
+    }
+
+    /// Sets the atom-table capacity (`erl +t`).
+    pub fn atom_limit(mut self, limit: impl Into<crate::sdk::AtomLimit>) -> Self {
+        self.atom_limit = Some(limit.into());
+        self
+    }
+
+    /// Sets the per-turn reduction preemption slice policy.
+    pub fn slice_policy(mut self, policy: SlicePolicy) -> Self {
+        self.slice_policy = Some(policy);
+        self
+    }
+
+    /// Builds and initializes the configured [`VmIsolate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IsolateBootError`] if snapshot rehydration, slice policy or configuration
+    /// validation, boot-support preloading, or `.beam` module loading fails.
+    pub fn build(self) -> Result<VmIsolate, IsolateBootError> {
+        let base_override = self.vm_config_override.as_ref();
+        let raw_schedulers = self
+            .schedulers
+            .or_else(|| base_override.map(|c| c.schedulers));
+        if raw_schedulers == Some(0) {
+            return Err(IsolateBootError::InvalidConfig(
+                "schedulers must be >= 1".to_owned(),
+            ));
+        }
+        let effective_mt = self
+            .multi_threaded
+            .or_else(|| base_override.map(|c| c.multi_threaded))
+            .unwrap_or(false);
+        let effective_max_turns = self
+            .max_turns
+            .or_else(|| base_override.map(|c| c.max_turns));
+        let explicit_seed = self.seed.or_else(|| {
+            base_override.and_then(|c| (c.seed != VmIsolateConfig::DEFAULT_SEED).then_some(c.seed))
+        });
+        let effective_process_limit = self
+            .process_limit
+            .or_else(|| base_override.map(|c| c.process_limit));
+        let effective_atom_limit = self
+            .atom_limit
+            .or_else(|| base_override.map(|c| c.atom_limit));
+        let effective_slice_override = self
+            .slice_policy
+            .or_else(|| base_override.map(|c| c.slice_policy));
+
+        if self.inherit_host_env && self.isolate_config.is_some() {
+            return Err(IsolateBootError::InvalidConfig(
+                "inherit_host_env is unsupported in SandboxedIsolate".to_owned(),
+            ));
+        }
+
+        let empty_env = || {
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                core::iter::empty::<(&str, &str)>(),
+            ))
+        };
+
+        match (self.boot_image, self.isolate_config) {
+            (Some(image), Some(mut iso_cfg)) => {
+                let effective_slice = effective_slice_override.unwrap_or(iso_cfg.slice_policy);
+                if effective_slice.is_cooperative() || iso_cfg.slice_policy.is_cooperative() {
+                    return Err(IsolateBootError::SlicePolicy(
+                        SlicePolicyError::CooperativeUnsupportedInIsolate,
+                    ));
+                }
+                iso_cfg.slice_policy = effective_slice;
+
+                if effective_mt {
+                    return Err(IsolateBootError::InvalidConfig(
+                        "multi_threaded execution is unsupported in SandboxedIsolate".to_owned(),
+                    ));
+                }
+
+                let default_seed = match iso_cfg.io_realm.clock_entropy {
+                    crate::isolate::ClockEntropyProvider::DeterministicSim {
+                        entropy_seed, ..
+                    } => entropy_seed,
+                    _ => crate::snapshot::fresh_os_csprng_u64(),
+                };
+                let default_proc_limit = crate::sdk::ProcessLimit::from(
+                    dreamvm_core_actor::ProcessLimit::from_request(
+                        iso_cfg.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
+                    )
+                    .unwrap_or(dreamvm_core_actor::ProcessLimit::DEFAULT),
+                );
+
+                let vm_cfg = VmIsolateConfig {
+                    schedulers: raw_schedulers.unwrap_or(1).max(1),
+                    multi_threaded: false,
+                    max_turns: effective_max_turns.unwrap_or(2_000_000),
+                    unicode_stdio: base_override.map_or(image.unicode_stdio, |c| c.unicode_stdio),
+                    seed: explicit_seed.unwrap_or(default_seed),
+                    process_limit: effective_process_limit.unwrap_or(default_proc_limit),
+                    atom_limit: effective_atom_limit.unwrap_or(crate::sdk::AtomLimit::DEFAULT),
+                    environment: base_override
+                        .map_or_else(empty_env, |c| Arc::clone(&c.environment)),
+                    slice_policy: effective_slice,
+                };
+                let preload = self.preload_boot_support.unwrap_or(false);
+                VmIsolate::restore_from_snapshot_with_host_modules(
+                    &image,
+                    vm_cfg,
+                    Some(iso_cfg),
+                    effective_atom_limit.map(|l| l.0),
+                    preload,
+                    &self.beam_modules,
+                )
+            }
+            (Some(image), None) => {
+                if effective_mt {
+                    return Err(IsolateBootError::InvalidConfig(
+                        "multi_threaded execution is unsupported when restoring from PrevalidatedBootImage"
+                            .to_owned(),
+                    ));
+                }
+                let environment = if self.inherit_host_env {
+                    Arc::new(dreamvm_resources::env_store::EnvStore::from_host())
+                } else {
+                    base_override.map_or_else(empty_env, |c| Arc::clone(&c.environment))
+                };
+                let vm_cfg = VmIsolateConfig {
+                    schedulers: raw_schedulers.unwrap_or(1).max(1),
+                    multi_threaded: false,
+                    max_turns: effective_max_turns.unwrap_or(2_000_000),
+                    unicode_stdio: base_override.map_or(image.unicode_stdio, |c| c.unicode_stdio),
+                    seed: explicit_seed.unwrap_or_else(crate::snapshot::fresh_os_csprng_u64),
+                    process_limit: effective_process_limit
+                        .unwrap_or(crate::sdk::ProcessLimit::DEFAULT),
+                    atom_limit: effective_atom_limit.unwrap_or(crate::sdk::AtomLimit::DEFAULT),
+                    environment,
+                    slice_policy: effective_slice_override.unwrap_or_default(),
+                };
+                let preload = self.preload_boot_support.unwrap_or(false);
+                VmIsolate::restore_from_snapshot_with_host_modules(
+                    &image,
+                    vm_cfg,
+                    None,
+                    effective_atom_limit.map(|l| l.0),
+                    preload,
+                    &self.beam_modules,
+                )
+            }
+            (None, Some(mut iso_cfg)) => {
+                let effective_slice = effective_slice_override.unwrap_or(iso_cfg.slice_policy);
+                if effective_slice.is_cooperative() || iso_cfg.slice_policy.is_cooperative() {
+                    return Err(IsolateBootError::SlicePolicy(
+                        SlicePolicyError::CooperativeUnsupportedInIsolate,
+                    ));
+                }
+                iso_cfg.slice_policy = effective_slice;
+
+                if effective_mt {
+                    return Err(IsolateBootError::InvalidConfig(
+                        "multi_threaded execution is unsupported in SandboxedIsolate".to_owned(),
+                    ));
+                }
+
+                let default_seed = match iso_cfg.io_realm.clock_entropy {
+                    crate::isolate::ClockEntropyProvider::DeterministicSim {
+                        entropy_seed, ..
+                    } => entropy_seed,
+                    _ => crate::snapshot::fresh_os_csprng_u64(),
+                };
+                let default_proc_limit = crate::sdk::ProcessLimit::from(
+                    dreamvm_core_actor::ProcessLimit::from_request(
+                        iso_cfg.memory_quota.max_processes.clamp(1_024, 1_048_576) as u64,
+                    )
+                    .unwrap_or(dreamvm_core_actor::ProcessLimit::DEFAULT),
+                );
+
+                let vm_cfg = VmIsolateConfig {
+                    schedulers: raw_schedulers.unwrap_or(1).max(1),
+                    multi_threaded: false,
+                    max_turns: effective_max_turns.unwrap_or(2_000_000),
+                    unicode_stdio: base_override.is_none_or(|c| c.unicode_stdio),
+                    seed: explicit_seed.unwrap_or(default_seed),
+                    process_limit: effective_process_limit.unwrap_or(default_proc_limit),
+                    atom_limit: effective_atom_limit.unwrap_or(crate::sdk::AtomLimit::DEFAULT),
+                    environment: base_override
+                        .map_or_else(empty_env, |c| Arc::clone(&c.environment)),
+                    slice_policy: effective_slice,
+                };
+                let preload = self.preload_boot_support.unwrap_or(true);
+                VmIsolate::build_sandboxed_isolate_with(
+                    vm_cfg,
+                    iso_cfg,
+                    effective_atom_limit.map(|l| l.0),
+                    preload,
+                    &self.beam_modules,
+                )
+            }
+            (None, None) => {
+                let mut vm_cfg = self.vm_config_override.unwrap_or_default();
+                if let Some(s) = self.schedulers {
+                    vm_cfg.schedulers = s.max(1);
+                }
+                if let Some(mt) = self.multi_threaded {
+                    vm_cfg.multi_threaded = mt;
+                }
+                if let Some(turns) = self.max_turns {
+                    vm_cfg.max_turns = turns;
+                }
+                if let Some(seed) = self.seed {
+                    vm_cfg.seed = seed;
+                }
+                if let Some(pl) = self.process_limit {
+                    vm_cfg.process_limit = pl;
+                }
+                if let Some(al) = self.atom_limit {
+                    vm_cfg.atom_limit = al;
+                }
+                if let Some(sp) = self.slice_policy {
+                    vm_cfg.slice_policy = sp;
+                }
+                if self.inherit_host_env {
+                    vm_cfg.environment =
+                        Arc::new(dreamvm_resources::env_store::EnvStore::from_host());
+                }
+                let mut vm = VmIsolate::with_config(vm_cfg);
+                if self.preload_boot_support.unwrap_or(false) {
+                    vm.preload_boot_support_modules()?;
+                }
+                for (bytes, label) in self.beam_modules {
+                    vm.load_bytes(&bytes, &label)?;
+                }
+                Ok(vm)
+            }
+        }
+    }
+}
+
+pub use crate::sdk::EntryBudget;
+
+/// Why [`VmIsolate::run_scheduled_etf_bounded`] ended without returning an [`ExecOutcome`].
 #[derive(Debug, thiserror::Error)]
 pub enum BoundedRunError {
-    /// What [`CoreVm::run_scheduled_etf`] would have returned.
+    /// What [`VmIsolate::run_scheduled_etf`] would have returned.
     #[error(transparent)]
-    Vm(#[from] CoreVmError),
+    Vm(#[from] IsolateBootError),
     /// The run consumed more reductions than `budget.max_reductions`.
     #[error("the run used {used} reductions, more than its budget allows")]
     ReductionLimit {
@@ -583,17 +943,18 @@ enum CoreClusterBackend {
     Multi(MultiSchedulerPool),
 }
 
-/// Assembled virtual machine backed by `dreamvm-core-*`.
-pub struct CoreVm {
+/// Isolated BEAM virtual machine supporting snapshot capture/restore, finite-fuel stepping,
+/// and capability-gated [`crate::isolate::VmProfile::SandboxedIsolate`] execution.
+pub struct VmIsolate {
     cluster: CoreClusterBackend,
     dir: Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: Arc<AtomTable>,
     shared_cs: Arc<CodeServer>,
     code_path: Arc<RwLock<CodePath>>,
     #[cfg(feature = "ets")]
-    ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
     #[cfg(feature = "ets")]
-    _ets_guard: dreamvm_ets::core_rehost::CoreEtsBindingGuard,
+    _ets_guard: dreamvm_ets::registry::CoreEtsBindingGuard,
     #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     #[cfg(feature = "net")]
@@ -603,21 +964,21 @@ pub struct CoreVm {
     rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     subsystems: Arc<CoreVmSubsystems>,
     jit_backend: Option<Box<dyn CoreJitBackend>>,
-    config: CoreVmConfig,
-    slice_budget: CoreSliceBudgetHandle,
+    config: VmIsolateConfig,
+    slice_budget: SliceBudgetHandle,
     initial_multi_slice_budget: u32,
     kernel_io_ready: bool,
     os_signals: Option<dreamvm_resources::os_signal::OsSignalOwner>,
     isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
 }
 
-impl Default for CoreVm {
+impl Default for VmIsolate {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Drop for CoreVm {
+impl Drop for VmIsolate {
     fn drop(&mut self) {
         if let CoreClusterBackend::Multi(pool) = &mut self.cluster {
             pool.shutdown_and_join();
@@ -627,101 +988,9 @@ impl Drop for CoreVm {
     }
 }
 
-/// Why an expected `(module, function, arity)` export failed verification against [`CoreVm`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CoreBeamExportMismatch {
-    /// Target module is neither loaded nor discoverable on the VM's [`CodePath`],
-    /// and no linked BIF provides `module:function/arity`.
-    MissingModule {
-        /// Target module name.
-        module: String,
-        /// Target function name.
-        function: String,
-        /// Expected arity.
-        arity: u32,
-    },
-    /// Target module exports `function` at other arities, not `expected_arity`.
-    ArityMismatch {
-        /// Target module name.
-        module: String,
-        /// Target function name.
-        function: String,
-        /// Declared arity.
-        expected_arity: u32,
-        /// Sorted arities actually exported by the module or BIF table.
-        available_arities: Vec<u32>,
-    },
-    /// Target module is loaded, and `function` is not exported at any arity.
-    MissingExport {
-        /// Target module name.
-        module: String,
-        /// Target function name.
-        function: String,
-        /// Declared arity.
-        arity: u32,
-    },
-}
-
-impl std::fmt::Display for CoreBeamExportMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingModule {
-                module,
-                function,
-                arity,
-            } => write!(
-                f,
-                "module `{module}` (required by `{module}:{function}/{arity}`) is not loaded"
-            ),
-            Self::ArityMismatch {
-                module,
-                function,
-                expected_arity,
-                available_arities,
-            } => write!(
-                f,
-                "export `{module}:{function}/{expected_arity}` arity mismatch (exported arities: {available_arities:?})"
-            ),
-            Self::MissingExport {
-                module,
-                function,
-                arity,
-            } => write!(f, "export `{module}:{function}/{arity}` is missing"),
-        }
-    }
-}
-
-/// Structured error returned by [`CoreVm::verify_beam_module_exports`] when one or more
-/// declared imports do not match loaded modules or BIFs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoreBeamExportVerificationError {
-    /// Every mismatched or missing export found during verification.
-    pub mismatches: Vec<CoreBeamExportMismatch>,
-}
-
-impl std::fmt::Display for CoreBeamExportVerificationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "beam_module export verification failed ({} mismatch{}): ",
-            self.mismatches.len(),
-            if self.mismatches.len() == 1 { "" } else { "es" }
-        )?;
-        for (idx, m) in self.mismatches.iter().enumerate() {
-            if idx > 0 {
-                f.write_str("; ")?;
-            }
-            write!(f, "{m}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for CoreBeamExportVerificationError {}
-
-/// Shutdown summary produced when [`CoreVm::stop`] or [`CoreVm::run`] tears down a [`CoreVm`].
+/// Shutdown summary produced when [`VmIsolate::stop`] or [`VmIsolate::run`] tears down a [`VmIsolate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoreVmShutdownOutcome {
+pub enum VmIsolateShutdownOutcome {
     /// Scheduler pools and resource finalizers drained cleanly within budget.
     Drained,
     /// VM had already halted explicitly with `status` via `erlang:halt` or `init:stop`.
@@ -731,44 +1000,146 @@ pub enum CoreVmShutdownOutcome {
     },
 }
 
-impl CoreVm {
+impl VmIsolate {
     /// The settings, services, accounting, and environment this VM's code reads.
+    #[doc(hidden)]
     #[must_use]
     pub fn vm_context(&self) -> &Arc<dreamvm_resources::vm_settings::VmContext> {
         &self.subsystems.vm_context
     }
 
-    /// Creates a new [`CoreVm`] with default configuration and interpreted execution.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_config(CoreVmConfig::default())
+    /// Returns a [`VmIsolateBuilder`] for configuring and booting a [`VmIsolate`].
+    pub fn builder() -> VmIsolateBuilder {
+        VmIsolateBuilder::new()
     }
 
-    /// Creates a new [`CoreVm`] with explicit [`CoreVmConfig`].
+    pub(crate) fn cached_vm_boot_frozen_atoms()
+    -> Result<Arc<dreamvm_core_word::FrozenAtomBase>, IsolateBootError> {
+        static BOOT_BASE: std::sync::OnceLock<
+            Result<Arc<dreamvm_core_word::FrozenAtomBase>, String>,
+        > = std::sync::OnceLock::new();
+        let res = BOOT_BASE.get_or_init(|| {
+            let vm = Self::new();
+            vm.atoms().seal_to_frozen_base().map_err(|e| e.to_string())
+        });
+        match res {
+            Ok(base) => Ok(Arc::clone(base)),
+            Err(detail) => Err(IsolateBootError::BeamLoad {
+                label: "frozen_atoms".to_owned(),
+                detail: detail.clone(),
+            }),
+        }
+    }
+
+    pub(crate) fn preintern_support_and_host_beams(
+        base: Arc<dreamvm_core_word::FrozenAtomBase>,
+        atom_limit: dreamvm_core_word::AtomLimit,
+        preload_boot_support: bool,
+        beam_modules: &[(Vec<u8>, String)],
+    ) -> Result<Arc<dreamvm_core_word::FrozenAtomBase>, IsolateBootError> {
+        let vm_boot_base = Self::cached_vm_boot_frozen_atoms()?;
+        let staging = AtomTable::with_frozen_base_and_limit(base, atom_limit);
+        for (_, boot_atom) in vm_boot_base.iter() {
+            staging.try_intern(boot_atom).map_err(|e| {
+                IsolateBootError::InvalidConfig(format!("boot atom limit exceeded: {e:?}"))
+            })?;
+        }
+        let opts = dreamvm_core_code::beam_loader::LoadOptions::default();
+        if preload_boot_support {
+            for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
+                staging.try_intern(name).map_err(|e| {
+                    IsolateBootError::InvalidConfig(format!("boot atom limit exceeded: {e:?}"))
+                })?;
+            }
+            let support: &[(&[u8], &str)] = &[
+                (DREAMVM_USER_IO_BEAM, "dreamvm_user_io.beam"),
+                (DREAMVM_BOOT_BEAM, "dreamvm_boot.beam"),
+                #[cfg(feature = "logging")]
+                (
+                    crate::logging::DREAMVM_LOG_HANDLER_BEAM,
+                    "dreamvm_log_handler.beam",
+                ),
+                (DREAMVM_DIST_AC_BEAM, "dreamvm_dist_ac.beam"),
+                (DREAMVM_NET_KERNEL_BEAM, "dreamvm_net_kernel.beam"),
+                (
+                    crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
+                    "dreamvm_grain.beam",
+                ),
+            ];
+            for &(bytes, label) in support {
+                load_beam_module_with(bytes, &staging, opts).map_err(|e| {
+                    IsolateBootError::BeamLoad {
+                        label: label.to_owned(),
+                        detail: format!("{e:?}"),
+                    }
+                })?;
+            }
+            for extra in [
+                "init",
+                "handle_call",
+                "handle_cast",
+                "handle_info",
+                "terminate",
+                "code_change",
+                "net_kernel",
+                "dreamvm_net_kernel",
+                "dreamvm_user_io",
+                "encoding",
+                "unicode",
+                "latin1",
+            ] {
+                staging.try_intern(extra).map_err(|e| {
+                    IsolateBootError::InvalidConfig(format!("boot atom limit exceeded: {e:?}"))
+                })?;
+            }
+        }
+        for (bytes, label) in beam_modules {
+            load_beam_module_with(bytes, &staging, opts).map_err(|e| {
+                IsolateBootError::BeamLoad {
+                    label: label.clone(),
+                    detail: format!("{e:?}"),
+                }
+            })?;
+        }
+        staging
+            .seal_to_frozen_base()
+            .map_err(|e| IsolateBootError::BeamLoad {
+                label: "frozen_atoms".to_owned(),
+                detail: e.to_string(),
+            })
+    }
+
+    /// Creates a new [`VmIsolate`] with [`VmIsolateConfig::default`] and interpreted execution.
     #[must_use]
-    pub fn with_config(config: CoreVmConfig) -> Self {
+    pub fn new() -> Self {
+        Self::with_config(VmIsolateConfig::default())
+    }
+
+    /// Creates a new [`VmIsolate`] with explicit [`VmIsolateConfig`].
+    #[must_use]
+    pub fn with_config(config: VmIsolateConfig) -> Self {
         let _ = retain_core_bif_registrations();
-        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit));
+        let atoms = Arc::new(AtomTable::with_limit(config.atom_limit.0));
         Self::with_config_and_atoms(config, atoms, None)
     }
 
-    /// Creates a new [`CoreVm`] with explicit [`CoreVmConfig`] and pre-indexed [`dreamvm_core_word::FrozenAtomBase`].
+    /// Creates a new [`VmIsolate`] with explicit [`VmIsolateConfig`] and pre-indexed [`dreamvm_core_word::FrozenAtomBase`].
     #[doc(hidden)]
     #[must_use]
     pub fn with_config_and_frozen_atoms(
-        config: CoreVmConfig,
+        config: VmIsolateConfig,
         frozen_atoms: Arc<dreamvm_core_word::FrozenAtomBase>,
     ) -> Self {
         let _ = retain_core_bif_registrations();
         let atoms = Arc::new(AtomTable::with_frozen_base_and_limit(
             frozen_atoms,
-            config.atom_limit,
+            config.atom_limit.0,
         ));
         Self::with_config_and_atoms(config, atoms, None)
     }
 
     pub(crate) fn with_config_and_atoms(
-        config: CoreVmConfig,
+        config: VmIsolateConfig,
         atoms: Arc<AtomTable>,
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
     ) -> Self {
@@ -787,13 +1158,13 @@ impl CoreVm {
         let shared_cs = Arc::clone(&cs);
         let shared_lits = cs.global_literals();
         #[cfg(feature = "ets")]
-        let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
+        let ets_registry = Arc::new(dreamvm_ets::registry::CoreEtsRegistry::with_atoms(
             Arc::clone(&atoms),
         ));
         #[cfg(feature = "ets")]
         let ets_guard =
-            dreamvm_ets::core_rehost::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
-        let slice_budget = CoreSliceBudgetHandle::new(config.slice_policy);
+            dreamvm_ets::registry::bind_core_ets_registry(&cs.ets, Arc::clone(&ets_registry));
+        let slice_budget = SliceBudgetHandle::new(config.slice_policy);
         let initial_multi_slice_budget = slice_budget.load_turn_budget();
         let sched_count = config.schedulers.max(1);
         let (cluster, dir) = if config.multi_threaded && sched_count > 1 {
@@ -811,7 +1182,7 @@ impl CoreVm {
             let d = Arc::clone(&sim.dir);
             (CoreClusterBackend::Single(sim), d)
         };
-        dir.set_process_limit(config.process_limit);
+        dir.set_process_limit(config.process_limit.0);
         dir.context_reductions
             .store(initial_multi_slice_budget, Ordering::Relaxed);
         #[cfg(feature = "ets")]
@@ -945,8 +1316,8 @@ impl CoreVm {
         atoms: Arc<AtomTable>,
         shared_cs: Arc<CodeServer>,
         code_path: Arc<RwLock<CodePath>>,
-        #[cfg(feature = "ets")] ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
-        config: CoreVmConfig,
+        #[cfg(feature = "ets")] ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
+        config: VmIsolateConfig,
         kernel_io_ready: bool,
         isolate_state: Option<Arc<crate::isolate::ActiveIsolateState>>,
     ) -> Self {
@@ -954,14 +1325,14 @@ impl CoreVm {
         let res_key = shared_resources.table_id();
         let shared_lits = shared_cs.global_literals();
         #[cfg(feature = "ets")]
-        let ets_guard = dreamvm_ets::core_rehost::bind_core_ets_registry(
+        let ets_guard = dreamvm_ets::registry::bind_core_ets_registry(
             &shared_cs.ets,
             Arc::clone(&ets_registry),
         );
         #[cfg(feature = "ets")]
         let sched_count = config.schedulers.max(1);
         let dir = Arc::clone(&sim.dir);
-        dir.set_process_limit(config.process_limit);
+        dir.set_process_limit(config.process_limit.0);
         let code_view = sim.code_server_view();
         #[cfg(feature = "grains")]
         crate::grain_beam::register_beam_vm_attachment(
@@ -1056,7 +1427,7 @@ impl CoreVm {
             Arc::clone(&subsystems) as Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>
         ));
 
-        let slice_budget = CoreSliceBudgetHandle::new(config.slice_policy);
+        let slice_budget = SliceBudgetHandle::new(config.slice_policy);
         let initial_multi_slice_budget = slice_budget.load_turn_budget();
         dir.context_reductions
             .store(initial_multi_slice_budget, Ordering::Relaxed);
@@ -1111,31 +1482,35 @@ impl CoreVm {
     }
 
     /// Returns whether kernel I/O servers (`user`, `init`) were started in this VM.
+    #[doc(hidden)]
     #[must_use]
     pub const fn is_kernel_io_ready(&self) -> bool {
         self.kernel_io_ready
     }
 
-    /// Borrows this VM's [`CoreVmConfig`].
+    /// Active [`VmIsolateConfig`] for this instance.
     #[must_use]
-    pub const fn config(&self) -> &CoreVmConfig {
+    pub const fn config(&self) -> &VmIsolateConfig {
         &self.config
     }
 
     /// Returns the shared process directory (`PidSlotDirectory`).
+    #[doc(hidden)]
     #[must_use]
     pub fn dir(&self) -> &Arc<dreamvm_core_actor::PidSlotDirectory> {
         &self.dir
     }
 
     /// Returns the shared [`AtomTable`].
+    #[doc(hidden)]
     #[must_use]
     pub fn atoms(&self) -> &Arc<AtomTable> {
         &self.atoms
     }
 
     /// Returns or initializes the VM-scoped [`crate::grain_host::GrainHost`] attached to this
-    /// [`CoreVm`] (`feature = "grains"`, zero `tokio` required).
+    /// [`VmIsolate`] (`feature = "grains"`, zero `tokio` required).
+    #[doc(hidden)]
     #[cfg(feature = "grains")]
     #[must_use]
     pub fn grain_host(&self) -> Arc<crate::grain_host::GrainHost> {
@@ -1143,6 +1518,7 @@ impl CoreVm {
     }
 
     /// Returns the attached Rustler runtime lease, if installed.
+    #[doc(hidden)]
     #[must_use]
     pub fn rustler_lease(
         &self,
@@ -1151,6 +1527,7 @@ impl CoreVm {
     }
 
     /// Returns the latest [`CodeServer`] snapshot.
+    #[doc(hidden)]
     #[must_use]
     pub fn code_server(&self) -> Arc<CodeServer> {
         match &self.cluster {
@@ -1161,6 +1538,7 @@ impl CoreVm {
 
     /// A view of the current [`CodeServer`] that a thread other than the
     /// VM's driver can read as modules load.
+    #[doc(hidden)]
     #[must_use]
     pub fn code_server_view(&self) -> dreamvm_core_exec::CodeServerView {
         match &self.cluster {
@@ -1170,19 +1548,22 @@ impl CoreVm {
     }
 
     /// Returns the shared [`CodePath`] lock used for lazy `.beam` autoloading.
+    #[doc(hidden)]
     #[must_use]
     pub fn code_path_handle(&self) -> &Arc<RwLock<CodePath>> {
         &self.code_path
     }
 
-    /// Returns the per-VM [`dreamvm_ets::core_rehost::CoreEtsRegistry`].
+    /// Returns the per-VM [`dreamvm_ets::registry::CoreEtsRegistry`].
+    #[doc(hidden)]
     #[cfg(feature = "ets")]
     #[must_use]
-    pub fn ets_registry(&self) -> &Arc<dreamvm_ets::core_rehost::CoreEtsRegistry> {
+    pub fn ets_registry(&self) -> &Arc<dreamvm_ets::registry::CoreEtsRegistry> {
         &self.ets_registry
     }
 
     /// Returns the per-VM [`dreamvm_bif_io::core_file::CoreFileRegistry`].
+    #[doc(hidden)]
     #[cfg(feature = "fs")]
     #[must_use]
     pub fn file_registry(&self) -> &Arc<dreamvm_bif_io::core_file::CoreFileRegistry> {
@@ -1190,6 +1571,7 @@ impl CoreVm {
     }
 
     /// Returns the per-VM [`dreamvm_bif_io::core_inet::CoreSocketRegistry`].
+    #[doc(hidden)]
     #[cfg(feature = "net")]
     #[must_use]
     pub fn socket_registry(&self) -> &Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry> {
@@ -1197,6 +1579,7 @@ impl CoreVm {
     }
 
     /// Returns the per-VM [`dreamvm_bif_io::core_port_host::CorePortHost`].
+    #[doc(hidden)]
     #[cfg(feature = "ports")]
     #[must_use]
     pub fn port_host(&self) -> &Arc<dreamvm_bif_io::core_port_host::CorePortHost> {
@@ -1209,6 +1592,7 @@ impl CoreVm {
     /// # Errors
     ///
     /// Returns `hooks` unchanged when hooks are already installed.
+    #[doc(hidden)]
     pub fn install_external_subsystem_hooks(
         &self,
         hooks: Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>,
@@ -1221,26 +1605,16 @@ impl CoreVm {
     /// Makes this VM the owner of the process's OS signals; see
     /// [`Self::os_signals`]. Claiming again is a no-op.
     ///
-    /// Afterwards `os:set_signal/2` changes the process's signal dispositions,
-    /// and each signal set to `handle` is sent as `{notify, Signal}` to the
-    /// process registered as `erl_signal_server`, as OTP's signal dispatcher
-    /// does (`erts/emulator/sys/unix/sys.c::signal_notify_requested`). OTP
-    /// drops a signal that arrives while no such process is registered; here
-    /// it goes to `undelivered` instead, which may simply ignore it.
-    /// Every disposition starts as `default`. Without a claim,
-    /// `os:set_signal/2` answers `ok` and changes nothing, so the VM receives
-    /// no signals. Dropping the VM releases the claim and restores
-    /// the default action of each signal it changed.
-    ///
     /// # Errors
     ///
-    /// [`CoreVmError::OsSignalsOwned`] when another VM in the process holds the
-    /// claim, and [`CoreVmError::OsSignalDispatcher`] when the dispatcher
+    /// [`IsolateBootError::OsSignalsOwned`] when another VM in the process holds the
+    /// claim, and [`IsolateBootError::OsSignalDispatcher`] when the dispatcher
     /// thread cannot start.
+    #[doc(hidden)]
     pub fn claim_os_signals(
         &mut self,
         undelivered: impl Fn(dreamvm_resources::os_signal::OsSignal) + Send + Sync + 'static,
-    ) -> Result<(), CoreVmError> {
+    ) -> Result<(), IsolateBootError> {
         if self.os_signals.is_none() {
             let dir = Arc::downgrade(&self.dir);
             let atoms = Arc::clone(&self.atoms);
@@ -1254,10 +1628,10 @@ impl CoreVm {
             })
             .map_err(|error| match error {
                 dreamvm_resources::os_signal::ClaimError::AlreadyOwned => {
-                    CoreVmError::OsSignalsOwned
+                    IsolateBootError::OsSignalsOwned
                 }
                 dreamvm_resources::os_signal::ClaimError::Dispatcher(error) => {
-                    CoreVmError::OsSignalDispatcher(error)
+                    IsolateBootError::OsSignalDispatcher(error)
                 }
             })?;
             *self
@@ -1272,23 +1646,27 @@ impl CoreVm {
     }
 
     /// The OS signal claim, when [`Self::claim_os_signals`] has succeeded.
+    #[doc(hidden)]
     #[must_use]
     pub fn os_signals(&self) -> Option<&dreamvm_resources::os_signal::OsSignalOwner> {
         self.os_signals.as_ref()
     }
 
     /// Enables monotonic wall-clock timer evaluation and doorbell parking for live CLI/daemon runs.
+    #[doc(hidden)]
     pub fn enable_real_time_clock(&self) {
         self.dir.enable_real_time_clock();
     }
 
     /// Updates `erlang:system_info(schedulers_online)`.
+    #[doc(hidden)]
     pub fn set_online_schedulers(&self, online: usize) {
         self.dir.set_online_schedulers(online);
     }
 
     /// Publishes the VM's local node name and creation across `PidSlotDirectory`, `CodeServer`,
     /// and the NIF `local_node` callback (`erlang:node/0` and ETF wire encoding).
+    #[doc(hidden)]
     pub fn set_local_node_identity(&self, node_name: &str, creation: u32) {
         let node_atom = self.atoms.intern(node_name);
         self.dir.set_local_node_atom(node_atom);
@@ -1298,13 +1676,13 @@ impl CoreVm {
 
     /// Returns the shared live slice-budget handle for this VM.
     #[must_use]
-    pub fn slice_budget_handle(&self) -> CoreSliceBudgetHandle {
+    pub fn slice_budget_handle(&self) -> SliceBudgetHandle {
         self.slice_budget.clone()
     }
 
     /// Returns the active preemption slice policy for this VM.
     #[must_use]
-    pub fn slice_policy(&self) -> CoreSlicePolicy {
+    pub fn slice_policy(&self) -> SlicePolicy {
         self.slice_budget.policy()
     }
 
@@ -1312,20 +1690,20 @@ impl CoreVm {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSlicePolicyError`] if the update is incompatible with the VM profile.
-    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), CoreSlicePolicyError> {
-        self.set_slice_policy(CoreSlicePolicy::Preemptive(reds))
+    /// Returns [`SlicePolicyError`] if the update is incompatible with the VM profile.
+    pub fn set_slice_reductions(&self, reds: NonZeroU32) -> Result<(), SlicePolicyError> {
+        self.set_slice_policy(SlicePolicy::Preemptive(reds))
     }
 
     /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreSlicePolicyError::CooperativeUnsupportedInIsolate`] when attempting to enable
+    /// Returns [`SlicePolicyError::CooperativeUnsupportedInIsolate`] when attempting to enable
     /// cooperative scheduling on a finite-fuel sandboxed isolate.
-    pub fn set_slice_policy(&self, policy: CoreSlicePolicy) -> Result<(), CoreSlicePolicyError> {
+    pub fn set_slice_policy(&self, policy: SlicePolicy) -> Result<(), SlicePolicyError> {
         if self.isolate_state.is_some() && policy.is_cooperative() {
-            return Err(CoreSlicePolicyError::CooperativeUnsupportedInIsolate);
+            return Err(SlicePolicyError::CooperativeUnsupportedInIsolate);
         }
         self.slice_budget.store_policy(policy);
         self.dir
@@ -1347,6 +1725,7 @@ impl CoreVm {
     }
 
     /// Installs an optional [`CoreJitBackend`] (such as Cranelift) for native execution.
+    #[doc(hidden)]
     pub fn set_jit_backend(&mut self, backend: Option<Box<dyn CoreJitBackend>>) {
         if let CoreClusterBackend::Multi(pool) = &self.cluster {
             let factory = match backend.as_ref() {
@@ -1371,16 +1750,13 @@ impl CoreVm {
     }
 
     /// Installs a custom host output sink for `user` (`stdout`) and `standard_error` (`stderr`).
+    #[doc(hidden)]
     pub fn set_host_writer(&self, writer: HostWriteFn) {
         self.shared_cs.set_host_writer(writer);
     }
 
     /// Configures `init:get_argument/1`, `init:get_arguments/0`, and `init:get_plain_arguments/0`.
-    ///
-    /// As `erl` does, a `root` flag without a `bindir` flag gains `bindir` right after it:
-    /// the root's `erts-<vsn>/bin`, or for the embedded OTP root a cache directory holding
-    /// its `inet_gethost` port program (see [`dreamvm_core_code::otp_bindir`]). Kernel runs
-    /// that program to resolve the host name while `inet_db` starts.
+    #[doc(hidden)]
     pub fn set_init_args(
         &self,
         mut flags: Vec<(String, Vec<Vec<String>>)>,
@@ -1420,20 +1796,21 @@ impl CoreVm {
     }
 
     /// Captures live and peak `OriginAlloc` memory counters across all runtime categories.
+    #[doc(hidden)]
     #[must_use]
-    pub fn memory_snapshot(&self) -> CoreMemorySnapshot {
-        CoreMemorySnapshot::capture()
+    pub fn memory_snapshot(&self) -> VmMemorySnapshot {
+        VmMemorySnapshot::capture()
     }
 
     /// Loads a `.beam` file from `path`, running its `-on_load` hook if present.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if the file cannot be read, fails bytecode validation,
+    /// Returns [`IsolateBootError`] if the file cannot be read, fails bytecode validation,
     /// or its `-on_load` function does not return `ok`.
-    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<String, CoreVmError> {
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<String, IsolateBootError> {
         let p = path.as_ref();
-        let bytes = std::fs::read(p).map_err(|source| CoreVmError::Io {
+        let bytes = std::fs::read(p).map_err(|source| IsolateBootError::Io {
             path: p.display().to_string(),
             source,
         })?;
@@ -1444,11 +1821,11 @@ impl CoreVm {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if bytecode validation or `-on_load` execution fails.
-    pub fn load_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, CoreVmError> {
+    /// Returns [`IsolateBootError`] if bytecode validation or `-on_load` execution fails.
+    pub fn load_bytes(&mut self, bytes: &[u8], label: &str) -> Result<String, IsolateBootError> {
         let options = self.code_server().load_options();
         let code_mod = load_beam_module_with(bytes, &self.atoms, options).map_err(|e| {
-            CoreVmError::BeamLoad {
+            IsolateBootError::BeamLoad {
                 label: label.to_owned(),
                 detail: format!("{e:?}"),
             }
@@ -1473,7 +1850,7 @@ impl CoreVm {
                 let run_load = || {
                     subs.enter_turn_scopes(|| {
                         sim.load_beam_module(code_mod, budget, max_turns)
-                            .map_err(|e| CoreVmError::BeamLoad {
+                            .map_err(|e| IsolateBootError::BeamLoad {
                                 label: mod_name.clone(),
                                 detail: format!("{e:?}"),
                             })
@@ -1487,7 +1864,7 @@ impl CoreVm {
             }
             CoreClusterBackend::Multi(pool) => {
                 pool.load_beam_module(code_mod, std::time::Duration::from_secs(30))
-                    .map_err(|e| CoreVmError::BeamLoad {
+                    .map_err(|e| IsolateBootError::BeamLoad {
                         label: mod_name.clone(),
                         detail: format!("{e:?}"),
                     })?;
@@ -1498,12 +1875,12 @@ impl CoreVm {
     }
 
     /// Gracefully stops any background scheduler worker pool, drains cold resource
-    /// finalizers, and fences native callables, returning [`CoreVmShutdownOutcome`].
-    pub fn stop(mut self) -> CoreVmShutdownOutcome {
+    /// finalizers, and fences native callables, returning [`VmIsolateShutdownOutcome`].
+    pub fn stop(mut self) -> VmIsolateShutdownOutcome {
         self.stop_in_place()
     }
 
-    fn stop_in_place(&mut self) -> CoreVmShutdownOutcome {
+    fn stop_in_place(&mut self) -> VmIsolateShutdownOutcome {
         let halted = match &mut self.cluster {
             CoreClusterBackend::Single(sim) => sim.halt_status(),
             CoreClusterBackend::Multi(pool) => {
@@ -1531,15 +1908,15 @@ impl CoreVm {
         let _ = self.shared_cs.resources.drain_finalizers();
         self.os_signals.take();
         match halted {
-            Some(status) => CoreVmShutdownOutcome::Halted { status },
-            None => CoreVmShutdownOutcome::Drained,
+            Some(status) => VmIsolateShutdownOutcome::Halted { status },
+            None => VmIsolateShutdownOutcome::Drained,
         }
     }
 
-    /// Boots a [`CoreVm`] from `config`, runs `body(&mut vm)`, and guarantees
+    /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, and guarantees
     /// bounded graceful teardown on both `Ok` and early `?` `Err` returns,
-    /// surfacing `(R, CoreVmShutdownOutcome)`.
-    pub fn run<F, R>(config: CoreVmConfig, body: F) -> (R, CoreVmShutdownOutcome)
+    /// surfacing `(R, VmIsolateShutdownOutcome)`.
+    pub fn run<F, R>(config: VmIsolateConfig, body: F) -> (R, VmIsolateShutdownOutcome)
     where
         F: FnOnce(&mut Self) -> R,
     {
@@ -1554,12 +1931,12 @@ impl CoreVm {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBeamExportVerificationError`] listing all missing modules, missing
+    /// Returns [`dreamvm_nif::BeamExportVerificationError`] listing all missing modules, missing
     /// exports, and arity mismatches.
     pub fn verify_beam_module_exports<'a>(
         &mut self,
         declarations: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
-    ) -> Result<(), CoreBeamExportVerificationError> {
+    ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
         let mut mismatches = Vec::new();
         for (module, function, arity) in declarations {
             if dreamvm_bif_stdlib::is_canonical_bif(module, function, arity)
@@ -1619,20 +1996,20 @@ impl CoreVm {
             available_arities.dedup();
 
             if !available_arities.is_empty() {
-                mismatches.push(CoreBeamExportMismatch::ArityMismatch {
+                mismatches.push(dreamvm_nif::BeamExportMismatch::ArityMismatch {
                     module: module.to_owned(),
                     function: function.to_owned(),
                     expected_arity: arity,
                     available_arities,
                 });
             } else if module_exists {
-                mismatches.push(CoreBeamExportMismatch::MissingExport {
+                mismatches.push(dreamvm_nif::BeamExportMismatch::MissingExport {
                     module: module.to_owned(),
                     function: function.to_owned(),
                     arity,
                 });
             } else {
-                mismatches.push(CoreBeamExportMismatch::MissingModule {
+                mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
                     module: module.to_owned(),
                     function: function.to_owned(),
                     arity,
@@ -1642,7 +2019,7 @@ impl CoreVm {
         if mismatches.is_empty() {
             Ok(())
         } else {
-            Err(CoreBeamExportVerificationError { mismatches })
+            Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
         }
     }
 
@@ -1652,8 +2029,8 @@ impl CoreVm {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if any embedded `.beam` fails validation.
-    pub fn preload_boot_support_modules(&mut self) -> Result<(), CoreVmError> {
+    /// Returns [`IsolateBootError`] if any embedded `.beam` fails validation.
+    pub fn preload_boot_support_modules(&mut self) -> Result<(), IsolateBootError> {
         let needed: &[(&str, &[u8], &str)] = &[
             (
                 "dreamvm_user_io",
@@ -1747,7 +2124,7 @@ impl CoreVm {
     /// Loads OTP's preloaded modules from the code path before any BEAM code runs.
     /// Lazy loading would park the first caller of each module on an autoload trap and
     /// reorder scheduling around it. Without an OTP code path the modules are left to autoload.
-    fn preload_otp_modules(&mut self) -> Result<(), CoreVmError> {
+    fn preload_otp_modules(&mut self) -> Result<(), IsolateBootError> {
         let cs = self.code_server();
         for &name in dreamvm_core_code::OTP_PRELOADED_MODULES {
             let mod_atom = self.atoms.intern(name);
@@ -1762,19 +2139,9 @@ impl CoreVm {
         Ok(())
     }
 
-    /// Boots the VM the way ERTS does (`erl_start` in `erl_init.c`): OTP's preloaded modules,
-    /// then the boot process running `erl_init:start(init, BootArgs)`, which hands `boot_args`
-    /// (the command-line flags, in order) to OTP's `init:boot/1`, then the system code purger
-    /// and literal-area collector at high priority and the trace cleaner. `init` then runs
-    /// the boot script, `-s`/`-run`/`-eval` and the `.erlang` file itself.
-    ///
-    /// OTP also starts three dirty-process signal handlers before the trace cleaner; DREAM
-    /// starts none.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if the boot support modules cannot be loaded.
-    pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, CoreVmError> {
+    /// Boots the VM the way ERTS does (`erl_start` in `erl_init.c`).
+    #[doc(hidden)]
+    pub fn boot_through_init(&mut self, boot_args: &[String]) -> Result<RawWord, IsolateBootError> {
         use dreamvm_core_actor::ProcessPriority::{High, Normal};
 
         self.preload_boot_support_modules()?;
@@ -1888,7 +2255,7 @@ mod boot_in_progress_arg_tests {
     }
 }
 
-impl CoreVm {
+impl VmIsolate {
     /// `erl_system_process_otp`: `module:start()` as a system process at `priority`.
     fn spawn_system_process(
         &mut self,
@@ -1910,8 +2277,8 @@ impl CoreVm {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if loading or starting `dreamvm_user_io` fails.
-    pub fn ensure_kernel_io(&mut self) -> Result<(), CoreVmError> {
+    /// Returns [`IsolateBootError`] if loading or starting `dreamvm_user_io` fails.
+    pub fn ensure_kernel_io(&mut self) -> Result<(), IsolateBootError> {
         if self.kernel_io_ready {
             return Ok(());
         }
@@ -1923,7 +2290,7 @@ impl CoreVm {
         }
 
         match self.run_scheduled_etf("dreamvm_user_io", "ensure_kernel_io", &[])? {
-            CoreExecOutcome::Value(_) | CoreExecOutcome::Halted(_) => {
+            ExecOutcome::Value(_) | ExecOutcome::Halted(_) => {
                 let fs2 = self.atoms.intern("file_server_2");
                 if self.dir.whereis_name(fs2).is_none()
                     && self.check_module_export("file_server", "start", 0).is_ok()
@@ -1945,7 +2312,7 @@ impl CoreVm {
                 self.kernel_io_ready = true;
                 Ok(())
             }
-            CoreExecOutcome::Exception { class, reason } => Err(CoreVmError::BeamLoad {
+            ExecOutcome::Exception { class, reason } => Err(IsolateBootError::BeamLoad {
                 label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
                 detail: format!("{class}:{reason:?}"),
             }),
@@ -1953,6 +2320,7 @@ impl CoreVm {
     }
 
     /// Spawns `module:function(args...)` asynchronously onto the cluster without waiting for exit.
+    #[doc(hidden)]
     pub fn spawn_background_beam_mfa(
         &mut self,
         module: &str,
@@ -1970,18 +2338,18 @@ impl CoreVm {
         }
     }
 
-    /// Spawns `module:function(args...)` on the multi-scheduler cluster and drives it
-    /// until `pid` completes or the VM halts.
+    /// Spawns `module:function(args...)` on the cluster and drives it
+    /// until completion or VM halt.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreVmError`] if native compilation fails or `max_turns` is exceeded.
+    /// Returns [`IsolateBootError`] if native compilation fails or `max_turns` is exceeded.
     pub fn run_scheduled_etf(
         &mut self,
         module: &str,
         function: &str,
         args: &[EtfTerm],
-    ) -> Result<CoreExecOutcome, CoreVmError> {
+    ) -> Result<ExecOutcome, IsolateBootError> {
         let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
@@ -1998,10 +2366,10 @@ impl CoreVm {
                 if let CoreClusterBackend::Single(sim2) = &mut self.cluster {
                     sim2.set_target_actor(None);
                     if let Some(status) = sim2.halt_status() {
-                        return Ok(CoreExecOutcome::Halted(status));
+                        return Ok(ExecOutcome::Halted(status));
                     }
                     if turns >= self.config.max_turns && sim2.completed_record(root_pid).is_none() {
-                        return Err(CoreVmError::TurnLimitExceeded {
+                        return Err(IsolateBootError::TurnLimitExceeded {
                             mfa: format!("{module}:{function}/{}", args.len()),
                             max_turns: self.config.max_turns,
                         });
@@ -2035,10 +2403,10 @@ impl CoreVm {
                 };
                 self.drain_resource_finalizers();
                 if let Some(status) = halt_opt {
-                    return Ok(CoreExecOutcome::Halted(status));
+                    return Ok(ExecOutcome::Halted(status));
                 }
                 if !finished {
-                    return Err(CoreVmError::TurnLimitExceeded {
+                    return Err(IsolateBootError::TurnLimitExceeded {
                         mfa: format!("{module}:{function}/{}", args.len()),
                         max_turns: self.config.max_turns,
                     });
@@ -2064,7 +2432,7 @@ impl CoreVm {
         function: &str,
         args: &[EtfTerm],
         budget: EntryBudget,
-    ) -> Result<CoreExecOutcome, BoundedRunError> {
+    ) -> Result<ExecOutcome, BoundedRunError> {
         let cs = self.code_server();
         let det_args: Vec<DetachedTerm> = args
             .iter()
@@ -2120,7 +2488,7 @@ impl CoreVm {
                                 }
                             }
                             if turns >= max_turns {
-                                return Err(BoundedRunError::Vm(CoreVmError::TurnLimitExceeded {
+                                return Err(BoundedRunError::Vm(IsolateBootError::TurnLimitExceeded {
                                     mfa: format!("{module}:{function}/{}", args.len()),
                                     max_turns,
                                 }));
@@ -2134,7 +2502,7 @@ impl CoreVm {
                                 if let Some(jit) = jit_backend.as_mut() {
                                     turns += jit
                                         .run_cluster_until_quiescent(sim, slice_budget, 1)
-                                        .map_err(|e| BoundedRunError::Vm(CoreVmError::Jit(e)))?;
+                                        .map_err(|e| BoundedRunError::Vm(IsolateBootError::Jit(e)))?;
                                 } else {
                                     turns += sim.run_until_quiescent(slice_budget, 1);
                                 }
@@ -2223,7 +2591,7 @@ impl CoreVm {
                 if let CoreClusterBackend::Single(sim2) = &self.cluster
                     && let Some(status) = sim2.halt_status()
                 {
-                    return Ok(CoreExecOutcome::Halted(status));
+                    return Ok(ExecOutcome::Halted(status));
                 }
                 Ok(self.project_completed_actor(root_pid))
             }
@@ -2289,7 +2657,7 @@ impl CoreVm {
                         if let CoreClusterBackend::Multi(pool) = &self.cluster {
                             pool.discard_completed_record(root_pid);
                         }
-                        Ok(CoreExecOutcome::Halted(status))
+                        Ok(ExecOutcome::Halted(status))
                     }
                     None => Ok(self.project_completed_actor(root_pid)),
                 }
@@ -2318,14 +2686,11 @@ impl CoreVm {
     }
 
     /// Parks a long-lived daemon VM until `erlang:halt` (`Ok(Some(code))`) or `stop_flag` (`Ok(None)`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if native JIT execution faults.
+    #[doc(hidden)]
     pub fn park_daemon_until_halt_or_stop(
         &mut self,
         stop_flag: &core::sync::atomic::AtomicBool,
-    ) -> Result<Option<i32>, CoreVmError> {
+    ) -> Result<Option<i32>, IsolateBootError> {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
@@ -2334,7 +2699,7 @@ impl CoreVm {
             CoreClusterBackend::Single(sim) => subs.enter_turn_scopes(|| {
                 if let Some(jit) = &mut self.jit_backend {
                     jit.park_cluster_until_halt_or_stop(sim, budget, stop_flag)
-                        .map_err(CoreVmError::Jit)
+                        .map_err(IsolateBootError::Jit)
                 } else {
                     Ok(sim.park_until_halt_or_stop(budget, stop_flag, None))
                 }
@@ -2346,11 +2711,7 @@ impl CoreVm {
     }
 
     /// Verifies that `module` is loaded (or autoloadable on `CodePath`) and exports `function/arity`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(false)` when `module` does not exist, and `Err(true)` when `module` is loaded
-    /// but `function/arity` is not exported.
+    #[doc(hidden)]
     pub fn check_module_export(
         &mut self,
         module: &str,
@@ -2395,11 +2756,11 @@ impl CoreVm {
 
     /// Formats an [`EtfTerm`] using OTP's `io_lib:format("~p", [Term])` and `iolist_to_binary`
     /// when `io_lib` is available on the code path, or returns `Ok(None)` when `io_lib` is absent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreVmError`] if cluster execution faults.
-    pub fn format_term_pretty(&mut self, term: &EtfTerm) -> Result<Option<String>, CoreVmError> {
+    #[doc(hidden)]
+    pub fn format_term_pretty(
+        &mut self,
+        term: &EtfTerm,
+    ) -> Result<Option<String>, IsolateBootError> {
         if matches!(
             term,
             EtfTerm::SmallInteger(_) | EtfTerm::Integer(_) | EtfTerm::BigInt(_) | EtfTerm::Nil
@@ -2418,18 +2779,18 @@ impl CoreVm {
             tail: Box::new(EtfTerm::Nil),
         };
         let chars = match self.run_scheduled_etf("io_lib", "format", &[fmt_str, args_list])? {
-            CoreExecOutcome::Value(v) => v,
+            ExecOutcome::Value(v) => v,
             _ => return Ok(None),
         };
         match self.run_scheduled_etf("erlang", "iolist_to_binary", &[chars])? {
-            CoreExecOutcome::Value(EtfTerm::Binary(ref bytes)) => {
+            ExecOutcome::Value(EtfTerm::Binary(ref bytes)) => {
                 Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
             }
             _ => Ok(None),
         }
     }
 
-    fn drive_cluster(&mut self) -> Result<usize, CoreVmError> {
+    fn drive_cluster(&mut self) -> Result<usize, IsolateBootError> {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
@@ -2442,7 +2803,7 @@ impl CoreVm {
                     subs.enter_turn_scopes(|| {
                         if let Some(jit) = &mut self.jit_backend {
                             jit.run_cluster_until_quiescent(sim, budget, max_turns)
-                                .map_err(CoreVmError::Jit)
+                                .map_err(IsolateBootError::Jit)
                         } else {
                             Ok(sim.run_until_quiescent(budget, max_turns))
                         }
@@ -2463,7 +2824,7 @@ impl CoreVm {
     pub(crate) fn drive_cluster_with_fuel(
         &mut self,
         max_reds: u64,
-    ) -> Result<dreamvm_core_exec::cluster::ClusterFuelStep, CoreVmError> {
+    ) -> Result<dreamvm_core_exec::cluster::ClusterFuelStep, IsolateBootError> {
         let subs = Arc::clone(&self.subsystems);
         let _vm_context =
             dreamvm_resources::vm_settings::enter(Arc::clone(&self.subsystems.vm_context));
@@ -2513,6 +2874,7 @@ impl CoreVm {
     }
 
     /// Sweeps unreferenced `HDR_COLD_HANDLE` slots and runs pending Rustler destructors/`down` callbacks.
+    #[doc(hidden)]
     pub fn drain_resource_finalizers(&self) {
         let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
             &self.shared_cs.resources,
@@ -2522,17 +2884,17 @@ impl CoreVm {
         }
     }
 
-    pub(crate) fn project_completed_actor_pub(&self, pid: RawWord) -> CoreExecOutcome {
+    pub(crate) fn project_completed_actor_pub(&self, pid: RawWord) -> ExecOutcome {
         self.project_completed_actor(pid)
     }
 
-    fn project_completed_actor(&self, pid: RawWord) -> CoreExecOutcome {
+    fn project_completed_actor(&self, pid: RawWord) -> ExecOutcome {
         let rec_opt = match &self.cluster {
             CoreClusterBackend::Single(sim) => sim.take_completed_record(pid),
             CoreClusterBackend::Multi(pool) => pool.take_completed_record(pid),
         };
         let Some(rec) = rec_opt else {
-            return CoreExecOutcome::Exception {
+            return ExecOutcome::Exception {
                 class: "exit".to_owned(),
                 reason: EtfTerm::Atom(Atom::known("noproc")),
             };
@@ -2542,19 +2904,19 @@ impl CoreVm {
         let atoms = &self.atoms;
         let cs = Some(&*cs_arc);
         if let Some(ret) = &rec.normal_return {
-            CoreExecOutcome::Value(detached_to_etf_with_code(ret, atoms, lits, cs))
+            ExecOutcome::Value(detached_to_etf_with_code(ret, atoms, lits, cs))
         } else if let Some((cls_atom, rsn_det)) = &rec.uncaught_exception {
             let class = atoms
                 .resolve(*cls_atom)
                 .unwrap_or_else(|| "error".to_owned());
             let reason = detached_to_etf_with_code(rsn_det, atoms, lits, cs);
-            CoreExecOutcome::Exception { class, reason }
+            ExecOutcome::Exception { class, reason }
         } else {
             let reason = detached_to_etf_with_code(&rec.exit_reason, atoms, lits, cs);
             let class = atoms
                 .resolve(ATOM_ERROR)
                 .unwrap_or_else(|| "error".to_owned());
-            CoreExecOutcome::Exception { class, reason }
+            ExecOutcome::Exception { class, reason }
         }
     }
 }
@@ -3230,7 +3592,7 @@ fn seed_core_boot_persistent_terms(cs: &CodeServer, atoms: &AtomTable) {
 
 #[cfg(feature = "ets")]
 fn install_ets_host_hooks(
-    ets_registry: &Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    ets_registry: &Arc<dreamvm_ets::registry::CoreEtsRegistry>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     shared_lits: &dreamvm_core_heap::literal_pool::LiteralSnapshot,
@@ -3243,7 +3605,7 @@ fn install_ets_host_hooks(
     let dir_self = Arc::clone(dir);
     let lits_self = shared_lits.clone();
 
-    ets_registry.set_host_hooks(dreamvm_ets::core_rehost::CoreEtsHostHooks {
+    ets_registry.set_host_hooks(dreamvm_ets::registry::CoreEtsHostHooks {
         is_alive: Some(Arc::new(move |pid| dir_alive.is_alive(pid))),
         on_transfer: Some(Arc::new(move |transfer| {
             let mut owner = RegionOwner::with_literals(256, 64, lits_transfer.clone());
@@ -3583,7 +3945,7 @@ struct CoreVmSubsystems {
     #[cfg(feature = "ports")]
     dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
     #[cfg(feature = "ets")]
-    ets_registry: Arc<dreamvm_ets::core_rehost::CoreEtsRegistry>,
+    ets_registry: Arc<dreamvm_ets::registry::CoreEtsRegistry>,
     #[cfg(feature = "fs")]
     file_registry: Arc<dreamvm_bif_io::core_file::CoreFileRegistry>,
     #[cfg(feature = "net")]
@@ -3643,7 +4005,7 @@ impl CoreVmSubsystems {
         let with_ets = || {
             #[cfg(feature = "ets")]
             {
-                dreamvm_ets::core_rehost::with_active_core_ets_registry(&self.ets_registry, with_fs)
+                dreamvm_ets::registry::with_active_core_ets_registry(&self.ets_registry, with_fs)
             }
             #[cfg(not(feature = "ets"))]
             {
@@ -4191,12 +4553,12 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
 }
 
 // ============================================================================
-// Native `os_mon` workers (`cpu_sup`, `memsup`, `disksup`) for `dreamvm:spawn_native/2,3`
+// Native `os_mon` workers (`cpu_sup`, `memsup`, `disksup`) for `dreamvm_native:spawn_link/2,3`
 // ============================================================================
 
 /// Native child types for the `os_mon` workers this VM implements in Rust.
 ///
-/// `dreamvm:spawn_native/2,3` starts each type through [`os_mon_native_child`];
+/// `dreamvm_native:spawn_link/2,3` starts each type through [`os_mon_native_child`];
 /// `os_mon:init/1` names them in its supervisor child specifications.
 pub const OS_MON_NATIVE_CHILD_TYPES: [&str; 3] = [
     "dreamvm_os_mon_cpu_sup",
@@ -4714,7 +5076,7 @@ mod tests {
     #[cfg(feature = "jit")]
     /// Boots `vm` through OTP's `init:boot/1` with `erl`'s leading flags, the
     /// `no_dot_erlang` boot script, `-noshell`, and `args`, then runs it to its halt.
-    fn boot_erl_until_halt(vm: &mut CoreVm, otp_root: &Path, args: &[String]) -> Option<i32> {
+    fn boot_erl_until_halt(vm: &mut VmIsolate, otp_root: &Path, args: &[String]) -> Option<i32> {
         let root = otp_root.to_string_lossy().into_owned();
         let bindir = otp_root
             .join(format!("erts-{}", crate::config_pins::PINNED_ERTS_VERSION))
@@ -4768,7 +5130,7 @@ mod tests {
             .expect("pinned OTP 29.0.5 required");
         otp.require_canonical_beam().expect("canonical C BEAM");
         for use_jit in [false, true] {
-            let mut vm = CoreVm::new();
+            let mut vm = VmIsolate::new();
             vm.configure_code_path(otp_code_path());
             if use_jit {
                 let engine =
@@ -4820,9 +5182,9 @@ mod tests {
                          IO.puts(\"elixir=#{Task.await(t)}\")";
 
         for use_jit in [false, true] {
-            let mut vm = CoreVm::with_config(CoreVmConfig {
+            let mut vm = VmIsolate::with_config(VmIsolateConfig {
                 max_turns: 100_000,
-                ..CoreVmConfig::default()
+                ..VmIsolateConfig::default()
             });
             vm.configure_code_path(CodePath::from_dirs(dirs.clone()));
             let engine = dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
@@ -4912,10 +5274,10 @@ mod tests {
                 dirs.push(ebin);
             }
         }
-        let mut vm = CoreVm::with_config(CoreVmConfig {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
             schedulers: 4,
             multi_threaded: true,
-            ..CoreVmConfig::default()
+            ..VmIsolateConfig::default()
         });
         vm.configure_code_path(CodePath::from_dirs(dirs));
         let shared_jit = dreamvm_core_jit::SharedJitEngine::new(false).expect("SharedJitEngine");
@@ -4957,13 +5319,13 @@ mod tests {
             .expect("pinned OTP 29.0.5 required");
         otp.require_canonical_beam().expect("canonical C BEAM");
 
-        let mut vm = CoreVm::with_config(CoreVmConfig {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
             schedulers: 1,
             multi_threaded: false,
             max_turns: 20_000,
             unicode_stdio: true,
             seed: 0xC0DE_2905_2026,
-            ..CoreVmConfig::default()
+            ..VmIsolateConfig::default()
         });
         vm.enable_real_time_clock();
         vm.configure_code_path(otp_code_path());
@@ -4998,9 +5360,9 @@ mod tests {
     /// trap on autoload.
     #[test]
     fn boot_support_preloads_every_otp_preloaded_module() {
-        let mut vm = CoreVm::with_config(CoreVmConfig {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
             schedulers: 1,
-            ..CoreVmConfig::default()
+            ..VmIsolateConfig::default()
         });
         vm.configure_code_path(otp_code_path());
         vm.preload_boot_support_modules()
@@ -5046,7 +5408,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             .expect("compile bounded_vm_probe");
         assert!(status.success(), "erlc failed");
 
-        let mut vm = CoreVm::new();
+        let mut vm = VmIsolate::new();
         vm.load_file(dir.path().join("bounded_vm_probe.beam"))
             .expect("load bounded_vm_probe");
 
@@ -5062,7 +5424,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             .run_scheduled_etf_bounded("bounded_vm_probe", "sum", &args, roomy)
             .expect("bounded sum");
         assert_eq!(bounded, unbounded);
-        assert_eq!(bounded, CoreExecOutcome::Value(EtfTerm::SmallInteger(210)));
+        assert_eq!(bounded, ExecOutcome::Value(EtfTerm::SmallInteger(210)));
 
         let ic = vm
             .run_scheduled_etf_bounded(
@@ -5074,7 +5436,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             .expect("self_ic");
         assert_eq!(
             ic,
-            CoreExecOutcome::Value(EtfTerm::Tuple(vec![
+            ExecOutcome::Value(EtfTerm::Tuple(vec![
                 EtfTerm::Atom(Atom::known("initial_call")),
                 EtfTerm::Tuple(vec![
                     EtfTerm::Atom(Atom::known("bounded_vm_probe")),
@@ -5119,16 +5481,16 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
         let short = vm
             .run_scheduled_etf_bounded("bounded_vm_probe", "short_timer", &[], roomy)
             .expect("short timer fits in roomy idle budget");
-        assert_eq!(short, CoreExecOutcome::Value(EtfTerm::SmallInteger(7)));
+        assert_eq!(short, ExecOutcome::Value(EtfTerm::SmallInteger(7)));
 
-        let mut mt_vm = CoreVm::with_config(CoreVmConfig {
+        let mut mt_vm = VmIsolate::with_config(VmIsolateConfig {
             multi_threaded: true,
             schedulers: 2,
-            ..CoreVmConfig::default()
+            ..VmIsolateConfig::default()
         });
         mt_vm
             .load_file(dir.path().join("bounded_vm_probe.beam"))
-            .expect("load bounded_vm_probe into multi-scheduler CoreVm");
+            .expect("load bounded_vm_probe into multi-scheduler VmIsolate");
         let mt_spin = mt_vm.run_scheduled_etf_bounded("bounded_vm_probe", "spin", &[], tight_reds);
         assert!(
             matches!(mt_spin, Err(BoundedRunError::ReductionLimit { used }) if used > 20_000),
@@ -5145,7 +5507,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
                 },
             )
             .expect("killed Multi runner must not bleed reductions into next bounded run");
-        assert_eq!(mt_clean, CoreExecOutcome::Value(EtfTerm::SmallInteger(15)));
+        assert_eq!(mt_clean, ExecOutcome::Value(EtfTerm::SmallInteger(15)));
 
         let mt_t0 = std::time::Instant::now();
         let mt_distant =
@@ -5206,14 +5568,3 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
 pub use crate::isolate::*;
 pub use crate::snapshot::*;
 pub use dreamvm_core_code::CodePath;
-
-/// Alias for [`CoreVm`].
-pub type Vm = CoreVm;
-/// Alias for [`CoreVmConfig`].
-pub type VmConfig = CoreVmConfig;
-/// Alias for [`CoreVmError`].
-pub type VmError = CoreVmError;
-/// Alias for [`CoreExecOutcome`].
-pub type VmExecOutcome = CoreExecOutcome;
-/// Portable ETF term returned inside [`CoreExecOutcome::Value`].
-pub type VmRunValue = erly_etf::Term;

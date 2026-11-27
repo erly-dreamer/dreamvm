@@ -53,7 +53,7 @@ pub use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid, Ref};
 
 use crate::core_host::homes::CoreNodeInner;
-use crate::core_host::{CoreDest, SendRoute};
+use crate::core_host::{ProcessDest, ProcessDestRepr, SendRoute};
 use crate::errors::SendError;
 use crate::sdk::{HibernateAfter, Node, ServiceSeat, SharedOwnerDownGuard, panic_message};
 
@@ -210,7 +210,7 @@ impl ReplyTo {
         let route = if self.client.as_pid().is_some() {
             Ok(SendRoute::Local(SentTo::Process(self.client)))
         } else {
-            inner.send_route(&CoreDest::Pid(self.client_pid.clone()))
+            inner.send_route(&ProcessDest::pid(self.client_pid.clone()))
         };
         if let Ok(route) = route {
             let _ = inner.deliver(
@@ -517,10 +517,10 @@ impl Context<'_> {
         }
     }
 
-    fn destination(&self, destination: &EtfTerm) -> Result<CoreDest, EffectError> {
+    fn destination(&self, destination: &EtfTerm) -> Result<ProcessDest, EffectError> {
         match destination {
-            EtfTerm::Atom(name) => Ok(CoreDest::Named(name.as_str().to_owned())),
-            EtfTerm::Pid(pid) => Ok(CoreDest::Pid(pid.clone())),
+            EtfTerm::Atom(name) => Ok(ProcessDest::named(name.as_str().to_owned())),
+            EtfTerm::Pid(pid) => Ok(ProcessDest::pid(pid.clone())),
             other => Err(EffectError::InvalidDestination(other.clone())),
         }
     }
@@ -576,17 +576,17 @@ impl Context<'_> {
     ) -> Result<Ref, EffectError> {
         let inner = self.inner()?;
         // A timer, like `erlang:send_after/3`, reaches only a local process.
-        let dest = match self.destination(destination)? {
-            CoreDest::Named(name) => FiberDest::Named(name),
-            CoreDest::Pid(pid) if pid.node() == &inner.node_atom => FiberDest::Pid(pid),
-            CoreDest::Pid(_) => return Err(EffectError::RemoteUnsupported),
-            CoreDest::Handle(handle) => {
+        let dest = match self.destination(destination)?.0 {
+            ProcessDestRepr::Named(name) => FiberDest::Named(name),
+            ProcessDestRepr::Pid(pid) if pid.node() == &inner.node_atom => FiberDest::Pid(pid),
+            ProcessDestRepr::Pid(_) => return Err(EffectError::RemoteUnsupported),
+            ProcessDestRepr::Handle(handle) => {
                 if !Arc::ptr_eq(&handle.node.inner, &inner) {
                     return Err(EffectError::RemoteUnsupported);
                 }
                 FiberDest::RawPid(handle.raw_pid())
             }
-            CoreDest::VmPid {
+            ProcessDestRepr::VmPid {
                 vm_id,
                 raw_pid,
                 pid,
@@ -600,7 +600,7 @@ impl Context<'_> {
                     vm_id,
                 }
             }
-            CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
+            ProcessDestRepr::RawPid(raw) => FiberDest::RawPid(raw),
         };
         let payload = term_to_slab(&inner, message)?;
         inner

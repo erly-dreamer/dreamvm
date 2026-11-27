@@ -74,7 +74,8 @@ impl std::fmt::Display for BeamException {
 
 impl std::error::Error for BeamException {}
 
-/// Typed shape mismatch failure.
+/// Shape mismatch error returned by `EtfTerm` and raw term-conversion helpers
+/// when a BEAM term does not match the expected value type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvError {
     expected: &'static str,

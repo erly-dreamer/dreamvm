@@ -26,13 +26,12 @@ pub(crate) use homes::lookup_atom_existing;
 pub use homes::{AttachedVm, CoreSimVm};
 pub use homes::{
     CoreAsyncCtx, CoreBirthMonitorReceipt, CoreBootError, CoreBoundaryOutcome, CoreCallFuture,
-    CoreDest, CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle,
-    CoreProcessSpec, CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome,
-    CoreSliceBudgetHandle, CoreSlicePolicy, CoreSlicePolicyError, CoreSpawnError, CoreThreadCtx,
-    CoreVm, CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS, decode_from_detached,
-    encode_to_detached,
+    CoreFiberCoroutine, CoreFiberCtx, CoreFiberStep, CoreNode, CoreProcessHandle, CoreProcessSpec,
+    CoreRecvTimeoutError, CoreRegisterError, CoreScopeError, CoreShutdownOutcome, CoreSpawnError,
+    CoreThreadCtx, CoreVm, CoreVmBuilder, CoreVmConfig, DEFAULT_SLICE_REDUCTIONS, ProcessDest,
+    SliceBudgetHandle, SlicePolicy, SlicePolicyError, decode_from_detached, encode_to_detached,
 };
-pub(crate) use homes::{CoreNodeInner, RemoteDest, ReplyRoute, SendRoute};
+pub(crate) use homes::{CoreNodeInner, ProcessDestRepr, RemoteDest, ReplyRoute, SendRoute};
 pub use native_pool::{NativeActorPool, NativeCompletedRecord};
 
 /// Non-generic `--emit=asm` probe encoding an OTP `{'$gen_call', {SelfPid, AliasRef}, Payload}`

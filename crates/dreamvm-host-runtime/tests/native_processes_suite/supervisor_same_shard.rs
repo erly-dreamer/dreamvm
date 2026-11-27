@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Child, FiberExit, ProcessSpec, ShutdownOutcome, SpawnError, SpecError,
+    Child, ProcessExit, ProcessSpec, ShutdownOutcome, SpawnError, SpecError,
     SupervisorChildStartError, SupervisorSpec, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
@@ -51,7 +51,7 @@ fn children_on_the_supervisors_shard_start() {
 fn a_failing_init_is_reported_as_init_failed_not_a_timeout() {
     let vm = one_scheduler_vm();
     let failing = Child::process(atom("bad"), || {
-        ProcessSpec::async_task(|_ctx| async move { Err(FiberExit::stop("no_config")) })
+        ProcessSpec::async_task(|_ctx| async move { Err(ProcessExit::stop("no_config")) })
     });
     let error = vm
         .node()
@@ -81,7 +81,7 @@ fn readiness_waits_are_bounded_by_the_init_timeout() {
     let vm = one_scheduler_vm();
     let stuck = Child::process(atom("stuck"), || {
         // Never reports ready: receiving would count as ready.
-        ProcessSpec::async_task(|_ctx| std::future::pending::<Result<(), FiberExit>>())
+        ProcessSpec::async_task(|_ctx| std::future::pending::<Result<(), ProcessExit>>())
             .init_timeout(Duration::from_millis(100))
     });
     let error = vm

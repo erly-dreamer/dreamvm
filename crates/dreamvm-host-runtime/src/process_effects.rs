@@ -21,8 +21,8 @@ use dreamvm_core_word::erly_bridge::erly_pid_to_local_raw_word;
 use dreamvm_nif::core_codec::BeamEncode;
 use erly_symbols::{Pid, Ref};
 
-use crate::core_host::CoreDest;
 use crate::core_host::homes::{CoreNodeInner, HostTimerError, detached_term_to_slab};
+use crate::core_host::{ProcessDest, ProcessDestRepr};
 use crate::fiber_types::FiberDest;
 pub use crate::fiber_types::{IntoStopReason, ProcessEffectError, ProcessMonitor};
 
@@ -272,25 +272,25 @@ pub(crate) fn demonitor<H: EffectHost>(
 
 pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
     host: &H,
-    to: CoreDest,
+    to: ProcessDest,
     msg: &M,
     delay: Duration,
     wrap_timeout_tuple: bool,
 ) -> Result<Ref, ProcessEffectError> {
     let inner = live_node(host)?;
-    let dest = match to {
-        CoreDest::Named(name) => FiberDest::Named(name),
-        CoreDest::Pid(pid) => {
+    let dest = match to.0 {
+        ProcessDestRepr::Named(name) => FiberDest::Named(name),
+        ProcessDestRepr::Pid(pid) => {
             local_raw(inner, &pid)?;
             FiberDest::Pid(pid)
         }
-        CoreDest::Handle(handle) => {
+        ProcessDestRepr::Handle(handle) => {
             if !Arc::ptr_eq(&handle.node.inner, inner) {
                 return Err(ProcessEffectError::ForeignProcessHandle { pid: handle.pid() });
             }
             FiberDest::RawPid(handle.raw_pid())
         }
-        CoreDest::VmPid {
+        ProcessDestRepr::VmPid {
             vm_id,
             raw_pid,
             pid,
@@ -304,7 +304,7 @@ pub(crate) fn arm_timer<H: EffectHost, M: BeamEncode>(
                 vm_id,
             }
         }
-        CoreDest::RawPid(raw) => FiberDest::RawPid(raw),
+        ProcessDestRepr::RawPid(raw) => FiberDest::RawPid(raw),
     };
     let det = inner
         .encode_detached(msg)

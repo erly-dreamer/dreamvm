@@ -57,7 +57,7 @@ fn process_body() {
                 );
             }
         }
-        Err(FiberExit::stop("mailbox_closed"))
+        Err(ProcessExit::stop("mailbox_closed"))
     })
     .registered(Atom::known("prelude_contract"));
 }
