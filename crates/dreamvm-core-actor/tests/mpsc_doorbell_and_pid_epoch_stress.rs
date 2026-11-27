@@ -115,6 +115,7 @@ impl PortDriver for CallerRecordingDriver {
         caller: RawWord,
         data: &[u8],
         _: &[dreamvm_core_actor::port_trace::PortTracer],
+        _: &dyn dreamvm_core_actor::io_port_driver::IoTrapHost,
     ) -> SyncWriteOutcome {
         let mut calls = self.calls.lock().unwrap();
         calls.push((caller, data.to_vec()));
@@ -1516,6 +1517,7 @@ impl PortDriver for ReplyTraceDriver {
         _caller: RawWord,
         _data: &[u8],
         tracers: &[dreamvm_core_actor::port_trace::PortTracer],
+        _: &dyn dreamvm_core_actor::io_port_driver::IoTrapHost,
     ) -> SyncWriteOutcome {
         self.trace_send(tracers);
         SyncWriteOutcome::Completed
@@ -1637,8 +1639,9 @@ impl PortDriver for ReplyTraceHandle {
         caller: RawWord,
         data: &[u8],
         tracers: &[dreamvm_core_actor::port_trace::PortTracer],
+        host: &dyn dreamvm_core_actor::io_port_driver::IoTrapHost,
     ) -> SyncWriteOutcome {
-        self.0.command_from(caller, data, tracers)
+        self.0.command_from(caller, data, tracers, host)
     }
 
     fn close(&self) {

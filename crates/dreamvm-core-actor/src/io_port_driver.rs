@@ -173,6 +173,9 @@ pub enum SyncWriteOutcome {
     /// the slot and then sends the driver's last messages, so the command's
     /// caller, and anyone those messages wake, finds the port gone, as OTP's
     /// port is `EXITING` before `port_command/2` returns.
+    ///
+    /// Only from a command the table hands to the driver directly: a driver
+    /// whose output the table queues does not return it.
     Exited(DriverExit),
 }
 
@@ -314,14 +317,17 @@ pub trait PortDriver: Send + Sync {
     /// hold, so a driver that reports its sends during the command traces them from
     /// the snapshot instead of re-entering the held port (`PortTable::tracing` would
     /// deadlock). The snapshot is current for the whole call: `set_tracing` takes
-    /// the same hold. Defaults to [`Self::try_write_now`].
+    /// the same hold. `host` is the table's host for the call: trace events go
+    /// through it, in order with the `'receive'` event the table reported for the
+    /// command. Defaults to [`Self::try_write_now`].
     fn command_from(
         &self,
         caller: RawWord,
         data: &[u8],
         tracers: &[PortTracer],
+        host: &dyn IoTrapHost,
     ) -> SyncWriteOutcome {
-        let _ = (caller, tracers);
+        let _ = (caller, tracers, host);
         self.try_write_now(data)
     }
 
@@ -544,9 +550,10 @@ impl PortDriverKind {
         caller: RawWord,
         data: &[u8],
         tracers: &[PortTracer],
+        host: &dyn IoTrapHost,
     ) -> SyncWriteOutcome {
         match self {
-            Self::Custom(d) => d.command_from(caller, data, tracers),
+            Self::Custom(d) => d.command_from(caller, data, tracers, host),
             _ => self.try_write_now(data),
         }
     }
@@ -1625,6 +1632,12 @@ impl LastWords<'_> {
     /// The process the port was connected to.
     pub fn owner(&self) -> RawWord {
         self.owner
+    }
+
+    /// A message from the port to `to`, traced as `send`.
+    pub fn send(&self, to: RawWord, payload: DetachedTerm) {
+        trace_send(self.host, self.port, self.tracers, to, || payload.clone());
+        self.host.deliver_port_message(to, self.port, payload);
     }
 
     /// A message to the connected process, as [`PortTable::push_inbound_message`].
@@ -2867,6 +2880,7 @@ impl PortTable {
                     &mut send_sync_inet_reply,
                     &mut close_reason,
                     &mut exited,
+                    host,
                 )
             } else {
                 // Append behind queued work, including when `FORCE` bypassed a busy port.
@@ -2938,10 +2952,11 @@ impl PortTable {
         send_sync_inet_reply: &mut bool,
         close_reason: &mut Option<u32>,
         exited: &mut Option<(Retired, DriverExit)>,
+        host: &dyn IoTrapHost,
     ) -> Result<PortCmdResult, PortError> {
         let (write_res, busy) = match inner.driver.as_ref() {
             Some(drv) => (
-                drv.command_from(caller_pid, data, &inner.tracers),
+                drv.command_from(caller_pid, data, &inner.tracers, host),
                 drv.output_busy(),
             ),
             None => return Err(PortError::BadArg),
@@ -3052,9 +3067,6 @@ impl PortTable {
         let mut resumed_waiters: Vec<RawWord> = Vec::new();
         let mut completed_ticket: Option<(u64, RawWord, u16)> = None;
         let mut close_reason: Option<u32> = None;
-        let mut exit: Option<DriverExit> = None;
-        let mut exited: Option<(Retired, DriverExit)> = None;
-        let mut closing_words: Option<(RawWord, PortPacketFormat, Vec<PortTracer>)> = None;
         let was_closing;
 
         {
@@ -3079,7 +3091,7 @@ impl PortTable {
                 } else {
                     front.caller_pid
                 };
-                let write_res = drv.command_from(caller, front.remaining(), tracers);
+                let write_res = drv.command_from(caller, front.remaining(), tracers, host);
                 front.started = true;
                 match write_res {
                     SyncWriteOutcome::Completed => {
@@ -3111,8 +3123,11 @@ impl PortTable {
                         close_reason = Some(if r == 0 { self.atom_closed } else { r });
                         break;
                     }
-                    SyncWriteOutcome::Exited(e) => {
-                        exit = Some(e);
+                    // See `SyncWriteOutcome::Exited`: a queueing driver ends its
+                    // port with `Closed`.
+                    SyncWriteOutcome::Exited(_) => {
+                        debug_assert!(false, "a driver whose output the table queues exited");
+                        close_reason = Some(self.atom_closed);
                         break;
                     }
                 }
@@ -3136,19 +3151,6 @@ impl PortTable {
                 completed_ticket = Some((tid, owner_pid, owner_home));
             }
             slot.sync_probe(&inner);
-            // A live port exits now. One flushing its close is already out of
-            // service: it delivers the driver's messages and finishes closing.
-            if was_closing && exit.is_some() {
-                closing_words = Some((
-                    RawWord(inner.connected_owner),
-                    inner.packet_format,
-                    inner.tracers.clone(),
-                ));
-                close_reason = Some(self.atom_closed);
-            } else if let Some(e) = exit.take() {
-                let retired = Self::retire_locked(&slot, &mut inner, false, e.unlink_owner);
-                exited = Some((retired, e));
-            }
         }
 
         // Staged replies and waiters are released before any driver-requested close.
@@ -3160,19 +3162,6 @@ impl PortTable {
         }
         if let Some((tid, owner_pid, owner_home)) = completed_ticket {
             host.complete_io_trap(tid, port, owner_pid, owner_home);
-        }
-        if let Some((retired, e)) = exited {
-            self.publish_retired(port, &slot, retired, &e.reason, host, e.last);
-            return Err(PortError::Closed);
-        }
-        if let (Some(e), Some((owner, format, tracers))) = (exit, closing_words) {
-            (e.last)(&LastWords {
-                port,
-                owner,
-                format,
-                tracers: &tracers,
-                host,
-            });
         }
         if let Some(reason) = close_reason {
             if was_closing {

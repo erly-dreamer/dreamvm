@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 
 use crate::net::{in_network_namespace, inet_drv_ctl, peer_name, socket_name};
 use dreamvm_core_actor::io_port_driver::{
-    DirectoryIoTrapHost, DriverExit, PortConfig, PortDriver, PortDriverKind, PortError, PortTable,
-    SyncWriteOutcome,
+    DirectoryIoTrapHost, DriverExit, IoTrapHost, LastWords, PortConfig, PortDriver, PortDriverKind,
+    PortError, PortTable, SyncWriteOutcome,
 };
 use dreamvm_core_actor::kernel::{DetachedTerm, SignalEnvelope};
 use dreamvm_core_actor::port_trace::PortTracer;
@@ -1458,6 +1458,25 @@ impl Desc {
         (taken_socket, taken_original)
     }
 
+    /// The driver ended the port: it selects nothing and runs no timer from
+    /// here on, while `stop` still has its socket and pending operations.
+    fn exiting(&mut self) {
+        if !self.selections.is_empty() {
+            self.selections.clear();
+            self.selections_rev = self.selections_rev.wrapping_add(1);
+        }
+        self.superseded_mutes.clear();
+        self.event_mask = 0;
+        self.timer = None;
+        self.send_deadline = None;
+        if let Some(op) = self.op.as_mut() {
+            op.deadline = None;
+        }
+        for op in &mut self.accepts {
+            op.deadline = None;
+        }
+    }
+
     fn clear_output(&mut self) {
         self.output.clear();
         self.output_offset = 0;
@@ -1473,14 +1492,23 @@ struct Ctx<'a> {
     /// The process running the current control call or command.
     caller: RawWord,
     sends: Vec<(Option<RawWord>, DetachedTerm)>,
-    /// The port's trace sessions when the port table holds the port (a command
-    /// runs under it), so sends trace from the snapshot instead of re-entering
-    /// the held slot; `None` looks the sessions up through the table.
-    tracers: Option<&'a [PortTracer]>,
+    /// Set while the port table holds the port (a command runs under it).
+    held: Option<Held<'a>>,
     exit: Option<Exit>,
     unbusy: bool,
     /// The flushing port's queue is empty: end it.
     finish_close: bool,
+}
+
+/// What a command the port table runs while it holds the port gets with it.
+#[derive(Clone, Copy)]
+struct Held<'a> {
+    /// The port's trace sessions, so sends trace from the snapshot instead of
+    /// re-entering the held slot.
+    tracers: &'a [PortTracer],
+    /// The table's host for the call: sends trace through it, after the
+    /// `'receive'` event the table reported for the command.
+    host: &'a dyn IoTrapHost,
 }
 
 impl<'a> Ctx<'a> {
@@ -1601,6 +1629,14 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// A driver's last sends, through the [`LastWords`] of the port's end: traced
+/// from the snapshot taken as it retired, through the host of whoever ended it.
+fn last_sends(words: &LastWords<'_>, sends: Vec<(Option<RawWord>, DetachedTerm)>) {
+    for (to, msg) in sends {
+        words.send(to.unwrap_or(words.owner()), msg);
+    }
+}
+
 impl InetPort {
     fn port(&self) -> RawWord {
         self.port.get().copied().unwrap_or(RawWord::NIL)
@@ -1620,46 +1656,40 @@ impl InetPort {
     }
 
     /// [`Self::with`] for a command the port table runs while it holds this
-    /// port's slot (`port_command`). Sends trace from the slot's session snapshot
-    /// `tracers`, leaving the busy state waits for the reactor, and an exit goes
-    /// back to the table with the command's sends, which retires the port before
-    /// it releases the slot ([`SyncWriteOutcome::Exited`]).
+    /// port's slot (`port_command`). Leaving the busy state waits for the
+    /// reactor, and an exit goes back to the table with the command's sends,
+    /// which retires the port before it releases the slot
+    /// ([`SyncWriteOutcome::Exited`]).
     fn with_held(
-        self: &Arc<Self>,
+        &self,
         caller: RawWord,
-        tracers: &[PortTracer],
+        held: Held<'_>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>),
     ) -> SyncWriteOutcome {
-        let ((), mut cx) = self.run(caller, Some(tracers), f);
-        let unbusy = core::mem::take(&mut cx.unbusy);
-        let outcome = match cx.exit.take() {
+        let ((), mut cx) = self.run(caller, Some(held), f);
+        match cx.exit.take() {
             Some(exit) => {
-                let port = Arc::clone(self);
                 let sends = core::mem::take(&mut cx.sends);
                 SyncWriteOutcome::Exited(DriverExit {
                     reason: term::detach(&exit.reason),
                     unlink_owner: exit.unlink_owner,
-                    last: Box::new(move |words| {
-                        port.send_all(sends, Some(words.tracers()), words.owner());
-                    }),
+                    last: Box::new(move |words| last_sends(words, sends)),
                 })
             }
-            None => SyncWriteOutcome::Completed,
-        };
-        if unbusy && matches!(outcome, SyncWriteOutcome::Completed) {
-            self.lock().deferred_unbusy = true;
+            None => {
+                self.apply(cx);
+                // Queued output, a send timeout or the busy state changes what
+                // the reactor waits for.
+                self.host.reactor.wake();
+                SyncWriteOutcome::Completed
+            }
         }
-        self.apply(cx);
-        // Queued output, a send timeout or the busy state changes what the
-        // reactor waits for.
-        self.host.reactor.wake();
-        outcome
     }
 
     fn run<'a, R>(
         &'a self,
         caller: RawWord,
-        tracers: Option<&'a [PortTracer]>,
+        held: Option<Held<'a>>,
         f: impl FnOnce(&mut Desc, &mut Ctx<'_>) -> R,
     ) -> (R, Ctx<'a>) {
         let mut cx = Ctx {
@@ -1668,7 +1698,7 @@ impl InetPort {
             binary_io: self.binary_io,
             caller,
             sends: Vec::new(),
-            tracers,
+            held,
             exit: None,
             unbusy: false,
             finish_close: false,
@@ -1679,29 +1709,35 @@ impl InetPort {
             desc.flushing = false;
             cx.finish_close = true;
         }
-        if tracers.is_none() {
+        if cx.exit.is_some() {
+            // OTP's port is `EXITING` from here: no readiness or timer reaches
+            // it while the table retires it.
+            desc.exiting();
+        } else if held.is_some() {
+            desc.deferred_unbusy |= core::mem::take(&mut cx.unbusy);
+        } else {
             cx.unbusy |= core::mem::take(&mut desc.deferred_unbusy);
         }
         (result, cx)
     }
 
-    /// Sends `sends` as this port, traced from `tracers` when given (the port
-    /// table holds the port, or the port has ended) and through the table
-    /// otherwise. `None` addresses `owner`.
+    /// Sends `sends` as this port. A held command's sends trace from its
+    /// snapshot through the table's host; others trace through the table.
+    /// `None` addresses `owner`.
     fn send_all(
         &self,
         sends: Vec<(Option<RawWord>, DetachedTerm)>,
-        tracers: Option<&[PortTracer]>,
+        held: Option<Held<'_>>,
         owner: RawWord,
     ) {
         let host = &self.host;
         let port = self.port();
         for (to, msg) in sends {
             let to = to.unwrap_or(owner);
-            match tracers {
-                Some(tracers) => {
+            match held {
+                Some(held) => {
                     host.table
-                        .trace_send_snapshot(port, to, tracers, host.trap.as_ref(), || msg.clone())
+                        .trace_send_snapshot(port, to, held.tracers, held.host, || msg.clone())
                 }
                 None => host
                     .table
@@ -1720,7 +1756,6 @@ impl InetPort {
     fn apply(&self, cx: Ctx<'_>) {
         let host = &self.host;
         let port = cx.port;
-        let owner = RawWord(host.table.lookup_probe(port).connected_owner);
         match cx.exit {
             // `driver_exit` follows the driver's last messages, but OTP's port is
             // already `EXITING` when a process acts on one: a send after the
@@ -1734,19 +1769,21 @@ impl InetPort {
                     &reason,
                     exit.unlink_owner,
                     host.trap.as_ref(),
-                    |words| {
-                        let sends = sends.take().unwrap_or_default();
-                        self.send_all(sends, Some(words.tracers()), words.owner());
-                    },
+                    |words| last_sends(words, sends.take().unwrap_or_default()),
                 );
-                // A port no longer live (flushing a close, or closed meanwhile)
-                // still delivers what its driver sent, as before.
-                if let Some(sends) = sends {
-                    self.send_all(sends, None, owner);
+                // A port flushing its close ends now (`driver_failure_term` on a
+                // `CLOSING` port), once its connected process has heard what the
+                // driver sent.
+                if let Some(sends) = sends
+                    && let Some(info) = host.table.port_info(port)
+                {
+                    self.send_all(sends, None, info.connected_owner);
+                    host.table.finish_close(port, host.trap.as_ref());
                 }
             }
             None => {
-                self.send_all(cx.sends, cx.tracers, owner);
+                let owner = self.owner();
+                self.send_all(cx.sends, cx.held, owner);
                 if cx.unbusy {
                     host.table.set_port_busy(port, false, host.trap.as_ref());
                 }
@@ -1754,6 +1791,20 @@ impl InetPort {
         }
         if cx.finish_close {
             host.table.finish_close(port, host.trap.as_ref());
+        }
+    }
+
+    /// The connected process, also of a port flushing its close. A held
+    /// command's port is live, so this never takes the held slot's lock.
+    fn owner(&self) -> RawWord {
+        let table = &self.host.table;
+        let probe = table.lookup_probe(self.port());
+        if probe.is_alive() {
+            RawWord(probe.connected_owner)
+        } else {
+            table
+                .port_info(self.port())
+                .map_or(RawWord::NIL, |info| info.connected_owner)
         }
     }
 
@@ -1808,7 +1859,7 @@ impl PortDriver for InetDriver {
     }
 
     fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
-        self.command_from(RawWord::NIL, data, &[])
+        self.command_from(RawWord::NIL, data, &[], self.0.host.trap.as_ref())
     }
 
     fn command_from(
@@ -1816,14 +1867,16 @@ impl PortDriver for InetDriver {
         caller: RawWord,
         data: &[u8],
         tracers: &[PortTracer],
+        host: &dyn IoTrapHost,
     ) -> SyncWriteOutcome {
-        self.0.with_held(caller, tracers, |desc, cx| {
-            desc.port_rev = desc.port_rev.wrapping_add(1);
-            match desc.proto {
-                InetProto::Tcp => desc.tcp_command(cx, data),
-                InetProto::Udp => desc.udp_command(cx, data),
-            }
-        })
+        self.0
+            .with_held(caller, Held { tracers, host }, |desc, cx| {
+                desc.port_rev = desc.port_rev.wrapping_add(1);
+                match desc.proto {
+                    InetProto::Tcp => desc.tcp_command(cx, data),
+                    InetProto::Udp => desc.udp_command(cx, data),
+                }
+            })
     }
 
     fn output_busy(&self) -> bool {
@@ -1892,8 +1945,8 @@ impl PortDriver for InetDriver {
         let port = self.0.port();
         let taken_sockets = self.0.with(RawWord::NIL, |desc, cx| {
             let taken = desc.stop(cx);
-            // The port is gone: retire any deferred effects so `with` does not
-            // reload and apply them against the closed port.
+            // The port is gone: a busy state a held command left must not reach
+            // the table for it, nor anything else `with` would apply.
             desc.deferred_unbusy = false;
             desc.flushing = false;
             cx.exit = None;
@@ -2521,6 +2574,147 @@ mod tests {
         assert!(harness.host.table.port_info(port).is_none());
     }
 
+    /// The table retires a port a command ended only after the driver lets go
+    /// of the descriptor: a reactor pass that already holds readiness for the
+    /// socket must not deliver `{tcp, S, Data}` behind `{tcp_closed, S}`.
+    #[test]
+    fn a_port_a_command_ended_reads_nothing_more() {
+        let harness = Harness::new();
+        let (mut desc, peer) = failing_send_desc();
+        desc.ignored = false;
+        desc.sock_select(SEL_READ, true);
+        let (port, inet_port, owner, slot) = held_port(&harness, InetProto::Tcp, desc);
+        let (event, epoch) = {
+            let desc = inet_port.lock();
+            (desc.selections[0].event, desc.selections[0].epoch)
+        };
+        rustix::io::write(&peer, b"late").expect("peer writes");
+
+        // The driver's half of the held command, before the table retires it.
+        let outcome = InetDriver(Arc::clone(&inet_port)).command_from(
+            owner,
+            &testing::command(b"x"),
+            &[],
+            harness.host.trap.as_ref(),
+        );
+        assert!(
+            matches!(outcome, SyncWriteOutcome::Exited(_)),
+            "{outcome:?}"
+        );
+        let readable = Fired {
+            event,
+            epoch,
+            readable: true,
+            writable: false,
+            nval: false,
+        };
+        inet_port.on_event(&[readable], Instant::now());
+        assert!(signals_of(&harness, &slot).is_empty());
+        assert!(harness.host.table.port_info(port).is_some());
+    }
+
+    /// A held command's sends trace through the table's host for the call, so a
+    /// tracer sees the command's `'receive'` before the sends it caused, then
+    /// the port's end.
+    #[test]
+    fn a_command_traces_its_sends_after_its_receive() {
+        let harness = Harness::new();
+        let (desc, _peer) = failing_send_desc();
+        let (port, _inet_port, owner, _) = held_port(&harness, InetProto::Tcp, desc);
+        let (_, tracer, tracer_idx) = harness.host.trap.dir.reserve_pid_on(0);
+        let tracer_slot = harness.host.trap.dir.shards[0]
+            .slot_arc(tracer_idx)
+            .expect("tracer slot");
+        let flags = dreamvm_core_actor::port_trace::flags::SEND
+            | dreamvm_core_actor::port_trace::flags::RECEIVE
+            | dreamvm_core_actor::port_trace::flags::PORTS;
+        assert_eq!(
+            harness
+                .host
+                .table
+                .set_tracing(port, None, true, flags, tracer, |_| true),
+            Some(Ok(()))
+        );
+
+        let mut sink: Vec<dreamvm_core_actor::port_trace::PortTrace> = Vec::new();
+        {
+            let host =
+                dreamvm_core_actor::port_trace::TraceCollector::new(&harness.host.trap, &mut sink);
+            let _ = harness.host.table.port_command(
+                port,
+                owner,
+                Some(&testing::command(b"x")),
+                0,
+                0,
+                &host,
+            );
+        }
+        assert!(
+            signals_of(&harness, &tracer_slot).is_empty(),
+            "nothing traced around the call's host"
+        );
+        let whats: Vec<String> = sink
+            .iter()
+            .map(|t| {
+                let event = harness.render(&t.payload);
+                event.split(',').nth(2).unwrap_or_default().to_owned()
+            })
+            .collect();
+        assert_eq!(
+            whats,
+            ["receive", "send", "send", "getting_unlinked", "closed"],
+            "got {whats:?}"
+        );
+    }
+
+    /// A write failing while the port flushes its close ends the port, and the
+    /// connected process still hears `{tcp_closed, S}` (an active socket with
+    /// `exit_on_close`).
+    #[test]
+    fn a_write_failing_while_the_port_flushes_its_close_reaches_the_owner() {
+        let harness = Harness::new();
+        let (mut desc, _peer) = connected();
+        desc.opts.active = opts::ActiveMode::True;
+        desc.opts.exit_on_close = true;
+        desc.output.push_back(b"queued".to_vec());
+        desc.output_len = 6;
+        desc.sock_select(SEL_WRITE, true);
+        let fd = desc.socket.clone().expect("socket");
+        rustix::net::shutdown(fd.as_ref(), rustix::net::Shutdown::Write).expect("shutdown");
+        let (port, inet_port, _owner, slot) = held_port(&harness, InetProto::Tcp, desc);
+        let trap = harness.host.trap.as_ref();
+
+        let normal = harness.host.atoms.normal;
+        harness
+            .host
+            .table
+            .close_port(port, normal, trap)
+            .expect("close");
+        assert!(
+            harness.host.table.port_info(port).is_some(),
+            "flushing its close"
+        );
+        let (event, epoch) = {
+            let desc = inet_port.lock();
+            (desc.selections[0].event, desc.selections[0].epoch)
+        };
+        let writable = Fired {
+            event,
+            epoch,
+            readable: false,
+            writable: true,
+            nval: false,
+        };
+        inet_port.on_event(&[writable], Instant::now());
+
+        let signals = signals_of(&harness, &slot);
+        assert!(
+            signals.iter().any(|s| s.starts_with("{tcp_closed,")),
+            "got {signals:?}"
+        );
+        assert!(harness.host.table.port_info(port).is_none());
+    }
+
     /// A UDP command that fails its port (`driver_failure_posix`) ends it at
     /// once: a `gen_udp:send/4` from another process, which waits for its reply
     /// without a monitor, is refused instead of left unanswered.
@@ -2550,11 +2744,8 @@ mod tests {
         );
         inet_port.on_event(&[], Instant::now());
 
-        let replies = signals_of(&harness, &sender_slot);
-        assert!(
-            sent.is_err() || !replies.is_empty(),
-            "the send was accepted ({sent:?}) and never answered"
-        );
+        assert_eq!(sent, Err(PortError::BadArg));
+        assert!(signals_of(&harness, &sender_slot).is_empty());
         assert!(harness.host.table.port_info(port).is_none());
     }
 
