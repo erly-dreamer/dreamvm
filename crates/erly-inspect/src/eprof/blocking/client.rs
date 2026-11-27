@@ -355,20 +355,21 @@ impl<A: Adapter> EprofClient<A> {
         scope: &EprofScope,
         pattern: &EprofPattern,
     ) -> Result<(), EprofClientError> {
-        if matches!(scope, EprofScope::AllProcesses) {
-            // Expand AllProcesses: call erlang:processes/0 first.
-            let proc_reply = self.0.run_rpc(encode_erlang_processes_call())?;
-            let pids = extract_processes_reply(proc_reply)?;
-            let reply = self
-                .0
-                .run_rpc(encode_start_profiling_pids_call(&pids, pattern))?;
-            extract_profiling_reply(reply)
-        } else {
-            let reply = self
-                .0
-                .run_rpc(encode_start_profiling_call(scope, pattern))?;
-            extract_profiling_reply(reply)
-        }
+        // The scope is resolved before encoding: `start_profiling/2`
+        // takes a concrete rootset list, so `AllProcesses` expands to a
+        // pid list via an `erlang:processes/0` round-trip first.
+        let env = match scope {
+            EprofScope::AllProcesses => {
+                let proc_reply = self.0.run_rpc(encode_erlang_processes_call())?;
+                let pids = extract_processes_reply(proc_reply)?;
+                encode_start_profiling_pids_call(&pids, pattern)
+            }
+            EprofScope::Pids(pids) => encode_start_profiling_pids_call(pids, pattern),
+            EprofScope::Empty => encode_start_profiling_call(&[], pattern),
+            EprofScope::Named(names) => encode_start_profiling_call(names, pattern),
+        };
+        let reply = self.0.run_rpc(env)?;
+        extract_profiling_reply(reply)
     }
 
     /// Stop call-time tracing via `eprof:stop_profiling/0`.
@@ -705,8 +706,16 @@ impl<A: Adapter> EprofClient<A> {
                         call: "timer:sleep/1",
                         reason: Box::new(reason),
                     })
-                } else {
+                } else if matches!(&sleep_reply, Term::Atom(a) if a.as_str() == "ok") {
                     Ok(())
+                } else {
+                    // OTP `timer:sleep/1` returns the atom `ok` when the
+                    // window elapses (`timer.erl` `sleep/1`); any other
+                    // delivered reply is not a window acknowledgement.
+                    Err(EprofClientError::UnexpectedReply {
+                        call: "timer:sleep/1",
+                        term: Box::new(sleep_reply),
+                    })
                 }
             }
             Err(e) => Err(e),

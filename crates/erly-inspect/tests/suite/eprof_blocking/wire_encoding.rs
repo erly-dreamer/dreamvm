@@ -5,7 +5,7 @@ use erly_inspect::eprof::blocking::_internals::{
     encode_read_file_call, encode_sleep_call, encode_start_profiling_call,
     encode_start_profiling_pids_call, encode_stop_profiling_call,
 };
-use erly_inspect::eprof::blocking::{EprofPattern, EprofScope};
+use erly_inspect::eprof::blocking::EprofPattern;
 use erly_symbols::{Atom, Pid};
 
 fn atom_term(s: &str) -> Term {
@@ -75,7 +75,7 @@ fn log_encodes_eprof_log_with_string_path() {
 
 #[test]
 fn start_profiling_empty_encodes_empty_rootset_with_pattern() {
-    let env = encode_start_profiling_call(&EprofScope::Empty, &EprofPattern::ANY);
+    let env = encode_start_profiling_call(&[], &EprofPattern::ANY);
     assert_eq!(env.module.as_str(), "eprof");
     assert_eq!(env.function.as_str(), "start_profiling");
     assert_eq!(env.label, "eprof:start_profiling/2");
@@ -111,7 +111,7 @@ fn start_profiling_empty_encodes_empty_rootset_with_pattern() {
 #[test]
 fn start_profiling_named_single_encodes_atom_list_with_pattern() {
     let names = vec![Atom::known("my_server")];
-    let env = encode_start_profiling_call(&EprofScope::Named(names), &EprofPattern::ANY);
+    let env = encode_start_profiling_call(&names, &EprofPattern::ANY);
     assert_eq!(env.label, "eprof:start_profiling/2");
     match &env.args {
         Term::List { elements, tail } => {
@@ -146,7 +146,7 @@ fn start_profiling_named_single_encodes_atom_list_with_pattern() {
 #[test]
 fn start_profiling_named_multiple_encodes_atom_list_with_pattern() {
     let names = vec![Atom::known("server_a"), Atom::known("server_b")];
-    let env = encode_start_profiling_call(&EprofScope::Named(names), &EprofPattern::ANY);
+    let env = encode_start_profiling_call(&names, &EprofPattern::ANY);
     match &env.args {
         Term::List { elements, .. } => {
             match &elements[0] {
@@ -178,7 +178,9 @@ fn start_profiling_named_multiple_encodes_atom_list_with_pattern() {
 #[test]
 fn start_profiling_pids_encodes_pid_list_with_pattern() {
     let pid = Pid::new(Atom::known("app@127.0.0.1"), 7, 0, 1);
-    let env = encode_start_profiling_call(&EprofScope::Pids(vec![pid.clone()]), &EprofPattern::ANY);
+    // PID rootsets are encoded by the pid-list encoder the clients use for
+    // `Pids` and the resolved `AllProcesses` expansion.
+    let env = encode_start_profiling_pids_call(std::slice::from_ref(&pid), &EprofPattern::ANY);
     match &env.args {
         Term::List { elements, .. } => match &elements[0] {
             Term::List {
@@ -196,7 +198,7 @@ fn start_profiling_pids_encodes_pid_list_with_pattern() {
 
 #[test]
 fn start_profiling_empty_pids_encodes_nil_rootset() {
-    let env = encode_start_profiling_call(&EprofScope::Pids(vec![]), &EprofPattern::ANY);
+    let env = encode_start_profiling_pids_call(&[], &EprofPattern::ANY);
     match &env.args {
         Term::List { elements, .. } => assert!(
             matches!(&elements[0], Term::Nil),
@@ -214,7 +216,7 @@ fn start_profiling_empty_pids_encodes_nil_rootset() {
 fn start_profiling_module_pattern_encodes_correct_tuple() {
     let names = vec![Atom::known("rex")];
     let pattern = EprofPattern::module(Atom::known("rex"));
-    let env = encode_start_profiling_call(&EprofScope::Named(names), &pattern);
+    let env = encode_start_profiling_call(&names, &pattern);
     assert_eq!(env.label, "eprof:start_profiling/2");
     match &env.args {
         Term::List { elements, .. } => match &elements[1] {
@@ -238,7 +240,7 @@ fn start_profiling_module_pattern_encodes_correct_tuple() {
 fn start_profiling_mfa_pattern_arity_zero_encodes_small_integer_zero() {
     // Arity 0 is the minimum valid OTP arity; must encode as SmallInteger(0).
     let pattern = EprofPattern::mfa(Atom::known("mod"), Atom::known("fun"), 0);
-    let env = encode_start_profiling_call(&EprofScope::Empty, &pattern);
+    let env = encode_start_profiling_call(&[], &pattern);
     match &env.args {
         Term::List { elements, .. } => match &elements[1] {
             Term::Tuple(parts) => {
@@ -260,7 +262,7 @@ fn start_profiling_mfa_pattern_arity_255_encodes_small_integer_255() {
     // type makes values above 255 unrepresentable; this test confirms 255
     // itself encodes as SmallInteger(255), not an Integer or BigInt.
     let pattern = EprofPattern::mfa(Atom::known("mod"), Atom::known("fun"), 255);
-    let env = encode_start_profiling_call(&EprofScope::Empty, &pattern);
+    let env = encode_start_profiling_call(&[], &pattern);
     match &env.args {
         Term::List { elements, .. } => match &elements[1] {
             Term::Tuple(parts) => {

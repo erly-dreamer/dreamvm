@@ -717,6 +717,42 @@ async fn sample_sleep_badrpc_surfaces_as_badrpc() {
     );
 }
 
+#[tokio::test]
+async fn sample_sleep_non_ok_reply_is_unexpected() {
+    // timer:sleep/1 returns the atom `ok` on completion (OTP timer.erl).
+    // Any other delivered reply is not a window acknowledgement: the
+    // sample must reject it instead of running the analysis, with the
+    // usual cleanup legs still attempted.
+    let replies = vec![
+        ok_pid_reply(),                 // eprof:start (step 1)
+        atom_term("profiling"),         // eprof:start_profiling (step 2)
+        atom_term("ok"),                // eprof:log (step 3)
+        atom_term("done"),              // timer:sleep, not `ok`
+        atom_term("profiling_stopped"), // eprof:stop_profiling (cleanup)
+        atom_term("ok"),                // file:delete (orphaned report)
+        atom_term("stopped"),           // eprof:stop (step 9)
+    ];
+    let live = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofTokioClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for sleep, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // EprofScope::AllProcesses two-step expansion
 // ---------------------------------------------------------------------------

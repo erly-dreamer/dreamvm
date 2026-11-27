@@ -217,6 +217,60 @@ fn start_profiling_profiling_reply_returns_unit() {
     assert!(result.is_ok(), "expected Ok(()), got {result:?}");
 }
 
+/// `AllProcesses` resolves in the client before any envelope is built:
+/// first an `erlang:processes/0` round-trip, then
+/// `eprof:start_profiling` with the returned pid list as the rootset.
+/// The scope never reaches the encoders unresolved.
+#[test]
+fn start_profiling_all_processes_expands_pid_list_and_starts() {
+    let pid1 = Term::Pid(erly_symbols::Pid::new(
+        Atom::from_utf8(b"nonode@nohost").unwrap(),
+        10,
+        0,
+        1,
+    ));
+    let pid2 = Term::Pid(erly_symbols::Pid::new(
+        Atom::from_utf8(b"nonode@nohost").unwrap(),
+        11,
+        0,
+        1,
+    ));
+    let pid_list = Term::List {
+        elements: vec![pid1, pid2],
+        tail: Box::new(Term::Nil),
+    };
+    let (mut live, sent) = build_live(vec![
+        start_ok_reply(),       // eprof:start
+        pid_list,               // erlang:processes/0 (AllProcesses step 1)
+        atom_term("profiling"), // eprof:start_profiling(pids, pattern), step 2
+    ]);
+    let result = live.start_profiling(&EprofScope::AllProcesses, &EprofPattern::ANY);
+    assert!(result.is_ok(), "expected Ok(()), got {result:?}");
+    let messages = sent.lock().unwrap();
+    assert_eq!(messages.len(), 3, "start + processes + start_profiling");
+    // The profiling request must carry the resolved pid list as the
+    // rootset, not a marker or an unresolved scope.
+    let DistMessage::RegSend { message, .. } = &messages[2] else {
+        panic!("expected RegSend, got {:?}", messages[2]);
+    };
+    let Term::Tuple(envelope) = message else {
+        panic!("expected envelope tuple");
+    };
+    let Term::Tuple(request) = &envelope[2] else {
+        panic!("expected request tuple");
+    };
+    let Term::List { elements, .. } = &request[3] else {
+        panic!("expected args list, got {:?}", request[3]);
+    };
+    assert_eq!(elements.len(), 2, "args are (rootset, pattern)");
+    assert!(
+        matches!(&elements[0], Term::List { elements: inner, .. } if inner.len() == 2
+            && inner.iter().all(|t| matches!(t, Term::Pid(_)))),
+        "rootset must be the resolved pid list, got {:?}",
+        elements[0]
+    );
+}
+
 #[test]
 fn start_profiling_already_profiling_returns_typed_error() {
     // OTP eprof.erl:424-425: {error, already_profiling} when already running.
@@ -823,6 +877,41 @@ fn sample_sleep_badrpc_surfaces_typed_error() {
             }
         ),
         "expected BadRpc for timer:sleep/1, got {err:?}"
+    );
+}
+
+#[test]
+fn sample_sleep_non_ok_reply_is_unexpected() {
+    // timer:sleep/1 returns the atom `ok` on completion (OTP timer.erl).
+    // Any other delivered reply is not a window acknowledgement: the
+    // sample must reject it instead of running the analysis, with the
+    // usual cleanup legs still attempted.
+    let replies = vec![
+        Term::Tuple(vec![atom_term("ok"), pid_term()]), // step 1: eprof:start
+        atom_term("profiling"),                         // step 2: start_profiling
+        atom_term("ok"),                                // step 3: eprof:log
+        atom_term("done"),                              // step 4: timer:sleep, not `ok`
+        atom_term("profiling_stopped"), // step 5: stop_profiling (cleanup attempted)
+        atom_term("ok"),                // step 6: file:delete (orphaned report)
+        atom_term("stopped"),           // step 7: eprof:stop (custody)
+    ];
+    let (mut live, _) = build_live(replies);
+    let err = live
+        .sample(
+            &EprofScope::Empty,
+            &EprofPattern::ANY,
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EprofClientError::UnexpectedReply {
+                call: "timer:sleep/1",
+                ..
+            }
+        ),
+        "expected UnexpectedReply for timer:sleep/1, got {err:?}"
     );
 }
 

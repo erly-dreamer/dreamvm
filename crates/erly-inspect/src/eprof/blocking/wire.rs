@@ -22,20 +22,17 @@
 //! The file:read_file/1 and file:delete/1 RPCs are standard OTP
 //! BIFs used to retrieve and clean up the analysis temp file.
 //!
-//! The `EprofScope` argument maps Rust variants to rootset lists:
-//! - `Empty`             -> `start_profiling([], Pattern)` (empty list)
-//! - `Named(names)`      -> `start_profiling([name1, name2, ...], Pattern)`
-//! - `Pids(pids)`        -> `start_profiling([pid1, pid2, ...], Pattern)`
-//! - `AllProcesses`      -> caller must supply expanded pid list (see `client.rs`)
-//!
-//! `erlang:processes/0` expansion for `AllProcesses` is handled in
-//! `client.rs` via a pre-call that fetches the pid list and then
-//! calls `encode_start_profiling_call` with a `Named`-equivalent rootset.
+//! The `EprofScope` argument maps Rust variants to rootset lists. The
+//! clients resolve the scope before encoding (`client.rs`
+//! `start_profiling_inner`): name and empty roots go through
+//! [`encode_start_profiling_call`], while PID roots (including
+//! `AllProcesses` after its `erlang:processes/0` expansion round-trip)
+//! go through [`encode_start_profiling_pids_call`].
 
 use erly_etf::Term;
 use erly_symbols::{Atom, Pid};
 
-use crate::eprof::blocking::scope::{EprofPattern, EprofScope, PatternArity, PatternPart};
+use crate::eprof::blocking::scope::{EprofPattern, PatternArity, PatternPart};
 
 pub use crate::deps::erly_rpc::RpcEnvelope;
 
@@ -102,35 +99,28 @@ pub fn encode_log_call(file_path: &str) -> RpcEnvelope {
 // eprof:start_profiling/2
 // ---------------------------------------------------------------------------
 
-/// Encode an `eprof:start_profiling(Rootset, Pattern)` RPC envelope.
+/// Encode an `eprof:start_profiling(Rootset, Pattern)` RPC envelope for a
+/// name or empty rootset.
 ///
-/// Maps `EprofScope` to the rootset list:
-/// - `Empty`          -> `eprof:start_profiling([], Pattern)` (empty list)
-/// - `Named(names)`   -> `eprof:start_profiling([name1, ...], Pattern)`
-/// - `Pids(pids)`     -> `eprof:start_profiling([pid1, ...], Pattern)`
-/// - `AllProcesses`   -> caller must pre-expand via `encode_erlang_processes_call`
-///   and supply the resulting pid list as `Named`; this variant panics
-///   to prevent accidentally encoding an unresolved `AllProcesses`.
+/// `names` is the resolved rootset of registered-process names: an empty
+/// slice encodes `eprof:start_profiling([], Pattern)` (the
+/// [`EprofScope::Empty`](crate::eprof::blocking::EprofScope) rootset) and
+/// a non-empty slice encodes the
+/// [`EprofScope::Named`](crate::eprof::blocking::EprofScope) atom list.
+/// PID rootsets (`Pids`, and `AllProcesses` after the client resolves it
+/// via `erlang:processes/0`) are encoded by
+/// [`encode_start_profiling_pids_call`]; the clients resolve the scope
+/// before encoding, so this encoder is total over its inputs.
 ///
 /// Returns `profiling` on success or `{error, Reason}` on failure.
 ///
 /// Reference: `eprof.erl` `start_profiling/2` (line 345).
-pub fn encode_start_profiling_call(scope: &EprofScope, pattern: &EprofPattern) -> RpcEnvelope {
-    let rootset = match scope {
-        EprofScope::Empty => Term::Nil,
-        EprofScope::Named(names) => atom_list(names),
-        EprofScope::Pids(pids) => pid_list(pids),
-        EprofScope::AllProcesses => {
-            // AllProcesses must be resolved to a pid list before encoding.
-            // See `client.rs` `start_profiling_inner` for the expansion.
-            panic!("EprofScope::AllProcesses must be expanded by client.rs before encoding");
-        }
-    };
+pub fn encode_start_profiling_call(names: &[Atom], pattern: &EprofPattern) -> RpcEnvelope {
     let pattern_term = encode_pattern(pattern);
     RpcEnvelope {
         module: Atom::known("eprof"),
         function: Atom::known("start_profiling"),
-        args: two_args(rootset, pattern_term),
+        args: two_args(atom_list(names), pattern_term),
         label: "eprof:start_profiling/2",
     }
 }
@@ -347,18 +337,6 @@ fn atom_list(names: &[Atom]) -> Term {
     } else {
         Term::List {
             elements: names.iter().map(|a| Term::Atom(a.clone())).collect(),
-            tail: Box::new(Term::Nil),
-        }
-    }
-}
-
-/// Encode a list of pids as a proper Erlang list.
-fn pid_list(pids: &[Pid]) -> Term {
-    if pids.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: pids.iter().map(|p| Term::Pid(p.clone())).collect(),
             tail: Box::new(Term::Nil),
         }
     }
