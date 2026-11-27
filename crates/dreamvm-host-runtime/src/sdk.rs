@@ -7521,6 +7521,7 @@ impl Node {
     }
 
     /// The node's module search path, when it hosts BEAM code.
+    #[cfg(feature = "beam-core")]
     #[doc(hidden)]
     #[must_use]
     pub fn code_path(&self) -> Option<&Arc<std::sync::RwLock<CodePath>>> {
