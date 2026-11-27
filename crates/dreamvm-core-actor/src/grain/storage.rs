@@ -251,6 +251,11 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// Delete a reconciled branch for `key`.
     fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError>;
 
+    /// Returns `Ok(true)` if `key` currently holds durable state (`snapshot.is_some()` or
+    /// `!journal.is_empty()`), or `Ok(false)` if `key` was never persisted or was purged to
+    /// a fence-only tombstoned epoch.
+    fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError>;
+
     /// Atomically bump `max_epoch` (fencing off any stale in-flight writer) and discard
     /// `snapshot`, `journal`, `reminders`, and `branches` for `key`, retaining only the
     /// `u64` monotonic `max_epoch` fence so future activations of `key` start fresh at a

@@ -334,6 +334,18 @@ impl GrainStorageAdapter for InMemoryGrainStore {
         Ok(rec.branches.remove(&branch_id).is_some())
     }
 
+    fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        Ok(shard
+            .records
+            .get(key)
+            .is_some_and(|rec| rec.snapshot.is_some() || !rec.journal.is_empty()))
+    }
+
     fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
         let drop_write = self.apply_fault(FaultOp::PurgeGrain, key)?;
         let idx = key.shard_index(self.shards.len());

@@ -7520,13 +7520,18 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        self.evict_without_passivate_blocking(key, timeout);
+        // Fence and purge durable state + local reminders BEFORE waiting on resident shutdown so:
+        // 1. Any in-flight resident write is immediately fenced off with `StaleEpoch`, and
+        // 2. Any concurrent activation that wakes after resident map removal sees the post-purge
+        //    empty state at `next_epoch + 1` rather than having its new state wiped afterward.
+        let store = self.store_for_grain_type(&key.grain_type);
+        let purged = store.purge_grain(key)?;
         self.reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_for_key(key);
-        let store = self.store_for_grain_type(&key.grain_type);
-        Ok(store.purge_grain(key)?)
+        self.evict_without_passivate_blocking(key, timeout);
+        Ok(purged)
     }
 
     /// Async counterpart to [`Self::evict_and_purge_grain_blocking`] (`feature = "tokio"`).
@@ -7540,13 +7545,22 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
+        // Remove the old resident handle first, then immediately fence & purge backing storage
+        // BEFORE awaiting `rx` so any concurrent `grain.call` waking a fresh activation observes
+        // the post-purge epoch and never has its newly persisted state overwritten!
         let maybe_handle = self
             .async_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
+        self.directory.invalidate(key);
+        let store = self.store_for_grain_type(&key.grain_type);
+        let purged = store.purge_grain(key)?;
+        self.reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_for_key(key);
         if let Some(handle) = maybe_handle {
-            self.directory.invalidate(key);
             let (done, rx) = ReplyResponder::new_async();
             if handle
                 .tx
@@ -7558,12 +7572,7 @@ impl GrainHost {
         } else {
             self.evict_without_passivate_blocking(key, timeout);
         }
-        self.reminders
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear_for_key(key);
-        let store = self.store_for_grain_type(&key.grain_type);
-        Ok(store.purge_grain(key)?)
+        Ok(purged)
     }
 
     // ========================================================================

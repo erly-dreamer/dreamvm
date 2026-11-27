@@ -1943,10 +1943,12 @@ fn fs_wal_purge_grain_reclaims_state_fences_stale_epoch_and_enforces_owner_permi
     }
 
     let key = GrainKey::from_static("mock_stripe", b"lease-alpha");
+    assert_eq!(store.has_state(&key).expect("has_state absent"), false);
     assert_eq!(store.purge_grain(&key).expect("purge absent"), false);
 
     let loaded = store.fence_bump_and_load(&key, 0).expect("fence 1");
     assert_eq!(loaded.epoch, 1);
+    assert_eq!(store.has_state(&key).expect("has_state fence-only"), false);
 
     let big_payload = vec![b'x'; 256 * 1024];
     let snap = build_snapshot_record(
@@ -1960,6 +1962,7 @@ fn fs_wal_purge_grain_reclaims_state_fences_stale_epoch_and_enforces_owner_permi
     store
         .put_snapshot(&key, 1, &snap, 4)
         .expect("put 256KiB snapshot");
+    assert_eq!(store.has_state(&key).expect("has_state active"), true);
     store
         .put_reminder(
             &key,
@@ -1979,6 +1982,7 @@ fn fs_wal_purge_grain_reclaims_state_fences_stale_epoch_and_enforces_owner_permi
     assert!(wal_before >= 256 * 1024);
 
     assert_eq!(store.purge_grain(&key).expect("purge active"), true);
+    assert_eq!(store.has_state(&key).expect("has_state purged"), false);
 
     // Stale writer from epoch 1 must be fenced off immediately!
     let stale_err = store
