@@ -11171,11 +11171,10 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(25));
 
-                // Close `donor` (leaving `file_A` alive via `kept_dup`), recycle `donor_fd`
-                // onto a `pipe()`, and make `file_A` readable BEFORE clamping `RLIMIT_NOFILE`.
+                // Close `donor` (leaving `file_A` alive via `kept_dup`) and recycle `donor_fd`
+                // onto a `pipe()` before clamping `RLIMIT_NOFILE`.
                 drop(donor);
                 let (pipe_rx, pipe_tx) = occupy_fd_with_pipe(donor_fd);
-                assert_eq!(rustix::io::write(&peer, b"readable-orphan"), Ok(15));
 
                 // Clamp soft `RLIMIT_NOFILE` to `0` so `EpollPoller::new()` fails with real
                 // kernel `EMFILE`, then cancel `701` (`EPOLL_CTL_DEL` -> `ENOENT` -> rebuild).
@@ -11188,6 +11187,11 @@ mod tests {
                     Some(libc::EMFILE)
                 );
                 assert!(reg.cancel_select(sock_id, 701));
+
+                // Make `file_A` readable only once `701` is cancelled. The orphaned `epitem`
+                // still carries `sock_id`'s token until the reactor drops the watch, so readiness
+                // written earlier can legitimately fire and consume `701` before the cancel.
+                assert_eq!(rustix::io::write(&peer, b"readable-orphan"), Ok(15));
                 let w_emfile_start = reg.reactor_poll_wakeups.load(Ordering::Acquire);
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 let w_emfile_end = reg.reactor_poll_wakeups.load(Ordering::Acquire);
