@@ -44,8 +44,11 @@
 //!    when the child exits or at the bound, and the bound is written where the
 //!    child is spawned: most of them are one function or one closure down from
 //!    the test that pays, which is why this axis resolves calls where the
-//!    `Duration` axis does not need to. A bound this axis reads is blanked
-//!    from the `Duration` axis so it is charged once.
+//!    `Duration` axis does not need to. The helper may be in the same file or
+//!    in one of the crate's helper modules -- a `tests/` file that declares no
+//!    test, such as `support/` -- which every test file in the crate can call.
+//!    A bound this axis reads is blanked from the `Duration` axis so it is
+//!    charged once.
 //!
 //! Still deliberately blunt about the rest: it does not evaluate the test, so a
 //! budget computed at run time is invisible to it, a `from_secs` that is not a
@@ -152,32 +155,40 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
             .map_err(|error| format!("reading {}: {error}", config.display()))?,
     )?;
 
-    let mut files = Vec::new();
+    let mut crates = Vec::new();
     for crate_dir in fs::read_dir(root.join("crates"))
         .map_err(|error| format!("read crates directory: {error}"))?
     {
         let crate_dir = crate_dir.map_err(|error| format!("read a crates entry: {error}"))?;
         let tests = crate_dir.path().join("tests");
         if tests.is_dir() {
-            files.extend(crate::workspace::rust_files_where(&tests, |_| true)?);
+            let mut files = Vec::new();
+            for file in crate::workspace::rust_files_where(&tests, |_| true)? {
+                let source = fs::read_to_string(&file)
+                    .map_err(|error| format!("reading {}: {error}", file.display()))?;
+                files.push((file, source));
+            }
+            files.sort();
+            crates.push(files);
         }
     }
-    files.sort();
 
     let mut inverted: BTreeMap<String, (TestBudget, Cap)> = BTreeMap::new();
     let mut scanned = 0usize;
-    for file in &files {
-        let source = fs::read_to_string(file)
-            .map_err(|error| format!("reading {}: {error}", file.display()))?;
-        for budget in test_budgets(&source, file) {
-            scanned += 1;
-            let cap = caps.for_test(&budget.name);
-            // `>=`, not `>`. A budget that EQUALS the cap is inverted just as
-            // completely: the two deadlines expire at the same instant and the
-            // external termination is what the reporter sees. Three of the
-            // tests this check was written from sum to exactly 180s.
-            if budget.budget >= cap.limit {
-                inverted.insert(budget.name.clone(), (budget, cap));
+    for files in &crates {
+        let shared = shared_spawner_budgets(files.iter().map(|(_, source)| source.as_str()));
+        for (file, source) in files {
+            for budget in test_budgets(source, file, &shared) {
+                scanned += 1;
+                let cap = caps.for_test(&budget.name);
+                // `>=`, not `>`. A budget that EQUALS the cap is inverted just
+                // as completely: the two deadlines expire at the same instant
+                // and the external termination is what the reporter sees.
+                // Three of the tests this check was written from sum to
+                // exactly 180s.
+                if budget.budget >= cap.limit {
+                    inverted.insert(budget.name.clone(), (budget, cap));
+                }
             }
         }
     }
@@ -236,13 +247,21 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
 /// this a test, is it ignored, and what constants does its body name", and a
 /// line scan answers all three without making the check depend on parsing
 /// every macro in the workspace.
-pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
+///
+/// `shared` is what one call to each helper in the crate's helper modules
+/// spends (see [`shared_spawner_budgets`]); a function this file declares
+/// under the same name takes its place.
+pub(crate) fn test_budgets(
+    source: &str,
+    file: &Path,
+    shared: &BTreeMap<String, u64>,
+) -> Vec<TestBudget> {
     // File scope, not body scope, and deliberately: a `const` declared inside
     // one test body lands here too. Names are SCREAMING and a collision across
     // two tests in one file would have to be two different budgets under one
     // name, which is a source problem rather than a scanning one.
     let consts = declarations(source, "const", &BTreeMap::new()).values;
-    let spawners = spawner_budgets(source, &consts);
+    let spawners = spawner_budgets(source, &consts, shared);
     let mut found = Vec::new();
     let bytes: Vec<&str> = source.lines().collect();
     let mut attributes: Vec<&str> = Vec::new();
@@ -261,12 +280,7 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
             continue;
         }
 
-        let is_test = attributes.iter().any(|attribute| {
-            attribute.contains("[test]")
-                || attribute.contains("::test]")
-                || attribute.contains("[test(")
-                || attribute.contains("::test(")
-        });
+        let is_test = attributes.iter().any(|attribute| is_test_attribute(attribute));
         let is_ignored = attributes
             .iter()
             .any(|attribute| attribute.starts_with("#[ignore"));
@@ -292,6 +306,15 @@ pub(crate) fn test_budgets(source: &str, file: &Path) -> Vec<TestBudget> {
         }
     }
     found
+}
+
+/// Whether `attribute` marks a test: `#[test]`, a path-qualified
+/// `#[tokio::test]`, or a parameterized `#[dreamvm::test(..)]`.
+fn is_test_attribute(attribute: &str) -> bool {
+    attribute.contains("[test]")
+        || attribute.contains("::test]")
+        || attribute.contains("[test(")
+        || attribute.contains("::test(")
 }
 
 /// The text between the first `{` at or after `from` and its matching `}`.
@@ -721,8 +744,8 @@ const RESOLUTION_ROUNDS: usize = 8;
 
 /// Milliseconds spent on bounded children by one call to `body`.
 ///
-/// Its own bounded runs, plus one charge per call it makes to a same-file
-/// function or a local closure that runs one. Most bounded runs are inside a
+/// Its own bounded runs, plus one charge per call it makes to a function in
+/// `spawners` (same-file or helper-module) or a local closure that runs one. Most bounded runs are inside a
 /// helper or a closure rather than in a test body, so a body-local scan for
 /// this shape misses them.
 fn call_resolved_bounded_millis(
@@ -752,28 +775,66 @@ fn call_resolved_bounded_millis(
     total
 }
 
-/// Every same-file function that spends wall clock through a bounded run, and
-/// the milliseconds one call to it spends.
+/// What one call to each helper in a crate's helper modules spends, for every
+/// test file in that crate to charge.
+///
+/// A helper module is a file under `tests/` that declares no test: `support/`
+/// and a binary root such as `fixture_custody/main.rs`. Tests reach them as
+/// `support::name(..)`, `super::name(..)` or a `use`d bare `name(..)`, and a
+/// call is matched by name whatever the path, so a crate's helper modules
+/// read as one scope. `assert_erl_eval_matches_otp` is why this exists: it
+/// lives in `support/toolchain.rs`, runs two bounded legs through
+/// `run_erl_eval`, and three dozen tests in other files call it. Read
+/// file-locally, every one of them budgeted nothing.
+///
+/// Test files do not export their helpers. Their names are local by
+/// convention -- `run`, `dream`, `oracle` -- and a crate-wide entry for one
+/// would charge every unrelated call spelled the same.
+fn shared_spawner_budgets<'a>(sources: impl Iterator<Item = &'a str>) -> BTreeMap<String, u64> {
+    let helpers: String = sources
+        .filter(|source| {
+            !source
+                .lines()
+                .map(str::trim)
+                .any(|line| line.starts_with("#[") && is_test_attribute(line))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let consts = declarations(&helpers, "const", &BTreeMap::new()).values;
+    spawner_budgets(&helpers, &consts, &BTreeMap::new())
+}
+
+/// Every function `source` can call that spends wall clock through a bounded
+/// run, and the milliseconds one call to it spends: the file's own functions,
+/// plus the `inherited` helpers it does not shadow with a function of its own.
 ///
 /// Functions with a budget of zero are deliberately absent rather than present
 /// as zero: charging is by whole-word mention, so an entry for a short helper
 /// name that is also an ordinary variable would be a live mis-attribution
 /// waiting for the first helper that grows a budget. Only budget-bearing names
 /// participate.
-fn spawner_budgets(source: &str, consts: &BTreeMap<String, Duration>) -> BTreeMap<String, u64> {
-    // Budgets on this axis are file-local by construction: a function's only
-    // way to spend is a bounded run or a call to another function in the same
-    // file. A file without one has no budget-bearing function in it.
-    if !has_bounded_run(source) {
+fn spawner_budgets(
+    source: &str,
+    consts: &BTreeMap<String, Duration>,
+    inherited: &BTreeMap<String, u64>,
+) -> BTreeMap<String, u64> {
+    let functions = functions(source);
+    let mut inherited = inherited.clone();
+    for (name, _) in &functions {
+        inherited.remove(name);
+    }
+    // A function's only way to spend is a bounded run or a call to a helper
+    // that makes one. A file with neither has no budget-bearing function.
+    if !has_bounded_run(source) && inherited.is_empty() {
         return BTreeMap::new();
     }
-    let functions = functions(source);
     let mut budgets: BTreeMap<String, u64> = BTreeMap::new();
 
     for _ in 0..RESOLUTION_ROUNDS {
         let mut next: BTreeMap<String, u64> = BTreeMap::new();
         for (name, body) in &functions {
-            let mut visible = budgets.clone();
+            let mut visible = inherited.clone();
+            visible.extend(budgets.clone());
             visible.remove(name);
             let value = call_resolved_bounded_millis(body, &visible, consts);
             if value > 0 {
@@ -781,11 +842,12 @@ fn spawner_budgets(source: &str, consts: &BTreeMap<String, Duration>) -> BTreeMa
             }
         }
         if next == budgets {
-            return budgets;
+            break;
         }
         budgets = next;
     }
-    budgets
+    inherited.extend(budgets);
+    inherited
 }
 
 /// Every `fn NAME(...) { ... }` in `source`, as `(name, body)`.
@@ -1596,7 +1658,7 @@ fn a_test_with_no_deadline() {
     assert_eq!(1, 1);
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].name, "a_bounded_test");
         assert_eq!(found[0].budget, Duration::from_secs(180));
@@ -1616,7 +1678,7 @@ fn spends_one_constant_three_times() {
     vm.eval_blocking("m", "f", &[], CONTENDED_VM_TIMEOUT).expect("probe");
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(180));
     }
@@ -1635,7 +1697,7 @@ fn bounds_two_runs() {
     assert_eq!(reference.status, actual.status);
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(140));
     }
@@ -1655,7 +1717,7 @@ fn scales_its_dream_legs() {
     run(dream_again, support::scaled(std::time::Duration::from_secs(2)));
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         // 8*10 for the named scaled binding, 30 flat, 2*10 for the inline one.
         assert_eq!(found[0].budget, Duration::from_secs(130));
@@ -1673,7 +1735,7 @@ fn scales_a_named_base() {
     run(cmd, support::scaled(COLD_MIX_TEST_BUDGET));
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(150));
     }
@@ -1691,7 +1753,7 @@ fn waits_in_millis() {
     assert!(ready(Duration::from_millis(500)));
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_millis(2000));
     }
@@ -1710,7 +1772,7 @@ fn declares_and_forgets() {
     assert_eq!(1, 1);
 }
 "#;
-        assert!(test_budgets(source, Path::new("probe.rs")).is_empty());
+        assert!(test_budgets(source, Path::new("probe.rs"), &BTreeMap::new()).is_empty());
     }
 
     /// A brace inside a string literal used to close the body early, which
@@ -1725,7 +1787,7 @@ fn prints_a_brace() {
     run_bounded(cmd, Duration::from_secs(300));
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(300));
     }
@@ -1750,7 +1812,7 @@ fn dream_socket_sendfile_matches_otp() {
     assert_eq!(dream_lines, otp_lines);
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(50));
     }
@@ -1778,7 +1840,7 @@ fn dream_socket_sendfile_matches_otp() {
     assert_eq!(dream_lines, otp_lines);
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(90));
     }
@@ -1803,7 +1865,7 @@ fn drives_two_clients() {
     assert_eq!(dream, oracle);
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(180));
     }
@@ -1832,7 +1894,7 @@ fn history_recall_ctrl_p_matches_otp() {
     assert_edits_match("history");
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(140));
     }
@@ -1862,7 +1924,7 @@ fn compares_one_run_each() {
     assert!(run, "dream {dream:?} run {oracle:?}");
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(60));
     }
@@ -1883,9 +1945,80 @@ fn runs_three_legs() {
     assert!(first.status.success() && second.status.success() && third.status.success());
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(62));
+    }
+
+    /// `support/toolchain.rs` is the shape this axis first missed: a helper in
+    /// a shared module, two levels deep, reached through `super::` paths, and
+    /// called from a test in another file. One call there spends both legs.
+    #[test]
+    fn a_support_helper_is_charged_in_the_file_that_calls_it() {
+        let support = r#"
+pub fn run_erl_eval(dream: bool, eval: &str) -> super::Run {
+    let command = erl(dream, eval);
+    super::run_bounded(command, super::scaled(std::time::Duration::from_secs(9)))
+}
+
+pub fn assert_erl_eval_matches_otp(label: &str, eval: &str) {
+    let oracle = run_erl_eval(false, eval);
+    let dream = run_erl_eval(true, eval);
+    assert_eq!(dream.stdout, oracle.stdout, "{label}");
+}
+"#;
+        let shared = shared_spawner_budgets([support].into_iter());
+        let caller = r#"
+fn probe_twice(eval: &str) {
+    support::assert_erl_eval_matches_otp("first", eval);
+    assert_erl_eval_matches_otp("second", eval);
+}
+
+#[test]
+fn trace_wrappers_match_pinned_otp() {
+    support::assert_erl_eval_matches_otp("wrappers", WRAPPERS);
+}
+
+#[test]
+fn twice_through_a_local_wrapper() {
+    probe_twice(PROBE);
+}
+"#;
+        let found = test_budgets(caller, Path::new("probe.rs"), &shared);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(180));
+        assert_eq!(found[1].budget, Duration::from_secs(360));
+
+        // A function the test file declares itself owns the name there.
+        let shadowing = r#"
+fn assert_erl_eval_matches_otp(label: &str, eval: &str) {
+    compare(label, eval);
+}
+
+#[test]
+fn uses_its_own_helper() {
+    assert_erl_eval_matches_otp("local", PROBE);
+}
+"#;
+        assert!(test_budgets(shadowing, Path::new("probe.rs"), &shared).is_empty());
+    }
+
+    /// Only helper modules export. A test file's helper names are local by
+    /// convention, and a crate-wide entry for one would charge every unrelated
+    /// call spelled the same.
+    #[test]
+    fn a_test_file_does_not_export_its_helpers() {
+        let test_file = r#"
+fn run(dream: bool) -> Run {
+    support::run_bounded(command(dream), Duration::from_secs(30))
+}
+
+#[test]
+fn compares_one_run_each() {
+    assert_eq!(run(true).stdout, run(false).stdout);
+}
+"#;
+        assert!(shared_spawner_budgets([test_file].into_iter()).is_empty());
     }
 
     /// A lifetime is not a char literal. Reading `'a` as one swallows the rest
@@ -1900,7 +2033,7 @@ fn borrows_with_a_lifetime() {
     assert_eq!(helper("x"), "x");
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].budget, Duration::from_secs(240));
     }
@@ -1918,7 +2051,7 @@ fn sim_case(sim: &mut SimVm) {
     let _ = (sim, Duration::from_secs(12));
 }
 "#;
-        let found = test_budgets(source, Path::new("probe.rs"));
+        let found = test_budgets(source, Path::new("probe.rs"), &BTreeMap::new());
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0].name, "otp_case");
         assert_eq!(found[0].budget, Duration::from_secs(45));
