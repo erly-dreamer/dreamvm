@@ -36,14 +36,14 @@ pub use dreamvm_core_actor::grain::{
     ActivationMode, ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId,
     DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW, DEFAULT_LEASE_TTL,
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DedupEntry, DueReminder, DurabilityMode,
-    ForwarderReply, ForwardingBuffer, FsWalConfig, FsWalGrainStore, GrainDirectory, GrainEpoch,
-    GrainError, GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
-    InFlightDedup, InMemoryGrainStore, JournalFilter, JournalRecord, JournalReplayCursor,
-    JournalTurnKind, LoadedGrainRecord, MemFaultInjector, PartitionPolicy, PassivationOutcome,
-    QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule,
-    ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
-    StaleEpoch, StatelessWorkerPool, StorageError, build_snapshot_record, filter_should_journal,
-    wake_with_schema_upcast,
+    FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig, FsWalGrainStore,
+    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainResidence,
+    GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore, JournalFilter,
+    JournalRecord, JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, MemFaultInjector,
+    PartitionPolicy, PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId,
+    ReminderRecord, ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId,
+    SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
+    build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::Bytes;
@@ -777,6 +777,13 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
         f(&mut *guard)
     }
 
+    /// Look up a VM-scoped typed capability registered on this VM's [`GrainHost`] via
+    /// [`GrainHost::insert_extension`] or [`crate::Node::insert_grain_extension`].
+    #[must_use]
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.host.extension::<T>()
+    }
+
     /// Read current epoch milliseconds, journaled as an `EffectCompletion` in `Journal` mode
     /// so crash replay observes the exact original timestamp.
     ///
@@ -1305,6 +1312,13 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.state_rev.fetch_add(1, Ordering::AcqRel);
         f(&mut *guard)
+    }
+
+    /// Look up a VM-scoped typed capability registered on this VM's [`GrainHost`] via
+    /// [`GrainHost::insert_extension`] or [`crate::Node::insert_grain_extension`].
+    #[must_use]
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.host.extension::<T>()
     }
 
     fn inspect_error(&self, err: &GrainError) {
@@ -5058,6 +5072,7 @@ pub struct GrainHost {
     #[cfg(feature = "tokio")]
     tokio_handle: Option<tokio::runtime::Handle>,
     default_store: Mutex<Arc<dyn GrainStorageAdapter>>,
+    extensions: RwLock<HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>>,
     directory: Arc<GrainDirectory>,
     quorum: Arc<QuorumLease>,
     semaphore: Arc<ActivationSemaphore>,
@@ -5118,6 +5133,7 @@ impl GrainHost {
             #[cfg(feature = "tokio")]
             tokio_handle,
             default_store: Mutex::new(Arc::new(InMemoryGrainStore::new())),
+            extensions: RwLock::new(HashMap::new()),
             directory,
             quorum,
             semaphore,
@@ -5454,6 +5470,10 @@ impl GrainHost {
             .default_store
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(InMemoryGrainStore::new());
+        self.extensions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Look up or initialize the singleton [`GrainHost`] attached to `atoms` (supporting
@@ -5547,6 +5567,26 @@ impl GrainHost {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         )
+    }
+
+    /// Register a VM-scoped typed capability accessible from any grain in this VM via
+    /// [`GrainCtx::extension`] or [`SyncGrainCtx::extension`] without process-global statics.
+    pub fn insert_extension<T: Send + Sync + 'static>(&self, value: Arc<T>) {
+        self.extensions
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(std::any::TypeId::of::<T>(), value);
+    }
+
+    /// Retrieve a VM-scoped typed capability previously registered via [`Self::insert_extension`].
+    #[must_use]
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.extensions
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&std::any::TypeId::of::<T>())
+            .cloned()
+            .and_then(|any| any.downcast::<T>().ok())
     }
 
     pub(crate) fn node_name_str(&self) -> String {
@@ -7441,6 +7481,89 @@ impl GrainHost {
             driver.handle_envelope(GrainEnvelope::EvictWithoutPassivate { done: Some(done) });
             let _ = wait_sync_reply(&slot, timeout);
         }
+    }
+
+    fn store_for_grain_type(&self, grain_type: &Atom) -> Arc<dyn GrainStorageAdapter> {
+        #[cfg(feature = "tokio")]
+        if let Some(f) = self
+            .async_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+        {
+            return Arc::clone(f.store());
+        }
+        if let Some(f) = self
+            .sync_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+        {
+            return Arc::clone(f.store());
+        }
+        #[cfg(feature = "beam-core")]
+        if let Some(bt) = self.beam.get_type(grain_type) {
+            return Arc::clone(&bt.store);
+        }
+        self.default_store()
+    }
+
+    /// Evict `key` from in-memory residents (without writing a snapshot), clear its local
+    /// scheduled reminders, and purge its snapshot/journal/reminders/branches from its backing
+    /// [`GrainStorageAdapter`] while advancing its monotonic fencing epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError`] if the backing storage purge fails.
+    pub fn evict_and_purge_grain_blocking(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        timeout: Duration,
+    ) -> Result<bool, GrainError> {
+        self.evict_without_passivate_blocking(key, timeout);
+        self.reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_for_key(key);
+        let store = self.store_for_grain_type(&key.grain_type);
+        Ok(store.purge_grain(key)?)
+    }
+
+    /// Async counterpart to [`Self::evict_and_purge_grain_blocking`] (`feature = "tokio"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GrainError`] if the backing storage purge fails.
+    #[cfg(feature = "tokio")]
+    pub async fn evict_and_purge_grain(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        timeout: Duration,
+    ) -> Result<bool, GrainError> {
+        let maybe_handle = self
+            .async_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        if let Some(handle) = maybe_handle {
+            self.directory.invalidate(key);
+            let (done, rx) = ReplyResponder::new_async();
+            if handle
+                .tx
+                .send(GrainEnvelope::EvictWithoutPassivate { done: Some(done) })
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(timeout, rx).await;
+            }
+        } else {
+            self.evict_without_passivate_blocking(key, timeout);
+        }
+        self.reminders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_for_key(key);
+        let store = self.store_for_grain_type(&key.grain_type);
+        Ok(store.purge_grain(key)?)
     }
 
     // ========================================================================

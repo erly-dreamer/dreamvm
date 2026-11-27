@@ -251,6 +251,14 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// Delete a reconciled branch for `key`.
     fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError>;
 
+    /// Atomically bump `max_epoch` (fencing off any stale in-flight writer) and discard
+    /// `snapshot`, `journal`, `reminders`, and `branches` for `key`, retaining only the
+    /// `u64` monotonic `max_epoch` fence so future activations of `key` start fresh at a
+    /// strictly higher epoch with zero retained payload allocations.
+    ///
+    /// Returns `Ok(true)` if `key` was present in the store, or `Ok(false)` if never stored.
+    fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError>;
+
     /// Paginate stored grain keys of `grain_type` for background schema compaction.
     /// Start at cursor zero and feed each returned cursor back to the same adapter.
     /// The built-in stores use offsets into the current sorted keys, including
@@ -427,5 +435,13 @@ impl GrainRecordState {
         } else {
             self.reminders.remove(&reminder_id);
         }
+    }
+
+    pub(super) fn apply_purge(&mut self, next_epoch: u64) {
+        self.max_epoch = next_epoch;
+        self.snapshot = None;
+        self.journal = Vec::new();
+        self.reminders.clear();
+        self.branches.clear();
     }
 }

@@ -7706,6 +7706,33 @@ impl Node {
         self.grain_host().info()
     }
 
+    /// Registers a VM-scoped typed capability accessible inside any grain on this VM via
+    /// [`crate::grain_host::GrainCtx::extension`] or [`crate::grain_host::SyncGrainCtx::extension`]
+    /// (`feature = "grains"`).
+    #[cfg(feature = "grains")]
+    pub fn insert_grain_extension<T: Send + Sync + 'static>(&self, value: Arc<T>) {
+        self.grain_host().insert_extension(value);
+    }
+
+    /// Evicts an active grain instance and purges its stored state/reminders while advancing its
+    /// monotonic fencing epoch (`features = ["grains", "tokio"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or storage fails.
+    #[cfg(all(feature = "grains", feature = "tokio"))]
+    pub async fn evict_and_purge_grain<G: crate::grain_host::GrainSpec>(
+        &self,
+        id: &<G::Key as crate::grain_host::GrainId>::Ref<'_>,
+        timeout: Duration,
+    ) -> Result<bool, crate::grain_host::GrainError> {
+        let owned = <G::Key as crate::grain_host::GrainId>::from_lookup(id);
+        let id_bytes = <G::Key as crate::grain_host::GrainId>::encode_grain_id(&owned);
+        let key = crate::grain_host::GrainKey::from_type_str(G::GRAIN_TYPE, id_bytes)
+            .map_err(|e| crate::grain_host::GrainError::InvalidKey(e.to_string()))?;
+        self.grain_host().evict_and_purge_grain(&key, timeout).await
+    }
+
     /// Registers a synchronous [`crate::grain_host::SyncGrainSpec`] backed by `store`
     /// (`feature = "grains"`, zero `tokio` required).
     ///

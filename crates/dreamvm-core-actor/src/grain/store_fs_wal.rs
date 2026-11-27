@@ -33,6 +33,7 @@ enum WalTag {
     BranchPut = 6,
     BranchDelete = 7,
     SnapshotPut = 8,
+    GrainPurge = 9,
 }
 
 impl WalTag {
@@ -45,6 +46,7 @@ impl WalTag {
             6 => Ok(Self::BranchPut),
             7 => Ok(Self::BranchDelete),
             8 => Ok(Self::SnapshotPut),
+            9 => Ok(Self::GrainPurge),
             other => Err(StorageError::CorruptData(format!(
                 "unknown WAL record tag {other}"
             ))),
@@ -108,14 +110,17 @@ impl FsWalGrainStore {
     ) -> Result<Self, StorageError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root).map_err(io_err)?;
+        set_owner_dir_permissions(&root);
         // Keep the lock file at a stable inode across WAL compaction and store opens.
+        let lock_path = root.join("store.lock");
         let root_lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(root.join("store.lock"))
+            .open(&lock_path)
             .map_err(io_err)?;
+        set_owner_file_permissions(&lock_path);
         root_lock.try_lock().map_err(|err| match err {
             std::fs::TryLockError::WouldBlock => {
                 StorageError::Io("grain store is already open".into())
@@ -127,7 +132,11 @@ impl FsWalGrainStore {
         for shard_idx in 0..FS_WAL_SHARDS {
             let shard_dir = root.join(format!("shard_{shard_idx:02}"));
             fs::create_dir_all(&shard_dir).map_err(io_err)?;
+            set_owner_dir_permissions(&shard_dir);
             let wal_path = shard_dir.join("wal.log");
+            if wal_path.exists() {
+                set_owner_file_permissions(&wal_path);
+            }
             let mut records = BTreeMap::new();
             let superseded_bytes = recover_shard_wal(&wal_path, shard_idx, &mut records)?;
             if config.fsync_on_write && wal_path.exists() {
@@ -197,6 +206,9 @@ impl FsWalGrainStore {
             .open(&shard.wal_path)
             .map_err(io_err)?;
         let original_len = file.metadata().map_err(io_err)?.len();
+        if original_len == 0 {
+            set_owner_file_permissions(&shard.wal_path);
+        }
         let sync = |file: &File| {
             if self.config.fsync_on_write {
                 file.sync_all()?;
@@ -234,6 +246,7 @@ impl FsWalGrainStore {
                 .truncate(true)
                 .open(&tmp_path)
                 .map_err(io_err)?;
+            set_owner_file_permissions(&tmp_path);
 
             for (key, state) in &shard.records {
                 if state.max_epoch > 0 {
@@ -471,6 +484,38 @@ impl GrainStorageAdapter for FsWalGrainStore {
         Ok(existed)
     }
 
+    fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx].0.lock().expect("fs wal shard poisoned");
+        let Some(current_epoch) = shard.records.get(key).map(|r| r.max_epoch) else {
+            return Ok(false);
+        };
+        let next_epoch = GrainRecordState::next_epoch(current_epoch, 0)?;
+        let payload = encode_wal_grain_purge(key, next_epoch);
+        let wal_len = self.append_wal_frame(&mut shard, &payload)?;
+
+        let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+        let reclaimed = {
+            let rec = shard.records.get_mut(key).expect("purged record");
+            let bytes = purged_record_bytes(rec, key_len);
+            rec.apply_purge(next_epoch);
+            bytes
+        };
+        shard.superseded_bytes += reclaimed;
+        if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
+            match self.compact_shard_wal(&mut shard) {
+                Ok(()) => shard.superseded_bytes = 0,
+                Err(err) => tracing::warn!(
+                    shard = idx,
+                    error = %err,
+                    recovery_required = shard.recovery_required,
+                    "grain WAL compaction after purge failed"
+                ),
+            }
+        }
+        Ok(true)
+    }
+
     fn list_keys_by_type(
         &self,
         grain_type: &Atom,
@@ -695,6 +740,16 @@ fn apply_wal_payload(
         WalTag::BranchDelete => {
             let branch_id = BranchId(dec.read_u128()?);
             rec.branches.remove(&branch_id);
+        }
+        WalTag::GrainPurge => {
+            let epoch = dec.read_u64()?;
+            if epoch <= rec.max_epoch {
+                return Err(StorageError::CorruptData(
+                    "WAL purge fence does not advance".into(),
+                ));
+            }
+            superseded_bytes = purged_record_bytes(rec, key_len);
+            rec.apply_purge(epoch);
         }
     }
     dec.finish()?;
@@ -1169,3 +1224,41 @@ fn encode_wal_branch_delete(key: &GrainKey, branch_id: BranchId) -> Vec<u8> {
     enc.push_u128(branch_id.0);
     enc.0
 }
+
+fn encode_wal_grain_purge(key: &GrainKey, epoch: u64) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.push_u8(WalTag::GrainPurge as u8);
+    enc.push_key(key);
+    enc.push_u64(epoch);
+    enc.0
+}
+
+fn purged_record_bytes(rec: &GrainRecordState, key_len: usize) -> u64 {
+    let mut bytes = snapshot_frame_len(key_len, rec.snapshot.as_ref())
+        + rec.journal.iter().map(journal_record_len).sum::<u64>();
+    if !rec.journal.is_empty() {
+        bytes += journal_frame_header_len(key_len);
+    }
+    for rem in rec.reminders.values() {
+        bytes += (WAL_HEADER_LEN + 32 + key_len + rem.name.len() + rem.payload.len()) as u64;
+    }
+    bytes
+}
+
+#[cfg(unix)]
+fn set_owner_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_owner_dir_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_owner_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_owner_file_permissions(_path: &Path) {}

@@ -8,7 +8,7 @@ license.workspace = true
 description = "Typed Rust callbacks and checked templates for Phoenix LiveView"
 
 [dependencies]
-dreamvm = { path = "../dreamvm", version = "0.1.0-dev" }
+dreamvm = { path = "../dreamvm", version = "0.1.0-dev", default-features = false, features = ["beam-core"] }
 dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro", version = "0.1.0-dev" }
 inventory.workspace = true
 

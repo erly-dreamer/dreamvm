@@ -1919,3 +1919,93 @@ fn repeating_reminder_ack_retry_accepts_an_already_applied_advance() {
     assert_eq!(scheduler.peek_next_due_ms(), Some(20));
     assert_eq!(scheduler.poll_due(20).0.len(), 1);
 }
+
+#[test]
+fn fs_wal_purge_grain_reclaims_state_fences_stale_epoch_and_enforces_owner_permissions() {
+    let dir = TempDirGuard::new("purge_grain");
+    let store = FsWalGrainStore::open(&dir.0).expect("open fs wal");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root_mode = std::fs::metadata(&dir.0)
+            .expect("root meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(root_mode, 0o700, "WAL root dir must be 0700");
+        let lock_mode = std::fs::metadata(dir.0.join("store.lock"))
+            .expect("lock meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(lock_mode, 0o600, "store.lock must be 0600");
+    }
+
+    let key = GrainKey::from_static("mock_stripe", b"lease-alpha");
+    assert_eq!(store.purge_grain(&key).expect("purge absent"), false);
+
+    let loaded = store.fence_bump_and_load(&key, 0).expect("fence 1");
+    assert_eq!(loaded.epoch, 1);
+
+    let big_payload = vec![b'x'; 256 * 1024];
+    let snap = build_snapshot_record(
+        GrainEpoch(1),
+        4,
+        1,
+        SnapshotPayloadKind::OpaqueBytes,
+        big_payload,
+        &RequestDedupRing::new(8),
+    );
+    store
+        .put_snapshot(&key, 1, &snap, 4)
+        .expect("put 256KiB snapshot");
+    store
+        .put_reminder(
+            &key,
+            1,
+            &ReminderRecord {
+                reminder_id: ReminderId(77),
+                name: "idle".into(),
+                schedule: ReminderSchedule::OneShot {
+                    due_epoch_ms: 99_999,
+                },
+                payload: vec![1, 2, 3],
+            },
+        )
+        .expect("put reminder");
+
+    let wal_before = store.wal_file_len(&key).expect("wal len before");
+    assert!(wal_before >= 256 * 1024);
+
+    assert_eq!(store.purge_grain(&key).expect("purge active"), true);
+
+    // Stale writer from epoch 1 must be fenced off immediately!
+    let stale_err = store
+        .append_journal(
+            &key,
+            1,
+            &[JournalRecord::TurnCommit {
+                turn_seq: 5,
+                reply_bytes: vec![9],
+            }],
+        )
+        .expect_err("epoch 1 must be stale after purge");
+    assert!(matches!(stale_err, StorageError::StaleEpoch(_)));
+
+    // WAL compaction must have reclaimed the 256 KiB snapshot on disk.
+    let wal_after = store.wal_file_len(&key).expect("wal len after");
+    assert!(
+        wal_after < 4096,
+        "expected compacted fence-only WAL (< 4 KiB), got {wal_after} bytes"
+    );
+
+    // Reopen store from disk and verify rehydration gets monotonic epoch 3 with empty state!
+    drop(store);
+    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen fs wal");
+    let rehydrated = reopened.fence_bump_and_load(&key, 0).expect("rehydrate");
+    assert_eq!(rehydrated.epoch, 3);
+    assert!(rehydrated.snapshot.is_none());
+    assert!(rehydrated.journal.is_empty());
+    assert!(rehydrated.reminders.is_empty());
+}

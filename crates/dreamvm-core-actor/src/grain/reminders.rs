@@ -260,4 +260,20 @@ impl ReminderScheduler {
         }
         Ok(existed_in_store)
     }
+
+    /// Remove all locally scheduled reminders belonging to `key` (used when purging a grain).
+    pub fn clear_for_key(&mut self, key: &GrainKey) -> usize {
+        let to_remove: Vec<(u64, ReminderId)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| &e.key == key)
+            .map(|(&id, e)| (e.record.schedule.next_due_epoch_ms(), id))
+            .collect();
+        let count = to_remove.len();
+        for (due, id) in to_remove {
+            self.deadlines.remove(&(due, id));
+            self.entries.remove(&id);
+        }
+        count
+    }
 }

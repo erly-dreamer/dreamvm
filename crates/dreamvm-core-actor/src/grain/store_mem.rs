@@ -27,6 +27,7 @@ pub enum FaultOp {
     PutReminder,
     AckReminder,
     PutBranch,
+    PurgeGrain,
 }
 
 /// Fault action triggered when a matching operation executes on [`InMemoryGrainStore`].
@@ -331,6 +332,23 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             return Ok(false);
         };
         Ok(rec.branches.remove(&branch_id).is_some())
+    }
+
+    fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
+        let drop_write = self.apply_fault(FaultOp::PurgeGrain, key)?;
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let Some(rec) = shard.records.get_mut(key) else {
+            return Ok(false);
+        };
+        if !drop_write {
+            let next_epoch = GrainRecordState::next_epoch(rec.max_epoch, 0)?;
+            rec.apply_purge(next_epoch);
+        }
+        Ok(true)
     }
 
     fn list_keys_by_type(
