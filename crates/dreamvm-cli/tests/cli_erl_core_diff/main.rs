@@ -9,6 +9,7 @@ mod dream_atom_limit_diff;
 mod dream_atomics_success_diff;
 mod dream_backtrace_depth_zero_diff;
 mod dream_bif_oracle_replay;
+mod dream_bif_timer_dest_exit_diff;
 mod dream_binary_append_growth_diff;
 mod dream_binary_construct_error_diff;
 mod dream_binary_module_parity_diff;

@@ -226,6 +226,8 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "timeout_never_early",
     // Scheduler binding and signals across a move: sources/scheduler_binding.erl.
     "scheduler_binding",
+    // BIF timers cancelled by their destination's exit: sources/bif_timer_dest_exit.erl.
+    "bif_timer_dest_exit",
     "bundle_calc",
     "fiber_beam_math",
     "iso_probe_a",
