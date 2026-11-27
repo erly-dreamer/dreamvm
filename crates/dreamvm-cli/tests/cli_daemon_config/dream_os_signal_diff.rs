@@ -17,7 +17,8 @@
 //! The fixture `tests/fixtures/os_signal/os_signal_probe.erl` is compiled with
 //! the `mise.toml`-pinned OTP. Its gen_event handler replaces kernel's
 //! `erl_signal_handler` and appends each event to a file; real `kill(1)`
-//! signals drive both nodes.
+//! signals drive both nodes. `blocking_user.erl` holds kernel's start before
+//! kernel adds that handler.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -323,4 +324,54 @@ fn boot_sighup_terminates_like_otp() {
 #[test]
 fn boot_sigusr2_terminates_like_otp() {
     assert_boot_disposition("USR2", &format!("signal {}", signal_hook::consts::SIGUSR2));
+}
+
+/// How a node ends after SIGTERM while `blocking_user` holds kernel's start,
+/// with `erl_signal_server` registered but no handler added to it yet.
+fn sigterm_while_kernel_starts(vm: Vm, otp_root: &Path, settle: Duration) -> String {
+    let dir = tempdir("os-signal-kernel-start");
+    let mut child = spawn(
+        vm,
+        otp_root,
+        &dir,
+        &[
+            "-pa",
+            &fixture_dir().to_string_lossy(),
+            "-user",
+            "blocking_user",
+        ],
+    );
+    if !wait_for_file(&dir.join("booting"), READY) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{vm:?} never reached the kernel user start\n{}", output(&dir));
+    }
+    kill(&child, "TERM");
+    let status = wait_exit(&mut child, settle);
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    ending(status)
+}
+
+/// OTP drops a SIGTERM that arrives before kernel adds `erl_signal_handler`:
+/// `erl_signal_server` has no handler for the event yet, and the node keeps
+/// booting. DREAM's boot is slower, so until it reports the boot started such
+/// a SIGTERM cancels the boot with exit 0 instead.
+#[test]
+fn sigterm_before_kernel_signal_handler_cancels_boot() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    assert_eq!(
+        sigterm_while_kernel_starts(Vm::Otp, &otp_root, Duration::from_secs(2)),
+        "still running",
+        "OTP oracle drifted"
+    );
+    assert_eq!(
+        sigterm_while_kernel_starts(Vm::Dream, &otp_root, SETTLE),
+        "exit 0",
+        "DREAM did not cancel its boot on SIGTERM"
+    );
 }
