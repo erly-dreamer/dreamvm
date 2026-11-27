@@ -1794,7 +1794,10 @@ fn build_fiber_submodule_items(
 /// declaration participates in this build.
 fn is_cfg_attr(attr: &syn::Attribute) -> bool {
     matches!(
-        attr.path().get_ident().map(|ident| ident.to_string()).as_deref(),
+        attr.path()
+            .get_ident()
+            .map(|ident| ident.to_string())
+            .as_deref(),
         Some("cfg" | "cfg_attr")
     )
 }
@@ -1815,7 +1818,12 @@ fn meta_predicate_tokens(meta: &syn::Meta) -> TokenStream2 {
 fn cfg_predicates(attrs: &[syn::Attribute]) -> Vec<TokenStream2> {
     let mut out = Vec::new();
     for attr in attrs {
-        match attr.path().get_ident().map(|ident| ident.to_string()).as_deref() {
+        match attr
+            .path()
+            .get_ident()
+            .map(|ident| ident.to_string())
+            .as_deref()
+        {
             Some("cfg") => match &attr.meta {
                 syn::Meta::List(list) => out.push(list.tokens.clone()),
                 syn::Meta::Path(path) => out.push(quote!(#path)),
@@ -1937,16 +1945,16 @@ fn expand_beam_module(
         }
     }
 
-    let declared_name_indices: std::collections::HashMap<String, Vec<usize>> = module
-        .fns
-        .iter()
-        .enumerate()
-        .fold(std::collections::HashMap::new(), |mut map, (idx, function)| {
-            map.entry(rust_identifier(&function.sig.ident))
-                .or_insert_with(Vec::new)
-                .push(idx);
-            map
-        });
+    let declared_name_indices: std::collections::HashMap<String, Vec<usize>> =
+        module.fns.iter().enumerate().fold(
+            std::collections::HashMap::new(),
+            |mut map, (idx, function)| {
+                map.entry(rust_identifier(&function.sig.ident))
+                    .or_insert_with(Vec::new)
+                    .push(idx);
+                map
+            },
+        );
 
     let mut items = Vec::new();
     let mut eval_items = Vec::new();
@@ -2384,9 +2392,7 @@ mod tests {
             "an active duplicate target must still be diagnosed: {out}"
         );
         assert!(
-            out.contains(
-                r#"# [cfg (all (feature = "probe_gated" , feature = "probe_other"))]"#
-            ),
+            out.contains(r#"# [cfg (all (feature = "probe_gated" , feature = "probe_other"))]"#),
             "the deferred check carries both declarations' predicates: {out}"
         );
     }
@@ -2582,13 +2588,15 @@ mod tests {
                 B = 9,
             }
             use ::dreamvm_nif::__private::resources as dreamvm_resources;
-            let mut __h = dreamvm_resources::LayoutHasher::new(
-                ::core::concat!(::core::module_path!(), "::", "Stage"),
-            )
+            let mut __h = dreamvm_resources::LayoutHasher::new(::core::concat!(
+                ::core::module_path!(),
+                "::",
+                "Stage"
+            ))
             .u64(::core::mem::size_of::<Stage>() as u64)
             .u64(::core::mem::align_of::<Stage>() as u64);
-            __h = __h.str("A").u64(0u64).u64((Stage :: A) as u64);
-            __h = __h.str("B").u64(1u64).u64((Stage :: B) as u64);
+            __h = __h.str("A").u64(0u64).u64((Stage::A) as u64);
+            __h = __h.str("B").u64(1u64).u64((Stage::B) as u64);
             __h = __h.opt_str(::core::option_env!("DREAMVM_LAYOUT_Stage"));
             __h.finish()
         }};

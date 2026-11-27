@@ -1211,8 +1211,14 @@ mod tests {
             &synthetic_paths("::bif_kit"),
         );
         assert!(output.contains(":: bif_kit :: CoreBifEnv"), "got: {output}");
-        assert!(output.contains(":: bif_kit :: CoreBifRegistration"), "got: {output}");
-        assert!(output.contains(":: bif_kit :: BifDeclaration"), "got: {output}");
+        assert!(
+            output.contains(":: bif_kit :: CoreBifRegistration"),
+            "got: {output}"
+        );
+        assert!(
+            output.contains(":: bif_kit :: BifDeclaration"),
+            "got: {output}"
+        );
         assert!(
             output.contains(":: kit_inventory :: submit"),
             "got: {output}"
@@ -1385,7 +1391,8 @@ mod tests {
     fn unsupported_signature_is_rejected() {
         let error = expand_bif(
             quote! { module = "erlang", arity = 1 },
-            syn::parse_quote! { fn old(value: u32) -> u32 { value } }, &synthetic_paths("::bif_kit"),
+            syn::parse_quote! { fn old(value: u32) -> u32 { value } },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("unsupported callback signature must be rejected");
         assert!(error.to_string().contains("requires a BifCtx/CoreBifEnv"));
@@ -1452,10 +1459,8 @@ mod tests {
             },
         ];
         for attr in repeated {
-            let error =
-                expand_bif(attr, sig.clone(),
-            &synthetic_paths("::bif_kit"),
-        ).expect_err("repeated #[bif] option must be rejected");
+            let error = expand_bif(attr, sig.clone(), &synthetic_paths("::bif_kit"))
+                .expect_err("repeated #[bif] option must be rejected");
             assert!(
                 error.to_string().contains("duplicate #[bif] key"),
                 "expected duplicate-key diagnostic, got: {error}"
@@ -1485,7 +1490,8 @@ mod tests {
                 ) -> ::dreamvm_core_bif::BifRet<'call> {
                     unreachable!()
                 }
-            }, &synthetic_paths("::bif_kit"),
+            },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("explicit arity required");
         assert!(
@@ -1503,7 +1509,8 @@ mod tests {
                 ) -> ::dreamvm_core_bif::BifRet<'call> {
                     unreachable!()
                 }
-            }, &synthetic_paths("::bif_kit"),
+            },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("unknown key rejected");
         assert!(unknown_key.to_string().contains("unknown #[bif] key"));
@@ -1517,7 +1524,8 @@ mod tests {
                 ) -> ::dreamvm_core_bif::BifRet<'call> {
                     unreachable!()
                 }
-            }, &synthetic_paths("::bif_kit"),
+            },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("static cost attribute rejected");
         assert!(
@@ -1571,7 +1579,8 @@ mod tests {
                 pub fn bad_slice(input: &str) -> usize {
                     input.len()
                 }
-            }, &synthetic_paths("::bif_kit"),
+            },
+            &synthetic_paths("::bif_kit"),
         )
         .expect_err("dirty typed BIF must reject borrowed &str");
         assert!(
