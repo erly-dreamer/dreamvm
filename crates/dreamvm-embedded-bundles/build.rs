@@ -79,6 +79,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", workspace_ex_lic.display());
     }
     println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=MISE_DATA_DIR");
+    println!("cargo:rerun-if-env-changed=XDG_DATA_HOME");
     println!("cargo:rerun-if-env-changed=DREAMVM_BUILD_VERBOSE");
 
     embed_otp();
@@ -868,6 +870,8 @@ fn discover_otp_root() -> Option<PathBuf> {
             }
         }
     }
+    let pinned = pinned_tool_version("erlang");
+    let mut path_fallback: Option<PathBuf> = None;
     if let Some(path_var) = std::env::var_os("PATH") {
         let exe_suffixes: &[&str] = if cfg!(windows) {
             &["", ".exe", ".bat", ".cmd"]
@@ -886,12 +890,22 @@ fn discover_otp_root() -> Option<PathBuf> {
                 if let Some(root) =
                     probe_erl_root_bounded(&candidate, std::time::Duration::from_secs(5))
                 {
-                    return Some(root);
+                    if pinned
+                        .as_deref()
+                        .is_none_or(|pin| otp_version(&root) == pin)
+                    {
+                        return Some(root);
+                    }
+                    if path_fallback.is_none() {
+                        path_fallback = Some(root);
+                    }
                 }
             }
         }
     }
-    discover_mise_pinned_install("erlang").filter(|p| is_usable_otp_root(p))
+    discover_mise_pinned_install("erlang")
+        .filter(|p| is_usable_otp_root(p))
+        .or(path_fallback)
 }
 
 /// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`)
@@ -911,6 +925,8 @@ fn discover_elixir_root() -> Option<PathBuf> {
             }
         }
     }
+    let pinned = pinned_tool_version("elixir");
+    let mut path_fallback: Option<PathBuf> = None;
     if let Some(path_var) = std::env::var_os("PATH") {
         let exe_suffixes: &[&str] = if cfg!(windows) {
             &["", ".exe", ".bat", ".cmd"]
@@ -933,13 +949,23 @@ fn discover_elixir_root() -> Option<PathBuf> {
                     if let Some(root) = real.parent().and_then(Path::parent)
                         && is_usable_elixir_root(root)
                     {
-                        return Some(root.to_path_buf());
+                        if pinned
+                            .as_deref()
+                            .is_none_or(|pin| elixir_version(root) == pin)
+                        {
+                            return Some(root.to_path_buf());
+                        }
+                        if path_fallback.is_none() {
+                            path_fallback = Some(root.to_path_buf());
+                        }
                     }
                 }
             }
         }
     }
-    discover_mise_pinned_install("elixir").filter(|p| is_usable_elixir_root(p))
+    discover_mise_pinned_install("elixir")
+        .filter(|p| is_usable_elixir_root(p))
+        .or(path_fallback)
 }
 
 /// Read the OTP version string from the install root. Prefers the precise

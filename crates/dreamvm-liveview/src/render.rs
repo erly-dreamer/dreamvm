@@ -80,7 +80,9 @@ fn write_interleaved_html(
             }
             DynamicValue::Rows(rows) => {
                 budget.nested(|| {
+                    let row_static_bytes: usize = rows.statics.iter().map(|s| s.len()).sum();
                     for (_, _, row_dyns) in &rows.entries {
+                        budget.bytes(row_static_bytes)?;
                         write_interleaved_html(rows.statics, row_dyns, out, budget)?;
                     }
                     Ok(())
