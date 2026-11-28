@@ -411,37 +411,61 @@ fn run_core_node_inner(
             vm.code_server_view(),
         );
         if let Some(ref qualified_name) = config.node {
-            let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
-            // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
-            // EPMD; `-no_epmd` (or `epmd_mode = "none"`) leaves it out of `net_sup`.
-            let erl_epmd = config.dist.epmd_mode != dreamvm_host_runtime::config::EpmdMode::None
-                && config.dist.effective_epmd_module() == "erl_epmd"
-                && !init_flag_groups(&boot_args)
-                    .0
-                    .iter()
-                    .any(|(key, _)| key == "no_epmd");
-            let prepared = runtime.block_on(bringup.prepare(&NodeStartOptions {
-                qualified_name: qualified_name.clone(),
-                hidden: is_hidden,
-                net_ticktime,
-                tick_intensity,
-                listen: true,
-                erl_epmd,
-            }))?;
-            if let Some(lease) = &prepared.epmd_lease
-                && lease.address().port() != 4369
-            {
-                epmd_port_override = Some(lease.address().port());
+            let kernel_dist_listen_false = matches!(
+                dreamvm_host_runtime::config::kernel_env_value(&env_tuples, "dist_listen"),
+                Some(EtfTerm::Atom(a)) if a.as_str() == "false"
+            );
+            let init_groups = init_flag_groups(&boot_args).0;
+            if kernel_dist_listen_false && !init_groups.iter().any(|(k, _)| k == "dist_listen") {
+                insert_before_start_flags(
+                    &mut boot_args,
+                    &["-dist_listen".to_owned(), "false".to_owned()],
+                );
             }
-            install_core_vm_subsystems(
-                &vm,
-                CoreDistAttachment::Boot {
-                    prepared,
-                    longnames: config.node_name_mode.is_long(),
-                    bringup: Arc::new(bringup),
-                },
-                Some(tokio_handle.clone()),
-            )
+            let dist_listen = match init_groups.iter().find(|(k, _)| k == "dist_listen") {
+                Some((_, groups)) => !groups
+                    .first()
+                    .and_then(|g| g.first())
+                    .is_some_and(|v| v == "false"),
+                None => !kernel_dist_listen_false,
+            };
+            if dist_listen {
+                let (net_ticktime, tick_intensity) = kernel_tick_options(&env_tuples);
+                // As OTP's `net_kernel:init/1` decides, only `erl_epmd` registers with an
+                // EPMD; `-no_epmd` (or `epmd_mode = "none"`) leaves it out of `net_sup`.
+                let erl_epmd = config.dist.epmd_mode
+                    != dreamvm_host_runtime::config::EpmdMode::None
+                    && config.dist.effective_epmd_module() == "erl_epmd"
+                    && !init_groups.iter().any(|(key, _)| key == "no_epmd");
+                let prepared = runtime.block_on(bringup.prepare(&NodeStartOptions {
+                    qualified_name: qualified_name.clone(),
+                    hidden: is_hidden,
+                    net_ticktime,
+                    tick_intensity,
+                    listen: true,
+                    erl_epmd,
+                }))?;
+                if let Some(lease) = &prepared.epmd_lease
+                    && lease.address().port() != 4369
+                {
+                    epmd_port_override = Some(lease.address().port());
+                }
+                install_core_vm_subsystems(
+                    &vm,
+                    CoreDistAttachment::Boot {
+                        prepared,
+                        longnames: config.node_name_mode.is_long(),
+                        bringup: Arc::new(bringup),
+                    },
+                    Some(tokio_handle.clone()),
+                )
+            } else {
+                install_core_vm_subsystems(
+                    &vm,
+                    CoreDistAttachment::OnDemand(Arc::new(bringup)),
+                    Some(tokio_handle.clone()),
+                )
+            }
         } else {
             install_core_vm_subsystems(
                 &vm,

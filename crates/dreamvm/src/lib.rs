@@ -663,9 +663,13 @@ pub mod process {
     //!
     //! ## Supervision
     //!
-    //! Build a [`SupervisorSpec`] and start it with [`Node::spawn_supervisor`].
-    //! The returned [`SupervisorHandle`] can start, terminate, restart, and
-    //! delete children while the tree is running. [`Child::service`] accepts
+    //! Build a [`SupervisorSpec`] and start it with [`Node::spawn_supervisor`]
+    //! (or [`Node::spawn_supervisor_linked`] to attach it under an existing
+    //! BEAM or native parent process). The returned [`SupervisorHandle`] can
+    //! start, terminate, restart, and delete children while the tree is
+    //! running, and OTP's `supervisor:which_children/1` and
+    //! `supervisor:count_children/1` inspect native supervisors directly.
+    //! [`Child::service`] accepts
     //! the same cloneable [`ServiceSpec`] used by direct starts, whose factory
     //! returns fresh state for the initial process and every restart.
     //! [`Child::process`] asks for a fresh `ProcessSpec` because each spec owns

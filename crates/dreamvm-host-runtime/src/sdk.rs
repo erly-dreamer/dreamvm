@@ -40,7 +40,7 @@ use dreamvm_nif::BeamException;
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TurnByteScratch,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnByteScratch,
     TurnDecoder, encode_to_detached_slab_with_node,
 };
 use dreamvm_nif::imports::{
@@ -619,6 +619,12 @@ impl std::task::Wake for FiberPoke {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SupStashed {
+    exits: VecDeque<(Pid, Option<String>)>,
+    calls: VecDeque<(Atom, ReplyTo)>,
+}
+
 /// How a spawner waits for a child to report readiness: an OS thread blocks
 /// on the channel, while a supervisor fiber suspends so that its scheduler
 /// keeps running the child, as OTP's supervisor awaits `proc_lib`'s ack.
@@ -629,8 +635,8 @@ pub(crate) enum ReadyWait<'w, 'f> {
     Fiber {
         fiber: &'w mut Fiber<'f>,
         node: &'w Node,
-        /// `EXIT`s that arrive meanwhile, kept for the supervisor loop.
-        stashed_exits: &'w mut VecDeque<(Pid, Option<String>)>,
+        /// `EXIT`s and `$gen_call`s that arrive meanwhile, kept for the supervisor loop.
+        stashed: &'w mut SupStashed,
     },
     #[cfg(not(feature = "fiber"))]
     #[doc(hidden)]
@@ -664,11 +670,7 @@ impl ReadyWait<'_, '_> {
             #[cfg(not(feature = "fiber"))]
             Self::_Phantom(_) => unreachable!(),
             #[cfg(feature = "fiber")]
-            Self::Fiber {
-                fiber,
-                stashed_exits,
-                ..
-            } => {
+            Self::Fiber { fiber, stashed, .. } => {
                 // A timeout beyond the clock's range never expires, as `infinity`.
                 let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
                 loop {
@@ -689,11 +691,14 @@ impl ReadyWait<'_, '_> {
                         }
                         None => Duration::from_millis(50),
                     };
-                    if let Ok(Delivery::Exit {
-                        pid, reason_atom, ..
-                    }) = fiber.recv_timeout::<()>(slice)
-                    {
-                        stashed_exits.push_back((pid, reason_atom));
+                    match fiber.recv_timeout::<Atom>(slice) {
+                        Ok(Delivery::Exit {
+                            pid, reason_atom, ..
+                        }) => stashed.exits.push_back((pid, reason_atom)),
+                        Ok(Delivery::Call { msg, from }) => {
+                            stashed.calls.push_back((msg, from));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -713,7 +718,7 @@ impl ReadyWait<'_, '_> {
             Self::Fiber {
                 fiber,
                 node,
-                stashed_exits,
+                stashed,
             } => {
                 let waker = std::task::Waker::from(Arc::new(FiberPoke {
                     node: (*node).clone(),
@@ -729,11 +734,14 @@ impl ReadyWait<'_, '_> {
                     if let std::task::Poll::Ready(output) = polled {
                         return output;
                     }
-                    if let Ok(Delivery::Exit {
-                        pid, reason_atom, ..
-                    }) = fiber.recv_timeout::<()>(Duration::from_millis(50))
-                    {
-                        stashed_exits.push_back((pid, reason_atom));
+                    match fiber.recv_timeout::<Atom>(Duration::from_millis(50)) {
+                        Ok(Delivery::Exit {
+                            pid, reason_atom, ..
+                        }) => stashed.exits.push_back((pid, reason_atom)),
+                        Ok(Delivery::Call { msg, from }) => {
+                            stashed.calls.push_back((msg, from));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -5848,6 +5856,12 @@ pub enum SpecError {
         #[source]
         source: SupervisorChildStartError,
     },
+    /// The parent PID supplied to [`Node::spawn_supervisor_linked`] does not belong to this VM.
+    #[error("parent pid {pid} does not belong to this VM")]
+    ParentNotLocal {
+        /// The foreign or stale-incarnation PID.
+        pid: Pid,
+    },
 }
 
 /// Error returned by dynamic [`SupervisorHandle`] child operations.
@@ -5910,6 +5924,7 @@ pub struct Child {
     restart: RestartType,
     shutdown: Shutdown,
     child_type: ChildType,
+    modules: Modules,
     significant: bool,
     starter: ChildStarterClosure,
 }
@@ -5926,6 +5941,7 @@ impl Child {
             restart: RestartType::Permanent,
             shutdown: Shutdown::Timeout(Duration::from_secs(5)),
             child_type: ChildType::Worker,
+            modules: Modules::Dynamic,
             significant: false,
             starter: Arc::new(Mutex::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
@@ -5958,6 +5974,7 @@ impl Child {
             restart: RestartType::Permanent,
             shutdown: Shutdown::Timeout(Duration::from_secs(5)),
             child_type: ChildType::Worker,
+            modules: Modules::Dynamic,
             significant: false,
             starter: Arc::new(Mutex::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
@@ -5993,6 +6010,7 @@ impl Child {
             restart: RestartType::Permanent,
             shutdown: Shutdown::Infinity,
             child_type: ChildType::Supervisor,
+            modules: Modules::Dynamic,
             significant: false,
             starter: Arc::new(Mutex::new(
                 move |node: Node, sup_raw_pid: RawWord, wait: &mut ReadyWait<'_, '_>| {
@@ -6023,6 +6041,12 @@ impl Child {
     /// Mark this child as `significant` for `auto_shutdown`.
     pub const fn significant(mut self, significant: bool) -> Self {
         self.significant = significant;
+        self
+    }
+
+    /// Set the OTP [`Modules`] metadata reported by `supervisor:which_children/1`.
+    pub fn modules(mut self, modules: Modules) -> Self {
+        self.modules = modules;
         self
     }
 
@@ -6406,6 +6430,87 @@ impl SupervisorHandle {
 struct SupEntry {
     child: Child,
     running: Option<StartedChildInstance>,
+    restarting: bool,
+}
+
+enum SupChildPidTerm {
+    Pid(Pid),
+    Restarting,
+    Undefined,
+}
+
+impl BeamEncode for SupChildPidTerm {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Self::Pid(pid) => pid.encode_beam(sink),
+            Self::Restarting => Atom::known("restarting").encode_beam(sink),
+            Self::Undefined => Atom::known("undefined").encode_beam(sink),
+        }
+    }
+}
+
+enum SupModulesTerm<'a> {
+    Dynamic,
+    List(&'a Vec<Atom>),
+}
+
+impl BeamEncode for SupModulesTerm<'_> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Self::Dynamic => Atom::known("dynamic").encode_beam(sink),
+            Self::List(mods) => (*mods).encode_beam(sink),
+        }
+    }
+}
+
+fn answer_supervisor_gen_call(node: &Node, entries: &[SupEntry], req: Atom, reply_to: ReplyTo) {
+    match req.as_str() {
+        "which_children" => {
+            let list: Vec<(Atom, SupChildPidTerm, Atom, SupModulesTerm<'_>)> = entries
+                .iter()
+                .rev()
+                .map(|e| {
+                    let pid_term = match &e.running {
+                        Some(inst) => SupChildPidTerm::Pid(inst.handle.pid()),
+                        None if e.restarting => SupChildPidTerm::Restarting,
+                        None => SupChildPidTerm::Undefined,
+                    };
+                    let ctype = match e.child.child_type {
+                        ChildType::Worker => Atom::known("worker"),
+                        ChildType::Supervisor => Atom::known("supervisor"),
+                    };
+                    let mods = match &e.child.modules {
+                        Modules::Dynamic => SupModulesTerm::Dynamic,
+                        Modules::List(list) => SupModulesTerm::List(list),
+                    };
+                    (e.child.id.clone(), pid_term, ctype, mods)
+                })
+                .collect();
+            let _ = node.reply(reply_to, list);
+        }
+        "count_children" => {
+            let mut active: u64 = 0;
+            let mut supervisors: u64 = 0;
+            let mut workers: u64 = 0;
+            for e in entries {
+                if e.running.is_some() {
+                    active += 1;
+                }
+                match e.child.child_type {
+                    ChildType::Supervisor => supervisors += 1,
+                    ChildType::Worker => workers += 1,
+                }
+            }
+            let reply = vec![
+                (Atom::known("specs"), entries.len() as u64),
+                (Atom::known("active"), active),
+                (Atom::known("supervisors"), supervisors),
+                (Atom::known("workers"), workers),
+            ];
+            let _ = node.reply(reply_to, reply);
+        }
+        _ => {}
+    }
 }
 
 fn link_pair_raw(node: &Node, a: RawWord, b: RawWord) {
@@ -6454,13 +6559,13 @@ fn start_sup_entry(
 trait SupHost {
     fn sup_raw_pid(&self) -> RawWord;
     fn sup_sleep(&mut self, duration: Duration);
-    fn sup_try_recv(&mut self) -> Option<Delivery<()>>;
-    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<()>, RecvTimeout>;
-    fn sup_recv(&mut self) -> Option<Delivery<()>>;
+    fn sup_try_recv(&mut self) -> Option<Delivery<Atom>>;
+    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<Atom>, RecvTimeout>;
+    fn sup_recv(&mut self) -> Option<Delivery<Atom>>;
     fn with_ready_wait<R>(
         &mut self,
         node: &Node,
-        stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+        stashed: &mut SupStashed,
         f: impl FnOnce(&mut ReadyWait<'_, '_>) -> R,
     ) -> R;
 }
@@ -6475,28 +6580,28 @@ impl SupHost for Fiber<'_> {
         self.sleep(duration);
     }
 
-    fn sup_try_recv(&mut self) -> Option<Delivery<()>> {
-        self.try_recv::<()>()
+    fn sup_try_recv(&mut self) -> Option<Delivery<Atom>> {
+        self.try_recv::<Atom>()
     }
 
-    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<()>, RecvTimeout> {
-        self.recv_timeout::<()>(timeout)
+    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<Atom>, RecvTimeout> {
+        self.recv_timeout::<Atom>(timeout)
     }
 
-    fn sup_recv(&mut self) -> Option<Delivery<()>> {
-        Some(self.recv::<()>())
+    fn sup_recv(&mut self) -> Option<Delivery<Atom>> {
+        Some(self.recv::<Atom>())
     }
 
     fn with_ready_wait<R>(
         &mut self,
         node: &Node,
-        stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+        stashed: &mut SupStashed,
         f: impl FnOnce(&mut ReadyWait<'_, '_>) -> R,
     ) -> R {
         f(&mut ReadyWait::Fiber {
             fiber: self,
             node,
-            stashed_exits,
+            stashed,
         })
     }
 }
@@ -6510,25 +6615,25 @@ impl SupHost for ThreadCtx<'_, '_> {
         std::thread::sleep(duration);
     }
 
-    fn sup_try_recv(&mut self) -> Option<Delivery<()>> {
-        self.try_recv::<()>().ok()
+    fn sup_try_recv(&mut self) -> Option<Delivery<Atom>> {
+        self.try_recv::<Atom>().ok()
     }
 
-    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<()>, RecvTimeout> {
-        self.recv_timeout::<()>(timeout)
+    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<Atom>, RecvTimeout> {
+        self.recv_timeout::<Atom>(timeout)
     }
 
-    fn sup_recv(&mut self) -> Option<Delivery<()>> {
-        self.recv::<()>()
+    fn sup_recv(&mut self) -> Option<Delivery<Atom>> {
+        self.recv::<Atom>()
     }
 
     fn with_ready_wait<R>(
         &mut self,
         node: &Node,
-        stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+        stashed: &mut SupStashed,
         f: impl FnOnce(&mut ReadyWait<'_, '_>) -> R,
     ) -> R {
-        let _ = (node, stashed_exits);
+        let _ = (node, stashed);
         f(&mut ReadyWait::Thread)
     }
 }
@@ -6538,8 +6643,9 @@ fn shutdown_sup_entry<H: SupHost>(
     node: &Node,
     tracker: &SubtreeTracker,
     entry: &mut SupEntry,
-    stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+    stashed: &mut SupStashed,
 ) {
+    entry.restarting = false;
     let Some(inst) = entry.running.take() else {
         return;
     };
@@ -6558,27 +6664,27 @@ fn shutdown_sup_entry<H: SupHost>(
             let _ = node
                 .core
                 .exit_raw_from(host.sup_raw_pid(), child_raw, "kill");
-            wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed_exits);
+            wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed);
         }
         Shutdown::Timeout(dur) => {
             let _ = node
                 .core
                 .exit_raw_from(host.sup_raw_pid(), child_raw, "shutdown");
-            if !wait_for_child_exit(host, node, &child_pid, child_raw, Some(dur), stashed_exits) {
+            if !wait_for_child_exit(host, node, &child_pid, child_raw, Some(dur), stashed) {
                 if let Some(ref sub) = inst.nested_tracker {
                     sub.brutal_kill_all(node);
                 }
                 let _ = node
                     .core
                     .exit_raw_from(host.sup_raw_pid(), child_raw, "kill");
-                wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed_exits);
+                wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed);
             }
         }
         Shutdown::Infinity => {
             let _ = node
                 .core
                 .exit_raw_from(host.sup_raw_pid(), child_raw, "shutdown");
-            wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed_exits);
+            wait_for_child_exit(host, node, &child_pid, child_raw, None, stashed);
         }
     }
     // Ensure `PidSlotDirectory` slot release is visible before any name reuse.
@@ -6595,10 +6701,10 @@ fn wait_for_child_exit<H: SupHost>(
     target_pid: &Pid,
     target_raw: RawWord,
     timeout: Option<Duration>,
-    stashed_exits: &mut VecDeque<(Pid, Option<String>)>,
+    stashed: &mut SupStashed,
 ) -> bool {
-    if let Some(pos) = stashed_exits.iter().position(|(p, _)| p == target_pid) {
-        stashed_exits.remove(pos);
+    if let Some(pos) = stashed.exits.iter().position(|(p, _)| p == target_pid) {
+        stashed.exits.remove(pos);
         return true;
     }
     // A timeout beyond the clock's range never expires, as `infinity`.
@@ -6607,12 +6713,16 @@ fn wait_for_child_exit<H: SupHost>(
         if !node.core.is_alive_raw(target_raw) {
             // Drain any already-queued EXIT message for `target_pid`.
             while let Some(del) = host.sup_try_recv() {
-                if let Delivery::Exit {
-                    pid, reason_atom, ..
-                } = del
-                    && &pid != target_pid
-                {
-                    stashed_exits.push_back((pid, reason_atom));
+                match del {
+                    Delivery::Exit {
+                        pid, reason_atom, ..
+                    } if &pid != target_pid => {
+                        stashed.exits.push_back((pid, reason_atom));
+                    }
+                    Delivery::Call { msg, from } => {
+                        stashed.calls.push_back((msg, from));
+                    }
+                    _ => {}
                 }
             }
             return true;
@@ -6627,14 +6737,19 @@ fn wait_for_child_exit<H: SupHost>(
             }
             None => Duration::from_millis(10),
         };
-        if let Ok(Delivery::Exit {
-            pid, reason_atom, ..
-        }) = host.sup_recv_timeout(wait_slice)
-        {
-            if &pid == target_pid {
-                return true;
+        match host.sup_recv_timeout(wait_slice) {
+            Ok(Delivery::Exit {
+                pid, reason_atom, ..
+            }) => {
+                if &pid == target_pid {
+                    return true;
+                }
+                stashed.exits.push_back((pid, reason_atom));
             }
-            stashed_exits.push_back((pid, reason_atom));
+            Ok(Delivery::Call { msg, from }) => {
+                stashed.calls.push_back((msg, from));
+            }
+            _ => {}
         }
     }
 }
@@ -6697,11 +6812,11 @@ fn run_supervisor<H: SupHost>(
     }
 
     let mut entries: Vec<SupEntry> = Vec::with_capacity(spec.children.len());
-    let mut stashed_exits: VecDeque<(Pid, Option<String>)> = VecDeque::new();
+    let mut stashed = SupStashed::default();
 
     // Start initial children in forward order; roll back in reverse order on failure!
     for child in spec.children {
-        let started = host.with_ready_wait(&node, &mut stashed_exits, |wait| {
+        let started = host.with_ready_wait(&node, &mut stashed, |wait| {
             start_sup_entry(&node, sup_raw_pid, &tracker, &child, wait)
         });
         match started {
@@ -6709,12 +6824,13 @@ fn run_supervisor<H: SupHost>(
                 entries.push(SupEntry {
                     child,
                     running: Some(inst),
+                    restarting: false,
                 });
             }
             Err(source) => {
                 let failed_id = child.id;
                 for entry in entries.iter_mut().rev() {
-                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
+                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                 }
                 if let Some(ref sup_name) = spec.name
                     && let Some(atom_id) = node.core.inner.atoms.lookup(sup_name.as_str())
@@ -6756,7 +6872,7 @@ fn run_supervisor<H: SupHost>(
                         let _ = reply.send(Err(err));
                         continue;
                     }
-                    let started = host.with_ready_wait(&node, &mut stashed_exits, |wait| {
+                    let started = host.with_ready_wait(&node, &mut stashed, |wait| {
                         start_sup_entry(&node, sup_raw_pid, &tracker, &child, wait)
                     });
                     match started {
@@ -6765,6 +6881,7 @@ fn run_supervisor<H: SupHost>(
                             entries.push(SupEntry {
                                 child,
                                 running: Some(inst),
+                                restarting: false,
                             });
                             let _ = reply.send(Ok(h));
                         }
@@ -6778,13 +6895,7 @@ fn run_supervisor<H: SupHost>(
                 }
                 SupCommand::TerminateChild { id, reply } => {
                     if let Some(idx) = entries.iter().position(|e| e.child.id == id) {
-                        shutdown_sup_entry(
-                            host,
-                            &node,
-                            &tracker,
-                            &mut entries[idx],
-                            &mut stashed_exits,
-                        );
+                        shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
                         if entries[idx].child.restart == RestartType::Temporary {
                             entries.remove(idx);
                         }
@@ -6803,13 +6914,14 @@ fn run_supervisor<H: SupHost>(
                         continue;
                     }
                     let child_ref = &entries[idx].child;
-                    let started = host.with_ready_wait(&node, &mut stashed_exits, |wait| {
+                    let started = host.with_ready_wait(&node, &mut stashed, |wait| {
                         start_sup_entry(&node, sup_raw_pid, &tracker, child_ref, wait)
                     });
                     match started {
                         Ok(inst) => {
                             let h = inst.handle.clone();
                             entries[idx].running = Some(inst);
+                            entries[idx].restarting = false;
                             let _ = reply.send(Ok(h));
                         }
                         Err(source) => {
@@ -6867,7 +6979,7 @@ fn run_supervisor<H: SupHost>(
                 }
                 SupCommand::ShutdownTree { reply } => {
                     for entry in entries.iter_mut().rev() {
-                        shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
+                        shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                     }
                     drop_guard.disarmed = true;
                     let _ = reply.send(());
@@ -6876,8 +6988,12 @@ fn run_supervisor<H: SupHost>(
             }
         }
 
-        // 2. Process next stashed or incoming EXIT delivery.
-        let next_exit = if let Some(ev) = stashed_exits.pop_front() {
+        while let Some((req, reply_to)) = stashed.calls.pop_front() {
+            answer_supervisor_gen_call(&node, &entries, req, reply_to);
+        }
+
+        // 2. Process next stashed EXIT or incoming mailbox delivery.
+        let next_exit = if let Some(ev) = stashed.exits.pop_front() {
             Some(ev)
         } else {
             let Some(del) = host.sup_recv() else {
@@ -6887,6 +7003,10 @@ fn run_supervisor<H: SupHost>(
                 Delivery::Exit {
                     pid, reason_atom, ..
                 } => Some((pid, reason_atom)),
+                Delivery::Call { msg, from } => {
+                    answer_supervisor_gen_call(&node, &entries, msg, from);
+                    None
+                }
                 _ => None,
             }
         };
@@ -6898,7 +7018,7 @@ fn run_supervisor<H: SupHost>(
         // Check if our parent supervisor asked us to shut down!
         if parent_pid.as_ref() == Some(&exited_pid) {
             for entry in entries.iter_mut().rev() {
-                shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
+                shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
             }
             drop_guard.disarmed = true;
             let stop_reason = reason_atom.unwrap_or_else(|| "shutdown".to_owned());
@@ -6946,7 +7066,7 @@ fn run_supervisor<H: SupHost>(
             };
             if trigger_auto {
                 for entry in entries.iter_mut().rev() {
-                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
+                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                 }
                 drop_guard.disarmed = true;
                 return Err(ProcessExit::shutdown("shutdown"));
@@ -6957,7 +7077,7 @@ fn run_supervisor<H: SupHost>(
         // Child requires restart: check intensity first!
         if !record_restart_within_intensity(&mut restart_history, spec.max_restarts, spec.period) {
             for entry in entries.iter_mut().rev() {
-                shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
+                shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
             }
             drop_guard.disarmed = true;
             return Err(ProcessExit::shutdown("shutdown"));
@@ -6969,13 +7089,7 @@ fn run_supervisor<H: SupHost>(
             SupervisorStrategy::OneForAll => {
                 for idx in (0..entries.len()).rev() {
                     if idx != crashed_idx {
-                        shutdown_sup_entry(
-                            host,
-                            &node,
-                            &tracker,
-                            &mut entries[idx],
-                            &mut stashed_exits,
-                        );
+                        shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
                     }
                 }
                 // supervisor.erl's terminate_children/2 removes terminated
@@ -6986,13 +7100,7 @@ fn run_supervisor<H: SupHost>(
             }
             SupervisorStrategy::RestForOne => {
                 for idx in ((crashed_idx + 1)..entries.len()).rev() {
-                    shutdown_sup_entry(
-                        host,
-                        &node,
-                        &tracker,
-                        &mut entries[idx],
-                        &mut stashed_exits,
-                    );
+                    shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
                 }
                 // Only entries after the crashed child were terminated.
                 let mut position = 0;
@@ -7014,14 +7122,16 @@ fn run_supervisor<H: SupHost>(
                     continue;
                 }
                 let child_ref = &entries[idx].child;
-                let started = host.with_ready_wait(&node, &mut stashed_exits, |wait| {
+                let started = host.with_ready_wait(&node, &mut stashed, |wait| {
                     start_sup_entry(&node, sup_raw_pid, &tracker, child_ref, wait)
                 });
                 match started {
                     Ok(inst) => {
                         entries[idx].running = Some(inst);
+                        entries[idx].restarting = false;
                     }
                     Err(_) => {
+                        entries[idx].restarting = true;
                         failed_at = Some(idx);
                         break;
                     }
@@ -7039,7 +7149,7 @@ fn run_supervisor<H: SupHost>(
                 spec.period,
             ) {
                 for entry in entries.iter_mut().rev() {
-                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed_exits);
+                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
                 }
                 drop_guard.disarmed = true;
                 return Err(ProcessExit::shutdown("shutdown"));
@@ -7047,14 +7157,11 @@ fn run_supervisor<H: SupHost>(
 
             if matches!(spec.strategy, SupervisorStrategy::OneForAll) {
                 for idx in restart_range.clone().rev() {
-                    shutdown_sup_entry(
-                        host,
-                        &node,
-                        &tracker,
-                        &mut entries[idx],
-                        &mut stashed_exits,
-                    );
+                    shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
                 }
+            }
+            while let Some((req, reply_to)) = stashed.calls.pop_front() {
+                answer_supervisor_gen_call(&node, &entries, req, reply_to);
             }
             host.sup_sleep(Duration::from_millis(2));
         }
@@ -8953,6 +9060,52 @@ impl Node {
         crate::oneshot::spawn_blocking_async(move || node.spawn_supervisor_with_parent(spec, None))
             .await
             .map_err(|_| SpecError::VmStopped)?
+    }
+
+    /// Spawns a [`SupervisorSpec`] linked to `parent` synchronously so `parent` exiting cascades
+    /// orderly child shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpecError`] if `parent` does not belong to this VM, initial child startup fails,
+    /// or name registration fails.
+    pub fn spawn_supervisor_linked_blocking(
+        &self,
+        spec: SupervisorSpec,
+        parent: Pid,
+    ) -> Result<SupervisorHandle, SpecError> {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(SpecError::VmStopped);
+        }
+        let raw = erly_pid_to_local_raw_word(&parent, inner.node_atom.as_str(), inner.creation())
+            .ok_or(SpecError::ParentNotLocal { pid: parent })?;
+        crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, Some(raw)))
+    }
+
+    /// Async twin of [`Self::spawn_supervisor_linked_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpecError`] if `parent` does not belong to this VM, initial child startup fails,
+    /// or name registration fails.
+    pub async fn spawn_supervisor_linked(
+        &self,
+        spec: SupervisorSpec,
+        parent: Pid,
+    ) -> Result<SupervisorHandle, SpecError> {
+        let inner = &self.core.inner;
+        if inner.stopped.load(Ordering::Acquire) {
+            return Err(SpecError::VmStopped);
+        }
+        let raw = erly_pid_to_local_raw_word(&parent, inner.node_atom.as_str(), inner.creation())
+            .ok_or(SpecError::ParentNotLocal { pid: parent })?;
+        let node = self.clone();
+        crate::oneshot::spawn_blocking_async(move || {
+            node.spawn_supervisor_with_parent(spec, Some(raw))
+        })
+        .await
+        .map_err(|_| SpecError::VmStopped)?
     }
 
     /// Loads raw `.beam` module bytes into the running VM (`feature = "beam-core"`).

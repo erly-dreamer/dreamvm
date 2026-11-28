@@ -12,7 +12,8 @@ name = "dreamvm_runner"
 path = "src/lib.rs"
 
 [features]
-default = ["server", "alloc-jemalloc"]
+default = ["server", "alloc-jemalloc", "global-allocator"]
+global-allocator = []
 native-processes = [
     "dreamvm-core-actor/native-processes",
     "dreamvm-host-runtime/native-processes",

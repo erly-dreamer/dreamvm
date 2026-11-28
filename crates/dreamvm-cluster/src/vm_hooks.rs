@@ -1906,23 +1906,26 @@ impl CoreSubsystemHooks for NodeVmHooks {
             let mut state = lock_dist(&self.dist.state);
             if let Some((prepared, longnames)) = state.boot_prepared.take() {
                 // A `-sname`/`-name` boot: `kernel_sup`'s own `net_sup` starts its
-                // `net_kernel` child, which binds and registers the configured node.
-                if prepared.node.local_name().as_str() != qualified_name || !request.listen {
+                // `net_kernel` child, which binds and registers the configured node
+                // unless `-dist_listen false` requested outbound-only distribution.
+                if prepared.node.local_name().as_str() != qualified_name {
                     state.boot_prepared = Some((prepared, longnames));
                     return Err(atoms.intern("already_started"));
                 }
-                let node_atom = atoms.intern(&qualified_name);
-                state.starting = Some((caller_pid, attempt));
-                state.pending = Some(PendingNode {
-                    prepared,
-                    listener: None,
-                    longnames,
-                    resolution: PeerResolution::NetKernel,
-                });
-                drop(state);
-                self.dist
-                    .reply(caller_pid, reply_ref_id, DistReply::Listen(node_atom));
-                return Ok(());
+                if request.listen {
+                    let node_atom = atoms.intern(&qualified_name);
+                    state.starting = Some((caller_pid, attempt));
+                    state.pending = Some(PendingNode {
+                        prepared,
+                        listener: None,
+                        longnames,
+                        resolution: PeerResolution::NetKernel,
+                    });
+                    drop(state);
+                    self.dist
+                        .reply(caller_pid, reply_ref_id, DistReply::Listen(node_atom));
+                    return Ok(());
+                }
             }
             if let Some(node) = &state.node {
                 // A `-sname`/`-name` boot: `kernel_sup`'s own `net_sup` starts its
@@ -2027,9 +2030,10 @@ impl CoreSubsystemHooks for NodeVmHooks {
         } else {
             (first, last)
         };
+        let bind_ip = dist_listen_bind_ip(pending.prepared.node.local_name().host());
         let mut port = first;
         loop {
-            match std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port)) {
+            match std::net::TcpListener::bind((bind_ip, port)) {
                 Ok(listener) => {
                     let bound = listener.local_addr().map_err(|e| posix_atom(&e, atoms))?;
                     pending.listener = Some(listener);
@@ -2488,6 +2492,19 @@ fn link_opts_valid(heap: &mut RegionOwner, atoms: &AtomTable, opts: RawWord) -> 
     })
 }
 
+/// Bind loopback-only when the node's host part names loopback (`127.x.x.x` or `localhost`).
+fn dist_listen_bind_ip(host: &str) -> std::net::Ipv4Addr {
+    if host.eq_ignore_ascii_case("localhost") {
+        return std::net::Ipv4Addr::LOCALHOST;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>()
+        && ip.is_loopback()
+    {
+        return ip;
+    }
+    std::net::Ipv4Addr::UNSPECIFIED
+}
+
 /// The POSIX reason atom `inet` reports for a listen failure.
 fn posix_atom(error: &std::io::Error, atoms: &AtomTable) -> u32 {
     let name = match error.kind() {
@@ -2760,5 +2777,197 @@ mod tests {
             0,
             "connected busy refusal must not construct or detach the send payload"
         );
+    }
+
+    #[test]
+    fn dist_listen_binds_loopback_for_localhost_and_127_0_0_1() {
+        assert_eq!(
+            dist_listen_bind_ip("127.0.0.1"),
+            std::net::Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(
+            dist_listen_bind_ip("127.0.0.2"),
+            std::net::Ipv4Addr::new(127, 0, 0, 2)
+        );
+        assert_eq!(
+            dist_listen_bind_ip("localhost"),
+            std::net::Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(
+            dist_listen_bind_ip("LOCALHOST"),
+            std::net::Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(
+            dist_listen_bind_ip("node.example.internal"),
+            std::net::Ipv4Addr::UNSPECIFIED
+        );
+
+        let hooks = hooks();
+        let node = Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse("app@127.0.0.1").unwrap(),
+                "cookie",
+                Arc::clone(&hooks.dist.atoms),
+                Arc::clone(&hooks.nodes_table),
+                Arc::clone(&hooks.dir),
+            )
+            .unwrap(),
+        );
+        lock_dist(&hooks.dist.state).pending = Some(PendingNode {
+            prepared: PreparedNode {
+                node,
+                epmd_lease: None,
+                default_ports: (0, 0),
+            },
+            listener: None,
+            longnames: true,
+            resolution: PeerResolution::NetKernel,
+        });
+
+        let port = hooks.dist_listen(0, 0, &hooks.dist.atoms).unwrap();
+        assert_ne!(port, 0);
+        let state = lock_dist(&hooks.dist.state);
+        let bound = state
+            .pending
+            .as_ref()
+            .and_then(|p| p.listener.as_ref())
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert_eq!(
+            bound.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_prepared_switches_to_outbound_only_when_dist_listen_is_false() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct OutboundProbe {
+            atoms: Arc<AtomTable>,
+            nodes: Arc<NodeIdentityTable>,
+            dir: Arc<PidSlotDirectory>,
+            outbound_called: Arc<AtomicBool>,
+        }
+
+        impl NodeBringup for OutboundProbe {
+            fn qualify(&self, name: &str, _longnames: bool) -> Result<String, &'static str> {
+                Ok(if name.contains('@') {
+                    name.to_owned()
+                } else {
+                    format!("{name}@127.0.0.1")
+                })
+            }
+
+            fn start_outbound(
+                &self,
+                options: NodeStartOptions,
+            ) -> Pin<Box<dyn Future<Output = Result<StartedNode, NodeStartError>> + Send + '_>>
+            {
+                assert!(!options.listen);
+                self.outbound_called.store(true, Ordering::SeqCst);
+                let atoms = Arc::clone(&self.atoms);
+                let nodes = Arc::clone(&self.nodes);
+                let dir = Arc::clone(&self.dir);
+                Box::pin(async move {
+                    let node = Arc::new(
+                        CoreDreamNode::start(
+                            NodeName::parse(&options.qualified_name).unwrap(),
+                            "cookie",
+                            atoms,
+                            nodes,
+                            dir,
+                        )
+                        .unwrap(),
+                    );
+                    let runtime = CoreDistributionRuntime::outbound_only(Arc::clone(&node), None);
+                    Ok(StartedNode { node, runtime })
+                })
+            }
+
+            fn prepare(
+                &self,
+                _options: NodeStartOptions,
+            ) -> Pin<Box<dyn Future<Output = Result<PreparedNode, NodeStartError>> + Send + '_>>
+            {
+                panic!("prepare must not run when listen is false")
+            }
+
+            fn listening(&self, _node: &CoreDreamNode, _listen_addr: SocketAddr) {
+                panic!("outbound-only node must not bind a listener")
+            }
+        }
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let nodes = Arc::new(NodeIdentityTable::new());
+        let identity = Arc::new(TestIdentity(Mutex::new(VmIdentity::new(
+            &atoms,
+            "nonode@nohost",
+            0,
+        ))));
+        let dir = PidSlotDirectory::new(
+            1,
+            atoms.intern("kill"),
+            atoms.intern("killed"),
+            atoms.intern("noproc"),
+        );
+        let prepared_node = Arc::new(
+            CoreDreamNode::start(
+                NodeName::parse("remsh@127.0.0.1").unwrap(),
+                "cookie",
+                Arc::clone(&atoms),
+                Arc::clone(&nodes),
+                Arc::clone(&dir),
+            )
+            .unwrap(),
+        );
+        let outbound_called = Arc::new(AtomicBool::new(false));
+        let bringup = Arc::new(OutboundProbe {
+            atoms: Arc::clone(&atoms),
+            nodes: Arc::clone(&nodes),
+            dir: Arc::clone(&dir),
+            outbound_called: Arc::clone(&outbound_called),
+        });
+        let hooks = NodeVmHooks::new(
+            NodeVmParts {
+                dir: Arc::clone(&dir),
+                atoms: Arc::clone(&atoms),
+                nodes,
+                identity,
+            },
+            Some(BootNode::Prepared {
+                prepared: PreparedNode {
+                    node: prepared_node,
+                    epmd_lease: None,
+                    default_ports: (0, 0),
+                },
+                longnames: true,
+            }),
+            Some(bringup),
+            Some(tokio::runtime::Handle::current()),
+        );
+
+        let (_, caller_pid, _) = hooks.dir.reserve_pid_on(0);
+        let req = CoreDistStartRequest {
+            name_atom: atoms.intern("remsh@127.0.0.1"),
+            longnames: true,
+            hidden: true,
+            net_ticktime_ms: 60_000,
+            tick_intensity: 4,
+            listen: false,
+            erl_epmd: false,
+        };
+        hooks.dist_start(caller_pid, 7, req, &atoms).unwrap();
+
+        for _ in 0..50 {
+            if hooks.node().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(outbound_called.load(Ordering::SeqCst));
+        let started = hooks.node().expect("outbound node installed");
+        assert!(started.listen_addr().is_none());
     }
 }

@@ -1000,6 +1000,7 @@ fn generated_runner_features(manifest: &BuildManifest) -> Vec<String> {
         BuildAllocator::Mimalloc => push_unique(&mut features, "alloc-mimalloc"),
         BuildAllocator::System => {}
     }
+    push_unique(&mut features, "global-allocator");
 
     match manifest.runtime.profile {
         ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => {}
@@ -4028,6 +4029,7 @@ mod tests {
             "aot-only must expand server without jit: {dep}"
         );
         assert!(!dep.contains("alloc-jemalloc"), "{dep}");
+        assert!(dep.contains("\"global-allocator\""), "{dep}");
     }
 
     #[test]

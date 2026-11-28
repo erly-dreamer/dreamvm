@@ -650,11 +650,14 @@ fn run_inner(
         .vm_args
         .as_deref()
         .or_else(|| release_layout.as_ref().map(|l| l.vm_args.as_path()));
-    let observation = crate::GLOBAL
-        .observe_global()
-        .map_err(|_| DaemonError::exception("cannot observe the installed allocation provider"))?;
     let memory_accounting = dreamvm_alloc::VmAccounting::new();
-    memory_accounting.certify_complete_contexts(observation);
+    #[cfg(feature = "global-allocator")]
+    {
+        let observation = crate::GLOBAL.observe_global().map_err(|_| {
+            DaemonError::exception("cannot observe the installed allocation provider")
+        })?;
+        memory_accounting.certify_complete_contexts(observation);
+    }
     let _boot_accounting = memory_accounting
         .context(dreamvm_alloc::AllocationCategory::Other)
         .enter();

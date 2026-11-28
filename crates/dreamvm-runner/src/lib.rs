@@ -16,17 +16,20 @@
 #[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
 compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
 
-#[cfg(feature = "alloc-mimalloc")]
+#[cfg(all(feature = "global-allocator", feature = "alloc-mimalloc"))]
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<mimalloc::MiMalloc> =
     dreamvm_alloc::Allocator::from_allocator(mimalloc::MiMalloc);
 
-#[cfg(feature = "alloc-jemalloc")]
+#[cfg(all(feature = "global-allocator", feature = "alloc-jemalloc"))]
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
     dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 
-#[cfg(not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc")))]
+#[cfg(all(
+    feature = "global-allocator",
+    not(any(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))
+))]
 #[global_allocator]
 static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::Allocator::system();
 
@@ -56,10 +59,17 @@ pub use dreamvm_resources::{ApplicationBuildInfo, BuildInfo, NativeCrate};
 ///
 /// Returns an error string if the process-global allocator cannot be observed.
 pub fn observe_global_allocator() -> Result<(), String> {
-    GLOBAL
-        .observe_global()
-        .map(|_| ())
-        .map_err(|_| "cannot observe the installed allocation provider".to_owned())
+    #[cfg(feature = "global-allocator")]
+    {
+        GLOBAL
+            .observe_global()
+            .map(|_| ())
+            .map_err(|_| "cannot observe the installed allocation provider".to_owned())
+    }
+    #[cfg(not(feature = "global-allocator"))]
+    {
+        Ok(())
+    }
 }
 
 /// Stamp the build provenance for `dreamvm:build_info/0`.

@@ -1079,7 +1079,7 @@ pub(super) fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         "-boot" | "-boot_var" | "-config" | "-mode" | "-noshell" | "-noinput" | "-nouser" | "-oldshell"
         | "-user" | "-extra" | "-s" | "-run" | "-eval" | "-name" | "-sname" | "-setcookie"
         | "-proto_dist" | "-pa" | "-pz" | "-path" | "-root" | "-bindir" | "-progname" | "-home"
-        | "-remsh" | "-hidden" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
+        | "-remsh" | "-hidden" | "-dist_listen" | "-connect_all" | "-kernel" | "-stdlib" | "-elixir_root"
         | "-heart" | "-env" | "-emu_type" | "-emu_flavor" | "-start_epmd" | "-make"
         | "-compile" | "-S" | "-master" | "-no_epmd" | "-origin"
         // Recognised erlexec flags that are no-ops on a modern always-SMP VM:

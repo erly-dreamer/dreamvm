@@ -27,7 +27,7 @@ dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["full", "dev-reload-builder", "dev-reload-beam"] }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-runner = { workspace = true, default-features = false, features = ["server"] }
+dreamvm-runner = { workspace = true, default-features = false, features = ["server", "global-allocator"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }
 erly-beam = { workspace = true }
 erly-dist = { workspace = true, features = ["tokio"] }

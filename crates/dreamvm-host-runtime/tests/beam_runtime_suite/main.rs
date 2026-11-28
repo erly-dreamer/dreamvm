@@ -13,6 +13,7 @@ mod eval_errors;
 mod global_beam_names;
 mod host_init;
 mod late_reply;
+mod lazy_html_and_linked_supervisor;
 mod multi_vm_isolation;
 mod native_crash_report;
 mod native_receive_trace;
