@@ -175,6 +175,18 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         },
     },
     NifInterception {
+        package: "lazy_html",
+        modules: &["Elixir.LazyHTML.NIF"],
+        so_basename: "liblazy_html",
+        native_impl: "dreamvm-bif-stdlib",
+        functions: &[],
+        fake_load: FakeLoad::AlreadyLoaded,
+        verified_against: VerifiedAgainst {
+            provenance: "hex lazy_html 0.1.14",
+            version: "0.1.14",
+        },
+    },
+    NifInterception {
         package: "prim_tty",
         modules: &["prim_tty"],
         so_basename: "prim_tty",

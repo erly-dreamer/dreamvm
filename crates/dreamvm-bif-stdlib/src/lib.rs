@@ -18,6 +18,7 @@ mod dreamvm_info;
 mod erts_debug;
 #[cfg(feature = "json")]
 pub mod json;
+pub mod lazy_html;
 #[doc(hidden)]
 pub mod lists_bifs;
 mod local_zone;
@@ -99,7 +100,8 @@ pub fn core_bif_link_anchor() -> usize {
     #[allow(unused_mut)]
     let mut total = core_bifs::core_bif_link_anchor()
         + lists_bifs::core_bif_link_anchor()
-        + maps_bifs::core_bif_link_anchor();
+        + maps_bifs::core_bif_link_anchor()
+        + lazy_html::core_bif_link_anchor();
     #[cfg(feature = "asn1")]
     {
         total += asn1::core_bif_link_anchor();

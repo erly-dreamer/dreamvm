@@ -10667,6 +10667,7 @@ fn eval_load_nif(
             | "asn1rt_nif"
             | "bcrypt_nif"
             | "argon2_nif"
+            | "liblazy_html"
             | "jiffy"
             | "os_mon"
             | "net"
