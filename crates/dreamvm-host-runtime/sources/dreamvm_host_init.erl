@@ -92,7 +92,7 @@ handle(From, {notify_when_started, _Pid}, State) ->
     From ! {init, started},
     State;
 handle(From, script_id, State) ->
-    From ! {init, []},
+    From ! {init, {"OTP  APN 181 01", erlang:system_info(otp_release)}},
     State;
 handle(From, {ensure_loaded, _Module}, State) ->
     From ! {init, not_allowed},
