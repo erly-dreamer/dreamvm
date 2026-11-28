@@ -827,9 +827,36 @@ fn probe_erl_root_bounded(candidate: &Path, timeout: std::time::Duration) -> Opt
     is_usable_otp_root(&root).then_some(root)
 }
 
+/// Resolve a `mise` install directory for `tool` matching the version pinned in
+/// `dreamvm/mise.toml` (`$MISE_DATA_DIR/installs/<tool>/<pin>`,
+/// `$XDG_DATA_HOME/mise/installs/<tool>/<pin>`, or `$HOME/.local/share/mise/installs/<tool>/<pin>`).
+/// Allows external workspaces depending on `dreamvm` with `embedded-otp` / `embedded-elixir`
+/// to build without duplicating `erlang` / `elixir` pins in their own `mise.toml`.
+fn discover_mise_pinned_install(tool: &str) -> Option<PathBuf> {
+    let pin = pinned_tool_version(tool)?;
+    let mut bases = Vec::new();
+    if let Some(d) = std::env::var_os("MISE_DATA_DIR").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(d));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(xdg).join("mise"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(home).join(".local/share/mise"));
+    }
+    for base in bases {
+        let candidate = base.join("installs").join(tool).join(&pin);
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolve the OTP root at build time, mirroring the runtime `discover_otp_root`
 /// precedence: explicit env first, else walk every `erl` on `PATH` with
-/// `DREAMVM_OTP_DISCOVERY=1` so `dreamvm link` shims are skipped cleanly.
+/// `DREAMVM_OTP_DISCOVERY=1` so `dreamvm link` shims are skipped cleanly, falling
+/// back to the `mise` installation matching `dreamvm/mise.toml`.
 fn discover_otp_root() -> Option<PathBuf> {
     for key in ["DREAMVM_EMBED_OTP_ROOT", "DREAMVM_OTP_ROOT"] {
         if let Some(v) = std::env::var_os(key)
@@ -841,36 +868,38 @@ fn discover_otp_root() -> Option<PathBuf> {
             }
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    let exe_suffixes: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".bat", ".cmd"]
-    } else {
-        &[""]
-    };
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        for suffix in exe_suffixes {
-            let candidate = dir.join(format!("erl{suffix}"));
-            if !candidate.is_file() {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let exe_suffixes: &[&str] = if cfg!(windows) {
+            &["", ".exe", ".bat", ".cmd"]
+        } else {
+            &[""]
+        };
+        for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() {
                 continue;
             }
-            if let Some(root) =
-                probe_erl_root_bounded(&candidate, std::time::Duration::from_secs(5))
-            {
-                return Some(root);
+            for suffix in exe_suffixes {
+                let candidate = dir.join(format!("erl{suffix}"));
+                if !candidate.is_file() {
+                    continue;
+                }
+                if let Some(root) =
+                    probe_erl_root_bounded(&candidate, std::time::Duration::from_secs(5))
+                {
+                    return Some(root);
+                }
             }
         }
     }
-    None
+    discover_mise_pinned_install("erlang").filter(|p| is_usable_otp_root(p))
 }
 
 /// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`)
 /// at build time, mirroring the runtime `discover_elixir_root`: explicit env
 /// first, else `elixir`/`iex`/`mix` on PATH resolved to its real path and walked
-/// up two levels (`<root>/bin/elixir` -> `<root>`), continuing across PATH if an
-/// entry is a `dreamvm link` shim.
+/// up two levels (`<root>/bin/elixir` -> `<root>`), falling back to the `mise`
+/// installation matching `dreamvm/mise.toml` (handling `mise` shims or external
+/// consumer workspaces that do not duplicate `elixir` in their own `mise.toml`).
 fn discover_elixir_root() -> Option<PathBuf> {
     for key in ["DREAMVM_EMBED_ELIXIR_ROOT", "DREAMVM_ELIXIR_ROOT"] {
         if let Some(v) = std::env::var_os(key)
@@ -882,34 +911,35 @@ fn discover_elixir_root() -> Option<PathBuf> {
             }
         }
     }
-    let path_var = std::env::var_os("PATH")?;
-    let exe_suffixes: &[&str] = if cfg!(windows) {
-        &["", ".exe", ".bat", ".cmd"]
-    } else {
-        &[""]
-    };
-    for name in ["elixir", "iex", "mix"] {
-        for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            for suffix in exe_suffixes {
-                let bin = dir.join(format!("{name}{suffix}"));
-                if !bin.is_file() {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let exe_suffixes: &[&str] = if cfg!(windows) {
+            &["", ".exe", ".bat", ".cmd"]
+        } else {
+            &[""]
+        };
+        for name in ["elixir", "iex", "mix"] {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.as_os_str().is_empty() {
                     continue;
                 }
-                let Ok(real) = bin.canonicalize() else {
-                    continue;
-                };
-                if let Some(root) = real.parent().and_then(Path::parent)
-                    && is_usable_elixir_root(root)
-                {
-                    return Some(root.to_path_buf());
+                for suffix in exe_suffixes {
+                    let bin = dir.join(format!("{name}{suffix}"));
+                    if !bin.is_file() {
+                        continue;
+                    }
+                    let Ok(real) = bin.canonicalize() else {
+                        continue;
+                    };
+                    if let Some(root) = real.parent().and_then(Path::parent)
+                        && is_usable_elixir_root(root)
+                    {
+                        return Some(root.to_path_buf());
+                    }
                 }
             }
         }
     }
-    None
+    discover_mise_pinned_install("elixir").filter(|p| is_usable_elixir_root(p))
 }
 
 /// Read the OTP version string from the install root. Prefers the precise
@@ -1071,6 +1101,18 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
     };
 
     let mut cmd = std::process::Command::new(&elixirc_bin);
+    if let Some(otp_root) = discover_otp_root() {
+        let otp_bin = otp_root.join("bin");
+        if otp_bin.is_dir() {
+            let mut paths = vec![otp_bin];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+    }
     cmd.current_dir(workspace_root)
         .arg("-o")
         .arg(&ebin_out)
