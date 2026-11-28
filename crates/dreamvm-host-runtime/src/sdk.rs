@@ -622,7 +622,7 @@ impl std::task::Wake for FiberPoke {
 #[derive(Default)]
 pub(crate) struct SupStashed {
     exits: VecDeque<(Pid, Option<String>)>,
-    calls: VecDeque<(Atom, ReplyTo)>,
+    calls: VecDeque<(OwnedTerm, ReplyTo)>,
 }
 
 /// How a spawner waits for a child to report readiness: an OS thread blocks
@@ -691,7 +691,7 @@ impl ReadyWait<'_, '_> {
                         }
                         None => Duration::from_millis(50),
                     };
-                    match fiber.recv_timeout::<Atom>(slice) {
+                    match fiber.recv_timeout::<OwnedTerm>(slice) {
                         Ok(Delivery::Exit {
                             pid, reason_atom, ..
                         }) => stashed.exits.push_back((pid, reason_atom)),
@@ -734,7 +734,7 @@ impl ReadyWait<'_, '_> {
                     if let std::task::Poll::Ready(output) = polled {
                         return output;
                     }
-                    match fiber.recv_timeout::<Atom>(Duration::from_millis(50)) {
+                    match fiber.recv_timeout::<OwnedTerm>(Duration::from_millis(50)) {
                         Ok(Delivery::Exit {
                             pid, reason_atom, ..
                         }) => stashed.exits.push_back((pid, reason_atom)),
@@ -6463,9 +6463,14 @@ impl BeamEncode for SupModulesTerm<'_> {
     }
 }
 
-fn answer_supervisor_gen_call(node: &Node, entries: &[SupEntry], req: Atom, reply_to: ReplyTo) {
-    match req.as_str() {
-        "which_children" => {
+fn answer_supervisor_gen_call(
+    node: &Node,
+    entries: &[SupEntry],
+    req: OwnedTerm,
+    reply_to: ReplyTo,
+) {
+    match req.decode::<Atom>().ok().as_ref().map(Atom::as_str) {
+        Some("which_children") => {
             let list: Vec<(Atom, SupChildPidTerm, Atom, SupModulesTerm<'_>)> = entries
                 .iter()
                 .rev()
@@ -6488,7 +6493,7 @@ fn answer_supervisor_gen_call(node: &Node, entries: &[SupEntry], req: Atom, repl
                 .collect();
             let _ = node.reply(reply_to, list);
         }
-        "count_children" => {
+        Some("count_children") => {
             let mut active: u64 = 0;
             let mut supervisors: u64 = 0;
             let mut workers: u64 = 0;
@@ -6509,7 +6514,9 @@ fn answer_supervisor_gen_call(node: &Node, entries: &[SupEntry], req: Atom, repl
             ];
             let _ = node.reply(reply_to, reply);
         }
-        _ => {}
+        _ => {
+            let _ = node.reply(reply_to, (Atom::known("error"), Atom::known("bad_call")));
+        }
     }
 }
 
@@ -6559,9 +6566,9 @@ fn start_sup_entry(
 trait SupHost {
     fn sup_raw_pid(&self) -> RawWord;
     fn sup_sleep(&mut self, duration: Duration);
-    fn sup_try_recv(&mut self) -> Option<Delivery<Atom>>;
-    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<Atom>, RecvTimeout>;
-    fn sup_recv(&mut self) -> Option<Delivery<Atom>>;
+    fn sup_try_recv(&mut self) -> Option<Delivery<OwnedTerm>>;
+    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<OwnedTerm>, RecvTimeout>;
+    fn sup_recv(&mut self) -> Option<Delivery<OwnedTerm>>;
     fn with_ready_wait<R>(
         &mut self,
         node: &Node,
@@ -6580,16 +6587,16 @@ impl SupHost for Fiber<'_> {
         self.sleep(duration);
     }
 
-    fn sup_try_recv(&mut self) -> Option<Delivery<Atom>> {
-        self.try_recv::<Atom>()
+    fn sup_try_recv(&mut self) -> Option<Delivery<OwnedTerm>> {
+        self.try_recv::<OwnedTerm>()
     }
 
-    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<Atom>, RecvTimeout> {
-        self.recv_timeout::<Atom>(timeout)
+    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<OwnedTerm>, RecvTimeout> {
+        self.recv_timeout::<OwnedTerm>(timeout)
     }
 
-    fn sup_recv(&mut self) -> Option<Delivery<Atom>> {
-        Some(self.recv::<Atom>())
+    fn sup_recv(&mut self) -> Option<Delivery<OwnedTerm>> {
+        Some(self.recv::<OwnedTerm>())
     }
 
     fn with_ready_wait<R>(
@@ -6615,16 +6622,16 @@ impl SupHost for ThreadCtx<'_, '_> {
         std::thread::sleep(duration);
     }
 
-    fn sup_try_recv(&mut self) -> Option<Delivery<Atom>> {
-        self.try_recv::<Atom>().ok()
+    fn sup_try_recv(&mut self) -> Option<Delivery<OwnedTerm>> {
+        self.try_recv::<OwnedTerm>().ok()
     }
 
-    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<Atom>, RecvTimeout> {
-        self.recv_timeout::<Atom>(timeout)
+    fn sup_recv_timeout(&mut self, timeout: Duration) -> Result<Delivery<OwnedTerm>, RecvTimeout> {
+        self.recv_timeout::<OwnedTerm>(timeout)
     }
 
-    fn sup_recv(&mut self) -> Option<Delivery<Atom>> {
-        self.recv::<Atom>()
+    fn sup_recv(&mut self) -> Option<Delivery<OwnedTerm>> {
+        self.recv::<OwnedTerm>()
     }
 
     fn with_ready_wait<R>(
@@ -9080,7 +9087,9 @@ impl Node {
         }
         let raw = erly_pid_to_local_raw_word(&parent, inner.node_atom.as_str(), inner.creation())
             .ok_or(SpecError::ParentNotLocal { pid: parent })?;
-        crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, Some(raw)))
+        let handle = crate::blocking::run(|| self.spawn_supervisor_with_parent(spec, Some(raw)))?;
+        self.shutdown_track.record_top_supervisor(handle.clone());
+        Ok(handle)
     }
 
     /// Async twin of [`Self::spawn_supervisor_linked_blocking`].
@@ -9101,11 +9110,13 @@ impl Node {
         let raw = erly_pid_to_local_raw_word(&parent, inner.node_atom.as_str(), inner.creation())
             .ok_or(SpecError::ParentNotLocal { pid: parent })?;
         let node = self.clone();
-        crate::oneshot::spawn_blocking_async(move || {
+        let handle = crate::oneshot::spawn_blocking_async(move || {
             node.spawn_supervisor_with_parent(spec, Some(raw))
         })
         .await
-        .map_err(|_| SpecError::VmStopped)?
+        .map_err(|_| SpecError::VmStopped)??;
+        self.shutdown_track.record_top_supervisor(handle.clone());
+        Ok(handle)
     }
 
     /// Loads raw `.beam` module bytes into the running VM (`feature = "beam-core"`).

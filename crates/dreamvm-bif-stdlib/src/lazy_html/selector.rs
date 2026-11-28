@@ -616,14 +616,24 @@ fn is_element_checked(doc: &LazyHtmlDoc, id: NodeId, tag: &str, ns: Namespace) -
 // CSS Selector Parser
 // ---------------------------------------------------------------------------
 
+const MAX_SELECTOR_DEPTH: usize = 32;
+const MAX_CHAIN_LEN: usize = 64;
+
 struct Cursor<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
+    in_has: bool,
 }
 
 impl<'a> Cursor<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+            in_has: false,
+        }
     }
 
     fn is_eof(&self) -> bool {
@@ -701,6 +711,9 @@ impl<'a> Cursor<'a> {
                 return Err(());
             };
             let next = self.parse_compound_selector()?;
+            if chain.len() >= MAX_CHAIN_LEN {
+                return Err(());
+            }
             chain.push((Some(comb), next));
         }
 
@@ -886,23 +899,40 @@ impl<'a> Cursor<'a> {
         }
 
         self.pos += 1; // consume `(`
+        if self.depth >= MAX_SELECTOR_DEPTH {
+            return Err(());
+        }
         let sel = match name.as_str() {
             "not" => {
-                let inner = self.parse_selector_list(false)?;
-                SimpleSelector::Not(inner)
+                self.depth += 1;
+                let inner = self.parse_selector_list(false);
+                self.depth -= 1;
+                SimpleSelector::Not(inner?)
             }
             "is" | "where" => {
-                let inner = self.parse_selector_list(false)?;
-                SimpleSelector::Is(inner)
+                self.depth += 1;
+                let inner = self.parse_selector_list(false);
+                self.depth -= 1;
+                SimpleSelector::Is(inner?)
             }
             "has" => {
-                let inner = self.parse_selector_list(true)?;
-                SimpleSelector::Has(inner)
+                if self.in_has {
+                    return Err(());
+                }
+                self.depth += 1;
+                self.in_has = true;
+                let inner = self.parse_selector_list(true);
+                self.in_has = false;
+                self.depth -= 1;
+                SimpleSelector::Has(inner?)
             }
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                 let from_end = name.contains("last");
                 let of_type = name.contains("of-type");
-                let (formula, filter) = self.parse_nth_args(!of_type)?;
+                self.depth += 1;
+                let parsed = self.parse_nth_args(!of_type);
+                self.depth -= 1;
+                let (formula, filter) = parsed?;
                 SimpleSelector::NthChild {
                     formula,
                     from_end,
@@ -953,9 +983,9 @@ impl<'a> Cursor<'a> {
             if allow_of_clause
                 && scan > start
                 && bytes[scan - 1].is_ascii_whitespace()
-                && self.src[scan..]
+                && bytes[scan..]
                     .get(..2)
-                    .is_some_and(|s| s.eq_ignore_ascii_case("of"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"of"))
                 && bytes.get(scan + 2).is_some_and(|b| b.is_ascii_whitespace())
             {
                 of_split = Some(scan);
@@ -964,7 +994,9 @@ impl<'a> Cursor<'a> {
             scan += 1;
         }
 
-        let formula_raw = self.src[start..scan].trim();
+        let formula_raw = std::str::from_utf8(&bytes[start..scan])
+            .map_err(|_| ())?
+            .trim();
         let formula = parse_an_plus_b(formula_raw)?;
 
         if let Some(of_pos) = of_split {

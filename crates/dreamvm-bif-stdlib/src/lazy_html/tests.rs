@@ -228,3 +228,25 @@ fn css_path_and_parse_limits_work() {
     .unwrap_err();
     assert!(err_attrs.contains(":max_attributes (2)"), "{err_attrs}");
 }
+
+#[test]
+fn utf8_multibyte_after_bang_and_raw_close_never_panics_and_deep_selectors_reject() {
+    let (doc1, r1) = parse_fragment("<!éééé><p>ok</p>", ParseLimits::default()).unwrap();
+    assert!(doc1.serialize_html(&r1, false).contains("<p>ok</p>"));
+
+    let (doc2, r2) = parse_fragment(
+        "<script>let s = \"</😀😀\";</script><style>/* </ééé */</style>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(r2.len(), 2);
+    assert!(doc2.serialize_html(&r2, false).contains("</😀😀"));
+
+    // Nested `:has()` is disallowed by CSS Selectors Level 4, and deep `:not(...)` / long chains reject cleanly.
+    assert!(super::selector::SelectorList::parse("div:has(span:has(b))").is_err());
+    let deep_not = format!("div{}{}", ":not(".repeat(40), "span)".repeat(40));
+    assert!(super::selector::SelectorList::parse(&deep_not).is_err());
+    let long_chain = vec!["div"; 80].join(" > ");
+    assert!(super::selector::SelectorList::parse(&long_chain).is_err());
+    assert!(super::selector::SelectorList::parse("li:nth-child(2n+1é of .x)").is_err());
+}

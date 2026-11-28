@@ -882,7 +882,7 @@ fn tokenize_into(input: &str, builder: &mut TreeBuilder<'_>) -> Result<(), Strin
 
         if i + 9 <= len
             && bytes[i + 1] == b'!'
-            && input[i + 2..i + 9].eq_ignore_ascii_case("doctype")
+            && bytes[i + 2..i + 9].eq_ignore_ascii_case(b"doctype")
         {
             let close = memchr::memchr(b'>', &bytes[i + 9..]).map_or(len, |off| i + 9 + off + 1);
             builder.on_doctype()?;
@@ -1085,7 +1085,7 @@ fn find_raw_end_tag(input: &str, start: usize, tag_lower: &str) -> (usize, usize
         let lt = pos + rel;
         if lt + 2 + tlen < len
             && bytes[lt + 1] == b'/'
-            && input[lt + 2..lt + 2 + tlen].eq_ignore_ascii_case(tag_lower)
+            && bytes[lt + 2..lt + 2 + tlen].eq_ignore_ascii_case(tag_lower.as_bytes())
             && is_tag_delimiter(bytes[lt + 2 + tlen])
         {
             let after_name = lt + 2 + tlen;
