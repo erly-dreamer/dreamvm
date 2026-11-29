@@ -47,6 +47,21 @@ defmodule WebhookHmac.Walkthrough do
     window = LegacyNif.window_new(2)
     recorded = Enum.map(["a", "b", "a", "c", "a"], &LegacyNif.window_record(window, &1))
     IO.puts("Step 3: a window of 2 records a, b, a, c, a -> #{inspect(recorded)}")
+
+    # A bad Content-Length makes the NIF panic. The panic is raised in Elixir as
+    # `:nif_panicked`; the VM and the NIF keep working.
+    panicked =
+      try do
+        LegacyNif.normalize_headers([{"Content-Length", "lots"}])
+      catch
+        :error, reason -> {:caught, reason}
+      end
+
+    still_works = LegacyNif.window_record(window, "d")
+
+    IO.puts(
+      "Step 3: a Rust panic in the NIF -> #{inspect(panicked)}; next NIF call -> #{still_works}"
+    )
   end
 
   # Step 4: Accept a batch using both kinds of native code together.

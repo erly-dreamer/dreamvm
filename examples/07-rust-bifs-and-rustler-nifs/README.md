@@ -45,6 +45,12 @@ changes to its Rust source or its Elixir wrapper.
   crate and links it into the VM, so `load_nif` succeeds without a `.so` file.
   `ResourceArc<RollingWindow>` is Rust state that Elixir holds as an opaque
   reference.
+- **A panic is an exception, not a crash:** When Rust code panics (for
+  example an `unwrap` on bad input), Rustler stops that one NIF call and
+  raises the Elixir error `:nif_panicked` in the calling process. Elixir code
+  can catch it like any other error, and later NIF calls keep working. For
+  Rust developers: this is the BEAM's usual "let it fail" model, applied to
+  one call instead of the whole program.
 
 ## Step-by-Step Walkthrough
 
@@ -58,7 +64,9 @@ project, and calls `WebhookHmac.Walkthrough.run/0`:
    returns the SHA-256 of 2,000 payloads in one call.
 3. **Step 3 - Run the unchanged Rustler NIF:** `normalize_headers/1` lowercases
    header names and trims values. A `RollingWindow` that holds two entries
-   records `a, b, a, c, a` and reports which ones were new.
+   records `a, b, a, c, a` and reports which ones were new. A non-numeric
+   `Content-Length` makes the NIF's `unwrap` panic; Elixir catches
+   `:nif_panicked`, and the next call to the window still works.
 4. **Step 4 - Accept a batch with both kinds of native code:**
    `Verifier.accept_batch/3` checks every signature with the typed BIF,
    fingerprints the signed payloads on a dirty CPU thread, and uses the Rustler
@@ -95,7 +103,8 @@ dreamvm test
 ```
 
 `dreamvm test` runs the ExUnit suite with both crates loaded, then `cargo test`
-on the Rust workspace.
+on the Rust workspace. The deliberate panic in Step 3 and in the tests also
+prints Rust's usual `panicked at ...` message on stderr.
 
 Expected output from `dreamvm run`:
 
@@ -105,6 +114,7 @@ Step 1: tampered body -> {:error, :bad_signature}
 Step 2: fingerprinted 2000 payloads; the first is d209196fbc6d465f...
 Step 3: normalized headers -> %{"webhook-signature" => "t=1,v1=00"}
 Step 3: a window of 2 records a, b, a, c, a -> [true, true, false, true, true]
+Step 3: a Rust panic in the NIF -> {:caught, :nif_panicked}; next NIF call -> true
 Step 4: accepted ["{\"id\":10}", "{\"id\":11}"] from 4 deliveries (one forged, one repeated)
 ```
 

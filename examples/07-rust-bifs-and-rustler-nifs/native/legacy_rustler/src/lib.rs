@@ -13,11 +13,22 @@ use rustler::{Resource, ResourceArc};
 /// Lowercases header names and trims values, returning an Elixir map. HTTP
 /// header names are case-insensitive, so `Webhook-Signature` and
 /// `webhook-signature` become the same key.
+///
+/// Like a lot of older NIF code, this trusts its input: a `content-length`
+/// that is not a number makes `unwrap` panic. Rustler turns the panic into the
+/// Elixir error `:nif_panicked`, and the VM keeps running.
 #[rustler::nif]
 fn normalize_headers(headers: Vec<(String, String)>) -> HashMap<String, String> {
     headers
         .into_iter()
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .map(|(name, value)| {
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_owned();
+            if name == "content-length" {
+                value.parse::<u64>().unwrap();
+            }
+            (name, value)
+        })
         .collect()
 }
 

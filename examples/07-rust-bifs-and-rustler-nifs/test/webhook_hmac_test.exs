@@ -106,6 +106,20 @@ defmodule WebhookHmacTest do
       assert LegacyNif.window_record(window, "a")
     end
 
+    test "a panic in the NIF is a catchable :nif_panicked error and the NIF keeps working" do
+      assert catch_error(LegacyNif.normalize_headers([{"Content-Length", "lots"}])) ==
+               :nif_panicked
+
+      assert LegacyNif.normalize_headers([{"Content-Length", "12"}]) == %{
+               "content-length" => "12"
+             }
+    end
+
+    test "verify/2 reports headers the NIF cannot parse as malformed" do
+      delivery = %{headers: [{"Content-Length", "lots"}], body: ""}
+      assert Verifier.verify(@secret, delivery) == {:error, :malformed_headers}
+    end
+
     test "a window of capacity zero remembers nothing" do
       window = LegacyNif.window_new(0)
       assert LegacyNif.window_record(window, "a")
