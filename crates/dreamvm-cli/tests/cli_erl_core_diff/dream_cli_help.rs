@@ -27,7 +27,9 @@ fn help_flag_exits_0() {
         .stdout(predicate::str::contains(
             "Erlang    erl, erlc, escript, ct_run, dialyzer, typer",
         ))
-        .stdout(predicate::str::contains("Elixir    elixir, elixirc, iex, mix"))
+        .stdout(predicate::str::contains(
+            "Elixir    elixir, elixirc, iex, mix",
+        ))
         .stdout(predicate::str::contains("CB-").not())
         .stdout(predicate::str::contains("DT-").not())
         .stdout(predicate::str::contains("E1 assembly").not());
