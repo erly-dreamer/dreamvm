@@ -192,6 +192,61 @@ async fn two_named_vms_spawn_captured_closures_with_literals_across_the_mesh() {
         .expect("verify_outbound_probes on embedded_cls_a -> embedded_cls_b");
     assert_eq!(probe_ok.as_str(), "ok");
 
+    // A term holding both a local fun and b's pid: the fun prints as `#Fun<>`
+    // (its code is not reachable from the term) and the pid keeps its spelling.
+    let b_pid = cluster
+        .member(&b)
+        .expect("member b")
+        .node()
+        .spawn_process(ProcessSpec::async_task(|mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>().await;
+            Ok(())
+        }))
+        .await
+        .expect("a process on b")
+        .pid();
+    let rand_state: OwnedTerm = vm_a
+        .node()
+        .eval(
+            "rand",
+            "seed_s",
+            vec![OwnedTerm::encode(&Atom::known("exsss")).expect("encode exsss")],
+            TIMEOUT,
+        )
+        .await
+        .expect("rand:seed_s/1 on a");
+    let both: OwnedTerm = vm_a
+        .node()
+        .eval(
+            "erlang",
+            "append_element",
+            vec![
+                rand_state,
+                OwnedTerm::encode(&b_pid).expect("encode b's pid"),
+            ],
+            TIMEOUT,
+        )
+        .await
+        .expect("erlang:append_element/2 on a");
+    let listed: OwnedTerm = vm_a
+        .node()
+        .eval(
+            "erlang",
+            "pid_to_list",
+            vec![OwnedTerm::encode(&b_pid).expect("encode b's pid")],
+            TIMEOUT,
+        )
+        .await
+        .expect("erlang:pid_to_list/1 on a");
+    let shown = both.to_string();
+    let pid_text = listed.to_string();
+    assert!(shown.contains("#Fun<>"), "{shown}");
+    assert!(
+        shown.ends_with(&format!(",{}}}", pid_text.trim_matches('"'))),
+        "{shown}"
+    );
+
     for (member, outcome) in cluster.stop().await {
         assert_eq!(
             outcome.expect("member stops"),

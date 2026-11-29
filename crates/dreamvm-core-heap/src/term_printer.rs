@@ -35,6 +35,12 @@ pub trait TermPrinterHost {
     /// The defining module atom, `old_index`, and `old_uniq` of a loaded local fun with
     /// closure `flags` and `packed` target word.
     fn local_fun(&self, flags: u8, packed: u64) -> Option<LocalFunIdentity>;
+
+    /// Whether this host can resolve local funs at all. A host without loaded code
+    /// answers `false`, and its local funs print as `#Fun<>`, as without a host.
+    fn knows_local_funs(&self) -> bool {
+        true
+    }
 }
 
 /// The fun-entry fields `%T` prints for a local fun.
@@ -602,8 +608,10 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
             }
         } else {
             match self.host {
-                Some(host) => host.local_fun(flags, packed).ok_or(Unprintable)?,
-                None => {
+                Some(host) if host.knows_local_funs() => {
+                    host.local_fun(flags, packed).ok_or(Unprintable)?
+                }
+                _ => {
                     self.out.extend_from_slice(b"#Fun<>");
                     return Ok(());
                 }

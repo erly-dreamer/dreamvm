@@ -4385,7 +4385,6 @@ impl dreamvm_core_heap::term_printer::TermPrinterHost for NodeTablePrinter<'_> {
         dreamvm_core_heap::term_printer::external_identity_text(self.nodes, self.atoms, words)
     }
 
-    /// Loaded code is out of reach here.
     fn local_fun(
         &self,
         _flags: u8,
@@ -4393,29 +4392,38 @@ impl dreamvm_core_heap::term_printer::TermPrinterHost for NodeTablePrinter<'_> {
     ) -> Option<dreamvm_core_heap::term_printer::LocalFunIdentity> {
         None
     }
+
+    /// Loaded code is out of reach here: a local fun prints as `#Fun<>`.
+    fn knows_local_funs(&self) -> bool {
+        false
+    }
 }
 
 impl OwnedTerm {
-    /// [`Display`](fmt::Display) text cut to at most `max_bytes` bytes, then
-    /// `...` when the term did not fit. The printer stops at the cap, so this
-    /// is cheap however large the term would print.
+    /// [`Display`](fmt::Display) text cut to at most `max_bytes` bytes of UTF-8
+    /// (at a character boundary), then `...` when the term did not fit. The
+    /// printer stops at the cap, so this is cheap however large the term would
+    /// print.
     #[must_use]
     pub fn display_limited(&self, max_bytes: usize) -> String {
-        let Some(mut bytes) = self.render(Some(max_bytes.saturating_add(1))) else {
-            return format!("{self:?}");
+        let mut text = match self.render(Some(max_bytes.saturating_add(1))) {
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            None => format!("{self:?}"),
         };
-        let cut = bytes.len() > max_bytes;
-        bytes.truncate(max_bytes);
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if cut {
+        if text.len() > max_bytes {
+            let mut end = max_bytes;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
             text.push_str("...");
         }
         text
     }
 
-    /// The `%T` bytes of this term, up to `max_bytes`. A remote identity needs
-    /// the node table; a term with a local fun, whose entry only loaded code
-    /// knows, prints without it (`#Fun<>`, `#External<>`).
+    /// The `%T` bytes of this term, up to `max_bytes`. A remote identity is
+    /// spelled through the node table the term was detached with; a local fun,
+    /// whose entry only loaded code knows, prints as `#Fun<>`.
     fn render(&self, max_bytes: Option<usize>) -> Option<Vec<u8>> {
         let inner = &*self.inner;
         let atoms = inner.atoms.as_deref()?;
@@ -4424,23 +4432,20 @@ impl OwnedTerm {
             .nodes
             .as_deref()
             .map(|nodes| NodeTablePrinter { nodes, atoms });
-        let print = |host: Option<&dyn dreamvm_core_heap::term_printer::TermPrinterHost>| {
-            slab.with_turn_read(&[], |read, _| {
-                dreamvm_core_heap::term_printer::render_term(
-                    read,
-                    atoms,
-                    host,
-                    slab.root,
-                    i64::MAX,
-                    max_bytes,
-                )
-                .ok()
-            })
-        };
-        match host {
-            Some(ref host) => print(Some(host)).or_else(|| print(None)),
-            None => print(None),
-        }
+        let host = host
+            .as_ref()
+            .map(|host| host as &dyn dreamvm_core_heap::term_printer::TermPrinterHost);
+        slab.with_turn_read(&[], |read, _| {
+            dreamvm_core_heap::term_printer::render_term(
+                read,
+                atoms,
+                host,
+                slab.root,
+                i64::MAX,
+                max_bytes,
+            )
+            .ok()
+        })
     }
 }
 
