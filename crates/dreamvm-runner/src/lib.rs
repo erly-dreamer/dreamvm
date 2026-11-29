@@ -155,7 +155,7 @@ mod compat_help;
 #[cfg(feature = "beam-std")]
 pub(crate) mod core_engine;
 #[cfg(feature = "beam-std")]
-/// Crashdump inspection (`dreamvm crashdump`).
+/// Crashdump inspection (`dreamvm inspect crashdump`).
 pub mod crashdump_cmd;
 #[cfg(feature = "beam-std")]
 /// Long-lived node daemon and `erl`-family launcher (`dreamvm daemon` / `erl`).
@@ -183,6 +183,9 @@ pub(crate) mod release_layout;
 #[cfg(feature = "beam-std")]
 mod result_format;
 #[cfg(feature = "beam-std")]
+/// `run`: packaged-application entry and single-function BEAM calls.
+pub mod run_cmd;
+#[cfg(feature = "beam-std")]
 mod rustler_compatibility;
 #[cfg(all(test, feature = "beam-std"))]
 rustler::init!(
@@ -194,6 +197,11 @@ rustler::init!(
 pub use core_engine::DevModeHooks;
 #[cfg(all(feature = "beam-std", feature = "aot"))]
 pub use core_engine::StaticAotModuleSpec;
+#[cfg(feature = "beam-std")]
+pub use run_cmd::{
+    EmbeddedProjectEntry, ProjectEntry, RunArgs, RunInvocation, entry_erl_flags,
+    parse_project_entry, register_project_entry,
+};
 
 /// Registers workstation `dreamvm dev` callbacks from `dreamvm-cli`.
 #[cfg(feature = "beam-std")]
@@ -951,34 +959,8 @@ fn is_emulator_self_exec(args: &[String]) -> bool {
 #[cfg(feature = "beam-std")]
 #[derive(clap::Subcommand)]
 pub enum RunnerCommand {
-    /// Load a .beam file (or resolve a module on the code path) and call an exported function.
-    Run {
-        /// A `.beam` file path, OR a bare module name to resolve on the code search path.
-        beam_file: PathBuf,
-        /// MFA in `module:function/arity` form (e.g. `factorial:fact/1`).
-        mfa: String,
-        /// Erlang terms to pass to the function.
-        #[arg(num_args = 0..)]
-        args: Vec<String>,
-        /// Prepend a directory to the code search path (highest precedence).
-        #[arg(long = "pa", value_name = "DIR")]
-        pa: Vec<PathBuf>,
-        /// Append a directory to the code search path (lowest precedence).
-        #[arg(long = "pz", value_name = "DIR")]
-        pz: Vec<PathBuf>,
-        /// Path to a `dreamvm.toml` config file (overrides `DREAMVM_CONFIG`).
-        #[arg(long = "config", value_name = "FILE")]
-        config: Option<PathBuf>,
-        /// Active profile in `dreamvm.toml` (`[profiles.<NAME>]`; overrides `DREAMVM_PROFILE`).
-        #[arg(long = "profile", value_name = "NAME")]
-        profile: Option<String>,
-        /// Override the primary log level (`emergency`..`debug`, or `none`/`all`).
-        #[arg(long = "log-level", value_name = "LEVEL")]
-        log_level: Option<String>,
-        /// Scheduler preemption slice reduction budget (`>= 1` or `"cooperative"`).
-        #[arg(long = "slice-reductions", value_name = "N|cooperative")]
-        slice_reductions: Option<String>,
-    },
+    /// Run the packaged application, or call one exported BEAM function.
+    Run(RunArgs),
     /// Validate dreamvm.toml and show each setting and where its value came from.
     Config(config_cmd::ConfigArgs),
     /// Inspect BEAM structure or metadata linked into this executable.
@@ -987,8 +969,6 @@ pub enum RunnerCommand {
         #[command(subcommand)]
         what: InspectWhat,
     },
-    /// Read a DREAM CBOR crashdump and print it as JSON.
-    Crashdump(crashdump_cmd::CrashdumpArgs),
     /// Run DREAM as a long-lived node.
     Daemon(daemon_cmd::DaemonArgs),
     /// Inspect or probe a DREAM cluster.
@@ -1084,6 +1064,8 @@ pub enum InspectWhat {
         /// MFA in `module:function/arity` form (e.g. `factorial:fact/1`).
         mfa: String,
     },
+    /// Read a DREAM CBOR or OTP text crashdump and print it as JSON.
+    Crashdump(crashdump_cmd::CrashdumpArgs),
 }
 
 #[cfg(feature = "beam-std")]
@@ -1096,6 +1078,57 @@ pub enum InspectWhat {
 struct RunnerCli {
     #[command(subcommand)]
     command: RunnerCommand,
+}
+
+/// Root `--help` lines for the runtime commands shared by assembled
+/// executables and the workstation CLI, grouped under "Operations & Runtime".
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+#[must_use]
+pub fn operations_help_lines() -> String {
+    let mut lines = String::from(
+        "  daemon    Run DREAM as a long-lived node\n\
+         \x20 config    Validate dreamvm.toml or show where each setting comes from\n",
+    );
+    if cfg!(feature = "distribution") {
+        lines.push_str("  cluster   Probe or issue RPC calls against a distributed node\n");
+    }
+    lines
+}
+
+/// Root `--help` section listing the BEAM toolchain compatibility commands.
+#[cfg(feature = "beam-std")]
+#[doc(hidden)]
+pub const TOOLCHAIN_SHIMS_HELP: &str = "BEAM Toolchain Shims:\n\
+\x20 Erlang    erl, erlc, escript, ct_run, dialyzer, typer\n\
+\x20 Elixir    elixir, elixirc, iex, mix\n\
+\x20 Run `{bin} <tool> --help` for options, or `{bin} link <dir>` for bare names.\n";
+
+#[cfg(feature = "beam-std")]
+fn runner_help_template() -> String {
+    format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n\
+         Application:\n\
+         \x20 run       Run the packaged application, or call one BEAM function\n\n\
+         Operations & Runtime:\n\
+         {ops}\
+         \x20 doctor    Check runtime health and prerequisites\n\
+         \x20 link      Install erl, iex, mix, and other compatibility entries\n\n\
+         Inspection:\n\
+         \x20 inspect   Inspect .beam files, crashdumps, and Rustler compatibility\n\n\
+         {TOOLCHAIN_SHIMS_HELP}\n\
+         Options:\n{{options}}\n",
+        ops = operations_help_lines(),
+    )
+}
+
+#[cfg(feature = "beam-std")]
+fn parse_runner_cli() -> RunnerCli {
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    let matches = RunnerCli::command()
+        .help_template(runner_help_template())
+        .get_matches();
+    RunnerCli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
 
 /// Default runtime bundle constructed from compiled `embedded-otp` / `embedded-elixir` features.
@@ -1413,32 +1446,9 @@ pub fn dispatch_runner_command(
     provider: &mut RuntimeBundleProvider,
 ) -> ExitCode {
     match command {
-        RunnerCommand::Run {
-            beam_file,
-            mfa,
-            args,
-            pa,
-            pz,
-            config,
-            profile,
-            log_level,
-            slice_reductions,
-        } => {
-            let bundle = provider.resolve();
-            cmd_run(
-                beam_file,
-                &mfa,
-                &args,
-                RunCodeSources { pa, pz, bundle },
-                config,
-                profile,
-                log_level,
-                slice_reductions,
-            )
-        }
+        RunnerCommand::Run(args) => run_cmd::dispatch(args, provider),
         RunnerCommand::Config(args) => config_cmd::run(args),
         RunnerCommand::Inspect { what } => cmd_inspect(what),
-        RunnerCommand::Crashdump(args) => crashdump_cmd::dispatch(args),
         RunnerCommand::Daemon(args) => {
             let bundle = provider.resolve();
             daemon_cmd::run_with_bundle(args, bundle)
@@ -1508,18 +1518,17 @@ pub fn dispatch_runner_command(
 
 #[cfg(feature = "beam-std")]
 fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
-    use clap::Parser as _;
     with_tty_restore(|| {
         if let Some(exit) = intercept_pre_clap_entry(&mut provider) {
             return exit;
         }
-        let cli = RunnerCli::parse();
+        let cli = parse_runner_cli();
         dispatch_runner_command(cli.command, &mut provider)
     })
 }
 
 #[cfg(feature = "beam-std")]
-fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
+pub(crate) fn parse_mfa(mfa: &str) -> Result<(String, String, u32), String> {
     let colon_pos = mfa.find(':').ok_or_else(|| {
         format!("MFA {mfa:?}: missing ':' separator (expected module:function/arity)")
     })?;
@@ -1806,6 +1815,14 @@ fn resolve_run_target(
         return Some((RunTarget::File, arg.to_path_buf()));
     }
     let module_name = arg.file_stem().and_then(|s| s.to_str())?;
+    resolve_run_module(module_name, path)
+}
+
+#[cfg(feature = "beam-std")]
+fn resolve_run_module(
+    module_name: &str,
+    path: &dreamvm_core_code::CodePath,
+) -> Option<(RunTarget, PathBuf)> {
     let atom = erly_symbols::Atom::from_utf8(module_name.as_bytes()).ok()?;
     let resolved = path.which(&atom)?;
     Some((RunTarget::Module(atom), resolved))
@@ -1818,16 +1835,16 @@ pub(crate) enum RunTarget {
 }
 
 #[cfg(feature = "beam-std")]
-struct RunCodeSources {
-    pa: Vec<PathBuf>,
-    pz: Vec<PathBuf>,
-    bundle: RuntimeBundle,
+pub(crate) struct RunCodeSources {
+    pub(crate) pa: Vec<PathBuf>,
+    pub(crate) pz: Vec<PathBuf>,
+    pub(crate) bundle: RuntimeBundle,
 }
 
 #[cfg(feature = "beam-std")]
 #[allow(clippy::too_many_arguments)]
-fn cmd_run(
-    beam_file: PathBuf,
+pub(crate) fn cmd_run(
+    target: Option<PathBuf>,
     mfa: &str,
     raw_args: &[String],
     code_sources: RunCodeSources,
@@ -1916,21 +1933,28 @@ fn cmd_run(
     code_path.add_paths(pz);
     code_sources.bundle.register_archives(&mut code_path);
 
-    let (run_target, resolved) = match resolve_run_target(&beam_file, &code_path) {
-        Some(target) => target,
-        None => {
-            if beam_file.exists() {
-                eprintln!("error: not a .beam file: {}", beam_file.display());
-            } else {
-                eprintln!(
-                    "error: {} is neither a file nor a module resolvable on the \
-                     code path ({} dir(s) searched)",
-                    beam_file.display(),
-                    code_path.len()
-                );
+    let resolved_target = match &target {
+        Some(path) => resolve_run_target(path, &code_path),
+        None => resolve_run_module(&module, &code_path),
+    };
+    let Some((run_target, resolved)) = resolved_target else {
+        match &target {
+            Some(path) if path.exists() => {
+                eprintln!("error: not a .beam file: {}", path.display());
             }
-            return ExitCode::from(EXIT_LOAD_ERROR);
+            Some(path) => eprintln!(
+                "error: {} is neither a file nor a module resolvable on the \
+                 code path ({} dir(s) searched)",
+                path.display(),
+                code_path.len()
+            ),
+            None => eprintln!(
+                "error: module `{module}` is not on the code path ({} dir(s) searched); \
+                 add its ebin directory with --pa DIR",
+                code_path.len()
+            ),
         }
+        return ExitCode::from(EXIT_LOAD_ERROR);
     };
 
     core_engine::run_cmd_on_core_vm(
@@ -1963,6 +1987,7 @@ fn cmd_inspect(what: InspectWhat) -> ExitCode {
         InspectWhat::Chunks { beam_file } => cmd_inspect_chunks(beam_file),
         InspectWhat::Atoms { beam_file } => cmd_inspect_atoms(beam_file),
         InspectWhat::Ir { beam_file, mfa } => cmd_inspect_ir(beam_file, &mfa),
+        InspectWhat::Crashdump(args) => crashdump_cmd::dispatch(args),
     }
 }
 
@@ -3328,6 +3353,27 @@ mod unit_tests {
     #[test]
     fn atoms_equal_across_calls() {
         assert_eq!(parse_term_arg("ok").unwrap(), parse_term_arg("ok").unwrap());
+    }
+
+    #[test]
+    fn root_help_lists_every_runner_command_on_one_screen() {
+        use clap::CommandFactory as _;
+        let mut command = RunnerCli::command().help_template(runner_help_template());
+        let help = command.render_help().to_string();
+        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let name = sub.get_name();
+            assert!(
+                help.lines().any(|line| {
+                    line.trim_start().starts_with(&format!("{name} "))
+                        || line.split([',', ' ']).any(|token| token == name)
+                }),
+                "root help omits `{name}`:\n{help}"
+            );
+        }
+        assert!(
+            help.lines().count() <= 40,
+            "root help exceeds one screen:\n{help}"
+        );
     }
 
     #[test]

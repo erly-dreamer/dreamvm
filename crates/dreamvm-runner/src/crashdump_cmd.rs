@@ -1,4 +1,4 @@
-//! The `dreamvm crashdump <file>` subcommand: read a DREAM CBOR crashdump or
+//! The `dreamvm inspect crashdump <file>` subcommand: read a DREAM CBOR crashdump or
 //! OTP `erl_crash.dump` text file and print it as pretty JSON for operators.
 //!
 //! The CBOR model, writer, reader, and JSON render live in `dreamvm-logging`.
@@ -21,25 +21,25 @@ const EXIT_USAGE: u8 = 2;
 /// Exit 3: the file is not a valid / compatible DREAM crashdump.
 const EXIT_BAD_DUMP: u8 = 3;
 
-/// Arguments for `dreamvm crashdump` and `dreamvm crashdump query`.
+/// Arguments for `inspect crashdump` and `inspect crashdump query`.
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct CrashdumpArgs {
-    /// Structured query subcommand (`dreamvm crashdump query <file> ...`).
+    /// Structured query subcommand (`inspect crashdump query <file> ...`).
     #[command(subcommand)]
     pub command: Option<CrashdumpSubcommand>,
     /// Path to a DREAM CBOR or OTP text crashdump file.
     pub file: Option<std::path::PathBuf>,
 }
 
-/// Subcommands under `dreamvm crashdump`.
+/// Subcommands under `inspect crashdump`.
 #[derive(clap::Subcommand)]
 pub enum CrashdumpSubcommand {
     /// Query a DREAM CBOR crashdump by tier (`summary | section | full`) and section filter.
     Query(CrashdumpQueryArgs),
 }
 
-/// Arguments for `dreamvm crashdump query`.
+/// Arguments for `inspect crashdump query`.
 #[derive(clap::Args)]
 pub struct CrashdumpQueryArgs {
     /// Path to a DREAM CBOR crashdump or `dreamvm:snapshot/1` file.
@@ -56,21 +56,21 @@ pub struct CrashdumpQueryArgs {
     pub max_items: Option<usize>,
 }
 
-/// Dispatch `dreamvm crashdump <file>` or `dreamvm crashdump query ...`.
+/// Dispatch `inspect crashdump <file>` or `inspect crashdump query ...`.
 pub fn dispatch(args: CrashdumpArgs) -> ExitCode {
     if let Some(CrashdumpSubcommand::Query(q)) = args.command {
         return run_query(&q);
     }
     let Some(file) = args.file else {
         eprintln!(
-            "error: missing crashdump file path (usage: dreamvm crashdump <FILE> or dreamvm crashdump query <FILE>)"
+            "error: missing crashdump file path (usage: dreamvm inspect crashdump <FILE> or dreamvm inspect crashdump query <FILE>)"
         );
         return ExitCode::from(EXIT_USAGE);
     };
     run(&file)
 }
 
-/// Execute `dreamvm crashdump query` over a CBOR crashdump or `dreamvm:snapshot/1` artifact.
+/// Execute `inspect crashdump query` over a CBOR crashdump or `dreamvm:snapshot/1` artifact.
 pub fn run_query(q: &CrashdumpQueryArgs) -> ExitCode {
     let Some(tier) = SnapshotTier::parse(&q.tier) else {
         eprintln!(
