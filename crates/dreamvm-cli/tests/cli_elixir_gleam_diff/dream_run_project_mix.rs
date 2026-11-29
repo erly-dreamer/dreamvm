@@ -161,3 +161,28 @@ fn run_forwards_arguments_to_a_mix_run_script_entry_verbatim() {
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[test]
+fn check_passes_a_plain_mix_project_with_consolidated_protocols() {
+    let project = mix_project();
+    let mut check = Command::new(support::dream_bin());
+    check
+        .arg("check")
+        .current_dir(&*project)
+        .env_remove("DREAMVM_CONFIG")
+        .env_remove("MIX_ENV");
+    let output = support::output_bounded(&mut check, Duration::from_secs(60));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        project
+            .join("_build/dev/lib/run_probe/consolidated")
+            .is_dir()
+            || project.join("_build/dev/consolidated").is_dir(),
+        "Mix did not consolidate protocols, so this test checks nothing:\n{stderr}"
+    );
+    assert!(
+        output.status.success(),
+        "dreamvm check failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
