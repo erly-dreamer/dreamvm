@@ -97,25 +97,35 @@ pub(crate) fn materialize_sdk_patches_for_existing_cargo(
     if layout.has_native_cargo {
         ensure_cargo_sdk_patch_config(
             &project_root.join("native"),
-            "../.dreamvm/source",
+            &bundled_source_root(1),
             &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
         )?;
     }
     if layout.has_root_cargo {
         ensure_cargo_sdk_patch_config(
             project_root,
-            ".dreamvm/source",
+            &bundled_source_root(0),
             &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
         )?;
     }
     Ok(())
 }
 
+/// The project's extracted DREAM source tree, `.dreamvm/source/dreamvm`, seen
+/// from a directory `depth` levels below the project root.
+pub(crate) fn bundled_source_root(depth: usize) -> PathBuf {
+    let mut root = PathBuf::new();
+    for _ in 0..depth {
+        root.push("..");
+    }
+    root.join(".dreamvm").join("source").join("dreamvm")
+}
+
 /// Writes or merges `[patch.crates-io]` entries in `<cargo_dir>/.cargo/config.toml` pointing to
-/// `<rel_source_prefix>/dreamvm/crates/...` and seeds `Cargo.lock` when absent.
+/// `<source_root>/crates/...` and seeds `Cargo.lock` when absent.
 pub(crate) fn ensure_cargo_sdk_patch_config(
     cargo_dir: &Path,
-    rel_source_prefix: &str,
+    source_root: &Path,
     bundled_lock: &Path,
 ) -> Result<(), String> {
     let manifest_path = cargo_dir.join("Cargo.toml");
@@ -158,7 +168,13 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
         let mut spec = toml::Table::new();
         spec.insert(
             "path".to_owned(),
-            toml::Value::String(format!("{rel_source_prefix}/dreamvm/crates/{subdir}")),
+            toml::Value::String(
+                source_root
+                    .join("crates")
+                    .join(subdir)
+                    .display()
+                    .to_string(),
+            ),
         );
         crates_io.insert(crate_name.to_owned(), toml::Value::Table(spec));
     }
@@ -272,4 +288,37 @@ pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<
             .map_err(|e| format!("cannot write {}: {e}", gitignore_path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_patch_paths_join_components_under_the_bundled_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+        )
+        .unwrap();
+        let root = bundled_source_root(1);
+        assert_eq!(root, Path::new("../.dreamvm/source/dreamvm"));
+        ensure_cargo_sdk_patch_config(&native, &root, &dir.path().join("missing.lock")).unwrap();
+        let config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(native.join(".cargo/config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["patch"]["crates-io"]["dreamvm"]["path"].as_str(),
+            Some(
+                root.join("crates")
+                    .join("dreamvm")
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+    }
 }

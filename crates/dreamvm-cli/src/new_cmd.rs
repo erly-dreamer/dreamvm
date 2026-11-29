@@ -193,7 +193,7 @@ fn prepare_mixed_rust_sdk(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("cannot prepare the DREAM SDK: {error}"))?;
     crate::init_cmd::ensure_cargo_sdk_patch_config(
         &path.join("native/service"),
-        "../../.dreamvm/source",
+        &crate::init_cmd::bundled_source_root(2),
         &path.join(".dreamvm/source/dreamvm/Cargo.lock"),
     )
 }
