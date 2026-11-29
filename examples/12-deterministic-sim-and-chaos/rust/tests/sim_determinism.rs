@@ -1,7 +1,7 @@
 //! Rust tests for the job lease, run by `dreamvm test` (or `cargo test` in
 //! this directory).
 //!
-//! - `SimCluster` plays the three-node scenario on simulated nodes and checks
+//! - `SimCluster` plays the three-node story on simulated nodes and checks
 //!   the outcome for several seeds.
 //! - `#[dreamvm_test::test(sim)]` runs the walkthrough timeline on one
 //!   simulated node under several scheduling seeds and requires identical
@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use dreamvm_test::toolchain::OtpInstallation;
 use dreamvm_test::{Atom, OwnedTerm, SimCluster, SimVm, Vm};
@@ -34,18 +35,34 @@ fn lease_beams() -> &'static [Vec<u8>] {
             .expect("pinned OTP")
             .executable("erlc")
             .expect("erlc");
-        let status = Command::new(erlc)
-            .arg("-o")
+        let mut erlc = Command::new(erlc);
+        erlc.arg("-o")
             .arg(&out)
             .args(modules.map(|m| src.join(format!("{m}.erl"))))
-            .stdin(Stdio::null())
-            .status()
-            .expect("run erlc");
-        assert!(status.success(), "erlc failed");
+            .stdin(Stdio::null());
+        assert!(run_bounded(erlc, Duration::from_secs(60)), "erlc failed");
         modules
             .map(|m| std::fs::read(out.join(format!("{m}.beam"))).expect("read .beam"))
             .to_vec()
     })
+}
+
+/// Runs `command` and reports whether it succeeded, killing it if it is
+/// still running after `limit`.
+fn run_bounded(mut command: Command, limit: Duration) -> bool {
+    let mut child = command.spawn().expect("start command");
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for command") {
+            return status.success();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{command:?} did not finish within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Runs `lease_sim_suite:<scenario>()` on node_a with workers on node_b and node_c.
@@ -91,9 +108,11 @@ fn unfenced_lease_lets_two_workers_commit_after_a_one_way_split() {
 }
 
 #[test]
-fn fenced_lease_keeps_one_writer_after_the_same_split() {
+fn fenced_lease_gives_every_expected_reply_in_the_same_split() {
+    // `run_fenced_story/0` checks each reply, including the disk-full
+    // refusal and the stale-epoch refusal, and returns `ok` only if all match.
     for seed in [1, 2, 3] {
-        let outcome: Atom = run_scenario("run_fenced_cluster", seed).decode().unwrap();
+        let outcome: Atom = run_scenario("run_fenced_story", seed).decode().unwrap();
         assert_eq!(outcome.as_str(), "ok", "seed {seed}");
     }
 }

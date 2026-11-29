@@ -9,7 +9,7 @@
 %% These processes call only Erlang built-in functions, because a simulated
 %% node loads just the modules the scenario needs.
 -module(lease_cluster).
--export([coordinator/2, worker/1]).
+-export([coordinator/2, worker/1, call/2]).
 
 %% Workers renew every 20 seconds; the lease lasts 60 seconds.
 -define(RENEW_MS, 20000).
@@ -21,28 +21,28 @@
 %% simulator controls.
 coordinator(Mod, Lease) ->
     receive
-        {acquire, Worker, From} ->
+        {{acquire, Worker}, From, Ref} ->
             {Reply, Next} = Mod:acquire(Worker, now_ms(), Lease),
-            From ! {lease, Reply},
+            From ! {Ref, Reply},
             coordinator(Mod, Next);
         {renew, Worker} ->
             {_, Next} = Mod:renew(Worker, now_ms(), Lease),
             coordinator(Mod, Next);
-        {commit, Worker, Epoch, From} ->
+        {{commit, Worker, Epoch}, From, Ref} ->
             %% Saving the report can fail when the disk is full. The
             %% simulator injects that fault; the coordinator answers with the
             %% error instead of crashing.
             case dreamvm_sim:check_fs_fault(<<"/sim/data/reports/daily">>) of
                 ok ->
                     {Reply, Next} = Mod:commit(Worker, Epoch, Lease),
-                    From ! {commit_reply, Reply},
+                    From ! {Ref, Reply},
                     coordinator(Mod, Next);
                 {error, Reason} ->
-                    From ! {commit_reply, {error, Reason}},
+                    From ! {Ref, {error, Reason}},
                     coordinator(Mod, Lease)
             end;
-        {commits, From} ->
-            From ! {commits, Mod:commits(Lease)},
+        {commits, From, Ref} ->
+            From ! {Ref, Mod:commits(Lease)},
             coordinator(Mod, Lease)
     end.
 
@@ -51,10 +51,9 @@ coordinator(Mod, Lease) ->
 %% renewals are lost keeps believing it holds the lease.
 worker(Held) ->
     receive
-        {take_lease, Coordinator, From} ->
-            Coordinator ! {acquire, node(), self()},
-            Reply = await(lease),
-            From ! {node(), Reply},
+        {{take_lease, Coordinator}, From, Ref} ->
+            Reply = call(Coordinator, {acquire, node()}),
+            From ! {Ref, Reply},
             case Reply of
                 {granted, Epoch} ->
                     erlang:send_after(?RENEW_MS, self(), renew),
@@ -69,21 +68,29 @@ worker(Held) ->
             worker(Held);
         renew ->
             worker(Held);
-        {commit, From} when is_tuple(Held) ->
+        {commit, From, Ref} when is_tuple(Held) ->
             {Coordinator, Epoch} = Held,
-            Coordinator ! {commit, node(), Epoch, self()},
-            From ! {node(), await(commit_reply)},
-            worker(none);
-        {commit, From} ->
-            From ! {node(), not_holding},
+            Reply = call(Coordinator, {commit, node(), Epoch}),
+            From ! {Ref, Reply},
+            %% A full disk is worth retrying; any other answer ends the job.
+            case Reply of
+                {error, enospc} -> worker(Held);
+                _ -> worker(none)
+            end;
+        {commit, From, Ref} ->
+            From ! {Ref, not_holding},
             worker(Held);
         stop ->
             ok
     end.
 
-await(Tag) ->
+%% Sends `Request` and waits for the reply that carries the same reference,
+%% so a late reply to an earlier request is never mistaken for this one.
+call(Dest, Request) ->
+    Ref = make_ref(),
+    Dest ! {Request, self(), Ref},
     receive
-        {Tag, Reply} -> Reply
+        {Ref, Reply} -> Reply
     after ?REPLY_MS -> timeout
     end.
 

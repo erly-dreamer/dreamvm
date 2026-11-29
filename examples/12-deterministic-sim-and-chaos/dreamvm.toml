@@ -13,6 +13,14 @@ entry = "lease_sim_suite:walkthrough/0"
 [rust]
 manifest = "rust/Cargo.toml"
 
+# Without random faults, every reply in the fenced story must be the one
+# `run_fenced_story/0` expects, including the disk-full refusal.
+[[test.sim]]
+module = "lease_sim_suite"
+function = "run_fenced_story"
+nodes = 3
+seeds = 10
+
 # The fenced lease must keep "at most one worker commits" across 100 seeds
 # with random network faults (`net`) and disk-full faults (`vfs`) added on
 # top of the scenario's own one-way split.

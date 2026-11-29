@@ -32,8 +32,10 @@ nodes where the network and the clock are under the test's control.
 - **Simulated network, clock, and disk (`dreamvm_sim`):** Inside a simulation,
   Erlang code can split the network one way
   (`dreamvm_sim:partition/3` with `#{asymmetric => true}`), jump the clock
-  forward without waiting (`dreamvm_sim:advance_time/1`), and check for
-  injected disk faults such as a full disk (`dreamvm_sim:check_fs_fault/1`).
+  forward without waiting (`dreamvm_sim:advance_time/1`, which takes effect
+  when the calling process next waits), and inject and check disk faults
+  such as a full disk (`dreamvm_sim:inject_fs_fault/3`,
+  `dreamvm_sim:check_fs_fault/1`).
   With `chaos = "net,vfs"`, each seed also adds its own random network and
   disk faults.
 - **Reproducers and Rust simulation tests (`.sim.cbor`, `SimCluster`):** A
@@ -61,9 +63,12 @@ two network histories on the pure lease functions with explicit timestamps:
    result is kept.
 
 `dreamvm test --sim` then plays the same story with real processes on three
-simulated nodes (`lease_sim_suite:run_cluster/1`): the coordinator on
-`node_a`, workers on `node_b` and `node_c`, a one-way split from `node_b` to
-`node_a`, a 65-second clock jump, and a heal before `worker_b` commits.
+simulated nodes (`lease_sim_suite:story/1`): the coordinator on `node_a`,
+workers on `node_b` and `node_c`, a one-way split from `node_b` to `node_a`,
+a 65-second clock jump, a full disk on `node_a` that refuses `worker_c`'s
+first commit, and a heal before `worker_b` commits. `run_fenced_story/0`
+checks every reply of that story, and `run_fenced_cluster/0` checks the
+"one writer" rule while random faults are added.
 
 ## File Map
 
@@ -73,8 +78,8 @@ Read the files in this order:
 | :--- | :--- | :--- |
 | `src/job_lease_buggy.erl` | **DREAM (Erlang)** | Pure lease functions that record an epoch but accept any commit |
 | `src/job_lease_fenced.erl` | **DREAM (Erlang)** | The same functions with an epoch check on commit |
-| `src/lease_sim_suite.erl` | **DREAM (Erlang)** | `walkthrough/0` (Steps 1-3), `timeline/2`, and the `run_buggy_cluster/0` and `run_fenced_cluster/0` simulation scenarios |
-| `src/lease_cluster.erl` | **Cluster Support** | The coordinator and worker processes, including the disk-full check |
+| `src/lease_sim_suite.erl` | **DREAM (Erlang)** | `walkthrough/0` (Steps 1-3), `timeline/2`, and the `story/1` simulation scenarios (`run_fenced_story/0`, `run_fenced_cluster/0`, `run_buggy_cluster/0`) |
+| `src/lease_cluster.erl` | **Cluster Support** | The coordinator and worker processes, the disk-full check, and a request helper that matches each reply to its request |
 | `test/job_lease_tests.erl` | **Tests (EUnit)** | Checks both timelines and lease renewal on the pure functions |
 | `rust/tests/sim_determinism.rs` | **Tests (Rust)** | `SimCluster` scenario outcomes across seeds, a `#[dreamvm_test::test(sim)]` schedule check, and an OTP comparison |
 | `dreamvm.toml` | **Config** | `runtime = "otp"`, the rebar3 app, the `entry`, the Rust tests, and one `[[test.sim]]` scenario |
@@ -103,12 +108,15 @@ Step 3: with fencing: worker_b's late commit -> {error,{stale_epoch,1,2}}; resul
 ```
 
 `dreamvm test` runs the EUnit tests, then the Rust tests. `dreamvm test --sim`
-runs the `[[test.sim]]` scenario from `dreamvm.toml`, the fenced lease across
-100 seeds with random network and disk faults, in a few seconds of wall time:
+runs the two `[[test.sim]]` scenarios from `dreamvm.toml`: the fenced story
+with its expected replies across 10 seeds, then the fenced lease across 100
+seeds with random network and disk faults, in a few seconds of wall time:
 
 ```text
+dreamvm test --sim: lease_sim_suite:run_fenced_story
+dreamvm test --sim: ok (10 seed(s) across 3 node(s), 310 turns, digest=0x23fee42e1558d440)
 dreamvm test --sim: lease_sim_suite:run_fenced_cluster
-dreamvm test --sim: ok (100 seed(s) across 3 node(s), 1973 turns, digest=0x716f74b859f49495)
+dreamvm test --sim: ok (100 seed(s) across 3 node(s), 2786 turns, digest=0x20fdc334f3bd388c)
 ```
 
 ### Try It Live
