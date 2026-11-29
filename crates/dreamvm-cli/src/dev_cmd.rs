@@ -76,7 +76,7 @@ pub struct DevArgs {
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
     pub runner_args: Vec<String>,
 
-    /// Resolved project context exported to the outer Rust binary.
+    /// Resolved project context exported to the outer Rust binary or BEAM VM.
     #[arg(skip)]
     pub(crate) project_env: Vec<(String, std::ffi::OsString)>,
 
@@ -2816,6 +2816,7 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
         }
         ProjectShape::Beam => {
             args.project_leaves = Some(project.leaf_crates());
+            args.project_env = project.child_env("dev", None);
             let primary = project.beam_projects().into_iter().next();
             let (root, tool) = match primary {
                 Some(beam) => {
@@ -2970,8 +2971,16 @@ fn run_beam_outer(
     let prev_cwd = std::env::current_dir().ok();
     let _ = std::env::set_current_dir(root);
 
-    // The VM runs in this process, so `--port` reaches it as an `-env` flag.
+    // The VM runs in this process, so the project context and `--port` reach
+    // it as `-env` flags.
     let mut flags = Vec::new();
+    for (name, value) in &args.project_env {
+        flags.extend([
+            "-env".to_owned(),
+            name.clone(),
+            value.to_string_lossy().into_owned(),
+        ]);
+    }
     if let Some(port) = args.port {
         flags.extend(["-env".to_owned(), "PORT".to_owned(), port.to_string()]);
     }

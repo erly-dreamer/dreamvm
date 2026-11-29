@@ -1469,3 +1469,33 @@ fn dev_port_reaches_a_beam_outer_project_as_port() {
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[test]
+fn dev_gives_a_beam_outer_vm_the_project_context() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("mark repository root");
+    std::fs::write(
+        tmp.path().join("dreamvm.toml"),
+        "[project]\nname = \"context_probe\"\nruntime = \"otp\"\n",
+    )
+    .expect("write dreamvm.toml");
+    let mut dev = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    dev.args(["dev", "--no-overlay"])
+        .arg(tmp.path())
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"CONTEXT=~s ~s~n\", [os:getenv(\"DREAMVM_PROFILE\", \"unset\"), \
+             filename:basename(os:getenv(\"DREAMVM_CONFIG\", \"unset\"))]), halt().",
+        ])
+        .env_remove("DREAMVM_PROFILE")
+        .env_remove("DREAMVM_CONFIG")
+        .stdin(std::process::Stdio::null());
+    let output = output_bounded(&mut dev, Duration::from_secs(60));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("CONTEXT=dev dreamvm.toml"),
+        "stdout:\n{stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
