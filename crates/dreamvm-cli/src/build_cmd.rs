@@ -2052,15 +2052,27 @@ fn generate_and_build(
 
     let output = resolve_output_path(options.output, manifest, &manifest_dir, &target);
     if options.eject.is_none()
-        && let Some((project, binary)) = rust_outer_binary(manifest_path, options)?
+        && let Some(binary) = rust_outer_binary(manifest, &manifest_dir)
     {
-        // `run` and `dev` start this binary too; its BEAM subprojects are
-        // compiled first so its build script and tests can embed them.
-        let envs = project.child_env("prod", None);
-        project.compile_beam("prod", &envs).map_err(|error| {
+        // `run` and `dev` start this binary too. Its BEAM subprojects go
+        // through the same producers, profiles, and lock checks as an
+        // assembled build, and their applications reach the Cargo build
+        // through `DREAMVM_BEAM_LIB_DIRS`.
+        let workspace = resolve_crate_dir(None, options.scratch_dir).map_err(|error| {
             eprintln!("dreamvm build: {error}");
             EXIT_BUILD_FAILED
         })?;
+        let produced = beam_project::produce(
+            &manifest.beam_projects,
+            &manifest_dir,
+            workspace.path(),
+            options.package_cache,
+        )
+        .map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+        let envs = rust_outer_build_env(manifest, manifest_path, &manifest_dir, &produced, options);
         let built =
             build_rust_outer_binary(&binary, &target, options.locked, &manifest.rust, &envs)?;
         publish_artifact(&built, &output)?;
@@ -2746,26 +2758,55 @@ fn print_built(output: &Path, manifest: &BuildManifest) {
     );
 }
 
-/// The project's own Cargo binary when it owns `main`, chosen exactly as
-/// `run` and `dev` choose it.
+/// The project's own Cargo binary when it owns `main`: the same selection
+/// `run` and `dev` make, over the already resolved build configuration.
 fn rust_outer_binary(
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+) -> Option<crate::project::CargoBinary> {
+    let cargo_toml = match &manifest.rust.manifest {
+        Some(path) => manifest_dir.join(path),
+        None => manifest_dir.join("Cargo.toml"),
+    };
+    crate::project::cargo_binary_in(&cargo_toml, manifest.rust.bin.as_deref())
+}
+
+/// The project context exported to a Rust-outer binary's Cargo build, with
+/// the produced BEAM applications' library directories.
+fn rust_outer_build_env(
+    manifest: &BuildManifest,
     manifest_path: &Path,
+    manifest_dir: &Path,
+    produced: &beam_project::ProducedApplications,
     options: BuildOptions<'_>,
-) -> Result<Option<(crate::project::Project, crate::project::CargoBinary)>, u8> {
-    let project = crate::project::Project::discover(
-        Some(manifest_path),
-        options.profile,
-        options.locked,
-        SubcommandKind::Build,
-    )
-    .map_err(|error| {
-        eprintln!("dreamvm build: {error}");
-        EXIT_USAGE
-    })?;
-    Ok(project.and_then(|project| match project.shape() {
-        crate::project::ProjectShape::RustBinary(binary) => Some((project, binary)),
-        _ => None,
-    }))
+) -> Vec<(String, std::ffi::OsString)> {
+    let config = std::path::absolute(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+    let profile = options
+        .profile
+        .map(str::to_owned)
+        .or_else(|| std::env::var("DREAMVM_PROFILE").ok())
+        .unwrap_or_else(|| "prod".to_owned());
+    let mut envs = vec![
+        ("DREAMVM_CONFIG".to_owned(), config.into_os_string()),
+        ("DREAMVM_PROFILE".to_owned(), profile.into()),
+    ];
+    if options.locked {
+        envs.push(("DREAMVM_PROJECT_LOCKED".to_owned(), "1".into()));
+    }
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    for application in produced.applications().iter().chain(&manifest.applications) {
+        if let Some(lib) = manifest_dir.join(&application.path).parent()
+            && !lib_dirs.iter().any(|dir| dir == lib)
+        {
+            lib_dirs.push(lib.to_path_buf());
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(&lib_dirs)
+        && !lib_dirs.is_empty()
+    {
+        envs.push(("DREAMVM_BEAM_LIB_DIRS".to_owned(), joined));
+    }
+    envs
 }
 
 /// `cargo build` the project's own binary with the `[rust]` profile and
@@ -4374,6 +4415,31 @@ mod tests {
             resolve_output_path(None, &manifest, dir, "wasm32-wasip2"),
             Path::new("/workspace/app/build/dreamvm.wasm")
         );
+    }
+
+    #[test]
+    fn the_rust_binary_comes_from_the_resolved_target_overlay() {
+        let dir = tempfile::tempdir().expect("project dir");
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"shop\"\nversion = \"0.1.0\"\n\n\
+             [[bin]]\nname = \"shop\"\npath = \"src/main.rs\"\n\n\
+             [[bin]]\nname = \"server\"\npath = \"src/server.rs\"\n",
+        )
+        .expect("write Cargo.toml");
+        let manifest = BuildManifest::parse_with_overrides(
+            "[project]\nname = \"shop\"\nruntime = \"none\"\n\n\
+             [targets.\"aarch64-unknown-linux-gnu\".rust]\nbin = \"server\"\n",
+            &UnifiedCliOverrides {
+                target: Some("aarch64-unknown-linux-gnu".to_owned()),
+                ..UnifiedCliOverrides::default()
+            },
+            &UnifiedEnvOverrides::default(),
+            Some("x86_64-unknown-linux-gnu".to_owned()),
+        )
+        .expect("parse");
+        let binary = rust_outer_binary(&manifest, dir.path()).expect("a binary target");
+        assert_eq!(binary.bin, "server");
     }
 
     #[test]
