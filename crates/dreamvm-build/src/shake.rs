@@ -302,6 +302,34 @@ fn maybe_gunzip_beam(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Marks the scanned module `name` reachable and queues it for the closure.
+fn seed_module(
+    name: &str,
+    known: &HashMap<String, ScannedBeam>,
+    reach: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    if known.contains_key(name) && reach.insert(name.to_owned()) {
+        queue.push_back(name.to_owned());
+    }
+}
+
+/// Seeds an application's `{mod, {Module, Args}}` start callback: the module,
+/// and every module an atom in `Args` names.
+fn seed_start_callback(
+    callback: &erly_release::app_resource::ModCallback,
+    known: &HashMap<String, ScannedBeam>,
+    reach: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+) {
+    seed_module(callback.module.as_str(), known, reach, queue);
+    let mut arg_atoms = HashSet::new();
+    collect_term_atoms(&callback.args, &mut arg_atoms);
+    for atom in arg_atoms {
+        seed_module(&atom, known, reach, queue);
+    }
+}
+
 fn collect_term_atoms(term: &Term, out: &mut HashSet<String>) {
     match term {
         Term::Atom(a) => {
@@ -939,14 +967,6 @@ pub fn shake_bundle_archives(
     // 3. Seed reachability roots.
     let mut reachable: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
-    let seed_mod = |m: &str,
-                    known: &HashMap<String, ScannedBeam>,
-                    reach: &mut HashSet<String>,
-                    q: &mut VecDeque<String>| {
-        if known.contains_key(m) && reach.insert(m.to_owned()) {
-            q.push_back(m.to_owned());
-        }
-    };
     let expand_reachable_runtime_app =
         |root_app: &str,
          rt_apps: &HashMap<String, erly_release::app_resource::App>,
@@ -963,12 +983,7 @@ pub fn shake_bundle_archives(
             while let Some(cur_app) = aq.pop_front() {
                 if let Some(res) = rt_apps.get(&cur_app) {
                     if let Some(ref mc) = res.mod_callback {
-                        seed_mod(mc.module.as_str(), known, reach_mods, mod_q);
-                        let mut arg_atoms = HashSet::new();
-                        collect_term_atoms(&mc.args, &mut arg_atoms);
-                        for a in arg_atoms {
-                            seed_mod(&a, known, reach_mods, mod_q);
-                        }
+                        seed_start_callback(mc, known, reach_mods, mod_q);
                     }
                     for dep in &res.applications {
                         if reach_apps.insert(dep.as_str().to_owned()) {
@@ -983,42 +998,32 @@ pub fn shake_bundle_archives(
                 }
                 if let Some(mods) = on_load_map.get(&cur_app) {
                     for m in mods {
-                        seed_mod(m, known, reach_mods, mod_q);
+                        seed_module(m, known, reach_mods, mod_q);
                     }
                 }
             }
         };
 
     for m in &boot_primload_roots {
-        seed_mod(m, &scanned_by_mod, &mut reachable, &mut queue);
+        seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
     }
     for &m in ALWAYS_KEEP_OTP_MODULES {
-        seed_mod(m, &scanned_by_mod, &mut reachable, &mut queue);
+        seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
     }
     if profile == RuntimeProfile::Elixir {
         for &m in ALWAYS_KEEP_ELIXIR_MODULES {
-            seed_mod(m, &scanned_by_mod, &mut reachable, &mut queue);
+            seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
         }
     }
 
     if let Some(entry) = roots.entry_module {
-        seed_mod(entry, &scanned_by_mod, &mut reachable, &mut queue);
+        seed_module(entry, &scanned_by_mod, &mut reachable, &mut queue);
     }
     let mut any_explicit_app_root = !keep_modules.is_empty();
     for parsed_opt in bundled_apps_parsed.iter().flatten() {
         if let Some(ref mc) = parsed_opt.mod_callback {
             any_explicit_app_root = true;
-            seed_mod(
-                mc.module.as_str(),
-                &scanned_by_mod,
-                &mut reachable,
-                &mut queue,
-            );
-            let mut arg_atoms = HashSet::new();
-            collect_term_atoms(&mc.args, &mut arg_atoms);
-            for a in arg_atoms {
-                seed_mod(&a, &scanned_by_mod, &mut reachable, &mut queue);
-            }
+            seed_start_callback(mc, &scanned_by_mod, &mut reachable, &mut queue);
         }
     }
     // If the bundle consists purely of library applications (no `{mod, ...}` callback anywhere)
@@ -1027,7 +1032,7 @@ pub fn shake_bundle_archives(
     if !any_explicit_app_root {
         for parsed_opt in bundled_apps_parsed.iter().flatten() {
             for m in &parsed_opt.modules {
-                seed_mod(m.as_str(), &scanned_by_mod, &mut reachable, &mut queue);
+                seed_module(m.as_str(), &scanned_by_mod, &mut reachable, &mut queue);
             }
         }
     }
@@ -1038,17 +1043,7 @@ pub fn shake_bundle_archives(
         if let Some(res) = runtime_apps.get(app_name)
             && let Some(ref mc) = res.mod_callback
         {
-            seed_mod(
-                mc.module.as_str(),
-                &scanned_by_mod,
-                &mut reachable,
-                &mut queue,
-            );
-            let mut arg_atoms = HashSet::new();
-            collect_term_atoms(&mc.args, &mut arg_atoms);
-            for a in arg_atoms {
-                seed_mod(&a, &scanned_by_mod, &mut reachable, &mut queue);
-            }
+            seed_start_callback(mc, &scanned_by_mod, &mut reachable, &mut queue);
         }
     }
 
@@ -1057,7 +1052,7 @@ pub fn shake_bundle_archives(
             .iter()
             .any(|pat| matches_keep_pattern(pat, &sc.module_name))
         {
-            seed_mod(&sc.module_name, &scanned_by_mod, &mut reachable, &mut queue);
+            seed_module(&sc.module_name, &scanned_by_mod, &mut reachable, &mut queue);
             continue;
         }
         if (sc.has_on_load || sc.loads_nif)
@@ -1066,7 +1061,7 @@ pub fn shake_bundle_archives(
                 .as_deref()
                 .is_none_or(|a| reachable_apps.contains(a))
         {
-            seed_mod(&sc.module_name, &scanned_by_mod, &mut reachable, &mut queue);
+            seed_module(&sc.module_name, &scanned_by_mod, &mut reachable, &mut queue);
         }
     }
 
