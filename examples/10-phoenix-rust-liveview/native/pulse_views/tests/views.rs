@@ -2,7 +2,7 @@
 //! `Template::render_html` renders a template to HTML without a VM.
 
 use dreamvm_liveview::prelude::*;
-use pulse_views::components::ServiceRow;
+use pulse_views::components::{ServiceRow, filter_by_status};
 use pulse_views::dashboard_view::{Dashboard, PulseDashboard};
 
 const EDGE: [i64; 8] = [180, 480, 220, 205, 190, 230, 210, 260];
@@ -87,4 +87,31 @@ fn the_dashboard_renders_the_rows_it_is_given() {
         html.contains("<tr id=\"search\">") && html.contains("<tr id=\"edge\">"),
         "{html}"
     );
+}
+
+#[test]
+fn filtering_keeps_each_row_key() {
+    // Phoenix matches rows by key, so a row that moves from third place to
+    // first must keep its own key rather than take the first row's.
+    let fleet = KeyedRows::new(vec![
+        (
+            "checkout".into(),
+            ServiceRow::new("checkout", "checkout-api", &[120]).unwrap(),
+        ),
+        (
+            "search".into(),
+            ServiceRow::new("search", "search", &[45]).unwrap(),
+        ),
+        (
+            "edge".into(),
+            ServiceRow::new("edge", "<edge & auth>", &EDGE).unwrap(),
+        ),
+    ])
+    .unwrap();
+    let degraded = filter_by_status(&fleet, "degraded").unwrap();
+    let [(key, row)] = degraded.rows() else {
+        panic!("expected only the edge row");
+    };
+    assert!(*key == RowKey::from("edge"));
+    assert_eq!(row.id, "edge");
 }
