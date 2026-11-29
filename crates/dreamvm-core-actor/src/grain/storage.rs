@@ -1,6 +1,6 @@
 //! Epoch-fenced storage contract (`GrainStorageAdapter`) and record schemas.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use erly_symbols::Atom;
 
@@ -248,8 +248,22 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// List unmerged minority branches for `key`.
     fn list_branches(&self, key: &GrainKey) -> Result<Vec<BranchRecord>, StorageError>;
 
-    /// Delete a reconciled branch for `key`.
-    fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError>;
+    /// Atomically fold the `merged` branches of `key` into its main copy: write `snapshot`
+    /// (with its `prune_journal_through` turn) under the `epoch` fence when given, delete the
+    /// branches, and seal their IDs so a later [`Self::put_branch`] for one of them fails
+    /// with [`StorageError::BranchSealed`] instead of recreating it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::BranchChanged`], writing nothing, if any branch in `merged`
+    /// is no longer stored exactly as given, and `StaleEpoch` if `epoch` is fenced.
+    fn merge_branches(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: Option<(&SnapshotRecord, u64)>,
+        merged: &[BranchRecord],
+    ) -> Result<(), StorageError>;
 
     /// Returns `Ok(true)` if `key` currently holds durable state (`snapshot.is_some()` or
     /// `!journal.is_empty()`), or `Ok(false)` if `key` was never persisted or was purged to
@@ -289,9 +303,35 @@ pub(crate) struct GrainRecordState {
     pub journal: Vec<JournalRecord>,
     pub reminders: BTreeMap<ReminderId, ReminderRecord>,
     pub branches: BTreeMap<BranchId, BranchRecord>,
+    /// IDs of branches already merged into the main copy; they are never written again.
+    pub sealed_branches: BTreeSet<BranchId>,
 }
 
 impl GrainRecordState {
+    pub(super) fn check_branch_put(&self, branch: &BranchRecord) -> Result<(), StorageError> {
+        if self.sealed_branches.contains(&branch.branch_id) {
+            return Err(StorageError::BranchSealed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_branch_merge(&self, merged: &[BranchRecord]) -> Result<(), StorageError> {
+        if merged
+            .iter()
+            .any(|b| self.branches.get(&b.branch_id) != Some(b))
+        {
+            return Err(StorageError::BranchChanged);
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_branch_merge(&mut self, ids: impl IntoIterator<Item = BranchId>) {
+        for id in ids {
+            self.branches.remove(&id);
+            self.sealed_branches.insert(id);
+        }
+    }
+
     pub(super) fn fenced_record<'a>(
         records: &'a mut BTreeMap<GrainKey, Self>,
         key: &GrainKey,

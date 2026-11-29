@@ -61,13 +61,24 @@ use crate::core_host::homes::CoreNodeInner;
 /// [`PartitionPolicy::Availability`] is configured on a [`GrainSpec`] or [`SyncGrainSpec`].
 pub type MergeFn<S> = fn(&mut S, S, &BranchMeta) -> Result<(), GrainError>;
 
-/// One reconciled branch: its folded state as grain bytes and where it ran.
-type BranchState = (Vec<u8>, BranchMeta);
+/// One reconciled branch: its folded state as grain bytes and the stored record it was
+/// folded from.
+type BranchState = (Vec<u8>, BranchRecord);
 
-/// Folds the `branches` still in `store` into the live main `state` with `merge`, persists
-/// the result with `persist`, and deletes the merged branch records. The main copy's
-/// activation runs this as one step, so a branch is merged at most once. Returns the number
-/// of branches merged, encoded as grain bytes.
+/// A merged main copy's snapshot to commit with the merge: its writer epoch, the record, and
+/// the journal turn it covers. `None` for a grain without durable state.
+type MergedSnapshot = Option<(u64, SnapshotRecord, u64)>;
+
+/// Folds the `branches` still in `store` into the live main `state` with `merge` and
+/// commits the result, the branch deletions and their seals in one storage operation, so a
+/// branch is merged at most once and a write it missed is never deleted. The main copy's
+/// activation runs this as one step. Returns the number of branches merged, encoded as
+/// grain bytes.
+///
+/// # Errors
+///
+/// Returns `Storage(BranchChanged)` without changing `state` if a branch was rewritten
+/// after it was folded; reconciliation then starts over.
 fn merge_branches_into<S: GrainCodec>(
     host: &GrainHost,
     store: &dyn GrainStorageAdapter,
@@ -75,33 +86,45 @@ fn merge_branches_into<S: GrainCodec>(
     merge: Option<MergeFn<S>>,
     state: &Mutex<S>,
     branches: Vec<BranchState>,
-    persist: impl FnOnce(&S) -> Result<(), GrainError>,
+    snapshot_of: impl FnOnce(&S) -> Result<MergedSnapshot, GrainError>,
 ) -> Result<Vec<u8>, GrainError> {
     let merge = merge.ok_or(GrainError::MissingMergeHandler)?;
-    let stored: HashSet<BranchId> = store
+    let stored: HashMap<BranchId, BranchRecord> = store
         .list_branches(key)?
         .into_iter()
-        .map(|b| b.branch_id)
+        .map(|b| (b.branch_id, b))
         .collect();
     let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
     let mut merged: S = decode_grain_bytes(&encode_grain_bytes(&*state)?)?;
-    let mut merged_ids = Vec::new();
-    for (bytes, meta) in branches {
-        if stored.contains(&meta.branch_id) {
-            merged_ids.push(meta.branch_id);
-            merge(&mut merged, decode_grain_bytes(&bytes)?, &meta)?;
+    let mut consumed = Vec::new();
+    for (bytes, record) in branches {
+        match stored.get(&record.branch_id) {
+            // Already merged by an earlier reconciliation.
+            None => {}
+            Some(current) if *current != record => {
+                return Err(GrainError::Storage(StorageError::BranchChanged));
+            }
+            Some(_) => {
+                merge(&mut merged, decode_grain_bytes(&bytes)?, &record.meta)?;
+                consumed.push(record);
+            }
         }
     }
-    if !merged_ids.is_empty() {
-        persist(&merged)?;
+    if !consumed.is_empty() {
+        let snapshot = snapshot_of(&merged)?;
+        let (epoch, snapshot) = match &snapshot {
+            Some((epoch, snap, prune_through)) => (*epoch, Some((snap, *prune_through))),
+            None => (0, None),
+        };
+        store.merge_branches(key, epoch, snapshot, &consumed)?;
         *state = merged;
-        for id in &merged_ids {
-            store.delete_branch(key, *id)?;
-        }
         host.clear_local_branch(key);
     }
-    encode_grain_bytes(&(merged_ids.len() as u64))
+    encode_grain_bytes(&(consumed.len() as u64))
 }
+
+/// How many times reconciliation starts over when a branch changes while it is merging.
+const RECONCILE_ATTEMPTS: usize = 3;
 
 std::thread_local! {
     /// Keys of the `Availability` grains whose turn is running on this thread, innermost
@@ -2305,7 +2328,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             branches,
             |merged| {
                 if ctx.options.durability == DurabilityMode::None {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let last_seq = ctx
                     .cursor
@@ -2322,9 +2345,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner),
                 );
-                ctx.store
-                    .put_snapshot(&ctx.key, ctx.epoch.as_u64(), &snap, last_seq)?;
-                Ok(())
+                Ok(Some((ctx.epoch.as_u64(), snap, last_seq)))
             },
         )
     }
@@ -2866,33 +2887,45 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
     if !host.quorum.has_quorum() {
         return Err(GrainError::MinorityPartition);
     }
-    let mut branches = store.list_branches(key)?;
-    if branches.is_empty() {
-        return Ok(0);
-    }
-    branches.sort_by_key(|b| b.branch_id);
+    let mut attempt = 1;
+    loop {
+        let mut branches = store.list_branches(key)?;
+        if branches.is_empty() {
+            return Ok(0);
+        }
+        branches.sort_by_key(|b| b.branch_id);
 
-    let mut states = Vec::with_capacity(branches.len());
-    for branch in &branches {
-        let state = hydrate_and_replay_isolated_sync::<G>(host, key, &branch_loaded(branch))?;
-        states.push((state, branch.meta.clone()));
+        let mut states = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let state = hydrate_and_replay_isolated_sync::<G>(host, key, &branch_loaded(&branch))?;
+            states.push((state, branch));
+        }
+        // Merge into the live main copy, activating it from storage when it is not resident.
+        let local_main = host
+            .sync_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .is_some_and(|(_, d)| !d.is_minority_branch());
+        host.refuse_reconcile_without_local_main_copy(local_main)?;
+        let driver = host.resolve_or_activate_sync(key)?;
+        let (done, slot) = ReplyResponder::new_sync();
+        driver.handle_envelope(GrainEnvelope::MergeBranches {
+            branches: states,
+            done,
+        });
+        match wait_sync_reply(&slot, Duration::from_secs(30)) {
+            Err(GrainError::Storage(StorageError::BranchChanged))
+                if attempt < RECONCILE_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            reply => {
+                let merged: u64 = decode_grain_bytes(&reply?)?;
+                return Ok(merged as usize);
+            }
+        }
     }
-    // Merge into the live main copy, activating it from storage when it is not resident.
-    let local_main = host
-        .sync_residents
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(key)
-        .is_some_and(|(_, d)| !d.is_minority_branch());
-    host.refuse_reconcile_without_local_main_copy(local_main)?;
-    let driver = host.resolve_or_activate_sync(key)?;
-    let (done, slot) = ReplyResponder::new_sync();
-    driver.handle_envelope(GrainEnvelope::MergeBranches {
-        branches: states,
-        done,
-    });
-    let merged: u64 = decode_grain_bytes(&wait_sync_reply(&slot, Duration::from_secs(30))?)?;
-    Ok(merged as usize)
 }
 
 /// A stored branch as a record its isolated replay can wake from.
@@ -3409,37 +3442,50 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
     if !host.quorum.has_quorum() {
         return Err(GrainError::MinorityPartition);
     }
-    let mut branches = store.list_branches(&key)?;
-    if branches.is_empty() {
-        return Ok(0);
-    }
-    branches.sort_by_key(|b| b.branch_id);
+    let mut attempt = 1;
+    loop {
+        let mut branches = store.list_branches(&key)?;
+        if branches.is_empty() {
+            return Ok(0);
+        }
+        branches.sort_by_key(|b| b.branch_id);
 
-    let mut states = Vec::with_capacity(branches.len());
-    for branch in &branches {
-        let state =
-            hydrate_and_replay_isolated_async::<G>(&host, &key, &branch_loaded(branch)).await?;
-        states.push((state, branch.meta.clone()));
+        let mut states = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let state =
+                hydrate_and_replay_isolated_async::<G>(&host, &key, &branch_loaded(&branch))
+                    .await?;
+            states.push((state, branch));
+        }
+        // Merge into the live main copy, activating it from storage when it is not resident.
+        let local_main = host
+            .async_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|h| !h.minority_branch && !h.tx.is_closed());
+        host.refuse_reconcile_without_local_main_copy(local_main)?;
+        let handle = host.resolve_or_activate_async(&key)?;
+        let (done, merged) = ReplyResponder::new_async();
+        handle
+            .tx
+            .send(GrainEnvelope::MergeBranches {
+                branches: states,
+                done,
+            })
+            .map_err(|_| GrainError::GrainNotFound)?;
+        match merged.await.map_err(|_| GrainError::GrainNotFound)? {
+            Err(GrainError::Storage(StorageError::BranchChanged))
+                if attempt < RECONCILE_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            reply => {
+                let merged: u64 = decode_grain_bytes(&reply?)?;
+                return Ok(merged as usize);
+            }
+        }
     }
-    // Merge into the live main copy, activating it from storage when it is not resident.
-    let local_main = host
-        .async_residents
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .is_some_and(|h| !h.minority_branch && !h.tx.is_closed());
-    host.refuse_reconcile_without_local_main_copy(local_main)?;
-    let handle = host.resolve_or_activate_async(&key)?;
-    let (done, merged) = ReplyResponder::new_async();
-    handle
-        .tx
-        .send(GrainEnvelope::MergeBranches {
-            branches: states,
-            done,
-        })
-        .map_err(|_| GrainError::GrainNotFound)?;
-    let merged: u64 = decode_grain_bytes(&merged.await.map_err(|_| GrainError::GrainNotFound)??)?;
-    Ok(merged as usize)
 }
 
 #[cfg(feature = "tokio")]
@@ -4593,7 +4639,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     branches,
                     |merged| {
                         if options.durability == DurabilityMode::None {
-                            return Ok(());
+                            return Ok(None);
                         }
                         let last_seq = cursor
                             .lock()
@@ -4607,8 +4653,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             encode_grain_bytes(merged)?,
                             &dedup_ring.lock().unwrap_or_else(PoisonError::into_inner),
                         );
-                        store.put_snapshot(&key, epoch.as_u64(), &snap, last_seq)?;
-                        Ok(())
+                        Ok(Some((epoch.as_u64(), snap, last_seq)))
                     },
                 );
                 if merged.is_ok() {
@@ -6579,8 +6624,13 @@ impl GrainHost {
             });
             entry.clone()
         };
-        store.put_branch(key, &record)?;
-        Ok(())
+        let stored = store.put_branch(key, &record);
+        if stored == Err(StorageError::BranchSealed) {
+            // The branch was merged after this turn was accepted; the next partition
+            // starts a new branch.
+            self.clear_local_branch(key);
+        }
+        Ok(stored?)
     }
 
     fn rehydrate_store_reminders(
@@ -10390,9 +10440,9 @@ mod purge_tests {
     use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
-        BranchId, BranchRecord, DurabilityMode, GrainError, GrainKey, GrainOptions,
-        GrainStorageAdapter, InMemoryGrainStore, JournalRecord, ListKeysPage, LoadedGrainRecord,
-        ReminderId, ReminderRecord, SnapshotRecord, StorageError,
+        BranchRecord, DurabilityMode, GrainError, GrainKey, GrainOptions, GrainStorageAdapter,
+        InMemoryGrainStore, JournalRecord, ListKeysPage, LoadedGrainRecord, ReminderId,
+        ReminderRecord, SnapshotRecord, StorageError,
     };
     use dreamvm_core_word::AtomTable;
     use erly_symbols::Atom;
@@ -10498,8 +10548,14 @@ mod purge_tests {
             self.inner.list_branches(key)
         }
 
-        fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError> {
-            self.inner.delete_branch(key, branch_id)
+        fn merge_branches(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: Option<(&SnapshotRecord, u64)>,
+            merged: &[BranchRecord],
+        ) -> Result<(), StorageError> {
+            self.inner.merge_branches(key, epoch, snapshot, merged)
         }
 
         fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {
@@ -10765,6 +10821,45 @@ mod healed_branch_tests {
         drop(main);
     }
 
+    /// A turn the branch accepted before the heal that commits after reconciliation
+    /// consumed the branch fails instead of recreating the branch with its old contents.
+    #[test]
+    fn a_late_branch_turn_cannot_recreate_a_consumed_branch() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<Counter>(store.clone())
+            .expect("register");
+        let key = host
+            .sync_grain::<Counter>("api")
+            .expect("ref")
+            .key()
+            .clone();
+        let call = |driver: &Arc<dyn super::SyncInstanceDriver>, delta: i64| {
+            let (reply, slot) = ReplyResponder::new_sync();
+            driver.handle_envelope(GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: encode_grain_bytes(&delta).expect("encode"),
+                reply,
+            });
+            wait_sync_reply(&slot, Duration::from_secs(1))
+        };
+
+        host.quorum().set_voters(3, 1);
+        let branch = host
+            .resolve_or_activate_sync(&key)
+            .expect("branch activation");
+        assert!(call(&branch, 40).is_ok());
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_sync_branches(&key), Ok(1));
+
+        // The branch activation still runs a turn it accepted before the heal.
+        assert!(call(&branch, 5).is_err());
+        assert!(store.list_branches(&key).expect("branches").is_empty());
+        assert_eq!(host.reconcile_sync_branches(&key), Ok(0));
+    }
+
     /// Two reconciliations that listed the same branch merge it once.
     #[test]
     fn a_branch_merges_into_the_main_copy_once() {
@@ -10782,7 +10877,7 @@ mod healed_branch_tests {
         let stored = store.list_branches(grain.key()).expect("branches");
         let listed = vec![(
             encode_grain_bytes(&40_i64).expect("encode"),
-            stored[0].meta.clone(),
+            stored[0].clone(),
         )];
 
         let main = host
@@ -10877,18 +10972,14 @@ mod merge_order_tests {
             node_name: "cut@127.0.0.1".into(),
             creation: 1,
         };
-        store
-            .put_branch(
-                &key,
-                &BranchRecord {
-                    branch_id: BranchId(9),
-                    schema: 1,
-                    snapshot: None,
-                    journal_entries: Vec::new(),
-                    meta: meta.clone(),
-                },
-            )
-            .expect("branch");
+        let branch = BranchRecord {
+            branch_id: BranchId(9),
+            schema: 1,
+            snapshot: None,
+            journal_entries: Vec::new(),
+            meta,
+        };
+        store.put_branch(&key, &branch).expect("branch");
 
         let held = tokio::spawn({
             let grain = Arc::clone(&grain);
@@ -10905,7 +10996,7 @@ mod merge_order_tests {
         handle
             .tx
             .send(GrainEnvelope::MergeBranches {
-                branches: vec![(encode_grain_bytes(&40_i64).expect("encode"), meta)],
+                branches: vec![(encode_grain_bytes(&40_i64).expect("encode"), branch)],
                 done: merge_done,
             })
             .expect("merge");

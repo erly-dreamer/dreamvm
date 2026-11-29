@@ -744,26 +744,116 @@ fn schema_upcast_newer_schema_refusal_pagination_and_availability_branches() {
     assert_eq!(page2.next_cursor, None);
 
     let b_id = BranchId(555);
-    store
-        .put_branch(
-            &key,
-            &BranchRecord {
-                branch_id: b_id,
-                schema: 3,
-                snapshot: Some(snap),
-                journal_entries: Vec::new(),
-                meta: BranchMeta {
-                    branch_id: b_id,
-                    created_epoch_ms: 1234,
-                    node_name: "minority@n2".into(),
-                    creation: 7,
-                },
-            },
-        )
-        .expect("put_branch");
+    let branch = BranchRecord {
+        branch_id: b_id,
+        schema: 3,
+        snapshot: Some(snap),
+        journal_entries: Vec::new(),
+        meta: BranchMeta {
+            branch_id: b_id,
+            created_epoch_ms: 1234,
+            node_name: "minority@n2".into(),
+            creation: 7,
+        },
+    };
+    store.put_branch(&key, &branch).expect("put_branch");
     assert_eq!(store.list_branches(&key).expect("list").len(), 1);
-    assert!(store.delete_branch(&key, b_id).expect("delete"));
+
+    // A merge of a branch that changed since it was read writes nothing.
+    let mut stale = branch.clone();
+    stale.schema = 2;
+    assert_eq!(
+        store.merge_branches(&key, 0, None, &[stale]),
+        Err(StorageError::BranchChanged)
+    );
+    assert_eq!(store.list_branches(&key).expect("list").len(), 1);
+
+    store
+        .merge_branches(&key, 0, None, std::slice::from_ref(&branch))
+        .expect("merge");
     assert!(store.list_branches(&key).expect("empty").is_empty());
+    assert_eq!(
+        store.put_branch(&key, &branch),
+        Err(StorageError::BranchSealed)
+    );
+    assert_eq!(
+        store.merge_branches(&key, 0, None, std::slice::from_ref(&branch)),
+        Err(StorageError::BranchChanged)
+    );
+}
+
+/// A branch merge commits its snapshot and seals its branch in one WAL frame, and the seal
+/// survives reopening and compaction.
+#[test]
+fn wal_branch_merge_is_atomic_and_its_seal_survives_compaction() {
+    let dir = TempDirGuard::new("branch_merge");
+    let key = GrainKey::from_static("hits", b"api");
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+    let snapshot = |seq: u64, bytes: &[u8]| SnapshotRecord {
+        epoch,
+        last_turn_seq: seq,
+        schema: 1,
+        payload_kind: SnapshotPayloadKind::OpaqueBytes,
+        bytes: bytes.to_vec(),
+        dedup_entries: Vec::new(),
+    };
+    let branch_id = BranchId(77);
+    let branch = BranchRecord {
+        branch_id,
+        schema: 1,
+        snapshot: None,
+        journal_entries: Vec::new(),
+        meta: BranchMeta {
+            branch_id,
+            created_epoch_ms: 1,
+            node_name: "cut@n3".into(),
+            creation: 1,
+        },
+    };
+    store.put_branch(&key, &branch).expect("branch");
+    store
+        .merge_branches(
+            &key,
+            epoch,
+            Some((&snapshot(1, b"merged"), 1)),
+            std::slice::from_ref(&branch),
+        )
+        .expect("merge");
+
+    drop(store);
+    let store = FsWalGrainStore::open(&dir.0).expect("reopen");
+    assert!(store.list_branches(&key).expect("list").is_empty());
+    assert_eq!(
+        store.put_branch(&key, &branch),
+        Err(StorageError::BranchSealed)
+    );
+
+    // Superseding the snapshot several times compacts the WAL.
+    let bulky = vec![7_u8; 4096];
+    let mut compacted = false;
+    for seq in 2..10 {
+        let before = store.wal_file_len(&key).expect("len");
+        store
+            .put_snapshot(&key, epoch, &snapshot(seq, &bulky), seq)
+            .expect("snapshot");
+        compacted |= store.wal_file_len(&key).expect("len") < before;
+    }
+    assert!(compacted, "the WAL never compacted");
+    drop(store);
+    let store = FsWalGrainStore::open(&dir.0).expect("reopen after compaction");
+    assert_eq!(
+        store
+            .fence_bump_and_load(&key, 1)
+            .expect("load")
+            .snapshot
+            .map(|s| s.last_turn_seq),
+        Some(9)
+    );
+    assert_eq!(
+        store.put_branch(&key, &branch),
+        Err(StorageError::BranchSealed)
+    );
 }
 
 #[test]

@@ -428,6 +428,11 @@ pub enum StorageError {
     Io(String),
     NotFound,
     InjectedFault(String),
+    /// A branch merge found a branch rewritten or already merged since it was read; the
+    /// merge wrote nothing.
+    BranchChanged,
+    /// The branch was already merged into the main copy, so it cannot be written again.
+    BranchSealed,
 }
 
 impl fmt::Display for StorageError {
@@ -447,6 +452,8 @@ impl fmt::Display for StorageError {
             Self::Io(msg) => write!(f, "grain storage I/O error: {msg}"),
             Self::NotFound => f.write_str("grain record not found"),
             Self::InjectedFault(msg) => write!(f, "injected storage fault: {msg}"),
+            Self::BranchChanged => f.write_str("a branch changed while it was being merged"),
+            Self::BranchSealed => f.write_str("the branch was already merged into the main copy"),
         }
     }
 }

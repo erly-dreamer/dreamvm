@@ -4046,7 +4046,8 @@ fn impl_actor_claim_boot<'call>(
         cell.boot_claimed = true;
         (
             cell.boot_loaded.take(),
-            core::mem::take(&mut cell.boot_branches),
+            // Kept so the merge commit can check each branch is still stored as folded.
+            cell.boot_branches.clone(),
         )
     };
 
@@ -4419,7 +4420,24 @@ fn impl_actor_commit_merged_branches<'call>(
     let raw_ids = collect_binary_list(env, ids_raw).unwrap_or_default();
     let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
 
+    let merged_ids: Vec<BranchId> = raw_ids
+        .iter()
+        .filter_map(|id_b| <[u8; 16]>::try_from(id_b.as_slice()).ok())
+        .map(|arr| BranchId(u128::from_be_bytes(arr)))
+        .collect();
+    let merged: Vec<BranchRecord> = core::mem::take(
+        &mut actor
+            .cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .boot_branches,
+    )
+    .into_iter()
+    .filter(|b| merged_ids.contains(&b.branch_id))
+    .collect();
+
     let commit_res = (|| -> Result<(), GrainError> {
+        let mut snapshot = None;
         if actor.options.durability != DurabilityMode::None {
             let (kind, bytes) = pack_slab_snapshot_v1(
                 &slab,
@@ -4449,17 +4467,14 @@ fn impl_actor_commit_merged_branches<'call>(
                 &dedup,
             );
             drop(dedup);
-            actor
-                .store
-                .put_snapshot(&actor.key, actor.epoch.as_u64(), &snap, last_seq)?;
+            snapshot = Some((snap, last_seq));
         }
-        for id_b in raw_ids {
-            if let Ok(arr) = <[u8; 16]>::try_from(id_b.as_slice()) {
-                let _ = actor
-                    .store
-                    .delete_branch(&actor.key, BranchId(u128::from_be_bytes(arr)));
-            }
-        }
+        actor.store.merge_branches(
+            &actor.key,
+            actor.epoch.as_u64(),
+            snapshot.as_ref().map(|(snap, last_seq)| (snap, *last_seq)),
+            &merged,
+        )?;
         host.clear_local_branch_pub(&actor.key);
         Ok(())
     })();

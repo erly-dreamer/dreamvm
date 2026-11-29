@@ -9,7 +9,6 @@
 #![cfg(feature = "grains")]
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use dreamvm_cluster::grain_dist::{
@@ -366,7 +365,7 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
 }
 
 #[test]
-fn availability_minority_branch_writes_and_partition_heal_merge_reconciles_cleanly() {
+fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
     let n1 = member("n1@127.0.0.1", 1, 1);
     let n2 = member("n2@127.0.0.1", 1, 2);
     let n3 = member("n3@127.0.0.1", 1, 3);
@@ -424,58 +423,10 @@ fn availability_minority_branch_writes_and_partition_heal_merge_reconciles_clean
     assert_eq!(store.list_branches(&key).unwrap().len(), 1);
     assert_eq!(store.list_branches(&key).unwrap()[0].branch_id, branch_id);
 
-    // Partition heals: all 3 nodes reconnect, and n1 reconciles branches via `merge`!
-    c1.update_membership([n1.clone(), n2.clone(), n3.clone()], 2_000);
-
-    let (merged_count, new_epoch, merged_items) = c1
-        .reconcile_availability_branches(
-            &store,
-            &key,
-            1,
-            2_000,
-            |snap, _journal| {
-                let mut set = BTreeSet::new();
-                if let Some(s) = snap {
-                    for item in std::str::from_utf8(&s.bytes).unwrap().split(',') {
-                        if !item.is_empty() {
-                            set.insert(item.to_owned());
-                        }
-                    }
-                }
-                Ok(set)
-            },
-            |primary: &mut BTreeSet<String>, branch| {
-                if let Some(bsnap) = &branch.snapshot {
-                    for item in std::str::from_utf8(&bsnap.bytes).unwrap().split(',') {
-                        if !item.is_empty() {
-                            primary.insert(item.to_owned());
-                        }
-                    }
-                }
-                for entry in &branch.journal_entries {
-                    if let JournalRecord::TurnStart { payload, .. } = entry {
-                        primary.insert(std::str::from_utf8(payload).unwrap().to_owned());
-                    }
-                }
-                Ok(())
-            },
-            |primary| {
-                let joined: Vec<&str> = primary.iter().map(String::as_str).collect();
-                Ok(joined.join(",").into_bytes())
-            },
-        )
-        .unwrap();
-
-    assert_eq!(merged_count, 1);
-    assert!(new_epoch.as_u64() > loaded_maj.epoch);
-    let expected: BTreeSet<String> = ["book", "lamp", "mug", "pen"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(merged_items, expected);
-    assert!(
-        store.list_branches(&key).unwrap().is_empty(),
-        "reconciled branches must be deleted after fenced put_snapshot"
+    let majority = store.fence_bump_and_load(&key, 1).unwrap();
+    assert_eq!(
+        majority.snapshot.map(|s| s.bytes),
+        Some(b"book,pen".to_vec())
     );
 }
 

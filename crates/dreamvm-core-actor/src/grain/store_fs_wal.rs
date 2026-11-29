@@ -31,9 +31,9 @@ enum WalTag {
     ReminderPut = 4,
     ReminderAck = 5,
     BranchPut = 6,
-    BranchDelete = 7,
     SnapshotPut = 8,
     GrainPurge = 9,
+    BranchMerge = 10,
 }
 
 impl WalTag {
@@ -44,9 +44,9 @@ impl WalTag {
             4 => Ok(Self::ReminderPut),
             5 => Ok(Self::ReminderAck),
             6 => Ok(Self::BranchPut),
-            7 => Ok(Self::BranchDelete),
             8 => Ok(Self::SnapshotPut),
             9 => Ok(Self::GrainPurge),
+            10 => Ok(Self::BranchMerge),
             other => Err(StorageError::CorruptData(format!(
                 "unknown WAL record tag {other}"
             ))),
@@ -293,6 +293,12 @@ impl FsWalGrainStore {
                     file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
                         .map_err(io_err)?;
                 }
+                if !state.sealed_branches.is_empty() {
+                    let sealed: Vec<BranchId> = state.sealed_branches.iter().copied().collect();
+                    let payload = encode_wal_branch_merge(key, state.max_epoch, None, &sealed);
+                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
+                        .map_err(io_err)?;
+                }
             }
 
             if self.config.fsync_on_write {
@@ -450,6 +456,9 @@ impl GrainStorageAdapter for FsWalGrainStore {
     fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError> {
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx].0.lock().expect("fs wal shard poisoned");
+        if let Some(rec) = shard.records.get(key) {
+            rec.check_branch_put(branch)?;
+        }
         let payload = encode_wal_branch_put(key, branch);
         self.append_wal_frame(&mut shard, &payload)?;
         let rec = shard.records.entry(key.clone()).or_default();
@@ -467,21 +476,34 @@ impl GrainStorageAdapter for FsWalGrainStore {
             .unwrap_or_default())
     }
 
-    fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError> {
+    fn merge_branches(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: Option<(&SnapshotRecord, u64)>,
+        merged: &[BranchRecord],
+    ) -> Result<(), StorageError> {
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx].0.lock().expect("fs wal shard poisoned");
-        let existed = shard
-            .records
-            .get(key)
-            .is_some_and(|rec| rec.branches.contains_key(&branch_id));
-        if existed {
-            let payload = encode_wal_branch_delete(key, branch_id);
-            self.append_wal_frame(&mut shard, &payload)?;
-            if let Some(rec) = shard.records.get_mut(key) {
-                rec.branches.remove(&branch_id);
-            }
+        let rec = match snapshot {
+            Some(_) => GrainRecordState::fenced_record(&mut shard.records, key, epoch)?,
+            None => shard.records.entry(key.clone()).or_default(),
+        };
+        rec.check_branch_merge(merged)?;
+        if let Some((snap, _)) = snapshot {
+            rec.check_snapshot_write(epoch, snap)?;
         }
-        Ok(existed)
+        let ids: Vec<BranchId> = merged.iter().map(|b| b.branch_id).collect();
+        let payload = encode_wal_branch_merge(key, epoch, snapshot, &ids);
+        self.append_wal_frame(&mut shard, &payload)?;
+        let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+        let rec = shard.records.get_mut(key).expect("merged record");
+        let superseded = snapshot.map_or(0, |(snap, prune_journal_through)| {
+            replace_snapshot(rec, key_len, snap, prune_journal_through)
+        });
+        rec.apply_branch_merge(ids);
+        shard.superseded_bytes += superseded;
+        Ok(())
     }
 
     fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {
@@ -746,9 +768,26 @@ fn apply_wal_payload(
             let branch = dec.read_branch()?;
             rec.branches.insert(branch.branch_id, branch);
         }
-        WalTag::BranchDelete => {
-            let branch_id = BranchId(dec.read_u128()?);
-            rec.branches.remove(&branch_id);
+        WalTag::BranchMerge => {
+            let epoch = dec.read_u64()?;
+            if dec.read_u8()? == 1 {
+                let prune_through = dec.read_u64()?;
+                let snapshot = dec.read_snapshot()?;
+                rec.check_epoch(epoch)?;
+                if snapshot.epoch != epoch {
+                    return Err(StorageError::CorruptData(
+                        "WAL merge snapshot epoch differs from its writer fence".into(),
+                    ));
+                }
+                rec.check_snapshot(&snapshot)?;
+                superseded_bytes = replace_snapshot(rec, key_len, &snapshot, prune_through);
+            }
+            let count = dec.read_u64()?;
+            let mut ids = Vec::new();
+            for _ in 0..count {
+                ids.push(BranchId(dec.read_u128()?));
+            }
+            rec.apply_branch_merge(ids);
         }
         WalTag::GrainPurge => {
             let epoch = dec.read_u64()?;
@@ -1226,11 +1265,30 @@ fn encode_wal_branch_put(key: &GrainKey, branch: &BranchRecord) -> Vec<u8> {
     enc.0
 }
 
-fn encode_wal_branch_delete(key: &GrainKey, branch_id: BranchId) -> Vec<u8> {
+/// A branch merge: the optional merged snapshot, then the branch IDs it deletes and seals.
+/// Compaction rewrites each record's sealed IDs as a merge without a snapshot.
+fn encode_wal_branch_merge(
+    key: &GrainKey,
+    epoch: u64,
+    snapshot: Option<(&SnapshotRecord, u64)>,
+    ids: &[BranchId],
+) -> Vec<u8> {
     let mut enc = Encoder::new();
-    enc.push_u8(WalTag::BranchDelete as u8);
+    enc.push_u8(WalTag::BranchMerge as u8);
     enc.push_key(key);
-    enc.push_u128(branch_id.0);
+    enc.push_u64(epoch);
+    match snapshot {
+        Some((snap, prune_through)) => {
+            enc.push_u8(1);
+            enc.push_u64(prune_through);
+            enc.push_snapshot(snap);
+        }
+        None => enc.push_u8(0),
+    }
+    enc.push_u64(ids.len() as u64);
+    for id in ids {
+        enc.push_u128(id.0);
+    }
     enc.0
 }
 

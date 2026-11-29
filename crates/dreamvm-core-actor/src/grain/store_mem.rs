@@ -10,7 +10,7 @@ use super::storage::{
     BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord, ListKeysPage,
     LoadedGrainRecord, ReminderRecord, SnapshotRecord,
 };
-use super::types::{BranchId, GrainKey, ReminderId, StorageError};
+use super::types::{GrainKey, ReminderId, StorageError};
 
 pub const IN_MEMORY_SHARDS: usize = 64;
 
@@ -27,6 +27,7 @@ pub enum FaultOp {
     PutReminder,
     AckReminder,
     PutBranch,
+    MergeBranches,
     PurgeGrain,
 }
 
@@ -305,6 +306,7 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             .lock()
             .expect("in-memory grain shard poisoned");
         let rec = shard.records.entry(key.clone()).or_default();
+        rec.check_branch_put(branch)?;
         rec.branches.insert(branch.branch_id, branch.clone());
         Ok(())
     }
@@ -322,16 +324,32 @@ impl GrainStorageAdapter for InMemoryGrainStore {
             .unwrap_or_default())
     }
 
-    fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError> {
+    fn merge_branches(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: Option<(&SnapshotRecord, u64)>,
+        merged: &[BranchRecord],
+    ) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::MergeBranches, key)? {
+            return Ok(());
+        }
         let idx = key.shard_index(self.shards.len());
         let mut shard = self.shards[idx]
             .0
             .lock()
             .expect("in-memory grain shard poisoned");
-        let Some(rec) = shard.records.get_mut(key) else {
-            return Ok(false);
+        let rec = match snapshot {
+            Some(_) => GrainRecordState::fenced_record(&mut shard.records, key, epoch)?,
+            None => shard.records.entry(key.clone()).or_default(),
         };
-        Ok(rec.branches.remove(&branch_id).is_some())
+        rec.check_branch_merge(merged)?;
+        if let Some((snap, prune_journal_through)) = snapshot {
+            rec.check_snapshot_write(epoch, snap)?;
+            rec.apply_put_snapshot(snap, prune_journal_through);
+        }
+        rec.apply_branch_merge(merged.iter().map(|b| b.branch_id));
+        Ok(())
     }
 
     fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {

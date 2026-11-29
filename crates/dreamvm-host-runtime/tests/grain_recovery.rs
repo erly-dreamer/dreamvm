@@ -1637,3 +1637,215 @@ mod reconcile_from_own_turn {
         }
     }
 }
+
+/// Reconciliation that crashes or races with a branch writer.
+mod reconcile_commit {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        BranchId, BranchMeta, BranchRecord, GrainKey, GrainStorageAdapter, InMemoryGrainStore,
+        JournalRecord, ListKeysPage, LoadedGrainRecord, ReminderId, ReminderRecord,
+        SnapshotPayloadKind, SnapshotRecord, StorageError,
+    };
+    use dreamvm_host_runtime::grain_host::encode_grain_bytes;
+    use erly_symbols::Atom;
+
+    use super::{HitCounter, SNAPSHOT, standalone_host};
+
+    /// An in-memory store whose reconcile commit can fail once, and whose next branch
+    /// listing can race with a branch writer.
+    #[derive(Default)]
+    struct Interposed {
+        inner: InMemoryGrainStore,
+        fail_next_commit: AtomicBool,
+        /// Written just after a later listing is taken, as a late branch turn would be: after
+        /// skipping the given number of listings.
+        write_after_list: Mutex<Option<(usize, GrainKey, BranchRecord)>>,
+    }
+
+    impl GrainStorageAdapter for Interposed {
+        fn fence_bump_and_load(
+            &self,
+            key: &GrainKey,
+            min_next_epoch: u64,
+        ) -> Result<LoadedGrainRecord, StorageError> {
+            self.inner.fence_bump_and_load(key, min_next_epoch)
+        }
+
+        fn put_snapshot(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: &SnapshotRecord,
+            prune_journal_through: u64,
+        ) -> Result<(), StorageError> {
+            self.inner
+                .put_snapshot(key, epoch, snapshot, prune_journal_through)
+        }
+
+        fn append_journal(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            records: &[JournalRecord],
+        ) -> Result<(), StorageError> {
+            self.inner.append_journal(key, epoch, records)
+        }
+
+        fn put_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder: &ReminderRecord,
+        ) -> Result<(), StorageError> {
+            self.inner.put_reminder(key, epoch, reminder)
+        }
+
+        fn ack_or_advance_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder_id: ReminderId,
+            next_due_ms: Option<u64>,
+        ) -> Result<bool, StorageError> {
+            self.inner
+                .ack_or_advance_reminder(key, epoch, reminder_id, next_due_ms)
+        }
+
+        fn list_shard_reminders(
+            &self,
+            shard_idx: usize,
+            shard_count: usize,
+        ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError> {
+            self.inner.list_shard_reminders(shard_idx, shard_count)
+        }
+
+        fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError> {
+            self.inner.put_branch(key, branch)
+        }
+
+        fn list_branches(&self, key: &GrainKey) -> Result<Vec<BranchRecord>, StorageError> {
+            let listed = self.inner.list_branches(key)?;
+            let mut pending = self.write_after_list.lock().unwrap();
+            match pending.as_mut() {
+                Some((skip, _, _)) if *skip > 0 => *skip -= 1,
+                Some(_) => {
+                    let (_, k, late) = pending.take().expect("pending write");
+                    self.inner.put_branch(&k, &late)?;
+                }
+                None => {}
+            }
+            Ok(listed)
+        }
+
+        fn merge_branches(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: Option<(&SnapshotRecord, u64)>,
+            merged: &[BranchRecord],
+        ) -> Result<(), StorageError> {
+            if self.fail_next_commit.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::Io("crashed during reconcile".into()));
+            }
+            self.inner.merge_branches(key, epoch, snapshot, merged)
+        }
+
+        fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {
+            self.inner.has_state(key)
+        }
+
+        fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
+            self.inner.purge_grain(key)
+        }
+
+        fn list_keys_by_type(
+            &self,
+            grain_type: &Atom,
+            cursor: u64,
+            limit: usize,
+        ) -> Result<ListKeysPage, StorageError> {
+            self.inner.list_keys_by_type(grain_type, cursor, limit)
+        }
+    }
+
+    fn branch_holding(hits: i64) -> BranchRecord {
+        let branch_id = BranchId(11);
+        BranchRecord {
+            branch_id,
+            schema: 1,
+            snapshot: Some(SnapshotRecord {
+                epoch: 0,
+                last_turn_seq: 0,
+                schema: 1,
+                payload_kind: SnapshotPayloadKind::PortableEtf,
+                bytes: encode_grain_bytes(&hits).expect("encode"),
+                dedup_entries: Vec::new(),
+            }),
+            journal_entries: Vec::new(),
+            meta: BranchMeta {
+                branch_id,
+                created_epoch_ms: 1,
+                node_name: "cut@127.0.0.1".into(),
+                creation: 1,
+            },
+        }
+    }
+
+    /// A reconcile that fails while committing merges the branch exactly once on retry.
+    #[test]
+    fn a_retried_reconcile_merges_a_branch_once() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(Interposed::default());
+        host.register_sync_grain::<HitCounter<SNAPSHOT>>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<HitCounter<SNAPSHOT>>("api").expect("ref");
+        assert_eq!(grain.call_blocking(100, timeout), Ok(100));
+        store
+            .put_branch(grain.key(), &branch_holding(40))
+            .expect("branch");
+
+        store.fail_next_commit.store(true, Ordering::SeqCst);
+        assert!(host.reconcile_sync_branches(grain.key()).is_err());
+        assert_eq!(host.reconcile_sync_branches(grain.key()), Ok(1));
+        assert_eq!(grain.call_blocking(0, timeout), Ok(140));
+    }
+
+    /// A branch write that lands while reconcile is merging is merged, not deleted, whether
+    /// it lands before the merge step reads the branch again or just before it commits.
+    #[test]
+    fn a_branch_write_during_reconcile_is_kept() {
+        branch_write_during_reconcile_is_kept(0);
+        branch_write_during_reconcile_is_kept(1);
+    }
+
+    fn branch_write_during_reconcile_is_kept(listings_before_write: usize) {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(Interposed::default());
+        host.register_sync_grain::<HitCounter<SNAPSHOT>>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<HitCounter<SNAPSHOT>>("api").expect("ref");
+        assert_eq!(grain.call_blocking(100, timeout), Ok(100));
+        store
+            .put_branch(grain.key(), &branch_holding(40))
+            .expect("branch");
+
+        *store.write_after_list.lock().unwrap() = Some((
+            listings_before_write,
+            grain.key().clone(),
+            branch_holding(45),
+        ));
+        let merged = host.reconcile_sync_branches(grain.key());
+        assert_eq!(merged, Ok(1));
+        assert!(store.list_branches(grain.key()).unwrap().is_empty());
+        assert_eq!(
+            grain.call_blocking(0, timeout),
+            Ok(145),
+            "write after {listings_before_write} listings"
+        );
+    }
+}
