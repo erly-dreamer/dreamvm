@@ -75,6 +75,17 @@ defmodule PulseWeb.PulseLiveTest do
     assert List.last(labels) == "260 ms"
   end
 
+  test "a negative latency sample is ignored" do
+    {:ok, view, _html} = live(build_conn(), "/")
+    before = render(view)
+
+    send(view.pid, {:sample, %{service: "checkout", latency_ms: -1}})
+    refute_push_event(view, "pulse-updated", %{"service" => "checkout"})
+    after_sample = render(view)
+    refute after_sample =~ ~s(height="-)
+    assert after_sample == before
+  end
+
   defp row_ids(view) do
     view
     |> render()

@@ -123,6 +123,10 @@ impl LiveView for PulseDashboard {
             service,
             latency_ms,
         } = info;
+        // A latency below zero is a broken measurement; leave the page as is.
+        if latency_ms < 0 {
+            return Ok(ViewAction::ready(page));
+        }
         let mut fleet = page.fleet.rows().to_vec();
         let Some((_, row)) = fleet.iter_mut().find(|(_, row)| row.id == service) else {
             return Ok(ViewAction::ready(page)); // not a service on this page
