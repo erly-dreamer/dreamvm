@@ -591,7 +591,7 @@ run_detached_and_catch_landing() ->
     let mut aot_engine = AotRuntimeEngine::new();
     for ((mod_id, obj), art) in mod_ids.iter().copied().zip(&compiled).zip(artifacts) {
         aot_engine
-            .register_static_aot(&server, mod_id, obj.meta.beam_sha256, art)
+            .register_static_aot(&server, mod_id, obj.meta.aot_key, art)
             .expect("register closed-world static AOT module");
     }
 
@@ -675,7 +675,7 @@ sum_down(N, Acc) -> sum_down(N - 1, Acc + cw_leaf:scale_add(N, cw_leaf:const_mag
     }
     let mut map = std::collections::HashMap::new();
     map.insert(
-        compiled[2].meta.beam_sha256,
+        compiled[2].meta.aot_key,
         take_entry_static_art as fn() -> StaticNativeArtifact,
     );
     let shared_jit = SharedJitEngine::new(false)

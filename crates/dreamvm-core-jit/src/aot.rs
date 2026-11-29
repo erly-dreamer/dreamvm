@@ -71,8 +71,8 @@ impl Default for AotCompileOptions {
 pub struct AotModuleMeta {
     /// Erlang module name resolved from `FrozenAtomBase`.
     pub module_name: String,
-    /// Exact SHA-256 digest of the `.beam` file lowered into this object.
-    pub beam_sha256: [u8; 32],
+    /// [`CodeModule::aot_key`] of the module lowered into this object.
+    pub aot_key: [u8; 32],
     /// Exported entry symbol (`JitModuleEntryFn`) using the target convention chosen by
     /// [`target_call_conv`] (`CallConv::AppleAarch64` on Darwin AArch64, `CallConv::SystemV`
     /// elsewhere).
@@ -323,7 +323,10 @@ impl ClosedWorldAotContext {
             if mod_counts.get(&code_mod.name_atom).copied().unwrap_or(0) != 1 {
                 continue;
             }
-            if !is_aot_admitted(code_mod) {
+            // A direct call would bypass the binding check of `CodeModule::aot_key`,
+            // which keeps native code with another executable's NIF stub rewrites
+            // from running.
+            if !is_aot_admitted(code_mod) || !code_mod.nif_stub_entries.is_empty() {
                 continue;
             }
             let Ok(module_name) = validate_frozen_atoms_coverage(code_mod, frozen_atoms) else {
@@ -642,7 +645,7 @@ pub fn compile_module_aot_object_with_options(
         object_bytes,
         meta: AotModuleMeta {
             module_name,
-            beam_sha256: code_mod.raw_sha256,
+            aot_key: code_mod.aot_key(),
             entry_symbol,
             func_fast_symbols,
         },

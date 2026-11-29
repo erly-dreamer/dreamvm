@@ -359,7 +359,7 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
 
         let rt_target_v1 = load_beam_module(&target_v1_beam, &runtime_atoms).unwrap();
         // Verify SHA-256 mismatch, zero-digest, and fast-slot count mismatch are rejected fail-closed.
-        let mut wrong_sha = aot_target.meta.beam_sha256;
+        let mut wrong_sha = aot_target.meta.aot_key;
         wrong_sha[0] ^= 0xFF;
         let probe_dummy = entry_only_artifact_from_addr(static_target.entry_rx_addr());
         assert!(matches!(
@@ -373,7 +373,7 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
         ));
         let probe_bad_slots = entry_only_artifact_from_addr(static_target.entry_rx_addr());
         assert!(matches!(
-            bind_static_aot_module(&rt_target_v1, aot_target.meta.beam_sha256, probe_bad_slots),
+            bind_static_aot_module(&rt_target_v1, aot_target.meta.aot_key, probe_bad_slots),
             Err(JitCompileError::AotFastSlotsMismatch { .. })
         ));
 
@@ -394,14 +394,14 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
         jit.register_static_aot(
             &server,
             target_v1_mod_id,
-            aot_target.meta.beam_sha256,
+            aot_target.meta.aot_key,
             static_target,
         )
         .expect("bind aot_target v1 static .text");
         jit.register_static_aot(
             &server,
             caller_mod_id,
-            aot_caller.meta.beam_sha256,
+            aot_caller.meta.aot_key,
             static_caller,
         )
         .expect("bind aot_caller static .text");
@@ -736,28 +736,28 @@ fast_bridge(N) ->
         jit.register_static_aot(
             &server,
             server.active_id_of(m1_a).unwrap(),
-            aot_m1.meta.beam_sha256,
+            aot_m1.meta.aot_key,
             st_m1,
         )
         .unwrap();
         jit.register_static_aot(
             &server,
             server.active_id_of(m2_a).unwrap(),
-            aot_m2.meta.beam_sha256,
+            aot_m2.meta.aot_key,
             st_m2,
         )
         .unwrap();
         jit.register_static_aot(
             &server,
             server.active_id_of(m2_null_a).unwrap(),
-            aot_m2_null.meta.beam_sha256,
+            aot_m2_null.meta.aot_key,
             st_m2_null,
         )
         .unwrap();
         jit.register_static_aot(
             &server,
             server.active_id_of(m3_a).unwrap(),
-            aot_m3.meta.beam_sha256,
+            aot_m3.meta.aot_key,
             st_m3,
         )
         .unwrap();

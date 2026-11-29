@@ -89,8 +89,8 @@ pub(crate) fn activate_implicit_mix_iex_if_registered() {
 pub struct StaticAotModuleSpec {
     /// Module name (`"Elixir.MyApp"`, `"lists"`, etc.).
     pub module_name: &'static str,
-    /// Expected SHA-256 of the raw `.beam` container bytes.
-    pub beam_sha256: [u8; 32],
+    /// The module's `CodeModule::aot_key` when the object was compiled.
+    pub aot_key: [u8; 32],
     /// Safe constructor binding the linked `.text` symbols into a [`dreamvm_core_jit::StaticNativeArtifact`].
     pub make_artifact: fn() -> dreamvm_core_jit::StaticNativeArtifact,
 }
@@ -118,7 +118,7 @@ fn static_aot_artifact_map() -> HashMap<[u8; 32], fn() -> dreamvm_core_jit::Stat
         .copied()
         .unwrap_or(&[])
         .iter()
-        .map(|s| (s.beam_sha256, s.make_artifact))
+        .map(|s| (s.aot_key, s.make_artifact))
         .collect()
 }
 
@@ -127,17 +127,15 @@ fn bind_preloaded_aot_modules(cs: &CodeServer) {
     let Some(&specs) = STATIC_AOT_MODULES.get() else {
         return;
     };
-    let by_hash: HashMap<[u8; 32], fn() -> dreamvm_core_jit::StaticNativeArtifact> = specs
-        .iter()
-        .map(|s| (s.beam_sha256, s.make_artifact))
-        .collect();
+    let by_hash: HashMap<[u8; 32], fn() -> dreamvm_core_jit::StaticNativeArtifact> =
+        specs.iter().map(|s| (s.aot_key, s.make_artifact)).collect();
     for mod_atom in cs.loaded_module_atoms() {
         if let Some(mod_id) = cs.active_id_of(mod_atom)
             && let Some(module) = cs.get_by_id(mod_id)
             && module.jit_keepalive_ref().is_none()
-            && let Some(&make_fn) = by_hash.get(&module.raw_sha256)
+            && let Some(&make_fn) = by_hash.get(&module.aot_key())
         {
-            let _ = dreamvm_core_jit::bind_static_aot_module(module, module.raw_sha256, make_fn());
+            let _ = dreamvm_core_jit::bind_static_aot_module(module, module.aot_key(), make_fn());
         }
     }
 }

@@ -108,7 +108,7 @@ pub enum JitCompileError {
         atom_id: u32,
         frozen_len: usize,
     },
-    /// Pre-linked `.text` AOT artifact's `beam_sha256` did not match `CodeModule::raw_sha256`
+    /// Pre-linked `.text` AOT artifact's `aot_key` did not match [`CodeModule::aot_key`]
     /// (or was the uninitialized all-zero digest).
     AotSha256Mismatch,
     /// Pre-linked `.text` AOT artifact's `fast_rx_addrs` length did not match `CodeModule::func_fast_rx_ptrs`.
@@ -333,11 +333,11 @@ impl CompiledModule {
 }
 
 /// Binds a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] to `module` after verifying
-/// `module.raw_sha256 == expected_beam_sha256`, publishing its entry and fast pointers so native
+/// `module.aot_key() == expected_aot_key`, publishing its entry and fast pointers so native
 /// execution enters `.text` immediately with `0` runtime compilation and `0` `mmap` syscalls.
 pub fn bind_static_aot_module(
     module: &CodeModule,
-    expected_beam_sha256: [u8; 32],
+    expected_aot_key: [u8; 32],
     artifact: StaticNativeArtifact,
 ) -> Result<Arc<CompiledModule>, JitCompileError> {
     if module.coverage.is_some() {
@@ -345,7 +345,7 @@ pub fn bind_static_aot_module(
             insns: module.insns.len(),
         });
     }
-    if expected_beam_sha256 == [0u8; 32] || module.raw_sha256 != expected_beam_sha256 {
+    if expected_aot_key == [0u8; 32] || module.aot_key() != expected_aot_key {
         return Err(JitCompileError::AotSha256Mismatch);
     }
     if artifact.fast_rx_addrs().len() != module.fast_jit_slots_len() {
@@ -406,7 +406,7 @@ impl AotRuntimeEngine {
         &mut self,
         code_server: &CodeServer,
         mod_id: u32,
-        expected_beam_sha256: [u8; 32],
+        expected_aot_key: [u8; 32],
         artifact: StaticNativeArtifact,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let active_surface = code_server.sandbox_surface();
@@ -419,7 +419,7 @@ impl AotRuntimeEngine {
         let module = code_server
             .get_by_id(mod_id)
             .ok_or_else(|| JitCompileError::CodegenError(format!("unknown mod_id {mod_id}")))?;
-        let compiled = bind_static_aot_module(module, expected_beam_sha256, artifact)?;
+        let compiled = bind_static_aot_module(module, expected_aot_key, artifact)?;
         self.bound_by_id.insert(mod_id, Arc::clone(&compiled));
         Ok(compiled)
     }
@@ -461,10 +461,9 @@ impl AotRuntimeEngine {
                         return TurnOutcome::fault(FAULT_BAD_PC);
                     };
                     if active_mod.jit_keepalive_ref().is_none()
-                        && let Some(&make_fn) = by_hash.get(&active_mod.raw_sha256)
+                        && let Some(&make_fn) = by_hash.get(&active_mod.aot_key())
                     {
-                        let _ =
-                            bind_static_aot_module(active_mod, active_mod.raw_sha256, make_fn());
+                        let _ = bind_static_aot_module(active_mod, active_mod.aot_key(), make_fn());
                     }
                     let compiled_opt = if actor.parked_bif_mfa().is_none()
                         && (actor.hot.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) == 0
@@ -614,13 +613,10 @@ impl AotRuntimeEngine {
                                 break p;
                             };
                             if next_mod.jit_keepalive_ref().is_none()
-                                && let Some(&make_fn) = by_hash.get(&next_mod.raw_sha256)
+                                && let Some(&make_fn) = by_hash.get(&next_mod.aot_key())
                             {
-                                let _ = bind_static_aot_module(
-                                    next_mod,
-                                    next_mod.raw_sha256,
-                                    make_fn(),
-                                );
+                                let _ =
+                                    bind_static_aot_module(next_mod, next_mod.aot_key(), make_fn());
                             }
                             let Some(next_c) = next_mod
                                 .jit_keepalive_for_pc(actor.hot.pc)

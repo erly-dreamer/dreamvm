@@ -17036,12 +17036,12 @@ impl JitEngine {
     }
 
     /// Registers a pre-linked Tier-1 `.text` AOT [`StaticNativeArtifact`] for `mod_id` after
-    /// verifying `module.raw_sha256 == expected_beam_sha256` (`0` runtime JIT compilations).
+    /// verifying `module.aot_key() == expected_aot_key` (`0` runtime JIT compilations).
     pub fn register_static_aot(
         &mut self,
         code_server: &CodeServer,
         mod_id: u32,
-        expected_beam_sha256: [u8; 32],
+        expected_aot_key: [u8; 32],
         artifact: StaticNativeArtifact,
     ) -> Result<Arc<CompiledModule>, JitCompileError> {
         let eff_surface = dreamvm_core_code::SandboxSurface::from_u8(
@@ -17062,7 +17062,7 @@ impl JitEngine {
                 insns: module.insns.len(),
             });
         }
-        let compiled = bind_static_aot_module(module, expected_beam_sha256, artifact)?;
+        let compiled = bind_static_aot_module(module, expected_aot_key, artifact)?;
         self.compiled_by_id.insert(mod_id, Arc::clone(&compiled));
         Ok(compiled)
     }
@@ -18415,14 +18415,14 @@ impl SharedJitEngine {
             (target_surface as u8).min(self.compiler.sandbox_surface() as u8),
         )
         .unwrap_or(dreamvm_core_code::SandboxSurface::PureScript);
-        let Some(&make_fn) = self.static_aot.get(&module.raw_sha256) else {
+        let Some(&make_fn) = self.static_aot.get(&module.aot_key()) else {
             return false;
         };
         let artifact = make_fn();
         if (artifact.sandbox_surface() as u8) > (eff_surface as u8) {
             return false;
         }
-        crate::runtime::bind_static_aot_module(module, module.raw_sha256, artifact).is_ok()
+        crate::runtime::bind_static_aot_module(module, module.aot_key(), artifact).is_ok()
     }
 
     /// Number of OS background `dream-jit` worker threads currently alive (`0` until a tier-up

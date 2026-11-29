@@ -353,13 +353,13 @@ never_called() ->
         );
         let sha_lit = obj
             .meta
-            .beam_sha256
+            .aot_key
             .iter()
             .map(|b| format!("0x{b:02x}"))
             .collect::<Vec<_>>()
             .join(", ");
         let expected_spec = format!(
-            "    StaticAotModuleSpec {{\n        module_name: {:?},\n        beam_sha256: [{sha_lit}],\n        make_artifact: make_aot_artifact_{idx},\n    }},",
+            "    StaticAotModuleSpec {{\n        module_name: {:?},\n        aot_key: [{sha_lit}],\n        make_artifact: make_aot_artifact_{idx},\n    }},",
             obj.meta.module_name
         );
         assert!(

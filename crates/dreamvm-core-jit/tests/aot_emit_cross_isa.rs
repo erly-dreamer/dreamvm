@@ -17,7 +17,7 @@ use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_jit::aot_object_format::{
     Architecture, BinaryFormat, File, Object, ObjectSection, ObjectSymbol, SectionKind, SymbolScope,
 };
-use dreamvm_core_jit::{AotTargetTriple, compile_module_aot_object};
+use dreamvm_core_jit::{AotTargetTriple, ClosedWorldAotContext, compile_module_aot_object};
 use dreamvm_core_word::{AtomTable, FrozenAtomBase};
 
 fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
@@ -112,7 +112,7 @@ map_sum(#{alpha := X, beta := Y, gamma := Z} = M) ->
             "{triple_str}: object bytes must be non-empty"
         );
         assert_eq!(compiled.meta.module_name, "cross_isa_aot_mod");
-        assert_eq!(compiled.meta.beam_sha256, code_mod.raw_sha256);
+        assert_eq!(compiled.meta.aot_key, code_mod.aot_key());
         assert!(
             compiled.inline_fast_ops > 0,
             "{triple_str}: expected inline fast ops > 0"
@@ -202,5 +202,52 @@ map_sum(#{alpha := X, beta := Y, gamma := Z} = M) ->
     assert!(
         host_obj.sections().any(|s| s.kind() == SectionKind::Text),
         "host .o must contain a Text section"
+    );
+}
+
+/// The loader rewrites `lists:reverse/2`'s stub to reach the native function this
+/// test links. An executable that does not link it keeps the stub's Erlang body,
+/// so the object compiled here must not bind there, and no other object may call
+/// into it directly.
+#[test]
+fn an_aot_object_binds_only_where_the_loader_made_the_same_nif_stub_rewrites() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let beam_bytes = compile_erl_to_beam(
+        tmp.path(),
+        "lists",
+        "-module(lists).\n-export([reverse/2, run/0]).\n\
+         reverse(_List, _Tail) -> erlang:nif_error(undef).\n\
+         run() -> reverse([1], []).\n",
+    );
+    let frozen = std::sync::Arc::new(
+        FrozenAtomBase::from_beam_iff_slices([beam_bytes.as_slice()])
+            .expect("FrozenAtomBase from .beam slice"),
+    );
+    let atoms = AtomTable::with_frozen_base(std::sync::Arc::clone(&frozen));
+    let mut server = CodeServer::new();
+    let loaded = load_beam_module(&beam_bytes, &atoms).expect("load .beam");
+    assert_eq!(
+        loaded.nif_stub_entries.len(),
+        1,
+        "reverse/2 reaches its BIF"
+    );
+    let mut lacking = load_beam_module(&beam_bytes, &atoms).expect("load .beam");
+    lacking.unpatch_unlinked_nif_stubs(|_, _| false);
+
+    let mod_atom = loaded.name_atom;
+    let _ = server.register_module(loaded);
+    let _ = server.global_literals();
+    let code_mod = server
+        .get_by_id(server.active_id_of(mod_atom).expect("active mod_id"))
+        .expect("registered CodeModule");
+    let compiled = compile_module_aot_object(code_mod, &frozen, None).expect("AOT emit");
+    assert_eq!(compiled.meta.aot_key, code_mod.aot_key());
+    assert_ne!(compiled.meta.aot_key, code_mod.raw_sha256);
+    assert_eq!(lacking.aot_key(), lacking.raw_sha256);
+    assert_ne!(lacking.aot_key(), compiled.meta.aot_key);
+
+    assert_eq!(
+        ClosedWorldAotContext::from_modules(&[code_mod], &frozen).callee_count(),
+        0
     );
 }

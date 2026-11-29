@@ -2670,6 +2670,32 @@ pub struct NifStubEntry {
 }
 
 impl CodeModule {
+    /// The identity a static AOT object compiled from this module carries:
+    /// [`Self::raw_sha256`], folded with the pcs of its [`NifStubEntry`]
+    /// rewrites when it has any.
+    ///
+    /// The rewrites follow the native functions the loading executable links,
+    /// so an object compiled by one executable binds in another only when both
+    /// rewrote the same stub entries; otherwise the module runs from its
+    /// instructions.
+    #[must_use]
+    pub fn aot_key(&self) -> [u8; 32] {
+        let mut key = self.raw_sha256;
+        if !self.nif_stub_entries.is_empty() {
+            // FNV-1a over the rewritten pcs separates rewrite sets of one module.
+            let mut fold = 0xcbf2_9ce4_8422_2325_u64;
+            for entry in self.nif_stub_entries.iter() {
+                for byte in entry.pc.to_le_bytes() {
+                    fold = (fold ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            for (slot, byte) in key[24..].iter_mut().zip(fold.to_le_bytes()) {
+                *slot ^= byte;
+            }
+        }
+        key
+    }
+
     /// Restores the Erlang entry of every rewritten NIF stub whose native
     /// function `is_linked(fun_atom, arity)` reports missing, so calls run the
     /// stub's own body (normally `erlang:nif_error/1`).

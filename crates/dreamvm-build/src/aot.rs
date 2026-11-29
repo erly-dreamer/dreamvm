@@ -446,7 +446,7 @@ pub fn emit_aot_modules_rs_with_frozen_atoms(
     for (idx, obj) in objects.iter().enumerate() {
         let mut sha_lit = String::with_capacity(140);
         sha_lit.push('[');
-        for (bi, &b) in obj.meta.beam_sha256.iter().enumerate() {
+        for (bi, &b) in obj.meta.aot_key.iter().enumerate() {
             if bi > 0 {
                 sha_lit.push_str(", ");
             }
@@ -455,7 +455,7 @@ pub fn emit_aot_modules_rs_with_frozen_atoms(
         sha_lit.push(']');
         let _ = writeln!(
             out,
-            "    StaticAotModuleSpec {{\n        module_name: {:?},\n        beam_sha256: {sha_lit},\n        make_artifact: make_aot_artifact_{idx},\n    }},",
+            "    StaticAotModuleSpec {{\n        module_name: {:?},\n        aot_key: {sha_lit},\n        make_artifact: make_aot_artifact_{idx},\n    }},",
             obj.meta.module_name,
         );
     }
