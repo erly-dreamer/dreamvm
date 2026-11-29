@@ -62,6 +62,8 @@ fn vm_config_with_elixir_loads_the_public_dreamvm_elixir_modules() {
         ("Elixir.DreamVM", "build_info", 0),
         ("Elixir.DreamVM.Sim", "module_info", 0),
         ("Elixir.DreamVM.Debug", "module_info", 0),
+        ("Elixir.DreamVM.Grain", "module_info", 0),
+        ("dreamvm_grain", "module_info", 0),
     ] {
         let exported: bool = vm
             .node()

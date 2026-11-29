@@ -44,11 +44,13 @@ pub const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] =
     include_bytes!("../fixtures/Elixir.DreamVM.Grain.beam");
 
 /// The public Elixir names `DreamVM`, `DreamVM.Native`, `DreamVM.Sim`, and
-/// `DreamVM.Debug` (`sources/dreamvm_elixir.ex`) as `(module, beam)` pairs,
-/// loaded with the Erlang modules they call so Elixir code finds them whichever
-/// Elixir runs.
+/// `DreamVM.Debug` (`sources/dreamvm_elixir.ex`), and `DreamVM.Grain` with
+/// the `dreamvm_grain` module it calls, as `(module, beam)` pairs, so Elixir
+/// code finds them whichever Elixir runs.
 #[cfg(feature = "beam-core")]
 pub const ELIXIR_SUPPORT_MODULES: &[(&str, &[u8])] = &[
+    ("dreamvm_grain", DREAMVM_GRAIN_MODULE_BEAM),
+    ("Elixir.DreamVM.Grain", ELIXIR_DREAMVM_GRAIN_BEAM),
     (
         "Elixir.DreamVM",
         include_bytes!("../fixtures/Elixir.DreamVM.beam"),
@@ -84,12 +86,12 @@ pub(crate) const SUPPORT_MODULES: &[&[u8]] = &[
     DREAMVM_NATIVE_MODULE_BEAM,
     DREAMVM_DEBUG_MODULE_BEAM,
     DREAMVM_SIM_MODULE_BEAM,
-    DREAMVM_GRAIN_MODULE_BEAM,
-    ELIXIR_DREAMVM_GRAIN_BEAM,
     ELIXIR_SUPPORT_MODULES[0].1,
     ELIXIR_SUPPORT_MODULES[1].1,
     ELIXIR_SUPPORT_MODULES[2].1,
     ELIXIR_SUPPORT_MODULES[3].1,
+    ELIXIR_SUPPORT_MODULES[4].1,
+    ELIXIR_SUPPORT_MODULES[5].1,
     DREAMVM_HOST_INIT_BEAM,
     DREAMVM_BOOT_DRIVER_BEAM,
     dreamvm_core_exec::DREAMVM_USER_IO_BEAM,
