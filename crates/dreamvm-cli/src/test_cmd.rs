@@ -312,13 +312,7 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
         }
     }
     if run_rust && let Some(manifest) = rust_manifest {
-        let code = run_cargo_test(
-            &project.dir,
-            &manifest,
-            &envs,
-            &args.filters,
-            &args.runner_args,
-        )?;
+        let code = run_cargo_test(&manifest, &envs, &args.filters, &args.runner_args)?;
         return Ok(exit_code(code));
     }
     Ok(ExitCode::SUCCESS)
@@ -427,17 +421,21 @@ fn cargo_test_args(filters: &[String], runner_args: &[String]) -> Vec<String> {
     args
 }
 
+/// Runs `cargo test` from the manifest's directory, so Cargo reads the
+/// `.cargo/config.toml` files that a plain `cargo test` there would.
 fn run_cargo_test(
-    dir: &Path,
     manifest: &Path,
     envs: &[(String, OsString)],
     filters: &[String],
     runner_args: &[String],
 ) -> Result<i32, String> {
+    let manifest = std::path::absolute(manifest)
+        .map_err(|error| format!("cannot resolve {}: {error}", manifest.display()))?;
+    let dir = manifest.parent().unwrap_or(Path::new("/"));
     let mut cargo = Command::new("cargo");
     cargo
         .args(["test", "--manifest-path"])
-        .arg(manifest)
+        .arg(&manifest)
         .args(cargo_test_args(filters, runner_args))
         .current_dir(dir)
         .envs(envs.iter().map(|(k, v)| (k, v)));
@@ -471,7 +469,6 @@ fn run_without_project(args: &TestArgs) -> Result<ExitCode, TestError> {
     if cwd.join("Cargo.toml").is_file() {
         let manifest = cwd.join("Cargo.toml");
         return Ok(exit_code(run_cargo_test(
-            &cwd,
             &manifest,
             &[],
             &args.filters,

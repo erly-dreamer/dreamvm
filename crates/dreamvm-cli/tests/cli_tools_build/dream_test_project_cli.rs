@@ -43,6 +43,41 @@ fn a_failing_rust_test_exits_1() {
 }
 
 #[test]
+fn cargo_test_reads_the_cargo_configuration_beside_the_rust_manifest() {
+    let dir = repository();
+    std::fs::write(
+        dir.path().join("dreamvm.toml"),
+        "[project]\nname = \"pricing\"\nruntime = \"none\"\n[rust]\nmanifest = \"native/pricing/Cargo.toml\"\n",
+    )
+    .unwrap();
+    let crate_dir = dir.path().join("native/pricing");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::create_dir_all(crate_dir.join(".cargo")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"pricing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join(".cargo/config.toml"),
+        "[env]\nPRICING_CONFIG = \"native\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("src/lib.rs"),
+        "#[test]\nfn reads_its_cargo_config() { assert_eq!(env!(\"PRICING_CONFIG\"), \"native\"); }\n",
+    )
+    .unwrap();
+    dreamvm()
+        .arg("test")
+        .current_dir(dir.path())
+        .env_remove("DREAMVM_CONFIG")
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .assert()
+        .success();
+}
+
+#[test]
 fn a_failed_beam_preparation_exits_1() {
     let dir = repository();
     std::fs::write(
