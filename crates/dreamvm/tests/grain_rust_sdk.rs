@@ -2527,18 +2527,20 @@ mod cluster_sdk_tests {
             .cluster_coordinator()
             .unwrap()
             .current_ring();
-        let id = (0..500)
-            .map(|i| format!("endpoint-{i}"))
-            .find(|id| {
-                let key = on_cut.node().grain::<SnapshotHitCounter>(id).key().clone();
-                ring.owner_for(&key).unwrap().node == owner
-            })
-            .expect("an id owned by the owner node");
+        let mut owned = (0..500).map(|i| format!("endpoint-{i}")).filter(|id| {
+            let key = on_cut.node().grain::<SnapshotHitCounter>(id).key().clone();
+            ring.owner_for(&key).unwrap().node == owner
+        });
+        let id = owned.next().expect("an id owned by the owner node");
+        let quiet_id = owned.next().expect("a second id owned by the owner node");
         let from_cut = on_cut.node().grain::<SnapshotHitCounter>(&id);
         let from_owner = on_owner.node().grain::<SnapshotHitCounter>(&id);
+        let quiet_from_cut = on_cut.node().grain::<SnapshotHitCounter>(&quiet_id);
+        let quiet_from_owner = on_owner.node().grain::<SnapshotHitCounter>(&quiet_id);
 
         // The owner's copy stays active and never snapshots these hits.
         assert_eq!(from_cut.call(100).await, Ok(100));
+        assert_eq!(quiet_from_owner.call(100).await, Ok(100));
 
         cluster
             .partition(std::slice::from_ref(&cut), &[owner.clone(), third.clone()])
@@ -2550,6 +2552,7 @@ mod cluster_sdk_tests {
             "branch on the cut-off node"
         );
         assert_eq!(from_owner.call(1).await, Ok(101), "main copy on the owner");
+        assert_eq!(quiet_from_cut.call(40).await, Ok(40), "second branch");
 
         cluster.heal();
         wait_for_lease(on_cut, true).await;
@@ -2587,6 +2590,34 @@ mod cluster_sdk_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(from_cut.call(0).await, Ok(146));
+
+        // The cut-off node sees no turn for the quiet key while the owner reconciles it,
+        // then the network splits again: the cut-off node starts a fresh branch.
+        let quiet_key = quiet_from_owner.key().clone();
+        assert_eq!(
+            on_owner
+                .node()
+                .grain_host()
+                .reconcile_branches(&quiet_key)
+                .await,
+            Ok(1)
+        );
+        cluster
+            .partition(std::slice::from_ref(&cut), &[owner.clone(), third.clone()])
+            .expect("second partition");
+        wait_for_lease(on_cut, false).await;
+        assert_eq!(quiet_from_cut.call(7).await, Ok(7), "fresh second branch");
+        cluster.heal();
+        wait_for_lease(on_cut, true).await;
+        assert_eq!(
+            on_owner
+                .node()
+                .grain_host()
+                .reconcile_branches(&quiet_key)
+                .await,
+            Ok(1)
+        );
+        assert_eq!(quiet_from_owner.call(0).await, Ok(147));
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);

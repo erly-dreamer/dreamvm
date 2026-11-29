@@ -1407,19 +1407,21 @@ impl GrainHost {
             return Ok(Arc::clone(&actors[rr]));
         }
 
-        // A branch activation whose node is back in the majority retires: its turns are
-        // already in the stored branch, which the main copy merges when it activates.
-        let healed_branch = self
+        // A branch activation retires once its node is back in the majority or a later
+        // partition started a new branch: its turns are already in the stored branch, which
+        // the main copy merges when it activates.
+        let outdated_branch = self
             .beam
             .residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
-            .filter(|a| a.branch.is_some())
+            .filter(|a| {
+                a.branch
+                    .is_some_and(|id| self.branch_outdated(key, beam_type.options, id))
+            })
             .cloned();
-        if let Some(branch) = healed_branch
-            && self.minority_branch_healed(key, beam_type.options)
-        {
+        if let Some(branch) = outdated_branch {
             self.retire_healed_beam_branch(&branch);
         }
 

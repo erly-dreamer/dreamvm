@@ -385,7 +385,7 @@ impl ClusterGrainCoordinator {
             .count() as u32;
         next_ring.invalidate_departed_in_directory(&departed, &self.directory);
         if live_voters > configured_count / 2 {
-            self.quorum.renew(live_voters, now_ms);
+            self.renew_majority(live_voters, now_ms);
         } else {
             self.quorum.set_voters(configured_count, live_voters);
         }
@@ -458,7 +458,7 @@ impl ClusterGrainCoordinator {
             }
         }
         if distinct.len() > self.configured_voters.len() / 2 {
-            self.quorum.renew(distinct.len() as u32, now_ms);
+            self.renew_majority(distinct.len() as u32, now_ms);
             *round = Some((sent_at, None));
             true
         } else {
@@ -534,6 +534,19 @@ impl ClusterGrainCoordinator {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Renews the majority lease. Regaining it after it lapsed ends this node's partition,
+    /// so its branches are done: the next partition starts new ones, even for keys that saw
+    /// no turn in between.
+    fn renew_majority(&self, live_voters: u32, now_ms: u64) {
+        if !self.quorum.is_lease_valid(self.lease_ttl(), now_ms) {
+            self.active_branches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
+        self.quorum.renew(live_voters, now_ms);
     }
 
     /// Stop using `branch_id` as `key`'s branch on this node, after it was merged or its

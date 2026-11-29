@@ -6573,8 +6573,38 @@ impl GrainHost {
         let stored = store.put_branch(key, record);
         if stored == Err(StorageError::BranchSealed) {
             self.clear_local_branch(key, record.branch_id);
+            self.retire_branch_resident(key, record.branch_id);
         }
         Ok(stored?)
+    }
+
+    /// Takes the activation serving branch `branch_id` of `key` out of the resident maps, so
+    /// the next turn for `key` starts a fresh activation. The removed activations drop after
+    /// the maps are unlocked.
+    fn retire_branch_resident(&self, key: &GrainKey, branch_id: BranchId) {
+        let _sync = {
+            let mut residents = self
+                .sync_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            residents
+                .get(key)
+                .is_some_and(|(_, d)| d.branch() == Some(branch_id))
+                .then(|| residents.remove(key))
+                .flatten()
+        };
+        #[cfg(feature = "tokio")]
+        let _async = {
+            let mut residents = self
+                .async_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            residents
+                .get(key)
+                .is_some_and(|h| h.branch == Some(branch_id))
+                .then(|| residents.remove(key))
+                .flatten()
+        };
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -6803,12 +6833,17 @@ impl GrainHost {
         self.record_stale_epoch_kill(key, epoch);
     }
 
-    /// Whether a minority-branch activation of `key` should retire because this node is back
-    /// in the majority. Its turns are already stored in the branch record, which
-    /// reconciliation merges into the main copy.
-    pub(crate) fn minority_branch_healed(&self, key: &GrainKey, options: GrainOptions) -> bool {
+    /// Whether the activation of `key` for branch `branch_id` should retire: this node is
+    /// back in the majority, or a later partition started a new branch. Its turns are
+    /// already stored in its branch record, which reconciliation merges into the main copy.
+    pub(crate) fn branch_outdated(
+        &self,
+        key: &GrainKey,
+        options: GrainOptions,
+        branch_id: BranchId,
+    ) -> bool {
         self.check_local_turn_mode(key, options.partition, options.schema, current_epoch_ms())
-            .is_ok_and(|mode| mode == LocalTurnMode::Primary)
+            .is_ok_and(|mode| mode != LocalTurnMode::MinorityBranch(branch_id))
     }
 
     /// The local BEAM resident of `key`, retiring a minority-branch activation whose node is
@@ -6826,7 +6861,10 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
             .cloned()?;
-        if actor.branch.is_some() && self.minority_branch_healed(key, options) {
+        if actor
+            .branch
+            .is_some_and(|id| self.branch_outdated(key, options, id))
+        {
             self.retire_healed_beam_branch(&actor);
             return None;
         }
@@ -6847,7 +6885,7 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner);
         let handle = residents.get(key)?;
         if let Some(branch_id) = handle.branch
-            && self.minority_branch_healed(key, options)
+            && self.branch_outdated(key, options, branch_id)
         {
             // The branch activation finishes the turns it accepted, then stops once its
             // last sender is gone; new work goes to the main copy.
@@ -6954,7 +6992,7 @@ impl GrainHost {
         if let Some((_, existing)) = residents.get(key) {
             let Some(branch_id) = existing
                 .branch()
-                .filter(|_| self.minority_branch_healed(key, options))
+                .filter(|&id| self.branch_outdated(key, options, id))
             else {
                 return Ok(Arc::clone(existing));
             };
@@ -7116,7 +7154,7 @@ impl GrainHost {
         {
             let Some(branch_id) = existing
                 .branch
-                .filter(|_| self.minority_branch_healed(key, options))
+                .filter(|&id| self.branch_outdated(key, options, id))
             else {
                 return Ok(existing.clone());
             };
