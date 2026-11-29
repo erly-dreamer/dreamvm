@@ -1,0 +1,14 @@
+# An Elixir Mix project with two Rust crates under native/. `dreamvm run`
+# builds both crates, loads them into the VM, compiles the Mix project, and
+# calls the walkthrough entry point.
+[project]
+name = "webhook_hmac"
+runtime = "elixir"
+beam = { kind = "mix" }
+entry = "Elixir.WebhookHmac.Walkthrough:run/0"
+
+[rust]
+manifest = "native/Cargo.toml"
+# `#[bif(module = "webhook_fast_bif", ...)]` functions get a small `.beam`
+# module of that name, so Elixir's compiler and `code:which/1` can find them.
+companion_modules = ["webhook_fast_bif"]

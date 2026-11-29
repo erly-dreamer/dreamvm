@@ -1,0 +1,12 @@
+[package]
+name = "webhook_bifs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+dreamvm = "=0.1.0-dev"
+hex = "0.4"
+hmac = "0.12"
+sha2 = "0.10"

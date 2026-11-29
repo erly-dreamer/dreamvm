@@ -1,0 +1,14 @@
+[package]
+name = "legacy_rustler"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# On stock Erlang/OTP the `cdylib` is the shared library `load_nif` opens.
+# DREAM links the `rlib` into the VM instead.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustler = "=0.37.4"
