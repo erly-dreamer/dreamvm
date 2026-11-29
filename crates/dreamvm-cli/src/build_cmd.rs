@@ -2002,6 +2002,7 @@ pub fn run(args: BuildArgs) -> ExitCode {
         package_cache: args.package_cache.as_deref(),
         output: args.output.as_deref(),
         target: args.target.as_deref(),
+        profile: args.profile.as_deref(),
         locked: args.locked,
         snapshot: args.snapshot,
         verify_specs: args.verify_specs,
@@ -2020,6 +2021,7 @@ struct BuildOptions<'a> {
     package_cache: Option<&'a Path>,
     output: Option<&'a Path>,
     target: Option<&'a str>,
+    profile: Option<&'a str>,
     locked: bool,
     snapshot: bool,
     verify_specs: bool,
@@ -2050,9 +2052,17 @@ fn generate_and_build(
 
     let output = resolve_output_path(options.output, manifest, &manifest_dir, &target);
     if options.eject.is_none()
-        && let Some(binary) = rust_outer_binary(manifest, &manifest_dir)
+        && let Some((project, binary)) = rust_outer_binary(manifest_path, options)?
     {
-        let built = build_rust_outer_binary(&binary, &target, options.locked, &manifest.rust)?;
+        // `run` and `dev` start this binary too; its BEAM subprojects are
+        // compiled first so its build script and tests can embed them.
+        let envs = project.child_env("prod", None);
+        project.compile_beam("prod", &envs).map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+        let built =
+            build_rust_outer_binary(&binary, &target, options.locked, &manifest.rust, &envs)?;
         publish_artifact(&built, &output)?;
         print_built(&output, manifest);
         return Ok(());
@@ -2736,19 +2746,26 @@ fn print_built(output: &Path, manifest: &BuildManifest) {
     );
 }
 
-/// The Cargo binary a project without BEAM payloads ships as its executable.
+/// The project's own Cargo binary when it owns `main`, chosen exactly as
+/// `run` and `dev` choose it.
 fn rust_outer_binary(
-    manifest: &BuildManifest,
-    manifest_dir: &Path,
-) -> Option<crate::project::CargoBinary> {
-    if !manifest.beam_projects.is_empty() || !manifest.applications.is_empty() {
-        return None;
-    }
-    let cargo_toml = match &manifest.rust.manifest {
-        Some(path) => manifest_dir.join(path),
-        None => manifest_dir.join("Cargo.toml"),
-    };
-    crate::project::cargo_binary_in(&cargo_toml, manifest.rust.bin.as_deref())
+    manifest_path: &Path,
+    options: BuildOptions<'_>,
+) -> Result<Option<(crate::project::Project, crate::project::CargoBinary)>, u8> {
+    let project = crate::project::Project::discover(
+        Some(manifest_path),
+        options.profile,
+        options.locked,
+        SubcommandKind::Build,
+    )
+    .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_USAGE
+    })?;
+    Ok(project.and_then(|project| match project.shape() {
+        crate::project::ProjectShape::RustBinary(binary) => Some((project, binary)),
+        _ => None,
+    }))
 }
 
 /// `cargo build` the project's own binary with the `[rust]` profile and
@@ -2758,9 +2775,11 @@ fn build_rust_outer_binary(
     target: &str,
     locked: bool,
     rust: &ResolvedRustBuild,
+    envs: &[(String, std::ffi::OsString)],
 ) -> Result<PathBuf, u8> {
     use std::io::BufRead as _;
     let mut command = std::process::Command::new("cargo");
+    command.envs(envs.iter().map(|(k, v)| (k, v)));
     command
         .arg("build")
         .arg("--manifest-path")

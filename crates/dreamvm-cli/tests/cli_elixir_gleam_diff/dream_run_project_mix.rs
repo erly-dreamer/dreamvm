@@ -66,3 +66,51 @@ fn run_rejects_invalid_project_run_options() {
         assert!(stderr.contains(flag), "{flag}: {stderr}");
     }
 }
+
+#[test]
+fn build_stages_the_rust_binary_that_owns_main_beside_a_managed_mix_project() {
+    let project = support::tempdir("build-rust-outer-mix");
+    std::fs::create_dir(project.join(".git")).expect("mark repository root");
+    std::fs::create_dir_all(project.join("src")).expect("create src");
+    std::fs::create_dir_all(project.join("beam/lib")).expect("create beam/lib");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"outer_shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        project.join("src/main.rs"),
+        "fn main() { println!(\"outer shop binary\"); }\n",
+    )
+    .expect("write main.rs");
+    std::fs::write(project.join("beam/mix.exs"), MIX_EXS).expect("write mix.exs");
+    std::fs::write(project.join("beam/lib/run_probe.ex"), PROBE_EX).expect("write module");
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        "[project]\nname = \"outer_shop\"\nruntime = \"elixir\"\n\
+         beam = { kind = \"mix\", project = \"beam\" }\n",
+    )
+    .expect("write dreamvm.toml");
+
+    let mut build = Command::new(support::dream_bin());
+    build
+        .arg("build")
+        .current_dir(&*project)
+        .env_remove("DREAMVM_CONFIG")
+        .env("CARGO_TARGET_DIR", project.join("target"));
+    let output = support::output_bounded(&mut build, support::scaled(Duration::from_secs(120)));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "dreamvm build failed:\n{stderr}");
+    assert!(
+        project.join("beam/_build/prod/lib/run_probe/ebin").is_dir(),
+        "the Mix subproject was not compiled for the build:\n{stderr}"
+    );
+
+    let mut staged = Command::new(project.join("build/outer_shop"));
+    let ran = support::output_bounded(&mut staged, Duration::from_secs(30));
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "outer shop binary",
+        "the staged executable is not the project's own binary"
+    );
+}

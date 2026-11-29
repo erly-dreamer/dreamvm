@@ -831,6 +831,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cargo_binary_owns_main_even_with_a_managed_mix_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"svc\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\", project = \"beam\" }\n",
+        );
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+        );
+        write(&tmp.path().join("src/main.rs"), "fn main() {}\n");
+        let project = load(tmp.path());
+        assert!(matches!(project.shape(), ProjectShape::RustBinary(_)));
+        assert_eq!(project.beam_projects()[0].dir, tmp.path().join("beam"));
+    }
+
+    #[test]
     fn library_only_and_beam_projects_are_classified() {
         let lib = tempfile::tempdir().unwrap();
         write(
