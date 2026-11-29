@@ -45,7 +45,7 @@ fn native_starter_tests_as_an_external_project() {
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).expect("starter output is UTF-8");
     assert!(stdout.contains("Created native DREAM project `sample-service`"));
-    assert!(stdout.contains("cargo test"));
+    assert!(stdout.contains("dreamvm test"));
 
     let manifest = std::fs::read_to_string(project.join("Cargo.toml"))
         .expect("generated Cargo.toml is readable");

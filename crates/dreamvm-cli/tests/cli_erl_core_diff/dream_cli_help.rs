@@ -21,8 +21,13 @@ fn help_flag_exits_0() {
         .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Run Elixir code"))
-        .stdout(predicate::str::contains("Compile Erlang source files"))
+        .stdout(predicate::str::contains("Project Workflow:"))
+        .stdout(predicate::str::contains("Operations & Runtime:"))
+        .stdout(predicate::str::contains("Debugging & Inspection:"))
+        .stdout(predicate::str::contains(
+            "Erlang    erl, erlc, escript, ct_run, dialyzer, typer",
+        ))
+        .stdout(predicate::str::contains("Elixir    elixir, elixirc, iex, mix"))
         .stdout(predicate::str::contains("CB-").not())
         .stdout(predicate::str::contains("DT-").not())
         .stdout(predicate::str::contains("E1 assembly").not());
@@ -35,8 +40,9 @@ fn run_help_exits_0() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "Erlang terms to pass to the function",
+            "<module:function/arity> [terms...]",
         ))
+        .stdout(predicate::str::contains("[-- <APP_ARGS>...]"))
         .stdout(predicate::str::contains("ADR").not())
         .stdout(predicate::str::contains("dreamvm-cli").not());
 }
