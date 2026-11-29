@@ -335,6 +335,18 @@ fn installed_monitors_hear_of_an_exit_before_queued_ones() {
                 .expect("send go");
             in_last_turn.recv().expect("target in its last turn");
             let queued = ctx.monitor(&target_pid).expect("second monitor");
+            // The monitor goes out with this process's next send: once a marker
+            // sent to itself arrives, the request waits in the target's inbox.
+            ctx.send(ctx.self_pid(), atom("sent"))
+                .await
+                .expect("send the marker");
+            loop {
+                match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
+                    Ok(Delivery::Info(term)) if term.as_atom() == Some(atom("sent")) => break,
+                    Ok(_) => {}
+                    Err(error) => panic!("no marker: {error:?}"),
+                }
+            }
             release.send(()).expect("release the target");
             let mut order = Vec::new();
             while order.len() < 2 {
