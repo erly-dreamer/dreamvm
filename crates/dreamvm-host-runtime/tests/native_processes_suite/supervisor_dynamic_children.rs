@@ -468,8 +468,8 @@ fn wait_for_restart_returns_the_replacement_or_a_typed_failure() {
 
     // A second crash exceeds the intensity: the supervisor gives up.
     assert!(second.exit("kill"));
+    // The caller's runtime has no timer driver: the wait must not need one.
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
         .build()
         .expect("runtime");
     let gave_up = runtime.block_on(supervisor.wait_for_restart(atom("w"), &second.pid(), TIMEOUT));

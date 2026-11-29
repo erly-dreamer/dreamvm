@@ -6522,39 +6522,42 @@ impl SupervisorHandle {
         timeout: Duration,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
         let deadline = dreamvm_core_actor::instant_after(timeout);
-        let timed_out = SupervisorOperationError::TimedOut {
-            id: id.clone(),
-            timeout,
-        };
-        let supervisor = self.clone();
-        let previous = previous.clone();
-        let wait = crate::oneshot::spawn_blocking_async(move || {
-            supervisor.wait_for_restart_until(&id, &previous, deadline, timeout)
-        });
-        // Tokio's blocking pool can be saturated; a fresh OS thread cannot.
-        #[cfg(feature = "tokio")]
-        let joined = match self
-            .process
-            .node
-            .core
-            .inner
-            .tokio
-            .spawn(tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                wait,
-            ))
-            .await
-        {
-            Ok(Ok(joined)) => joined,
-            Ok(Err(_elapsed)) => return Err(timed_out),
-            Err(_join) => return Err(SupervisorOperationError::SupervisorStopped),
-        };
-        #[cfg(not(feature = "tokio"))]
-        let joined = {
-            let _ = timed_out;
-            wait.await
-        };
-        joined.map_err(|_| SupervisorOperationError::SupervisorStopped)?
+        loop {
+            let supervisor = self.clone();
+            let (wanted, previous) = (id.clone(), previous.clone());
+            let wait = crate::oneshot::spawn_blocking_async(move || {
+                supervisor.wait_for_restart_until(&wanted, &previous, deadline, timeout)
+            });
+            // Tokio's blocking pool can be saturated; a fresh OS thread cannot.
+            // The timer is built inside the VM's runtime, which has time enabled
+            // whatever runtime, if any, the caller polls this future on.
+            #[cfg(feature = "tokio")]
+            let joined = self
+                .process
+                .node
+                .core
+                .inner
+                .tokio
+                .spawn(async move {
+                    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), wait)
+                        .await
+                        .ok()
+                })
+                .await
+                .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+                .ok_or_else(|| SupervisorOperationError::TimedOut {
+                    id: id.clone(),
+                    timeout,
+                })?;
+            #[cfg(not(feature = "tokio"))]
+            let joined = wait.await;
+            let replacement = joined.map_err(|_| SupervisorOperationError::SupervisorStopped)??;
+            // It may have exited while this future waited to resume; then look
+            // again under the same deadline.
+            if replacement.is_alive() {
+                return Ok(replacement);
+            }
+        }
     }
 
     fn wait_for_restart_until(
