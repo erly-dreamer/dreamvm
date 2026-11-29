@@ -11,10 +11,6 @@ defmodule WebhookHmac.Verifier do
   """
   alias WebhookHmac.LegacyNif
 
-  # `:webhook_fast_bif` is implemented in Rust, so the Elixir compiler has no
-  # Elixir or Erlang source for it to check calls against.
-  @compile {:no_warn_undefined, :webhook_fast_bif}
-
   @doc """
   Checks one delivery's signature.
 

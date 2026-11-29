@@ -29,10 +29,9 @@ changes to its Rust source or its Elixir wrapper.
   before decoding or hashing anything: a signature must be exactly 64 hex
   digits, and a payload over 64 KiB is `{:error, :payload_too_large}`.
 - **Companion modules (`companion_modules` in `dreamvm.toml`):** DREAM writes a
-  small `.beam` file for `webhook_fast_bif`, so tools that look modules up on
-  the code path, such as `code:which/1`, find it. The Elixir compiler still has
-  no source to check calls against, so the calling modules add
-  `@compile {:no_warn_undefined, :webhook_fast_bif}`.
+  small `.beam` file for `webhook_fast_bif` and loads it before Mix starts, so
+  the Elixir compiler checks calls to it like calls to any other module, and
+  `code:which/1` finds it.
 - **Dirty CPU work (`schedule = "dirty_cpu"`):** BEAM schedulers share time
   between many processes. A call that computes for milliseconds should not
   hold one of them, so `digest_batch` runs on DREAM's separate dirty CPU

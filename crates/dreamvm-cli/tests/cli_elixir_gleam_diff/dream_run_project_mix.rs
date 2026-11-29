@@ -163,6 +163,52 @@ fn run_forwards_arguments_to_a_mix_run_script_entry_verbatim() {
 }
 
 #[test]
+fn run_keeps_companion_modules_loaded_through_mix_code_path_pruning() {
+    let project = mix_project();
+    std::fs::create_dir_all(project.join("native/src")).expect("create native crate");
+    std::fs::write(
+        project.join("native/Cargo.toml"),
+        "[package]\nname = \"probe_bifs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        project.join("native/src/lib.rs"),
+        "#[bif(module = \"probe_bif\", arity = 2)]\nfn sum(_ctx: u8, _args: u8) {}\n",
+    )
+    .expect("write lib.rs");
+    // A remote call the Elixir compiler checks against the loaded module.
+    std::fs::write(
+        project.join("lib/run_probe.ex"),
+        "defmodule RunProbe do\n  \
+def main(_args), do: IO.inspect(:code.which(:probe_bif), label: \"which\")\n  \
+def sum(a, b), do: :probe_bif.sum(a, b)\nend\n",
+    )
+    .expect("write module");
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        "[project]\nname = \"run_probe\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\" }\n\
+         entry = \"Elixir.RunProbe:main/1\"\n\n[rust]\nmanifest = \"native/Cargo.toml\"\n\
+         companion_modules = [\"probe_bif\"]\n",
+    )
+    .expect("write dreamvm.toml");
+    let output = dreamvm_run(&project, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dreamvm run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(".dreamvm/companions/ebin/probe_bif.beam"),
+        "Mix pruned the companion module from the code path\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("probe_bif"),
+        "the Elixir compiler did not see the companion module:\n{stderr}"
+    );
+}
+
+#[test]
 fn check_passes_a_plain_mix_project_with_consolidated_protocols() {
     let project = mix_project();
     let mut check = Command::new(support::dream_bin());

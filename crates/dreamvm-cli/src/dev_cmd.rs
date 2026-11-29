@@ -2981,8 +2981,7 @@ fn run_beam_outer(
             };
             let mut flags = Vec::new();
             if let Some(ref c_ebin) = companion_ebin {
-                flags.push("-pa".to_owned());
-                flags.push(c_ebin.to_string_lossy().into_owned());
+                flags.extend(crate::project::companion_erl_flags(c_ebin));
             }
             flags.extend(dreamvm_runner::iex_erl_flags_for_bundle(
                 std::mem::take(&mut mix_args),

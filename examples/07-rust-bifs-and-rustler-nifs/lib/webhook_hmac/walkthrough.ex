@@ -4,8 +4,6 @@ defmodule WebhookHmac.Walkthrough do
   """
   alias WebhookHmac.{LegacyNif, Sender, Verifier}
 
-  @compile {:no_warn_undefined, :webhook_fast_bif}
-
   @secret "whsec_walkthrough"
   @timestamp 1_700_000_000
 

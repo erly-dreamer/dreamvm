@@ -93,8 +93,8 @@ Read the files in this order:
 
 The Rust crate uses the default `full` profile of `dreamvm`, the same runtime
 that runs Elixir and Phoenix. Each `dreamvm` command builds the crate and
-loads it into the VM before Mix starts, and puts `DreamVM.LiveView.Adapter`
-on the code path, which is why `mix.exs` sets `prune_code_paths: false`.
+loads it into the VM before Mix starts, together with the
+`DreamVM.LiveView.Adapter` module that connects it to Phoenix LiveView.
 
 ## Run and Test
 

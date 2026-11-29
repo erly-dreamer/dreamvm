@@ -9,9 +9,6 @@ defmodule Pulse.MixProject do
       app: :pulse,
       version: "0.1.0",
       elixir: "~> 1.20",
-      # `dreamvm` puts the `DreamVM.LiveView.Adapter` module on the code path
-      # through ERL_LIBS; keep Mix from removing that path at compile time.
-      prune_code_paths: false,
       deps: deps()
     ]
   end

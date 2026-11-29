@@ -388,7 +388,7 @@ impl Project {
     /// Environment a child process needs to reproduce this project's context:
     /// `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`,
     /// `DREAMVM_BEAM_LIB_DIRS`, configured runtime roots, preloaded leaf
-    /// crates, and the companion library on `ERL_LIBS`.
+    /// crates, and the companion modules loaded through `ERL_AFLAGS`.
     pub(crate) fn child_env(
         &self,
         mix_env: &str,
@@ -437,20 +437,42 @@ impl Project {
             {
                 envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), joined));
             }
-            if let Some(ebin) = &native.companion_ebin
-                && let Some(lib) = ebin.parent().and_then(Path::parent)
-            {
-                let mut libs = vec![lib.to_path_buf()];
-                if let Some(existing) = std::env::var_os("ERL_LIBS") {
-                    libs.extend(std::env::split_paths(&existing));
+            if let Some(ebin) = &native.companion_ebin {
+                let mut aflags = std::env::var("ERL_AFLAGS").unwrap_or_default();
+                for flag in companion_erl_flags(ebin) {
+                    // Launcher flags split on whitespace outside quotes.
+                    let quote = if flag.contains('"') { '\'' } else { '"' };
+                    aflags.push_str(&format!(" {quote}{flag}{quote}"));
                 }
-                if let Ok(joined) = std::env::join_paths(libs) {
-                    envs.push(("ERL_LIBS".to_owned(), joined));
-                }
+                envs.push(("ERL_AFLAGS".to_owned(), OsString::from(aflags.trim_start())));
             }
         }
         envs
     }
+}
+
+/// `erl` flags that put the companion `ebin` on the code path and load its
+/// modules at boot. Mix prunes every code path outside the project's
+/// dependencies before it compiles, so a module that is only on the path
+/// disappears; a loaded module stays loaded and keeps its `code:which/1` path.
+pub(crate) fn companion_erl_flags(ebin: &Path) -> Vec<String> {
+    let mut modules: Vec<String> = std::fs::read_dir(ebin)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path.extension()? == "beam").then(|| path.file_stem()?.to_str().map(str::to_owned))?
+        })
+        .map(|module| format!("'{}'", module.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect();
+    modules.sort();
+    vec![
+        "-pa".to_owned(),
+        ebin.to_string_lossy().into_owned(),
+        "-eval".to_owned(),
+        format!("code:ensure_modules_loaded([{}]).", modules.join(",")),
+    ]
 }
 
 /// The binary target of the Cargo manifest at `manifest`: `bin` when given,
