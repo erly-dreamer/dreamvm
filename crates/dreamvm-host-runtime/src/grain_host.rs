@@ -2180,9 +2180,11 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                     self.ctx
                         .host
                         .record_stale_epoch_kill(&self.ctx.key, self.ctx.epoch);
-                    self.ctx
-                        .host
-                        .remove_sync_resident(&self.ctx.key, self.ctx.epoch);
+                    self.ctx.host.remove_sync_resident(
+                        &self.ctx.key,
+                        self.ctx.epoch,
+                        self.identity(),
+                    );
                 }
                 if self.alive.load(Ordering::Acquire)
                     && self.ctx.deactivate_requested.swap(false, Ordering::AcqRel)
@@ -2241,7 +2243,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                 self.alive.store(false, Ordering::Release);
                 self.ctx
                     .host
-                    .remove_sync_resident(&self.ctx.key, self.ctx.epoch);
+                    .remove_sync_resident(&self.ctx.key, self.ctx.epoch, self.identity());
                 if let Some(d) = done {
                     d.resolve(Ok(Vec::new()));
                 }
@@ -2260,6 +2262,11 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
 }
 
 impl<G: SyncGrainSpec> SyncActivation<G> {
+    /// This activation's address, which tells it apart from a later activation of its key.
+    fn identity(&self) -> *const () {
+        core::ptr::from_ref(self).cast::<()>()
+    }
+
     fn turn_mode(&self, now_ms: u64) -> Result<LocalTurnMode, GrainError> {
         let mode = self.ctx.host.check_local_turn_mode(
             &self.ctx.key,
@@ -2768,7 +2775,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .record_passivation(&self.ctx.key, self.ctx.epoch);
         self.ctx
             .host
-            .remove_sync_resident(&self.ctx.key, self.ctx.epoch);
+            .remove_sync_resident(&self.ctx.key, self.ctx.epoch, self.identity());
         Ok(())
     }
 }
@@ -3234,6 +3241,8 @@ struct AsyncGrainHandle {
     epoch: GrainEpoch,
     /// The branch this activation started on in a minority partition.
     branch: Option<BranchId>,
+    /// Tells this activation apart from a later one of the same key.
+    activation: u64,
     tx: tokio::sync::mpsc::UnboundedSender<GrainEnvelope>,
     last_active_mono_ms: Arc<AtomicU64>,
     finished: Arc<(Mutex<bool>, Condvar)>,
@@ -3545,9 +3554,11 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         let last_active_mono_ms = Arc::new(AtomicU64::new(current_monotonic_ms()));
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let finished_task = Arc::clone(&finished);
+        let activation = host.bump_seq();
         let handle = AsyncGrainHandle {
             epoch,
             branch,
+            activation,
             tx,
             last_active_mono_ms: Arc::clone(&last_active_mono_ms),
             finished,
@@ -3575,6 +3586,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
                 epoch,
                 loaded,
                 branch,
+                activation,
                 rx,
                 last_active_mono_ms,
             )
@@ -3868,6 +3880,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
     epoch: GrainEpoch,
     loaded: Option<LoadedGrainRecord>,
     branch: Option<BranchId>,
+    activation: u64,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
     last_active_mono_ms: Arc<AtomicU64>,
 ) {
@@ -3919,7 +3932,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
     } = match wake_and_replay_async::<G>(&host, &store, &key, epoch, loaded, &suspend_cb).await {
         Ok(parts) => parts,
         Err(wake_err) => {
-            host.remove_async_resident(&key, epoch);
+            host.remove_async_resident(&key, epoch, activation);
             rx.close();
             while let Some(env) = rx.recv().await {
                 abort_envelope(env, &wake_err);
@@ -3948,7 +3961,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
         |kill_err: &GrainError,
          rx: &mut tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
          in_flight_turns: &mut FuturesUnordered<TurnPollFuture>| {
-            host.remove_async_resident(&key, epoch);
+            host.remove_async_resident(&key, epoch, activation);
             rx.close();
             in_flight_turns.clear();
 
@@ -4755,7 +4768,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     .await;
 
                     if let Err(err) = pass_res {
-                        host.remove_async_resident(&key, epoch);
+                        host.remove_async_resident(&key, epoch, activation);
                         if let Some(d) = done_resp {
                             d.resolve(Err(err));
                         }
@@ -4773,7 +4786,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     ) {
                         PassivationOutcome::Passivated { .. } => {
                             host.record_passivation(&key, epoch);
-                            host.remove_async_resident(&key, epoch);
+                            host.remove_async_resident(&key, epoch, activation);
                             rx.close();
                             // Re-route any ultra-late envelopes that slipped into `rx` right before `close()`!
                             while let Some(late) = rx.recv().await {
@@ -4799,7 +4812,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
             }
 
             if mailbox_closed {
-                host.remove_async_resident(&key, epoch);
+                host.remove_async_resident(&key, epoch, activation);
                 return;
             }
         }
@@ -6933,29 +6946,32 @@ impl GrainHost {
         Ok(())
     }
 
-    /// Removes the resident activation of `key` at exactly `epoch`. Every caller passes its
-    /// own activation's epoch, and branch activations all use epoch 1, so an older or newer
-    /// activation holding the key is left in place.
-    fn remove_sync_resident(&self, key: &GrainKey, epoch: GrainEpoch) {
+    /// Removes `key`'s resident if it is the activation at `identity`. Branch activations
+    /// all use epoch 1, so only the activation itself tells an older one from a newer one.
+    fn remove_sync_resident(&self, key: &GrainKey, epoch: GrainEpoch, identity: *const ()) {
         self.directory.invalidate_if_epoch_at_most(key, epoch);
-        let mut map = self
-            .sync_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if map.get(key).is_some_and(|(ep, _)| *ep == epoch) {
-            map.remove(key);
-        }
+        let removed = {
+            let mut map = self
+                .sync_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.get(key)
+                .is_some_and(|(_, d)| Arc::as_ptr(d).cast::<()>() == identity)
+                .then(|| map.remove(key))
+                .flatten()
+        };
+        drop(removed);
     }
 
     #[cfg(feature = "tokio")]
-    /// Async twin of [`Self::remove_sync_resident`].
-    fn remove_async_resident(&self, key: &GrainKey, epoch: GrainEpoch) {
+    /// Removes `key`'s resident if it is the activation numbered `activation`.
+    fn remove_async_resident(&self, key: &GrainKey, epoch: GrainEpoch, activation: u64) {
         self.directory.invalidate_if_epoch_at_most(key, epoch);
         let mut map = self
             .async_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if map.get(key).is_some_and(|h| h.epoch == epoch) {
+        if map.get(key).is_some_and(|h| h.activation == activation) {
             map.remove(key);
         }
     }
@@ -10168,7 +10184,7 @@ impl GrainHost {
         let final_res = match transfer_outcome {
             Ok(r) => r,
             Err(handoff_err) => {
-                self.remove_async_resident(key, frozen.from_epoch);
+                self.remove_async_resident(key, frozen.from_epoch, handle.activation);
                 rx.close();
                 for fid in registered_forward_ids {
                     if let Some(w) = cs
@@ -10910,7 +10926,7 @@ mod healed_branch_tests {
             .resolve_or_activate_sync(&key)
             .expect("branch activation");
 
-        host.remove_sync_resident(&key, main_epoch);
+        host.remove_sync_resident(&key, main_epoch, Arc::as_ptr(&main).cast::<()>());
         assert!(Arc::ptr_eq(
             &host.resolve_or_activate_sync(&key).expect("resident"),
             &branch
@@ -11104,6 +11120,44 @@ mod merge_order_tests {
                 *n
             }))
         }
+    }
+
+    /// An old branch activation that finishes after a later partition installed a new one
+    /// leaves the new one resident.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_branch_exit_keeps_the_new_branch_resident() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_grain::<HeldMain>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let key = host.grain::<HeldMain>("api").expect("ref").key().clone();
+
+        host.quorum().set_voters(3, 1);
+        let old = host.resolve_or_activate_async(&key).expect("first branch");
+        host.quorum().set_voters(3, 2);
+        let main = host.resolve_or_activate_async(&key).expect("main copy");
+        assert!(main.branch.is_none());
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(1));
+        host.quorum().set_voters(3, 1);
+        let new = host.resolve_or_activate_async(&key).expect("second branch");
+        assert!(new.branch.is_some() && !new.tx.same_channel(&old.tx));
+
+        // The old branch's last sender goes away, so it stops.
+        let finished = Arc::clone(&old.finished);
+        drop(old);
+        let (done, cvar) = &*finished;
+        let guard = done.lock().unwrap();
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+            .unwrap();
+        assert!(
+            *guard && !timeout.timed_out(),
+            "the old branch never stopped"
+        );
+        drop(guard);
+
+        let resident = host.resolve_or_activate_async(&key).expect("resident");
+        assert!(resident.tx.same_channel(&new.tx));
     }
 
     /// Work that arrives after a merge waits for it, even while an earlier turn is running.
