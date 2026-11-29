@@ -10449,3 +10449,94 @@ mod purge_tests {
         assert_eq!(grain.call(1).await.expect("call after purges"), 1);
     }
 }
+
+#[cfg(test)]
+mod healed_branch_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        BranchMeta, DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter,
+        InMemoryGrainStore, PartitionPolicy,
+    };
+    use dreamvm_core_word::AtomTable;
+
+    use super::{
+        ChainId, GrainEnvelope, GrainHost, ReplyResponder, SyncGrainCtx, SyncGrainSpec,
+        encode_grain_bytes, wait_sync_reply,
+    };
+
+    struct Counter;
+
+    impl SyncGrainSpec for Counter {
+        const GRAIN_TYPE: &'static str = "healed_branch_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<super::MergeFn<i64>> =
+            Some(|main: &mut i64, branch: i64, _meta: &BranchMeta| {
+                *main += branch;
+                Ok(())
+            });
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// A call that reached a branch activation just before its node regained the majority
+    /// must not run against the branch state as if it were the main copy.
+    #[test]
+    fn a_branch_activation_refuses_a_majority_turn() {
+        let host = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<Counter>(store.clone())
+            .expect("register");
+        let key = host
+            .sync_grain::<Counter>("api")
+            .expect("ref")
+            .key()
+            .clone();
+
+        host.quorum().set_voters(3, 1);
+        let branch = host
+            .resolve_or_activate_sync(&key)
+            .expect("branch activation");
+        assert!(branch.is_minority_branch());
+        host.quorum().set_voters(3, 2);
+
+        let (reply, slot) = ReplyResponder::new_sync();
+        branch.handle_envelope(GrainEnvelope::Call {
+            chain_id: ChainId(1),
+            request_id: None,
+            payload: encode_grain_bytes(&7_i64).expect("encode"),
+            reply,
+        });
+        assert!(matches!(
+            wait_sync_reply(&slot, Duration::from_secs(1)),
+            Err(GrainError::StaleEpoch(_))
+        ));
+        assert!(store.list_branches(&key).expect("branches").is_empty());
+        assert!(
+            store
+                .fence_bump_and_load(&key, 1)
+                .expect("load")
+                .snapshot
+                .is_none()
+        );
+    }
+}
