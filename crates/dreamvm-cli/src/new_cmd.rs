@@ -97,7 +97,7 @@ pub(crate) fn run(args: NewArgs) -> ExitCode {
                 Template::Native => println!("  dreamvm test"),
                 Template::Erlang | Template::Elixir | Template::Gleam => {
                     println!("  dreamvm build");
-                    println!("  ./build/{}", name.replace('-', "_"));
+                    println!("  ./build/{} run", name.replace('-', "_"));
                 }
             }
             ExitCode::from(EXIT_SUCCESS)

@@ -1,6 +1,6 @@
 //! Reconstructs a deterministic `.sim.cbor` [`SimCounterexampleArtifact`] fixture from a
 //! crash-frozen [`CrashDump`] incident bundle (`FlightRing` + mailbox heads + `CausalToken` +
-//! `StateLineage`), optionally shrinking the schedule via Zeller's `ddmin` (`dreamvm incident export`).
+//! `StateLineage`), optionally shrinking the schedule via Zeller's `ddmin` (`dreamvm debug export`).
 
 #![forbid(unsafe_code)]
 

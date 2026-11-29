@@ -1,5 +1,5 @@
 //! Live VM snapshot builder producing the unified [`erly_crashdump::cbor::CrashDump`] CBOR
-//! model shared across `dreamvm:snapshot/1`, `dreamvm crashdump query`, and `dreamvm mcp`.
+//! model shared across `dreamvm:snapshot/1`, `dreamvm inspect crashdump query`, and `dreamvm mcp`.
 
 use dreamvm_core_actor::{
     FlightEvent, FlightRing, NativeKind, NativePending, PROC_FLAG_SUSPENDED, PROC_FLAG_WAITING,
