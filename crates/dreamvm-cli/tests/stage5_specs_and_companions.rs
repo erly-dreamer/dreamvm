@@ -225,3 +225,37 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
     let bytes = fs::read(&stub_beam).unwrap();
     assert!(is_spec_verified(&bytes).unwrap());
 }
+
+#[test]
+fn dev_once_builds_the_rust_binary_from_a_nested_cargo_manifest() {
+    let tmp = support::tempdir("stage5-dev-nested-manifest");
+    fs::create_dir_all(tmp.join(".git")).unwrap();
+    fs::create_dir_all(tmp.join("nested/src")).unwrap();
+    fs::write(
+        tmp.join("nested/Cargo.toml"),
+        "[package]\nname = \"nested_outer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("nested/src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        tmp.join("dreamvm.toml"),
+        "[project]\nname = \"nested_outer\"\nruntime = \"none\"\n\n[rust]\nmanifest = \"nested/Cargo.toml\"\n",
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(support::dream_bin());
+    cmd.args(["dev", "--once", "--no-overlay"])
+        .arg(&tmp)
+        .env_remove("DREAMVM_CONFIG")
+        .env("CARGO_TARGET_DIR", tmp.join("target"));
+    let out = output_bounded(&mut cmd, Duration::from_secs(120));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dreamvm dev --once failed:\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("verified RustOuter binary `nested_outer`"),
+        "{stderr}"
+    );
+}

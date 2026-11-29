@@ -84,6 +84,10 @@ pub struct DevArgs {
     #[arg(skip)]
     pub(crate) managed_beam: Vec<crate::project::BeamProject>,
 
+    /// The Cargo manifest of a Rust-outer project's binary (`None` uses `PATH/Cargo.toml`).
+    #[arg(skip)]
+    pub(crate) rust_manifest: Option<PathBuf>,
+
     /// Leaf crates named by `dreamvm.toml` (`None` scans the project's `native/` and `crates/`).
     #[arg(skip)]
     pub(crate) project_leaves: Option<Vec<DiscoveredLeafCrate>>,
@@ -2825,6 +2829,7 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
     match project.shape() {
         ProjectShape::RustBinary(binary) => {
             args.managed_beam = project.beam_projects();
+            args.rust_manifest = Some(binary.manifest.clone());
             args.project_env = project.child_env("dev", None);
             Ok(DevTopology::RustOuter {
                 root: project.dir.clone(),
@@ -3432,7 +3437,13 @@ fn run_rust_outer(
     eprintln!(
         "[dreamvm dev] building outer Rust binary `{bin_name}` (package `{package_name}`)..."
     );
-    let bin_path = match cargo_build_outer_bin(root, package_name, bin_name, &target_dir) {
+    // The selected Cargo manifest may live below the project directory.
+    let crate_root = args
+        .rust_manifest
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(root);
+    let bin_path = match cargo_build_outer_bin(crate_root, package_name, bin_name, &target_dir) {
         Ok(p) => p,
         Err(diags) => {
             if let Some(ov) = &overlay {
@@ -3457,6 +3468,7 @@ fn run_rust_outer(
     {
         run_rust_outer_unix_supervisor(
             root,
+            crate_root,
             package_name,
             bin_name,
             &target_dir,
@@ -4304,6 +4316,7 @@ fn attempt_outer_generation_swap(
 #[cfg(unix)]
 fn run_rust_outer_unix_supervisor(
     root: &Path,
+    crate_root: &Path,
     package_name: &str,
     bin_name: &str,
     target_dir: &Path,
@@ -4358,7 +4371,7 @@ fn run_rust_outer_unix_supervisor(
 
     let stop_keys = Arc::new(AtomicBool::new(false));
     spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
-    let mut src_stamps = snapshot_rust_outer_inputs(root, bin_name);
+    let mut src_stamps = snapshot_rust_outer_inputs(crate_root, bin_name);
     let mut beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
     loop {
         reap_pending_children(&mut state.unreaped_children, bin_name);
@@ -4380,7 +4393,7 @@ fn run_rust_outer_unix_supervisor(
 
         std::thread::sleep(Duration::from_millis(200));
         let forced = FORCE_OUTER_REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
-        let next_stamps = snapshot_rust_outer_inputs(root, bin_name);
+        let next_stamps = snapshot_rust_outer_inputs(crate_root, bin_name);
         let next_beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
         if !forced && next_stamps == src_stamps && next_beam_stamps == beam_stamps {
             continue;
@@ -4402,7 +4415,12 @@ fn run_rust_outer_unix_supervisor(
         eprintln!(
             "[dreamvm dev] outer source changed; building generation {candidate_gen} in background while gen {active_gen} keeps serving..."
         );
-        let rebuilt_bin = match cargo_build_outer_bin(root, package_name, bin_name, target_dir) {
+        let rebuilt_bin = match cargo_build_outer_bin(
+            crate_root,
+            package_name,
+            bin_name,
+            target_dir,
+        ) {
             Ok(p) => {
                 if let Some(ov) = &overlay {
                     ov.clear();
@@ -4710,6 +4728,7 @@ mod rust_outer_supervisor_tests {
             project_env: Vec::new(),
             managed_beam: Vec::new(),
             project_leaves: None,
+            rust_manifest: None,
         }
     }
 
