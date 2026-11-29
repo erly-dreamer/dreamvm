@@ -106,7 +106,9 @@ dreamvm test
 
 The first run fetches the Hex packages in `mix.lock` and compiles Phoenix on
 DREAM, once for `dreamvm run` and once more for `dreamvm test`, which use
-different Mix environments. Expected output from `dreamvm run`:
+different Mix environments. Use a release build of `dreamvm`
+(`cargo build --release -p dreamvm-cli`); a debug build compiles Phoenix very
+slowly. Expected output from `dreamvm run`:
 
 ```text
 Step 1: mounted with ["checkout-api", "search", "<edge & auth>"], 24 SVG bars

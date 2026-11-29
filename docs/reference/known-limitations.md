@@ -183,6 +183,14 @@ The Rust SDK is active pre-1.0 work. Important current limits include:
 
 The public Rust SDK surface remains subject to redesign before 1.0.
 
+## Durable grains
+
+Purging a grain (`Node::evict_and_purge_grain`) fences ordinary writers, but it
+does not stop a turn that is already running on a minority branch under
+`PartitionPolicy::Availability`. That turn can still write its branch record
+after the purge returns. Grain types that need a purge to be final should keep
+the default `PartitionPolicy::Consistency`, which rejects minority turns.
+
 ## Upgrades and acceptance
 
 Same-ERTS release handling and code change paths are implemented. Replacing the

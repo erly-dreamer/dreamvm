@@ -82,7 +82,11 @@ ok = dreamvm_sim:reset_link(node_a@sim, node_b@sim).
 
 `SimNetFabric` enforces BEAM's per-pair causal FIFO guarantee: even under random
 link jitter, messages from `PidA` to `PidB` never reorder on a live connection
-unless the link is reset. Outside simulation, `dreamvm_sim:is_active/0` returns
+unless the link is reset. `dreamvm_sim:advance_time/1` returns `ok`
+immediately and takes effect at the next scheduler boundary: the simulator
+moves the virtual clock and fires due timers before it runs the next turn. The
+calling process sees the new time only after it yields, for example by
+blocking in `receive` or `timer:sleep/1`. Outside simulation, `dreamvm_sim:is_active/0` returns
 `false` and mutating calls return `{error, not_in_simulation}`.
 
 ## Automatic counterexample shrinking and `.sim.cbor` replay

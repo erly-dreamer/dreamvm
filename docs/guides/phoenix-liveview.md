@@ -284,6 +284,11 @@ together. For production deployment, assemble one executable with
 Mix release tree as described in the
 [deployment reference](../reference/operations/deployment.md).
 
+Use a release build of `dreamvm` (`cargo build --release -p dreamvm-cli`, see
+[Install DREAM](install.md)) for Phoenix projects. A debug build compiles
+Phoenix and its dependencies very slowly, so the first `dreamvm dev` or
+`dreamvm build` can take many minutes.
+
 To verify DREAM's Elixir Phoenix acceptance suite (HTTP/2, TLS, LiveView
 WebSockets, Channels, PubSub, Presence, and multi-node clusters):
 
@@ -292,6 +297,9 @@ just acceptance-fixtures
 just acceptance-test phoenix_features
 just acceptance
 ```
+
+The [LiveView parity suite](../../acceptance/liveview_parity/README.md)
+compares a Rust LiveView's wire output and browser behavior with stock Phoenix.
 
 ## Related reading
 

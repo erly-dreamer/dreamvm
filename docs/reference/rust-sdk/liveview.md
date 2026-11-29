@@ -11,14 +11,20 @@ runnable [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-l
 
 ## Framework compatibility
 
-Workspace fixtures and acceptance coverage pin **Phoenix LiveView 1.1.30** and
-**Phoenix 1.8.9**. The shipped companion adapter
+The [Phoenix and Rust LiveView example](../../../examples/10-phoenix-rust-liveview/)
+runs **Phoenix 1.8.17** and **Phoenix LiveView 1.1.34**; start new applications
+from those patched releases. The shipped companion adapter
 (`dreamvm_liveview::ADAPTER_EX` / `ADAPTER_BEAM`, module
-`Elixir.DreamVM.LiveView.Adapter`) targets that framework protocol for
+`Elixir.DreamVM.LiveView.Adapter`) targets the LiveView 1.1 protocol for
 `Rendered` and `Comprehension` closures, change tracking, and navigation.
-Applications pinning a newer patched Phoenix or LiveView dependency graph must
-qualify their locked graph independently against their target browser and
-transport behavior.
+
+The [LiveView parity suite](../../../acceptance/liveview_parity/README.md)
+compares the adapter's wire output and browser behavior with stock Phoenix on a
+closed Phoenix 1.8.9 and LiveView 1.1.30 graph. That graph is a test fixture,
+not a recommended application pin: `mix deps.get` reports it as having known
+vulnerabilities. Applications pinning a different Phoenix or LiveView graph
+should qualify their locked graph against their target browser and transport
+behavior.
 
 ## Default phase admission budgets
 
