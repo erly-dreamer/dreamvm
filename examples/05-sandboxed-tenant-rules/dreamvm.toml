@@ -1,0 +1,8 @@
+# A Rust program that runs Erlang rules in a sandbox. `dreamvm run` and
+# `dreamvm test` build it with Cargo; build.rs compiles the rules.
+[project]
+name = "sandboxed-tenant-rules"
+runtime = "minimal"
+
+[rust]
+manifest = "Cargo.toml"
