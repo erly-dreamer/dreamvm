@@ -136,4 +136,5 @@ dreamvm dev
 shell. Open <http://127.0.0.1:4000/>, change the filter, and press Refresh to
 step through the recorded measurement rounds. The page layout logs each
 `pulse-updated` event to the browser console; in this example only the
-walkthrough sends the samples that trigger it.
+walkthrough sends the samples that trigger it. Run `dreamvm dev --port 4001` to serve on
+another port.
