@@ -141,6 +141,15 @@ fn turn_key(key: &GrainKey, options: GrainOptions) -> Option<Arc<GrainKey>> {
     (options.partition == PartitionPolicy::Availability).then(|| Arc::new(key.clone()))
 }
 
+/// A minority-branch activation holds only what its node saw while cut off, so moving it
+/// would publish that partial state as the grain's main copy.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn branch_handoff_refused() -> GrainError {
+    GrainError::HandoffFailed(
+        "a minority-branch activation is not a main copy and cannot move".into(),
+    )
+}
+
 /// The mode a turn runs in. A branch activation runs every turn it accepted on its own
 /// branch, even one that starts after its node is back in the majority, so an accepted call
 /// or cast is never dropped or run twice. Routing stops sending it new work once the node
@@ -9675,13 +9684,15 @@ impl GrainHost {
         self: &Arc<Self>,
         target_node: &NodeName,
     ) -> Result<usize, GrainError> {
+        // Branch activations are not main copies: their state stays in the stored branch.
         #[allow(unused_mut)]
         let mut keys: Vec<GrainKey> = self
             .async_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
+            .iter()
+            .filter(|(_, h)| !h.minority_branch)
+            .map(|(k, _)| k.clone())
             .collect();
         #[cfg(feature = "beam-core")]
         {
@@ -9690,8 +9701,9 @@ impl GrainHost {
                     .residents
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .keys()
-                    .cloned(),
+                    .iter()
+                    .filter(|(_, a)| a.branch.is_none())
+                    .map(|(k, _)| k.clone()),
             );
         }
         let mut count = 0usize;
@@ -9746,6 +9758,9 @@ impl GrainHost {
                 .get(key)
                 .cloned();
             if let Some(beam_actor) = maybe_beam {
+                if beam_actor.branch.is_some() {
+                    return Err(branch_handoff_refused());
+                }
                 return self
                     .migrate_beam_grain_to(&cs, key, &beam_actor, target_node, &target_member)
                     .await;
@@ -9760,6 +9775,9 @@ impl GrainHost {
             .cloned();
         let handle = local_handle
             .ok_or_else(|| GrainError::HandoffFailed("grain not hosted locally".into()))?;
+        if handle.minority_branch {
+            return Err(branch_handoff_refused());
+        }
 
         let (freeze_tx, freeze_rx) = tokio::sync::oneshot::channel();
         handle

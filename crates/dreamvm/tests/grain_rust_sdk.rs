@@ -2554,6 +2554,12 @@ mod cluster_sdk_tests {
         cluster.heal();
         wait_for_lease(on_cut, true).await;
         let key = from_owner.key().clone();
+        // A branch is not a main copy, so it cannot move to another node.
+        let moved = from_cut.migrate_to(&third).await;
+        assert!(
+            matches!(moved, Err(GrainError::HandoffFailed(_))),
+            "{moved:?}"
+        );
         // Only the node hosting the main copy may reconcile; elsewhere it would fence that copy.
         let on_third = cluster.member(&third).unwrap();
         for elsewhere in [on_third, on_cut] {
