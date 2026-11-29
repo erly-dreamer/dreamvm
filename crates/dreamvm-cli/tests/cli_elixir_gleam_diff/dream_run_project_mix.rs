@@ -232,3 +232,79 @@ fn check_passes_a_plain_mix_project_with_consolidated_protocols() {
         "dreamvm check failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+/// A prebuilt `probe` application whose spec names one type only the pinned
+/// Elixir library defines and one that exists nowhere.
+fn spec_probe_project(otp_root: &Path, elixir_root: &Path) -> support::TempDir {
+    let project = support::tempdir("build-verify-specs");
+    std::fs::create_dir(project.join(".git")).expect("mark repository root");
+    let ebin = project.join("apps/probe/ebin");
+    std::fs::create_dir_all(&ebin).expect("create ebin");
+    let erl = project.join("probe.erl");
+    std::fs::write(
+        &erl,
+        "-module(probe).\n-export([f/1]).\n\
+         -spec f('Elixir.Inspect.Opts':t()) -> unknown_mod:t().\nf(X) -> X.\n",
+    )
+    .expect("write probe.erl");
+    let mut erlc = Command::new(otp_root.join("bin/erlc"));
+    erlc.arg("+debug_info").arg("-o").arg(&ebin).arg(&erl);
+    assert!(
+        support::output_bounded(&mut erlc, Duration::from_secs(30))
+            .status
+            .success()
+    );
+    std::fs::write(
+        ebin.join("probe.app"),
+        "{application, probe, [{vsn, \"0.1.0\"}, {modules, [probe]}, {applications, [kernel, stdlib]}]}.\n",
+    )
+    .expect("write probe.app");
+    std::fs::create_dir_all(project.join("src")).expect("create src");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"spec_shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        format!(
+            "[project]\nname = \"spec_shop\"\nruntime = \"otp\"\n\n\
+             [[project.applications]]\nname = \"probe\"\npath = \"apps/probe\"\n\n\
+             [toolchain]\nelixir_root = {:?}\n",
+            elixir_root.display().to_string()
+        ),
+    )
+    .expect("write dreamvm.toml");
+    project
+}
+
+#[test]
+fn build_verify_specs_checks_a_rust_outer_project_with_the_manifest_elixir_before_publishing() {
+    let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
+        return;
+    };
+    let project = spec_probe_project(&otp_root, &elixir_root);
+    let mut build = Command::new(support::dream_bin());
+    build
+        .args(["build", "--verify-specs"])
+        .current_dir(&*project)
+        .env_remove("DREAMVM_CONFIG")
+        .env_remove("DREAMVM_ELIXIR_ROOT")
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        // No `elixir` on PATH: only `[toolchain] elixir_root` names the library.
+        .env("PATH", "/usr/bin:/bin")
+        .env("CARGO_TARGET_DIR", project.join("target"));
+    let output = support::output_bounded(&mut build, Duration::from_secs(120));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the unknown remote type must fail:\n{stderr}"
+    );
+    assert!(stderr.contains("unknown_mod:t/0"), "{stderr}");
+    assert!(!stderr.contains("Elixir.Inspect.Opts"), "{stderr}");
+    assert!(
+        !project.join("build/spec_shop").exists(),
+        "a build that fails its spec check must not publish"
+    );
+}

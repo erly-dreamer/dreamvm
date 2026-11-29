@@ -67,6 +67,16 @@ pub(crate) struct BuildManifest {
     pub build: ResolvedBuildPolicy,
     /// `[project]` name and the entry point embedded into the executable.
     pub project: ProjectSection,
+    /// `[toolchain]` OTP and Elixir roots, relative to the manifest directory.
+    pub toolchain: ToolchainSection,
+}
+
+/// `[toolchain]` installation roots, used to resolve standard-library types
+/// when `--verify-specs` checks the applications.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ToolchainSection {
+    pub otp_root: Option<PathBuf>,
+    pub elixir_root: Option<PathBuf>,
 }
 
 /// `[project]` identity and the entry point `run` starts in the executable.
@@ -569,6 +579,10 @@ impl BuildManifest {
                 name: eff.project_name.clone(),
                 entry: embedded_entry(eff.project_entry.as_deref())?,
                 start_apps: eff.start_apps.clone(),
+            },
+            toolchain: ToolchainSection {
+                otp_root: eff.toolchain_otp_root.clone(),
+                elixir_root: eff.toolchain_elixir_root.clone(),
             },
         })
     }
@@ -2018,6 +2032,51 @@ pub fn run(args: BuildArgs) -> ExitCode {
     }
 }
 
+/// `--verify-specs`: check the specs and behaviours of the applications'
+/// modules, resolving standard-library types against the `[toolchain]` (or
+/// discovered) OTP and Elixir.
+fn verify_application_specs(
+    applications: &[PathBuf],
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+) -> Result<(), u8> {
+    if applications.is_empty() {
+        return Ok(());
+    }
+    let root = |root: &Option<PathBuf>| root.as_ref().map(|root| manifest_dir.join(root));
+    let library = crate::check_cmd::runtime_library_ebins(
+        root(&manifest.toolchain.otp_root).as_deref(),
+        root(&manifest.toolchain.elixir_root).as_deref(),
+    );
+    match dreamvm_build::discover_beam_artifacts(applications)
+        .and_then(|inputs| dreamvm_build::verify_beam_artifacts(&inputs, false, &library))
+    {
+        Ok(report) if report.summary.is_clean() => {
+            eprintln!(
+                "dreamvm build: --verify-specs verified {} BEAM module(s)",
+                report.summary.checked_modules
+            );
+            Ok(())
+        }
+        Ok(report) => {
+            for diag in &report.summary.diagnostics {
+                eprintln!(
+                    "dreamvm build: spec check {}:{}/{}: {}",
+                    diag.module.as_str(),
+                    diag.function.as_str(),
+                    diag.arity,
+                    diag.message
+                );
+            }
+            Err(EXIT_BUILD_FAILED)
+        }
+        Err(error) => {
+            eprintln!("dreamvm build: --verify-specs failed: {error}");
+            Err(EXIT_BUILD_FAILED)
+        }
+    }
+}
+
 /// Output and dependency policy for one build invocation.
 #[derive(Debug, Clone, Copy)]
 struct BuildOptions<'a> {
@@ -2077,6 +2136,15 @@ fn generate_and_build(
             eprintln!("dreamvm build: {error}");
             EXIT_BUILD_FAILED
         })?;
+        if options.verify_specs {
+            let applications: Vec<PathBuf> = produced
+                .applications()
+                .iter()
+                .chain(&manifest.applications)
+                .map(|app| manifest_dir.join(&app.path))
+                .collect();
+            verify_application_specs(&applications, manifest, &manifest_dir)?;
+        }
         let envs = rust_outer_build_env(manifest, manifest_path, &manifest_dir, &produced, options);
         let built =
             build_rust_outer_binary(&binary, &target, options.locked, &manifest.rust, &envs)?;
@@ -2211,45 +2279,13 @@ fn generate_and_build(
         );
         EXIT_BUILD_FAILED
     })?;
-    if options.verify_specs && !effective_manifest.applications.is_empty() {
-        let app_roots: Vec<PathBuf> = effective_manifest
+    if options.verify_specs {
+        let applications: Vec<PathBuf> = effective_manifest
             .applications
             .iter()
-            .map(|app| {
-                if app.path.is_absolute() {
-                    app.path.clone()
-                } else {
-                    manifest_dir.join(&app.path)
-                }
-            })
+            .map(|app| manifest_dir.join(&app.path))
             .collect();
-        match dreamvm_build::discover_beam_artifacts(&app_roots).and_then(|inputs| {
-            let library = crate::check_cmd::runtime_library_ebins(None);
-            dreamvm_build::verify_beam_artifacts(&inputs, false, &library)
-        }) {
-            Ok(report) if report.summary.is_clean() => {
-                eprintln!(
-                    "dreamvm build: --verify-specs verified {} BEAM module(s)",
-                    report.summary.checked_modules
-                );
-            }
-            Ok(report) => {
-                for diag in &report.summary.diagnostics {
-                    eprintln!(
-                        "dreamvm build: spec check {}:{}/{}: {}",
-                        diag.module.as_str(),
-                        diag.function.as_str(),
-                        diag.arity,
-                        diag.message
-                    );
-                }
-                return Err(EXIT_BUILD_FAILED);
-            }
-            Err(error) => {
-                eprintln!("dreamvm build: --verify-specs failed: {error}");
-                return Err(EXIT_BUILD_FAILED);
-            }
-        }
+        verify_application_specs(&applications, &effective_manifest, &manifest_dir)?;
     }
     let mut application_bundle = match materialize_application_bundle(
         &effective_manifest,
@@ -5435,6 +5471,7 @@ mod tests {
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
             project: ProjectSection::default(),
+            toolchain: ToolchainSection::default(),
         };
         let provenance = [dreamvm_resources::ApplicationBuildInfo {
             name: "probe".into(),
@@ -5482,6 +5519,7 @@ mod tests {
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
             project: ProjectSection::default(),
+            toolchain: ToolchainSection::default(),
         };
 
         materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
@@ -5532,6 +5570,7 @@ mod tests {
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
             project: ProjectSection::default(),
+            toolchain: ToolchainSection::default(),
         };
         materialize_application_bundle(&empty, dir.path(), &generated).unwrap();
         assert!(!generated.join(".dreamvm/applications").exists());
@@ -5578,6 +5617,7 @@ mod tests {
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
             project: ProjectSection::default(),
+            toolchain: ToolchainSection::default(),
         };
         materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
 
