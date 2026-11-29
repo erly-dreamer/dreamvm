@@ -1032,6 +1032,8 @@ pub fn shake_bundle_archives(
         }
     }
 
+    // Every reachable runtime application, included ones too, starts through
+    // its callback with the callback's arguments, which can name modules.
     for app_name in &reachable_apps {
         if let Some(res) = runtime_apps.get(app_name)
             && let Some(ref mc) = res.mod_callback
@@ -1042,6 +1044,11 @@ pub fn shake_bundle_archives(
                 &mut reachable,
                 &mut queue,
             );
+            let mut arg_atoms = HashSet::new();
+            collect_term_atoms(&mc.args, &mut arg_atoms);
+            for a in arg_atoms {
+                seed_mod(&a, &scanned_by_mod, &mut reachable, &mut queue);
+            }
         }
     }
 

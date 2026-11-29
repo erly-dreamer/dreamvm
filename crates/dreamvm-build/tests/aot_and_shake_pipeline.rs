@@ -569,14 +569,29 @@ fn tree_shaking_keeps_the_entry_module_and_start_applications() {
         zip_bytes: pack_application("roots_probe", "0.1.0", &app_root).unwrap(),
     }];
 
+    // `extra` starts the worker its callback arguments name, and includes
+    // `extra_inc`, which does the same.
     let rt_ebin = tmp.path().join("rt_ebin");
-    compile_erl(
-        &erlc,
-        &rt_ebin,
-        "extra_sup",
-        "-module(extra_sup).\n-export([start/2]).\nstart(_, _) -> {ok, self()}.\n",
-        &[],
-    );
+    for (module, src) in [
+        (
+            "extra_sup",
+            "-module(extra_sup).\n-export([start/2]).\nstart(_, Worker) -> Worker:start_link().\n",
+        ),
+        (
+            "extra_worker",
+            "-module(extra_worker).\n-export([start_link/0]).\nstart_link() -> {ok, self()}.\n",
+        ),
+        (
+            "extra_inc_sup",
+            "-module(extra_inc_sup).\n-export([start/2]).\nstart(_, Worker) -> Worker:start_link().\n",
+        ),
+        (
+            "extra_inc_worker",
+            "-module(extra_inc_worker).\n-export([start_link/0]).\nstart_link() -> {ok, self()}.\n",
+        ),
+    ] {
+        compile_erl(&erlc, &rt_ebin, module, src, &[]);
+    }
     let mut otp_cursor = Cursor::new(Vec::new());
     {
         let mut zw = zip::ZipWriter::new(&mut otp_cursor);
@@ -584,13 +599,29 @@ fn tree_shaking_keeps_the_entry_module_and_start_applications() {
             zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zw.start_file("lib/extra-1.0/ebin/extra.app", opts).unwrap();
         zw.write_all(
-            b"{application, extra, [{vsn, \"1.0\"}, {modules, [extra_sup]}, {applications, [kernel, stdlib]}, {mod, {extra_sup, []}}]}.",
+            b"{application, extra, [{vsn, \"1.0\"}, {modules, [extra_sup, extra_worker]}, \
+              {applications, [kernel, stdlib]}, {included_applications, [extra_inc]}, \
+              {mod, {extra_sup, extra_worker}}]}.",
         )
         .unwrap();
-        zw.start_file("lib/extra-1.0/ebin/extra_sup.beam", opts)
+        zw.start_file("lib/extra_inc-1.0/ebin/extra_inc.app", opts)
             .unwrap();
-        zw.write_all(&std::fs::read(rt_ebin.join("extra_sup.beam")).unwrap())
-            .unwrap();
+        zw.write_all(
+            b"{application, extra_inc, [{vsn, \"1.0\"}, {modules, [extra_inc_sup, extra_inc_worker]}, \
+              {applications, [kernel, stdlib]}, {mod, {extra_inc_sup, extra_inc_worker}}]}.",
+        )
+        .unwrap();
+        for (app, module) in [
+            ("extra", "extra_sup"),
+            ("extra", "extra_worker"),
+            ("extra_inc", "extra_inc_sup"),
+            ("extra_inc", "extra_inc_worker"),
+        ] {
+            zw.start_file(format!("lib/{app}-1.0/ebin/{module}.beam"), opts)
+                .unwrap();
+            zw.write_all(&std::fs::read(rt_ebin.join(format!("{module}.beam"))).unwrap())
+                .unwrap();
+        }
         zw.finish().unwrap();
     }
     let otp_zip = otp_cursor.into_inner();
@@ -633,5 +664,13 @@ fn tree_shaking_keeps_the_entry_module_and_start_applications() {
             "ebin/roots_probe_walkthrough.beam"
         ]
     );
-    assert_eq!(otp_beams, ["lib/extra-1.0/ebin/extra_sup.beam"]);
+    assert_eq!(
+        otp_beams,
+        [
+            "lib/extra-1.0/ebin/extra_sup.beam",
+            "lib/extra-1.0/ebin/extra_worker.beam",
+            "lib/extra_inc-1.0/ebin/extra_inc_sup.beam",
+            "lib/extra_inc-1.0/ebin/extra_inc_worker.beam",
+        ]
+    );
 }
