@@ -1,0 +1,46 @@
+# Start here: this file describes the whole service to DREAM.
+#
+# `dreamvm run` and `dreamvm test` read it during development, and
+# `dreamvm build` turns it into one executable, build/ops_demo, that contains
+# the Elixir runtime, the Mix application, and the Rust vault.
+
+[project]
+name = "ops_demo"
+runtime = "elixir"
+beam = { kind = "mix" }
+# Started before `entry`, and by `./build/ops_demo daemon`.
+start_apps = ["ops_demo"]
+# What `dreamvm run` and `./build/ops_demo run` call.
+entry = "Elixir.OpsDemo.Walkthrough:run/0"
+
+[rust]
+# The Rust crate linked into every VM this project starts.
+manifest = "native/vault_worker/Cargo.toml"
+
+[build]
+# Start from a boot image prepared at build time instead of loading and
+# checking every module at start-up.
+snapshot = true
+# Leave out modules the application can never call. The walkthrough is
+# reached only through `entry`, so it is listed here to keep it.
+shake = "modules"
+keep_modules = ["Elixir.OpsDemo.Walkthrough"]
+
+[observability]
+# Write fatal-fault crash dumps in DREAM's CBOR format, readable with
+# `dreamvm inspect crashdump` and `dreamvm top --dump`.
+crashdump = { format = "cbor", path = "ops_demo.dump.cbor" }
+
+# Settings for `dreamvm build`, which uses the `prod` profile by default.
+[profiles.prod.logging]
+level = "warning"
+
+[profiles.prod.observability]
+# `GET /healthz` and `GET /readyz` for a load balancer or Kubernetes probe.
+health_bind = "127.0.0.1:9090"
+
+# Settings for static Linux builds (`dreamvm build --target
+# x86_64-unknown-linux-musl`): compile BEAM code ahead of time only, so the
+# executable carries no runtime code generator.
+[targets.linux-musl.build]
+codegen = "aot-only"

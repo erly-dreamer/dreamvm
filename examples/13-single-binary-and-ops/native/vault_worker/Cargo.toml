@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "vault-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+# The default `full` profile: typed services that BEAM code can start.
+dreamvm = "=0.1.0-dev"

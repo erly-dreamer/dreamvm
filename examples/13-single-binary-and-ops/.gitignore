@@ -1,0 +1,7 @@
+/_build/
+/deps/
+/tmp/
+/build/
+/.dreamvm/
+*.dump.cbor
+erl_crash.dump*
