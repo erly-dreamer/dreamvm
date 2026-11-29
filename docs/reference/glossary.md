@@ -240,9 +240,7 @@ recent tail-call frames per actor once armed explicitly
 automatically on a qualifying crash or restart, so crashes inside
 tail-recursive loops keep caller history. `FlightRing` is a per-scheduler ring
 buffer of recent scheduling, message, and incident events included in CBOR
-crashdumps. (In `dreamvm.toml`, `[observability]` `flight_ring_events` and
-`shadow_stack_on_crash` are resolved in `dreamvm config effective` for host/SDK
-consumers rather than wired by `dreamvm daemon` startup today.) See
+crashdumps. See
 [Debugging](../guides/debugging.md) and
 [Observability](../guides/observability.md).
 

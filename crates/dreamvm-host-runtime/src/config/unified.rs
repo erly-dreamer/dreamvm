@@ -54,7 +54,6 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_NET_TICKTIME_MS: u64 = 60_000;
 const DEFAULT_LOG_RING_CAPACITY: usize = 1_024;
 const MAX_LOG_RING_CAPACITY: usize = 1 << 20;
-const DEFAULT_FLIGHT_RING_EVENTS: usize = 65_536;
 
 const VALID_LOG_LEVELS: &[&str] = &[
     "emergency",
@@ -888,12 +887,6 @@ pub struct ObservabilityTable {
     /// HTTP `/healthz` and `/readyz` bind address (enables listener when set).
     #[serde(default)]
     pub health_bind: Option<String>,
-    /// Per-scheduler flight-recorder ring events (`0` = disabled, else power of two; default `65536`).
-    #[serde(default)]
-    pub flight_ring_events: Option<usize>,
-    /// Auto-arm tail-call shadow stack on crash fingerprints (`true` by default).
-    #[serde(default)]
-    pub shadow_stack_on_crash: Option<bool>,
     /// Crashdump configuration.
     #[serde(default)]
     pub crashdump: Option<UnifiedCrashdumpTable>,
@@ -1439,16 +1432,6 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
             field: "observability.health_bind".to_owned(),
             value: bind.clone(),
             expected: "a host:port socket address",
-        });
-    }
-    if let Some(events) = ov.observability.flight_ring_events
-        && events != 0
-        && !events.is_power_of_two()
-    {
-        return Err(UnifiedConfigError::InvalidSetting {
-            field: "observability.flight_ring_events".to_owned(),
-            value: events.to_string(),
-            expected: "0 or a power of two (e.g. 65536)",
         });
     }
     if let Some(cd) = &ov.observability.crashdump
@@ -2206,10 +2189,6 @@ pub struct EffectiveDreamConfig {
     // [observability]
     /// HTTP `/healthz` and `/readyz` bind address (`None` = disabled).
     pub health_bind: Option<SocketAddr>,
-    /// Per-scheduler flight-recorder ring events (`0` = disabled).
-    pub flight_ring_events: usize,
-    /// Auto-arm shadow stack on crash fingerprints.
-    pub shadow_stack_on_crash: bool,
     /// Crashdump configuration.
     pub crashdump: CrashdumpConfig,
 
@@ -3340,20 +3319,6 @@ pub fn resolve_unified(
         },
         None,
     );
-    let (flight_ring_events, r_flight) = pick_layered(
-        None,
-        None,
-        &layers,
-        |o| o.observability.flight_ring_events,
-        DEFAULT_FLIGHT_RING_EVENTS,
-    );
-    let (shadow_stack_on_crash, r_shadow) = pick_layered(
-        None,
-        None,
-        &layers,
-        |o| o.observability.shadow_stack_on_crash,
-        true,
-    );
     let (cd_enabled, r_cd_enabled) = pick_layered(
         None,
         None,
@@ -3500,8 +3465,6 @@ pub fn resolve_unified(
         log_file: log_file.clone(),
         log_rotation,
         health_bind,
-        flight_ring_events,
-        shadow_stack_on_crash,
         crashdump: CrashdumpConfig {
             enabled: effective_cd_enabled,
             path: cd_path.clone(),
@@ -3743,16 +3706,6 @@ pub fn resolve_unified(
             "observability.health_bind",
             health_bind.map(|a| a.to_string()),
             r_health,
-        ),
-        uint_entry(
-            "observability.flight_ring_events",
-            flight_ring_events as u64,
-            r_flight,
-        ),
-        bool_entry(
-            "observability.shadow_stack_on_crash",
-            shadow_stack_on_crash,
-            r_shadow,
         ),
         bool_entry(
             "observability.crashdump.enabled",
@@ -4315,17 +4268,6 @@ mod tests {
         assert!(matches!(
             UnifiedDreamToml::parse(bad_rust_deps),
             Err(UnifiedConfigError::Toml(_))
-        ));
-
-        // Non-power-of-two `flight_ring_events` must fail cleanly.
-        let bad_ring = r#"
-            [observability]
-            flight_ring_events = 1000
-        "#;
-        assert!(matches!(
-            UnifiedDreamToml::parse(bad_ring),
-            Err(UnifiedConfigError::InvalidSetting { field, .. })
-                if field == "observability.flight_ring_events"
         ));
     }
 
