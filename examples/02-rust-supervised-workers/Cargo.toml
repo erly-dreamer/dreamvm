@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "rust-supervised-workers"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+# The `actors` profile links typed services, process homes, and supervision.
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["actors"] }
