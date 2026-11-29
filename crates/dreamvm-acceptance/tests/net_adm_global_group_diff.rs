@@ -188,7 +188,7 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
     // `net_adm:names/0` -> {ok, [{Name, Port}, ...]}
     // Called on n1 via RPC. The reply must be {ok, [{Name, Port}, ...]} where
     // `Name` is an Erlang charlist, which `cluster rpc` prints as its
-    // character codes (`[110, 97, 110, 49]`).
+    // character codes (`[110,97,110,49]`).
     let names_reply = lab
         .rpc(n1, "net_adm", "names", &[])
         .expect("cluster rpc net_adm:names/0 on n1 must succeed");
@@ -200,13 +200,13 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
     // the embedded EPMD only bound to 127.0.0.1 but net_adm:names/0 connects
     // to the hostname's IP address (which may be non-loopback).
     assert!(
-        names_reply.starts_with("{ok, ["),
+        names_reply.starts_with("{ok,["),
         "net_adm:names/0 on n1 must return {{ok, ...}} (not an error). \
          Got: {names_reply:?}"
     );
 
     // The registry must be non-empty: at minimum n1 itself is registered.
-    let has_ports = !names_reply.starts_with("{ok, []}");
+    let has_ports = !names_reply.starts_with("{ok,[]}");
     assert!(
         has_ports,
         "net_adm:names/0 must include at least one registered node (got an empty or \
@@ -215,7 +215,7 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
 
     // Verify the short name `nan1` is present by its character codes
     // (n=110, a=97, n=110, 1=49).
-    let has_nan1_codes = names_reply.contains("{[110, 97, 110, 49], ");
+    let has_nan1_codes = names_reply.contains("{[110,97,110,49],");
     assert!(
         has_nan1_codes,
         "net_adm:names/0 must include n1's own short name 'nan1' \

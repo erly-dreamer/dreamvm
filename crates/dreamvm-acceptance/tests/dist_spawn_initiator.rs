@@ -336,7 +336,7 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
     //   {result, ReplyStatus, ChildRanNode, DownReason}
     // ReplyStatus = ok, ChildRanNode = 'n2@127.0.0.1', DownReason = normal.
     //
-    // The `cluster rpc` verb prints the reply in Erlang term syntax; we assert
+    // The `cluster rpc` verb prints the reply as `io_lib:write/1` does; we assert
     // on substrings, the same way the smoke test asserts
     // `reply.contains("n1@127.0.0.1")`.
 
@@ -378,7 +378,7 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
 
 /// Whether the captured `{result, ReplyStatus, ...}` shows `ReplyStatus = ok`.
 ///
-/// The result tuple prints as `{result, ok, 'n2@127.0.0.1', normal}`. An
+/// The result tuple prints as `{result,ok,'n2@127.0.0.1',normal}`. An
 /// `{error, _}` / `no_reply` reply status would render the second element as a
 /// nested `{error, ...}` tuple or the `no_reply` atom instead of a bare `ok`, so
 /// the absence of those negative markers plus the presence of `ok` is the

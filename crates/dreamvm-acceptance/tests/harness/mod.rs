@@ -1338,7 +1338,7 @@ pub fn curl_post_json(port: u16, ca_pem: &Path, path: &str, body: &str) -> std::
 }
 
 /// Decode a non-empty Erlang charlist that `cluster rpc` printed as
-/// `[104, 105]` into a Rust String.
+/// `[104,105]` into a Rust String.
 pub fn decode_charlist(rendered: &str) -> Option<String> {
     let codes = rendered.trim().strip_prefix('[')?.strip_suffix(']')?;
     codes
@@ -1347,7 +1347,7 @@ pub fn decode_charlist(rendered: &str) -> Option<String> {
         .collect()
 }
 
-/// Whether a term that `cluster rpc` printed in Erlang syntax contains the
+/// Whether a term that `cluster rpc` printed contains the
 /// atom `atom`, bare or quoted, as a whole token, so `connected` does not
 /// match `send_never_connected`.
 pub fn has_atom(reply: &str, atom: &str) -> bool {
@@ -1357,7 +1357,7 @@ pub fn has_atom(reply: &str, atom: &str) -> bool {
             .any(|token| token == atom)
 }
 
-/// The first atom in a term that `cluster rpc` printed in Erlang syntax.
+/// The first atom in a term that `cluster rpc` printed.
 pub fn first_atom(reply: &str) -> Option<&str> {
     reply
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '.')))

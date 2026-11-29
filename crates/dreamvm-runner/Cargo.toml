@@ -65,6 +65,7 @@ distribution = [
     "dep:dreamvm-cluster",
     "dep:erly-dist",
     "erly-etf/ei",
+    "erly-etf/io-lib",
 ]
 dist-tls = ["distribution", "tls", "dreamvm-host-runtime/tls", "dreamvm-cluster?/tls"]
 dist-quic = ["distribution", "tls", "dreamvm-host-runtime/quic", "dreamvm-cluster?/quic"]
