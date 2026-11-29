@@ -621,8 +621,18 @@ impl std::task::Wake for FiberPoke {
 
 /// A supervisor delivery deferred while it waits on a child.
 pub(crate) enum SupDeferred {
-    Exit { pid: Pid, reason: Option<String> },
-    Call { req: OwnedTerm, from: ReplyTo },
+    Exit {
+        pid: Pid,
+        reason: Option<String>,
+    },
+    Call {
+        req: OwnedTerm,
+        from: ReplyTo,
+    },
+    /// Retry restarting from the child with this id after its start failed.
+    RetryRestart {
+        id: Atom,
+    },
 }
 
 impl SupDeferred {
@@ -7010,74 +7020,171 @@ fn run_supervisor<H: SupHost>(
                 deferred
             }
         };
-        let (exited_pid, reason_atom) = match next {
-            SupDeferred::Exit { pid, reason } => (pid, reason),
+        let restart_range: std::ops::Range<usize> = match next {
             SupDeferred::Call { req, from } => {
                 answer_supervisor_gen_call(&node, &entries, req, from);
                 continue;
             }
+            // supervisor.erl's `try_again_restart` restarts from the child that failed.
+            SupDeferred::RetryRestart { id } => {
+                let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
+                    continue;
+                };
+                match spec.strategy {
+                    SupervisorStrategy::OneForOne => idx..(idx + 1),
+                    SupervisorStrategy::RestForOne => idx..entries.len(),
+                    SupervisorStrategy::OneForAll => 0..entries.len(),
+                }
+            }
+            SupDeferred::Exit {
+                pid: exited_pid,
+                reason: reason_atom,
+            } => {
+                // Check if our parent supervisor asked us to shut down!
+                if parent_pid.as_ref() == Some(&exited_pid) {
+                    for entry in entries.iter_mut().rev() {
+                        shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
+                    }
+                    drop_guard.disarmed = true;
+                    let stop_reason = reason_atom.unwrap_or_else(|| "shutdown".to_owned());
+                    if stop_reason == "normal" {
+                        return Ok(());
+                    }
+                    return Err(ProcessExit::shutdown(stop_reason));
+                }
+
+                // Find the child entry matching `exited_pid`; ignore unrelated linked processes!
+                let Some(crashed_idx) = entries.iter().position(|e| {
+                    e.running
+                        .as_ref()
+                        .is_some_and(|inst| inst.handle.pid() == exited_pid)
+                }) else {
+                    continue;
+                };
+
+                if let Some(old_inst) = entries[crashed_idx].running.take() {
+                    let old_raw = old_inst.handle.raw_pid();
+                    let settle_dl = Instant::now() + Duration::from_millis(200);
+                    while node.core.is_alive_raw(old_raw) && Instant::now() < settle_dl {
+                        host.sup_sleep(Duration::from_millis(1));
+                    }
+                    tracker.remove_pid(old_raw);
+                }
+
+                let restart_policy = entries[crashed_idx].child.restart;
+                let is_significant = entries[crashed_idx].child.significant;
+
+                if !should_restart_child(restart_policy, reason_atom.as_deref()) {
+                    if restart_policy == RestartType::Temporary {
+                        entries.remove(crashed_idx);
+                    }
+                    // Check `auto_shutdown` for non-restarting significant child exit!
+                    let trigger_auto = match spec.auto_shutdown {
+                        AutoShutdown::Never => false,
+                        AutoShutdown::AnySignificant => is_significant,
+                        AutoShutdown::AllSignificant => {
+                            is_significant
+                                && !entries
+                                    .iter()
+                                    .any(|e| e.child.significant && e.running.is_some())
+                        }
+                    };
+                    if trigger_auto {
+                        for entry in entries.iter_mut().rev() {
+                            shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
+                        }
+                        drop_guard.disarmed = true;
+                        return Err(ProcessExit::shutdown("shutdown"));
+                    }
+                    continue;
+                }
+
+                // Child requires restart: check intensity first!
+                if !record_restart_within_intensity(
+                    &mut restart_history,
+                    spec.max_restarts,
+                    spec.period,
+                ) {
+                    for entry in entries.iter_mut().rev() {
+                        shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
+                    }
+                    drop_guard.disarmed = true;
+                    return Err(ProcessExit::shutdown("shutdown"));
+                }
+
+                // Determine group range to shut down (in reverse) and restart (in forward order).
+                match spec.strategy {
+                    SupervisorStrategy::OneForOne => crashed_idx..(crashed_idx + 1),
+                    SupervisorStrategy::OneForAll => {
+                        for idx in (0..entries.len()).rev() {
+                            if idx != crashed_idx {
+                                shutdown_sup_entry(
+                                    host,
+                                    &node,
+                                    &tracker,
+                                    &mut entries[idx],
+                                    &mut stashed,
+                                );
+                            }
+                        }
+                        // supervisor.erl's terminate_children/2 removes terminated
+                        // temporary children, so a group restart never restarts them.
+                        entries.retain(|e| {
+                            e.running.is_some() || e.child.restart != RestartType::Temporary
+                        });
+                        0..entries.len()
+                    }
+                    SupervisorStrategy::RestForOne => {
+                        for idx in ((crashed_idx + 1)..entries.len()).rev() {
+                            shutdown_sup_entry(
+                                host,
+                                &node,
+                                &tracker,
+                                &mut entries[idx],
+                                &mut stashed,
+                            );
+                        }
+                        // Only entries after the crashed child were terminated.
+                        let mut position = 0;
+                        entries.retain(|e| {
+                            position += 1;
+                            position <= crashed_idx + 1
+                                || e.running.is_some()
+                                || e.child.restart != RestartType::Temporary
+                        });
+                        crashed_idx..entries.len()
+                    }
+                }
+            }
         };
 
-        // Check if our parent supervisor asked us to shut down!
-        if parent_pid.as_ref() == Some(&exited_pid) {
-            for entry in entries.iter_mut().rev() {
-                shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
+        // Start the stopped children of the range in order.
+        let mut failed_at: Option<usize> = None;
+        for idx in restart_range.clone() {
+            if entries[idx].running.is_some() {
+                continue;
             }
-            drop_guard.disarmed = true;
-            let stop_reason = reason_atom.unwrap_or_else(|| "shutdown".to_owned());
-            if stop_reason == "normal" {
-                return Ok(());
+            let child_ref = &entries[idx].child;
+            let started = host.with_ready_wait(&node, &mut stashed, |wait| {
+                start_sup_entry(&node, sup_raw_pid, &tracker, child_ref, wait)
+            });
+            match started {
+                Ok(inst) => {
+                    entries[idx].running = Some(inst);
+                    entries[idx].restarting = false;
+                }
+                Err(_) => {
+                    entries[idx].restarting = true;
+                    failed_at = Some(idx);
+                    break;
+                }
             }
-            return Err(ProcessExit::shutdown(stop_reason));
         }
-
-        // Find the child entry matching `exited_pid`; ignore unrelated linked processes!
-        let Some(crashed_idx) = entries.iter().position(|e| {
-            e.running
-                .as_ref()
-                .is_some_and(|inst| inst.handle.pid() == exited_pid)
-        }) else {
+        let Some(failed_idx) = failed_at else {
             continue;
         };
 
-        if let Some(old_inst) = entries[crashed_idx].running.take() {
-            let old_raw = old_inst.handle.raw_pid();
-            let settle_dl = Instant::now() + Duration::from_millis(200);
-            while node.core.is_alive_raw(old_raw) && Instant::now() < settle_dl {
-                host.sup_sleep(Duration::from_millis(1));
-            }
-            tracker.remove_pid(old_raw);
-        }
-
-        let restart_policy = entries[crashed_idx].child.restart;
-        let is_significant = entries[crashed_idx].child.significant;
-
-        if !should_restart_child(restart_policy, reason_atom.as_deref()) {
-            if restart_policy == RestartType::Temporary {
-                entries.remove(crashed_idx);
-            }
-            // Check `auto_shutdown` for non-restarting significant child exit!
-            let trigger_auto = match spec.auto_shutdown {
-                AutoShutdown::Never => false,
-                AutoShutdown::AnySignificant => is_significant,
-                AutoShutdown::AllSignificant => {
-                    is_significant
-                        && !entries
-                            .iter()
-                            .any(|e| e.child.significant && e.running.is_some())
-                }
-            };
-            if trigger_auto {
-                for entry in entries.iter_mut().rev() {
-                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
-                }
-                drop_guard.disarmed = true;
-                return Err(ProcessExit::shutdown("shutdown"));
-            }
-            continue;
-        }
-
-        // Child requires restart: check intensity first!
+        // A restart attempt failed: count another restart against intensity!
         if !record_restart_within_intensity(&mut restart_history, spec.max_restarts, spec.period) {
             for entry in entries.iter_mut().rev() {
                 shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
@@ -7085,92 +7192,20 @@ fn run_supervisor<H: SupHost>(
             drop_guard.disarmed = true;
             return Err(ProcessExit::shutdown("shutdown"));
         }
-
-        // Determine group range to shut down (in reverse) and restart (in forward order).
-        let restart_range: std::ops::Range<usize> = match spec.strategy {
-            SupervisorStrategy::OneForOne => crashed_idx..(crashed_idx + 1),
-            SupervisorStrategy::OneForAll => {
-                for idx in (0..entries.len()).rev() {
-                    if idx != crashed_idx {
-                        shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
-                    }
-                }
-                // supervisor.erl's terminate_children/2 removes terminated
-                // temporary children, so a group restart never restarts them.
-                entries
-                    .retain(|e| e.running.is_some() || e.child.restart != RestartType::Temporary);
-                0..entries.len()
+        if matches!(spec.strategy, SupervisorStrategy::OneForAll) {
+            for idx in restart_range.rev() {
+                shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
             }
-            SupervisorStrategy::RestForOne => {
-                for idx in ((crashed_idx + 1)..entries.len()).rev() {
-                    shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
-                }
-                // Only entries after the crashed child were terminated.
-                let mut position = 0;
-                entries.retain(|e| {
-                    position += 1;
-                    position <= crashed_idx + 1
-                        || e.running.is_some()
-                        || e.child.restart != RestartType::Temporary
-                });
-                crashed_idx..entries.len()
-            }
-        };
-
-        // Restart the affected range, retrying against `intensity` if a child start fails!
-        'retry_group: loop {
-            let mut failed_at: Option<usize> = None;
-            for idx in restart_range.clone() {
-                if entries[idx].running.is_some() {
-                    continue;
-                }
-                let child_ref = &entries[idx].child;
-                let started = host.with_ready_wait(&node, &mut stashed, |wait| {
-                    start_sup_entry(&node, sup_raw_pid, &tracker, child_ref, wait)
-                });
-                match started {
-                    Ok(inst) => {
-                        entries[idx].running = Some(inst);
-                        entries[idx].restarting = false;
-                    }
-                    Err(_) => {
-                        entries[idx].restarting = true;
-                        failed_at = Some(idx);
-                        break;
-                    }
-                }
-            }
-
-            let Some(_fail_idx) = failed_at else {
-                break 'retry_group;
-            };
-
-            // A restart attempt failed: count another restart against intensity!
-            if !record_restart_within_intensity(
-                &mut restart_history,
-                spec.max_restarts,
-                spec.period,
-            ) {
-                for entry in entries.iter_mut().rev() {
-                    shutdown_sup_entry(host, &node, &tracker, entry, &mut stashed);
-                }
-                drop_guard.disarmed = true;
-                return Err(ProcessExit::shutdown("shutdown"));
-            }
-
-            if matches!(spec.strategy, SupervisorStrategy::OneForAll) {
-                for idx in restart_range.clone().rev() {
-                    shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
-                }
-            }
-            // Answer calls that arrived before any pending exit.
-            while let Some(SupDeferred::Call { req, from }) =
-                stashed.pop_front_if(|d| matches!(d, SupDeferred::Call { .. }))
-            {
-                answer_supervisor_gen_call(&node, &entries, req, from);
-            }
-            host.sup_sleep(Duration::from_millis(2));
         }
+        // Queue the retry behind everything already received, as supervisor.erl casts
+        // `try_again_restart` to itself, so an earlier parent exit or call goes first.
+        while let Some(delivery) = host.sup_try_recv() {
+            stashed.extend(SupDeferred::from_delivery(delivery));
+        }
+        stashed.push_back(SupDeferred::RetryRestart {
+            id: entries[failed_idx].child.id.clone(),
+        });
+        host.sup_sleep(Duration::from_millis(2));
     }
 }
 

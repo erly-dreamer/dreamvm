@@ -1,14 +1,14 @@
 //! A linked Rust supervisor answers `supervisor` calls the way OTP's
-//! `supervisor.erl` does while a child is still starting: deferred calls and
-//! exits run in arrival order, and `count_children/1` counts only live
-//! children as active.
+//! `supervisor.erl` does while a child is still starting or restarting:
+//! deferred calls, exits, and restart retries run in arrival order, and
+//! `count_children/1` counts only live children as active.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dreamvm_host_runtime::{
-    Child, ProcessSpec, ShutdownOutcome, SupervisorSpec, Vm, VmConfig, atom,
+    Child, ProcessExit, ProcessSpec, ShutdownOutcome, SupervisorSpec, Vm, VmConfig, atom,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, Pid};
@@ -39,14 +39,18 @@ exit_then_call(Sup, Request) ->
     sup_holder ! {exit_then_call, self(), Sup, Request},
     receive {_, sent} -> ok end.
 
-%% Calls the supervisor, then kills `Victim`, so the call is queued before
-%% the victim's exit.
+%% Calls the supervisor, then kills `Victim` and waits for it to die, so the
+%% call is queued before the victim's exit and the victim is dead before the
+%% supervisor can answer.
 call_then_kill(Sup, Request, Victim) ->
     Self = self(),
     Caller = spawn(fun() ->
         Mon = monitor(process, Sup),
         Sup ! {'$gen_call', {self(), Mon}, Request},
-        exit(whereis(Victim), kill),
+        VictimPid = whereis(Victim),
+        VictimMon = monitor(process, VictimPid),
+        exit(VictimPid, kill),
+        receive {'DOWN', VictimMon, process, VictimPid, _} -> ok end,
         Self ! {self(), sent},
         await(Mon)
     end),
@@ -221,5 +225,81 @@ fn count_children_counts_only_live_children_as_active() {
         ]
     );
     drop(supervisor);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// A worker whose first start crashes soon after it is ready and whose later
+/// starts each fail after `start_delay`, reporting every failed start.
+fn flaky_worker(id: &str, start_delay: Duration, failures: Sender<()>) -> Child {
+    let starts = std::sync::atomic::AtomicUsize::new(0);
+    Child::process(atom(id), move || {
+        let first = starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        let failures = failures.clone();
+        ProcessSpec::thread(move |mut ctx| {
+            if first {
+                ctx.ready();
+                std::thread::sleep(Duration::from_millis(20));
+                return Err(ProcessExit::stop("boom"));
+            }
+            std::thread::sleep(start_delay);
+            let _ = failures.send(());
+            Err(ProcessExit::stop("start_failed"))
+        })
+    })
+}
+
+#[test]
+fn a_parent_exit_during_failing_restarts_stops_the_supervisor() {
+    let vm = boot();
+    let node = vm.node().clone();
+    let holder: Pid = node
+        .eval_blocking("linked_sup_probe", "holder", &[] as &[Atom], TIMEOUT)
+        .expect("holder spawns");
+
+    // Each failed start outlasts the intensity period, so the restarts never
+    // exhaust it.
+    let (failures_tx, failures_rx) = channel();
+    let supervisor = node
+        .spawn_supervisor_linked_blocking(
+            SupervisorSpec::new()
+                .named(atom("retrying_sup"))
+                .intensity(1, Duration::from_millis(50))
+                .child(flaky_worker(
+                    "flaky",
+                    Duration::from_millis(100),
+                    failures_tx,
+                )),
+            holder,
+        )
+        .expect("supervisor starts");
+    for _ in 0..2 {
+        failures_rx.recv_timeout(TIMEOUT).expect("restart fails");
+    }
+
+    let _: Atom = node
+        .eval_blocking(
+            "linked_sup_probe",
+            "exit_then_call",
+            &[atom("retrying_sup"), atom("which_children")],
+            TIMEOUT,
+        )
+        .expect("exit and call sent");
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while supervisor.is_alive() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restart retries kept the parent exit waiting"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (tag, _): (Atom, OwnedTerm) = node
+        .eval_blocking(
+            "linked_sup_probe",
+            "outcome",
+            &[atom("sup_holder")],
+            TIMEOUT,
+        )
+        .expect("call outcome");
+    assert_eq!(tag, atom("down"));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
