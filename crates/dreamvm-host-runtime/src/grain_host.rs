@@ -6568,6 +6568,27 @@ impl GrainHost {
         self.clear_local_branch(key);
     }
 
+    /// The local resident of `key`, retiring a minority-branch activation whose node is
+    /// back in the majority so the caller routes to the main copy instead.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn local_async_resident(
+        &self,
+        key: &GrainKey,
+        options: GrainOptions,
+    ) -> Option<AsyncGrainHandle> {
+        let mut residents = self
+            .async_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let handle = residents.get(key)?;
+        if handle.minority_branch && self.minority_branch_healed(key, options) {
+            self.retire_healed_branch(key, handle);
+            residents.remove(key);
+            return None;
+        }
+        Some(handle.clone())
+    }
+
     fn remove_sync_resident(&self, key: &GrainKey, epoch: GrainEpoch) {
         self.directory.invalidate_if_epoch_at_most(key, epoch);
         let mut map = self
@@ -9245,13 +9266,7 @@ impl GrainHost {
             }
         }
 
-        let local_handle = self
-            .async_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .cloned();
-        if let Some(handle) = local_handle
+        if let Some(handle) = self.local_async_resident(key, options)
             && handle
                 .tx
                 .send(GrainEnvelope::Cast {
@@ -9366,21 +9381,7 @@ impl GrainHost {
         // Check local Rust resident fast path (0 hops). Send directly to `handle.tx` so if the grain
         // is mid-handoff it captures into `rx` (zero duplicate activation!), and if `tx` just
         // closed for `GrainMoved`, we fall right through to `directory` -> `target_node`!
-        let local_handle = {
-            let mut residents = self
-                .async_residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match residents.get(key) {
-                Some(h) if h.minority_branch && self.minority_branch_healed(key, options) => {
-                    self.retire_healed_branch(key, h);
-                    residents.remove(key);
-                    None
-                }
-                other => other.cloned(),
-            }
-        };
-        if let Some(handle) = local_handle {
+        if let Some(handle) = self.local_async_resident(key, options) {
             let (reply, rx) = ReplyResponder::new_async();
             let env = GrainEnvelope::Call {
                 chain_id: cid,

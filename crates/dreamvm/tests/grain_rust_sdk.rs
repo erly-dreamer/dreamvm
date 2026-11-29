@@ -2437,7 +2437,7 @@ mod cluster_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = i64;
 
         const MERGE: Option<dreamvm::grain::MergeFn<i64>> = Some(|main, branch, _meta| {
             *main += branch;
@@ -2453,6 +2453,11 @@ mod cluster_sdk_tests {
                 *n += delta;
                 *n
             }))
+        }
+
+        async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.update(|n| *n += delta);
+            Ok(())
         }
     }
 
@@ -2561,9 +2566,17 @@ mod cluster_sdk_tests {
                 .await,
             Ok(1)
         );
-        // The formerly cut-off node reaches the merged main copy on its first call.
-        assert_eq!(from_cut.call(0).await, Ok(141));
-        assert_eq!(from_owner.call(0).await, Ok(141));
+        // The formerly cut-off node's first message reaches the merged main copy.
+        from_cut.cast(5).expect("cast");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while from_owner.call(0).await != Ok(146) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cast never reached the main copy"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(from_cut.call(0).await, Ok(146));
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
