@@ -7479,10 +7479,10 @@ impl BirthMonitorReceipt {
 }
 
 impl ProcessHandle {
-    /// Immediate `RawWord` PID.
+    /// The VM-internal word for this process's pid.
     #[inline]
     #[must_use]
-    pub const fn raw_pid(&self) -> RawWord {
+    pub(crate) const fn raw_pid(&self) -> RawWord {
         self.core.raw_pid()
     }
 
@@ -7583,7 +7583,12 @@ impl ProcessHandle {
     }
 
     /// Waits up to `timeout` for this process to exit and returns its exit
-    /// reason (`noproc` when it is already gone).
+    /// reason.
+    ///
+    /// The wait monitors the process, so a process that already exited
+    /// reports `noproc`, as `erlang:monitor/2` does for a dead pid. To get the
+    /// real reason however quickly the process exits, spawn it with
+    /// [`Node::spawn_monitored`] and wait on its [`BirthMonitorReceipt`].
     ///
     /// # Errors
     ///
@@ -7597,7 +7602,8 @@ impl ProcessHandle {
         })
     }
 
-    /// Waits for this process to exit and returns its exit reason.
+    /// Waits for this process to exit and returns its exit reason, or
+    /// `noproc` when it already exited (see [`Self::wait_timeout_blocking`]).
     ///
     /// # Errors
     ///
