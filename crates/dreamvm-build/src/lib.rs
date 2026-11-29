@@ -93,7 +93,7 @@ pub use snapshot::{
 };
 pub use spec_check::{
     BeamArtifactInput, ProjectSpecReport, SpecBuildError, SpecDiagnostic, SpecDiagnosticKind,
-    VerifiedArtifact, discover_beam_artifacts, verify_beam_artifacts,
+    VerifiedArtifact, discover_beam_artifacts, runtime_library_ebins, verify_beam_artifacts,
 };
 
 /// Compiles the Rust snippets in the application assembly reference.

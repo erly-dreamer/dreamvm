@@ -212,7 +212,32 @@ pub fn discover_beam_artifacts(
     Ok(artifacts)
 }
 
+/// The `ebin` directories of every application under each OTP or Elixir
+/// installation root (`<root>/lib/<app>/ebin`), in a stable order, for
+/// [`verify_beam_artifacts`] to resolve standard-library types against.
+#[must_use]
+pub fn runtime_library_ebins(roots: &[&Path]) -> Vec<PathBuf> {
+    let mut ebins = Vec::new();
+    for root in roots {
+        let Ok(apps) = std::fs::read_dir(root.join("lib")) else {
+            continue;
+        };
+        let mut found: Vec<PathBuf> = apps
+            .flatten()
+            .map(|app| app.path().join("ebin"))
+            .filter(|ebin| ebin.is_dir())
+            .collect();
+        found.sort();
+        ebins.extend(found);
+    }
+    ebins
+}
+
 /// Runs cross-module static spec and behaviour verification over `inputs`.
+///
+/// A spec that references a type of a module outside `inputs`, such as
+/// `String.t()` or `Inspect.Opts.t()`, resolves against `<Module>.beam` in the
+/// first of `library_ebins` that holds it (see [`runtime_library_ebins`]).
 ///
 /// When `stamp` is `true`, clean modules whose `.beam` bytes do not yet carry
 /// `{dreamvm_spec_verified, [true]}` are stamped in-place on disk with
@@ -225,7 +250,14 @@ pub fn discover_beam_artifacts(
 pub fn verify_beam_artifacts(
     inputs: &[BeamArtifactInput],
     stamp: bool,
+    library_ebins: &[PathBuf],
 ) -> Result<ProjectSpecReport, SpecBuildError> {
+    let library = |module: &Atom| {
+        let file = format!("{}.beam", module.as_str());
+        library_ebins
+            .iter()
+            .find_map(|ebin| std::fs::read(ebin.join(&file)).ok())
+    };
     let mut module_atoms = Vec::with_capacity(inputs.len());
     for item in inputs {
         let atom =
@@ -242,7 +274,7 @@ pub fn verify_beam_artifacts(
         .collect();
 
     if !stamp {
-        let summary = check_beam_modules(&check_inputs)?;
+        let summary = check_beam_modules(&check_inputs, &library)?;
         let mut artifacts = Vec::with_capacity(inputs.len());
         for item in inputs {
             let verified = is_spec_verified(&item.beam_bytes).unwrap_or(false);
@@ -257,7 +289,7 @@ pub fn verify_beam_artifacts(
         return Ok(ProjectSpecReport { summary, artifacts });
     }
 
-    let verified_res = verify_and_stamp_modules(&check_inputs)?;
+    let verified_res = verify_and_stamp_modules(&check_inputs, &library)?;
     let mut artifacts = Vec::with_capacity(inputs.len());
     for (orig, out) in inputs.iter().zip(verified_res.modules) {
         let changed = out.beam_bytes != orig.beam_bytes;

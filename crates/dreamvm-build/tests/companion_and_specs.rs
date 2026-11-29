@@ -122,7 +122,8 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
     let artifacts = discover_beam_artifacts(std::slice::from_ref(&ebin)).expect("discover beams");
     assert_eq!(artifacts.len(), 2);
 
-    let report_nostamp = verify_beam_artifacts(&artifacts, false).expect("check without stamp");
+    let report_nostamp =
+        verify_beam_artifacts(&artifacts, false, &[]).expect("check without stamp");
     assert!(
         report_nostamp.summary.is_clean(),
         "unexpected diags: {:?}",
@@ -130,7 +131,7 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
     );
     assert!(report_nostamp.artifacts.iter().all(|a| !a.stamped_on_disk));
 
-    let report_stamp = verify_beam_artifacts(&artifacts, true).expect("check and stamp");
+    let report_stamp = verify_beam_artifacts(&artifacts, true, &[]).expect("check and stamp");
     assert!(report_stamp.summary.is_clean());
     assert!(
         report_stamp

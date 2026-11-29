@@ -17,6 +17,10 @@ use erly_types_stdlib::beam_check::{
     verify_and_stamp_modules,
 };
 
+fn no_library(_module: &Atom) -> Option<Vec<u8>> {
+    None
+}
+
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
@@ -111,7 +115,7 @@ fetch(_Key) -> {ok, 1}.
         BeamModuleInput::new(Atom::known("store_beh"), &beh_beam),
         BeamModuleInput::new(Atom::known("mem_store"), &impl_beam),
     ];
-    let verified = verify_and_stamp_modules(&inputs).expect("verify clean erlang");
+    let verified = verify_and_stamp_modules(&inputs, &no_library).expect("verify clean erlang");
     assert!(
         verified.summary.is_clean(),
         "unexpected diagnostics: {:?}",
@@ -157,7 +161,7 @@ bad_remote(_) -> ok.
         BeamModuleInput::new(Atom::known("codec_beh"), &beh_beam),
         BeamModuleInput::new(Atom::known("bad_codec"), &bad_impl),
     ];
-    let summary = check_beam_modules(&inputs).expect("check bad erlang");
+    let summary = check_beam_modules(&inputs, &no_library).expect("check bad erlang");
     assert!(!summary.is_clean());
     assert!(summary.diagnostics.iter().any(|d| {
         d.module.as_str() == "bad_codec"
@@ -217,7 +221,7 @@ end
         BeamModuleInput::new(Atom::known("Elixir.WorkerBeh"), &beh_beam),
         BeamModuleInput::new(Atom::known("Elixir.MyWorker"), &impl_beam),
     ];
-    let verified = verify_and_stamp_modules(&inputs).expect("verify clean elixir");
+    let verified = verify_and_stamp_modules(&inputs, &no_library).expect("verify clean elixir");
     assert!(
         verified.summary.is_clean(),
         "unexpected Elixir diagnostics: {:?}",
@@ -259,7 +263,7 @@ end
         BeamModuleInput::new(Atom::known("Elixir.BadBeh"), &beh_beam),
         BeamModuleInput::new(Atom::known("Elixir.BadImpl"), &bad_impl),
     ];
-    let summary = check_beam_modules(&inputs).expect("check bad elixir");
+    let summary = check_beam_modules(&inputs, &no_library).expect("check bad elixir");
     assert!(!summary.is_clean());
     assert!(summary.diagnostics.iter().any(|d| {
         d.module.as_str() == "Elixir.BadImpl"
@@ -306,10 +310,13 @@ auth(_Tok) -> ok.
 "#,
     );
 
-    let omit_summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("ov_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("ov_omitted"), &omitted_impl),
-    ])
+    let omit_summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("ov_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("ov_omitted"), &omitted_impl),
+        ],
+        &no_library,
+    )
     .expect("check omitted clause");
     assert!(omit_summary.diagnostics.iter().any(|d| {
         d.module.as_str() == "ov_omitted"
@@ -341,10 +348,13 @@ auth(_Tok) -> ok.
 "#,
     );
 
-    let clean_summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("ov_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("ov_collapsed"), &collapsed_impl),
-    ])
+    let clean_summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("ov_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("ov_collapsed"), &collapsed_impl),
+        ],
+        &no_library,
+    )
     .expect("check union-collapsed clause");
     assert!(
         clean_summary.is_clean(),
@@ -357,10 +367,13 @@ auth(_Tok) -> ok.
 fn spec_check_error_exposes_typed_source_chain() {
     // A non-.beam payload fails parsing; the returned error must expose the
     // underlying `BeamError` through the standard `Error::source` chain.
-    let err = check_beam_modules(&[BeamModuleInput::new(
-        Atom::known("not_really_a_module"),
-        b"FOR1\x00\x00\x00\x08BEAMgarbage",
-    )])
+    let err = check_beam_modules(
+        &[BeamModuleInput::new(
+            Atom::known("not_really_a_module"),
+            b"FOR1\x00\x00\x00\x08BEAMgarbage",
+        )],
+        &no_library,
+    )
     .expect_err("corrupt container must fail");
     let source = std::error::Error::source(&err).expect("typed cause exposed via source()");
     assert!(
@@ -382,10 +395,13 @@ fn duplicate_module_labels_are_rejected() {
 f() -> ok.
 "#,
     );
-    let err = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("dup_mod"), &beam),
-        BeamModuleInput::new(Atom::known("dup_mod"), &beam),
-    ])
+    let err = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("dup_mod"), &beam),
+            BeamModuleInput::new(Atom::known("dup_mod"), &beam),
+        ],
+        &no_library,
+    )
     .expect_err("a repeated module identity has no coherent admission rule");
     assert!(
         matches!(err, SpecCheckError::DuplicateModule { .. }),
@@ -406,8 +422,11 @@ fn label_mismatch_with_artifact_identity_is_rejected() {
 f() -> ok.
 "#,
     );
-    let err = check_beam_modules(&[BeamModuleInput::new(Atom::known("wrong_label"), &beam)])
-        .expect_err("the input label must match the artifact's module identity");
+    let err = check_beam_modules(
+        &[BeamModuleInput::new(Atom::known("wrong_label"), &beam)],
+        &no_library,
+    )
+    .expect_err("the input label must match the artifact's module identity");
     let SpecCheckError::ModuleMismatch { module, artifact } = &err else {
         panic!("expected ModuleMismatch, got: {err}");
     };
@@ -446,8 +465,11 @@ f() -> ok.
 "#,
     );
     let patched = patch_expt_arity(&beam, 0, 300);
-    let err = check_beam_modules(&[BeamModuleInput::new(Atom::known("arity_mod"), &patched)])
-        .expect_err("an export arity the BEAM format cannot represent must fail loudly");
+    let err = check_beam_modules(
+        &[BeamModuleInput::new(Atom::known("arity_mod"), &patched)],
+        &no_library,
+    )
+    .expect_err("an export arity the BEAM format cannot represent must fail loudly");
     let SpecCheckError::UnsupportedExportArity { arity, .. } = &err else {
         panic!("expected UnsupportedExportArity, got: {err}");
     };
@@ -511,10 +533,13 @@ g() -> ok.
         ),
     );
 
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("wide_provider"), &provider),
-        BeamModuleInput::new(Atom::known("wide_ref"), &reference),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("wide_provider"), &provider),
+            BeamModuleInput::new(Atom::known("wide_ref"), &reference),
+        ],
+        &no_library,
+    )
     .expect("check wide remote application");
     let diag = summary
         .diagnostics
@@ -582,8 +607,11 @@ f() -> ok.
     // still names `mem_store`. The label matches the renamed container, so
     // the atom-table check passes; the debug metadata check must reject.
     let patched = rename_module_atom_same_length(&beam, "mem_storx");
-    let err = check_beam_modules(&[BeamModuleInput::new(Atom::known("mem_storx"), &patched)])
-        .expect_err("debug metadata must agree with the artifact identity");
+    let err = check_beam_modules(
+        &[BeamModuleInput::new(Atom::known("mem_storx"), &patched)],
+        &no_library,
+    )
+    .expect_err("debug metadata must agree with the artifact identity");
     let SpecCheckError::ModuleMismatch { module, artifact } = &err else {
         panic!("expected ModuleMismatch, got: {err}");
     };
@@ -605,8 +633,11 @@ end
         "Elixir.IdBeh",
     );
     let patched = rename_module_atom_same_length(&beam, "Elixir.IdBem");
-    let err = check_beam_modules(&[BeamModuleInput::new(Atom::known("Elixir.IdBem"), &patched)])
-        .expect_err("Elixir metadata must agree with the artifact identity");
+    let err = check_beam_modules(
+        &[BeamModuleInput::new(Atom::known("Elixir.IdBem"), &patched)],
+        &no_library,
+    )
+    .expect_err("Elixir metadata must agree with the artifact identity");
     let SpecCheckError::ModuleMismatch { module, artifact } = &err else {
         panic!("expected ModuleMismatch, got: {err}");
     };
@@ -657,10 +688,13 @@ run(_) -> ok.
 
     // The provider carries no typed callback evidence: the pair is skipped,
     // not counted, and nothing is diagnosable.
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("bare_beh"), &provider),
-        BeamModuleInput::new(Atom::known("bare_impl"), &impl_beam),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("bare_beh"), &provider),
+            BeamModuleInput::new(Atom::known("bare_impl"), &impl_beam),
+        ],
+        &no_library,
+    )
     .expect("check stripped batch");
     assert!(
         summary.is_clean(),
@@ -672,10 +706,13 @@ run(_) -> ok.
         "a provider without callback metadata is not a checked pair"
     );
 
-    let verified = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("bare_beh"), &provider),
-        BeamModuleInput::new(Atom::known("bare_impl"), &impl_beam),
-    ])
+    let verified = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("bare_beh"), &provider),
+            BeamModuleInput::new(Atom::known("bare_impl"), &impl_beam),
+        ],
+        &no_library,
+    )
     .expect("verify stripped batch");
     let inputs: std::collections::BTreeMap<&str, &[u8]> = [
         ("bare_beh", provider.as_slice()),
@@ -725,10 +762,13 @@ run(_) -> ok.
 "#,
     );
 
-    let verified = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("mixed_beh"), &provider),
-        BeamModuleInput::new(Atom::known("mixed_impl"), &impl_beam),
-    ])
+    let verified = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("mixed_beh"), &provider),
+            BeamModuleInput::new(Atom::known("mixed_impl"), &impl_beam),
+        ],
+        &no_library,
+    )
     .expect("verify mixed batch");
     assert!(verified.summary.is_clean());
     let by_module: std::collections::BTreeMap<&str, bool> = verified
@@ -773,10 +813,13 @@ fetch(_Key) -> {ok, 1}.
     );
 
     // First run: impl is clean and stamped.
-    let first = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("store_beh"), &beh_v1),
-        BeamModuleInput::new(Atom::known("mem_store"), &impl_beam),
-    ])
+    let first = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("store_beh"), &beh_v1),
+            BeamModuleInput::new(Atom::known("mem_store"), &impl_beam),
+        ],
+        &no_library,
+    )
     .expect("initial clean run");
     let stamped_impl = first
         .modules
@@ -800,10 +843,13 @@ fetch(_Key) -> {ok, 1}.
 -callback fetch(key()) -> {ok, pos_integer()}.
 "#,
     );
-    let second = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("store_beh"), &beh_v2),
-        BeamModuleInput::new(Atom::known("mem_store"), &stamped_impl.beam_bytes.clone()),
-    ])
+    let second = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("store_beh"), &beh_v2),
+            BeamModuleInput::new(Atom::known("mem_store"), &stamped_impl.beam_bytes.clone()),
+        ],
+        &no_library,
+    )
     .expect("recheck against stricter callback");
     assert!(!second.summary.is_clean(), "mismatch must be reported");
     let rechecked = second
@@ -842,10 +888,13 @@ run(_) -> ok.
     );
 
     // First run stamps both modules.
-    let first = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("idem_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("idem_impl"), &impl_beam),
-    ])
+    let first = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("idem_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("idem_impl"), &impl_beam),
+        ],
+        &no_library,
+    )
     .expect("first stamping run");
     assert!(first.modules.iter().all(|m| m.spec_verified));
     let beh_stamped = &first
@@ -862,18 +911,21 @@ run(_) -> ok.
 
     // Second run over the already stamped bytes: byte-identical outputs,
     // no re-encode.
-    let second = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("idem_beh"), beh_stamped),
-        BeamModuleInput::new(
-            Atom::known("idem_impl"),
-            &first
-                .modules
-                .iter()
-                .find(|m| m.module.as_str() == "idem_impl")
-                .expect("impl output")
-                .beam_bytes,
-        ),
-    ])
+    let second = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("idem_beh"), beh_stamped),
+            BeamModuleInput::new(
+                Atom::known("idem_impl"),
+                &first
+                    .modules
+                    .iter()
+                    .find(|m| m.module.as_str() == "idem_impl")
+                    .expect("impl output")
+                    .beam_bytes,
+            ),
+        ],
+        &no_library,
+    )
     .expect("idempotent re-run");
     assert!(second.summary.is_clean());
     assert!(second.modules.iter().all(|m| m.spec_verified));
@@ -915,10 +967,13 @@ run(_) -> error.
 "#,
     );
 
-    let verified = verify_and_stamp_modules(&[
-        BeamModuleInput::new(Atom::known("strict_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("strict_impl"), &bad_impl),
-    ])
+    let verified = verify_and_stamp_modules(
+        &[
+            BeamModuleInput::new(Atom::known("strict_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("strict_impl"), &bad_impl),
+        ],
+        &no_library,
+    )
     .expect("verify failing unstamped batch");
     let impl_out = verified
         .modules
@@ -947,8 +1002,11 @@ fn empty_domain_diagnostics_name_their_clause() {
 g(X) -> X.
 "#,
     );
-    let summary = check_beam_modules(&[BeamModuleInput::new(Atom::known("empty_clauses"), &beam)])
-        .expect("check empty-domain spec");
+    let summary = check_beam_modules(
+        &[BeamModuleInput::new(Atom::known("empty_clauses"), &beam)],
+        &no_library,
+    )
+    .expect("check empty-domain spec");
     let msgs: Vec<&str> = summary
         .diagnostics
         .iter()
@@ -979,8 +1037,11 @@ fn unresolved_remote_diagnostics_name_their_occurrence() {
 h(X) -> X.
 "#,
     );
-    let summary = check_beam_modules(&[BeamModuleInput::new(Atom::known("two_unresolved"), &beam)])
-        .expect("check unresolved remote types");
+    let summary = check_beam_modules(
+        &[BeamModuleInput::new(Atom::known("two_unresolved"), &beam)],
+        &no_library,
+    )
+    .expect("check unresolved remote types");
     let mut msgs: Vec<&str> = summary
         .diagnostics
         .iter()
@@ -1037,10 +1098,13 @@ f(_) -> error.
         ),
     );
 
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("deep_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("deep_impl_bad"), &bad_impl),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("deep_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("deep_impl_bad"), &bad_impl),
+        ],
+        &no_library,
+    )
     .expect("check deep-type callback");
     assert!(
         summary.diagnostics.iter().any(|d| {
@@ -1084,10 +1148,13 @@ u(_) -> banana.
         ),
     );
 
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("deep_union_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("deep_union_impl"), &bad_impl),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("deep_union_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("deep_union_impl"), &bad_impl),
+        ],
+        &no_library,
+    )
     .expect("check deep-union callback");
     assert!(
         summary.diagnostics.iter().any(|d| {
@@ -1135,10 +1202,13 @@ v(_) -> error.
         ),
     );
 
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("deep_alias_beh"), &beh_beam),
-        BeamModuleInput::new(Atom::known("deep_alias_impl"), &bad_impl),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("deep_alias_beh"), &beh_beam),
+            BeamModuleInput::new(Atom::known("deep_alias_impl"), &bad_impl),
+        ],
+        &no_library,
+    )
     .expect("check deep-alias callback");
     assert!(
         summary.diagnostics.iter().any(|d| {
@@ -1186,10 +1256,13 @@ h(X) -> X.
 "#,
     );
 
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("otp_remote_types"), &beam),
-        BeamModuleInput::new(Atom::known("still_unresolved"), &control),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("otp_remote_types"), &beam),
+            BeamModuleInput::new(Atom::known("still_unresolved"), &control),
+        ],
+        &no_library,
+    )
     .expect("check exported OTP stdlib remote types");
     let unresolved: Vec<&str> = summary
         .diagnostics
@@ -1264,11 +1337,14 @@ h(X) -> X.
 "#,
     );
 
-    let summary = check_beam_modules(&[
-        BeamModuleInput::new(Atom::known("otp_more_types"), &corpus),
-        BeamModuleInput::new(Atom::known("otp_external_types"), &external),
-        BeamModuleInput::new(Atom::known("still_unresolved_too"), &control),
-    ])
+    let summary = check_beam_modules(
+        &[
+            BeamModuleInput::new(Atom::known("otp_more_types"), &corpus),
+            BeamModuleInput::new(Atom::known("otp_external_types"), &external),
+            BeamModuleInput::new(Atom::known("still_unresolved_too"), &control),
+        ],
+        &no_library,
+    )
     .expect("check corpus opaque and external exported types");
     let unresolved: Vec<&str> = summary
         .diagnostics
@@ -1281,4 +1357,44 @@ h(X) -> X.
         "every listed identity must resolve outside the batch: {unresolved:?}"
     );
     assert!(!unresolved.is_empty(), "the control must stay unresolved");
+}
+
+#[test]
+fn remote_types_resolve_against_library_modules_outside_the_batch() {
+    let dir = TempDirGuard::new("library_remote");
+    let beam = compile_elixir(
+        &dir.0,
+        "greeter.ex",
+        r#"
+defmodule Greeter do
+  @spec greet(String.t(), Inspect.Opts.t()) :: String.t()
+  def greet(name, _opts), do: "hello " <> name
+end
+"#,
+        "Elixir.Greeter",
+    );
+    let inputs = [BeamModuleInput::new(Atom::known("Elixir.Greeter"), &beam)];
+
+    let unresolved = check_beam_modules(&inputs, &no_library).expect("check without library");
+    let unresolved: Vec<&str> = unresolved
+        .diagnostics
+        .iter()
+        .filter(|d| d.kind == SpecDiagnosticKind::UnresolvedRemoteType)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert!(
+        unresolved
+            .iter()
+            .any(|m| m.contains("Elixir.Inspect.Opts:t/0")),
+        "without the library the remote type stays unresolved: {unresolved:?}"
+    );
+
+    let elixir_ebin = ElixirInstallation::discover()
+        .expect("pinned Elixir installation")
+        .root()
+        .join("lib/elixir/ebin");
+    let library =
+        |module: &Atom| fs::read(elixir_ebin.join(format!("{}.beam", module.as_str()))).ok();
+    let summary = check_beam_modules(&inputs, &library).expect("check with the Elixir library");
+    assert!(summary.is_clean(), "{:?}", summary.diagnostics);
 }

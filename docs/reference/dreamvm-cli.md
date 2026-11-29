@@ -638,6 +638,12 @@ crashdump, live-node, replay, and diagnostic tools (`read_only` by default
 unless `--allow-mutating` is passed), advertising `capability`,
 `runtime_cost`, and `payload_class` alongside `dreamvm://session/summary`.
 
+A spec may name types from modules outside the checked set, such as
+`String.t()` or `Inspect.Opts.t()`. Those resolve against the installed OTP and
+Elixir libraries: the `[toolchain]` roots in `dreamvm.toml`,
+`DREAMVM_OTP_ROOT` and `DREAMVM_ELIXIR_ROOT`, or the `erl` and `elixir` on
+`PATH`.
+
 ### Inspect live processes and native memory (`dreamvm top`)
 
 ```console

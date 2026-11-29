@@ -31,6 +31,36 @@ fn compile_erl_to_ebin(erl_path: &std::path::Path, ebin: &std::path::Path) {
 }
 
 #[test]
+fn check_specs_resolves_remote_types_against_the_installed_elixir_library() {
+    let tmp = support::tempdir("stage5-check-specs-library");
+    let ebin = tmp.join("ebin");
+    fs::create_dir_all(&ebin).unwrap();
+    let erl = tmp.join("pretty.erl");
+    fs::write(
+        &erl,
+        "-module(pretty).\n-export([render/1]).\n\
+         -spec render('Elixir.Inspect.Opts':t()) -> 'Elixir.String':t().\n\
+         render(_Opts) -> <<>>.\n",
+    )
+    .unwrap();
+    compile_erl_to_ebin(&erl, &ebin);
+    let elixir = dreamvm_test::toolchain::ElixirInstallation::discover().expect("pinned Elixir");
+
+    let mut check = Command::new(support::dream_bin());
+    check
+        .args(["check", "--specs", "--json"])
+        .arg(&ebin)
+        .env("DREAMVM_ELIXIR_ROOT", elixir.root());
+    let out = output_bounded(&mut check, Duration::from_secs(15));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert!(
+        out.status.success() && report["clean"] == true,
+        "check --specs: {report}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn check_specs_verifies_stamps_and_reports_behaviour_mismatch_on_real_beams() {
     let tmp = support::tempdir("stage5-check-specs");
     let clean_dir = tmp.join("clean");

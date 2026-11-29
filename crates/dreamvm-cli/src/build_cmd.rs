@@ -2219,9 +2219,10 @@ fn generate_and_build(
                 }
             })
             .collect();
-        match dreamvm_build::discover_beam_artifacts(&app_roots)
-            .and_then(|inputs| dreamvm_build::verify_beam_artifacts(&inputs, false))
-        {
+        match dreamvm_build::discover_beam_artifacts(&app_roots).and_then(|inputs| {
+            let library = crate::check_cmd::runtime_library_ebins(None);
+            dreamvm_build::verify_beam_artifacts(&inputs, false, &library)
+        }) {
             Ok(report) if report.summary.is_clean() => {
                 eprintln!(
                     "dreamvm build: --verify-specs verified {} BEAM module(s)",

@@ -9,6 +9,7 @@
 //! metadata was decoded and that produced zero diagnostics with
 //! `{dreamvm_spec_verified, [true]}`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
@@ -314,8 +315,36 @@ struct ModuleEvidence {
 /// Analyze and check every module, returning the summary plus per-module
 /// debug-evidence flags so stamping can classify clean-but-uninspected
 /// modules correctly.
+/// Exported types of the checked modules, plus those of library modules read
+/// on their first reference.
+struct ExportedTypes<'a> {
+    checked: BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    library: &'a dyn Fn(&Atom) -> Option<Vec<u8>>,
+    loaded: RefCell<BTreeMap<Atom, BTreeSet<TypeRef>>>,
+}
+
+impl ExportedTypes<'_> {
+    /// Whether library module `module` exports `tref`. A module the library
+    /// cannot supply, or whose debug metadata does not decode, exports nothing.
+    fn library_exports(&self, module: &Atom, tref: &TypeRef) -> bool {
+        let mut loaded = self.loaded.borrow_mut();
+        loaded
+            .entry(module.clone())
+            .or_insert_with(|| {
+                (self.library)(module)
+                    .and_then(|bytes| {
+                        extract_module_info(&BeamModuleInput::new(module.clone(), &bytes)).ok()
+                    })
+                    .map(|info| info.spec_db.exported_types)
+                    .unwrap_or_default()
+            })
+            .contains(tref)
+    }
+}
+
 fn analyze_and_check(
     modules: &[BeamModuleInput<'_>],
+    library: &dyn Fn(&Atom) -> Option<Vec<u8>>,
 ) -> Result<(SpecCheckSummary, BTreeMap<Atom, ModuleEvidence>), SpecCheckError> {
     let ctx = crate::fresh_ctx();
     let mut analyzed = Vec::with_capacity(modules.len());
@@ -333,13 +362,19 @@ fn analyze_and_check(
     // Pass 1: lower every module's SpecDb into the shared TypeCtx so cross-module
     // transparent -type / @type bodies and -opaque declarations are all populated.
     let mut analyzed_refs = BTreeSet::new();
-    let mut exported_types_by_mod: BTreeMap<ModuleRef, BTreeSet<TypeRef>> = BTreeMap::new();
+    let mut exported_types_by_mod = ExportedTypes {
+        checked: BTreeMap::new(),
+        library,
+        loaded: RefCell::new(BTreeMap::new()),
+    };
     let mut declared_types_by_mod: BTreeMap<ModuleRef, BTreeSet<TypeRef>> = BTreeMap::new();
 
     for m in &mut analyzed {
         let lowered = lower_spec_db(&ctx, &m.spec_db);
         analyzed_refs.insert(m.module_ref.clone());
-        exported_types_by_mod.insert(m.module_ref.clone(), m.spec_db.exported_types.clone());
+        exported_types_by_mod
+            .checked
+            .insert(m.module_ref.clone(), m.spec_db.exported_types.clone());
         let mut all_declared: BTreeSet<TypeRef> = m.spec_db.types.keys().cloned().collect();
         for tr in &m.spec_db.exported_types {
             all_declared.insert(tr.clone());
@@ -525,10 +560,17 @@ fn analyze_and_check(
 ///
 /// Each input label must match its artifact's module identity
 /// ([`SpecCheckError::ModuleMismatch`]).
+///
+/// A remote type in a module outside the batch resolves against `library`:
+/// it returns the raw `.beam` bytes of such a module (for example an OTP or
+/// Elixir standard-library module, so `String.t()` resolves), or `None` to
+/// leave the reference to the built-in OTP identities. Library modules are
+/// read on their first reference and are not themselves checked.
 pub fn check_beam_modules(
     modules: &[BeamModuleInput<'_>],
+    library: &dyn Fn(&Atom) -> Option<Vec<u8>>,
 ) -> Result<SpecCheckSummary, SpecCheckError> {
-    analyze_and_check(modules).map(|(summary, _)| summary)
+    analyze_and_check(modules, library).map(|(summary, _)| summary)
 }
 
 /// Run [`check_beam_modules`] and stamp `{dreamvm_spec_verified, [true]}` onto
@@ -547,8 +589,9 @@ pub fn check_beam_modules(
 /// `dreamvm_spec_verified` attribute.
 pub fn verify_and_stamp_modules(
     modules: &[BeamModuleInput<'_>],
+    library: &dyn Fn(&Atom) -> Option<Vec<u8>>,
 ) -> Result<VerifiedModulesResult, SpecCheckError> {
-    let (summary, evidence) = analyze_and_check(modules)?;
+    let (summary, evidence) = analyze_and_check(modules, library)?;
     let failed_modules: BTreeSet<Atom> = summary
         .diagnostics
         .iter()
@@ -808,7 +851,7 @@ fn check_remote_types_in_ft(
     fn_arity: u8,
     ft: &FunctionType,
     analyzed_refs: &BTreeSet<ModuleRef>,
-    exported_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    exported_types_by_mod: &ExportedTypes<'_>,
     declared_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
     diagnostics: &mut Vec<SpecDiagnostic>,
 ) {
@@ -865,7 +908,7 @@ fn check_remote_types_in_expr(
     fn_arity: u8,
     expr: &TypeExpr,
     analyzed_refs: &BTreeSet<ModuleRef>,
-    exported_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
+    exported_types_by_mod: &ExportedTypes<'_>,
     declared_types_by_mod: &BTreeMap<ModuleRef, BTreeSet<TypeRef>>,
     diagnostics: &mut Vec<SpecDiagnostic>,
 ) {
@@ -1081,6 +1124,7 @@ fn check_remote_types_in_expr(
                                 .is_some_and(|set| set.contains(&tref))
                         } else {
                             exported_types_by_mod
+                                .checked
                                 .get(&target_mod_ref)
                                 .is_some_and(|set| set.contains(&tref))
                         }
@@ -1091,6 +1135,7 @@ fn check_remote_types_in_expr(
                                 name.as_str(),
                                 args.len(),
                             )
+                            || exported_types_by_mod.library_exports(remote_mod, &tref)
                     }
                 } else {
                     // An application wider than the representable type arity

@@ -149,6 +149,20 @@ impl Project {
         &self.resolved.active_profile
     }
 
+    /// `[toolchain] otp_root` and `elixir_root`, resolved against the file
+    /// that set them.
+    pub(crate) fn toolchain_roots(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let eff = self.config();
+        let anchor = |key, root: &Option<PathBuf>| {
+            root.as_deref()
+                .map(|root| self.resolved.anchor_path(key, root, &self.dir))
+        };
+        (
+            anchor("toolchain.otp_root", &eff.toolchain_otp_root),
+            anchor("toolchain.elixir_root", &eff.toolchain_elixir_root),
+        )
+    }
+
     /// `path` resolved against the project directory.
     pub(crate) fn path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {

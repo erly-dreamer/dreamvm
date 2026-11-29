@@ -215,6 +215,19 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
     Ok(status)
 }
 
+/// The `ebin` directories of the installed OTP and Elixir that specs'
+/// standard-library types (`String.t()`, `:inet.port_number()`) resolve
+/// against: `[toolchain]` roots, `DREAMVM_OTP_ROOT` / `DREAMVM_ELIXIR_ROOT`,
+/// or the `erl` and `elixir` found on `PATH`.
+pub(crate) fn runtime_library_ebins(project: Option<&Project>) -> Vec<PathBuf> {
+    use dreamvm_host_runtime::toolchain_discovery::{discover_elixir_root, discover_otp_root};
+    let (otp, elixir) = project.map_or((None, None), Project::toolchain_roots);
+    let otp = discover_otp_root(otp.as_deref()).ok().flatten();
+    let elixir = discover_elixir_root(elixir.as_deref()).ok().flatten();
+    let roots: Vec<&Path> = otp.iter().chain(&elixir).map(PathBuf::as_path).collect();
+    dreamvm_build::runtime_library_ebins(&roots)
+}
+
 fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String> {
     let roots = match project {
         _ if !args.paths.is_empty() => args.paths.clone(),
@@ -240,7 +253,8 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
         None => vec![PathBuf::from(".")],
     };
     let artifacts = discover_beam_artifacts(&roots).map_err(|err| err.to_string())?;
-    let report = match verify_beam_artifacts(&artifacts, args.stamp) {
+    let library = runtime_library_ebins(project);
+    let report = match verify_beam_artifacts(&artifacts, args.stamp, &library) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("dreamvm check: {err}");
