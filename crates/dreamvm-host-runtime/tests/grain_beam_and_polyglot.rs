@@ -34,6 +34,7 @@ use dreamvm_test::toolchain::{
     ElixirInstallation, ElixirToolchainError, OtpInstallation, output_bounded,
 };
 use erly_etf::Term;
+use erly_symbols::Atom;
 
 const DREAMVM_GRAIN_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_grain.beam");
 const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] = include_bytes!("../fixtures/Elixir.DreamVM.Grain.beam");
@@ -1887,4 +1888,136 @@ check(Dir, Alias) ->
         matches!(outcome, ExecOutcome::Value(Term::Atom(ref atom)) if atom.as_str() == "ok"),
         "{outcome:?}"
     );
+}
+
+// ============================================================================
+// `Availability` branch activation on a node that is back in the majority
+// ============================================================================
+
+/// A hit counter whose `merge/3` adds the branch's count to the main copy.
+fn heal_counter_erl(module: &str) -> String {
+    format!(
+        r#"
+-module({module}).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, merge/3]).
+
+activate(_Id, fresh) -> {{ok, 0}};
+activate(_Id, {{snapshot, S}}) -> {{ok, S}}.
+
+handle_call({{add, N}}, _From, S) ->
+    {{reply, S + N, S + N}};
+handle_call({{add_then_passivate, N}}, _From, S) ->
+    ok = dreamvm_grain:passivate(),
+    {{reply, S + N, S + N}}.
+
+merge(Main, Branch, _Meta) -> {{ok, Main + Branch}}.
+"#
+    )
+}
+
+const HEAL_DRIVER_ERL: &str = r#"
+-module(heal_driver).
+-export([register/2, call/2]).
+
+register(Type, Durability) ->
+    dreamvm_grain:register_type(Type, #{durability => Durability, partition => availability}).
+
+call(Type, Req) ->
+    try dreamvm_grain:call({Type, <<"api">>}, Req) of
+        Reply -> Reply
+    catch
+        Class:Reason -> {Class, Reason}
+    end.
+"#;
+
+/// Calls `grain_type`'s `<<"api">>` grain with `{Op, N}` and returns the integer
+/// reply, or the reply term if it is not an integer.
+fn heal_call(
+    vm: &mut VmIsolate,
+    grain_type: &'static str,
+    op: &'static str,
+    n: i32,
+) -> Result<i64, String> {
+    let req = Term::Tuple(vec![Term::Atom(Atom::known(op)), Term::Integer(n)]);
+    match vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "call",
+            &[Term::Atom(Atom::known(grain_type)), req],
+        )
+        .expect("heal_driver:call/2")
+    {
+        ExecOutcome::Value(Term::SmallInteger(v)) => Ok(i64::from(v)),
+        ExecOutcome::Value(Term::Integer(v)) => Ok(i64::from(v)),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+/// After its node regains the majority, a BEAM branch activation hands its next
+/// call to the main copy, which merges the branch when it activates.
+#[test]
+fn beam_branch_activation_retires_once_its_node_is_back_in_the_majority() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let snapshot_erl = heal_counter_erl("heal_snapshot_counter");
+    let journal_erl = heal_counter_erl("heal_journal_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("heal_snapshot_counter", &snapshot_erl),
+            ("heal_journal_counter", &journal_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+
+    for (grain_type, durability) in [
+        ("heal_snapshot_counter", "snapshot"),
+        ("heal_journal_counter", "journal"),
+    ] {
+        let registered = vm
+            .run_scheduled_etf(
+                "heal_driver",
+                "register",
+                &[
+                    Term::Atom(Atom::known(grain_type)),
+                    Term::Atom(Atom::known(durability)),
+                ],
+            )
+            .expect("register");
+        assert!(
+            matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+            "{registered:?}"
+        );
+
+        host.quorum().set_voters(3, 2);
+        let idle = host.info().active_grains;
+        assert_eq!(
+            heal_call(&mut vm, grain_type, "add_then_passivate", 100),
+            Ok(100)
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while host.info().active_grains > idle {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "main copy never passivated"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        host.quorum().set_voters(3, 1);
+        assert_eq!(
+            heal_call(&mut vm, grain_type, "add", 40),
+            Ok(40),
+            "{durability}: branch turn"
+        );
+
+        host.quorum().set_voters(3, 2);
+        assert_eq!(
+            heal_call(&mut vm, grain_type, "add", 1),
+            Ok(141),
+            "{durability}: 100 saved + 40 merged + 1"
+        );
+    }
 }

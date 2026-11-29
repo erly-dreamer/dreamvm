@@ -54,7 +54,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::grain_host::{
     GrainEnvelope, GrainHost, HotGrainSnapshot, LocalTurnMode, ReminderDelivery, ReplyResponder,
-    current_epoch_ms, current_monotonic_ms, mint_128_token,
+    branch_turn_mode, current_epoch_ms, current_monotonic_ms, mint_128_token,
 };
 
 const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
@@ -250,6 +250,8 @@ pub(crate) struct BeamGrainActor {
     pub options: GrainOptions,
     pub store: Arc<dyn GrainStorageAdapter>,
     pub is_stateless_worker: bool,
+    /// Whether this activation started on a minority branch.
+    pub minority_branch: bool,
     cell: Mutex<BeamActorCell>,
     cursor: Mutex<JournalReplayCursor>,
     dedup_ring: Mutex<RequestDedupRing>,
@@ -1206,6 +1208,7 @@ fn spawn_beam_grain_actor_process(
     loaded: Option<LoadedGrainRecord>,
     branches: Vec<BranchRecord>,
     reserved_pid: Option<(u16, RawWord, u32)>,
+    minority_branch: bool,
 ) -> Result<Arc<BeamGrainActor>, GrainError> {
     let (sched_id, pid, slot_idx) = match reserved_pid {
         Some(r) => r,
@@ -1239,6 +1242,7 @@ fn spawn_beam_grain_actor_process(
         options: beam_type.options,
         store: Arc::clone(&beam_type.store),
         is_stateless_worker: is_stateless,
+        minority_branch,
         cell: Mutex::new(BeamActorCell {
             state: None,
             state_rev: 0,
@@ -1316,6 +1320,19 @@ fn spawn_beam_grain_actor_process(
 }
 
 impl GrainHost {
+    /// Stops a minority-branch BEAM activation whose node is back in the majority. Its
+    /// waiting callers see `StaleEpoch`.
+    pub(crate) fn retire_healed_beam_branch(&self, branch: &BeamGrainActor) {
+        if let Some((atoms, dir, _, nodes)) = self.beam.vm_handles() {
+            let err = GrainError::StaleEpoch(StaleEpoch {
+                attempted_epoch: branch.epoch.as_u64(),
+                current_epoch: branch.epoch.as_u64().saturating_add(1),
+            });
+            abort_beam_actor_as_zombie(self, branch, &atoms, &dir, &nodes, &err);
+        }
+        self.clear_local_branch_pub(&branch.key);
+    }
+
     pub(crate) fn resolve_or_activate_beam(
         self: &Arc<Self>,
         key: &GrainKey,
@@ -1353,6 +1370,7 @@ impl GrainHost {
                     None,
                     Vec::new(),
                     None,
+                    false,
                 )?;
                 actors.push(Arc::clone(&actor));
                 let _ = pool;
@@ -1360,6 +1378,22 @@ impl GrainHost {
             }
             let rr = (self.next_seq() as usize) % actors.len();
             return Ok(Arc::clone(&actors[rr]));
+        }
+
+        // A branch activation whose node is back in the majority retires: its turns are
+        // already in the stored branch, which the main copy merges when it activates.
+        let healed_branch = self
+            .beam
+            .residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .filter(|a| a.minority_branch)
+            .cloned();
+        if let Some(branch) = healed_branch
+            && self.minority_branch_healed(key, beam_type.options)
+        {
+            self.retire_healed_beam_branch(&branch);
         }
 
         let mut residents = self.lock_unless_purging(&self.beam.residents, key);
@@ -1417,6 +1451,7 @@ impl GrainHost {
                 branch_loaded,
                 Vec::new(),
                 None,
+                true,
             )?;
             self.bump_total_activations();
             self.beam
@@ -1476,6 +1511,7 @@ impl GrainHost {
             act.loaded,
             branches,
             Some(reserved),
+            false,
         )?;
         self.bump_total_activations();
         self.beam
@@ -1792,6 +1828,7 @@ impl GrainHost {
             Some(loaded),
             Vec::new(),
             None,
+            false,
         )?;
         self.bump_total_activations();
         self.beam
@@ -4616,12 +4653,15 @@ fn impl_actor_begin_turn<'call>(
     let turn_mode = if actor.is_stateless_worker {
         LocalTurnMode::Primary
     } else {
-        match host.check_local_turn_mode_pub(
-            &actor.key,
-            actor.options.partition,
-            actor.options.schema,
-            current_epoch_ms(),
-        ) {
+        match host
+            .check_local_turn_mode_pub(
+                &actor.key,
+                actor.options.partition,
+                actor.options.schema,
+                current_epoch_ms(),
+            )
+            .and_then(|mode| branch_turn_mode(mode, actor.minority_branch, actor.epoch))
+        {
             Ok(m) => m,
             Err(err) => {
                 if let BeamInboundKind::Call {
@@ -5396,10 +5436,13 @@ fn impl_actor_finalize_passivate<'call>(
         }
     }
 
-    if matches!(
-        actor.options.durability,
-        DurabilityMode::Snapshot | DurabilityMode::Journal
-    ) && let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, final_raw)
+    // A branch activation's turns are already in its branch record.
+    if !actor.minority_branch
+        && matches!(
+            actor.options.durability,
+            DurabilityMode::Snapshot | DurabilityMode::Journal
+        )
+        && let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, final_raw)
     {
         let code_hash =
             module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);

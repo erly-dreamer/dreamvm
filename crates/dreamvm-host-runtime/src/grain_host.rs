@@ -109,10 +109,19 @@ fn healed_branch_reply(handle: &AsyncGrainHandle, res: &Result<Vec<u8>, GrainErr
     handle.minority_branch && matches!(res, Err(GrainError::StaleEpoch(_)))
 }
 
+/// BEAM twin of [`healed_branch_reply`].
+#[cfg(all(feature = "beam-core", feature = "tokio"))]
+fn healed_beam_branch_reply(
+    actor: &crate::grain_beam::BeamGrainActor,
+    res: &Result<Vec<u8>, GrainError>,
+) -> bool {
+    actor.minority_branch && matches!(res, Err(GrainError::StaleEpoch(_)))
+}
+
 /// A minority-branch activation never runs a majority turn. Once its node is back in the
 /// majority, its turns fail as stale: the activation retires and callers reach the main
 /// copy. Every branch turn is already in the stored branch record that reconciliation merges.
-fn branch_turn_mode(
+pub(crate) fn branch_turn_mode(
     mode: LocalTurnMode,
     minority_branch: bool,
     epoch: GrainEpoch,
@@ -6657,7 +6666,7 @@ impl GrainHost {
     /// Whether a minority-branch activation of `key` should retire because this node is back
     /// in the majority. Its turns are already stored in the branch record, which
     /// reconciliation merges into the main copy.
-    fn minority_branch_healed(&self, key: &GrainKey, options: GrainOptions) -> bool {
+    pub(crate) fn minority_branch_healed(&self, key: &GrainKey, options: GrainOptions) -> bool {
         self.check_local_turn_mode(key, options.partition, options.schema, current_epoch_ms())
             .is_ok_and(|mode| mode == LocalTurnMode::Primary)
     }
@@ -6670,6 +6679,28 @@ impl GrainHost {
             .tx
             .send(GrainEnvelope::EvictWithoutPassivate { done: None });
         self.clear_local_branch(key);
+    }
+
+    /// The local BEAM resident of `key`, retiring a minority-branch activation whose node is
+    /// back in the majority so the caller routes to the main copy instead.
+    #[cfg(all(feature = "beam-core", feature = "cluster", feature = "tokio"))]
+    fn local_beam_resident(
+        &self,
+        key: &GrainKey,
+        options: GrainOptions,
+    ) -> Option<Arc<crate::grain_beam::BeamGrainActor>> {
+        let actor = self
+            .beam
+            .residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()?;
+        if actor.minority_branch && self.minority_branch_healed(key, options) {
+            self.retire_healed_beam_branch(&actor);
+            return None;
+        }
+        Some(actor)
     }
 
     /// The local resident of `key`, retiring a minority-branch activation whose node is
@@ -7278,18 +7309,25 @@ impl GrainHost {
 
         #[cfg(feature = "beam-core")]
         if self.beam.get_type(&key.grain_type).is_some() {
-            let actor = self.resolve_or_activate_beam(key)?;
-            let (reply, rx) = ReplyResponder::new_async();
-            self.enqueue_envelope_to_beam_actor(
-                &actor,
-                GrainEnvelope::Call {
-                    chain_id: cid,
-                    request_id,
-                    payload,
-                    reply,
-                },
-            );
-            return rx.await.map_err(|_| GrainError::GrainNotFound)?;
+            let mut retried = false;
+            loop {
+                let actor = self.resolve_or_activate_beam(key)?;
+                let (reply, rx) = ReplyResponder::new_async();
+                self.enqueue_envelope_to_beam_actor(
+                    &actor,
+                    GrainEnvelope::Call {
+                        chain_id: cid,
+                        request_id,
+                        payload: payload.clone(),
+                        reply,
+                    },
+                );
+                let res = rx.await.map_err(|_| GrainError::GrainNotFound)?;
+                if retried || !healed_beam_branch_reply(&actor, &res) {
+                    return res;
+                }
+                retried = true;
+            }
         }
 
         let is_sync_rust = self
@@ -9358,14 +9396,7 @@ impl GrainHost {
 
         #[cfg(feature = "beam-core")]
         {
-            let local_beam = self
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(key)
-                .cloned();
-            if let Some(actor) = local_beam {
+            if let Some(actor) = self.local_beam_resident(key, options) {
                 self.enqueue_envelope_to_beam_actor(
                     &actor,
                     GrainEnvelope::Cast { chain_id, payload },
@@ -9461,28 +9492,21 @@ impl GrainHost {
 
         // Check local BEAM resident fast path (0 hops).
         #[cfg(feature = "beam-core")]
-        {
-            let local_beam = self
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(key)
-                .cloned();
-            if let Some(actor) = local_beam {
-                let (reply, rx) = ReplyResponder::new_async();
-                self.enqueue_envelope_to_beam_actor(
-                    &actor,
-                    GrainEnvelope::Call {
-                        chain_id: cid,
-                        request_id,
-                        payload: payload.clone(),
-                        reply,
-                    },
-                );
-                if let Ok(res) = rx.await {
-                    return res;
-                }
+        if let Some(actor) = self.local_beam_resident(key, options) {
+            let (reply, rx) = ReplyResponder::new_async();
+            self.enqueue_envelope_to_beam_actor(
+                &actor,
+                GrainEnvelope::Call {
+                    chain_id: cid,
+                    request_id,
+                    payload: payload.clone(),
+                    reply,
+                },
+            );
+            if let Ok(res) = rx.await
+                && !healed_beam_branch_reply(&actor, &res)
+            {
+                return res;
             }
         }
 
