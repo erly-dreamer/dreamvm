@@ -1347,7 +1347,9 @@ impl GrainHost {
                 residents.remove(&branch.key);
             }
         }
-        self.clear_local_branch_pub(&branch.key);
+        if let Some(branch_id) = branch.branch {
+            self.clear_local_branch_pub(&branch.key, branch_id);
+        }
         self.enqueue_envelope_to_beam_actor(
             branch,
             GrainEnvelope::PassivateIfIdle {
@@ -4475,7 +4477,9 @@ fn impl_actor_commit_merged_branches<'call>(
             snapshot.as_ref().map(|(snap, last_seq)| (snap, *last_seq)),
             &merged,
         )?;
-        host.clear_local_branch_pub(&actor.key);
+        for branch in &merged {
+            host.clear_local_branch_pub(&actor.key, branch.branch_id);
+        }
         Ok(())
     })();
 

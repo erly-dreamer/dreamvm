@@ -187,6 +187,17 @@ impl BranchId {
     pub const fn as_u128(self) -> u128 {
         self.0
     }
+
+    /// A branch ID unique to one node incarnation: a hash of the node's name, its
+    /// `creation`, and the node's full 64-bit branch counter `seq`.
+    #[must_use]
+    pub fn mint(node_name: &str, creation: u32, seq: u64) -> Self {
+        // FNV-1a: a stable, dependency-free 32-bit hash of the node name.
+        let node = node_name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        Self((u128::from(node) << 96) | (u128::from(creation) << 64) | u128::from(seq))
+    }
 }
 
 impl From<u128> for BranchId {

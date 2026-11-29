@@ -498,10 +498,11 @@ impl ClusterGrainCoordinator {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 let entry = branches.entry(key.clone()).or_insert_with(|| {
-                    let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-                    let high = u128::from(key.stable_hash()) << 64;
-                    let low = (u128::from(self.local_member.creation) << 32) | u128::from(seq);
-                    let branch_id = BranchId(high | low | 1);
+                    let branch_id = BranchId::mint(
+                        self.local_member.node.as_str(),
+                        self.local_member.creation,
+                        self.next_id.fetch_add(1, Ordering::Relaxed),
+                    );
                     BranchRecord {
                         branch_id,
                         schema,
@@ -535,8 +536,20 @@ impl ClusterGrainCoordinator {
         Ok(())
     }
 
-    /// Clear any cached minority-partition branch state for `key` after partition-heal reconciliation.
-    pub fn clear_active_branch(&self, key: &GrainKey) {
+    /// Stop using `branch_id` as `key`'s branch on this node, after it was merged or its
+    /// activation retired. A later branch of the same key is left alone.
+    pub fn clear_active_branch(&self, key: &GrainKey, branch_id: BranchId) {
+        let mut branches = self
+            .active_branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if branches.get(key).is_some_and(|b| b.branch_id == branch_id) {
+            branches.remove(key);
+        }
+    }
+
+    /// Forget every branch of `key` on this node, after the grain was purged.
+    pub fn forget_active_branch(&self, key: &GrainKey) {
         self.active_branches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

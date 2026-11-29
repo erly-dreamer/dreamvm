@@ -120,7 +120,9 @@ fn merge_branches_into<S: GrainCodec>(
         };
         store.merge_branches(key, epoch, snapshot, &consumed)?;
         *state = merged;
-        host.clear_local_branch(key);
+        for branch in &consumed {
+            host.clear_local_branch(key, branch.branch_id);
+        }
     }
     encode_grain_bytes(&(consumed.len() as u64))
 }
@@ -2095,8 +2097,8 @@ trait SyncInstanceDriver: Send + Sync {
     fn handle_envelope(&self, env: GrainEnvelope);
     fn last_active_mono_ms(&self) -> u64;
     fn turns_completed(&self) -> u64;
-    /// Whether this activation started on a minority branch.
-    fn is_minority_branch(&self) -> bool;
+    /// The branch this activation started on in a minority partition.
+    fn branch(&self) -> Option<BranchId>;
 }
 
 struct SyncActivation<G: SyncGrainSpec> {
@@ -2114,8 +2116,8 @@ struct SyncActivation<G: SyncGrainSpec> {
 }
 
 impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
-    fn is_minority_branch(&self) -> bool {
-        self.branch.is_some()
+    fn branch(&self) -> Option<BranchId> {
+        self.branch
     }
 
     fn last_active_mono_ms(&self) -> u64 {
@@ -2908,7 +2910,7 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
-            .is_some_and(|(_, d)| !d.is_minority_branch());
+            .is_some_and(|(_, d)| d.branch().is_none());
         host.refuse_reconcile_without_local_main_copy(local_main)?;
         let driver = host.resolve_or_activate_sync(key)?;
         let (done, slot) = ReplyResponder::new_sync();
@@ -3225,8 +3227,8 @@ enum RemovedResident {
 #[derive(Clone)]
 struct AsyncGrainHandle {
     epoch: GrainEpoch,
-    /// Whether this activation started on a minority branch.
-    minority_branch: bool,
+    /// The branch this activation started on in a minority partition.
+    branch: Option<BranchId>,
     tx: tokio::sync::mpsc::UnboundedSender<GrainEnvelope>,
     last_active_mono_ms: Arc<AtomicU64>,
     finished: Arc<(Mutex<bool>, Condvar)>,
@@ -3465,7 +3467,7 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
-            .is_some_and(|h| !h.minority_branch && !h.tx.is_closed());
+            .is_some_and(|h| h.branch.is_none() && !h.tx.is_closed());
         host.refuse_reconcile_without_local_main_copy(local_main)?;
         let handle = host.resolve_or_activate_async(&key)?;
         let (done, merged) = ReplyResponder::new_async();
@@ -3540,7 +3542,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         let finished_task = Arc::clone(&finished);
         let handle = AsyncGrainHandle {
             epoch,
-            minority_branch: branch.is_some(),
+            branch,
             tx,
             last_active_mono_ms: Arc::clone(&last_active_mono_ms),
             finished,
@@ -6415,10 +6417,7 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let entry = branches.entry(key.clone()).or_insert_with(|| {
-            let seq = self.bump_seq();
-            let high = u128::from(key.stable_hash()) << 64;
-            let low = (u128::from(creation) << 32) | u128::from(seq);
-            let branch_id = BranchId(high | low | 1);
+            let branch_id = BranchId::mint(&node_name, creation, self.bump_seq());
             BranchRecord {
                 branch_id,
                 schema,
@@ -6435,20 +6434,83 @@ impl GrainHost {
         entry.branch_id
     }
 
-    fn clear_local_branch(&self, key: &GrainKey) {
-        self.local_branches
+    /// Stops treating `branch_id` as `key`'s current branch on this node. A later branch
+    /// of the same key is left alone.
+    fn clear_local_branch(&self, key: &GrainKey, branch_id: BranchId) {
+        let mut branches = self
+            .local_branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if branches.get(key).is_some_and(|b| b.branch_id == branch_id) {
+            branches.remove(key);
+        }
+        drop(branches);
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        if let Some(coord) = self.cluster_coordinator() {
+            coord.clear_active_branch(key, branch_id);
+        }
+    }
+
+    /// Forgets every branch of `key` this node tracks, after a purge.
+    fn forget_local_branch(&self, key: &GrainKey) {
+        let current = self
+            .local_branches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
         #[cfg(all(feature = "cluster", feature = "tokio"))]
         if let Some(coord) = self.cluster_coordinator() {
-            coord.clear_active_branch(key);
+            coord.forget_active_branch(key);
         }
+        drop(current);
+    }
+
+    /// The record of `key`'s branch `branch_id` to extend with a branch turn: the cached
+    /// record while `branch_id` is the key's current branch here, else the stored one, else
+    /// a new record. Only the current branch is cached, so a retired branch's late turn
+    /// never touches a later branch's record.
+    fn update_branch_record(
+        &self,
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
+        branch_id: BranchId,
+        now_ms: u64,
+        update: impl FnOnce(&mut BranchRecord),
+    ) -> Result<BranchRecord, GrainError> {
+        let mut branches = self
+            .local_branches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = branches.get(key).is_some_and(|b| b.branch_id == branch_id);
+        let mut record = match branches.get(key) {
+            Some(cached) if current => cached.clone(),
+            _ => store
+                .list_branches(key)?
+                .into_iter()
+                .find(|b| b.branch_id == branch_id)
+                .unwrap_or_else(|| BranchRecord {
+                    branch_id,
+                    schema: 0,
+                    snapshot: None,
+                    journal_entries: Vec::new(),
+                    meta: BranchMeta {
+                        branch_id,
+                        created_epoch_ms: now_ms,
+                        node_name: self.node_name_str(),
+                        creation: self.local_creation(),
+                    },
+                }),
+        };
+        update(&mut record);
+        if current {
+            branches.insert(key.clone(), record.clone());
+        }
+        Ok(record)
     }
 
     #[cfg(feature = "beam-core")]
-    pub(crate) fn clear_local_branch_pub(&self, key: &GrainKey) {
-        self.clear_local_branch(key);
+    pub(crate) fn clear_local_branch_pub(&self, key: &GrainKey, branch_id: BranchId) {
+        self.clear_local_branch(key, branch_id);
     }
 
     fn persist_minority_branch_snapshot(
@@ -6482,25 +6544,7 @@ impl GrainHost {
         state_bytes: Vec<u8>,
         now_ms: u64,
     ) -> Result<(), GrainError> {
-        let node_name = self.node_name_str();
-        let creation = self.local_creation();
-        let record = {
-            let mut branches = self
-                .local_branches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let entry = branches.entry(key.clone()).or_insert_with(|| BranchRecord {
-                branch_id,
-                schema,
-                snapshot: None,
-                journal_entries: Vec::new(),
-                meta: BranchMeta {
-                    branch_id,
-                    created_epoch_ms: now_ms,
-                    node_name,
-                    creation,
-                },
-            });
+        let record = self.update_branch_record(store, key, branch_id, now_ms, |entry| {
             entry.schema = schema;
             let seq = entry
                 .journal_entries
@@ -6514,10 +6558,23 @@ impl GrainHost {
                 bytes: state_bytes,
                 dedup_entries: Vec::new(),
             });
-            entry.clone()
-        };
-        store.put_branch(key, &record)?;
-        Ok(())
+        })?;
+        self.put_branch_record(store, key, &record)
+    }
+
+    /// Stores a branch record. A branch already merged into the main copy is sealed: the
+    /// key's next partition starts a new branch.
+    fn put_branch_record(
+        &self,
+        store: &dyn GrainStorageAdapter,
+        key: &GrainKey,
+        record: &BranchRecord,
+    ) -> Result<(), GrainError> {
+        let stored = store.put_branch(key, record);
+        if stored == Err(StorageError::BranchSealed) {
+            self.clear_local_branch(key, record.branch_id);
+        }
+        Ok(stored?)
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -6567,25 +6624,7 @@ impl GrainHost {
         )>,
         now_ms: u64,
     ) -> Result<(), GrainError> {
-        let node_name = self.node_name_str();
-        let creation = self.local_creation();
-        let record = {
-            let mut branches = self
-                .local_branches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let entry = branches.entry(key.clone()).or_insert_with(|| BranchRecord {
-                branch_id,
-                schema,
-                snapshot: None,
-                journal_entries: Vec::new(),
-                meta: BranchMeta {
-                    branch_id,
-                    created_epoch_ms: now_ms,
-                    node_name,
-                    creation,
-                },
-            });
+        let record = self.update_branch_record(store, key, branch_id, now_ms, |entry| {
             entry.schema = schema;
             let prev_seq = entry
                 .journal_entries
@@ -6624,15 +6663,8 @@ impl GrainHost {
                 bytes: state_bytes,
                 dedup_entries: Vec::new(),
             });
-            entry.clone()
-        };
-        let stored = store.put_branch(key, &record);
-        if stored == Err(StorageError::BranchSealed) {
-            // The branch was merged after this turn was accepted; the next partition
-            // starts a new branch.
-            self.clear_local_branch(key);
-        }
-        Ok(stored?)
+        })?;
+        self.put_branch_record(store, key, &record)
     }
 
     fn rehydrate_store_reminders(
@@ -6814,11 +6846,13 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let handle = residents.get(key)?;
-        if handle.minority_branch && self.minority_branch_healed(key, options) {
+        if let Some(branch_id) = handle.branch
+            && self.minority_branch_healed(key, options)
+        {
             // The branch activation finishes the turns it accepted, then stops once its
             // last sender is gone; new work goes to the main copy.
             residents.remove(key);
-            self.clear_local_branch(key);
+            self.clear_local_branch(key, branch_id);
             return None;
         }
         Some(handle.clone())
@@ -6918,12 +6952,15 @@ impl GrainHost {
             return Err(GrainError::GrainNotFound);
         }
         if let Some((_, existing)) = residents.get(key) {
-            if !(existing.is_minority_branch() && self.minority_branch_healed(key, options)) {
+            let Some(branch_id) = existing
+                .branch()
+                .filter(|_| self.minority_branch_healed(key, options))
+            else {
                 return Ok(Arc::clone(existing));
-            }
+            };
             // Back in the majority: new work goes to the main copy.
             _retired = residents.remove(key);
-            self.clear_local_branch(key);
+            self.clear_local_branch(key, branch_id);
         } else {
             _retired = None;
         }
@@ -7077,12 +7114,15 @@ impl GrainHost {
         if let Some(existing) = residents.get(key)
             && !existing.tx.is_closed()
         {
-            if !(existing.minority_branch && self.minority_branch_healed(key, options)) {
+            let Some(branch_id) = existing
+                .branch
+                .filter(|_| self.minority_branch_healed(key, options))
+            else {
                 return Ok(existing.clone());
-            }
+            };
             // Back in the majority: the branch activation finishes the turns it accepted,
             // and new work goes to the main copy.
-            self.clear_local_branch(key);
+            self.clear_local_branch(key, branch_id);
         }
         residents.remove(key);
 
@@ -8012,7 +8052,7 @@ impl GrainHost {
     fn purge_reserved(&self, key: &GrainKey) -> Result<bool, GrainError> {
         let store = self.store_for_grain_type(&key.grain_type);
         let purged = store.purge_grain(key);
-        self.clear_local_branch(key);
+        self.forget_local_branch(key);
         self.reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -9749,7 +9789,7 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|(_, h)| !h.minority_branch)
+            .filter(|(_, h)| h.branch.is_none())
             .map(|(k, _)| k.clone())
             .collect();
         #[cfg(feature = "beam-core")]
@@ -9833,7 +9873,7 @@ impl GrainHost {
             .cloned();
         let handle = local_handle
             .ok_or_else(|| GrainError::HandoffFailed("grain not hosted locally".into()))?;
-        if handle.minority_branch {
+        if handle.branch.is_some() {
             return Err(branch_handoff_refused());
         }
 
@@ -10765,7 +10805,7 @@ mod healed_branch_tests {
         let branch = host
             .resolve_or_activate_sync(&key)
             .expect("branch activation");
-        assert!(branch.is_minority_branch());
+        assert!(branch.branch().is_some());
         host.quorum().set_voters(3, 2);
 
         let (reply, slot) = ReplyResponder::new_sync();
@@ -10860,6 +10900,61 @@ mod healed_branch_tests {
         assert!(call(&branch, 5).is_err());
         assert!(store.list_branches(&key).expect("branches").is_empty());
         assert_eq!(host.reconcile_sync_branches(&key), Ok(0));
+    }
+
+    /// A retired branch's late turn writes its own branch, never the branch of a later
+    /// split.
+    #[test]
+    fn a_retired_branch_never_writes_a_later_branch() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<Counter>(store.clone())
+            .expect("register");
+        let key = host
+            .sync_grain::<Counter>("api")
+            .expect("ref")
+            .key()
+            .clone();
+        let call = |driver: &Arc<dyn super::SyncInstanceDriver>, delta: i64| {
+            let (reply, slot) = ReplyResponder::new_sync();
+            driver.handle_envelope(GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: encode_grain_bytes(&delta).expect("encode"),
+                reply,
+            });
+            wait_sync_reply(&slot, Duration::from_secs(1))
+        };
+        let branch_value = |id| {
+            let branches = store.list_branches(&key).expect("branches");
+            let branch = branches.iter().find(|b| b.branch_id == id).expect("branch");
+            let snap = branch.snapshot.as_ref().expect("snapshot");
+            super::decode_grain_bytes::<i64>(&snap.bytes).expect("decode")
+        };
+
+        host.quorum().set_voters(3, 1);
+        let first = host.resolve_or_activate_sync(&key).expect("first branch");
+        assert!(call(&first, 40).is_ok());
+        let first_id = store.list_branches(&key).expect("branches")[0].branch_id;
+
+        host.quorum().set_voters(3, 2);
+        let main = host.resolve_or_activate_sync(&key).expect("main copy");
+        assert!(call(&main, 100).is_ok());
+        host.quorum().set_voters(3, 1);
+        assert!(call(&main, 2).is_ok());
+        let second_id = store
+            .list_branches(&key)
+            .expect("branches")
+            .into_iter()
+            .map(|b| b.branch_id)
+            .find(|id| *id != first_id)
+            .expect("second branch");
+
+        // The first branch finishes a turn it accepted before the heal.
+        assert!(call(&first, 7).is_ok());
+        assert_eq!(branch_value(first_id), 47);
+        assert_eq!(branch_value(second_id), 2);
     }
 
     /// Two reconciliations that listed the same branch merge it once.
