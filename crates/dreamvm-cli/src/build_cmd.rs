@@ -3163,7 +3163,7 @@ fn materialize_application_bundle(
         .map_err(|error| {
             BuildError::BadApplication(format!("cannot write companion .app file: {error}"))
         })?;
-        dreamvm_build::write_companion_stubs_to_ebin(&stage_ebin, &companions).map_err(|e| {
+        dreamvm_build::write_companion_stubs_to_ebin(&stage_ebin, companions).map_err(|e| {
             BuildError::BadApplication(format!("cannot synthesize companion stubs: {e}"))
         })?;
         let bytes = pack_application("dreamvm_companions", "0.1.0", &stage_root).map_err(|e| {
@@ -3248,7 +3248,7 @@ fn materialize_application_bundle(
                 &application.name,
                 &application.version,
                 &canonical_root,
-                &companions,
+                companions,
             )
             .map_err(|error| {
                 BuildError::BadApplication(format!(

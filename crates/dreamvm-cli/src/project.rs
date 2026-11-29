@@ -426,12 +426,11 @@ impl Project {
                 envs.push((var.to_owned(), root.into_os_string()));
             }
         }
-        if let Some(native) = native {
-            if !native.cdylibs.is_empty()
-                && let Ok(joined) = std::env::join_paths(&native.cdylibs)
-            {
-                envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), joined));
-            }
+        if let Some(native) = native
+            && !native.cdylibs.is_empty()
+            && let Ok(joined) = std::env::join_paths(&native.cdylibs)
+        {
+            envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), joined));
         }
         envs
     }

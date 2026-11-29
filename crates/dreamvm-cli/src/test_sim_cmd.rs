@@ -187,18 +187,18 @@ fn execute_single_sim_run(
     faults: &[SimFaultEntry],
     max_turns: usize,
     burst_turns: usize,
-) -> Result<(u64, u64, usize), SimProbeFailure> {
+) -> Result<(u64, u64, usize), Box<SimProbeFailure>> {
     let mut cluster = MultiNodeSimCluster::new(spec.node_names, spec.schedulers, seed);
     cluster.set_burst_turns(burst_turns);
     cluster.set_scheduled_faults(faults.to_vec());
     let _ = cluster.load_beam_on_all_nodes(dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM);
     for blob in spec.beam_blobs {
         if let Err(e) = cluster.load_beam_on_all_nodes(blob) {
-            return Err(SimProbeFailure {
+            return Err(Box::new(SimProbeFailure {
                 kind: SimFailureKind::LoadFailed,
                 failure_reason: e,
                 summary: cluster.run_until_quiescent(1_000, 0),
-            });
+            }));
         }
     }
 
@@ -224,7 +224,7 @@ fn execute_single_sim_run(
         match cluster.nodes[0].completed_record(pid) {
             Some(rec) => {
                 if let Some((class, reason)) = &rec.uncaught_exception {
-                    return Err(SimProbeFailure {
+                    return Err(Box::new(SimProbeFailure {
                         kind: SimFailureKind::uncaught(
                             *class,
                             reason,
@@ -236,7 +236,7 @@ fn execute_single_sim_run(
                             erlang_text(&rec.exit_reason, &cluster.nodes[0].atoms)
                         ),
                         summary,
-                    });
+                    }));
                 }
                 if let Some(ref ret) = rec.normal_return
                     && !matches!(ret, DetachedTerm::Immediate(w) if *w == dreamvm_core_word::RawWord::atom(ATOM_OK))
@@ -252,23 +252,23 @@ fn execute_single_sim_run(
                         })
                         .unwrap_or(false);
                     if is_err_tuple {
-                        return Err(SimProbeFailure {
+                        return Err(Box::new(SimProbeFailure {
                             kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
                             failure_reason: format!(
                                 "invariant_failed:{}",
                                 erlang_text(ret, &cluster.nodes[0].atoms)
                             ),
                             summary,
-                        });
+                        }));
                     }
                 }
             }
             None => {
-                return Err(SimProbeFailure {
+                return Err(Box::new(SimProbeFailure {
                     kind: SimFailureKind::Incomplete,
                     failure_reason: format!("entrypoint_did_not_complete_within_{max_turns}_turns"),
                     summary,
-                });
+                }));
             }
         }
     }
@@ -450,6 +450,7 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                                 cand_burst,
                             )
                             .err()
+                            .map(|failure| *failure)
                         },
                     )
                 } else {
