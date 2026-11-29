@@ -34,7 +34,7 @@ pub struct RunArgs {
     /// Path to a `dreamvm.toml` manifest or runtime config file (overrides `DREAMVM_CONFIG`).
     #[arg(
         long = "manifest",
-        visible_aliases = ["manifest-path", "config"],
+        visible_alias = "manifest-path",
         value_name = "FILE"
     )]
     pub config: Option<PathBuf>,

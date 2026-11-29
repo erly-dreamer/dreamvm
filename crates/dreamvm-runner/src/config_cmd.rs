@@ -24,7 +24,11 @@ pub struct ConfigArgs {
 pub struct ConfigSelection {
     /// Configuration file. Defaults to `DREAMVM_CONFIG`, then the nearest
     /// `dreamvm.toml` in this directory or a parent, up to the repository root.
-    #[arg(long = "manifest", visible_alias = "config", value_name = "FILE")]
+    #[arg(
+        long = "manifest",
+        visible_alias = "manifest-path",
+        value_name = "FILE"
+    )]
     manifest: Option<PathBuf>,
     /// Active profile name (overrides `DREAMVM_PROFILE`).
     #[arg(long = "profile", value_name = "NAME")]

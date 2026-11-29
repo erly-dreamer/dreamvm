@@ -256,3 +256,33 @@ fn empty_namespaced_elixir_compilers_keep_the_launcher_failure_contract() {
             )));
     }
 }
+
+#[test]
+fn every_project_command_names_its_manifest_the_same_way() {
+    for command in [
+        &["run"][..],
+        &["build"],
+        &["test"],
+        &["check"],
+        &["config", "check"],
+        &["config", "effective"],
+    ] {
+        let output = dreamvm_cli()
+            .args(command)
+            .arg("--help")
+            .output()
+            .expect("run --help");
+        let help = String::from_utf8_lossy(&output.stdout);
+        let option = help
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("--manifest <FILE>"))
+            .take_while(|line| !line.trim_start().starts_with("--profile"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            option.contains("[aliases: --manifest-path]"),
+            "dreamvm {}: {option:?}",
+            command.join(" ")
+        );
+    }
+}

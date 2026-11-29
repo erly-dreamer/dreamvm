@@ -1832,7 +1832,11 @@ executable contains the produced OTP applications, not the producer tools."#)]
 pub struct BuildArgs {
     /// Unified configuration manifest. Defaults to `DREAMVM_CONFIG` or
     /// `dreamvm.toml` discovered from the current directory upward to `.git`.
-    #[arg(long = "manifest", visible_alias = "config", value_name = "FILE")]
+    #[arg(
+        long = "manifest",
+        visible_alias = "manifest-path",
+        value_name = "FILE"
+    )]
     manifest: Option<PathBuf>,
     /// Active `[profiles.<NAME>]` overlay (defaults to `DREAMVM_PROFILE` or `"prod"`).
     #[arg(long = "profile", value_name = "NAME")]
