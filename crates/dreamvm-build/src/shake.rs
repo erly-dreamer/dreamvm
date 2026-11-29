@@ -2,8 +2,9 @@
 //!
 //! - [`ShakeMode::Modules`]: builds a conservative whole-program reachability graph across
 //!   bundled application archives and optional carried OTP/Elixir runtime archives. Preserves
-//!   `.app` `{mod, {M, _}}` start callbacks, `no_dot_erlang.boot` `primLoad` modules, explicit
-//!   `keep_modules` patterns, `-on_load` and NIF modules in reachable applications, Elixir
+//!   `.app` `{mod, {M, _}}` start callbacks, `no_dot_erlang.boot` `primLoad` modules,
+//!   [`ShakeRoots`] (the entry module, start applications, and `keep_modules` patterns),
+//!   `-on_load` and NIF modules in reachable applications, Elixir
 //!   consolidated protocol implementations, and full `ImpT` + `AtU8` + `LitT` atom-reference
 //!   closure (`apply(Mod, Fun, Args)` with any compile-time atom literal in `AtU8` or `LitT` is
 //!   100% preserved).
@@ -47,6 +48,18 @@ pub enum ShakeMode {
     Modules,
     /// Prune unreachable `.beam` modules AND strip debug/doc chunks + unreferenced `LitT` literals.
     Deep,
+}
+
+/// What a shaken bundle must keep beyond its applications' own start callbacks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShakeRoots<'a> {
+    /// Module name patterns kept with everything they reach: exact names, or a
+    /// trailing `*` for a prefix.
+    pub keep_modules: &'a [String],
+    /// The module the executable calls first, such as the `[project] entry` module.
+    pub entry_module: Option<&'a str>,
+    /// Applications started at boot, kept with the applications they depend on.
+    pub start_apps: &'a [String],
 }
 
 /// Input application archive passed to [`shake_bundle_archives`].
@@ -776,8 +789,9 @@ pub fn shake_bundle_archives(
     apps: &[AppArchiveInput],
     otp_zip: Option<&[u8]>,
     elixir_zip: Option<&[u8]>,
-    keep_modules: &[String],
+    roots: &ShakeRoots<'_>,
 ) -> Result<TreeShakeReport, ShakeError> {
+    let keep_modules = roots.keep_modules;
     let mut bytes_before: u64 = apps.iter().map(|a| a.zip_bytes.len() as u64).sum();
     if let Some(b) = otp_zip {
         bytes_before += b.len() as u64;
@@ -883,6 +897,9 @@ pub fn shake_bundle_archives(
         enqueue_app("logger", &mut reachable_apps, &mut app_queue);
         enqueue_app("iex", &mut reachable_apps, &mut app_queue);
     }
+    for app in roots.start_apps {
+        enqueue_app(app, &mut reachable_apps, &mut app_queue);
+    }
     for (idx, app) in apps.iter().enumerate() {
         enqueue_app(&app.name, &mut reachable_apps, &mut app_queue);
         if let Some(ref res) = bundled_apps_parsed[idx] {
@@ -984,6 +1001,9 @@ pub fn shake_bundle_archives(
         }
     }
 
+    if let Some(entry) = roots.entry_module {
+        seed_mod(entry, &scanned_by_mod, &mut reachable, &mut queue);
+    }
     let mut any_explicit_app_root = !keep_modules.is_empty();
     for parsed_opt in bundled_apps_parsed.iter().flatten() {
         if let Some(ref mc) = parsed_opt.mod_callback {

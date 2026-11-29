@@ -111,8 +111,10 @@ your deployment target:
   cross-module call relocations and pure leaf inlining across a closed module
   set.
 - **Whole-program dead-code elimination (`--shake=modules|deep`):** Prunes
-  unreachable `.beam` modules rooted at `[build] keep_modules` (`modules`) and
-  strips debug chunks and unused literals (`deep`) before embedding.
+  `.beam` modules that nothing can reach from the applications' start
+  callbacks, the `[project] entry` module, `[project] start_apps`, and
+  `[build] keep_modules` (`modules`), and strips debug chunks and unused
+  literals (`deep`) before embedding.
 - **Rust-only actor services (`[project] runtime = "none"`):** Compiles your
   Cargo binary directly to `build/<project.name>`, linking only the `dreamvm`
   Cargo features declared in `Cargo.toml` (such as `features = ["actors"]`,

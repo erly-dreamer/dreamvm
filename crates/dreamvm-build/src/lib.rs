@@ -84,7 +84,7 @@ pub use notices::{
     write_third_party_notices,
 };
 pub use shake::{
-    AppArchiveInput, ShakeError, ShakeMode, ShakenAppArchive, TreeShakeReport,
+    AppArchiveInput, ShakeError, ShakeMode, ShakeRoots, ShakenAppArchive, TreeShakeReport,
     shake_bundle_archives, shake_single_beam_deep,
 };
 pub use snapshot::{

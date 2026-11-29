@@ -148,7 +148,7 @@ error; `Cargo.toml` and `Cargo.lock` own the Rust dependency graph.
 | `codegen` | `"jit" \| "aot" \| "aot-only" \| "aot-closed"` | `"jit"` | Native code generation mode (`"aot-only"` links static AOT objects without Cranelift or `memmap2`; `"aot-closed"` enables closed-world direct calls and disables hot code reload). |
 | `snapshot` | boolean | `true` | Emit a `64 B`-aligned `.rodata` `PrevalidatedBootImage` at build time. |
 | `shake` | `"none" \| "modules" \| "deep"` | `"none"` | Whole-program reachability tree-shaking mode. |
-| `keep_modules` | array of strings | `[]` | Module patterns retained under `shake != "none"`. |
+| `keep_modules` | array of strings | `[]` | Module patterns retained under `shake != "none"`, beyond what the applications' start callbacks, the `[project] entry` module, and `[project] start_apps` reach. Use it for modules reached only through runtime-built names. |
 | `allocator` | `"jemalloc" \| "mimalloc" \| "system"` | `"jemalloc"` | Backing allocator installed in the assembled runner binary. |
 | `runtime_features` | array of strings | `["server"]` | `dreamvm-runner` Cargo feature preset or feature list. |
 | `target` | string | host triple | Default Rust target triple when `--target` is omitted. |

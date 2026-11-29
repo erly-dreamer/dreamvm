@@ -21,10 +21,9 @@ manifest = "native/vault_worker/Cargo.toml"
 # Start from a boot image prepared at build time instead of loading and
 # checking every module at start-up.
 snapshot = true
-# Leave out modules the application can never call. The walkthrough is
-# reached only through `entry`, so it is listed here to keep it.
+# Leave out modules the application can never call. The `entry` module and
+# everything it calls stay.
 shake = "modules"
-keep_modules = ["Elixir.OpsDemo.Walkthrough"]
 
 [observability]
 # Write fatal-fault crash dumps in DREAM's CBOR format, readable with

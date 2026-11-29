@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use dreamvm_build::{
-    AotBuildMode, AppArchiveInput, ShakeMode, build_bundle_aot_frozen_atoms,
+    AotBuildMode, AppArchiveInput, ShakeMode, ShakeRoots, build_bundle_aot_frozen_atoms,
     capture_bundle_snapshot, compile_bundle_aot_objects, emit_aot_build_rs, emit_aot_modules_rs,
     emit_aot_modules_rs_with_frozen_atoms, pack_application, shake_bundle_archives,
 };
@@ -182,6 +182,10 @@ never_called() ->
         zip_bytes: packed_zip,
     }];
     let keep = vec!["shake_kept_*".to_owned()];
+    let keep_roots = ShakeRoots {
+        keep_modules: &keep,
+        ..ShakeRoots::default()
+    };
 
     // 1. `ShakeMode::Modules`: prunes `shake_dead_unused.beam` while keeping `Dbgi` intact.
     let mod_report = shake_bundle_archives(
@@ -190,7 +194,7 @@ never_called() ->
         &app_input,
         None,
         None,
-        &keep,
+        &keep_roots,
     )
     .expect("shake modules");
     assert_eq!(mod_report.modules_before, 5);
@@ -244,7 +248,7 @@ never_called() ->
         &app_input,
         None,
         None,
-        &keep,
+        &keep_roots,
     )
     .expect("shake deep");
     assert_eq!(deep_report.modules_pruned, 1);
@@ -484,7 +488,7 @@ desired_runtime_app() -> crypto.
         }],
         Some(&mock_otp_zip),
         None,
-        &keep,
+        &keep_roots,
     )
     .expect("shake with runtime archive");
     let shaken_otp = rt_shaken.otp_zip_bytes.expect("shaken otp.zip");
@@ -526,4 +530,108 @@ desired_runtime_app() -> crypto.
         ["crypto"],
         "retained descriptor must list exactly the surviving modules"
     );
+}
+
+/// The executable's entry module and its start applications stay reachable
+/// even when no application callback or module references them.
+#[test]
+fn tree_shaking_keeps_the_entry_module_and_start_applications() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        .expect("pinned OTP installation required");
+    let erlc = otp.executable("erlc").expect("erlc executable");
+    let tmp = tempfile::tempdir().unwrap();
+    let app_root = tmp.path().join("roots_probe");
+    let ebin = app_root.join("ebin");
+    compile_erl(
+        &erlc,
+        &ebin,
+        "roots_probe_app",
+        "-module(roots_probe_app).\n-export([start/2]).\nstart(_, _) -> {ok, self()}.\n",
+        &[],
+    );
+    compile_erl(
+        &erlc,
+        &ebin,
+        "roots_probe_walkthrough",
+        "-module(roots_probe_walkthrough).\n-export([run/0]).\nrun() -> ok.\n",
+        &[],
+    );
+    std::fs::write(
+        ebin.join("roots_probe.app"),
+        "{application, roots_probe, [{vsn, \"0.1.0\"}, \
+         {modules, [roots_probe_app, roots_probe_walkthrough]}, \
+         {applications, [kernel, stdlib]}, {mod, {roots_probe_app, []}}]}.",
+    )
+    .unwrap();
+    let apps = [AppArchiveInput {
+        name: "roots_probe".to_owned(),
+        version: "0.1.0".to_owned(),
+        zip_bytes: pack_application("roots_probe", "0.1.0", &app_root).unwrap(),
+    }];
+
+    let rt_ebin = tmp.path().join("rt_ebin");
+    compile_erl(
+        &erlc,
+        &rt_ebin,
+        "extra_sup",
+        "-module(extra_sup).\n-export([start/2]).\nstart(_, _) -> {ok, self()}.\n",
+        &[],
+    );
+    let mut otp_cursor = Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut otp_cursor);
+        let opts =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("lib/extra-1.0/ebin/extra.app", opts).unwrap();
+        zw.write_all(
+            b"{application, extra, [{vsn, \"1.0\"}, {modules, [extra_sup]}, {applications, [kernel, stdlib]}, {mod, {extra_sup, []}}]}.",
+        )
+        .unwrap();
+        zw.start_file("lib/extra-1.0/ebin/extra_sup.beam", opts)
+            .unwrap();
+        zw.write_all(&std::fs::read(rt_ebin.join("extra_sup.beam")).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let otp_zip = otp_cursor.into_inner();
+
+    let shake = |roots: &ShakeRoots<'_>| {
+        let report = shake_bundle_archives(
+            ShakeMode::Modules,
+            RuntimeProfile::Otp,
+            &apps,
+            Some(&otp_zip),
+            None,
+            roots,
+        )
+        .expect("shake modules");
+        let app_beams: Vec<String> = list_zip_beams(&report.apps[0].zip_bytes)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let otp_beams: Vec<String> = list_zip_beams(&report.otp_zip_bytes.expect("shaken otp.zip"))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        (app_beams, otp_beams)
+    };
+
+    let (app_beams, otp_beams) = shake(&ShakeRoots::default());
+    assert_eq!(app_beams, ["ebin/roots_probe_app.beam"]);
+    assert!(otp_beams.is_empty(), "{otp_beams:?}");
+
+    let start_apps = ["extra".to_owned()];
+    let (app_beams, otp_beams) = shake(&ShakeRoots {
+        entry_module: Some("roots_probe_walkthrough"),
+        start_apps: &start_apps,
+        ..ShakeRoots::default()
+    });
+    assert_eq!(
+        app_beams,
+        [
+            "ebin/roots_probe_app.beam",
+            "ebin/roots_probe_walkthrough.beam"
+        ]
+    );
+    assert_eq!(otp_beams, ["lib/extra-1.0/ebin/extra_sup.beam"]);
 }

@@ -3450,13 +3450,26 @@ fn apply_tree_shaking(
         .then(dreamvm_runner::embedded_elixir_zip)
         .flatten();
 
+    let entry_module = match manifest
+        .project
+        .entry
+        .as_deref()
+        .map(dreamvm_runner::parse_project_entry)
+    {
+        Some(Ok(dreamvm_runner::ProjectEntry::Call { module, .. })) => Some(module),
+        _ => None,
+    };
     let report = dreamvm_build::shake_bundle_archives(
         shake_mode,
         profile,
         &app_inputs,
         otp_in,
         elixir_in,
-        &manifest.build.keep_modules,
+        &dreamvm_build::ShakeRoots {
+            keep_modules: &manifest.build.keep_modules,
+            entry_module: entry_module.as_deref(),
+            start_apps: &manifest.project.start_apps,
+        },
     )
     .map_err(|e| e.to_string())?;
 
