@@ -176,7 +176,7 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
     node.grain_host().quorum().set_voters(3, 2);
     assert_eq!(
         node.grain_host()
-            .reconcile_sync_branches(avail.key(), 5_000)
+            .reconcile_sync_branches(avail.key())
             .unwrap(),
         1
     );
@@ -189,7 +189,7 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
 
     assert_eq!(
         node.grain_host()
-            .reconcile_sync_branches(fresh_avail.key(), 5_000)
+            .reconcile_sync_branches(fresh_avail.key())
             .unwrap(),
         1
     );
@@ -1453,11 +1453,7 @@ mod async_sdk_tests {
             )
             .unwrap();
 
-        let merged_n = node
-            .grain_host()
-            .reconcile_branches(&key, 2_000)
-            .await
-            .unwrap();
+        let merged_n = node.grain_host().reconcile_branches(&key).await.unwrap();
         assert_eq!(merged_n, 1);
         assert!(store.list_branches(&key).unwrap().is_empty());
 
@@ -1503,7 +1499,7 @@ mod async_sdk_tests {
 
         let fresh_merged_n = node
             .grain_host()
-            .reconcile_branches(&fresh_key, 2_500)
+            .reconcile_branches(&fresh_key)
             .await
             .unwrap();
         assert_eq!(fresh_merged_n, 1);
@@ -2559,11 +2555,7 @@ mod cluster_sdk_tests {
         wait_for_lease(on_cut, true).await;
         let key = from_owner.key().clone();
         assert_eq!(
-            on_owner
-                .node()
-                .grain_host()
-                .reconcile_branches(&key, 0)
-                .await,
+            on_owner.node().grain_host().reconcile_branches(&key).await,
             Ok(1)
         );
         // The formerly cut-off node's first message reaches the merged main copy.

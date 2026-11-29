@@ -2732,7 +2732,6 @@ trait SyncTypeFactory: Send + Sync {
         &self,
         host: &Arc<GrainHost>,
         key: &GrainKey,
-        now_ms: u64,
     ) -> Result<usize, GrainError>;
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError>;
 }
@@ -2836,7 +2835,6 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
     host: &Arc<GrainHost>,
     store: &Arc<dyn GrainStorageAdapter>,
     key: &GrainKey,
-    _now_ms: u64,
 ) -> Result<usize, GrainError> {
     G::merge_fn().ok_or(GrainError::MissingMergeHandler)?;
     if !host.quorum.has_quorum() {
@@ -2887,9 +2885,8 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
         &self,
         host: &Arc<GrainHost>,
         key: &GrainKey,
-        now_ms: u64,
     ) -> Result<usize, GrainError> {
-        reconcile_branches_for_type_sync::<G>(host, &self.store, key, now_ms)
+        reconcile_branches_for_type_sync::<G>(host, &self.store, key)
     }
 
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError> {
@@ -3182,7 +3179,6 @@ trait AsyncTypeFactory: Send + Sync {
         &self,
         host: Arc<GrainHost>,
         key: GrainKey,
-        now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<usize, GrainError>> + Send>>;
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError>;
 }
@@ -3369,7 +3365,6 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
     host: Arc<GrainHost>,
     store: Arc<dyn GrainStorageAdapter>,
     key: GrainKey,
-    _now_ms: u64,
 ) -> Result<usize, GrainError> {
     G::merge_fn().ok_or(GrainError::MissingMergeHandler)?;
     if !host.quorum.has_quorum() {
@@ -3415,12 +3410,9 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         &self,
         host: Arc<GrainHost>,
         key: GrainKey,
-        now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<usize, GrainError>> + Send>> {
         let store = Arc::clone(&self.store);
-        Box::pin(reconcile_branches_for_type_async::<G>(
-            host, store, key, now_ms,
-        ))
+        Box::pin(reconcile_branches_for_type_async::<G>(host, store, key))
     }
 
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError> {
@@ -6189,11 +6181,7 @@ impl GrainHost {
     ///
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
     /// quorum is absent, or storage fails.
-    pub fn reconcile_sync_branches(
-        self: &Arc<Self>,
-        key: &GrainKey,
-        now_ms: u64,
-    ) -> Result<usize, GrainError> {
+    pub fn reconcile_sync_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         let factory = self
             .sync_types
             .lock()
@@ -6201,7 +6189,7 @@ impl GrainHost {
             .get(&key.grain_type)
             .cloned()
             .ok_or(GrainError::GrainNotFound)?;
-        factory.reconcile_branches(self, key, now_ms)
+        factory.reconcile_branches(self, key)
     }
 
     /// Reconcile any unmerged `PartitionPolicy::Availability` branches for `key` (`feature = "tokio"`).
@@ -6218,11 +6206,7 @@ impl GrainHost {
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
     /// quorum is absent, or storage fails.
     #[cfg(feature = "tokio")]
-    pub async fn reconcile_branches(
-        self: &Arc<Self>,
-        key: &GrainKey,
-        now_ms: u64,
-    ) -> Result<usize, GrainError> {
+    pub async fn reconcile_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         let async_factory = self
             .async_types
             .lock()
@@ -6231,10 +6215,10 @@ impl GrainHost {
             .cloned();
         if let Some(factory) = async_factory {
             return factory
-                .reconcile_branches(Arc::clone(self), key.clone(), now_ms)
+                .reconcile_branches(Arc::clone(self), key.clone())
                 .await;
         }
-        self.reconcile_sync_branches(key, now_ms)
+        self.reconcile_sync_branches(key)
     }
 
     /// Blocking twin of [`Self::reconcile_branches`] (`feature = "tokio"`).
@@ -6246,14 +6230,13 @@ impl GrainHost {
     pub fn reconcile_branches_blocking(
         self: &Arc<Self>,
         key: &GrainKey,
-        now_ms: u64,
     ) -> Result<usize, GrainError> {
         let th = self
             .tokio_handle
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
             .ok_or_else(|| GrainError::HandoffFailed("tokio runtime handle unavailable".into()))?;
-        let fut = self.reconcile_branches(key, now_ms);
+        let fut = self.reconcile_branches(key);
         if tokio::runtime::Handle::try_current()
             .ok()
             .is_some_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)

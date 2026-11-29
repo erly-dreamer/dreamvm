@@ -273,7 +273,7 @@ configurations without Tokio:
 - `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration)`:
   drops the in-memory resident immediately without calling `on_passivate` or
   writing a snapshot (used to test ungraceful crash recovery).
-- `reconcile_branches(&self, key: &GrainKey, now_ms: u64) -> Result<usize, GrainError>` (`async`),
+- `reconcile_branches(&self, key: &GrainKey) -> Result<usize, GrainError>` (`async`),
   `reconcile_branches_blocking`, and `reconcile_sync_branches`: run on the node
   that hosts the main copy. Replay each stored minority branch, fold it with
   `MERGE` into the live main copy (activating it from storage or

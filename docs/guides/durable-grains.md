@@ -542,7 +542,7 @@ turn. As soon as the node is back in the majority, it stops using the branch
 and its next call or cast goes to the grain's main copy, so callers there
 never see the branch's partial state.
 
-After the heal, call `node.grain_host().reconcile_branches(&key, now_ms)` (or
+After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
 main copy. It folds each stored branch into the live main copy with `MERGE`,
 keeping updates the main copy has made but not yet saved, then saves the

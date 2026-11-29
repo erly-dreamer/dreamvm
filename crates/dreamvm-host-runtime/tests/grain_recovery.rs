@@ -323,7 +323,7 @@ fn sync_split_heal_and_reconcile<const MODE: u8>() {
     assert_eq!(on_cut.call_blocking(40, timeout), Ok(40), "branch turn");
 
     cut_off.quorum().set_voters(3, 2);
-    assert_eq!(main.reconcile_sync_branches(on_main.key(), 1), Ok(1));
+    assert_eq!(main.reconcile_sync_branches(on_main.key()), Ok(1));
     assert_eq!(
         on_main.call_blocking(0, timeout),
         Ok(140),
@@ -344,7 +344,7 @@ fn sync_split_heal_and_reconcile<const MODE: u8>() {
     cut_off.quorum().set_voters(3, 1);
     assert_eq!(cold_cut.call_blocking(5, timeout), Ok(5), "branch turn");
     cut_off.quorum().set_voters(3, 2);
-    assert_eq!(main.reconcile_sync_branches(cold_main.key(), 1), Ok(1));
+    assert_eq!(main.reconcile_sync_branches(cold_main.key()), Ok(1));
     assert_eq!(
         cold_main.call_blocking(0, timeout),
         Ok(5),
@@ -385,7 +385,7 @@ fn sync_main_copy_cut_off<const MODE: u8>() {
         "{mode:?}: the branch holds only the hits recorded while cut off"
     );
     host.quorum().set_voters(3, 2);
-    assert_eq!(host.reconcile_sync_branches(grain.key(), 1), Ok(1));
+    assert_eq!(host.reconcile_sync_branches(grain.key()), Ok(1));
     assert_eq!(
         grain.call_blocking(0, timeout),
         Ok(140),
@@ -400,7 +400,7 @@ fn sync_main_copy_cut_off<const MODE: u8>() {
     host.passivate_grain_blocking(parked.key(), timeout)
         .expect("passivate");
     host.quorum().set_voters(3, 2);
-    assert_eq!(host.reconcile_sync_branches(parked.key(), 1), Ok(1));
+    assert_eq!(host.reconcile_sync_branches(parked.key()), Ok(1));
     let saved = if MODE == NONE { 0 } else { 100 };
     assert_eq!(
         parked.call_blocking(0, timeout),
@@ -488,7 +488,7 @@ mod async_reconcile {
         assert_eq!(on_cut.call(40).await, Ok(40), "branch turn");
 
         cut_off.quorum().set_voters(3, 2);
-        assert_eq!(main.reconcile_branches(on_main.key(), 1).await, Ok(1));
+        assert_eq!(main.reconcile_branches(on_main.key()).await, Ok(1));
         assert_eq!(
             on_main.call(0).await,
             Ok(140),
@@ -503,7 +503,7 @@ mod async_reconcile {
         cut_off.quorum().set_voters(3, 1);
         assert_eq!(cold_cut.call(5).await, Ok(5), "branch turn");
         cut_off.quorum().set_voters(3, 2);
-        assert_eq!(main.reconcile_branches(cold_main.key(), 1).await, Ok(1));
+        assert_eq!(main.reconcile_branches(cold_main.key()).await, Ok(1));
         assert_eq!(
             cold_main.call(0).await,
             Ok(5),
@@ -543,7 +543,7 @@ mod async_reconcile {
             "{mode:?}: the branch holds only the hits recorded while cut off"
         );
         host.quorum().set_voters(3, 2);
-        assert_eq!(host.reconcile_branches(grain.key(), 1).await, Ok(1));
+        assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
         assert_eq!(
             grain.call(0).await,
             Ok(140),
@@ -558,7 +558,7 @@ mod async_reconcile {
         host.passivate_grain_blocking(parked.key(), Duration::from_secs(1))
             .expect("passivate");
         host.quorum().set_voters(3, 2);
-        assert_eq!(host.reconcile_branches(parked.key(), 1).await, Ok(1));
+        assert_eq!(host.reconcile_branches(parked.key()).await, Ok(1));
         let saved = if MODE == NONE { 0 } else { 100 };
         assert_eq!(
             parked.call(0).await,

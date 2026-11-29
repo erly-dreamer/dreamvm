@@ -8,8 +8,6 @@ mod cluster_topology;
 mod hit_counter_grain;
 mod wallet_grain;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use cluster_topology::{Nodes, id_owned_by, start_cluster, wait_for_majority_lease};
 use dreamvm::distribution::{NamedVm, VmCluster};
 use dreamvm::grain::{GrainError, RequestId};
@@ -126,7 +124,7 @@ async fn run() -> Result<Report, Error> {
     let branches_merged = beta
         .node()
         .grain_host()
-        .reconcile_branches(&counter_key, now_ms())
+        .reconcile_branches(&counter_key)
         .await?;
     // Back in the majority, alpha's calls reach the main copy on beta again.
     let reconciled_counter = alpha
@@ -189,12 +187,6 @@ fn resident_node(cluster: &VmCluster) -> Result<NodeName, Error> {
         .find(|m| m.node().grain_info().active_grains > 0)
         .map(NamedVm::name)
         .ok_or_else(|| "no node is running the wallet".into())
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
