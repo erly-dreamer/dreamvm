@@ -748,7 +748,15 @@ where
     if HAS_HOST_NIF_DISPATCH_PROXY.load(Ordering::Acquire)
         && let Some(&proxy) = HOST_NIF_DISPATCH_PROXY.get()
     {
-        return proxy(env, args, schedule, module, native_impl, Box::new(nif_fn));
+        // A loaded leaf has its own panic runtime: its panic must stop here,
+        // not unwind into the host, and becomes the same `nif_panicked`
+        // error a linked NIF raises.
+        let guarded: BoxedCoreNifFn = Box::new(move |env, terms| {
+            let _caught = dreamvm_resources::CaughtDispatch::new();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nif_fn(env, terms)))
+                .unwrap_or(Err(Error::RaiseAtom("nif_panicked")))
+        });
+        return proxy(env, args, schedule, module, native_impl, guarded);
     }
     invoke_core_nif_on_env_local(env, args, schedule, module, native_impl, nif_fn)
 }

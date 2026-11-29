@@ -124,3 +124,136 @@ fn run_preloads_a_beam_core_leaf_and_starts_its_services() {
         "the constructor panic was not reported\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+const BOUNDARY_RS: &str = r#"use dreamvm::imports::beam_module;
+use dreamvm::prelude::*;
+
+#[beam_module("leaf_boundary")]
+mod boundary {
+    #[import(process)]
+    pub fn answer() -> i64;
+}
+
+#[derive(Clone, Decode, Encode, Request)]
+#[reply(AnswerReply)]
+enum AskCall {
+    Ask,
+}
+
+#[derive(Clone, Decode, Encode)]
+enum AnswerReply {
+    Answer(i64),
+}
+
+struct Asker;
+
+impl TypedGenServer for Asker {
+    type Calls = AskCall;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl HandleCall<AskCall> for Asker {
+    fn handle_call(
+        &mut self,
+        _request: AskCall,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<AnswerReply, Self> {
+        let prepared = boundary::answer_prepare(context).expect("a process import is available");
+        TypedCallReply::import(prepared, |_, result, _| {
+            TypedCallReply::Reply(AnswerReply::Answer(result.expect("the BEAM answer")))
+        })
+    }
+}
+
+fn asker(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+    ServiceSpec::typed(|| Asker)
+}
+
+dreamvm::register_service!("leaf_asker", asker);
+
+#[rustler::nif]
+fn refuse() -> i64 {
+    panic!("nif refused")
+}
+
+rustler::init!("leaf_nif");
+"#;
+
+const BOUNDARY_ERL: &[(&str, &str)] = &[
+    (
+        "leaf_boundary",
+        "-module(leaf_boundary).\n\
+         -export([main/0, answer/0]).\n\
+         answer() -> 42.\n\
+         main() ->\n\
+             {ok, A} = dreamvm_native:spawn_link(leaf_asker, [], leaf_asker),\n\
+             io:format(\"import ~p~n\", [gen_server:call(A, ask)]),\n\
+             io:format(\"nif ~w~n\", [element(1, element(2, catch leaf_nif:refuse()))]).\n",
+    ),
+    (
+        "leaf_nif",
+        "-module(leaf_nif).\n\
+         -export([refuse/0]).\n\
+         -on_load(init/0).\n\
+         init() -> erlang:load_nif(\"leaf_nif\", 0).\n\
+         refuse() -> erlang:nif_error(not_loaded).\n",
+    ),
+];
+
+#[test]
+#[ignore = "builds a leaf crate against the full DREAM SDK"]
+fn a_preloaded_leaf_reaches_beam_and_its_nif_panics_raise() {
+    let otp = support::canonical_otp().expect("pinned OTP is required");
+    let project = support::tempdir("run-project-leaf-boundary");
+    std::fs::create_dir(project.join(".git")).expect("mark repository root");
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .canonicalize()
+        .expect("workspace crates");
+    write(
+        &project.join("native/boundary/Cargo.toml"),
+        &format!(
+            "[workspace]\n\n[package]\nname = \"leaf-boundary\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [dependencies]\ndreamvm = {{ path = {:?} }}\nrustler = {{ path = {:?} }}\n",
+            crates.join("dreamvm"),
+            crates.join("dreamvm-rustler-shim"),
+        ),
+    );
+    write(&project.join("native/boundary/src/lib.rs"), BOUNDARY_RS);
+    write(
+        &project.join("dreamvm.toml"),
+        "[project]\nname = \"leaf_boundary\"\nruntime = \"otp\"\ncode_paths = [\"ebin\"]\n\
+         entry = \"leaf_boundary:main/0\"\n\n[rust]\nmanifest = \"native/boundary/Cargo.toml\"\n",
+    );
+    std::fs::create_dir(project.join("ebin")).expect("create ebin");
+    support::erlc(
+        &otp.executable("erlc").expect("pinned erlc"),
+        &project.join("ebin"),
+        BOUNDARY_ERL,
+    );
+
+    let mut run = Command::new(support::dream_bin());
+    run.arg("run")
+        .current_dir(&*project)
+        .env_remove("DREAMVM_CONFIG")
+        .env(
+            "CARGO_TARGET_DIR",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("leaf-sdk-target"),
+        );
+    let output = support::output_bounded(&mut run, Duration::from_secs(1800));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dreamvm run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("import {answer,42}"),
+        "the leaf's process import did not reach BEAM\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("nif nif_panicked"),
+        "the NIF panic did not raise nif_panicked\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
