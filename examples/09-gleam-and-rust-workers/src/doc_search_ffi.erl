@@ -49,13 +49,16 @@ stop_app() ->
     true = register(?EVENTS, self()),
     Scorer = whereis(?SCORER),
     Ref = monitor(process, Scorer),
-    ok = application:stop(doc_search),
-    receive
-        {'DOWN', Ref, process, Scorer, shutdown} -> ok
-    after 5000 ->
-        error(scorer_shutdown_timeout)
+    try
+        ok = application:stop(doc_search),
+        receive
+            {'DOWN', Ref, process, Scorer, shutdown} -> ok
+        after 5000 ->
+            error(scorer_shutdown_timeout)
+        end
+    after
+        unregister(?EVENTS)
     end,
-    true = unregister(?EVENTS),
     receive
         {scorer_stopped, _Documents, _Queries} = Stats -> Stats
     after 0 ->

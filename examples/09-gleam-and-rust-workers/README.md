@@ -49,7 +49,9 @@ worker.
 2. **Step 2 - Index and search:** Gleam indexes three runbook articles and
    searches for `"quorum lease timeout"`. The reply decodes into a Gleam
    `List(ScoredDoc)`, best match first. The certificate runbook shares no
-   words with the query, so it is left out.
+   words with the query, so it is left out. `search` checks its `limit`
+   before sending it, because the Rust side reads it as an unsigned 32-bit
+   number and Gleam's `Int` has no such bound.
 3. **Step 3 - Stop the application:** `stop()` stops the application. The
    supervisor asks the scorer to shut down, the scorer's `terminate` sends its
    final counts (documents indexed and queries served), and then the process
@@ -61,11 +63,12 @@ Read the files in this order:
 
 | File | Role | What It Does |
 | :--- | :--- | :--- |
-| `src/doc_search.gleam` | **DREAM (Gleam)** | The typed search API (`start`, `index_doc`, `search`, `stop`) and the walkthrough in `main` |
+| `src/doc_search.gleam` | **DREAM (Gleam)** | The typed search API (`start`, `index_doc`, `search` with a checked `limit`, `stop`) and the walkthrough in `main` |
 | `native/scorer/src/lib.rs` | **DREAM (Rust)** | The `#[term(tuple)]` request and reply types and the `Bm25Scorer` service with `trap_exit` and `terminate` |
 | `native/scorer/src/bm25.rs` | **DREAM (Rust)** | The BM25 index and scoring, with a unit test |
 | `src/doc_search_ffi.erl` | **Host Support (Erlang bridge)** | The OTP application and supervisor callbacks and the `gen_server:call` bridge |
-| `test/doc_search_test.gleam` | **Tests** | Round trips Gleam records through Rust, checks ranking order, and checks stop and restart |
+| `test/doc_search_test.gleam` | **Tests** | Round trips Gleam records through Rust and checks ranking order, limit checks, and stop and restart |
+| `test/doc_search_test_ffi.erl` | **Test Support** | Runs each test with the application started and always stops it afterwards |
 | `gleam.toml`, `manifest.toml` | **Gleam Manifest** | The Gleam package, its dependencies, and its OTP start module |
 | `native/scorer/Cargo.toml` | **Build Manifest** | The Rust crate, which depends on the full `dreamvm` SDK |
 | `dreamvm.toml` | **Config** | Marks the directory as a Gleam project on DREAM and names the Rust crate |
@@ -75,6 +78,10 @@ and the Rust crate depends on the full `dreamvm` SDK so it can define typed
 services that BEAM code starts and calls.
 
 ## Run and Test
+
+You need the `dreamvm` command on your `PATH`
+([Installing DREAM](../../docs/guides/install.md)), Gleam 1.19.2 for the
+Gleam package, and the Rust toolchain with Cargo for the scorer crate.
 
 ```bash
 cd examples/09-gleam-and-rust-workers

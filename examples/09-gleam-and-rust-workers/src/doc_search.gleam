@@ -25,6 +25,14 @@ pub type ScorerStopped {
   ScorerStopped(documents: Int, queries: Int)
 }
 
+/// The most results one search may ask for.
+pub const max_limit = 100
+
+pub type SearchError {
+  /// `limit` must be between 1 and `max_limit`.
+  InvalidLimit(limit: Int)
+}
+
 /// The requests and replies that travel to and from the Rust scorer.
 type ScorerCall {
   Index(Document)
@@ -52,9 +60,21 @@ pub fn index_doc(doc: Document) -> Int {
 }
 
 /// The best `limit` documents for `text`, highest score first.
-pub fn search(text: String, limit: Int) -> List(ScoredDoc) {
-  let assert Ranked(docs) = call(Search(RankQuery(text, limit)))
-  docs
+///
+/// Gleam's `Int` has no upper or lower bound, but the Rust scorer reads
+/// `limit` as an unsigned 32-bit number. A value it cannot decode would crash
+/// the scorer and lose its index, so the limit is checked here first.
+pub fn search(
+  text: String,
+  limit: Int,
+) -> Result(List(ScoredDoc), SearchError) {
+  case limit >= 1 && limit <= max_limit {
+    False -> Error(InvalidLimit(limit))
+    True -> {
+      let assert Ranked(docs) = call(Search(RankQuery(text, limit)))
+      Ok(docs)
+    }
+  }
 }
 
 pub fn main() -> Nil {
@@ -75,7 +95,8 @@ pub fn main() -> Nil {
     |> list.last
   io.println("Step 2: indexed " <> int.to_string(count) <> " runbooks")
 
-  search("quorum lease timeout", 3)
+  let assert Ok(results) = search("quorum lease timeout", 3)
+  results
   |> list.each(fn(doc) {
     io.println(
       "Step 2:   " <> doc.id <> " scored " <> float.to_string(doc.score),
