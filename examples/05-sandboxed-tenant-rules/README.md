@@ -11,8 +11,9 @@ loop forever and tie up a worker thread.
 
 This example compiles tenant rules written in Erlang, loads them into a
 `ScriptSandbox`, and calls them from plain synchronous Rust. Each call has a
-work budget, the sandbox has a memory quota, and blocked attempts come back as
-typed errors and audit records.
+work budget and the sandbox has a memory quota. Blocked calls and exhausted
+budgets come back as typed errors. A refused memory allocation also writes a
+record to an audit log; blocked shell and process calls do not.
 
 ## New Concepts in Plain English
 
