@@ -75,6 +75,18 @@ pub struct DevArgs {
     /// Extra arguments forwarded to the outer runner (such as `phx.server` or binary flags).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
     pub runner_args: Vec<String>,
+
+    /// Resolved project context exported to the outer Rust binary.
+    #[arg(skip)]
+    pub(crate) project_env: Vec<(String, std::ffi::OsString)>,
+
+    /// BEAM subprojects a Rust-outer project compiles and watches.
+    #[arg(skip)]
+    pub(crate) managed_beam: Vec<crate::project::BeamProject>,
+
+    /// Leaf crates named by `dreamvm.toml` (`None` scans the project's `native/` and `crates/`).
+    #[arg(skip)]
+    pub(crate) project_leaves: Option<Vec<DiscoveredLeafCrate>>,
 }
 
 /// BEAM build tool driving a Topology A project.
@@ -292,40 +304,6 @@ pub fn activate_implicit_mix_iex_dev_mode() {
     }
 }
 
-fn resolve_cargo_target_dir(project_root: &Path) -> PathBuf {
-    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR")
-        && !dir.trim().is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    project_root.join("_build/dream-dev-target")
-}
-
-fn resolve_dream_crates_dir(work_dir: &Path) -> Result<PathBuf, String> {
-    if let Ok(explicit) = std::env::var("DREAMVM_DEV_CRATES_DIR")
-        && !explicit.trim().is_empty()
-    {
-        let p = PathBuf::from(explicit);
-        if p.join("dreamvm-rustler-shim/Cargo.toml").is_file() {
-            return Ok(p);
-        }
-    }
-    let compile_time_manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    if let Some(crates_dir) = compile_time_manifest.parent()
-        && crates_dir.join("dreamvm-rustler-shim/Cargo.toml").is_file()
-    {
-        return Ok(crates_dir.to_path_buf());
-    }
-    let extracted_root = work_dir.join("runtime-source");
-    let crates_dir = extracted_root.join(".dreamvm/source/dreamvm/crates");
-    if !crates_dir.join("dreamvm-rustler-shim/Cargo.toml").is_file() {
-        std::fs::create_dir_all(&extracted_root)
-            .map_err(|e| format!("failed to create runtime source dir: {e}"))?;
-        crate::build_cmd::materialize_runtime_source(&extracted_root)?;
-    }
-    Ok(crates_dir)
-}
-
 fn ensure_global_dev_session(project_root: &Path) -> Result<Arc<GlobalDevSession>, String> {
     let mut guard = GLOBAL_DEV_SESSION
         .lock()
@@ -333,20 +311,14 @@ fn ensure_global_dev_session(project_root: &Path) -> Result<Arc<GlobalDevSession
     if let Some(existing) = guard.as_ref() {
         return Ok(Arc::clone(existing));
     }
-    let cargo_target_dir = resolve_cargo_target_dir(project_root);
-    let work_dir = cargo_target_dir.join("dream-dev-rustler");
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| format!("failed to create {}: {e}", work_dir.display()))?;
-    let dream_crates_dir = resolve_dream_crates_dir(&work_dir)?;
-    let generations_dir = work_dir.join("generations");
-    let registry = Arc::new(DevReloadRegistry::new(&generations_dir));
-    registry.set_rustler_host_hooks(
-        dreamvm_rustler_shim::__private::host_dispatch_boxed_core_nif as *const () as usize,
-        dreamvm_rustler_shim::__private::register_dev_rustler_module_init as *const () as usize,
-        dreamvm_rustler_shim::__private::register_dev_rustler_resource_init as *const () as usize,
-        dreamvm_rustler_shim::__private::host_current_core_resource_domain as *const () as usize,
-        dreamvm_rustler_shim::__private::host_alloc_erased_resource as *const () as usize,
-    );
+    let crate::project::LeafBuildDirs {
+        cargo_target_dir,
+        work_dir,
+        dream_crates_dir,
+    } = crate::project::LeafBuildDirs::for_project(project_root)?;
+    let registry = Arc::new(crate::project::new_leaf_registry(
+        &work_dir.join("generations"),
+    ));
     let session = Arc::new(GlobalDevSession {
         project_root: project_root.to_path_buf(),
         dream_crates_dir,
@@ -2786,10 +2758,10 @@ fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
 // ============================================================================
 
 /// Executes the `dreamvm dev` subcommand.
-pub fn run(args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
+pub fn run(mut args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
     if !DevReloadRegistry::is_dlopen_available() {
         eprintln!(
-            "dreamvm dev: in-process native hot-reload is compiled out of `--release` production binaries (ADR 0066); use a development build or `dreamvm daemon` for production."
+            "dreamvm dev: in-process native hot reload needs a Unix host; use `dreamvm run` on this platform"
         );
         return ExitCode::from(EXIT_USAGE);
     }
@@ -2798,7 +2770,7 @@ pub fn run(args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
         .path
         .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let topology = match detect_project_topology(&project_dir) {
+    let topology = match project_topology(&project_dir, &mut args) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("dreamvm dev: {err}");
@@ -2836,6 +2808,69 @@ pub fn run(args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
     }
 }
 
+/// Classify the project from `dreamvm.toml` when one is found (filling the
+/// project context in `args`), else from the build files in `project_dir`.
+fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopology, String> {
+    use crate::project::{Project, ProjectShape};
+    let Some(project) = Project::discover_in(
+        project_dir,
+        None,
+        None,
+        false,
+        dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
+    )?
+    else {
+        return detect_project_topology(project_dir);
+    };
+    match project.shape() {
+        ProjectShape::RustBinary(binary) => {
+            args.managed_beam = project.beam_projects();
+            args.project_env = project.child_env("dev", None);
+            Ok(DevTopology::RustOuter {
+                root: project.dir.clone(),
+                package_name: binary.package.unwrap_or_else(|| binary.bin.clone()),
+                bin_name: binary.bin,
+            })
+        }
+        ProjectShape::Beam => {
+            args.project_leaves = Some(project.leaf_crates());
+            let primary = project.beam_projects().into_iter().next();
+            let (root, tool) = match primary {
+                Some(beam) => {
+                    let tool = match beam.kind {
+                        dreamvm_host_runtime::config::BeamProjectKind::Mix => {
+                            let src = std::fs::read_to_string(beam.dir.join("mix.exs"))
+                                .unwrap_or_default();
+                            BeamBuildTool::Mix {
+                                is_phoenix: src.contains(":phoenix")
+                                    || has_phoenix_web_dir(&beam.dir.join("lib")),
+                            }
+                        }
+                        dreamvm_host_runtime::config::BeamProjectKind::Gleam => {
+                            BeamBuildTool::Gleam
+                        }
+                        dreamvm_host_runtime::config::BeamProjectKind::Rebar3 => {
+                            BeamBuildTool::Rebar3
+                        }
+                    };
+                    (beam.dir, tool)
+                }
+                None => (project.dir.clone(), BeamBuildTool::DreamManifest),
+            };
+            Ok(DevTopology::BeamOuter { root, tool })
+        }
+        ProjectShape::RustLibrary(manifest) => Err(format!(
+            "{} is a Rust library with no binary target and no BEAM code to develop against; \
+             run its tests with `dreamvm test`",
+            manifest.display()
+        )),
+        ProjectShape::Empty => Err(format!(
+            "{} configures no Rust binary and no BEAM code",
+            project.manifest_path.display()
+        )),
+    }
+}
+
 fn run_beam_outer(
     root: &Path,
     tool: BeamBuildTool,
@@ -2851,8 +2886,11 @@ fn run_beam_outer(
         }
     };
 
-    // Pre-discover and prebuild any leaf Rust crates in `native/*/Cargo.toml`.
-    let leaves = discover_leaf_rust_crates(root);
+    // Prebuild the leaf Rust crates `dreamvm.toml` names, or `native/*` and `crates/*`.
+    let leaves = args
+        .project_leaves
+        .clone()
+        .unwrap_or_else(|| discover_leaf_rust_crates(root));
     for leaf in &leaves {
         eprintln!(
             "[dreamvm dev] prebuilding leaf Rust crate `{}`...",
@@ -2971,7 +3009,7 @@ fn run_beam_outer(
             dreamvm_runner::run_as_erl_tool_with_bundle("iex", flags, bundle, false)
         }
         BeamBuildTool::Gleam => {
-            let mut flags = collect_pa_flags_for_ebins(root);
+            let mut flags = collect_pa_flags_for_ebins(root, companion_ebin.as_deref());
             if !args.runner_args.is_empty() {
                 flags.extend(args.runner_args.clone());
             } else if let Some(pkg) = parse_gleam_package_name(root) {
@@ -2981,7 +3019,7 @@ fn run_beam_outer(
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::Rebar3 => {
-            let mut flags = collect_pa_flags_for_ebins(root);
+            let mut flags = collect_pa_flags_for_ebins(root, companion_ebin.as_deref());
             if !args.runner_args.is_empty() {
                 flags.extend(args.runner_args.clone());
             } else {
@@ -2993,7 +3031,7 @@ fn run_beam_outer(
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::DreamManifest => {
-            let mut flags = collect_pa_flags_for_ebins(root);
+            let mut flags = collect_pa_flags_for_ebins(root, companion_ebin.as_deref());
             flags.extend(args.runner_args.clone());
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
@@ -3010,51 +3048,27 @@ fn sync_companion_modules_to_dev_ebin(
     root: &Path,
     leaves: &[DiscoveredLeafCrate],
 ) -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(root.join("dreamvm.toml")).ok()?;
-    let doc = dreamvm_host_runtime::config::UnifiedDreamToml::parse(&raw).ok()?;
-    let resolved = dreamvm_host_runtime::config::resolve_unified(
-        &dreamvm_host_runtime::config::UnifiedResolveInputs {
-            subcommand: dreamvm_host_runtime::config::SubcommandKind::Dev,
-            cli: Default::default(),
-            env: Default::default(),
-            runtime_file: None,
-            local_file: None,
-            base_file: Some(doc),
-            host_target: None,
-        },
+    let project = crate::project::Project::discover_in(
+        root,
+        None,
+        None,
+        false,
+        dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
     )
-    .ok()?;
-    let eff = &resolved.effective;
-    if eff.rust_companion_modules.is_empty() {
-        return None;
-    }
-    let mut crate_roots: Vec<PathBuf> = leaves.iter().map(|l| l.crate_dir.clone()).collect();
-    if let Some(ref rust_manifest) = eff.rust_manifest {
-        let abs = if rust_manifest.is_absolute() {
-            rust_manifest.clone()
-        } else {
-            root.join(rust_manifest)
-        };
-        if let Some(parent) = abs.parent()
-            && !crate_roots.contains(&parent.to_path_buf())
-        {
-            crate_roots.push(parent.to_path_buf());
+    .ok()
+    .flatten()?;
+    match project.write_companions(leaves) {
+        Ok(ebin) => ebin,
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}");
+            None
         }
     }
-    let modules = crate::companion_discovery::discover_companion_modules(
-        &eff.rust_companion_modules,
-        &crate_roots,
-    )
-    .ok()?;
-    let companion_ebin = root.join(".dreamvm/companion_ebin");
-    dreamvm_build::write_companion_stubs_to_ebin(&companion_ebin, &modules).ok()?;
-    Some(companion_ebin)
 }
 
-fn collect_pa_flags_for_ebins(root: &Path) -> Vec<String> {
+fn collect_pa_flags_for_ebins(root: &Path, companion_ebin: Option<&Path>) -> Vec<String> {
     let mut flags = Vec::new();
-    let companion_ebin = root.join(".dreamvm/companion_ebin");
-    if companion_ebin.is_dir() {
+    if let Some(companion_ebin) = companion_ebin.filter(|dir| dir.is_dir()) {
         flags.push("-pa".to_owned());
         flags.push(companion_ebin.to_string_lossy().into_owned());
     }
@@ -3408,7 +3422,13 @@ fn run_rust_outer(
     args: &DevArgs,
     overlay: Option<DevOverlayServer>,
 ) -> ExitCode {
-    let target_dir = resolve_cargo_target_dir(root);
+    let target_dir = crate::project::cargo_target_dir(root);
+    if let Err(err) =
+        crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env)
+    {
+        eprintln!("dreamvm dev: {err}");
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "[dreamvm dev] building outer Rust binary `{bin_name}` (package `{package_name}`)..."
     );
@@ -3450,6 +3470,7 @@ fn run_rust_outer(
         let status = Command::new(&bin_path)
             .args(&args.runner_args)
             .current_dir(root)
+            .envs(args.project_env.iter().map(|(k, v)| (k, v)))
             .env("DREAMVM_DEV", "1")
             .status();
         match status {
@@ -4338,6 +4359,7 @@ fn run_rust_outer_unix_supervisor(
     let stop_keys = Arc::new(AtomicBool::new(false));
     spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
     let mut src_stamps = snapshot_rust_outer_inputs(root, bin_name);
+    let mut beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
     loop {
         reap_pending_children(&mut state.unreaped_children, bin_name);
         drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
@@ -4359,10 +4381,21 @@ fn run_rust_outer_unix_supervisor(
         std::thread::sleep(Duration::from_millis(200));
         let forced = FORCE_OUTER_REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
         let next_stamps = snapshot_rust_outer_inputs(root, bin_name);
-        if !forced && next_stamps == src_stamps {
+        let next_beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
+        if !forced && next_stamps == src_stamps && next_beam_stamps == beam_stamps {
             continue;
         }
         src_stamps = next_stamps;
+        if next_beam_stamps != beam_stamps {
+            beam_stamps = next_beam_stamps;
+            eprintln!("[dreamvm dev] BEAM sources changed; recompiling...");
+            if let Err(err) =
+                crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env)
+            {
+                eprintln!("[dreamvm dev] {err}; the running generation keeps serving");
+                continue;
+            }
+        }
 
         let candidate_gen = state.generations.begin_attempt();
         let active_gen = state.generations.active();
@@ -4408,6 +4441,22 @@ fn run_rust_outer_unix_supervisor(
     }
 }
 
+/// Source stamps of the BEAM subprojects a Rust-outer project manages.
+fn snapshot_managed_beam_inputs(
+    projects: &[crate::project::BeamProject],
+) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+    let mut stamps = BTreeMap::new();
+    for project in projects {
+        for dir in ["lib", "src", "config"] {
+            stamps.extend(snapshot_tree_mtimes(
+                &project.dir.join(dir),
+                &["ex", "exs", "heex", "erl", "hrl", "gleam"],
+            ));
+        }
+    }
+    stamps
+}
+
 fn spawn_outer_generation(
     bin_path: &Path,
     root: &Path,
@@ -4420,6 +4469,7 @@ fn spawn_outer_generation(
     cmd.args(&args.runner_args)
         .current_dir(root)
         .stdin(Stdio::null())
+        .envs(args.project_env.iter().map(|(k, v)| (k, v)))
         .env("DREAMVM_DEV", "1")
         .env("DREAMVM_DEV_GENERATION", generation.to_string())
         .env(
@@ -4621,52 +4671,25 @@ fn run_dream_mix_subcommand(root: &Path, mix_args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn resolve_external_producer_executable(tool_name: &str) -> Option<PathBuf> {
-    let self_canon = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok());
-    let path_var = std::env::var_os("PATH")?;
-    let exe_name = format!("{tool_name}{}", std::env::consts::EXE_SUFFIX);
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(&exe_name);
-        if candidate.is_file() {
-            if let (Some(self_p), Ok(cand_p)) = (&self_canon, candidate.canonicalize())
-                && &cand_p == self_p
-            {
-                continue;
-            }
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn run_external_producer_tool(
     tool_name: &str,
     root: &Path,
     subcmd: &str,
     extra_args: &[String],
 ) -> Result<bool, String> {
-    let exe = resolve_external_producer_executable(tool_name)
+    let exe = crate::project::find_on_path(tool_name)
         .ok_or_else(|| format!("`{tool_name}` executable not found on PATH"))?;
-    let env_store = dreamvm_resources::env_store::EnvStore::from_host();
-    let _guard = dreamvm_host_runtime::install_child_commands(
-        &env_store,
-        &dreamvm_host_runtime::ChildCommandPolicy::current_executable(),
-        false,
+    let mut args = vec![subcmd];
+    args.extend(extra_args.iter().map(String::as_str));
+    let envs = [("DREAMVM_DEV".to_owned(), std::ffi::OsString::from("1"))];
+    crate::project::run_with_beam_shims(
+        &exe,
+        &args,
+        root,
+        &envs,
+        &format!("`{tool_name} {subcmd}`"),
     )
-    .ok();
-    let mut cmd = Command::new(exe);
-    cmd.arg(subcmd)
-        .args(extra_args)
-        .current_dir(root)
-        .env("DREAMVM_DEV", "1");
-    if let Some(patched_path) = env_store.get("PATH") {
-        cmd.env("PATH", patched_path);
-    }
-    cmd.status()
-        .map(|s| s.success())
-        .map_err(|e| format!("failed to launch `{tool_name}`: {e}"))
+    .map(|code| code == 0)
 }
 
 #[cfg(all(test, unix))]
@@ -4684,6 +4707,9 @@ mod rust_outer_supervisor_tests {
             force_build: false,
             once: false,
             runner_args: Vec::new(),
+            project_env: Vec::new(),
+            managed_beam: Vec::new(),
+            project_leaves: None,
         }
     }
 

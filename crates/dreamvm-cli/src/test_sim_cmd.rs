@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Args;
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_exec::sim_cluster_multi::{
     MultiNodeSimCluster, SimHierarchyRng, SimProbeFailure, SimStreamTag, shrink_sim_counterexample,
@@ -16,51 +15,55 @@ use dreamvm_host_runtime::logging::sim_reproducer::{
 };
 use serde_json::json;
 
-/// Arguments for `dreamvm test`.
-#[derive(Args, Debug, Clone)]
-pub(crate) struct TestArgs {
-    /// Execute under the single-OS-thread deterministic multi-node simulation engine (`SimDriver`).
-    #[arg(long)]
-    pub sim: bool,
-    /// Number of deterministic seeds to explore (`--seeds 100`).
-    #[arg(long, default_value_t = 1)]
+/// One resolved `dreamvm test --sim` run.
+#[derive(Debug, Clone)]
+pub(crate) struct SimOptions {
+    /// Number of deterministic seeds to explore.
     pub seeds: usize,
-    /// Explicit starting 64-bit seed (decimal or `0x...` hex).
-    #[arg(long, default_value = "0x51A02026")]
+    /// Starting 64-bit seed (decimal or `0x...` hex).
     pub seed: String,
-    /// Number of isolated simulated nodes in the cluster (`1..=16`).
-    #[arg(long, default_value_t = 3)]
+    /// Number of simulated nodes (`1..=16`).
     pub nodes: usize,
     /// Scheduler shards per simulated node.
-    #[arg(long, default_value_t = 2)]
     pub schedulers: usize,
-    /// Comma-separated chaos fault families (`net`, `vfs`, or `net,vfs`).
-    #[arg(long, default_value = "")]
+    /// Comma-separated chaos fault families (`net`, `vfs`).
     pub chaos: String,
-    /// Automatically minimize failing fault & schedule traces via `ddmin` + preemption coalescing.
-    #[arg(long, default_value_t = true)]
+    /// Minimize failing traces.
     pub shrink: bool,
-    /// Path to write a minimized `.sim.cbor` counterexample artifact when a seed fails.
-    #[arg(long)]
+    /// Where to write a failing seed's `.sim.cbor` reproducer.
     pub out_reproducer: Option<PathBuf>,
-    /// Replay a `.sim.cbor` counterexample artifact (`--replay` or `--scenario`) and verify bit-identical reproduction.
-    #[arg(long, visible_alias = "scenario")]
+    /// A `.sim.cbor` artifact to replay instead of exploring seeds.
     pub replay: Option<PathBuf>,
-    /// Additional `.beam` file or directory paths loaded onto every simulated node.
-    #[arg(long = "pa")]
+    /// `.beam` files or directories loaded onto every node.
     pub pa: Vec<PathBuf>,
-    /// Target BEAM module to run on node 0 (`Module:Function/0`).
-    #[arg(long)]
+    /// Entry module run on node 0 (`None` runs the built-in cluster-quiescence scenario).
     pub module: Option<String>,
-    /// Target BEAM function to run on node 0 (`0`-arity entrypoint returning `ok`).
-    #[arg(long, default_value = "sim_entry")]
+    /// Entry function (arity 0, returning `ok`).
     pub function: String,
-    /// Maximum turns per simulated seed.
-    #[arg(long, default_value_t = 5_000)]
+    /// Maximum turns per seed.
     pub max_turns: usize,
-    /// Emit structured JSON summary on stdout.
-    #[arg(long)]
+    /// Emit a JSON summary on stdout.
     pub json: bool,
+}
+
+impl Default for SimOptions {
+    fn default() -> Self {
+        Self {
+            seeds: 1,
+            seed: "0x51A02026".to_owned(),
+            nodes: 3,
+            schedulers: 2,
+            chaos: String::new(),
+            shrink: true,
+            out_reproducer: None,
+            replay: None,
+            pa: Vec::new(),
+            module: None,
+            function: "sim_entry".to_owned(),
+            max_turns: 5_000,
+            json: false,
+        }
+    }
 }
 
 fn parse_seed_str(s: &str) -> Result<u64, String> {
@@ -351,14 +354,7 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
     }
 }
 
-pub(crate) fn dispatch(args: TestArgs) -> ExitCode {
-    if !args.sim {
-        eprintln!(
-            "dreamvm test: pass `--sim` to run the deterministic multi-node simulation engine"
-        );
-        return ExitCode::FAILURE;
-    }
-
+pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
     let beam_blobs = match collect_beam_blobs(&args.pa) {
         Ok(b) => b,
         Err(e) => {

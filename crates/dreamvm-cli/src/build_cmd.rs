@@ -65,12 +65,26 @@ pub(crate) struct BuildManifest {
     pub rust: ResolvedRustBuild,
     /// `[build]` codegen, allocator, and feature selection.
     pub build: ResolvedBuildPolicy,
+    /// `[project]` name and the entry point embedded into the executable.
+    pub project: ProjectSection,
+}
+
+/// `[project]` identity and the entry point `run` starts in the executable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProjectSection {
+    /// `[project] name`, naming the default output file.
+    pub name: Option<String>,
+    /// `[project] entry` when it is a `module:function/arity` call.
+    pub entry: Option<String>,
+    /// `[project] start_apps`.
+    pub start_apps: Vec<String>,
 }
 
 /// Resolved `[rust]` Cargo invocation settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedRustBuild {
     pub manifest: Option<PathBuf>,
+    pub bin: Option<String>,
     pub packages: Vec<String>,
     pub features: Vec<String>,
     pub default_features: bool,
@@ -85,6 +99,7 @@ impl Default for ResolvedRustBuild {
     fn default() -> Self {
         Self {
             manifest: None,
+            bin: None,
             packages: Vec::new(),
             features: Vec::new(),
             default_features: true,
@@ -100,6 +115,8 @@ impl Default for ResolvedRustBuild {
 /// Resolved `[build]` codegen, tree-shaking, allocator, and runtime feature settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedBuildPolicy {
+    /// `[build] output`, relative to the manifest directory.
+    pub output: Option<PathBuf>,
     pub codegen: BuildCodegen,
     pub shake: TreeShakeMode,
     pub keep_modules: Vec<String>,
@@ -111,6 +128,7 @@ pub(crate) struct ResolvedBuildPolicy {
 impl Default for ResolvedBuildPolicy {
     fn default() -> Self {
         Self {
+            output: None,
             codegen: BuildCodegen::Jit,
             shake: TreeShakeMode::None,
             keep_modules: Vec::new(),
@@ -528,6 +546,7 @@ impl BuildManifest {
             native: NativeSection::default(),
             rust: ResolvedRustBuild {
                 manifest: eff.rust_manifest.clone(),
+                bin: eff.rust_bin.clone(),
                 packages: eff.rust_packages.clone(),
                 features: eff.rust_features.clone(),
                 default_features: eff.rust_default_features,
@@ -538,6 +557,7 @@ impl BuildManifest {
                 companion_modules: eff.rust_companion_modules.clone(),
             },
             build: ResolvedBuildPolicy {
+                output: eff.build_output.clone(),
                 codegen: eff.codegen,
                 shake: eff.shake,
                 keep_modules: eff.keep_modules.clone(),
@@ -545,7 +565,23 @@ impl BuildManifest {
                 runtime_features: eff.runtime_features.clone(),
                 runtime_features_explicit,
             },
+            project: ProjectSection {
+                name: eff.project_name.clone(),
+                entry: embedded_entry(eff.project_entry.as_deref())?,
+                start_apps: eff.start_apps.clone(),
+            },
         })
+    }
+}
+
+/// The `[project] entry` an assembled executable calls: a
+/// `module:function/arity` entry, or `None` for a Mix task (the executable
+/// starts `start_apps` instead, as a release does).
+fn embedded_entry(entry: Option<&str>) -> Result<Option<String>, BuildError> {
+    match entry.map(dreamvm_runner::parse_project_entry).transpose() {
+        Ok(Some(dreamvm_runner::ProjectEntry::Call { .. })) => Ok(entry.map(str::to_owned)),
+        Ok(Some(dreamvm_runner::ProjectEntry::Mix(_)) | None) => Ok(None),
+        Err(message) => Err(BuildError::BadEntry(message)),
     }
 }
 
@@ -1710,8 +1746,19 @@ pub(crate) fn generate_main_rs(
         } else {
             "dreamvm_runner::run_with_bundle(bundle)"
         };
+        let entry_reg = if manifest.project.entry.is_some()
+            || !manifest.project.start_apps.is_empty()
+        {
+            format!(
+                "    dreamvm_runner::register_project_entry(dreamvm_runner::EmbeddedProjectEntry {{ entry: {:?}, start_apps: &{:?} }});\n",
+                manifest.project.entry.as_deref(),
+                manifest.project.start_apps,
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "{aot_reg}{applications};\n    let bundle = dreamvm_runner::compiled_runtime_bundle(\n        dreamvm_runner::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
+            "{aot_reg}{entry_reg}{applications};\n    let bundle = dreamvm_runner::compiled_runtime_bundle(\n        dreamvm_runner::RuntimeProfile::{profile},\n        applications,\n    ).expect(\"generated runtime profile must match compiled archives\");\n    {entry_fn}"
         )
     };
     let application_bundle_sha256 = match application_bundle_sha256 {
@@ -2000,6 +2047,16 @@ fn generate_and_build(
             })?
             .join(manifest_dir)
     };
+
+    let output = resolve_output_path(options.output, manifest, &manifest_dir, &target);
+    if options.eject.is_none()
+        && let Some(binary) = rust_outer_binary(manifest, &manifest_dir)
+    {
+        let built = build_rust_outer_binary(&binary, &target, options.locked, &manifest.rust)?;
+        publish_artifact(&built, &output)?;
+        print_built(&output, manifest);
+        return Ok(());
+    }
 
     let mut effective_manifest = manifest.clone();
     if options.snapshot && effective_manifest.runtime.profile != ManifestRuntimeProfile::None {
@@ -2338,7 +2395,7 @@ fn generate_and_build(
     );
     write_file(&main_rs, stamped.as_bytes())?;
 
-    let output = if let Some(scratch_root) = crate_dir.scratch_root() {
+    if let Some(scratch_root) = crate_dir.scratch_root() {
         let shared_target_dir = scratch_root.join("cargo-target");
         let _target_lock = acquire_shared_target_lock(scratch_root)?;
         let built_binary = run_cargo_build_in_target(
@@ -2348,31 +2405,17 @@ fn generate_and_build(
             &shared_target_dir,
             &effective_manifest.rust,
         )?;
-        let output = options
-            .output
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
         publish_artifact(&built_binary, &output)?;
-        output
     } else {
         let built_binary =
             run_cargo_build_with_rust(crate_dir.path(), &target, true, &effective_manifest.rust)?;
-        let output = options
-            .output
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_output_path(manifest_path, &built_binary));
         publish_artifact(&built_binary, &output)?;
-        output
-    };
+    }
 
     let native_srcs = locate_native_sources(crate_dir.path(), &effective_manifest);
     crate::lint_cmd::build_warn_scan(&native_srcs);
 
-    eprintln!(
-        "dreamvm build: ok -- {} native crate(s), binary written to {}",
-        effective_manifest.native.crates.len(),
-        output.display(),
-    );
+    print_built(&output, &effective_manifest);
     Ok(())
 }
 
@@ -2649,11 +2692,139 @@ fn parse_cargo_host(output: &str) -> Option<&str> {
         .filter(|target| !target.is_empty())
 }
 
-fn default_output_path(manifest_path: &Path, built_binary: &Path) -> PathBuf {
-    let file_name = built_binary
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("dreamvm"));
-    manifest_path.with_file_name(file_name)
+/// `--output`, then `[build] output` (relative to the manifest directory),
+/// then `<manifest_dir>/build/<project.name>` with the target's executable
+/// suffix (`dreamvm` when the project is unnamed).
+fn resolve_output_path(
+    cli: Option<&Path>,
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+    target: &str,
+) -> PathBuf {
+    if let Some(output) = cli {
+        return output.to_path_buf();
+    }
+    if let Some(output) = &manifest.build.output {
+        return manifest_dir.join(output);
+    }
+    let name = manifest.project.name.as_deref().unwrap_or("dreamvm");
+    manifest_dir
+        .join("build")
+        .join(format!("{name}{}", target_exe_suffix(target)))
+}
+
+fn target_exe_suffix(target: &str) -> &'static str {
+    if target.contains("-windows") {
+        ".exe"
+    } else if target.starts_with("wasm32") {
+        ".wasm"
+    } else {
+        ""
+    }
+}
+
+fn print_built(output: &Path, manifest: &BuildManifest) {
+    let shown = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| output.strip_prefix(cwd).ok().map(Path::to_path_buf))
+        .unwrap_or_else(|| output.to_path_buf());
+    eprintln!(
+        "built {} (profile=prod, codegen={}, runtime={})",
+        shown.display(),
+        manifest.build.codegen.as_str(),
+        manifest.runtime.profile.as_str(),
+    );
+}
+
+/// The Cargo binary a project without BEAM payloads ships as its executable.
+fn rust_outer_binary(
+    manifest: &BuildManifest,
+    manifest_dir: &Path,
+) -> Option<crate::project::CargoBinary> {
+    if !manifest.beam_projects.is_empty() || !manifest.applications.is_empty() {
+        return None;
+    }
+    let cargo_toml = match &manifest.rust.manifest {
+        Some(path) => manifest_dir.join(path),
+        None => manifest_dir.join("Cargo.toml"),
+    };
+    crate::project::cargo_binary_in(&cargo_toml, manifest.rust.bin.as_deref())
+}
+
+/// `cargo build` the project's own binary with the `[rust]` profile and
+/// return the built executable.
+fn build_rust_outer_binary(
+    binary: &crate::project::CargoBinary,
+    target: &str,
+    locked: bool,
+    rust: &ResolvedRustBuild,
+) -> Result<PathBuf, u8> {
+    use std::io::BufRead as _;
+    let mut command = std::process::Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&binary.manifest);
+    match rust.cargo_profile.as_str() {
+        "release" => {
+            command.arg("--release");
+        }
+        "dev" => {}
+        custom => {
+            command.args(["--profile", custom]);
+        }
+    }
+    if let Some(package) = &binary.package {
+        command.args(["--package", package]);
+    }
+    command.args([
+        "--bin",
+        &binary.bin,
+        "--target",
+        target,
+        "--message-format=json-render-diagnostics",
+    ]);
+    if locked {
+        command.arg("--locked");
+    }
+    if !rust.features.is_empty() {
+        command.arg("--features").arg(rust.features.join(","));
+    }
+    if !rust.default_features {
+        command.arg("--no-default-features");
+    }
+    let output = command
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|error| {
+            eprintln!("dreamvm build: cannot run `cargo build` (is the Rust toolchain installed?): {error}");
+            EXIT_BUILD_FAILED
+        })?;
+    if !output.status.success() {
+        eprintln!("dreamvm build: `cargo build` of `{}` failed", binary.bin);
+        return Err(EXIT_BUILD_FAILED);
+    }
+    output
+        .stdout
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .filter(|message| {
+            message.get("reason").and_then(serde_json::Value::as_str) == Some("compiler-artifact")
+                && message
+                    .get("target")
+                    .and_then(|t| t.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(binary.bin.as_str())
+        })
+        .find_map(|message| message.get("executable")?.as_str().map(PathBuf::from))
+        .ok_or_else(|| {
+            eprintln!(
+                "dreamvm build: `cargo build` produced no `{}` executable",
+                binary.bin
+            );
+            EXIT_BUILD_FAILED
+        })
 }
 
 fn resolve_rust_target(requested: Option<&str>) -> Result<String, u8> {
@@ -4157,27 +4328,43 @@ mod tests {
     }
 
     #[test]
-    fn default_output_keeps_the_targets_executable_suffix() {
-        let manifest = Path::new("/workspace/app/dreamvm.toml");
+    fn output_prefers_the_flag_then_the_manifest_then_build_project_name() {
+        let dir = Path::new("/workspace/app");
+        let mut manifest = BuildManifest::parse("[project]\nname = \"shop\"\n").expect("parse");
+        let linux = "x86_64-unknown-linux-gnu";
         assert_eq!(
-            default_output_path(manifest, Path::new("target/release/dreamvm")),
-            Path::new("/workspace/app/dreamvm")
+            resolve_output_path(None, &manifest, dir, linux),
+            Path::new("/workspace/app/build/shop")
         );
         assert_eq!(
-            default_output_path(manifest, Path::new("target/release/dreamvm.exe")),
-            Path::new("/workspace/app/dreamvm.exe")
+            resolve_output_path(None, &manifest, dir, "x86_64-pc-windows-msvc"),
+            Path::new("/workspace/app/build/shop.exe")
+        );
+        manifest.build.output = Some(PathBuf::from("dist/shop-server"));
+        assert_eq!(
+            resolve_output_path(None, &manifest, dir, linux),
+            Path::new("/workspace/app/dist/shop-server")
         );
         assert_eq!(
-            default_output_path(manifest, Path::new("target/release/dreamvm.wasm")),
-            Path::new("/workspace/app/dreamvm.wasm")
+            resolve_output_path(Some(Path::new("out/bin")), &manifest, dir, linux),
+            Path::new("out/bin")
         );
+        manifest.build.output = None;
+        manifest.project.name = None;
         assert_eq!(
-            default_output_path(
-                Path::new("dreamvm.toml"),
-                Path::new("target/release/dreamvm")
-            ),
-            Path::new("dreamvm")
+            resolve_output_path(None, &manifest, dir, "wasm32-wasip2"),
+            Path::new("/workspace/app/build/dreamvm.wasm")
         );
+    }
+
+    #[test]
+    fn mix_task_entries_are_not_embedded_but_calls_are() {
+        assert_eq!(embedded_entry(Some("mix phx.server")).unwrap(), None);
+        assert_eq!(
+            embedded_entry(Some("app:main/0")).unwrap().as_deref(),
+            Some("app:main/0")
+        );
+        assert!(embedded_entry(Some("app:main/3")).is_err());
     }
 
     #[test]
@@ -5046,6 +5233,40 @@ mod tests {
         assert!(main.contains("runtime_profile: \"elixir\".to_string()"));
     }
 
+    #[test]
+    fn generated_main_embeds_the_project_entry_for_run() {
+        let mut m = sample_manifest_with_natives();
+        let archives = MaterializedRuntimeArchives {
+            otp_sha256: None,
+            elixir_sha256: None,
+        };
+        let plain = generate_main_rs(
+            &m,
+            "x86_64-unknown-linux-gnu",
+            "a",
+            "b",
+            &archives,
+            &[],
+            None,
+        );
+        assert!(!plain.contains("register_project_entry"));
+
+        m.project.entry = Some("Elixir.Shop:main/0".to_owned());
+        m.project.start_apps = vec!["shop".to_owned()];
+        let main = generate_main_rs(
+            &m,
+            "x86_64-unknown-linux-gnu",
+            "a",
+            "b",
+            &archives,
+            &[],
+            None,
+        );
+        assert!(main.contains(
+            "dreamvm_runner::register_project_entry(dreamvm_runner::EmbeddedProjectEntry { entry: Some(\"Elixir.Shop:main/0\"), start_apps: &[\"shop\"] });"
+        ));
+    }
+
     /// A real, loadable `probe` module (the packer validates `.beam` bytes);
     /// `extra_export` makes a distinct but equally valid revision.
     fn probe_beam(extra_export: bool) -> Vec<u8> {
@@ -5118,6 +5339,7 @@ mod tests {
             native: NativeSection::default(),
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
+            project: ProjectSection::default(),
         };
         let provenance = [dreamvm_resources::ApplicationBuildInfo {
             name: "probe".into(),
@@ -5164,6 +5386,7 @@ mod tests {
             native: NativeSection::default(),
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
+            project: ProjectSection::default(),
         };
 
         materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
@@ -5213,6 +5436,7 @@ mod tests {
             native: NativeSection::default(),
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
+            project: ProjectSection::default(),
         };
         materialize_application_bundle(&empty, dir.path(), &generated).unwrap();
         assert!(!generated.join(".dreamvm/applications").exists());
@@ -5258,6 +5482,7 @@ mod tests {
             native: NativeSection::default(),
             rust: ResolvedRustBuild::default(),
             build: ResolvedBuildPolicy::default(),
+            project: ProjectSection::default(),
         };
         materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
 

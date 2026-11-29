@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 license.workspace = true
-description = "The DREAM developer workstation CLI: init, new, build, dev, test, debug, mcp, lint, and runtime delegation over dreamvm-runner"
+description = "The DREAM developer workstation CLI: init, new, run, dev, test, check, build, debug, mcp, and runtime delegation over dreamvm-runner"
 
 [lib]
 name = "dreamvm_cli"
@@ -25,7 +25,7 @@ dreamvm-core-exec = { path = "../dreamvm-core-exec" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-embedded-bundles = { workspace = true, default-features = false, optional = true }
-dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["full", "dev-reload-builder", "dev-reload-beam"] }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime", default-features = false, features = ["full", "dev-reload-builder", "dev-reload-beam", "force-dev-reload"] }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-runner = { workspace = true, default-features = false, features = ["server", "global-allocator"] }
 dreamvm-rustler-shim = { package = "rustler", path = "../dreamvm-rustler-shim" }

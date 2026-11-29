@@ -1,8 +1,8 @@
-//! `dreamvm bisect`: automated git revision binary search against a fixed `.sim.cbor`
+//! `dreamvm debug bisect`: automated git revision binary search against a fixed `.sim.cbor`
 //! deterministic simulation scenario and seed using an isolated temporary git worktree.
 //!
 //! Because scheduling decisions, network delays, and RNG draws are locked to `master_seed`,
-//! `dreamvm bisect` classifies each candidate commit deterministically (`0` = good, `125` = skip
+//! `dreamvm debug bisect` classifies each candidate commit deterministically (`0` = good, `125` = skip
 //! on build/compile errors, `126` or `"scenario_surface_diverged"` = scenario input surface
 //! diverged, other non-zero = bad).
 
@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::test_sim_cmd::collect_beam_blobs;
 
-/// CLI arguments for `dreamvm bisect`.
+/// Arguments for `debug bisect`.
 #[derive(Args, Debug)]
 pub(crate) struct BisectArgs {
     /// Path to the `.sim.cbor` deterministic counterexample scenario.
@@ -333,13 +333,13 @@ fn run_probe_at_commit(
     }
 }
 
-/// Dispatches `dreamvm bisect`.
+/// Dispatches `dreamvm debug bisect`.
 pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
     let scenario_abs = match std::fs::canonicalize(&args.scenario) {
         Ok(p) => p,
         Err(e) => {
             eprintln!(
-                "dreamvm bisect: failed resolving {}: {e}",
+                "dreamvm debug bisect: failed resolving {}: {e}",
                 args.scenario.display()
             );
             return ExitCode::from(crate::EXIT_LOAD_ERROR);
@@ -349,7 +349,7 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
         Ok(b) => b,
         Err(e) => {
             eprintln!(
-                "dreamvm bisect: failed reading {}: {e}",
+                "dreamvm debug bisect: failed reading {}: {e}",
                 scenario_abs.display()
             );
             return ExitCode::from(crate::EXIT_LOAD_ERROR);
@@ -359,7 +359,7 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "dreamvm bisect: invalid scenario {}: {e}",
+                "dreamvm debug bisect: invalid scenario {}: {e}",
                 scenario_abs.display()
             );
             return ExitCode::from(crate::EXIT_LOAD_ERROR);
@@ -371,7 +371,7 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
         None => match std::env::current_dir() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("dreamvm bisect: current_dir error: {e}");
+                eprintln!("dreamvm debug bisect: current_dir error: {e}");
                 return ExitCode::FAILURE;
             }
         },
@@ -379,21 +379,21 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
     let good_sha = match git_rev_parse(&repo_dir, &args.good) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("dreamvm bisect: {e}");
+            eprintln!("dreamvm debug bisect: {e}");
             return ExitCode::from(crate::EXIT_USAGE);
         }
     };
     let bad_sha = match git_rev_parse(&repo_dir, &args.bad) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("dreamvm bisect: {e}");
+            eprintln!("dreamvm debug bisect: {e}");
             return ExitCode::from(crate::EXIT_USAGE);
         }
     };
     let commits = match git_commit_line(&repo_dir, &good_sha, &bad_sha) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("dreamvm bisect: {e}");
+            eprintln!("dreamvm debug bisect: {e}");
             return ExitCode::from(crate::EXIT_USAGE);
         }
     };
@@ -401,7 +401,7 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
     let wt = match TempGitWorktree::create(&repo_dir, &bad_sha) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("dreamvm bisect: {e}");
+            eprintln!("dreamvm debug bisect: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -446,7 +446,7 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
                     .unwrap_or_default()
                 );
             } else {
-                eprintln!("dreamvm bisect: {msg} ({detail})");
+                eprintln!("dreamvm debug bisect: {msg} ({detail})");
             }
             return ExitCode::from(2);
         }
@@ -454,11 +454,15 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
     }
 
     if !matches!(tested.get(&hi), Some(ProbeVerdict::Bad(_))) {
-        eprintln!("dreamvm bisect: --bad commit {bad_sha} did not reproduce scenario failure");
+        eprintln!(
+            "dreamvm debug bisect: --bad commit {bad_sha} did not reproduce scenario failure"
+        );
         return ExitCode::FAILURE;
     }
     if matches!(tested.get(&lo), Some(ProbeVerdict::Bad(_))) {
-        eprintln!("dreamvm bisect: --good commit {good_sha} already reproduces scenario failure");
+        eprintln!(
+            "dreamvm debug bisect: --good commit {good_sha} already reproduces scenario failure"
+        );
         return ExitCode::FAILURE;
     }
 
@@ -522,7 +526,7 @@ pub(crate) fn dispatch(args: BisectArgs) -> ExitCode {
                         .unwrap_or_default()
                     );
                 } else {
-                    eprintln!("dreamvm bisect: {msg} ({detail})");
+                    eprintln!("dreamvm debug bisect: {msg} ({detail})");
                 }
                 return ExitCode::from(2);
             }

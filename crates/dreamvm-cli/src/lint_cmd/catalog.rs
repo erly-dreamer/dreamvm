@@ -73,7 +73,7 @@ pub const CATALOG: &[LintDef] = &[
         default: DefaultLevel::Warn,
         title: "known-blocking call inside a fiber body",
         blessed: "env.offload (I/O, CPU) or env.sleep -- never a raw std blocking call",
-        doc: "process-homes.md, env-and-suspend.md",
+        doc: "process-homes.md",
         explain: "\
 A carrier thread runs many fibers. A blocking std/tokio call inside a\n\
 `ProcessSpec::fiber` closure freezes that carrier -- and every\n\
@@ -118,7 +118,7 @@ contract sound.",
         default: DefaultLevel::Advisory,
         title: "long fiber loop with no suspend/checkpoint on any path",
         blessed: "insert env.checkpoint / should_yield on the hot path",
-        doc: "process-homes.md, env-and-suspend.md",
+        doc: "process-homes.md",
         explain: "\
 A tight loop in a fiber body that never suspends, checkpoints, or yields\n\
 starves its carrier's other fibers and defeats preemption.\n\
@@ -202,7 +202,7 @@ one-shot escapes to a pool via `env.offload`. Both are visible to the VM.",
         default: DefaultLevel::Warn,
         title: "blocking facade method in an async or in-scheduler body",
         blessed: "use the async counterpart in these tiers",
-        doc: "env-and-suspend.md, imports.md, embedding.md",
+        doc: "process-homes.md, imports.md, embedding.md",
         explain: "\
 The `*_blocking` twins park the calling THREAD until the reply lands. That is\n\
 correct on the thread tier. A multi-thread Tokio runtime can hand its worker\n\
@@ -227,7 +227,7 @@ lint catches the common shapes before they ship.",
         default: DefaultLevel::Warn,
         title: "Instant::now / SystemTime::now in process code",
         blessed: "env.monotonic_time / env.system_time",
-        doc: "env-and-suspend.md",
+        doc: "process-homes.md",
         explain: "\
 `Instant::now` / `SystemTime::now` read the ambient OS clock, which is invisible\n\
 to time-warp and un-mockable in simulation. A process that samples the wall\n\
@@ -442,7 +442,7 @@ pub fn find(query: &str) -> Option<&'static LintDef> {
 /// Render the `--explain <id>` page for a lint.
 pub fn render_explain(def: &LintDef) -> String {
     let tier = match def.tier {
-        Tier::A => "A (built into `dreamvm build` / `dreamvm lint`)",
+        Tier::A => "A (built into `dreamvm build` / `dreamvm check --lint`)",
         Tier::B => "B (reserved -- needs type information; not emitted by the Tier-A scanner)",
     };
     let default = match def.default {

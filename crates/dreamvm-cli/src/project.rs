@@ -1,0 +1,906 @@
+//! Project discovery and preparation shared by `run`, `dev`, `test`, `check`,
+//! and `build`.
+//!
+//! A directory containing `dreamvm.toml` (found by walking upward from the
+//! current directory to the repository root) is a DREAM project. This module
+//! resolves its configuration once and owns the steps every workstation
+//! command repeats: classifying the project shape, compiling its BEAM
+//! subprojects, building `[rust]` leaf crates for in-process loading, writing
+//! companion `.beam` stubs, and exporting the resolved context to child
+//! processes.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use dreamvm_host_runtime::config::unified::{
+    BeamProjectKind, EffectiveDreamConfig, ResolvedDreamConfig, SubcommandKind,
+    UnifiedCliOverrides, UnifiedEnvOverrides, discover_project_root,
+    load_and_resolve_unified_from_dir,
+};
+use dreamvm_host_runtime::dev_reload::{
+    DevReloadRegistry, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
+    parse_leaf_manifest,
+};
+
+/// Process-list variable naming leaf `cdylib`s a child `dreamvm` loads at startup.
+pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
+
+/// The `.beam` for the `DreamVM.LiveView.Adapter` module that
+/// `dreamvm-liveview` leaf crates call into.
+const LIVEVIEW_ADAPTER_BEAM: &[u8] =
+    include_bytes!("../../dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam");
+
+/// A loaded `dreamvm.toml` project.
+pub(crate) struct Project {
+    /// Absolute path of the `dreamvm.toml` (or explicit runtime config) file.
+    pub manifest_path: PathBuf,
+    /// Absolute directory that relative manifest paths resolve against.
+    pub dir: PathBuf,
+    /// Resolved configuration for the selected subcommand and profile.
+    pub resolved: ResolvedDreamConfig,
+    /// Whether `dreamvm.local.toml` was ignored.
+    pub locked: bool,
+}
+
+/// One BEAM subproject (`[project] beam` or `[[project.beam_projects]]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BeamProject {
+    pub kind: BeamProjectKind,
+    /// Producer directory (contains `mix.exs`, `rebar.config`, or `gleam.toml`).
+    pub dir: PathBuf,
+    /// Explicit build tool executable.
+    pub tool: Option<PathBuf>,
+}
+
+/// A Cargo binary target the project runs as its outer program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CargoBinary {
+    pub manifest: PathBuf,
+    pub package: Option<String>,
+    pub bin: String,
+}
+
+/// How a project starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectShape {
+    /// A Cargo binary owns `main` (optionally with managed BEAM subprojects).
+    RustBinary(CargoBinary),
+    /// BEAM code owns the entry point (Mix, rebar3, Gleam, or prebuilt applications).
+    Beam,
+    /// A Rust library with no binary target and no BEAM code.
+    RustLibrary(PathBuf),
+    /// Neither Rust nor BEAM sources are configured.
+    Empty,
+}
+
+/// `[rust]` leaf crates prepared for loading into a BEAM-outer VM.
+#[derive(Debug, Default)]
+pub(crate) struct NativePrep {
+    /// Built leaf `cdylib`s, in discovery order.
+    pub cdylibs: Vec<PathBuf>,
+    /// `<project>/.dreamvm/companions/ebin`, when stubs or the LiveView adapter were written.
+    pub companion_ebin: Option<PathBuf>,
+}
+
+impl Project {
+    /// Find and resolve the project: an explicit manifest, then
+    /// `DREAMVM_CONFIG`, then `dreamvm.toml` upward from the current directory.
+    ///
+    /// Returns `Ok(None)` when no manifest is named and none is found.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when a named manifest is missing or any configuration
+    /// layer fails to parse or validate.
+    pub(crate) fn discover(
+        explicit: Option<&Path>,
+        profile: Option<&str>,
+        locked: bool,
+        subcommand: SubcommandKind,
+    ) -> Result<Option<Self>, String> {
+        let cwd = std::env::current_dir()
+            .map_err(|error| format!("cannot read the current directory: {error}"))?;
+        Self::discover_in(&cwd, explicit, profile, locked, subcommand)
+    }
+
+    /// [`Project::discover`] walking upward from `start_dir` instead of the
+    /// current directory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Project::discover`].
+    pub(crate) fn discover_in(
+        start_dir: &Path,
+        explicit: Option<&Path>,
+        profile: Option<&str>,
+        locked: bool,
+        subcommand: SubcommandKind,
+    ) -> Result<Option<Self>, String> {
+        let env = UnifiedEnvOverrides::from_process_env().map_err(|error| error.to_string())?;
+        let named = explicit.map(Path::to_path_buf).or(env.config_path.clone());
+        let manifest_path = match named {
+            Some(path) => {
+                if !path.is_file() {
+                    return Err(format!("manifest `{}` does not exist", path.display()));
+                }
+                path
+            }
+            None => match discover_project_root(start_dir).map_err(|error| error.to_string())? {
+                Some(root) => root.manifest_path,
+                None => return Ok(None),
+            },
+        };
+        let manifest_path = std::path::absolute(&manifest_path)
+            .map_err(|error| format!("cannot resolve {}: {error}", manifest_path.display()))?;
+        let cli = UnifiedCliOverrides {
+            profile: profile.map(str::to_owned),
+            config_path: Some(manifest_path.clone()),
+            locked,
+            ..UnifiedCliOverrides::default()
+        };
+        let (dir, resolved) =
+            load_and_resolve_unified_from_dir(&manifest_path, true, subcommand, &cli, &env)
+                .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+        Ok(Some(Self {
+            manifest_path,
+            dir,
+            resolved,
+            locked,
+        }))
+    }
+
+    pub(crate) fn config(&self) -> &EffectiveDreamConfig {
+        &self.resolved.effective
+    }
+
+    pub(crate) fn profile(&self) -> &str {
+        &self.resolved.active_profile
+    }
+
+    /// `path` resolved against the project directory.
+    pub(crate) fn path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.dir.join(path)
+        }
+    }
+
+    /// Every configured BEAM subproject (`[project] beam` or `[[project.beam_projects]]`).
+    pub(crate) fn beam_projects(&self) -> Vec<BeamProject> {
+        self.config()
+            .beam_projects
+            .iter()
+            .map(|spec| {
+                let dir = spec
+                    .project
+                    .clone()
+                    .or_else(|| {
+                        spec.manifest
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                    })
+                    .map_or_else(|| self.dir.clone(), |dir| self.path(&dir));
+                BeamProject {
+                    kind: spec.kind,
+                    dir,
+                    tool: spec.tool.as_deref().map(|tool| self.path(tool)),
+                }
+            })
+            .collect()
+    }
+
+    /// `[rust] manifest`, or `Cargo.toml` beside `dreamvm.toml`.
+    pub(crate) fn rust_manifest(&self) -> Option<PathBuf> {
+        match &self.config().rust_manifest {
+            Some(manifest) => Some(self.path(manifest)),
+            None => Some(self.dir.join("Cargo.toml")).filter(|path| path.is_file()),
+        }
+    }
+
+    /// The Cargo binary target: `[rust] bin`, else the manifest's first
+    /// `[[bin]]` or its `src/main.rs`.
+    pub(crate) fn cargo_binary(&self) -> Option<CargoBinary> {
+        cargo_binary_in(&self.rust_manifest()?, self.config().rust_bin.as_deref())
+    }
+
+    /// Whether BEAM code (a subproject, prebuilt applications, or code paths) is configured.
+    pub(crate) fn has_beam_code(&self) -> bool {
+        let eff = self.config();
+        !self.beam_projects().is_empty()
+            || !eff.applications.is_empty()
+            || !eff.code_paths.is_empty()
+            || !eff.start_apps.is_empty()
+            || eff.project_entry.is_some()
+    }
+
+    pub(crate) fn shape(&self) -> ProjectShape {
+        if let Some(binary) = self.cargo_binary() {
+            ProjectShape::RustBinary(binary)
+        } else if self.has_beam_code() {
+            ProjectShape::Beam
+        } else if let Some(manifest) = self.rust_manifest() {
+            ProjectShape::RustLibrary(manifest)
+        } else {
+            ProjectShape::Empty
+        }
+    }
+
+    /// Library directories (each holding `<app>/ebin`) the BEAM subprojects
+    /// compile into under `mix_env` (`dev`, `test`, or `prod`).
+    pub(crate) fn beam_lib_dirs(&self, mix_env: &str) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .beam_projects()
+            .iter()
+            .map(|project| match project.kind {
+                BeamProjectKind::Mix => project.dir.join("_build").join(mix_env).join("lib"),
+                BeamProjectKind::Rebar3 => project
+                    .dir
+                    .join("_build")
+                    .join(rebar3_profile(mix_env))
+                    .join("lib"),
+                BeamProjectKind::Gleam => project.dir.join("build/dev/erlang"),
+            })
+            .collect();
+        for app in &self.config().applications {
+            if let Some(parent) = self.path(&app.path).parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs.dedup();
+        dirs
+    }
+
+    /// Every `ebin` directory below the compiled library directories and code paths.
+    pub(crate) fn ebin_dirs(&self, mix_env: &str) -> Vec<PathBuf> {
+        let mut ebins = Vec::new();
+        for lib in self.beam_lib_dirs(mix_env) {
+            let Ok(entries) = std::fs::read_dir(&lib) else {
+                continue;
+            };
+            let mut apps: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path().join("ebin"))
+                .filter(|ebin| ebin.is_dir())
+                .collect();
+            apps.sort();
+            ebins.extend(apps);
+        }
+        for path in &self.config().code_paths {
+            let path = self
+                .resolved
+                .anchor_path("project.code_paths", path, &self.dir);
+            if path.is_dir() {
+                ebins.push(path);
+            }
+        }
+        ebins
+    }
+
+    /// Fetch dependencies when needed and compile every BEAM subproject.
+    ///
+    /// # Errors
+    ///
+    /// As [`compile_beam_projects`].
+    pub(crate) fn compile_beam(
+        &self,
+        mix_env: &str,
+        envs: &[(String, OsString)],
+    ) -> Result<(), String> {
+        compile_beam_projects(&self.beam_projects(), mix_env, envs)
+    }
+
+    /// The `[rust]` leaf library crates a BEAM-outer project loads into its VM:
+    /// `native/*` and `crates/*`, plus `[rust] manifest` when it is a library.
+    pub(crate) fn leaf_crates(&self) -> Vec<DiscoveredLeafCrate> {
+        let mut leaves = discover_leaf_rust_crates(&self.dir);
+        for project in self.beam_projects() {
+            if project.dir != self.dir {
+                leaves.extend(discover_leaf_rust_crates(&project.dir));
+            }
+        }
+        if let Some(manifest) = self.rust_manifest()
+            && let Some(leaf) = parse_leaf_manifest(&manifest)
+        {
+            leaves.push(leaf);
+        }
+        let mut seen = Vec::new();
+        leaves.retain(|leaf| {
+            let keep =
+                (leaf.uses_dream_sdk || leaf.uses_rustler) && !seen.contains(&leaf.manifest_path);
+            seen.push(leaf.manifest_path.clone());
+            keep
+        });
+        leaves
+    }
+
+    /// Build every leaf crate as a loadable `cdylib` and write companion
+    /// `.beam` stubs (plus the LiveView adapter when a leaf uses
+    /// `dreamvm-liveview`) into `.dreamvm/companions/ebin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rendered compiler diagnostics of the first leaf that fails to build.
+    pub(crate) fn prepare_native(&self) -> Result<NativePrep, String> {
+        let leaves = self.leaf_crates();
+        let mut prep = NativePrep::default();
+        if !leaves.is_empty() {
+            let dirs = LeafBuildDirs::for_project(&self.dir)?;
+            for leaf in &leaves {
+                eprintln!("dreamvm: building Rust crate `{}`", leaf.package_name);
+                let cdylib = build_dev_leaf_cdylib(
+                    leaf,
+                    &dirs.dream_crates_dir,
+                    &dirs.work_dir,
+                    &dirs.cargo_target_dir,
+                )
+                .map_err(|diagnostics| {
+                    let mut message = format!("Rust crate `{}` failed to build", leaf.package_name);
+                    for d in &diagnostics {
+                        message.push_str(&format!(
+                            "\n  {}:{}:{}: {}",
+                            d.file, d.line, d.column, d.message
+                        ));
+                    }
+                    message
+                })?;
+                prep.cdylibs.push(cdylib);
+            }
+        }
+        prep.companion_ebin = self.write_companions(&leaves)?;
+        Ok(prep)
+    }
+
+    /// Write companion `.beam` stubs and, when a leaf uses `dreamvm-liveview`,
+    /// the LiveView adapter into `.dreamvm/companions/ebin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when sources cannot be scanned or files cannot be written.
+    pub(crate) fn write_companions(
+        &self,
+        leaves: &[DiscoveredLeafCrate],
+    ) -> Result<Option<PathBuf>, String> {
+        let ebin = self.dir.join(".dreamvm/companions/ebin");
+        let mut wrote = false;
+        let companions = &self.config().rust_companion_modules;
+        if !companions.is_empty() {
+            let mut roots: Vec<PathBuf> =
+                leaves.iter().map(|leaf| leaf.crate_dir.clone()).collect();
+            if let Some(parent) = self.rust_manifest().as_deref().and_then(Path::parent)
+                && !roots.iter().any(|root| root == parent)
+            {
+                roots.push(parent.to_path_buf());
+            }
+            let modules =
+                crate::companion_discovery::discover_companion_modules(companions, &roots)?;
+            dreamvm_build::write_companion_stubs_to_ebin(&ebin, &modules)
+                .map_err(|error| format!("cannot write companion modules: {error}"))?;
+            wrote = true;
+        }
+        if leaves.iter().any(uses_liveview) {
+            std::fs::create_dir_all(&ebin)
+                .and_then(|()| {
+                    std::fs::write(
+                        ebin.join("Elixir.DreamVM.LiveView.Adapter.beam"),
+                        LIVEVIEW_ADAPTER_BEAM,
+                    )
+                })
+                .map_err(|error| format!("cannot write {}: {error}", ebin.display()))?;
+            wrote = true;
+        }
+        Ok(wrote.then_some(ebin))
+    }
+
+    /// Environment a child process needs to reproduce this project's context:
+    /// `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`,
+    /// `DREAMVM_BEAM_LIB_DIRS`, configured runtime roots, preloaded leaf
+    /// crates, and the companion library on `ERL_LIBS`.
+    pub(crate) fn child_env(
+        &self,
+        mix_env: &str,
+        native: Option<&NativePrep>,
+    ) -> Vec<(String, OsString)> {
+        let mut envs = vec![
+            (
+                "DREAMVM_CONFIG".to_owned(),
+                self.manifest_path.clone().into_os_string(),
+            ),
+            ("DREAMVM_PROFILE".to_owned(), OsString::from(self.profile())),
+        ];
+        if self.locked {
+            envs.push(("DREAMVM_PROJECT_LOCKED".to_owned(), OsString::from("1")));
+        }
+        let lib_dirs = self.beam_lib_dirs(mix_env);
+        if std::env::var_os("DREAMVM_BEAM_LIB_DIRS").is_none()
+            && !lib_dirs.is_empty()
+            && let Ok(joined) = std::env::join_paths(&lib_dirs)
+        {
+            envs.push(("DREAMVM_BEAM_LIB_DIRS".to_owned(), joined));
+        }
+        let eff = self.config();
+        for (var, key, root) in [
+            (
+                "DREAMVM_OTP_ROOT",
+                "toolchain.otp_root",
+                &eff.toolchain_otp_root,
+            ),
+            (
+                "DREAMVM_ELIXIR_ROOT",
+                "toolchain.elixir_root",
+                &eff.toolchain_elixir_root,
+            ),
+        ] {
+            if let Some(root) = root
+                && std::env::var_os(var).is_none()
+            {
+                let root = self.resolved.anchor_path(key, root, &self.dir);
+                envs.push((var.to_owned(), root.into_os_string()));
+            }
+        }
+        if let Some(native) = native {
+            if !native.cdylibs.is_empty()
+                && let Ok(joined) = std::env::join_paths(&native.cdylibs)
+            {
+                envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), joined));
+            }
+            if let Some(ebin) = &native.companion_ebin
+                && let Some(lib) = ebin.parent().and_then(Path::parent)
+            {
+                let mut libs = vec![lib.to_path_buf()];
+                if let Some(existing) = std::env::var_os("ERL_LIBS") {
+                    libs.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(libs) {
+                    envs.push(("ERL_LIBS".to_owned(), joined));
+                }
+            }
+        }
+        envs
+    }
+}
+
+/// The binary target of the Cargo manifest at `manifest`: `bin` when given,
+/// else its first `[[bin]]` or its `src/main.rs`.
+pub(crate) fn cargo_binary_in(manifest: &Path, bin: Option<&str>) -> Option<CargoBinary> {
+    let doc: toml::Value = toml::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
+    let package = doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let bin = match bin {
+        Some(bin) => bin.to_owned(),
+        None => {
+            let first_bin = doc
+                .get("bin")
+                .and_then(toml::Value::as_array)
+                .and_then(|bins| bins.first())
+                .and_then(|bin| bin.get("name"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned);
+            let main_rs = manifest.parent()?.join("src/main.rs").is_file();
+            first_bin.or_else(|| package.clone().filter(|_| main_rs))?
+        }
+    };
+    Some(CargoBinary {
+        manifest: manifest.to_path_buf(),
+        package,
+        bin,
+    })
+}
+
+/// Fetch dependencies when needed and compile each BEAM subproject.
+///
+/// `mix_env` selects `MIX_ENV` for Mix and the matching rebar3 profile.
+///
+/// # Errors
+///
+/// Returns a message naming the subproject and command that failed.
+pub(crate) fn compile_beam_projects(
+    projects: &[BeamProject],
+    mix_env: &str,
+    envs: &[(String, OsString)],
+) -> Result<(), String> {
+    for project in projects {
+        match project.kind {
+            BeamProjectKind::Mix => {
+                if !project.dir.join("deps").is_dir() && project.dir.join("mix.lock").is_file() {
+                    run_mix(project, &["deps.get"], mix_env, envs)?;
+                }
+                run_mix(project, &["compile"], mix_env, envs)?;
+            }
+            BeamProjectKind::Rebar3 => {
+                let profile = rebar3_profile(mix_env);
+                let args: Vec<&str> = if profile == "default" {
+                    vec!["compile"]
+                } else {
+                    vec!["as", profile, "compile"]
+                };
+                run_beam_tool(project, "rebar3", &args, envs)?;
+            }
+            BeamProjectKind::Gleam => run_beam_tool(project, "gleam", &["build"], envs)?,
+        }
+    }
+    Ok(())
+}
+
+/// The rebar3 profile that matches a Mix environment name.
+fn rebar3_profile(mix_env: &str) -> &str {
+    match mix_env {
+        "test" => "test",
+        "prod" => "prod",
+        _ => "default",
+    }
+}
+
+fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {
+    std::fs::read_to_string(&leaf.manifest_path)
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|doc| doc.get("dependencies").cloned())
+        .is_some_and(|deps| deps.get("dreamvm-liveview").is_some())
+}
+
+/// A `dreamvm` command (this executable) running in `dir` with `envs`.
+pub(crate) fn self_command(dir: &Path, envs: &[(String, OsString)]) -> Result<Command, String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("cannot locate this executable: {error}"))?;
+    let mut command = Command::new(exe);
+    command
+        .current_dir(dir)
+        .envs(envs.iter().map(|(k, v)| (k, v)));
+    Ok(command)
+}
+
+/// Run a child command to completion, returning its exit code.
+///
+/// # Errors
+///
+/// Returns a message when the command cannot be started.
+pub(crate) fn run_child(mut command: Command, label: &str) -> Result<i32, String> {
+    let status = command
+        .status()
+        .map_err(|error| format!("cannot start {label}: {error}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn run_mix(
+    project: &BeamProject,
+    args: &[&str],
+    mix_env: &str,
+    envs: &[(String, OsString)],
+) -> Result<(), String> {
+    let mut command = match &project.tool {
+        Some(tool) => {
+            let mut command = Command::new(tool);
+            command
+                .current_dir(&project.dir)
+                .envs(envs.iter().map(|(k, v)| (k, v)));
+            command
+        }
+        None => {
+            let mut command = self_command(&project.dir, envs)?;
+            command.arg("mix");
+            command
+        }
+    };
+    command.args(args).env("MIX_ENV", mix_env);
+    let label = format!("`mix {}` in {}", args.join(" "), project.dir.display());
+    match run_child(command, &label)? {
+        0 => Ok(()),
+        code => Err(format!("{label} failed with exit status {code}")),
+    }
+}
+
+fn run_beam_tool(
+    project: &BeamProject,
+    tool: &str,
+    args: &[&str],
+    envs: &[(String, OsString)],
+) -> Result<(), String> {
+    let program = match &project.tool {
+        Some(tool) => tool.clone(),
+        None => find_on_path(tool).ok_or_else(|| {
+            format!("`{tool}` was not found on PATH; install it (for example with `mise install`) or set `tool` in dreamvm.toml")
+        })?,
+    };
+    let label = format!("`{tool} {}` in {}", args.join(" "), project.dir.display());
+    let code = run_with_beam_shims(&program, args, &project.dir, envs, &label)?;
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("{label} failed with exit status {code}"))
+    }
+}
+
+/// Run an external BEAM build tool with this executable's `erl`, `erlc`, and
+/// related commands first on `PATH`.
+///
+/// # Errors
+///
+/// Returns a message when the command cannot be started.
+pub(crate) fn run_with_beam_shims(
+    program: &Path,
+    args: &[&str],
+    dir: &Path,
+    envs: &[(String, OsString)],
+    label: &str,
+) -> Result<i32, String> {
+    let env_store = dreamvm_resources::env_store::EnvStore::from_host();
+    let _shims = dreamvm_host_runtime::install_child_commands(
+        &env_store,
+        &dreamvm_host_runtime::ChildCommandPolicy::current_executable(),
+        false,
+    )
+    .map_err(|error| format!("cannot install BEAM command shims: {error}"))?;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(dir)
+        .envs(envs.iter().map(|(k, v)| (k, v)));
+    if let Some(path) = env_store.get("PATH") {
+        command.env("PATH", path);
+    }
+    run_child(command, label)
+}
+
+/// Find `tool` on `PATH`, skipping entries that resolve to this executable.
+pub(crate) fn find_on_path(tool: &str) -> Option<PathBuf> {
+    let this = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+    let exe_name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&exe_name))
+        .filter(|candidate| candidate.is_file())
+        .find(|candidate| this.is_none() || candidate.canonicalize().ok() != this)
+}
+
+/// `CARGO_TARGET_DIR`, or `<project>/_build/dream-dev-target`.
+pub(crate) fn cargo_target_dir(project_root: &Path) -> PathBuf {
+    match std::env::var("CARGO_TARGET_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => project_root.join("_build/dream-dev-target"),
+    }
+}
+
+/// Directories used to build leaf crates for in-process loading.
+pub(crate) struct LeafBuildDirs {
+    pub cargo_target_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub dream_crates_dir: PathBuf,
+}
+
+impl LeafBuildDirs {
+    /// `CARGO_TARGET_DIR` (or `<project>/_build/dream-dev-target`), its
+    /// `dream-dev-rustler` work directory, and the DREAM crate sources the
+    /// wrappers link against.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the work directory cannot be created or the
+    /// DREAM sources cannot be located or extracted.
+    pub(crate) fn for_project(project_root: &Path) -> Result<Self, String> {
+        let cargo_target_dir = cargo_target_dir(project_root);
+        let work_dir = cargo_target_dir.join("dream-dev-rustler");
+        std::fs::create_dir_all(&work_dir)
+            .map_err(|error| format!("cannot create {}: {error}", work_dir.display()))?;
+        let dream_crates_dir = resolve_dream_crates_dir(&work_dir)?;
+        Ok(Self {
+            cargo_target_dir,
+            work_dir,
+            dream_crates_dir,
+        })
+    }
+}
+
+fn resolve_dream_crates_dir(work_dir: &Path) -> Result<PathBuf, String> {
+    let has_shim = |dir: &Path| dir.join("dreamvm-rustler-shim/Cargo.toml").is_file();
+    if let Ok(explicit) = std::env::var("DREAMVM_DEV_CRATES_DIR")
+        && !explicit.trim().is_empty()
+        && has_shim(Path::new(&explicit))
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    if let Some(crates_dir) = Path::new(env!("CARGO_MANIFEST_DIR")).parent()
+        && has_shim(crates_dir)
+    {
+        return Ok(crates_dir.to_path_buf());
+    }
+    let extracted_root = work_dir.join("runtime-source");
+    let crates_dir = extracted_root.join(".dreamvm/source/dreamvm/crates");
+    if !has_shim(&crates_dir) {
+        std::fs::create_dir_all(&extracted_root)
+            .map_err(|error| format!("cannot create the runtime source directory: {error}"))?;
+        crate::build_cmd::materialize_runtime_source(&extracted_root)?;
+    }
+    Ok(crates_dir)
+}
+
+/// A dev-reload registry wired to the Rustler host entry points linked into
+/// this executable.
+pub(crate) fn new_leaf_registry(generations_dir: &Path) -> DevReloadRegistry {
+    let registry = DevReloadRegistry::new(generations_dir);
+    registry.set_rustler_host_hooks(
+        dreamvm_rustler_shim::__private::host_dispatch_boxed_core_nif as *const () as usize,
+        dreamvm_rustler_shim::__private::register_dev_rustler_module_init as *const () as usize,
+        dreamvm_rustler_shim::__private::register_dev_rustler_resource_init as *const () as usize,
+        dreamvm_rustler_shim::__private::host_current_core_resource_domain as *const () as usize,
+        dreamvm_rustler_shim::__private::host_alloc_erased_resource as *const () as usize,
+    );
+    registry
+}
+
+/// Load the leaf `cdylib`s named by `DREAMVM_PRELOAD_CDYLIBS` so their BIFs,
+/// services, and NIF modules are registered before any VM boots.
+///
+/// # Errors
+///
+/// Returns a message naming the library that failed to load.
+pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
+    static REGISTRY: OnceLock<DevReloadRegistry> = OnceLock::new();
+    let Some(list) = std::env::var_os(PRELOAD_CDYLIBS_ENV).filter(|list| !list.is_empty()) else {
+        return Ok(());
+    };
+    let generations = tempfile::Builder::new()
+        .prefix("dreamvm-preload-")
+        .tempdir()
+        .map_err(|error| format!("cannot create a preload directory: {error}"))?;
+    let registry = REGISTRY.get_or_init(|| new_leaf_registry(generations.path()));
+    for cdylib in std::env::split_paths(&list) {
+        let name = cdylib
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| {
+                stem.trim_start_matches("lib")
+                    .trim_start_matches("dreamvm_dev_shim_")
+            })
+            .unwrap_or("leaf")
+            .to_owned();
+        registry
+            .load_crate_generation(&name, &cdylib)
+            .map_err(|error| format!("cannot load Rust crate {}: {error}", cdylib.display()))?;
+    }
+    // Loaded libraries stay mapped after their pinned copies are removed.
+    drop(generations);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn load(dir: &Path) -> Project {
+        Project::discover(
+            Some(&dir.join("dreamvm.toml")),
+            None,
+            false,
+            SubcommandKind::Run,
+        )
+        .expect("manifest resolves")
+        .expect("manifest found")
+    }
+
+    #[test]
+    fn cargo_binary_projects_are_rust_outer() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"svc\"\nruntime = \"none\"\n",
+        );
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+        );
+        write(&tmp.path().join("src/main.rs"), "fn main() {}\n");
+        let project = load(tmp.path());
+        assert!(matches!(
+            project.shape(),
+            ProjectShape::RustBinary(CargoBinary { ref bin, .. }) if bin == "svc"
+        ));
+        assert_eq!(project.profile(), "dev");
+    }
+
+    #[test]
+    fn rust_bin_selects_the_binary_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"svc\"\nruntime = \"none\"\n\n[rust]\nbin = \"server\"\n",
+        );
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+        );
+        let project = load(tmp.path());
+        assert!(matches!(
+            project.shape(),
+            ProjectShape::RustBinary(CargoBinary { ref bin, .. }) if bin == "server"
+        ));
+    }
+
+    #[test]
+    fn library_only_and_beam_projects_are_classified() {
+        let lib = tempfile::tempdir().unwrap();
+        write(
+            &lib.path().join("dreamvm.toml"),
+            "[project]\nname = \"lib\"\nruntime = \"none\"\n",
+        );
+        write(
+            &lib.path().join("Cargo.toml"),
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n",
+        );
+        write(&lib.path().join("src/lib.rs"), "\n");
+        assert!(matches!(
+            load(lib.path()).shape(),
+            ProjectShape::RustLibrary(_)
+        ));
+
+        let beam = tempfile::tempdir().unwrap();
+        write(
+            &beam.path().join("dreamvm.toml"),
+            "[project]\nname = \"app\"\nruntime = \"otp\"\nbeam = { kind = \"rebar3\" }\n",
+        );
+        let project = load(beam.path());
+        assert_eq!(project.shape(), ProjectShape::Beam);
+        assert_eq!(
+            project.beam_lib_dirs("test"),
+            [beam.path().join("_build/test/lib")]
+        );
+    }
+
+    #[test]
+    fn child_env_carries_the_resolved_manifest_and_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"app\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\", project = \"beam\" }\n",
+        );
+        let project = Project::discover(
+            Some(&tmp.path().join("dreamvm.toml")),
+            None,
+            true,
+            SubcommandKind::Test,
+        )
+        .unwrap()
+        .unwrap();
+        let envs = project.child_env("test", None);
+        let get = |key: &str| envs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(get("DREAMVM_PROFILE"), Some(OsString::from("test")));
+        assert_eq!(get("DREAMVM_PROJECT_LOCKED"), Some(OsString::from("1")));
+        assert_eq!(
+            get("DREAMVM_CONFIG"),
+            Some(tmp.path().join("dreamvm.toml").into_os_string())
+        );
+        if std::env::var_os("DREAMVM_BEAM_LIB_DIRS").is_none() {
+            assert_eq!(
+                get("DREAMVM_BEAM_LIB_DIRS"),
+                Some(tmp.path().join("beam/_build/test/lib").into_os_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_named_manifest_that_is_missing_fails_loudly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = Project::discover(
+            Some(&tmp.path().join("missing.toml")),
+            None,
+            false,
+            SubcommandKind::Run,
+        )
+        .err()
+        .expect("missing manifest is an error");
+        assert!(error.contains("missing.toml"), "{error}");
+    }
+}

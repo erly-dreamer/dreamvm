@@ -206,6 +206,10 @@ pub(crate) enum DebugSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Export a crash-frozen incident into a minimized `.sim.cbor` deterministic simulation fixture.
+    Export(crate::incident_cmd::ExportArgs),
+    /// Binary-search git commits against a fixed `.sim.cbor` scenario and seed.
+    Bisect(crate::bisect_cmd::BisectArgs),
 }
 
 /// Shared verb handler for `debug.arm_shadow` (invoked by both `dreamvm debug arm-shadow` and `dreamvm mcp`).
@@ -223,7 +227,7 @@ pub(crate) fn verb_arm_shadow_plan(target: &str, head: usize, tail: usize) -> Va
         "beam_call": format!("dreamvm_debug:shadow_stack({target}, #{{head => {head}, tail => {tail}}})"),
         "next_verbs": [
             "dreamvm_incident_info(section: 'shadow_ring')",
-            "dreamvm crashdump query <dump> --tier section --section shadow_stacks"
+            "dreamvm inspect crashdump query <dump> --tier section --section shadow_stacks"
         ]
     })
 }
@@ -303,7 +307,7 @@ pub(crate) fn verb_inspect_rings(path: &Path, incident: Option<u64>) -> Result<V
         "flight_ring": flight.get("flight_ring").cloned().unwrap_or(Value::Null),
         "shadow_stacks": shadow.get("shadow_stacks").cloned().unwrap_or(Value::Null),
         "next_verbs": [
-            "dreamvm crashdump query <path> --tier section --section incidents",
+            "dreamvm inspect crashdump query <path> --tier section --section incidents",
             "dreamvm test --sim --replay"
         ]
     }))
@@ -458,6 +462,8 @@ pub(crate) fn dispatch(args: DebugArgs) -> ExitCode {
             ttl_ms,
             json: want_json,
         } => run_debug_arm_context(&mfa_or_target, &route, ttl_ms, want_json),
+        DebugSubcommand::Export(args) => crate::incident_cmd::run(args),
+        DebugSubcommand::Bisect(args) => crate::bisect_cmd::dispatch(args),
     }
 }
 

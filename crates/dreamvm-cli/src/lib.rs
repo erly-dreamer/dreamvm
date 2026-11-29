@@ -1,10 +1,11 @@
 //! Developer workstation command-line interface for DREAM.
 //!
-//! `dreamvm` combines workstation authoring commands (`init`, `new`, `build`,
-//! `dev`, `test`, `debug`, `mcp`, `lint`) with all deployed runtime and
-//! compatibility commands (`run`, `config`, `daemon`, `erl`, `erlc`, `escript`,
-//! `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`, `doctor`,
-//! `cluster`, `crashdump`, `inspect`, `link`) provided by [`dreamvm_runner`].
+//! `dreamvm` combines the project workflow (`new`, `init`, `run`, `dev`,
+//! `test`, `check`, `build`), workstation debugging (`top`, `debug`, `mcp`),
+//! and all deployed runtime and compatibility commands (`run`, `config`,
+//! `daemon`, `cluster`, `doctor`, `link`, `inspect`, `erl`, `erlc`, `escript`,
+//! `ct_run`, `dialyzer`, `typer`, `elixir`, `elixirc`, `iex`, `mix`) provided
+//! by [`dreamvm_runner`].
 //!
 //! ```no_run
 //! let _ = dreamvm_cli::run;
@@ -43,6 +44,9 @@ pub mod init_cmd;
 mod lint_cmd;
 mod mcp_cmd;
 mod new_cmd;
+mod project;
+mod run_cmd;
+mod test_cmd;
 mod test_sim_cmd;
 mod top_cmd;
 
@@ -59,33 +63,60 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Create a native Rust, Erlang, Elixir, or Gleam project.
+    New(new_cmd::NewArgs),
     /// Initialize `dreamvm.toml` in an existing Mix, Gleam, rebar3, or Cargo project.
     Init(init_cmd::InitArgs),
-    /// Create a native, Erlang, Elixir, or Gleam DREAM project.
-    New(new_cmd::NewArgs),
-    /// Build a self-contained DREAM executable from `dreamvm.toml`.
-    Build(build_cmd::BuildArgs),
-    /// Run the interactive polyglot development loop with live BEAM and Rust hot-reload.
+    /// Run the interactive polyglot development loop with live BEAM and Rust hot reload.
     Dev(dev_cmd::DevArgs),
-    /// Check native Rust code for DREAM-specific mistakes.
-    Lint(lint_cmd::LintArgs),
-    /// Run static cross-module spec and behaviour verification (`--specs`).
+    /// Run project tests (pass `--sim` for deterministic multi-node simulation).
+    Test(test_cmd::TestArgs),
+    /// Validate `dreamvm.toml`, lint native Rust, and verify BEAM specs.
     Check(check_cmd::CheckArgs),
-    /// Inspect live VM processes, schedulers, memory, and native `OriginAlloc` usage.
+    /// Assemble a self-contained DREAM executable from `dreamvm.toml`.
+    Build(build_cmd::BuildArgs),
+    /// Inspect live VM processes, schedulers, memory, and grains.
     Top(top_cmd::TopArgs),
-    /// Debug BEAM and polyglot Rust processes over DAP, deterministic replay, or scoped interrogation verbs.
+    /// Debug over DAP, replay `.sim.cbor`, export incidents, and bisect regressions.
     Debug(debug_cmd::DebugArgs),
-    /// Export crash-frozen incidents into minimized `.sim.cbor` deterministic simulation fixtures.
-    Incident(incident_cmd::IncidentArgs),
-    /// Binary-search git commits against a fixed `.sim.cbor` deterministic scenario and seed.
-    Bisect(bisect_cmd::BisectArgs),
-    /// Serve the 4-surface Model Context Protocol (MCP) triage and operability server.
+    /// Serve the Model Context Protocol (MCP) triage server.
     Mcp(mcp_cmd::McpArgs),
-    /// Run deterministic multi-node simulation suites (`dreamvm test --sim`).
-    Test(test_sim_cmd::TestArgs),
-    /// Deployed runtime, configuration, cluster, crashdump, and compatibility commands.
+    /// Deployed runtime, configuration, cluster, inspection, and compatibility commands.
     #[command(flatten)]
     Runner(Box<dreamvm_runner::RunnerCommand>),
+}
+
+fn help_template() -> String {
+    format!(
+        "{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n\
+         Project Workflow:\n\
+         \x20 new       Create a native Rust, Erlang, Elixir, or Gleam project\n\
+         \x20 init      Initialize dreamvm.toml in an existing project\n\
+         \x20 run       Run the current project, or call a single BEAM MFA\n\
+         \x20 dev       Run the interactive polyglot loop with live hot reload\n\
+         \x20 test      Run project tests (pass --sim for deterministic simulation)\n\
+         \x20 check     Validate dreamvm.toml, lint native Rust, and verify BEAM specs\n\
+         \x20 build     Assemble a self-contained DREAM executable\n\n\
+         Operations & Runtime:\n\
+         {ops}\
+         \x20 top       Inspect live processes, schedulers, memory, and grains\n\
+         \x20 doctor    Check runtime health, prerequisites, and --compat report\n\
+         \x20 link      Install erl, iex, mix, and other compatibility entries\n\n\
+         Debugging & Inspection:\n\
+         \x20 inspect   Inspect .beam files, crashdumps, and Rustler compatibility\n\
+         \x20 debug     Debug over DAP, replay .sim.cbor, export incidents, and bisect\n\
+         \x20 mcp       Serve the Model Context Protocol (MCP) triage server\n\n\
+         {shims}\n\
+         Options:\n{{options}}\n",
+        ops = dreamvm_runner::operations_help_lines(),
+        shims = dreamvm_runner::TOOLCHAIN_SHIMS_HELP,
+    )
+}
+
+fn parse_cli() -> Cli {
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    let matches = Cli::command().help_template(help_template()).get_matches();
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
 
 fn ensure_dev_hooks_registered() {
@@ -129,10 +160,14 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
         if let Some(exit) = build_cmd::maybe_run_internal_producer_supervisor() {
             return exit;
         }
+        if let Err(message) = project::preload_cdylibs_from_env() {
+            eprintln!("dreamvm: {message}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
         if let Some(exit) = dreamvm_runner::intercept_pre_clap_entry(&mut provider) {
             return exit;
         }
-        let cli = Cli::parse();
+        let cli = parse_cli();
         match cli.command {
             Command::Init(args) => init_cmd::run(args),
             Command::New(args) => new_cmd::run(args),
@@ -141,17 +176,15 @@ fn run_with_bundle_provider(mut provider: dreamvm_runner::RuntimeBundleProvider)
                 let bundle = provider.resolve();
                 dev_cmd::run(args, bundle)
             }
-            Command::Lint(args) => lint_cmd::run(args),
             Command::Check(args) => check_cmd::run(args),
             Command::Top(args) => top_cmd::run(args),
             Command::Debug(args) => debug_cmd::dispatch(args),
-            Command::Incident(args) => incident_cmd::dispatch(args),
-            Command::Bisect(args) => bisect_cmd::dispatch(args),
             Command::Mcp(args) => mcp_cmd::dispatch(args),
-            Command::Test(args) => test_sim_cmd::dispatch(args),
-            Command::Runner(runner_cmd) => {
-                dreamvm_runner::dispatch_runner_command(*runner_cmd, &mut provider)
-            }
+            Command::Test(args) => test_cmd::run(args),
+            Command::Runner(runner_cmd) => match *runner_cmd {
+                dreamvm_runner::RunnerCommand::Run(args) => run_cmd::run(args, &mut provider),
+                other => dreamvm_runner::dispatch_runner_command(other, &mut provider),
+            },
         }
     })
 }
@@ -171,5 +204,48 @@ mod tests {
             cfg_cli.command,
             Command::Runner(ref cmd) if matches!(cmd.as_ref(), dreamvm_runner::RunnerCommand::Config(_))
         ));
+    }
+
+    #[test]
+    fn root_help_documents_every_command_on_one_screen() {
+        use clap::CommandFactory as _;
+        let mut command = Cli::command().help_template(help_template());
+        let help = command.render_help().to_string();
+        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let name = sub.get_name();
+            assert!(
+                help.lines().any(|line| {
+                    line.trim_start().starts_with(&format!("{name} "))
+                        || line.split([',', ' ']).any(|token| token == name)
+                }),
+                "root help omits `{name}`:\n{help}"
+            );
+        }
+        assert!(
+            help.lines().count() <= 40,
+            "root help exceeds one screen:\n{help}"
+        );
+    }
+
+    #[test]
+    fn retired_top_level_verbs_are_unrecognized() {
+        for verb in ["lint", "crashdump", "incident", "bisect"] {
+            let error = Cli::try_parse_from(["dreamvm", verb])
+                .err()
+                .unwrap_or_else(|| panic!("`{verb}` must not parse"));
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn dlopen_loading_is_available_in_every_profile() {
+        assert_eq!(
+            dreamvm_host_runtime::dev_reload::DevReloadRegistry::is_dlopen_available(),
+            cfg!(unix)
+        );
     }
 }

@@ -1,10 +1,11 @@
-//! `dreamvm lint` -- the Tier-A footgun scanner (E6, `docs/reference/native-lints.md`).
+//! The Tier-A native Rust lint scanner (`docs/reference/native-lints.md`).
 //!
-//! A native author runs `dreamvm lint [PATH..]` over their crate; `dreamvm build`
-//! runs the same scanner over the native crates its manifest names (warn-only).
-//! Both share `scan.rs` (the syn rules) and `catalog.rs` (the stable DVM-L0xx
-//! IDs + `--explain` pages). Warn-by-default; `--deny-lints` turns findings into
-//! a nonzero exit for CI; `--advisory` opts in the allow-by-default lints.
+//! `dreamvm check --lint [PATH..]` runs it over a crate; bare `dreamvm check`
+//! runs it over the project's Rust sources, and `dreamvm build` runs it over
+//! the native crates its manifest names (warn-only). All share `scan.rs` (the
+//! syn rules) and `catalog.rs` (the stable DVM-L0xx IDs and explain pages).
+//! Warn-by-default; `--deny-lints` turns findings into a nonzero exit for CI;
+//! `--advisory` opts in the allow-by-default lints.
 
 mod catalog;
 mod scan;
@@ -12,81 +13,35 @@ mod scan;
 use scan::Finding;
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 
 use catalog::{DefaultLevel, Tier};
 
-use crate::{EXIT_SUCCESS, EXIT_USAGE};
+use crate::EXIT_SUCCESS;
 
 /// Exit 1: `--deny-lints` was set and at least one finding survived. Mirrors
 /// clippy's deny exit; distinct from a usage error (2).
 const EXIT_LINT_DENIED: u8 = 1;
 
-/// `dreamvm lint` arguments.
-#[derive(Debug, clap::Args)]
-pub struct LintArgs {
-    /// Files or directories to scan. A directory is walked for `*.rs`
-    /// (skipping `target/`, `.git/`, and hidden dirs). Default: the current
-    /// directory.
-    #[arg(value_name = "PATH")]
-    paths: Vec<PathBuf>,
-    /// Print the explain page for a lint (ID or slug -- `DVM-L001`, `l1`,
-    /// `blocking-call-in-fiber`) and exit.
-    #[arg(long = "explain", value_name = "ID")]
-    explain: Option<String>,
-    /// List the whole catalog (ID, tier, default, title) and exit.
-    #[arg(long = "list")]
-    list: bool,
-    /// Turn findings into errors and exit nonzero if any survive. For CI.
-    #[arg(long = "deny-lints")]
-    deny: bool,
-    /// Also run the allow-by-default advisory lints.
-    #[arg(long = "advisory")]
-    advisory: bool,
+/// The explain page for a lint ID or slug (`DVM-L001`, `l1`,
+/// `blocking-call-in-fiber`), or `None` for an unknown lint.
+pub(crate) fn explain(query: &str) -> Option<String> {
+    catalog::find(query).map(catalog::render_explain)
 }
 
-/// Run the `dreamvm lint` subcommand.
-pub fn run(args: LintArgs) -> ExitCode {
-    // `--explain` and `--list` are pure catalog queries; they never scan.
-    if let Some(query) = &args.explain {
-        return match catalog::find(query) {
-            Some(def) => {
-                print!("{}", catalog::render_explain(def));
-                ExitCode::from(EXIT_SUCCESS)
-            }
-            None => {
-                eprintln!(
-                    "dreamvm lint: unknown lint {query:?}; `dreamvm lint --list` shows the catalog"
-                );
-                ExitCode::from(EXIT_USAGE)
-            }
-        };
-    }
-    if args.list {
-        print!("{}", render_catalog());
-        return ExitCode::from(EXIT_SUCCESS);
-    }
-
-    let paths = if args.paths.is_empty() {
-        vec![PathBuf::from(".")]
-    } else {
-        args.paths.clone()
-    };
-
-    let report = scan_paths(&paths, args.advisory);
-
+/// Scan `paths`, print parse problems and findings to stderr, and return the
+/// exit status (`1` when `deny` is set and a finding survives).
+pub(crate) fn lint_paths(paths: &[PathBuf], advisory: bool, deny: bool) -> u8 {
+    let report = scan_paths(paths, advisory);
     for (file, err) in &report.parse_errors {
-        // A file we could not parse is surfaced, not silently dropped -- but it
-        // does not fail the run (a native crate that does not parse under our
-        // `syn` is the operator's problem to see, not a lint verdict).
+        // A file that does not parse is surfaced, not silently dropped, but it
+        // does not fail the run: it is the author's problem to see, not a lint verdict.
         eprintln!(
-            "dreamvm lint: skipped {} (parse error: {err})",
+            "dreamvm check --lint: skipped {} (parse error: {err})",
             file.display()
         );
     }
-
-    print_findings(&report.findings, args.deny);
-    ExitCode::from(exit_code(&report.findings, args.deny))
+    print_findings(&report.findings, deny);
+    exit_code(&report.findings, deny)
 }
 
 /// The exit code for a finished lint run: deny + any surviving finding is a
@@ -172,14 +127,14 @@ fn print_findings(findings: &[Finding], deny: bool) {
         );
         if !blessed.is_empty() {
             eprintln!("    = blessed: {blessed}");
-            eprintln!("    = explain: dreamvm lint --explain {}", f.lint_id);
+            eprintln!("    = explain: dreamvm check --explain {}", f.lint_id);
         }
     }
     if findings.is_empty() {
-        eprintln!("dreamvm lint: no findings");
+        eprintln!("dreamvm check --lint: no findings");
     } else {
         eprintln!(
-            "dreamvm lint: {} {}{}",
+            "dreamvm check --lint: {} {}{}",
             findings.len(),
             if deny { "error" } else { "warning" },
             if findings.len() == 1 { "" } else { "s" },
@@ -198,7 +153,7 @@ pub(crate) fn build_warn_scan(native_src_dirs: &[(String, PathBuf)]) {
             continue;
         }
         eprintln!(
-            "dreamvm build: {} finding(s) in native crate `{name}` (warnings; see `dreamvm lint --explain`):",
+            "dreamvm build: {} finding(s) in native crate `{name}` (warnings; see `dreamvm check --explain`):",
             report.findings.len()
         );
         print_findings(&report.findings, false);
@@ -233,8 +188,8 @@ fn collect_rs_files(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Render the `--list` catalog table.
-fn render_catalog() -> String {
+/// Render the `--list-lints` catalog table.
+pub(crate) fn render_catalog() -> String {
     let mut s = String::from("DVM lint catalog (docs/reference/native-lints.md)\n\n");
     for d in catalog::CATALOG {
         let tier = match d.tier {
@@ -250,7 +205,7 @@ fn render_catalog() -> String {
             d.id, d.slug, d.title
         ));
     }
-    s.push_str("\n`dreamvm lint --explain <ID>` for any entry. Tier-B lints are cataloged\n");
+    s.push_str("\n`dreamvm check --explain <ID>` for any entry. Tier-B lints are cataloged\n");
     s.push_str("(stable IDs, explain pages) but not emitted by the Tier-A scanner.\n");
     s
 }

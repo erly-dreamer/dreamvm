@@ -1,6 +1,7 @@
 //! `dreamvm init`: Non-destructively initialize `dreamvm.toml` in an existing Mix, Phoenix, Gleam,
 //! rebar3, or Cargo project directory, materialize `.cargo/config.toml` SDK `[patch]` entries so
-//! `rust-analyzer` and `cargo check` work immediately, and append `/dreamvm.local.toml` to `.gitignore`.
+//! `rust-analyzer` and `cargo check` work immediately, and ignore `/dreamvm.local.toml`,
+//! `/.dreamvm/`, and `/build/` in `.gitignore`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -61,13 +62,25 @@ pub fn run(args: InitArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    for entry in ["/dreamvm.local.toml", "/.dreamvm/", "/build/"] {
+        if let Err(error) = ensure_gitignore_line(&root, entry) {
+            eprintln!("dreamvm init: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
     println!(
         "Initialized unified `dreamvm.toml` for `{}` (runtime = `{}`) at {}",
         layout.name,
         layout.runtime.as_str(),
         dream_toml_path.display()
     );
-    println!("Inspect resolved configuration anytime with: dreamvm config effective");
+    println!();
+    println!("Next:");
+    println!("  dreamvm check    validate dreamvm.toml and the project sources");
+    println!("  dreamvm run      run the project");
+    println!("  dreamvm test     run the project's tests");
+    println!("  dreamvm build    write a self-contained executable to build/");
     ExitCode::from(EXIT_SUCCESS)
 }
 

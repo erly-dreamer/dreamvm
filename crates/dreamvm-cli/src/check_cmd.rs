@@ -1,40 +1,73 @@
-//! `dreamvm check`: static cross-module spec and behaviour verification (`--specs`).
+//! `dreamvm check`: validate the project configuration, lint native Rust, and
+//! verify BEAM specs and behaviours.
+//!
+//! With no phase flag inside a project, every applicable phase runs:
+//! configuration, Rust lints plus `cargo check`, and BEAM compilation plus
+//! spec verification. `--config`, `--lint`, and `--specs` select phases;
+//! `--lint` and `--specs` given explicit paths need no manifest and build
+//! nothing.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use clap::Args;
 use dreamvm_build::{SpecDiagnosticKind, discover_beam_artifacts, verify_beam_artifacts};
-use dreamvm_host_runtime::config::{
-    BeamProjectKind, SubcommandKind, UnifiedDreamToml, UnifiedResolveInputs, resolve_unified,
-};
+use dreamvm_host_runtime::config::unified::SubcommandKind;
 use serde::Serialize;
 
+use crate::project::Project;
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
 
-/// Exit status 1 when `--specs` finds spec/behaviour mismatches.
+/// Exit status 1 when a phase finds errors.
 const EXIT_CHECK_FAILED: u8 = 1;
 
 /// Arguments for `dreamvm check`.
 #[derive(Args, Debug)]
 pub struct CheckArgs {
-    /// Run cross-module static spec and behaviour verification over compiled `.beam` artifacts.
-    #[arg(long = "specs")]
-    pub specs: bool,
-    /// Optional `dreamvm.toml` manifest path used to locate BEAM application roots.
+    /// Path to the `dreamvm.toml` manifest (overrides `DREAMVM_CONFIG`).
     #[arg(
-        long = "manifest-path",
-        visible_alias = "manifest",
+        long = "manifest",
+        visible_alias = "manifest-path",
         value_name = "FILE"
     )]
     pub manifest_path: Option<PathBuf>,
-    /// Emit machine-readable JSON diagnostics.
-    #[arg(long = "json")]
-    pub json: bool,
+    /// Active profile (overrides `DREAMVM_PROFILE`).
+    #[arg(long = "profile", value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Ignore `dreamvm.local.toml` (matches CI and release builds).
+    #[arg(long = "locked")]
+    pub locked: bool,
+    /// Run only the `dreamvm.toml` configuration phase (a phase selector, not a file path).
+    #[arg(long = "config")]
+    pub only_config: bool,
+    /// Run only the native Rust lint phase (`DVM-L0xx`).
+    #[arg(long = "lint")]
+    pub only_lint: bool,
+    /// Run only the BEAM cross-module spec and behaviour phase.
+    #[arg(long = "specs")]
+    pub only_specs: bool,
+    /// Turn lint warnings into errors (non-zero exit for CI).
+    #[arg(long = "deny-lints")]
+    pub deny_lints: bool,
+    /// Include allow-by-default advisory lints.
+    #[arg(long = "advisory")]
+    pub advisory: bool,
+    /// Print the explanation for a lint ID or slug (such as `DVM-L001`) and exit.
+    #[arg(long = "explain-lint", visible_alias = "explain", value_name = "ID")]
+    pub explain_lint: Option<String>,
+    /// List the native lint catalog and exit.
+    #[arg(long = "list-lints")]
+    pub list_lints: bool,
     /// Stamp `-dreamvm_spec_verified(true)` onto verified clean `.beam` files on disk.
     #[arg(long = "stamp")]
     pub stamp: bool,
-    /// Explicit `.beam` files or directories to inspect (defaults to project build directories).
+    /// Check existing artifacts only; skip BEAM compilation and `cargo check`.
+    #[arg(long = "no-compile")]
+    pub no_compile: bool,
+    /// Emit machine-readable JSON spec diagnostics on stdout.
+    #[arg(long = "json")]
+    pub json: bool,
+    /// `.rs` or `.beam` files or directories to check (no manifest needed).
     #[arg(value_name = "PATH")]
     pub paths: Vec<PathBuf>,
 }
@@ -60,34 +93,155 @@ struct JsonCheckDiag {
 
 /// Executes `dreamvm check`.
 pub fn run(args: CheckArgs) -> ExitCode {
-    if !args.specs && args.paths.is_empty() && !args.stamp && !args.json {
-        eprintln!(
-            "dreamvm check: specify `--specs` (e.g. `dreamvm check --specs [--stamp] [--json] [PATH...]`)"
-        );
-        return ExitCode::from(EXIT_USAGE);
+    if args.list_lints {
+        print!("{}", crate::lint_cmd::render_catalog());
+        return ExitCode::from(EXIT_SUCCESS);
     }
-
-    let roots = match resolve_check_roots(&args) {
-        Ok(r) => r,
-        Err(msg) => {
-            eprintln!("dreamvm check: {msg}");
-            return ExitCode::from(EXIT_USAGE);
+    if let Some(query) = &args.explain_lint {
+        return match crate::lint_cmd::explain(query) {
+            Some(page) => {
+                print!("{page}");
+                ExitCode::from(EXIT_SUCCESS)
+            }
+            None => {
+                eprintln!(
+                    "dreamvm check: unknown lint {query:?}; `dreamvm check --list-lints` shows the catalog"
+                );
+                ExitCode::from(EXIT_USAGE)
+            }
+        };
+    }
+    match check(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            eprintln!("dreamvm check: {message}");
+            ExitCode::from(EXIT_USAGE)
         }
+    }
+}
+
+fn check(args: &CheckArgs) -> Result<u8, String> {
+    for path in &args.paths {
+        if !path.exists() {
+            return Err(format!("path `{}` does not exist", path.display()));
+        }
+    }
+    let selected = args.only_config || args.only_lint || args.only_specs;
+    let (config, lint, specs) = if selected {
+        (args.only_config, args.only_lint, args.only_specs)
+    } else if !args.paths.is_empty() {
+        (false, true, true)
+    } else {
+        (true, true, true)
+    };
+    let path_only = !args.paths.is_empty() && !config;
+
+    let project = if path_only {
+        None
+    } else {
+        let found = Project::discover(
+            args.manifest_path.as_deref(),
+            args.profile.as_deref(),
+            args.locked,
+            SubcommandKind::Dev,
+        )?;
+        if found.is_none() && (config || !selected) {
+            return Err(
+                "no `dreamvm.toml` found in this directory or any parent directory; run \
+                 `dreamvm init`, or check files directly with `dreamvm check --lint PATH` or \
+                 `dreamvm check --specs PATH`"
+                    .to_owned(),
+            );
+        }
+        found
     };
 
-    let artifacts = match discover_beam_artifacts(&roots) {
-        Ok(a) => a,
-        Err(err) => {
-            eprintln!("dreamvm check: {err}");
-            return ExitCode::from(EXIT_USAGE);
-        }
-    };
+    let mut status = EXIT_SUCCESS;
+    if config && let Some(project) = &project {
+        eprintln!(
+            "dreamvm check: config ok ({}, profile `{}`)",
+            project.manifest_path.display(),
+            project.profile()
+        );
+    }
+    if lint {
+        status = status.max(lint_phase(args, project.as_ref())?);
+    }
+    if specs {
+        status = status.max(specs_phase(args, project.as_ref())?);
+    }
+    Ok(status)
+}
 
+fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String> {
+    let (paths, manifest) = match project {
+        _ if !args.paths.is_empty() => (args.paths.clone(), None),
+        Some(project) => {
+            let mut dirs: Vec<PathBuf> = project
+                .leaf_crates()
+                .into_iter()
+                .map(|leaf| leaf.crate_dir.join("src"))
+                .collect();
+            let manifest = project.rust_manifest();
+            if let Some(src) = manifest
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|dir| dir.join("src"))
+                && !dirs.contains(&src)
+            {
+                dirs.push(src);
+            }
+            dirs.retain(|dir| dir.is_dir());
+            if dirs.is_empty() {
+                return Ok(EXIT_SUCCESS);
+            }
+            (dirs, manifest.filter(|_| !args.no_compile))
+        }
+        None => (vec![PathBuf::from(".")], None),
+    };
+    let mut status = crate::lint_cmd::lint_paths(&paths, args.advisory, args.deny_lints);
+    if let Some(manifest) = manifest {
+        let mut cargo = Command::new("cargo");
+        cargo
+            .args(["check", "--all-targets", "--manifest-path"])
+            .arg(&manifest);
+        if crate::project::run_child(cargo, "`cargo check`")? != 0 {
+            status = EXIT_CHECK_FAILED;
+        }
+    }
+    Ok(status)
+}
+
+fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String> {
+    let roots = match project {
+        _ if !args.paths.is_empty() => args.paths.clone(),
+        Some(project) => {
+            if !project.has_beam_code() {
+                return Ok(EXIT_SUCCESS);
+            }
+            if !args.no_compile {
+                project.compile_beam("dev", &project.child_env("dev", None))?;
+            }
+            let mut roots: Vec<PathBuf> = project
+                .beam_lib_dirs("dev")
+                .into_iter()
+                .chain(project.ebin_dirs("dev"))
+                .filter(|dir| dir.is_dir())
+                .collect();
+            roots.dedup();
+            if roots.is_empty() {
+                return Ok(EXIT_SUCCESS);
+            }
+            roots
+        }
+        None => vec![PathBuf::from(".")],
+    };
+    let artifacts = discover_beam_artifacts(&roots).map_err(|err| err.to_string())?;
     let report = match verify_beam_artifacts(&artifacts, args.stamp) {
         Ok(r) => r,
         Err(err) => {
             eprintln!("dreamvm check: {err}");
-            return ExitCode::from(EXIT_CHECK_FAILED);
+            return Ok(EXIT_CHECK_FAILED);
         }
     };
 
@@ -118,13 +272,9 @@ pub fn run(args: CheckArgs) -> ExitCode {
                 })
                 .collect(),
         };
-        match serde_json::to_string_pretty(&json_report) {
-            Ok(text) => println!("{text}"),
-            Err(err) => {
-                eprintln!("dreamvm check: JSON encode error: {err}");
-                return ExitCode::from(crate::EXIT_INTERNAL);
-            }
-        }
+        let text = serde_json::to_string_pretty(&json_report)
+            .map_err(|err| format!("JSON encode error: {err}"))?;
+        println!("{text}");
     } else {
         for diag in &report.summary.diagnostics {
             eprintln!(
@@ -144,11 +294,11 @@ pub fn run(args: CheckArgs) -> ExitCode {
         );
     }
 
-    if report.summary.is_clean() {
-        ExitCode::from(EXIT_SUCCESS)
+    Ok(if report.summary.is_clean() {
+        EXIT_SUCCESS
     } else {
-        ExitCode::from(EXIT_CHECK_FAILED)
-    }
+        EXIT_CHECK_FAILED
+    })
 }
 
 fn diagnostic_kind_str(kind: SpecDiagnosticKind) -> &'static str {
@@ -157,112 +307,5 @@ fn diagnostic_kind_str(kind: SpecDiagnosticKind) -> &'static str {
         SpecDiagnosticKind::CallbackSpecMismatch => "callback_spec_mismatch",
         SpecDiagnosticKind::UnresolvedRemoteType => "unresolved_remote_type",
         SpecDiagnosticKind::EmptySpecDomain => "empty_spec_domain",
-    }
-}
-
-fn resolve_check_roots(args: &CheckArgs) -> Result<Vec<PathBuf>, String> {
-    if !args.paths.is_empty() {
-        for p in &args.paths {
-            if !p.exists() {
-                return Err(format!("path `{}` does not exist", p.display()));
-            }
-        }
-        return Ok(args.paths.clone());
-    }
-
-    let manifest_path = match &args.manifest_path {
-        Some(p) => {
-            if !p.is_file() {
-                return Err(format!("manifest `{}` does not exist", p.display()));
-            }
-            Some(p.clone())
-        }
-        None => {
-            let default = PathBuf::from("dreamvm.toml");
-            default.is_file().then_some(default)
-        }
-    };
-
-    let mut roots = Vec::new();
-    let project_root = if let Some(ref mp) = manifest_path {
-        let raw = std::fs::read_to_string(mp)
-            .map_err(|e| format!("cannot read {}: {e}", mp.display()))?;
-        let base_dir = mp
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Ok(doc) = UnifiedDreamToml::parse(&raw)
-            && let Ok(resolved) = resolve_unified(&UnifiedResolveInputs {
-                subcommand: SubcommandKind::Build,
-                cli: Default::default(),
-                env: Default::default(),
-                runtime_file: None,
-                local_file: None,
-                base_file: Some(doc),
-                host_target: None,
-            })
-        {
-            let eff = &resolved.effective;
-            for app in &eff.applications {
-                let p = if app.path.is_absolute() {
-                    app.path.clone()
-                } else {
-                    base_dir.join(&app.path)
-                };
-                if p.exists() {
-                    roots.push(p);
-                }
-            }
-            for bp in &eff.beam_projects {
-                if !matches!(
-                    bp.kind,
-                    BeamProjectKind::Mix | BeamProjectKind::Rebar3 | BeamProjectKind::Gleam
-                ) {
-                    continue;
-                }
-                let proj_path = bp
-                    .project
-                    .clone()
-                    .or_else(|| {
-                        bp.manifest
-                            .as_deref()
-                            .and_then(Path::parent)
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .map(Path::to_path_buf)
-                    })
-                    .unwrap_or_else(|| PathBuf::from("."));
-                let abs = if proj_path.is_absolute() {
-                    proj_path
-                } else {
-                    base_dir.join(proj_path)
-                };
-                push_standard_beam_subdirs(&abs, &mut roots);
-            }
-        }
-        base_dir.to_path_buf()
-    } else {
-        PathBuf::from(".")
-    };
-
-    push_standard_beam_subdirs(&project_root, &mut roots);
-    if roots.is_empty() {
-        roots.push(project_root);
-    }
-    Ok(roots)
-}
-
-fn push_standard_beam_subdirs(base: &Path, out: &mut Vec<PathBuf>) {
-    for rel in [
-        "_build/dev/lib",
-        "_build/prod/lib",
-        "_build/default/lib",
-        "build/dev/erlang",
-        "build/erlang-shipment",
-        "ebin",
-    ] {
-        let candidate = base.join(rel);
-        if candidate.is_dir() && !out.contains(&candidate) {
-            out.push(candidate);
-        }
     }
 }

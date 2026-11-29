@@ -20,15 +20,11 @@ use build_support::{emit_source_rerun_and_stamp, pack_source_workspace};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
-    println!("cargo:rerun-if-env-changed=PROFILE");
 
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_owned());
+    // `dreamvm dev`, `run`, and `test` load leaf crates into this executable in
+    // every profile, so leaves must resolve the host's exported symbols.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if std::env::var_os("CARGO_CFG_UNIX").is_some()
-        && target_os != "macos"
-        && target_os != "ios"
-        && (profile != "release" || std::env::var_os("CARGO_FEATURE_FORCE_DEV_RELOAD").is_some())
-    {
+    if std::env::var_os("CARGO_CFG_UNIX").is_some() && target_os != "macos" && target_os != "ios" {
         println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
     }
 

@@ -7,7 +7,7 @@
 //!    (`o1 | bounded_scan | heavy_slack_gated | stop_the_world`), and `payload_class`
 //!    (`scalar | summary_card | paged_section | stream_artifact`).
 //! 2. **Surface 2 (`tools/call` shared Rust verbs & `next_verbs` hints):** Invokes the
-//!    same Rust handlers as `dreamvm crashdump query`, `dreamvm debug`, and `SimCluster`
+//!    same Rust handlers as `dreamvm inspect crashdump query`, `dreamvm debug`, and `SimCluster`
 //!    counterfactual verification, stamping agent annotations with `{agent, session_id, client_id}`.
 //! 3. **Surface 3 (`dreamvm://session/summary` / `dreamvm_session_summary`):** Compaction-resilient
 //!    session card (`<= 2 KiB`) tracking `sections_already_read`, `pinned_findings`, active

@@ -94,9 +94,10 @@ pub(crate) fn run(args: NewArgs) -> ExitCode {
             println!("Next:");
             println!("  cd {}", path.display());
             match template {
-                Template::Native => println!("  cargo test"),
+                Template::Native => println!("  dreamvm test"),
                 Template::Erlang | Template::Elixir | Template::Gleam => {
-                    println!("  dreamvm build --output build/{name}")
+                    println!("  dreamvm build");
+                    println!("  ./build/{}", name.replace('-', "_"));
                 }
             }
             ExitCode::from(EXIT_SUCCESS)
@@ -358,8 +359,10 @@ fn readme(name: &str) -> String {
          Run the generated test:\n\
          \n\
          ```console\n\
-         cargo test\n\
+         dreamvm test\n\
          ```\n\
+         \n\
+         `cargo test` runs the same test directly.\n\
          \n\
          `src/lib.rs` defines the request protocol and service. The test boots a\n\
          live VM with `dreamvm-test`, starts the service, and makes a typed call.\n\
@@ -587,10 +590,10 @@ fn mixed_readme(name: &str, language: &str) -> String {
     let app = name.replace('-', "_");
     let run = if language == "Elixir" {
         let module = elixir_module_name(name);
-        format!("./build/{name} elixir -e 'IO.inspect({module}.run())'")
+        format!("./build/{app} elixir -e 'IO.inspect({module}.run())'")
     } else {
         format!(
-            "./build/{name} erl -noshell -eval \\\n  'io:format(\"~p~n\", [{app}:run()]), halt(0).'"
+            "./build/{app} erl -noshell -eval \\\n  'io:format(\"~p~n\", [{app}:run()]), halt(0).'"
         )
     };
     format!(
@@ -603,7 +606,7 @@ fn mixed_readme(name: &str, language: &str) -> String {
          ## Build and run\n\
          \n\
          ```console\n\
-         dreamvm build --output build/{name}\n\
+         dreamvm build\n\
          {run}\n\
          ```\n\
          \n\

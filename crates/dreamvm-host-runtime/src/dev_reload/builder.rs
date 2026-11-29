@@ -355,6 +355,14 @@ pub fn build_dev_leaf_cdylib(
         ));
     }
 
+    // The leaf's `.dreamvm_abi_stamp` must carry the host's profile flags, so a
+    // release host builds its leaves with `--release` and forced dlopen support.
+    let host_is_release = env!("DREAMVM_DEV_PROFILE_FLAGS").starts_with("release:");
+    let (cargo_profile, host_runtime_features) = if host_is_release {
+        ("release", r#"["dev-reload", "force-dev-reload"]"#)
+    } else {
+        ("dev", r#"["dev-reload"]"#)
+    };
     let host_opt_toml = env!("DREAMVM_DEV_PROFILE_FLAGS")
         .split_once(":opt=")
         .map_or_else(
@@ -377,7 +385,7 @@ publish = false
 
 [workspace]
 
-[profile.dev]
+[profile.{cargo_profile}]
 opt-level = {host_opt_toml}
 
 [lib]
@@ -385,7 +393,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 user_leaf = {{ package = "{}", path = {:?} }}
-dreamvm-host-runtime = {{ path = {:?}, default-features = false, features = ["dev-reload"] }}
+dreamvm-host-runtime = {{ path = {:?}, default-features = false, features = {host_runtime_features} }}
 dreamvm-core-bif = {{ path = {:?} }}
 dreamvm-resources = {{ path = {:?} }}
 {extra_deps}
@@ -518,6 +526,9 @@ pub extern "C" fn __dreamvm_dev_register(
         .arg(wrapper_dir.join("Cargo.toml"))
         .arg("--message-format=json")
         .env("CARGO_TARGET_DIR", cargo_target_dir);
+    if host_is_release {
+        cmd.arg("--release");
+    }
     configure_dev_reload_rustflags(
         &mut cmd,
         std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
