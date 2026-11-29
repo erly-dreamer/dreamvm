@@ -374,11 +374,10 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
                 profile.as_deref(),
                 dreamvm_host_runtime::config::unified::SubcommandKind::Run,
             ) {
-                Ok(Some((_, resolved))) => (
-                    resolved.effective.project_entry.clone(),
-                    resolved.effective.start_apps.clone(),
+                Ok((_, resolved)) => (
+                    resolved.effective.project_entry,
+                    resolved.effective.start_apps,
                 ),
-                Ok(None) => (None, Vec::new()),
                 Err(error) => {
                     eprintln!("error: {error}");
                     return ExitCode::from(EXIT_USAGE);

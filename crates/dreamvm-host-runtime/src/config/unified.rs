@@ -3939,6 +3939,18 @@ fn parse_config_file(path: &Path, raw: &str) -> Result<UnifiedDreamToml, Unified
     })
 }
 
+/// Configuration loaded by [`load_and_resolve_unified`].
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// Absolute path of the file that was loaded: the explicit file or the
+    /// `dreamvm.toml` found. `None` when no file was named or found.
+    pub file: Option<PathBuf>,
+    /// Directory that relative paths in the configuration resolve against.
+    pub dir: PathBuf,
+    /// Every setting with the layer that supplied it.
+    pub resolved: ResolvedDreamConfig,
+}
+
 /// Load the configuration files for one command and resolve every setting.
 ///
 /// An explicit file (`cli.config_path`, else `env.config_path`) is used directly,
@@ -3947,9 +3959,6 @@ fn parse_config_file(path: &Path, raw: &str) -> Result<UnifiedDreamToml, Unified
 /// beside it; any other name is an operator runtime file. Without an explicit
 /// file, `search` decides where to look for `dreamvm.toml`; when none is found,
 /// defaults are resolved for `start_dir`.
-///
-/// Returns the directory that relative paths in the configuration resolve
-/// against, and the resolved configuration.
 ///
 /// # Errors
 ///
@@ -3961,9 +3970,9 @@ pub fn load_and_resolve_unified(
     subcommand: SubcommandKind,
     cli: &UnifiedCliOverrides,
     env: &UnifiedEnvOverrides,
-) -> Result<(PathBuf, ResolvedDreamConfig), UnifiedConfigError> {
+) -> Result<LoadedConfig, UnifiedConfigError> {
     let explicit = cli.config_path.as_ref().or(env.config_path.as_ref());
-    let (manifest_dir, base_file, runtime_file) = if let Some(path) = explicit {
+    let (file, manifest_dir, base_file, runtime_file) = if let Some(path) = explicit {
         let missing = |source| UnifiedConfigError::MissingExplicitConfig {
             path: path.clone(),
             source,
@@ -3973,9 +3982,9 @@ pub fn load_and_resolve_unified(
         let parsed = parse_config_file(&abs_path, &raw)?;
         let dir = parent_or_fallback(&abs_path, start_dir);
         if abs_path.file_name().is_some_and(|n| n == "dreamvm.toml") {
-            (dir, Some(parsed), None)
+            (Some(abs_path), dir, Some(parsed), None)
         } else {
-            (dir, None, Some((abs_path, parsed)))
+            (Some(abs_path.clone()), dir, None, Some((abs_path, parsed)))
         }
     } else {
         let manifest = match search {
@@ -3989,12 +3998,12 @@ pub fn load_and_resolve_unified(
             ManifestSearch::Upward => discover_project_root(start_dir)?,
         };
         match manifest {
-            Some(root) => (
-                root.root_dir,
-                Some(read_config_file(&root.manifest_path)?),
-                None,
-            ),
-            None => (start_dir.to_path_buf(), None, None),
+            Some(root) => {
+                let base = read_config_file(&root.manifest_path)?;
+                let file = std::path::absolute(&root.manifest_path).unwrap_or(root.manifest_path);
+                (Some(file), root.root_dir, Some(base), None)
+            }
+            None => (None, start_dir.to_path_buf(), None, None),
         }
     };
     let local_file = if runtime_file.is_none() {
@@ -4012,7 +4021,11 @@ pub fn load_and_resolve_unified(
         base_file,
         host_target: None,
     })?;
-    Ok((manifest_dir, resolved))
+    Ok(LoadedConfig {
+        file,
+        dir: manifest_dir,
+        resolved,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4498,14 +4511,15 @@ mod tests {
         .unwrap();
 
         // `dev` loads `dreamvm.local.toml`:
-        let (_, dev) = load_and_resolve_unified(
+        let dev = load_and_resolve_unified(
             tmp.path(),
             ManifestSearch::StartDirOnly,
             SubcommandKind::Dev,
             &UnifiedCliOverrides::default(),
             &UnifiedEnvOverrides::default(),
         )
-        .unwrap();
+        .unwrap()
+        .resolved;
         assert_eq!(dev.effective.async_threads, 12);
         assert_eq!(
             dev.provenance_of("vm.async_threads"),
@@ -4517,14 +4531,15 @@ mod tests {
         );
 
         // `build` ignores `dreamvm.local.toml`:
-        let (_, build) = load_and_resolve_unified(
+        let build = load_and_resolve_unified(
             tmp.path(),
             ManifestSearch::StartDirOnly,
             SubcommandKind::Build,
             &UnifiedCliOverrides::default(),
             &UnifiedEnvOverrides::default(),
         )
-        .unwrap();
+        .unwrap()
+        .resolved;
         assert_eq!(build.effective.async_threads, 4);
         assert_eq!(
             build.provenance_of("vm.async_threads"),
@@ -4568,7 +4583,7 @@ mod tests {
         };
 
         for search in [ManifestSearch::StartDirOnly, ManifestSearch::Upward] {
-            let (manifest_dir, resolved) = load_and_resolve_unified(
+            let loaded = load_and_resolve_unified(
                 &proj,
                 search,
                 SubcommandKind::Daemon,
@@ -4576,8 +4591,9 @@ mod tests {
                 &UnifiedEnvOverrides::default(),
             )
             .expect("an explicit config file replaces the malformed directory manifest");
-            assert_eq!(manifest_dir, tmp.path());
-            assert_eq!(resolved.effective.schedulers, Some(3));
+            assert_eq!(loaded.file.as_deref(), Some(external.as_path()));
+            assert_eq!(loaded.dir, tmp.path());
+            assert_eq!(loaded.resolved.effective.schedulers, Some(3));
         }
 
         // Without the explicit file, both modes report the malformed manifest by path.
@@ -4611,10 +4627,14 @@ mod tests {
             )
             .unwrap()
         };
-        let (dir, upward) = resolve_from_sub(ManifestSearch::Upward);
-        assert_eq!((dir, upward.effective.schedulers), (proj.clone(), Some(5)));
-        let (dir, local) = resolve_from_sub(ManifestSearch::StartDirOnly);
-        assert_eq!((dir, local.effective.schedulers), (sub.clone(), None));
+        let upward = resolve_from_sub(ManifestSearch::Upward);
+        assert_eq!(upward.file, Some(proj.join("dreamvm.toml")));
+        assert_eq!(upward.dir, proj);
+        assert_eq!(upward.resolved.effective.schedulers, Some(5));
+        let local = resolve_from_sub(ManifestSearch::StartDirOnly);
+        assert_eq!(local.file, None);
+        assert_eq!(local.dir, sub);
+        assert_eq!(local.resolved.effective.schedulers, None);
     }
 
     #[test]
@@ -4653,7 +4673,11 @@ mod tests {
                 crashdump_path: Some((PathBuf::from("cwd_crash.dump"), "ERL_CRASH_DUMP")),
                 ..Default::default()
             };
-            let (manifest_dir, resolved) = load_and_resolve_unified(
+            let LoadedConfig {
+                dir: manifest_dir,
+                resolved,
+                ..
+            } = load_and_resolve_unified(
                 &sub,
                 ManifestSearch::Upward,
                 SubcommandKind::Run,

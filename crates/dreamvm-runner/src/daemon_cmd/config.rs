@@ -909,6 +909,7 @@ pub(crate) fn load_unified_for_runtime(
         &cli,
         &env,
     )
+    .map(|loaded| (loaded.dir, loaded.resolved))
     .map_err(|e| DaemonError::usage(e.to_string()))
 }
 

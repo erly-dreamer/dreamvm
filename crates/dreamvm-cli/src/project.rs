@@ -15,9 +15,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use dreamvm_host_runtime::config::unified::{
-    BeamProjectKind, EffectiveDreamConfig, ProjectRuntime, ResolvedDreamConfig, SubcommandKind,
-    UnifiedCliOverrides, UnifiedEnvOverrides, discover_project_root,
-    load_and_resolve_unified_from_dir,
+    BeamProjectKind, EffectiveDreamConfig, ManifestSearch, ProjectRuntime, ResolvedDreamConfig,
+    SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides, load_and_resolve_unified,
 };
 use dreamvm_host_runtime::dev_reload::{
     DevReloadRegistry, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
@@ -120,30 +119,19 @@ impl Project {
         subcommand: SubcommandKind,
     ) -> Result<Option<Self>, String> {
         let env = UnifiedEnvOverrides::from_process_env().map_err(|error| error.to_string())?;
-        let named = explicit.map(Path::to_path_buf).or(env.config_path.clone());
-        let manifest_path = match named {
-            Some(path) => {
-                if !path.is_file() {
-                    return Err(format!("manifest `{}` does not exist", path.display()));
-                }
-                path
-            }
-            None => match discover_project_root(start_dir).map_err(|error| error.to_string())? {
-                Some(root) => root.manifest_path,
-                None => return Ok(None),
-            },
-        };
-        let manifest_path = std::path::absolute(&manifest_path)
-            .map_err(|error| format!("cannot resolve {}: {error}", manifest_path.display()))?;
         let cli = UnifiedCliOverrides {
             profile: profile.map(str::to_owned),
-            config_path: Some(manifest_path.clone()),
+            config_path: explicit.map(Path::to_path_buf),
             locked,
             ..UnifiedCliOverrides::default()
         };
-        let (dir, resolved) =
-            load_and_resolve_unified_from_dir(&manifest_path, true, subcommand, &cli, &env)
-                .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+        let loaded =
+            load_and_resolve_unified(start_dir, ManifestSearch::Upward, subcommand, &cli, &env)
+                .map_err(|error| error.to_string())?;
+        let Some(manifest_path) = loaded.file else {
+            return Ok(None);
+        };
+        let (dir, resolved) = (loaded.dir, loaded.resolved);
         Ok(Some(Self {
             manifest_path,
             dir,

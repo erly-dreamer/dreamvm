@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use dreamvm_host_runtime::config::unified::{
     ManifestSearch, ResolvedDreamConfig, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
-    discover_project_root, load_and_resolve_unified,
+    load_and_resolve_unified,
 };
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -74,32 +74,25 @@ fn resolve(selection: ConfigSelection) -> Result<(String, ResolvedDreamConfig), 
         locked: selection.locked,
         ..UnifiedCliOverrides::default()
     };
-    let explicit = cli.config_path.as_deref().or(env.config_path.as_deref());
-    let start_dir = Path::new(".");
-    let checked = match explicit {
-        Some(path) => path.file_name().map_or_else(
-            || path.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        ),
-        None => match discover_project_root(start_dir) {
-            Ok(Some(_)) => "dreamvm.toml".to_owned(),
-            Ok(None) => {
-                eprintln!(
-                    "error: no dreamvm.toml found in the current directory or any parent directory (run `dreamvm init` to create one, or pass --manifest FILE)"
-                );
-                return Err(ExitCode::from(EXIT_USAGE));
-            }
-            Err(err) => return Err(usage_error(&err)),
-        },
-    };
-    let (_dir, resolved) = load_and_resolve_unified(
-        start_dir,
+    let loaded = load_and_resolve_unified(
+        Path::new("."),
         ManifestSearch::Upward,
         SubcommandKind::Daemon,
         &cli,
         &env,
     )
     .map_err(|e| usage_error(&e))?;
+    let Some(file) = loaded.file else {
+        eprintln!(
+            "error: no dreamvm.toml found in the current directory or any parent directory (run `dreamvm init` to create one, or pass --manifest FILE)"
+        );
+        return Err(ExitCode::from(EXIT_USAGE));
+    };
+    let checked = file.file_name().map_or_else(
+        || file.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let resolved = loaded.resolved;
     Ok((checked, resolved))
 }
 

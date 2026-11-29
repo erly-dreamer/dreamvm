@@ -10477,13 +10477,14 @@ impl VmConfig {
             });
         }
 
-        let (manifest_dir, resolved) = load_and_resolve_unified(
+        let loaded = load_and_resolve_unified(
             start_dir,
             ManifestSearch::Upward,
             SubcommandKind::Run,
             &cli,
             &env,
         )?;
+        let (manifest_dir, resolved) = (loaded.dir, loaded.resolved);
         let eff = &resolved.effective;
         let is_non_default = |key: &str| {
             resolved
@@ -10685,13 +10686,14 @@ fn toolchain_roots_from_cwd()
         if env.config_path.is_none() && discover_project_root(&cwd)?.is_none() {
             return Ok((None, None));
         }
-        let (manifest_dir, resolved) = load_and_resolve_unified(
+        let loaded = load_and_resolve_unified(
             &cwd,
             ManifestSearch::Upward,
             SubcommandKind::Run,
             &cli,
             &env,
         )?;
+        let (manifest_dir, resolved) = (loaded.dir, loaded.resolved);
         Ok((
             resolved
                 .effective
