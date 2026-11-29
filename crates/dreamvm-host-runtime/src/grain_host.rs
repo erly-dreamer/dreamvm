@@ -6229,15 +6229,18 @@ impl GrainHost {
     ///
     /// Run it on the node that hosts the grain's main copy. Each stored branch is replayed
     /// to its final state and folded with [`SyncGrainSpec::MERGE`] into the live main copy,
-    /// which is activated from storage (or `initial_state`) first if it is not resident, so
-    /// updates the main copy has not yet saved are kept. Durable grains then persist the
+    /// so updates the main copy has not yet saved are kept. On a standalone host a main copy
+    /// that is not resident is activated from storage (or `initial_state`) first; in a
+    /// cluster it must already be active on this node. Durable grains then persist the
     /// merged state as a fenced snapshot, and the merged branch records are deleted. Returns
     /// the number of branches merged.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
-    /// quorum is absent, or storage fails.
+    /// quorum is absent, or storage fails, and [`GrainError::ReconcileRefused`] when called
+    /// from inside one of the same grain's turns or, in a cluster, on a node where the main
+    /// copy is not active.
     pub fn reconcile_sync_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         refuse_reconcile_from_own_turn(key)?;
         let factory = self
@@ -6254,15 +6257,18 @@ impl GrainHost {
     ///
     /// Run it on the node that hosts the grain's main copy. Each stored branch is replayed
     /// to its final state and folded with [`GrainSpec::MERGE`] (or [`SyncGrainSpec::MERGE`]
-    /// for synchronous grains) into the live main copy, which is activated from storage (or
-    /// `initial_state`) first if it is not resident, so updates the main copy has not yet
-    /// saved are kept. Durable grains then persist the merged state as a fenced snapshot, and
-    /// the merged branch records are deleted. Returns the number of branches merged.
+    /// for synchronous grains) into the live main copy, so updates the main copy has not yet
+    /// saved are kept. On a standalone host a main copy that is not resident is activated
+    /// from storage (or `initial_state`) first; in a cluster it must already be active on
+    /// this node. Durable grains then persist the merged state as a fenced snapshot, and the
+    /// merged branch records are deleted. Returns the number of branches merged.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
-    /// quorum is absent, or storage fails.
+    /// quorum is absent, or storage fails, and [`GrainError::ReconcileRefused`] when called
+    /// from inside one of the same grain's turns or, in a cluster, on a node where the main
+    /// copy is not active.
     #[cfg(feature = "tokio")]
     pub async fn reconcile_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         refuse_reconcile_from_own_turn(key)?;

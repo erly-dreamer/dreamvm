@@ -276,10 +276,14 @@ configurations without Tokio:
 - `reconcile_branches(&self, key: &GrainKey) -> Result<usize, GrainError>` (`async`),
   `reconcile_branches_blocking`, and `reconcile_sync_branches`: run on the node
   that hosts the main copy. Replay each stored minority branch, fold it with
-  `MERGE` into the live main copy (activating it from storage or
-  `initial_state` first if it is not resident, so unsaved updates are kept),
-  persist the result as a fenced snapshot for `Snapshot` and `Journal` grains,
-  and delete the merged branch records. Returns the number of branches merged.
+  `MERGE` into the live main copy, persist the result as a fenced snapshot for
+  `Snapshot` and `Journal` grains, and delete the merged branch records, so
+  unsaved updates are kept. A standalone host activates a main copy that is not
+  resident from storage or `initial_state`; in a cluster the main copy must
+  already be active on this node, otherwise it returns
+  `ReconcileRefused(MainCopyNotLocal)`. From inside one of the same grain's
+  turns it returns `ReconcileRefused(OwnTurn)`. Returns the number of branches
+  merged.
 
 ## Durability, deduplication, and zombie teardown invariants
 
@@ -364,5 +368,6 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `ActivationQueueFull` | The node's in-flight activation limit, or the grain type's threshold, was reached during a wake storm |
 | `GrainNotFound` | Grain type is unregistered or target resident exited before accepting the envelope |
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
-| `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, or cluster transport error during `migrate_to` |
+| `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, or cluster transport error during `migrate_to` |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit or `GrainId::decode_grain_id` rejected malformed key bytes |
+| `ReconcileRefused(ReconcileRefusal)` | `reconcile_branches` ran inside a turn of the same grain (`OwnTurn`), or in a cluster on a node where the main copy is not active (`MainCopyNotLocal`) |

@@ -538,8 +538,11 @@ partition-branch reconciliation.
 A grain with `PartitionPolicy::Availability` keeps serving on a node that has
 lost the majority: that node records its turns in a side copy, a branch, which
 is saved in the grain store after every turn. As soon as the node is back in
-the majority, it stops using the branch and its next call or cast goes to the
-grain's main copy, so callers there never see the branch's partial state.
+the majority, it stops sending work to the branch and its next call or cast
+goes to the grain's main copy, so callers there never see the branch's partial
+state. Calls and casts the branch accepted before the heal still run once, on
+the branch. A branch cannot be moved with `migrate_to`, and draining a node
+leaves its branches in the store.
 
 A Rust grain's branch starts from the stored branch or `initial_state`, so
 `MERGE` sees only what happened while the node was cut off. If the cut-off
@@ -550,11 +553,21 @@ After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
 main copy. It folds each stored branch into the live main copy with `MERGE`,
 keeping updates the main copy has made but not yet saved, then saves the
-merged state (`Snapshot` and `Journal`) and deletes the merged branches. If the
-main copy is not active, reconciliation activates it first. With
-`DurabilityMode::None` the merged state lives only in that activation, as any
-`None` grain's state does. Erlang and Elixir grains need no call: their main
-copy folds the stored branches with `merge/3` the next time it activates.
+merged state (`Snapshot` and `Journal`) and deletes the merged branches. Calls
+that arrive after the merge starts wait for it, so they see the merged state.
+With `DurabilityMode::None` the merged state lives only in that activation, as
+any `None` grain's state does. Erlang and Elixir grains need no call: their
+main copy folds the stored branches with `merge/3` the next time it activates.
+
+On a standalone node, reconciliation activates the main copy first if it is
+not running. In a cluster it only merges into a main copy that is already
+active on the calling node, because activating one elsewhere would fence the
+running copy and drop its unsaved updates. Otherwise it returns
+`GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal)`: call the
+grain once so it activates on its owner, then reconcile on that node. Calling
+it from inside one of the same grain's turns returns
+`ReconcileRefused(ReconcileRefusal::OwnTurn)`, since the merge would wait on
+that turn.
 
 ### Inspect live grains (`dreamvm top --grains`)
 
