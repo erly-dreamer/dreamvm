@@ -166,7 +166,7 @@ pub use isolate::{
 #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
 pub use native_children::{
     CompiledNativeChildRegistration, NativeChildAttachment, PrepareRegisteredServiceFn,
-    VmNativeChildStart, VmNativeChildren, prepare_registered_service,
+    PrepareServiceError, VmNativeChildStart, VmNativeChildren, prepare_registered_service,
 };
 #[cfg(feature = "beam-core")]
 pub use runtime_bundle::RuntimeBundle;

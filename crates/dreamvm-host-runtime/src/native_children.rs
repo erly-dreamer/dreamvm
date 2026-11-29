@@ -61,7 +61,16 @@ pub type PrepareRegisteredServiceFn = fn(
     &NodeIdentityTable,
     &Atom,
     u32,
-) -> Result<ServiceSpec, CoreDecodeError>;
+) -> Result<ServiceSpec, PrepareServiceError>;
+
+/// Why a registered service's start arguments did not produce a [`ServiceSpec`].
+#[derive(Debug)]
+pub enum PrepareServiceError {
+    /// The start arguments do not decode as the constructor's `Init` type.
+    Decode(CoreDecodeError),
+    /// The constructor panicked; carries the panic message.
+    Panicked(String),
+}
 
 /// Link-time registration entry created by `dreamvm::register_service!`.
 pub struct CompiledNativeChildRegistration {
@@ -76,9 +85,13 @@ inventory::collect!(CompiledNativeChildRegistration);
 /// Helper invoked by `dreamvm::register_service!` to decode initialization
 /// arguments through [`BeamDecode`] and produce a [`ServiceSpec`].
 ///
+/// A panic in the constructor is caught here, in the crate that registered
+/// the service, so it never unwinds into a host that loaded that crate.
+///
 /// # Errors
 ///
-/// Returns [`CoreDecodeError`] if the argument term does not match `Init`.
+/// Returns [`PrepareServiceError::Decode`] if the argument term does not match
+/// `Init`, and [`PrepareServiceError::Panicked`] if the constructor panics.
 pub fn prepare_registered_service<Init, F>(
     slab: &DetachedTermSlab,
     atoms: &AtomTable,
@@ -87,20 +100,24 @@ pub fn prepare_registered_service<Init, F>(
     local_node: &Atom,
     creation: u32,
     constructor: F,
-) -> Result<ServiceSpec, CoreDecodeError>
+) -> Result<ServiceSpec, PrepareServiceError>
 where
     Init: for<'a> BeamDecode<'a>,
     F: Fn(&Init) -> ServiceSpec,
 {
     let scratch = TurnByteScratch::new();
-    let init_val = slab.with_turn_read(&[], |read, root| {
-        let dec = TurnDecoder::new(read, atoms, &scratch)
-            .with_local_node(local_node, creation)
-            .with_shared_cold_table(resources)
-            .with_node_table(nodes);
-        Init::decode_beam(&dec, root)
-    })?;
-    Ok(constructor(&init_val))
+    let init_val = slab
+        .with_turn_read(&[], |read, root| {
+            let dec = TurnDecoder::new(read, atoms, &scratch)
+                .with_local_node(local_node, creation)
+                .with_shared_cold_table(resources)
+                .with_node_table(nodes);
+            Init::decode_beam(&dec, root)
+        })
+        .map_err(PrepareServiceError::Decode)?;
+    let _caught = CaughtDispatch::new();
+    catch_unwind(AssertUnwindSafe(|| constructor(&init_val)))
+        .map_err(|incident| PrepareServiceError::Panicked(panic_message(incident.as_ref())))
 }
 
 /// Linked registrations indexed by type name, so link order never picks between two.
@@ -367,23 +384,20 @@ struct RegisteredStart {
 impl RegisteredStart {
     fn start(self) -> Result<RawWord, StartFailure> {
         let inner = &self.host.node.core().inner;
-        let prepared = {
-            let _caught = CaughtDispatch::new();
-            catch_unwind(AssertUnwindSafe(|| {
-                (self.registration.prepare)(
-                    &self.arguments,
-                    &inner.atoms,
-                    &inner.resources,
-                    &inner.nodes,
-                    &inner.node_atom,
-                    inner.creation(),
-                )
-            }))
-        };
+        let prepared = (self.registration.prepare)(
+            &self.arguments,
+            &inner.atoms,
+            &inner.resources,
+            &inner.nodes,
+            &inner.node_atom,
+            inner.creation(),
+        );
         let spec = match prepared {
-            Ok(Ok(spec)) => spec,
-            Ok(Err(_)) => return Err(StartFailure::Atom("badarg")),
-            Err(incident) => return Err(StartFailure::RustPanic(panic_message(incident.as_ref()))),
+            Ok(spec) => spec,
+            Err(PrepareServiceError::Decode(_)) => return Err(StartFailure::Atom("badarg")),
+            Err(PrepareServiceError::Panicked(message)) => {
+                return Err(StartFailure::RustPanic(message));
+            }
         };
         let started = {
             let _caught = CaughtDispatch::new();
