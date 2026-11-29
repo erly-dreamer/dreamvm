@@ -98,11 +98,15 @@ pub fn id_owned_by<G: GrainSpec<Key = String>>(
     member: &NamedVm,
     prefix: &str,
     owner: &NodeName,
-) -> String {
-    (1..)
+) -> Result<String, Error> {
+    // With three members, each owns about a third of the names, so a short
+    // search finds one unless `owner` is missing from the ring.
+    (1..=1_000)
         .map(|n| format!("{prefix}-{n}"))
         .find(|id| ring_owner::<G>(member, id).as_ref() == Some(owner))
-        .expect("every node owns part of the ring")
+        .ok_or_else(|| {
+            format!("no `{prefix}-N` name is placed on {owner}; is it in the ring?").into()
+        })
 }
 
 /// Cuts `isolated` off from the other two nodes in both directions.

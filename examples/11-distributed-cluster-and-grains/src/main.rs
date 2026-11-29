@@ -54,8 +54,8 @@ async fn run() -> Result<Report, Error> {
     let nodes = Nodes::new()?;
     let cluster = start_cluster(&nodes).await?;
     let (alpha, beta, gamma) = members(&cluster, &nodes);
-    let tenant = id_owned_by::<QuotaWallet>(alpha, "tenant", &nodes.beta);
-    let counter = id_owned_by::<ApiHitCounter>(alpha, "endpoint", &nodes.beta);
+    let tenant = id_owned_by::<QuotaWallet>(alpha, "tenant", &nodes.beta)?;
+    let counter = id_owned_by::<ApiHitCounter>(alpha, "endpoint", &nodes.beta)?;
 
     let wallet_from_alpha = alpha.node().grain::<QuotaWallet>(&tenant);
     wallet_from_alpha
