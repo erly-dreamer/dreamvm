@@ -619,11 +619,31 @@ impl std::task::Wake for FiberPoke {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct SupStashed {
-    exits: VecDeque<(Pid, Option<String>)>,
-    calls: VecDeque<(OwnedTerm, ReplyTo)>,
+/// A supervisor delivery deferred while it waits on a child.
+pub(crate) enum SupDeferred {
+    Exit { pid: Pid, reason: Option<String> },
+    Call { req: OwnedTerm, from: ReplyTo },
 }
+
+impl SupDeferred {
+    /// The part of a supervisor mailbox delivery the supervisor acts on.
+    fn from_delivery(delivery: Delivery<OwnedTerm>) -> Option<Self> {
+        match delivery {
+            Delivery::Exit {
+                pid, reason_atom, ..
+            } => Some(Self::Exit {
+                pid,
+                reason: reason_atom,
+            }),
+            Delivery::Call { msg, from } => Some(Self::Call { req: msg, from }),
+            _ => None,
+        }
+    }
+}
+
+/// Deferred `EXIT`s and `$gen_call`s in arrival order, so the supervisor loop
+/// handles them as OTP's `supervisor.erl` would from its mailbox.
+pub(crate) type SupStashed = VecDeque<SupDeferred>;
 
 /// How a spawner waits for a child to report readiness: an OS thread blocks
 /// on the channel, while a supervisor fiber suspends so that its scheduler
@@ -691,14 +711,8 @@ impl ReadyWait<'_, '_> {
                         }
                         None => Duration::from_millis(50),
                     };
-                    match fiber.recv_timeout::<OwnedTerm>(slice) {
-                        Ok(Delivery::Exit {
-                            pid, reason_atom, ..
-                        }) => stashed.exits.push_back((pid, reason_atom)),
-                        Ok(Delivery::Call { msg, from }) => {
-                            stashed.calls.push_back((msg, from));
-                        }
-                        _ => {}
+                    if let Ok(delivery) = fiber.recv_timeout::<OwnedTerm>(slice) {
+                        stashed.extend(SupDeferred::from_delivery(delivery));
                     }
                 }
             }
@@ -734,14 +748,9 @@ impl ReadyWait<'_, '_> {
                     if let std::task::Poll::Ready(output) = polled {
                         return output;
                     }
-                    match fiber.recv_timeout::<OwnedTerm>(Duration::from_millis(50)) {
-                        Ok(Delivery::Exit {
-                            pid, reason_atom, ..
-                        }) => stashed.exits.push_back((pid, reason_atom)),
-                        Ok(Delivery::Call { msg, from }) => {
-                            stashed.calls.push_back((msg, from));
-                        }
-                        _ => {}
+                    if let Ok(delivery) = fiber.recv_timeout::<OwnedTerm>(Duration::from_millis(50))
+                    {
+                        stashed.extend(SupDeferred::from_delivery(delivery));
                     }
                 }
             }
@@ -6433,6 +6442,16 @@ struct SupEntry {
     restarting: bool,
 }
 
+impl SupEntry {
+    /// OTP's `count_child/2`: a child is active only while its process is
+    /// alive, so one that died before the supervisor handles its `EXIT` is not.
+    fn is_active(&self, node: &Node) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|inst| node.core.is_alive_raw(inst.handle.raw_pid()))
+    }
+}
+
 enum SupChildPidTerm {
     Pid(Pid),
     Restarting,
@@ -6498,7 +6517,7 @@ fn answer_supervisor_gen_call(
             let mut supervisors: u64 = 0;
             let mut workers: u64 = 0;
             for e in entries {
-                if e.running.is_some() {
+                if e.is_active(node) {
                     active += 1;
                 }
                 match e.child.child_type {
@@ -6710,8 +6729,9 @@ fn wait_for_child_exit<H: SupHost>(
     timeout: Option<Duration>,
     stashed: &mut SupStashed,
 ) -> bool {
-    if let Some(pos) = stashed.exits.iter().position(|(p, _)| p == target_pid) {
-        stashed.exits.remove(pos);
+    let is_target_exit = |deferred: &SupDeferred| matches!(deferred, SupDeferred::Exit { pid, .. } if pid == target_pid);
+    if let Some(pos) = stashed.iter().position(is_target_exit) {
+        stashed.remove(pos);
         return true;
     }
     // A timeout beyond the clock's range never expires, as `infinity`.
@@ -6719,18 +6739,8 @@ fn wait_for_child_exit<H: SupHost>(
     loop {
         if !node.core.is_alive_raw(target_raw) {
             // Drain any already-queued EXIT message for `target_pid`.
-            while let Some(del) = host.sup_try_recv() {
-                match del {
-                    Delivery::Exit {
-                        pid, reason_atom, ..
-                    } if &pid != target_pid => {
-                        stashed.exits.push_back((pid, reason_atom));
-                    }
-                    Delivery::Call { msg, from } => {
-                        stashed.calls.push_back((msg, from));
-                    }
-                    _ => {}
-                }
+            while let Some(delivery) = host.sup_try_recv() {
+                stashed.extend(SupDeferred::from_delivery(delivery).filter(|d| !is_target_exit(d)));
             }
             return true;
         }
@@ -6744,19 +6754,11 @@ fn wait_for_child_exit<H: SupHost>(
             }
             None => Duration::from_millis(10),
         };
-        match host.sup_recv_timeout(wait_slice) {
-            Ok(Delivery::Exit {
-                pid, reason_atom, ..
-            }) => {
-                if &pid == target_pid {
-                    return true;
-                }
-                stashed.exits.push_back((pid, reason_atom));
+        if let Ok(delivery) = host.sup_recv_timeout(wait_slice) {
+            match SupDeferred::from_delivery(delivery) {
+                Some(deferred) if is_target_exit(&deferred) => return true,
+                deferred => stashed.extend(deferred),
             }
-            Ok(Delivery::Call { msg, from }) => {
-                stashed.calls.push_back((msg, from));
-            }
-            _ => {}
         }
     }
 }
@@ -6819,7 +6821,7 @@ fn run_supervisor<H: SupHost>(
     }
 
     let mut entries: Vec<SupEntry> = Vec::with_capacity(spec.children.len());
-    let mut stashed = SupStashed::default();
+    let mut stashed = SupStashed::new();
 
     // Start initial children in forward order; roll back in reverse order on failure!
     for child in spec.children {
@@ -6974,7 +6976,7 @@ fn run_supervisor<H: SupHost>(
                         ..SupervisorChildCounts::default()
                     };
                     for e in &entries {
-                        if e.running.is_some() {
+                        if e.is_active(&node) {
                             counts.active += 1;
                         }
                         match e.child.child_type {
@@ -6995,31 +6997,25 @@ fn run_supervisor<H: SupHost>(
             }
         }
 
-        while let Some((req, reply_to)) = stashed.calls.pop_front() {
-            answer_supervisor_gen_call(&node, &entries, req, reply_to);
-        }
-
-        // 2. Process next stashed EXIT or incoming mailbox delivery.
-        let next_exit = if let Some(ev) = stashed.exits.pop_front() {
-            Some(ev)
-        } else {
-            let Some(del) = host.sup_recv() else {
-                return Ok(());
-            };
-            match del {
-                Delivery::Exit {
-                    pid, reason_atom, ..
-                } => Some((pid, reason_atom)),
-                Delivery::Call { msg, from } => {
-                    answer_supervisor_gen_call(&node, &entries, msg, from);
-                    None
-                }
-                _ => None,
+        // 2. Process the oldest deferred delivery, else the next mailbox delivery.
+        let next = match stashed.pop_front() {
+            Some(deferred) => deferred,
+            None => {
+                let Some(delivery) = host.sup_recv() else {
+                    return Ok(());
+                };
+                let Some(deferred) = SupDeferred::from_delivery(delivery) else {
+                    continue;
+                };
+                deferred
             }
         };
-
-        let Some((exited_pid, reason_atom)) = next_exit else {
-            continue;
+        let (exited_pid, reason_atom) = match next {
+            SupDeferred::Exit { pid, reason } => (pid, reason),
+            SupDeferred::Call { req, from } => {
+                answer_supervisor_gen_call(&node, &entries, req, from);
+                continue;
+            }
         };
 
         // Check if our parent supervisor asked us to shut down!
@@ -7167,8 +7163,11 @@ fn run_supervisor<H: SupHost>(
                     shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
                 }
             }
-            while let Some((req, reply_to)) = stashed.calls.pop_front() {
-                answer_supervisor_gen_call(&node, &entries, req, reply_to);
+            // Answer calls that arrived before any pending exit.
+            while let Some(SupDeferred::Call { req, from }) =
+                stashed.pop_front_if(|d| matches!(d, SupDeferred::Call { .. }))
+            {
+                answer_supervisor_gen_call(&node, &entries, req, from);
             }
             host.sup_sleep(Duration::from_millis(2));
         }
