@@ -3420,6 +3420,15 @@ fn read_all_configs(
 // Topology B: Rust-Outer Supervisor (`SCM_RIGHTS` Zero-`ECONNREFUSED` Handoff)
 // ============================================================================
 
+/// The directory of the selected Cargo manifest, which may live below the
+/// project directory.
+fn outer_crate_root<'a>(root: &'a Path, args: &'a DevArgs) -> &'a Path {
+    args.rust_manifest
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(root)
+}
+
 fn run_rust_outer(
     root: &Path,
     package_name: &str,
@@ -3437,12 +3446,7 @@ fn run_rust_outer(
     eprintln!(
         "[dreamvm dev] building outer Rust binary `{bin_name}` (package `{package_name}`)..."
     );
-    // The selected Cargo manifest may live below the project directory.
-    let crate_root = args
-        .rust_manifest
-        .as_deref()
-        .and_then(Path::parent)
-        .unwrap_or(root);
+    let crate_root = outer_crate_root(root, args);
     let bin_path = match cargo_build_outer_bin(crate_root, package_name, bin_name, &target_dir) {
         Ok(p) => p,
         Err(diags) => {
@@ -3468,7 +3472,6 @@ fn run_rust_outer(
     {
         run_rust_outer_unix_supervisor(
             root,
-            crate_root,
             package_name,
             bin_name,
             &target_dir,
@@ -4316,7 +4319,6 @@ fn attempt_outer_generation_swap(
 #[cfg(unix)]
 fn run_rust_outer_unix_supervisor(
     root: &Path,
-    crate_root: &Path,
     package_name: &str,
     bin_name: &str,
     target_dir: &Path,
@@ -4371,6 +4373,7 @@ fn run_rust_outer_unix_supervisor(
 
     let stop_keys = Arc::new(AtomicBool::new(false));
     spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
+    let crate_root = outer_crate_root(root, args);
     let mut src_stamps = snapshot_rust_outer_inputs(crate_root, bin_name);
     let mut beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
     loop {
