@@ -79,7 +79,9 @@ const EXAMPLES: &[Consumer] = &[
         package: "rust-and-elixir-services",
         dependencies: &[("dreamvm", Normal)],
         profile: Profile::Default,
-        run_tests: true,
+        // Its test boots the Mix application in `beam/`, which `dreamvm test`
+        // compiles first; plain `cargo test` has no compiled application.
+        run_tests: false,
     },
     Consumer {
         dir: "examples/11-distributed-cluster-and-grains",

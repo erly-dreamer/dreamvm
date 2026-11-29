@@ -112,21 +112,21 @@ fn check_example(dir: &str, files: &[&str], read: &dyn Fn(&str) -> Option<String
     };
     let readme_path = format!("{base}/README.md");
 
-    let headings: Vec<&str> = h2_sections(&readme).into_iter().map(|(h, _)| h).collect();
+    let sections = h2_sections(&readme);
+    let headings: Vec<&str> = sections.iter().map(|(heading, _)| *heading).collect();
     if headings != SECTIONS {
         errors.push(format!(
             "{readme_path}: `## ` sections are {headings:?}; use exactly {SECTIONS:?} in that order"
         ));
     }
     let section = |name: &str| {
-        h2_sections(&readme)
-            .into_iter()
+        sections
+            .iter()
             .find(|(heading, _)| *heading == name)
-            .map(|(_, body)| body)
-            .unwrap_or_default()
+            .map_or("", |(_, body)| body.as_str())
     };
 
-    let map_paths = file_map_paths(&section("File Map"));
+    let map_paths = file_map_paths(section("File Map"));
     if map_paths.is_empty() {
         errors.push(format!("{readme_path}: the File Map table lists no files"));
     }
@@ -144,7 +144,7 @@ fn check_example(dir: &str, files: &[&str], read: &dyn Fn(&str) -> Option<String
         }
     }
 
-    let readme_steps = step_mentions(&section("Step-by-Step Walkthrough"));
+    let readme_steps = step_mentions(section("Step-by-Step Walkthrough"));
     let expected: BTreeSet<u32> = (1..=readme_steps.len() as u32).collect();
     if readme_steps.is_empty() || readme_steps != expected {
         errors.push(format!(
