@@ -257,6 +257,9 @@ pub(crate) struct BeamGrainActor {
     dedup_ring: Mutex<RequestDedupRing>,
     in_flight_dedup: Mutex<InFlightDedup<PendingCaller>>,
     deactivate_requested: AtomicBool,
+    /// Set when a healed branch retires: every committed turn asks to passivate until one
+    /// finds no accepted work left.
+    retiring: AtomicBool,
     zombie_killed: AtomicBool,
     turns_completed: AtomicU64,
     last_active_mono_ms: AtomicU64,
@@ -1276,6 +1279,7 @@ fn spawn_beam_grain_actor_process(
         dedup_ring: Mutex::new(dedup_ring),
         in_flight_dedup: Mutex::new(InFlightDedup::new()),
         deactivate_requested: AtomicBool::new(false),
+        retiring: AtomicBool::new(false),
         zombie_killed: AtomicBool::new(false),
         turns_completed: AtomicU64::new(0),
         last_active_mono_ms: AtomicU64::new(current_monotonic_ms()),
@@ -1350,6 +1354,8 @@ impl GrainHost {
         if let Some(branch_id) = branch.branch {
             self.clear_local_branch_pub(&branch.key, branch_id);
         }
+        // An idle branch passivates now; a busy one after its last accepted turn commits.
+        branch.retiring.store(true, Ordering::Release);
         self.enqueue_envelope_to_beam_actor(
             branch,
             GrainEnvelope::PassivateIfIdle {
@@ -5385,7 +5391,10 @@ fn impl_actor_commit_turn<'call>(
         Ok(reply_bytes),
     );
 
-    if remaining_depth == 0 && actor.deactivate_requested.swap(false, Ordering::AcqRel) {
+    if remaining_depth == 0
+        && (actor.retiring.load(Ordering::Acquire)
+            || actor.deactivate_requested.swap(false, Ordering::AcqRel))
+    {
         return env.ret_atom_str("passivate_now");
     }
     env.ret_atom_str("continue")
