@@ -81,6 +81,29 @@ fn daemon_check_forward_compat_flags_set_node_name() {
 }
 
 #[test]
+fn daemon_check_sname_flag_sets_a_short_node_name() {
+    // `--sname` is a daemon option like `--name`, not a trailing Erlang flag,
+    // so the banner names the node instead of `nonode@nohost`.
+    dreamvm_cli()
+        .args(["daemon", "--check", "--sname", "dream_short"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("node dream_short"))
+        .stdout(predicate::str::contains("nonode@nohost").not());
+    dreamvm_cli()
+        .args([
+            "daemon",
+            "--check",
+            "--sname",
+            "dream_short",
+            "--name",
+            "dream_long@127.0.0.1",
+        ])
+        .assert()
+        .code(2);
+}
+
+#[test]
 fn daemon_explicit_name_flag_beats_forward_compat_name() {
     // An explicit --name wins over a `-name` in the forward-compat flags
     // (explicit CLI rung beats the vm.args projection via merge_over).

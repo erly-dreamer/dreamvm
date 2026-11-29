@@ -427,8 +427,12 @@ pub(super) fn resolve_config(
         .transpose()
         .map_err(|e| DaemonError::usage(format!("--slice-reductions: {e}")))?;
     let explicit = CliOverrides {
-        node: args.name.clone(),
-        node_name_mode: args.name.as_ref().map(|_| NodeNameMode::Long),
+        node: args.name.clone().or_else(|| args.sname.clone()),
+        node_name_mode: match (&args.name, &args.sname) {
+            (Some(_), _) => Some(NodeNameMode::Long),
+            (None, Some(_)) => Some(NodeNameMode::Short),
+            (None, None) => None,
+        },
         cookie: args.cookie.clone(),
         log_level: args.log_level.clone(),
         epmd_address: args.epmd_address.clone(),

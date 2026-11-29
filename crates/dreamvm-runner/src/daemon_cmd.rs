@@ -146,10 +146,16 @@ pub struct DaemonArgs {
     #[arg(long = "profile", value_name = "NAME")]
     pub profile: Option<String>,
 
-    /// Node name (`name@host`). This overrides `DREAMVM_NODE`, `dreamvm.toml`, and
-    /// `-name` or `-sname` in the trailing Erlang flags.
-    #[arg(long = "name", value_name = "NODE")]
+    /// Long node name (`name@host`, like `erl -name`). This overrides
+    /// `DREAMVM_NODE`, `dreamvm.toml`, and `-name` or `-sname` in the trailing
+    /// Erlang flags.
+    #[arg(long = "name", value_name = "NODE", conflicts_with = "sname")]
     pub name: Option<String>,
+
+    /// Short node name (`name` or `name@host` with an undotted host, like
+    /// `erl -sname`). Overrides the same sources as `--name`.
+    #[arg(long = "sname", value_name = "NODE")]
+    pub sname: Option<String>,
 
     /// Distribution cookie. This overrides `DREAMVM_COOKIE`, `ERL_COOKIE`,
     /// `dreamvm.toml`, and `-setcookie` in the trailing Erlang flags.
