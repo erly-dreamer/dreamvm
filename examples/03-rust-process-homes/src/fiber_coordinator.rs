@@ -10,23 +10,36 @@ use dreamvm::prelude::*;
 use dreamvm::process::{Fiber, FiberCallError, FiberProcessSpec};
 
 use crate::async_fetcher::FETCHER;
-use crate::blocking_hasher::HASHER;
-use crate::protocol::{FetchDocument, IngestJob, IngestReceipt, VerifyDigest};
+use crate::protocol::{CoordinatorMessage, FetchDocument, IngestReceipt, VerifyDigest};
+
+/// The registered name of the coordinator.
+pub const COORDINATOR: &str = "ingest_coordinator";
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: u32 = 3;
 
-pub fn coordinator_spec(node: Node) -> FiberProcessSpec {
+/// `hasher` is the pid of the hasher that is running when the coordinator
+/// starts.
+pub fn coordinator_spec(mut hasher: Pid) -> FiberProcessSpec {
     ProcessSpec::fiber(move |fiber| {
         loop {
-            // Jobs arrive one at a time; other deliveries, such as the exit of
-            // a hasher this fiber linked to earlier, are skipped here.
-            if let Delivery::Call { msg, from } = fiber.recv::<IngestJob>() {
-                let receipt = ingest(fiber, &node, msg.doc_id)?;
-                let _ = fiber.reply(from, receipt);
+            match fiber.recv::<CoordinatorMessage>() {
+                Delivery::Call {
+                    msg: CoordinatorMessage::Ingest(doc_id),
+                    from,
+                } => {
+                    let receipt = ingest(fiber, &mut hasher, doc_id)?;
+                    let _ = fiber.reply(from, receipt);
+                }
+                // A hasher restarted while no job was running.
+                Delivery::Info(CoordinatorMessage::HasherReady(pid)) => hasher = pid,
+                // Exits of hashers that crashed between jobs need no action;
+                // their replacement announces itself as above.
+                _ => {}
             }
         }
     })
+    .registered(atom(COORDINATOR))
     // Turn a linked process's exit into a `Delivery::Exit` message instead of
     // stopping this fiber too.
     .trap_exit(true)
@@ -38,10 +51,9 @@ pub fn coordinator_spec(node: Node) -> FiberProcessSpec {
 /// start over with a fresh download.
 fn ingest(
     fiber: &mut Fiber<'_>,
-    node: &Node,
+    hasher: &mut Pid,
     doc_id: String,
 ) -> Result<IngestReceipt, ProcessExit> {
-    let mut crashed: Option<Pid> = None;
     let mut worker_exits = Vec::new();
     for attempt in 1..=MAX_ATTEMPTS {
         let fetch = FetchDocument {
@@ -52,10 +64,8 @@ fn ingest(
             .map_err(failed)?;
         let size = document.body.len() as u64;
 
-        // Link to the current hasher so that its exit reaches this fiber as a
-        // message.
-        let hasher = current_hasher(fiber, node, crashed.as_ref())?;
-        fiber.link(&hasher).map_err(failed)?;
+        // Link to the hasher so that its exit reaches this fiber as a message.
+        fiber.link(hasher).map_err(failed)?;
         let verify = VerifyDigest {
             body: document.body,
         };
@@ -67,13 +77,15 @@ fn ingest(
                     digest: report.digest,
                     attempts: attempt,
                     worker_exits,
+                    second_thread_refused_at: report.second_thread_refused_at,
                 });
             }
-            // The hasher died before replying. Collect its exit message, then
-            // try again with the replacement.
+            // The hasher died before replying. Wait for its exit message and
+            // its replacement, then try again.
             Err(FiberCallError::ServerDown(_)) => {
-                worker_exits.push(linked_exit_reason(fiber, &hasher)?);
-                crashed = Some(hasher);
+                let (reason, replacement) = await_replacement(fiber, hasher)?;
+                worker_exits.push(reason);
+                *hasher = replacement;
             }
             Err(error) => return Err(failed(error)),
         }
@@ -81,43 +93,33 @@ fn ingest(
     Err(ProcessExit::stop("ingest_retries_exhausted"))
 }
 
-/// Receives the trapped exit message for `hasher` and returns its reason. The
-/// walkthrough sends one job at a time, so nothing else is waiting here.
-fn linked_exit_reason(fiber: &mut Fiber<'_>, hasher: &Pid) -> Result<String, ProcessExit> {
-    loop {
-        let delivery = fiber
-            .recv_timeout::<IngestJob>(STEP_TIMEOUT)
-            .map_err(failed)?;
-        if let Delivery::Exit {
-            pid, reason_atom, ..
-        } = delivery
-            && &pid == hasher
-        {
-            return Ok(reason_atom.unwrap_or_default());
-        }
-    }
-}
-
-/// The pid registered as the hasher, other than one that just crashed. The
-/// supervisor registers a replacement shortly after a crash, so look the name
-/// up again after a short pause until it does.
-fn current_hasher(
-    fiber: &mut Fiber<'_>,
-    node: &Node,
-    crashed: Option<&Pid>,
-) -> Result<Pid, ProcessExit> {
+/// Waits, under one deadline, for the crashed hasher's exit message and the
+/// replacement's `HasherReady` message. They can arrive in either order. The
+/// walkthrough sends one job at a time, so no other call is waiting here.
+fn await_replacement(fiber: &mut Fiber<'_>, crashed: &Pid) -> Result<(String, Pid), ProcessExit> {
     let deadline = Instant::now() + STEP_TIMEOUT;
-    loop {
-        if let Some(hasher) = node.whereis(HASHER)
-            && Some(&hasher.pid()) != crashed
+    let mut exit_reason = None;
+    let mut replacement = None;
+    while exit_reason.is_none() || replacement.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match fiber
+            .recv_timeout::<CoordinatorMessage>(remaining)
+            .map_err(failed)?
         {
-            return Ok(hasher.pid());
+            Delivery::Exit {
+                pid, reason_atom, ..
+            } if &pid == crashed => {
+                exit_reason = Some(reason_atom.unwrap_or_default());
+            }
+            Delivery::Info(CoordinatorMessage::HasherReady(pid)) if &pid != crashed => {
+                replacement = Some(pid);
+            }
+            _ => {}
         }
-        if Instant::now() >= deadline {
-            return Err(ProcessExit::stop("no_replacement_hasher"));
-        }
-        fiber.sleep(Duration::from_millis(2));
     }
+    exit_reason
+        .zip(replacement)
+        .ok_or_else(|| ProcessExit::stop("no_replacement_hasher"))
 }
 
 fn failed(error: impl std::fmt::Display) -> ProcessExit {

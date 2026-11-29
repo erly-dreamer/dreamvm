@@ -1,8 +1,9 @@
 //! The fetcher: an `Async` process that downloads documents.
 //!
 //! Downloads spend most of their time waiting on the network, so this process
-//! runs as an async task. While it awaits, the Tokio worker thread it runs on
-//! is free to run other tasks.
+//! is an async Rust future. DREAM's scheduler polls it, with Tokio available
+//! for timers and I/O, and each `.await` frees the scheduler to run other
+//! processes until the awaited operation is ready.
 
 use std::collections::HashMap;
 use std::time::Duration;

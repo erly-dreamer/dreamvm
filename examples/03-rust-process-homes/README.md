@@ -17,7 +17,8 @@ supervision.
 ## New Concepts in Plain English
 
 - **Process homes (`Async`, `Thread`, `Fiber`):** Where a process's code runs.
-  `ProcessSpec::async_task` runs it as an async task, for work that awaits I/O.
+  `ProcessSpec::async_task` runs it as an async Rust future, for work that
+  awaits I/O; each `.await` frees DREAM's scheduler to run other processes.
   `ProcessSpec::thread` gives it a dedicated OS thread, for work that blocks.
   `ProcessSpec::fiber` runs it on a small stack inside DREAM's scheduler, so
   straight-line code with `recv` and `call` pauses only that fiber while other
@@ -43,14 +44,18 @@ supervision.
    coordinator.
 2. **Step 2 - Ingest one document:** The coordinator calls the fetcher, hands
    the bytes to the hasher, and replies with an `IngestReceipt`.
-3. **Step 3 - Enforce the thread ceiling:** While the hasher holds the only
-   permit, starting a second `Thread` process fails with
-   `SpawnError::ThreadPoolSaturated { ceiling: 1 }`.
+3. **Step 3 - Enforce the thread ceiling:** While it is hashing invoice-1,
+   the hasher holds the only permit and tries to start a second `Thread`
+   process. That fails at once with
+   `SpawnError::ThreadPoolSaturated { ceiling: 1 }`, and the receipt from
+   Step 2 records the refusal.
 4. **Step 4 - Recover from a crashed worker:** The first download of
    `invoice-7` is truncated, so the hasher exits with `corrupt_pdf`. The
    coordinator, linked to the hasher and trapping exits, receives
-   `Delivery::Exit`, waits for the supervisor to register a replacement,
-   downloads the file again, and finishes the job on the second attempt.
+   `Delivery::Exit`. The replacement hasher sends the coordinator a
+   `HasherReady` message once it can take requests. With both messages in
+   hand, the coordinator downloads the file again and finishes the job on the
+   second attempt.
 
 ## File Map
 
@@ -58,9 +63,9 @@ Read the files in this order:
 
 | File | Role | What It Does |
 | :--- | :--- | :--- |
-| `src/protocol.rs` | **DREAM (Rust)** | `FetchDocument`, `VerifyDigest`, `IngestJob`, and their replies |
+| `src/protocol.rs` | **DREAM (Rust)** | `FetchDocument`, `VerifyDigest`, `CoordinatorMessage`, and their replies |
 | `src/async_fetcher.rs` | **DREAM (`Async` home)** | Simulated object-store downloads; the first download of `invoice-7` is truncated |
-| `src/blocking_hasher.rs` | **DREAM (`Thread` home)** | Supervised hasher that verifies and hashes files, and exits on a truncated one |
+| `src/blocking_hasher.rs` | **DREAM (`Thread` home)** | Supervised hasher that announces when it is ready, verifies and hashes files, and exits on a truncated one |
 | `src/fiber_coordinator.rs` | **DREAM (`Fiber` home)** | Runs fetch, verify, and retry as straight-line code, linked to the hasher with `trap_exit(true)` |
 | `src/main.rs` | **Entrypoint & Tests** | Boots DREAM with `thread_ceiling(1)`, runs Steps 1-4, and checks the results in a test |
 | `dreamvm.toml` | **Config** | Marks the directory as a pure-Rust DREAM project (`runtime = "none"`) |
@@ -82,7 +87,7 @@ Expected output from `dreamvm run`:
 ```text
 Step 1: started the async fetcher, the thread hasher, and the fiber coordinator
 Step 2: ingested invoice-1 (55 bytes, digest a78fe6078d0aafb5) in 1 attempt
-Step 3: a second thread process was refused (thread ceiling 1)
+Step 3: during the hash, a second thread process was refused (thread ceiling 1)
 Step 4: ingested invoice-7 in 2 attempts after the hasher exited with ["corrupt_pdf"]
 DREAM stopped (Drained)
 ```

@@ -31,14 +31,19 @@ pub struct VerifyDigest {
 #[term(tuple)]
 pub struct DigestReport {
     pub digest: u64,
+    /// The thread ceiling DREAM reported when the hasher, while hashing, asked
+    /// for a second `Thread` process and was refused.
+    pub second_thread_refused_at: Option<usize>,
 }
 
-/// Asks the coordinator to fetch, verify, and record one document.
+/// Everything the coordinator receives in its mailbox.
 #[derive(Clone, Debug, Encode, Decode, Request)]
-#[term(tuple)]
 #[reply(IngestReceipt)]
-pub struct IngestJob {
-    pub doc_id: String,
+pub enum CoordinatorMessage {
+    /// A call: fetch, verify, and record one document.
+    Ingest(String),
+    /// A plain message from a hasher that has started and is ready for work.
+    HasherReady(Pid),
 }
 
 /// What the coordinator recorded for one ingested document.
@@ -52,4 +57,6 @@ pub struct IngestReceipt {
     pub attempts: u32,
     /// Exit reasons of hasher workers that crashed during this job.
     pub worker_exits: Vec<String>,
+    /// Copied from the hasher's `DigestReport`.
+    pub second_thread_refused_at: Option<usize>,
 }

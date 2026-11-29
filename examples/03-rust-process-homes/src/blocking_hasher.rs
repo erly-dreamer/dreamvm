@@ -2,25 +2,32 @@
 //!
 //! Verifying and hashing a large file keeps a CPU busy for a long time, and
 //! real code often calls a C library that blocks. Work like that would stall
-//! an async runtime or a scheduler thread, so it runs in a `Thread` process,
-//! which owns one OS thread for its lifetime.
+//! DREAM's scheduler threads, so it runs in a `Thread` process, which owns one
+//! OS thread for its lifetime.
 
 use std::time::Duration;
 
 use dreamvm::prelude::*;
 use dreamvm::process::{RestartType, SpawnError};
 
-use crate::protocol::{DigestReport, VerifyDigest};
+use crate::fiber_coordinator::COORDINATOR;
+use crate::protocol::{CoordinatorMessage, DigestReport, VerifyDigest};
 
 /// The registered name of the hasher.
 pub const HASHER: &str = "digest_worker";
 
 /// A supervised child entry for the hasher. `Transient` means the supervisor
 /// replaces it after a crash.
-pub fn hasher_child() -> Child {
-    Child::process(atom(HASHER), || {
-        ProcessSpec::thread(|mut ctx| {
+pub fn hasher_child(node: Node) -> Child {
+    Child::process(atom(HASHER), move || {
+        let node = node.clone();
+        ProcessSpec::thread(move |mut ctx| {
             ctx.ready();
+            // Tell the coordinator this worker can take requests. The first
+            // hasher starts before the coordinator exists, so this send may
+            // find no one registered yet.
+            let _ = ctx.send(COORDINATOR, CoordinatorMessage::HasherReady(ctx.self_pid()));
+
             while let Some(delivery) = ctx.recv::<VerifyDigest>() {
                 if let Delivery::Call { msg, from } = delivery {
                     // A truncated file is a fault this worker does not try to
@@ -29,8 +36,19 @@ pub fn hasher_child() -> Child {
                     if !msg.body.ends_with(b"%%EOF\n") {
                         return Err(ProcessExit::stop("corrupt_pdf"));
                     }
+                    // Step 3: While this request is in flight, the hasher holds
+                    // the only thread permit, so a second `Thread` process is
+                    // refused at once instead of creating another OS thread.
+                    let second_thread_refused_at = match try_spawn_second_thread(&node) {
+                        Err(SpawnError::ThreadPoolSaturated { ceiling }) => Some(ceiling),
+                        _ => None,
+                    };
                     let digest = digest(&msg.body);
-                    let _ = ctx.reply(from, DigestReport { digest });
+                    let report = DigestReport {
+                        digest,
+                        second_thread_refused_at,
+                    };
+                    let _ = ctx.reply(from, report);
                 }
             }
             Ok(())
@@ -53,9 +71,7 @@ fn digest(body: &[u8]) -> u64 {
     hash
 }
 
-/// Tries to start one more `Thread` process. With `thread_ceiling(1)` and the
-/// hasher running, DREAM refuses at once instead of creating another OS thread.
-pub fn try_spawn_second_thread(node: &Node) -> Result<ProcessHandle, SpawnError> {
+fn try_spawn_second_thread(node: &Node) -> Result<ProcessHandle, SpawnError> {
     node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
         ctx.ready();
         Ok(())

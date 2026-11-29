@@ -9,9 +9,9 @@ mod protocol;
 
 use std::time::Duration;
 
+use blocking_hasher::HASHER;
 use dreamvm::prelude::*;
-use dreamvm::process::SpawnError;
-use protocol::{IngestJob, IngestReceipt};
+use protocol::{CoordinatorMessage, IngestReceipt};
 
 type Error = Box<dyn std::error::Error>;
 
@@ -44,10 +44,12 @@ fn run() -> Result<Report, Error> {
     let _supervisor = node.spawn_supervisor_blocking(
         SupervisorSpec::new()
             .named(atom("pipeline_supervisor"))
-            .child(blocking_hasher::hasher_child()),
+            .child(blocking_hasher::hasher_child(node.clone())),
     )?;
+    // The supervisor returns once its first hasher is ready.
+    let hasher = node.whereis(HASHER).ok_or("the hasher did not start")?;
     let coordinator =
-        node.spawn_process_blocking(fiber_coordinator::coordinator_spec(node.clone()))?;
+        node.spawn_process_blocking(fiber_coordinator::coordinator_spec(hasher.pid()))?;
     println!("Step 1: started the async fetcher, the thread hasher, and the fiber coordinator");
 
     // Step 2: Run one document through fetch -> verify -> receipt.
@@ -57,18 +59,15 @@ fn run() -> Result<Report, Error> {
         healthy.doc_id, healthy.size, healthy.digest, healthy.attempts
     );
 
-    // Step 3: The hasher holds the only thread permit, so a second `Thread`
-    // process is refused right away.
-    let refused_at_ceiling = match blocking_hasher::try_spawn_second_thread(&node) {
-        Err(SpawnError::ThreadPoolSaturated { ceiling }) => {
-            println!("Step 3: a second thread process was refused (thread ceiling {ceiling})");
-            Some(ceiling)
-        }
-        other => {
-            println!("Step 3: expected a refusal, got {other:?}");
-            None
-        }
-    };
+    // Step 3: While it hashed invoice-1, the hasher held the only thread
+    // permit and asked for a second `Thread` process; DREAM refused at once.
+    let refused_at_ceiling = healthy.second_thread_refused_at;
+    match refused_at_ceiling {
+        Some(ceiling) => println!(
+            "Step 3: during the hash, a second thread process was refused (thread ceiling {ceiling})"
+        ),
+        None => println!("Step 3: a second thread process was not refused"),
+    }
 
     // Step 4: The first download of invoice-7 is truncated, which crashes the
     // hasher. The fiber sees the crash through its link, waits for the
@@ -90,9 +89,7 @@ fn run() -> Result<Report, Error> {
 }
 
 fn ingest(coordinator: &ProcessHandle, doc_id: &str) -> Result<IngestReceipt, Error> {
-    let job = IngestJob {
-        doc_id: doc_id.to_owned(),
-    };
+    let job = CoordinatorMessage::Ingest(doc_id.to_owned());
     Ok(coordinator.call_blocking(job, JOB_TIMEOUT)?)
 }
 
