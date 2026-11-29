@@ -350,7 +350,6 @@ pub(super) fn configfd_boot_context(
         dreamvm_host_runtime::config::unified::SubcommandKind::Daemon,
     )
     .ok()
-    .flatten()
     .and_then(|(dir, res)| {
         use dreamvm_host_runtime::config::unified::ConfigRung;
         let is_file = res

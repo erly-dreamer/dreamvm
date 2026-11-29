@@ -370,7 +370,7 @@ pub(super) fn resolve_config(
         .or_else(|| release_layout.map(|l| l.vm_args.as_path()));
 
     let is_erlexec = launch_state.is_some_and(|ls| ls.erlexec_prepared);
-    let unified = load_unified_for_runtime(
+    let (manifest_dir, unified) = load_unified_for_runtime(
         args.config.as_deref(),
         args.profile.as_deref(),
         if is_erlexec {
@@ -456,10 +456,9 @@ pub(super) fn resolve_config(
         EnvOverrides::from_env().map_err(|error| DaemonError::usage(error.to_string()))?;
     let is_file_rung = |key: &str| -> bool {
         use dreamvm_host_runtime::config::unified::ConfigRung;
-        unified.as_ref().is_some_and(|(_, r)| {
-            r.provenance_of(key)
-                .is_some_and(|rung| !matches!(rung, ConfigRung::Default | ConfigRung::Env(_)))
-        })
+        unified
+            .provenance_of(key)
+            .is_some_and(|rung| !matches!(rung, ConfigRung::Default | ConfigRung::Env(_)))
     };
     if let Some(layout) = release_layout {
         // A release tree defaults the domain to `sname`, matching the generated
@@ -524,7 +523,7 @@ pub(super) fn resolve_config(
     let mut config = resolve_from_unified(
         &cli,
         &env,
-        unified.as_ref().map(|(dir, res)| (res, dir.as_path())),
+        Some((&unified, manifest_dir.as_path())),
         erlexec_tool_defaults,
         fallback_log_level,
         &vm_flags,
@@ -877,121 +876,40 @@ pub(super) fn collect_vm_args_flags(
     Ok(vm_flags)
 }
 
-/// Load `dreamvm.toml` (honoring `--config`, `DREAMVM_CONFIG`, `--profile`, `DREAMVM_PROFILE`,
-/// `[profiles.*]`, `[targets.*]`, and `dreamvm.local.toml`), failing loudly when an explicit
-/// `--config` or `DREAMVM_CONFIG` path is missing.
+/// Load the configuration for a daemon, `run`, or launcher command: an explicit
+/// `--config`, else `DREAMVM_CONFIG`, else `./dreamvm.toml` (never a parent
+/// directory), with `--profile` / `DREAMVM_PROFILE`, `[profiles.*]`,
+/// `[targets.*]`, and `dreamvm.local.toml` where the command allows it.
 pub(crate) fn load_unified_for_runtime(
     explicit: Option<&Path>,
     profile: Option<&str>,
     subcommand: dreamvm_host_runtime::config::unified::SubcommandKind,
 ) -> Result<
-    Option<(
+    (
         PathBuf,
         dreamvm_host_runtime::config::unified::ResolvedDreamConfig,
-    )>,
+    ),
     DaemonError,
 > {
     use dreamvm_host_runtime::config::unified::{
-        UnifiedCliOverrides, UnifiedDreamToml, UnifiedEnvOverrides, UnifiedResolveInputs,
-        host_target_triple, resolve_unified,
+        ManifestSearch, UnifiedCliOverrides, UnifiedEnvOverrides, load_and_resolve_unified,
     };
 
-    let u_env =
+    let env =
         UnifiedEnvOverrides::from_process_env().map_err(|e| DaemonError::usage(e.to_string()))?;
-    let chosen_explicit = explicit
-        .map(Path::to_path_buf)
-        .or_else(|| u_env.config_path.clone());
-    let u_cli = UnifiedCliOverrides {
+    let cli = UnifiedCliOverrides {
         profile: profile.map(str::to_owned),
         config_path: explicit.map(Path::to_path_buf),
         ..UnifiedCliOverrides::default()
     };
-
-    let parsed_explicit = if let Some(rt_path) = chosen_explicit {
-        let abs_rt_path = std::path::absolute(&rt_path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", rt_path.display())))?;
-        let raw = std::fs::read_to_string(&abs_rt_path)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", rt_path.display())))?;
-        let parsed = UnifiedDreamToml::parse(&raw).map_err(|e| {
-            DaemonError::usage(format!(
-                "dreamvm.toml parse error ({}): {e}",
-                rt_path.display()
-            ))
-        })?;
-        Some((abs_rt_path, parsed))
-    } else {
-        None
-    };
-
-    let base_path = PathBuf::from("dreamvm.toml");
-    let local_path = PathBuf::from("dreamvm.local.toml");
-    let explicit_parent = |rt_path: &Path| -> PathBuf {
-        rt_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
-    };
-    let load_local_in = |dir: &Path| -> Result<Option<UnifiedDreamToml>, DaemonError> {
-        if !subcommand.allows_local_override() {
-            return Ok(None);
-        }
-        let lp = if dir == Path::new(".") {
-            local_path.clone()
-        } else {
-            dir.join("dreamvm.local.toml")
-        };
-        if !lp.is_file() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(&lp)
-            .map_err(|e| DaemonError::usage(format!("cannot read {}: {e}", lp.display())))?;
-        UnifiedDreamToml::parse(&raw).map(Some).map_err(|e| {
-            DaemonError::usage(format!("dreamvm.toml parse error ({}): {e}", lp.display()))
-        })
-    };
-
-    let (manifest_dir, base_file, local_file, runtime_file) = match parsed_explicit {
-        Some((rt_path, parsed_rt)) => {
-            let rt_dir = explicit_parent(&rt_path);
-            if rt_path.file_name().is_some_and(|n| n == "dreamvm.toml") {
-                let local = load_local_in(&rt_dir)?;
-                (rt_dir, Some(parsed_rt), local, None)
-            } else {
-                (rt_dir, None, None, Some((rt_path, parsed_rt)))
-            }
-        }
-        None => {
-            let base = if base_path.is_file() {
-                let raw = std::fs::read_to_string(&base_path).map_err(|e| {
-                    DaemonError::usage(format!("cannot read {}: {e}", base_path.display()))
-                })?;
-                Some(UnifiedDreamToml::parse(&raw).map_err(|e| {
-                    DaemonError::usage(format!(
-                        "dreamvm.toml parse error ({}): {e}",
-                        base_path.display()
-                    ))
-                })?)
-            } else {
-                None
-            };
-            let local = load_local_in(Path::new("."))?;
-            (PathBuf::from("."), base, local, None)
-        }
-    };
-
-    let resolved = resolve_unified(&UnifiedResolveInputs {
+    load_and_resolve_unified(
+        Path::new("."),
+        ManifestSearch::StartDirOnly,
         subcommand,
-        cli: u_cli,
-        env: u_env,
-        runtime_file,
-        local_file,
-        base_file,
-        host_target: Some(host_target_triple().to_owned()),
-    })
-    .map_err(|e| DaemonError::usage(e.to_string()))?;
-
-    Ok(Some((manifest_dir, resolved)))
+        &cli,
+        &env,
+    )
+    .map_err(|e| DaemonError::usage(e.to_string()))
 }
 
 /// Parse the forward-compat OTP flags (a `--vm-args` file plus any inline

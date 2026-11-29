@@ -759,7 +759,7 @@ fn elixir_root_flags(has_embedded_elixir: bool) -> Result<Vec<String>, ExitCode>
 fn configured_manifest_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
     use dreamvm_host_runtime::config::unified::ConfigRung;
 
-    let loaded = daemon_cmd::config::load_unified_for_runtime(
+    let (dir, res) = daemon_cmd::config::load_unified_for_runtime(
         None,
         None,
         dreamvm_host_runtime::config::unified::SubcommandKind::Run,
@@ -768,9 +768,6 @@ fn configured_manifest_elixir_root() -> Result<Option<PathBuf>, ExitCode> {
         eprintln!("error: {err}");
         ExitCode::from(EXIT_USAGE)
     })?;
-    let Some((dir, res)) = loaded else {
-        return Ok(None);
-    };
     let is_file = res
         .provenance_of("toolchain.elixir_root")
         .is_some_and(|r| !matches!(r, ConfigRung::Default | ConfigRung::Env(_)));
@@ -1734,7 +1731,7 @@ fn resolve_vm_config(
         .transpose()
         .map_err(|e| format!("--slice-reductions: {e}"))?;
 
-    let unified = daemon_cmd::config::load_unified_for_runtime(
+    let (manifest_dir, unified) = daemon_cmd::config::load_unified_for_runtime(
         config,
         profile,
         dreamvm_host_runtime::config::unified::SubcommandKind::Run,
@@ -1749,7 +1746,7 @@ fn resolve_vm_config(
     let cfg = resolve_from_unified(
         &cli,
         &env,
-        unified.as_ref().map(|(dir, res)| (res, dir.as_path())),
+        Some((&unified, manifest_dir.as_path())),
         false,
         None,
         &VmFlags::default(),

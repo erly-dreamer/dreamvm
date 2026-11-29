@@ -53,7 +53,10 @@ variables without starting the VM. `dreamvm config effective` prints every
 resolved setting alongside its winning provenance source (`cli`, `env:...`,
 `runtime-file`, `local:dream.local.toml`, `target:...`, `profile:...`,
 `base:dream.toml`, or `default`). Pass `--locked` to omit `dream.local.toml`,
-matching `dreamvm build` and CI evaluation. See the
+matching `dreamvm build` and CI evaluation. Both commands choose the file the
+same way as `dreamvm build`: `--manifest FILE` (or its alias `--config FILE`),
+then `DREAMVM_CONFIG`, then the nearest `dreamvm.toml` from the current
+directory up to the repository root. See the
 [unified configuration reference](configuration.md) for every field and
 precedence rule.
 

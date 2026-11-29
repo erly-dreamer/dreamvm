@@ -10456,8 +10456,8 @@ impl VmConfig {
     #[cfg(feature = "config")]
     pub fn from_project_dir(start_dir: &Path) -> Result<Self, ConfigError> {
         use crate::config::unified::{
-            ProjectRuntime, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
-            discover_project_root, load_and_resolve_unified_from_dir,
+            ManifestSearch, ProjectRuntime, SubcommandKind, UnifiedCliOverrides,
+            UnifiedEnvOverrides, discover_project_root, load_and_resolve_unified,
         };
 
         let env = UnifiedEnvOverrides::from_process_env()?;
@@ -10477,8 +10477,13 @@ impl VmConfig {
             });
         }
 
-        let (manifest_dir, resolved) =
-            load_and_resolve_unified_from_dir(start_dir, false, SubcommandKind::Run, &cli, &env)?;
+        let (manifest_dir, resolved) = load_and_resolve_unified(
+            start_dir,
+            ManifestSearch::Upward,
+            SubcommandKind::Run,
+            &cli,
+            &env,
+        )?;
         let eff = &resolved.effective;
         let is_non_default = |key: &str| {
             resolved
@@ -10654,8 +10659,8 @@ fn toolchain_roots_from_cwd()
     #[cfg(feature = "config")]
     {
         use crate::config::unified::{
-            SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides, discover_project_root,
-            load_and_resolve_unified_from_dir,
+            ManifestSearch, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
+            discover_project_root, load_and_resolve_unified,
         };
         let env = UnifiedEnvOverrides::from_process_env()?;
         let locked = std::env::var("DREAMVM_PROJECT_LOCKED")
@@ -10680,8 +10685,13 @@ fn toolchain_roots_from_cwd()
         if env.config_path.is_none() && discover_project_root(&cwd)?.is_none() {
             return Ok((None, None));
         }
-        let (manifest_dir, resolved) =
-            load_and_resolve_unified_from_dir(&cwd, false, SubcommandKind::Run, &cli, &env)?;
+        let (manifest_dir, resolved) = load_and_resolve_unified(
+            &cwd,
+            ManifestSearch::Upward,
+            SubcommandKind::Run,
+            &cli,
+            &env,
+        )?;
         Ok((
             resolved
                 .effective

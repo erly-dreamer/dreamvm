@@ -74,7 +74,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
     // `dreamvm config check` validates the generated `dreamvm.toml`:
     dreamvm_cli()
         .args(["config", "check"])
-        .arg(root)
+        .current_dir(root)
         .assert()
         .success()
         .stdout(predicate::str::contains("ok: dreamvm.toml valid"));
@@ -123,7 +123,7 @@ runtime_features = ["mobile-aot"]
             "aarch64-apple-ios",
             "--json",
         ])
-        .arg(root)
+        .current_dir(root)
         .env("DREAMVM_MAX_MEMORY", "512MiB")
         .output()
         .unwrap();
@@ -158,7 +158,7 @@ runtime_features = ["mobile-aot"]
     // `--locked` omits `dreamvm.local.toml`:
     let locked_out = dreamvm_cli()
         .args(["config", "effective", "--locked", "--json"])
-        .arg(root)
+        .current_dir(root)
         .output()
         .unwrap();
     assert!(locked_out.status.success());
@@ -171,7 +171,7 @@ runtime_features = ["mobile-aot"]
     // Explicit missing `DREAMVM_CONFIG` fails loudly instead of silently falling back:
     dreamvm_cli()
         .args(["config", "check"])
-        .arg(root)
+        .current_dir(root)
         .env("DREAMVM_CONFIG", root.join("missing_operator.toml"))
         .assert()
         .failure()
@@ -703,62 +703,66 @@ fn elixir_launcher_fails_fast_on_invalid_manifest_or_env_elixir_root() {
 }
 
 #[test]
-fn config_check_and_effective_reject_missing_explicit_path_argument() {
+fn config_check_and_effective_select_files_like_build() {
     let dir = tempfile::tempdir().expect("tempdir");
     let proj = dir.path().join("valid_parent");
     std::fs::create_dir_all(proj.join(".git")).unwrap();
-    let manifest = proj.join("dreamvm.toml");
     std::fs::write(
-        &manifest,
+        proj.join("dreamvm.toml"),
         "[project]\nname = \"valid_parent\"\nruntime = \"otp\"\n",
     )
     .unwrap();
+    let settings = dir.path().join("settings.toml");
+    std::fs::write(
+        &settings,
+        "[project]\nname = \"from_settings\"\nruntime = \"otp\"\n",
+    )
+    .unwrap();
 
-    // Missing explicit directory argument inside a valid project must fail with status 2:
+    // `--manifest` and its `--config` alias select a file of any name:
+    for flag in ["--manifest", "--config"] {
+        dreamvm_cli()
+            .current_dir(&proj)
+            .args(["config", "check", flag])
+            .arg(&settings)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("ok: settings.toml valid"))
+            .stdout(predicate::str::contains("project=from_settings"));
+    }
+
+    // A missing explicit file fails with status 2 instead of falling back:
     dreamvm_cli()
         .current_dir(&proj)
-        .args(["config", "check", "missing-directory"])
+        .args(["config", "effective", "--manifest", "missing.toml"])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("missing-directory"));
-
+        .stderr(predicate::str::contains("missing.toml"));
     dreamvm_cli()
         .current_dir(&proj)
-        .args(["config", "effective", "missing-directory"])
+        .env("DREAMVM_CONFIG", "missing.toml")
+        .args(["config", "check"])
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("missing-directory"));
+        .stderr(predicate::str::contains("missing.toml"));
 
-    // Explicit existing file path is accepted directly as a config file:
+    // The flag wins over `DREAMVM_CONFIG`, as for `dreamvm build`:
     dreamvm_cli()
         .current_dir(&proj)
-        .args(["config", "check", manifest.to_str().unwrap()])
+        .env("DREAMVM_CONFIG", "missing.toml")
+        .args(["config", "effective", "--json", "--manifest"])
+        .arg(&settings)
         .assert()
         .success()
-        .stdout(predicate::str::contains("project=valid_parent"));
+        .stdout(predicate::str::contains("\"from_settings\""));
 
-    // Explicit `--config` / `DREAMVM_CONFIG` overrides positional discovery before
-    // directory existence validation (`dreamvm config check absent --config ...`):
+    // A positional path is no longer accepted:
     dreamvm_cli()
         .current_dir(&proj)
-        .args([
-            "config",
-            "check",
-            "absent-dir",
-            "--config",
-            manifest.to_str().unwrap(),
-        ])
+        .args(["config", "check"])
+        .arg(&settings)
         .assert()
-        .success()
-        .stdout(predicate::str::contains("project=valid_parent"));
-
-    dreamvm_cli()
-        .current_dir(&proj)
-        .env("DREAMVM_CONFIG", &manifest)
-        .args(["config", "effective", "absent-dir", "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"valid_parent\""));
+        .code(2);
 }
 
 #[test]
@@ -923,7 +927,7 @@ fn empty_dreamvm_otp_root_fails_fast_with_status_two_before_boot() {
 }
 
 #[test]
-fn explicit_config_with_positional_subdir_loads_sibling_local_override_and_check_prints_filename() {
+fn explicit_manifest_from_subdir_loads_sibling_local_override_and_check_prints_filename() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path();
     let nested = root.join("nested");
@@ -943,13 +947,12 @@ fn explicit_config_with_positional_subdir_loads_sibling_local_override_and_check
     .unwrap();
 
     let eff_out = dreamvm_cli()
-        .current_dir(root)
+        .current_dir(&nested)
         .args([
             "config",
             "effective",
-            "nested",
-            "--config",
-            "dreamvm.toml",
+            "--manifest",
+            "../dreamvm.toml",
             "--json",
         ])
         .output()

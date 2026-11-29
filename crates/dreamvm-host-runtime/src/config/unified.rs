@@ -989,6 +989,14 @@ pub enum UnifiedConfigError {
     /// Underlying TOML syntax or `deny_unknown_fields` schema error.
     #[error("invalid dreamvm.toml: {0}")]
     Toml(#[from] toml::de::Error),
+    /// A configuration file failed to parse or validate.
+    #[error("dreamvm.toml parse error ({}): {source}", path.display())]
+    InvalidFile {
+        /// File that failed.
+        path: PathBuf,
+        /// Parse or validation error.
+        source: Box<UnifiedConfigError>,
+    },
     /// Explicitly configured `--config` / `DREAMVM_CONFIG` file is missing or unreadable.
     #[error("explicit runtime config `{path}` could not be read: {source}")]
     MissingExplicitConfig {
@@ -3881,13 +3889,6 @@ pub fn discover_project_root(start_dir: &Path) -> Result<Option<ProjectRoot>, Un
     }
 }
 
-fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
-}
-
 fn parent_or_fallback(file_path: &Path, fallback: &Path) -> PathBuf {
     file_path
         .parent()
@@ -3908,87 +3909,98 @@ fn load_local_override_if_allowed(
     if !local_path.is_file() {
         return Ok(None);
     }
-    let raw = std::fs::read_to_string(&local_path).map_err(|source| UnifiedConfigError::Io {
-        path: local_path,
-        source,
-    })?;
-    UnifiedDreamToml::parse(&raw).map(Some)
+    read_config_file(&local_path).map(Some)
 }
 
-/// Discover `dreamvm.toml` upward from `start_dir` (up to `.git`) when no explicit
-/// config file is given, or load an explicit `--config` / `DREAMVM_CONFIG` file
-/// directly without walking upward, and return `(manifest_dir, resolved_config)`.
+/// Where [`load_and_resolve_unified`] looks for `dreamvm.toml` when no explicit
+/// `--config` / `DREAMVM_CONFIG` file is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestSearch {
+    /// Check only `<start_dir>/dreamvm.toml`. Daemons and the Erlang and Elixir
+    /// launchers use this, so a manifest in a parent directory never changes them.
+    StartDirOnly,
+    /// Walk upward from `start_dir` with [`discover_project_root`]. Project
+    /// commands use this, so they work from any subdirectory of the project.
+    Upward,
+}
+
+fn read_config_file(path: &Path) -> Result<UnifiedDreamToml, UnifiedConfigError> {
+    let raw = std::fs::read_to_string(path).map_err(|source| UnifiedConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse_config_file(path, &raw)
+}
+
+fn parse_config_file(path: &Path, raw: &str) -> Result<UnifiedDreamToml, UnifiedConfigError> {
+    UnifiedDreamToml::parse(raw).map_err(|source| UnifiedConfigError::InvalidFile {
+        path: path.to_path_buf(),
+        source: Box::new(source),
+    })
+}
+
+/// Load the configuration files for one command and resolve every setting.
+///
+/// An explicit file (`cli.config_path`, else `env.config_path`) is used directly,
+/// must exist, and replaces any `dreamvm.toml` in `start_dir`. An explicit file
+/// named `dreamvm.toml` is a project manifest and may have a `dreamvm.local.toml`
+/// beside it; any other name is an operator runtime file. Without an explicit
+/// file, `search` decides where to look for `dreamvm.toml`; when none is found,
+/// defaults are resolved for `start_dir`.
+///
+/// Returns the directory that relative paths in the configuration resolve
+/// against, and the resolved configuration.
 ///
 /// # Errors
 ///
-/// Returns [`UnifiedConfigError`] if an explicitly configured runtime file is missing,
-/// any applicable TOML file fails validation, or cross-layer policies are incomplete.
-pub fn load_and_resolve_unified_from_dir(
+/// Returns [`UnifiedConfigError`] if an explicit file is missing, a loaded file
+/// fails validation, or cross-layer policies are incomplete.
+pub fn load_and_resolve_unified(
     start_dir: &Path,
-    explicit_path_given: bool,
+    search: ManifestSearch,
     subcommand: SubcommandKind,
     cli: &UnifiedCliOverrides,
     env: &UnifiedEnvOverrides,
 ) -> Result<(PathBuf, ResolvedDreamConfig), UnifiedConfigError> {
-    if explicit_path_given && !start_dir.exists() {
-        return Err(UnifiedConfigError::Io {
-            path: start_dir.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "configuration path does not exist",
+    let explicit = cli.config_path.as_ref().or(env.config_path.as_ref());
+    let (manifest_dir, base_file, runtime_file) = if let Some(path) = explicit {
+        let missing = |source| UnifiedConfigError::MissingExplicitConfig {
+            path: path.clone(),
+            source,
+        };
+        let abs_path = std::path::absolute(path).map_err(missing)?;
+        let raw = std::fs::read_to_string(&abs_path).map_err(missing)?;
+        let parsed = parse_config_file(&abs_path, &raw)?;
+        let dir = parent_or_fallback(&abs_path, start_dir);
+        if abs_path.file_name().is_some_and(|n| n == "dreamvm.toml") {
+            (dir, Some(parsed), None)
+        } else {
+            (dir, None, Some((abs_path, parsed)))
+        }
+    } else {
+        let manifest = match search {
+            ManifestSearch::StartDirOnly => {
+                let path = start_dir.join("dreamvm.toml");
+                path.is_file().then(|| ProjectRoot {
+                    root_dir: start_dir.to_path_buf(),
+                    manifest_path: path,
+                })
+            }
+            ManifestSearch::Upward => discover_project_root(start_dir)?,
+        };
+        match manifest {
+            Some(root) => (
+                root.root_dir,
+                Some(read_config_file(&root.manifest_path)?),
+                None,
             ),
-        });
-    }
-    let explicit_cfg = cli
-        .config_path
-        .clone()
-        .or_else(|| env.config_path.clone())
-        .or_else(|| (explicit_path_given && start_dir.is_file()).then(|| start_dir.to_path_buf()));
-    let parsed_explicit = if let Some(rt_path) = explicit_cfg {
-        let abs_rt_path = std::path::absolute(&rt_path).map_err(|source| {
-            UnifiedConfigError::MissingExplicitConfig {
-                path: rt_path.clone(),
-                source,
-            }
-        })?;
-        let raw = std::fs::read_to_string(&abs_rt_path).map_err(|source| {
-            UnifiedConfigError::MissingExplicitConfig {
-                path: rt_path,
-                source,
-            }
-        })?;
-        Some((abs_rt_path, UnifiedDreamToml::parse(&raw)?))
+            None => (start_dir.to_path_buf(), None, None),
+        }
+    };
+    let local_file = if runtime_file.is_none() {
+        load_local_override_if_allowed(&manifest_dir, subcommand, cli.locked)?
     } else {
         None
-    };
-
-    let (manifest_dir, base_file, local_file, runtime_file) = match parsed_explicit {
-        Some((rt_path, parsed_rt)) => {
-            let rt_dir = parent_or_fallback(&rt_path, start_dir);
-            if rt_path.file_name().is_some_and(|n| n == "dreamvm.toml") {
-                let local = load_local_override_if_allowed(&rt_dir, subcommand, cli.locked)?;
-                (rt_dir, Some(parsed_rt), local, None)
-            } else {
-                (rt_dir, None, None, Some((rt_path, parsed_rt)))
-            }
-        }
-        None => match discover_project_root(start_dir)? {
-            Some(root) => {
-                let raw = std::fs::read_to_string(&root.manifest_path).map_err(|source| {
-                    UnifiedConfigError::Io {
-                        path: root.manifest_path.clone(),
-                        source,
-                    }
-                })?;
-                let base = UnifiedDreamToml::parse(&raw)?;
-                let local = load_local_override_if_allowed(&root.root_dir, subcommand, cli.locked)?;
-                (root.root_dir, Some(base), local, None)
-            }
-            None => {
-                let local = load_local_override_if_allowed(start_dir, subcommand, cli.locked)?;
-                (start_dir.to_path_buf(), None, local, None)
-            }
-        },
     };
 
     let resolved = resolve_unified(&UnifiedResolveInputs {
@@ -4001,59 +4013,6 @@ pub fn load_and_resolve_unified_from_dir(
         host_target: None,
     })?;
     Ok((manifest_dir, resolved))
-}
-
-/// Load `dreamvm.toml`, optional `dreamvm.local.toml`, and optional `--config` / `DREAMVM_CONFIG` from
-/// `project_dir`, failing loudly if an explicit runtime config is missing, then resolve all 8 rungs.
-///
-/// # Errors
-///
-/// Returns [`UnifiedConfigError`] if an explicitly configured runtime file is missing, any loaded
-/// TOML file fails validation, or cross-layer policies are incomplete.
-pub fn load_and_resolve_unified(
-    project_dir: &Path,
-    subcommand: SubcommandKind,
-    cli: &UnifiedCliOverrides,
-    env: &UnifiedEnvOverrides,
-) -> Result<ResolvedDreamConfig, UnifiedConfigError> {
-    let explicit_cfg = cli.config_path.clone().or_else(|| env.config_path.clone());
-    let runtime_file = if let Some(rt_path) = explicit_cfg {
-        let raw = std::fs::read_to_string(&rt_path).map_err(|source| {
-            UnifiedConfigError::MissingExplicitConfig {
-                path: rt_path.clone(),
-                source,
-            }
-        })?;
-        Some((rt_path, UnifiedDreamToml::parse(&raw)?))
-    } else {
-        None
-    };
-
-    let base_path = project_dir.join("dreamvm.toml");
-    let skip_base = runtime_file
-        .as_ref()
-        .is_some_and(|(rt_path, _)| paths_refer_to_same_file(rt_path, &base_path));
-    let base_file = if !skip_base && base_path.exists() {
-        let raw = std::fs::read_to_string(&base_path).map_err(|source| UnifiedConfigError::Io {
-            path: base_path,
-            source,
-        })?;
-        Some(UnifiedDreamToml::parse(&raw)?)
-    } else {
-        None
-    };
-
-    let local_file = load_local_override_if_allowed(project_dir, subcommand, cli.locked)?;
-
-    resolve_unified(&UnifiedResolveInputs {
-        subcommand,
-        cli: cli.clone(),
-        env: env.clone(),
-        runtime_file,
-        local_file,
-        base_file,
-        host_target: None,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4539,8 +4498,9 @@ mod tests {
         .unwrap();
 
         // `dev` loads `dreamvm.local.toml`:
-        let dev = load_and_resolve_unified(
+        let (_, dev) = load_and_resolve_unified(
             tmp.path(),
+            ManifestSearch::StartDirOnly,
             SubcommandKind::Dev,
             &UnifiedCliOverrides::default(),
             &UnifiedEnvOverrides::default(),
@@ -4557,8 +4517,9 @@ mod tests {
         );
 
         // `build` ignores `dreamvm.local.toml`:
-        let build = load_and_resolve_unified(
+        let (_, build) = load_and_resolve_unified(
             tmp.path(),
+            ManifestSearch::StartDirOnly,
             SubcommandKind::Build,
             &UnifiedCliOverrides::default(),
             &UnifiedEnvOverrides::default(),
@@ -4581,6 +4542,7 @@ mod tests {
         };
         let err = load_and_resolve_unified(
             tmp.path(),
+            ManifestSearch::StartDirOnly,
             SubcommandKind::Daemon,
             &UnifiedCliOverrides::default(),
             &missing_env,
@@ -4590,6 +4552,69 @@ mod tests {
             err,
             UnifiedConfigError::MissingExplicitConfig { .. }
         ));
+    }
+
+    #[test]
+    fn explicit_config_replaces_the_directory_manifest_in_both_search_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::write(proj.join("dreamvm.toml"), "broken = [unclosed\n").unwrap();
+        let external = tmp.path().join("external.toml");
+        std::fs::write(&external, "[vm]\nschedulers = 3\n").unwrap();
+        let cli = UnifiedCliOverrides {
+            config_path: Some(external.clone()),
+            ..Default::default()
+        };
+
+        for search in [ManifestSearch::StartDirOnly, ManifestSearch::Upward] {
+            let (manifest_dir, resolved) = load_and_resolve_unified(
+                &proj,
+                search,
+                SubcommandKind::Daemon,
+                &cli,
+                &UnifiedEnvOverrides::default(),
+            )
+            .expect("an explicit config file replaces the malformed directory manifest");
+            assert_eq!(manifest_dir, tmp.path());
+            assert_eq!(resolved.effective.schedulers, Some(3));
+        }
+
+        // Without the explicit file, both modes report the malformed manifest by path.
+        for search in [ManifestSearch::StartDirOnly, ManifestSearch::Upward] {
+            let err = load_and_resolve_unified(
+                &proj,
+                search,
+                SubcommandKind::Daemon,
+                &UnifiedCliOverrides::default(),
+                &UnifiedEnvOverrides::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&proj.join("dreamvm.toml").display().to_string()),
+                "{err}"
+            );
+        }
+
+        // Only `Upward` finds the manifest from a subdirectory.
+        std::fs::write(proj.join("dreamvm.toml"), "[vm]\nschedulers = 5\n").unwrap();
+        let sub = proj.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let resolve_from_sub = |search| {
+            load_and_resolve_unified(
+                &sub,
+                search,
+                SubcommandKind::Daemon,
+                &UnifiedCliOverrides::default(),
+                &UnifiedEnvOverrides::default(),
+            )
+            .unwrap()
+        };
+        let (dir, upward) = resolve_from_sub(ManifestSearch::Upward);
+        assert_eq!((dir, upward.effective.schedulers), (proj.clone(), Some(5)));
+        let (dir, local) = resolve_from_sub(ManifestSearch::StartDirOnly);
+        assert_eq!((dir, local.effective.schedulers), (sub.clone(), None));
     }
 
     #[test]
@@ -4628,9 +4653,14 @@ mod tests {
                 crashdump_path: Some((PathBuf::from("cwd_crash.dump"), "ERL_CRASH_DUMP")),
                 ..Default::default()
             };
-            let (manifest_dir, resolved) =
-                load_and_resolve_unified_from_dir(&sub, false, SubcommandKind::Run, &cli, &env)
-                    .unwrap();
+            let (manifest_dir, resolved) = load_and_resolve_unified(
+                &sub,
+                ManifestSearch::Upward,
+                SubcommandKind::Run,
+                &cli,
+                &env,
+            )
+            .unwrap();
             assert_eq!(manifest_dir, ext_dir);
             assert_eq!(resolved.effective.project_name, None);
             assert_eq!(resolved.effective.log_file, None);
