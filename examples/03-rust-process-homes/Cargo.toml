@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "rust-process-homes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+# `actors` links processes and supervision; `fiber` adds the Fiber home.
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["actors", "fiber"] }
+# The async fetcher awaits a timer to stand in for a network request.
+tokio = { version = "1", features = ["time"] }
