@@ -1362,11 +1362,7 @@ impl GrainHost {
             return Ok(Arc::clone(&actors[rr]));
         }
 
-        let mut residents = self
-            .beam
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut residents = self.lock_unless_purging(&self.beam.residents, key);
         if self.is_stopped() {
             return Err(GrainError::GrainNotFound);
         }
