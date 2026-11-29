@@ -96,12 +96,17 @@ struct StackEntry {
     insert_id: NodeId,
 }
 
+#[derive(Clone, Copy)]
 enum DocStage {
     BeforeHtml,
     BeforeHead,
     InHead,
     AfterHead,
     InBody,
+    /// After `</body>`: comments attach to `<html>`.
+    AfterBody,
+    /// After `</html>`: comments attach to the document.
+    AfterAfterBody,
 }
 
 pub(crate) fn parse_document(
@@ -225,6 +230,8 @@ impl TreeBuilder<'_> {
 
     fn ensure_body(&mut self) -> Result<NodeId, String> {
         if let Some(id) = self.body_el {
+            // Content after `</body>` or `</html>` reopens the body.
+            self.stage = DocStage::InBody;
             return Ok(id);
         }
         let _ = self.ensure_head()?;
@@ -300,10 +307,12 @@ impl TreeBuilder<'_> {
 
     fn on_comment(&mut self, comment: String) -> Result<(), String> {
         self.tracker.add_memory(48 + comment.len())?;
-        let target = if !self.is_fragment && self.open.is_empty() {
-            self.root_container
-        } else {
-            self.current_insert_target()
+        let target = match (self.stage, self.html_el) {
+            _ if self.is_fragment => self.current_insert_target(),
+            (DocStage::AfterAfterBody, _) => self.root_container,
+            (DocStage::AfterBody, Some(html_id)) => html_id,
+            _ if self.open.is_empty() => self.root_container,
+            _ => self.current_insert_target(),
         };
         let id = self.doc.alloc_node(NodeKind::Comment(comment));
         self.doc.append_child(target, id);
@@ -322,6 +331,8 @@ impl TreeBuilder<'_> {
                     | DocStage::BeforeHead
                     | DocStage::InHead
                     | DocStage::AfterHead
+                    | DocStage::AfterBody
+                    | DocStage::AfterAfterBody
             ) && text
                 .bytes()
                 .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'))
@@ -341,6 +352,20 @@ impl TreeBuilder<'_> {
                 let _ = self.ensure_body()?;
             }
         }
+        let target = self.current_insert_target();
+        self.doc.append_text(target, text);
+        Ok(())
+    }
+
+    /// Appends raw text or RCDATA content to the element that opened it.
+    ///
+    /// The element is already in place, so no document-stage transition runs:
+    /// `<head><title>Page</title>` keeps `Page` inside the title.
+    fn on_raw_text(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.tracker.add_memory(text.len())?;
         let target = self.current_insert_target();
         self.doc.append_text(target, text);
         Ok(())
@@ -638,6 +663,13 @@ impl TreeBuilder<'_> {
             return Ok(());
         }
         if matches!(lower.as_str(), "html" | "body") {
+            if !self.is_fragment && self.body_el.is_some() {
+                self.stage = match (lower.as_str(), self.stage) {
+                    ("body", DocStage::InBody) => DocStage::AfterBody,
+                    ("html", DocStage::InBody | DocStage::AfterBody) => DocStage::AfterAfterBody,
+                    (_, stage) => stage,
+                };
+            }
             return Ok(());
         }
         if matches!(lower.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
@@ -952,7 +984,7 @@ fn tokenize_into(input: &str, builder: &mut TreeBuilder<'_>) -> Result<(), Strin
                 RawTextSwitch::RawText(end_tag) => {
                     let (content_end, after_close) = find_raw_end_tag(input, i, &end_tag);
                     let raw = normalize_newlines(&input[i..content_end]);
-                    builder.on_text(&raw)?;
+                    builder.on_raw_text(&raw)?;
                     if after_close > content_end {
                         builder.on_end_tag(&end_tag)?;
                     }
@@ -972,7 +1004,7 @@ fn tokenize_into(input: &str, builder: &mut TreeBuilder<'_>) -> Result<(), Strin
                         }
                     }
                     let decoded = decode_entities_and_newlines(slice, false);
-                    builder.on_text(&decoded)?;
+                    builder.on_raw_text(&decoded)?;
                     if after_close > content_end {
                         builder.on_end_tag(&end_tag)?;
                     }
@@ -1089,9 +1121,11 @@ fn find_raw_end_tag(input: &str, start: usize, tag_lower: &str) -> (usize, usize
             && is_tag_delimiter(bytes[lt + 2 + tlen])
         {
             let after_name = lt + 2 + tlen;
-            if let Some(gt_rel) = memchr::memchr(b'>', &bytes[after_name..]) {
-                return (lt, after_name + gt_rel + 1);
-            }
+            // Without a later `>`, no later candidate can close either.
+            let Some(gt_rel) = memchr::memchr(b'>', &bytes[after_name..]) else {
+                break;
+            };
+            return (lt, after_name + gt_rel + 1);
         }
         pos = lt + 1;
     }

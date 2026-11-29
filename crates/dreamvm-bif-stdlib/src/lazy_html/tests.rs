@@ -250,3 +250,212 @@ fn utf8_multibyte_after_bang_and_raw_close_never_panics_and_deep_selectors_rejec
     assert!(super::selector::SelectorList::parse(&long_chain).is_err());
     assert!(super::selector::SelectorList::parse("li:nth-child(2n+1é of .x)").is_err());
 }
+
+/// Runs `work` on a helper thread and reports whether it finished within `limit`.
+///
+/// The exponential and quadratic inputs below take minutes or longer without the
+/// fix and milliseconds with it, so the bound separates the two without timing
+/// precision.
+fn finishes_within(limit: std::time::Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        work();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(limit).is_ok()
+}
+
+#[test]
+fn descendant_chain_over_deep_nesting_matches_in_polynomial_time() {
+    let html = format!("{}{}", "<div>".repeat(50), "</div>".repeat(50));
+    let selector = format!(".missing{}", " div".repeat(20));
+    let finished = finishes_within(std::time::Duration::from_secs(10), move || {
+        let (doc, roots) = parse_fragment(&html, ParseLimits::default()).unwrap();
+        assert!(query_tags_and_texts(&doc, &roots, &selector).is_empty());
+    });
+    assert!(finished, "descendant matching revisited (node, step) pairs");
+
+    let (doc, roots) = parse_fragment(
+        "<div class=\"a\"><div><div class=\"b\"><span>hit</span></div></div></div>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, ".a div .b span").len(),
+        1
+    );
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, ".b div .a span").len(),
+        0
+    );
+}
+
+#[test]
+fn nth_child_formula_is_total_at_i64_extremes() {
+    let (doc, roots) =
+        parse_fragment("<ul><li>1</li><li>2</li></ul>", ParseLimits::default()).unwrap();
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(n-9223372036854775807)").len(),
+        2
+    );
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(-n+9223372036854775807)").len(),
+        2
+    );
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(-9223372036854775808n+1)").len(),
+        1
+    );
+    assert_eq!(
+        query_tags_and_texts(
+            &doc,
+            &roots,
+            "li:nth-last-child(9223372036854775807n-9223372036854775807)"
+        )
+        .len(),
+        0
+    );
+}
+
+#[test]
+fn unterminated_raw_text_end_tag_candidates_scan_linearly() {
+    let input = format!("<script>{}", "</script ".repeat(1_000_000));
+    let expected_len = input.len() - "<script>".len();
+    let finished = finishes_within(std::time::Duration::from_secs(10), move || {
+        let (doc, roots) = parse_fragment(&input, ParseLimits::default()).unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(doc.collect_text(&roots, None).len(), expected_len);
+    });
+    assert!(
+        finished,
+        "each unclosed end-tag candidate rescanned the buffer"
+    );
+}
+
+// Document cases from upstream LazyHTML 0.1.14 `test/lazy_html_test.exs`.
+#[test]
+fn upstream_document_cases_keep_head_raw_text_in_place() {
+    let serialize_roots = |html: &str| {
+        let (doc, roots) = parse_document(html, ParseLimits::default()).unwrap();
+        roots
+            .iter()
+            .map(|&root| doc.serialize_html(&[root], false))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        serialize_roots(""),
+        ["<html><head></head><body></body></html>"]
+    );
+    assert_eq!(
+        serialize_roots("Hello world"),
+        ["<html><head></head><body>Hello world</body></html>"]
+    );
+    assert_eq!(
+        serialize_roots("<body>Hello world</body>"),
+        ["<html><head></head><body>Hello world</body></html>"]
+    );
+    assert_eq!(
+        serialize_roots(
+            "<!-- Hello -->\n<html><head>\n  <title>Page</title>\n</head>\n<body>\n  \
+             <div id=\"root\">\n    Hello world\n  </div>\n</body></html><!-- world -->"
+        ),
+        [
+            "<!-- Hello -->",
+            "<html><head>\n  <title>Page</title>\n</head>\n<body>\n  \
+             <div id=\"root\">\n    Hello world\n  </div>\n</body></html>",
+            "<!-- world -->",
+        ]
+    );
+
+    let round_trip = "<!-- Top comment --><html><head>\n  <meta charset=\"UTF-8\"/>\n  \
+        <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"/>\n  \
+        <title>Page</title>\n</head>\n<body>\n  <div id=\"root\" class=\"layout\">\n    \
+        Hello world\n    <!-- Inner comment -->\n    <p>\n      \
+        <span data-id=\"1\">Hello</span>\n      <span data-id=\"2\">world</span>\n    </p>\n    \
+        <img src=\"/assets/image.jpeg\" alt=\"image\"/>\n    <form>\n      \
+        <input class=\"input\" value=\"\" name=\"name\"/>\n    </form>\n    <script>\n      \
+        console.log(1 && 2);\n    </script>\n    <style>\n      .parent > .child {\n        \
+        &:hover {\n          display: none;\n        }\n      }\n    </style>\n    \
+        &amp; &lt; &gt; &quot; &#39; € 🔥 🐈\n    \
+        <div class=\"&amp; &lt; &gt; &quot; &#39; € 🔥 🐈\"></div>\n  </div>\n</body></html>";
+    let (doc, roots) = parse_document(round_trip, ParseLimits::default()).unwrap();
+    assert_eq!(doc.serialize_html(&roots, false), round_trip);
+
+    let (doc, roots) = parse_document(
+        "<html>\n  <head><title>Example</title></head>\n  \
+         <body><main><p id=\"first\"></p><p id=\"second\"></p></main></body>\n</html>\n",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, "title"),
+        [("title".to_owned(), "Example".to_owned())]
+    );
+    let mut paragraphs = Vec::new();
+    let mut stack = roots.clone();
+    while let Some(id) = stack.pop() {
+        if matches!(&doc.node(id).kind, NodeKind::Element { tag, .. } if tag == "p") {
+            paragraphs.push(id);
+        }
+        stack.extend(doc.node(id).children.iter().rev());
+    }
+    assert_eq!(
+        doc.build_css_paths(&paragraphs),
+        [
+            "html:nth-child(1) > body:nth-child(2) > main:nth-child(1) > p:nth-child(1)",
+            "html:nth-child(1) > body:nth-child(2) > main:nth-child(1) > p:nth-child(2)",
+        ]
+    );
+
+    let html = "<div><span>Hello</span></div>";
+    let limited = |max_depth| {
+        parse_document(
+            html,
+            ParseLimits {
+                max_depth: Some(max_depth),
+                ..ParseLimits::default()
+            },
+        )
+    };
+    let (doc, roots) = limited(4).unwrap();
+    assert_eq!(
+        doc.serialize_html(&roots, false),
+        format!("<html><head></head><body>{html}</body></html>")
+    );
+    assert!(limited(3).unwrap_err().contains(":max_depth (3)"));
+}
+
+#[test]
+fn registered_nif_surface_matches_lazy_html_0_1_14_exports() {
+    let mut registered: Vec<(&str, u32)> =
+        inventory::iter::<dreamvm_core_bif::registry::CoreBifRegistration>
+            .into_iter()
+            .filter(|reg| reg.module == "Elixir.LazyHTML.NIF")
+            .map(|reg| (reg.function, reg.arity))
+            .collect();
+    registered.sort_unstable();
+    // `lib/lazy_html/nif.ex` in LazyHTML 0.1.14, excluding `__on_load__/0`.
+    let mut exports = vec![
+        ("from_document", 5),
+        ("from_fragment", 5),
+        ("to_html", 2),
+        ("to_tree", 3),
+        ("from_tree", 1),
+        ("query", 2),
+        ("filter", 2),
+        ("query_by_id", 2),
+        ("child_nodes", 1),
+        ("parent_node", 1),
+        ("nth_child", 1),
+        ("css_path", 1),
+        ("text", 2),
+        ("attribute", 2),
+        ("attributes", 1),
+        ("tag", 1),
+        ("nodes", 1),
+        ("num_nodes", 1),
+    ];
+    exports.sort_unstable();
+    assert_eq!(registered, exports);
+}

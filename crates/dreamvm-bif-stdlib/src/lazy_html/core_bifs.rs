@@ -201,39 +201,12 @@ fn parse_limits_from_args(
     env: &CoreBifEnv<'_, '_, '_>,
     args: &[BifVal<'_>],
 ) -> Option<ParseLimits> {
-    if args.len() == 1 {
-        return Some(ParseLimits::default());
-    }
     Some(ParseLimits {
         max_depth: decode_opt_usize(env, args[1].raw())?,
         max_memory: decode_opt_usize(env, args[2].raw())?,
         max_attributes: decode_opt_usize(env, args[3].raw())?,
         timeout_ms: decode_opt_u64(env, args[4].raw())?,
     })
-}
-
-fn cbif_from_document_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [html] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let Some(bytes) = decode_binary_bytes(env, html.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let input = decode_utf8_lossy_or_exact(&bytes);
-    match parse_document(&input, ParseLimits::default()) {
-        Ok((doc, roots)) => alloc_lazy_html_struct(
-            env,
-            LazyHtmlResource {
-                doc: Arc::new(doc),
-                roots,
-                from_selector: false,
-            },
-        ),
-        Err(msg) => raise_elixir_exception(env, "Elixir.RuntimeError", &msg),
-    }
 }
 
 fn cbif_from_document_5<'call>(
@@ -251,30 +224,6 @@ fn cbif_from_document_5<'call>(
     };
     let input = decode_utf8_lossy_or_exact(&bytes);
     match parse_document(&input, limits) {
-        Ok((doc, roots)) => alloc_lazy_html_struct(
-            env,
-            LazyHtmlResource {
-                doc: Arc::new(doc),
-                roots,
-                from_selector: false,
-            },
-        ),
-        Err(msg) => raise_elixir_exception(env, "Elixir.RuntimeError", &msg),
-    }
-}
-
-fn cbif_from_fragment_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [html] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let Some(bytes) = decode_binary_bytes(env, html.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let input = decode_utf8_lossy_or_exact(&bytes);
-    match parse_fragment(&input, ParseLimits::default()) {
         Ok((doc, roots)) => alloc_lazy_html_struct(
             env,
             LazyHtmlResource {
@@ -1041,9 +990,7 @@ macro_rules! submit_lazy_html {
     };
 }
 
-submit_lazy_html!("from_document", 1, 20, cbif_from_document_1);
 submit_lazy_html!("from_document", 5, 20, cbif_from_document_5);
-submit_lazy_html!("from_fragment", 1, 20, cbif_from_fragment_1);
 submit_lazy_html!("from_fragment", 5, 20, cbif_from_fragment_5);
 submit_lazy_html!("to_html", 2, 10, cbif_to_html_2);
 submit_lazy_html!("to_tree", 3, 10, cbif_to_tree_3);
@@ -1067,9 +1014,7 @@ submit_lazy_html!("num_nodes", 1, 1, cbif_num_nodes_1);
 #[must_use]
 pub fn core_bif_link_anchor() -> usize {
     let fns = [
-        cbif_from_document_1 as *const (),
         cbif_from_document_5 as *const (),
-        cbif_from_fragment_1 as *const (),
         cbif_from_fragment_5 as *const (),
         cbif_to_html_2 as *const (),
         cbif_to_tree_3 as *const (),

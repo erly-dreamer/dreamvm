@@ -1,5 +1,7 @@
 //! Safe-Rust CSS selector parser and matcher for `LazyHTML`.
 
+use std::collections::HashSet;
+
 use super::{LazyHtmlDoc, Namespace, NodeId, NodeKind};
 
 #[derive(Clone, Debug)]
@@ -53,15 +55,19 @@ struct NthFormula {
 }
 
 impl NthFormula {
+    /// Whether some `n >= 0` gives `step * n + offset == index_1based`.
+    ///
+    /// Widened to `i128` so every parsed `i64` pair is total.
     fn matches(self, index_1based: i64) -> bool {
-        if self.step == 0 {
-            return index_1based == self.offset;
+        let (step, offset) = (i128::from(self.step), i128::from(self.offset));
+        let diff = i128::from(index_1based) - offset;
+        if step == 0 {
+            return diff == 0;
         }
-        let diff = index_1based - self.offset;
-        if (diff > 0 && self.step < 0) || (diff < 0 && self.step > 0) {
+        if (diff > 0 && step < 0) || (diff < 0 && step > 0) {
             return false;
         }
-        diff % self.step == 0
+        diff % step == 0
     }
 }
 
@@ -134,15 +140,23 @@ fn matches_complex(
     if !matches_compound(doc, id, last_compound) {
         return false;
     }
-    matches_chain_prefix(doc, id, sel, sel.chain.len() - 1, anchor)
+    let mut failed = HashSet::new();
+    matches_chain_prefix(doc, id, sel, sel.chain.len() - 1, anchor, &mut failed)
 }
 
+/// Whether `chain[..idx]` matches leftward from `current_id`, which already
+/// matched `chain[idx]`.
+///
+/// The answer depends only on `(current_id, idx)` for one selector and anchor,
+/// so `failed` records refuted pairs and descendant or sibling scans never
+/// revisit them. That keeps matching polynomial in nodes times compounds.
 fn matches_chain_prefix(
     doc: &LazyHtmlDoc,
     current_id: NodeId,
     sel: &ComplexSelector,
     idx: usize,
     anchor: Option<NodeId>,
+    failed: &mut HashSet<(NodeId, usize)>,
 ) -> bool {
     if idx == 0 {
         let Some(anchor_id) = anchor else {
@@ -151,18 +165,21 @@ fn matches_chain_prefix(
         let comb = sel.leading.unwrap_or(Combinator::Descendant);
         return matches_anchor_relation(doc, current_id, comb, anchor_id);
     }
+    if failed.contains(&(current_id, idx)) {
+        return false;
+    }
 
     let comb = sel.chain[idx].0.expect("combinator between compounds");
     let prev_compound = &sel.chain[idx - 1].1;
 
-    match comb {
+    let matched = match comb {
         Combinator::Child => {
             let Some(parent_id) = doc.node(current_id).parent else {
                 return false;
             };
             doc.is_visible_element(parent_id)
                 && matches_compound(doc, parent_id, prev_compound)
-                && matches_chain_prefix(doc, parent_id, sel, idx - 1, anchor)
+                && matches_chain_prefix(doc, parent_id, sel, idx - 1, anchor, failed)
         }
         Combinator::Descendant => {
             let mut p = doc.node(current_id).parent;
@@ -171,7 +188,7 @@ fn matches_chain_prefix(
                     break;
                 }
                 if matches_compound(doc, anc_id, prev_compound)
-                    && matches_chain_prefix(doc, anc_id, sel, idx - 1, anchor)
+                    && matches_chain_prefix(doc, anc_id, sel, idx - 1, anchor, failed)
                 {
                     return true;
                 }
@@ -184,13 +201,13 @@ fn matches_chain_prefix(
                 return false;
             };
             matches_compound(doc, prev_el, prev_compound)
-                && matches_chain_prefix(doc, prev_el, sel, idx - 1, anchor)
+                && matches_chain_prefix(doc, prev_el, sel, idx - 1, anchor, failed)
         }
         Combinator::SubsequentSibling => {
             let mut cur = prev_element_sibling(doc, current_id);
             while let Some(sib_id) = cur {
                 if matches_compound(doc, sib_id, prev_compound)
-                    && matches_chain_prefix(doc, sib_id, sel, idx - 1, anchor)
+                    && matches_chain_prefix(doc, sib_id, sel, idx - 1, anchor, failed)
                 {
                     return true;
                 }
@@ -198,7 +215,11 @@ fn matches_chain_prefix(
             }
             false
         }
+    };
+    if !matched {
+        failed.insert((current_id, idx));
     }
+    matched
 }
 
 fn matches_anchor_relation(
@@ -295,16 +316,7 @@ fn matches_simple(doc: &LazyHtmlDoc, id: NodeId, simple: &SimpleSelector) -> boo
             from_end,
             of_type,
             filter,
-        } => matches_nth_child(
-            doc,
-            id,
-            tag,
-            *ns,
-            *formula,
-            *from_end,
-            *of_type,
-            filter.as_ref(),
-        ),
+        } => matches_nth_child(doc, id, *formula, *from_end, *of_type, filter.as_ref()),
         SimpleSelector::OnlyChild { of_type } => matches_only_child(doc, id, tag, *ns, *of_type),
         SimpleSelector::Empty => !doc
             .node(id)
@@ -458,13 +470,14 @@ fn matches_has(doc: &LazyHtmlDoc, anchor: NodeId, rel_list: &SelectorList) -> bo
 fn matches_nth_child(
     doc: &LazyHtmlDoc,
     id: NodeId,
-    tag: &str,
-    ns: Namespace,
     formula: NthFormula,
     from_end: bool,
     of_type: bool,
     filter: Option<&SelectorList>,
 ) -> bool {
+    let NodeKind::Element { tag, ns, .. } = &doc.node(id).kind else {
+        return false;
+    };
     if let Some(f) = filter
         && !f.matches(doc, id)
     {
@@ -487,7 +500,7 @@ fn matches_nth_child(
             else {
                 return false;
             };
-            if of_type && (sib_ns != &ns || sib_tag != tag) {
+            if of_type && (sib_ns != ns || sib_tag != tag) {
                 return false;
             }
             if let Some(f) = filter
