@@ -123,8 +123,9 @@ pub enum DevTopology {
     RustOuter {
         /// Cargo project or workspace root directory.
         root: PathBuf,
-        /// Cargo binary package name.
-        package_name: String,
+        /// Cargo package that owns the binary (`None` for a virtual workspace,
+        /// where the binary name alone selects it).
+        package_name: Option<String>,
         /// Selected binary target name.
         bin_name: String,
     },
@@ -168,13 +169,11 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
             tool: BeamBuildTool::Rebar3,
         });
     }
-    if cargo_toml.is_file()
-        && let Some((pkg, bin)) = detect_cargo_bin_target(&root, &cargo_toml)
-    {
+    if let Some(binary) = crate::project::cargo_binary_in(&cargo_toml, None) {
         return Ok(DevTopology::RustOuter {
             root,
-            package_name: pkg,
-            bin_name: bin,
+            package_name: binary.package,
+            bin_name: binary.bin,
         });
     }
     if dream_manifest.is_file() {
@@ -197,28 +196,6 @@ fn has_phoenix_web_dir(lib_dir: &Path) -> bool {
     entries
         .flatten()
         .any(|e| e.path().is_dir() && e.file_name().to_str().is_some_and(|n| n.ends_with("_web")))
-}
-
-fn detect_cargo_bin_target(root: &Path, cargo_toml: &Path) -> Option<(String, String)> {
-    let src = std::fs::read_to_string(cargo_toml).ok()?;
-    let doc: toml::Value = toml::from_str(&src).ok()?;
-    let pkg_name = doc
-        .get("package")
-        .and_then(|p| p.get("name"))
-        .and_then(toml::Value::as_str)?
-        .to_owned();
-    if let Some(bins) = doc.get("bin").and_then(toml::Value::as_array)
-        && let Some(first_bin) = bins
-            .first()
-            .and_then(|b| b.get("name"))
-            .and_then(toml::Value::as_str)
-    {
-        return Some((pkg_name, first_bin.to_owned()));
-    }
-    if root.join("src/main.rs").is_file() {
-        return Some((pkg_name.clone(), pkg_name));
-    }
-    None
 }
 
 // ============================================================================
@@ -2808,7 +2785,7 @@ pub fn run(mut args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
             root,
             package_name,
             bin_name,
-        } => run_rust_outer(&root, &package_name, &bin_name, &args, overlay),
+        } => run_rust_outer(&root, package_name.as_deref(), &bin_name, &args, overlay),
     }
 }
 
@@ -2833,7 +2810,7 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
             args.project_env = project.child_env("dev", None);
             Ok(DevTopology::RustOuter {
                 root: project.dir.clone(),
-                package_name: binary.package.unwrap_or_else(|| binary.bin.clone()),
+                package_name: binary.package,
                 bin_name: binary.bin,
             })
         }
@@ -3431,7 +3408,7 @@ fn outer_crate_root<'a>(root: &'a Path, args: &'a DevArgs) -> &'a Path {
 
 fn run_rust_outer(
     root: &Path,
-    package_name: &str,
+    package_name: Option<&str>,
     bin_name: &str,
     args: &DevArgs,
     overlay: Option<DevOverlayServer>,
@@ -3443,11 +3420,15 @@ fn run_rust_outer(
         eprintln!("dreamvm dev: {err}");
         return ExitCode::FAILURE;
     }
-    eprintln!(
-        "[dreamvm dev] building outer Rust binary `{bin_name}` (package `{package_name}`)..."
-    );
+    eprintln!("[dreamvm dev] building outer Rust binary `{bin_name}`...");
     let crate_root = outer_crate_root(root, args);
-    let bin_path = match cargo_build_outer_bin(crate_root, package_name, bin_name, &target_dir) {
+    let bin_path = match cargo_build_outer_bin(
+        crate_root,
+        package_name,
+        bin_name,
+        &target_dir,
+        &args.project_env,
+    ) {
         Ok(p) => p,
         Err(diags) => {
             if let Some(ov) = &overlay {
@@ -4319,7 +4300,7 @@ fn attempt_outer_generation_swap(
 #[cfg(unix)]
 fn run_rust_outer_unix_supervisor(
     root: &Path,
-    package_name: &str,
+    package_name: Option<&str>,
     bin_name: &str,
     target_dir: &Path,
     initial_bin: PathBuf,
@@ -4423,6 +4404,7 @@ fn run_rust_outer_unix_supervisor(
             package_name,
             bin_name,
             target_dir,
+            &args.project_env,
         ) {
             Ok(p) => {
                 if let Some(ov) = &overlay {
@@ -4509,16 +4491,21 @@ fn spawn_outer_generation(
     cmd.spawn()
 }
 
+/// `cargo build` the outer binary with the project context exported, as
+/// `run` and `build` build it.
 fn cargo_build_outer_bin(
     root: &Path,
-    package_name: &str,
+    package_name: Option<&str>,
     bin_name: &str,
     target_dir: &Path,
+    envs: &[(String, std::ffi::OsString)],
 ) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
-    let output = Command::new("cargo")
-        .arg("build")
-        .arg("--package")
-        .arg(package_name)
+    let mut cargo = Command::new("cargo");
+    cargo.arg("build").envs(envs.iter().map(|(k, v)| (k, v)));
+    if let Some(package) = package_name {
+        cargo.args(["--package", package]);
+    }
+    let output = cargo
         .arg("--bin")
         .arg(bin_name)
         .arg("--message-format=json")

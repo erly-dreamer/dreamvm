@@ -259,3 +259,50 @@ fn dev_once_builds_the_rust_binary_from_a_nested_cargo_manifest() {
         "{stderr}"
     );
 }
+
+#[test]
+fn dev_once_builds_a_virtual_workspace_binary_with_the_project_context() {
+    let tmp = support::tempdir("stage5-dev-virtual-workspace");
+    fs::create_dir_all(tmp.join(".git")).unwrap();
+    fs::create_dir_all(tmp.join("app/src/bin")).unwrap();
+    fs::write(
+        tmp.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    // The build script proves Cargo saw the project context dev exports.
+    fs::write(
+        tmp.join("app/build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=DREAMVM_CONFIG\");\n    \
+         assert!(std::env::var_os(\"DREAMVM_CONFIG\").is_some(), \"DREAMVM_CONFIG not exported\");\n}\n",
+    )
+    .unwrap();
+    fs::write(tmp.join("app/src/lib.rs"), "\n").unwrap();
+    fs::write(tmp.join("app/src/bin/server.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        tmp.join("dreamvm.toml"),
+        "[project]\nname = \"app\"\nruntime = \"none\"\n\n[rust]\nbin = \"server\"\n",
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(support::dream_bin());
+    cmd.args(["dev", "--once", "--no-overlay"])
+        .arg(&tmp)
+        .env_remove("DREAMVM_CONFIG")
+        .env("CARGO_TARGET_DIR", tmp.join("target"));
+    let out = output_bounded(&mut cmd, Duration::from_secs(120));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dreamvm dev --once failed:\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("verified RustOuter binary `server`"),
+        "{stderr}"
+    );
+}

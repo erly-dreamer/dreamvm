@@ -84,7 +84,7 @@ fn detect_project_topology_distinguishes_mix_phoenix_gleam_rebar_and_rust_outer(
         detect_project_topology(&rust_dir).expect("detect rust outer"),
         DevTopology::RustOuter {
             root: rust_dir.canonicalize().unwrap(),
-            package_name: "axum_host".to_owned(),
+            package_name: Some("axum_host".to_owned()),
             bin_name: "axum_host".to_owned(),
         }
     );
