@@ -373,14 +373,12 @@ impl DevReloadRegistry {
 
             let mut updated_bifs = Vec::with_capacity(staged.bifs.len());
             let mut touched_modules = Vec::new();
-            // A leaf links its own copy of the runtime crates this host is
-            // built from; their BIFs must keep the host's slots.
-            for (pkg_name, reg) in staged
-                .bifs
-                .iter()
-                .filter(|(_, reg)| !host_bif_packages().contains(reg.native_impl))
-            {
-                let _ = CoreBifRegistry::upsert_dev_bif(reg, pkg_name, next_gen);
+            // A leaf links its own copy of the runtime crates; their BIFs
+            // keep the host's compiled-in slots and are not reported.
+            for (pkg_name, reg) in &staged.bifs {
+                if CoreBifRegistry::upsert_dev_bif(reg, pkg_name, next_gen).is_none() {
+                    continue;
+                }
                 updated_bifs.push((reg.module.to_owned(), reg.function.to_owned(), reg.arity));
                 if !touched_modules.iter().any(|m| m == reg.module) {
                     touched_modules.push(reg.module.to_owned());
@@ -654,23 +652,6 @@ std::thread_local! {
     static ACTIVE_COLLECTOR: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
     static COLLECTOR_STAGE: core::cell::RefCell<StagedCollector> =
         core::cell::RefCell::new(StagedCollector::default());
-}
-
-/// Cargo packages whose `#[bif]` registrations are linked into this host.
-#[cfg(all(
-    unix,
-    feature = "dev-reload",
-    any(debug_assertions, feature = "force-dev-reload")
-))]
-fn host_bif_packages() -> &'static std::collections::HashSet<&'static str> {
-    static PACKAGES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
-        std::sync::LazyLock::new(|| {
-            dreamvm_resources::inventory::iter::<CoreBifRegistration>
-                .into_iter()
-                .map(|reg| reg.native_impl)
-                .collect()
-        });
-    &PACKAGES
 }
 
 #[cfg(all(
