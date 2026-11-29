@@ -19,8 +19,8 @@ use dreamvm_host_runtime::config::unified::{
     UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
 };
 use dreamvm_host_runtime::dev_reload::{
-    cargo_workspace_root, missing_rlib_crate_type, sdk_checkout, sdk_dependencies,
-    workspace_dependencies,
+    cargo_workspace_root, foreign_sdk_path_message, in_checkout, missing_rlib_crate_type,
+    sdk_dependencies, workspace_dependencies,
 };
 use sha2::{Digest, Sha256};
 
@@ -1615,7 +1615,7 @@ fn is_external_entry(entry: &CrateEntry, manifest_dir: &Path) -> bool {
     }
 }
 
-/// The DREAM checkout ([`sdk_checkout`]) that a native crate's SDK `path`
+/// The DREAM checkout ([`in_checkout`]) that a native crate's SDK `path`
 /// dependency points into, which the generated crate must then build against.
 ///
 /// A runner from the bundled source would put a second copy of every SDK
@@ -1626,9 +1626,6 @@ fn sdk_path_workspace(
     manifest_dir: &Path,
 ) -> Result<Option<PathBuf>, BuildError> {
     let own = own_dream_workspace();
-    let own_canonical = own.as_deref().and_then(|path| path.canonicalize().ok());
-    let is_own =
-        |checkout: &Path| own_canonical.is_some() && checkout.canonicalize().ok() == own_canonical;
     let mut workspace = None;
     for entry in manifest
         .native
@@ -1637,14 +1634,13 @@ fn sdk_path_workspace(
         .filter(|entry| is_external_entry(entry, manifest_dir))
     {
         for path in &entry.sdk_path_deps {
-            if !sdk_checkout(path).is_some_and(|checkout| is_own(&checkout)) {
-                return Err(BuildError::BadEntry(format!(
-                    "Rust crate {:?} depends on {} by path, which is not the DREAM source this \
-                     `dreamvm` was built from; depend on the SDK by version instead (for example \
-                     `dreamvm = \"={}\"`), and `dreamvm build` supplies it",
-                    entry.name,
-                    path.display(),
-                    runner_version(),
+            if !own
+                .as_deref()
+                .is_some_and(|checkout| in_checkout(path, checkout))
+            {
+                return Err(BuildError::BadEntry(foreign_sdk_path_message(
+                    &entry.name,
+                    path,
                 )));
             }
             workspace.clone_from(&own);

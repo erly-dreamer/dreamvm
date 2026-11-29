@@ -175,6 +175,31 @@ pub fn sdk_checkout(sdk_crate_dir: &Path) -> Option<PathBuf> {
     is_checkout.then(|| crates.parent().map(Path::to_path_buf))?
 }
 
+/// Whether `sdk_crate_dir` lies in the DREAM checkout `checkout`, compared
+/// canonically.
+#[must_use]
+pub fn in_checkout(sdk_crate_dir: &Path, checkout: &Path) -> bool {
+    let canonical = |path: &Path| path.canonicalize().ok();
+    sdk_checkout(sdk_crate_dir)
+        .and_then(|found| canonical(&found))
+        .is_some_and(|found| canonical(checkout) == Some(found))
+}
+
+/// The error for a crate that depends on the SDK by path outside the DREAM
+/// source this `dreamvm` was built from. Such a crate would link a second
+/// copy of every SDK crate, or types whose layout this `dreamvm` does not
+/// share.
+#[must_use]
+pub fn foreign_sdk_path_message(package: &str, sdk_crate_dir: &Path) -> String {
+    format!(
+        "Rust crate {package:?} depends on {} by path, which is not the DREAM source this \
+         `dreamvm` was built from; depend on the SDK by version instead (for example \
+         `dreamvm = \"={}\"`), and `dreamvm` supplies it",
+        sdk_crate_dir.display(),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
 /// The 1-based line of a `[lib] crate-type` in `manifest_text` that lists no
 /// linkable Rust library (`rlib` or `lib`), such as Rustler's default
 /// `["cdylib"]`.
@@ -522,14 +547,21 @@ pub fn build_dev_leaf_cdylib(
             rendered: String::new(),
         }]);
     }
-    // A leaf that names a checkout's SDK by path links that checkout's crates;
-    // the ABI stamp still refuses a leaf built against a different host.
-    let checkout_crates = leaf
-        .sdk_path_deps
-        .iter()
-        .find_map(|path| sdk_checkout(path))
-        .map(|checkout| checkout.join("crates"));
-    let dream_crates_dir = checkout_crates.as_deref().unwrap_or(dream_crates_dir);
+    // A leaf may name the SDK by path only inside the checkout whose crates
+    // the wrapper links; any other copy would not share this host's types.
+    if let Some(path) = leaf.sdk_path_deps.iter().find(|path| {
+        !dream_crates_dir
+            .parent()
+            .is_some_and(|checkout| in_checkout(path, checkout))
+    }) {
+        return Err(vec![DevCompileDiagnostic {
+            file: leaf.manifest_path.display().to_string(),
+            line: 1,
+            column: 1,
+            message: foreign_sdk_path_message(&leaf.package_name, path),
+            rendered: String::new(),
+        }]);
+    }
     let wrapper_pkg = wrapper_package_name(leaf);
     let wrapper_ident = wrapper_pkg.replace('-', "_");
     let wrapper_dir = work_dir.join(&wrapper_pkg);
@@ -1001,40 +1033,59 @@ mod tests {
     }
 
     #[test]
-    fn a_leaf_with_a_path_dependency_on_a_checkout_builds_against_that_checkout() {
+    fn a_leaf_may_name_the_sdk_by_path_only_in_the_host_checkout() {
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("other-checkout");
-        for name in ["dreamvm", "dreamvm-host-runtime", "dreamvm-rustler-shim"] {
-            let crate_dir = checkout.join("crates").join(name);
-            std::fs::create_dir_all(&crate_dir).unwrap();
-            std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
-        }
-        let leaf_dir = dir.path().join("app/native/leaf");
-        std::fs::create_dir_all(leaf_dir.join("src")).unwrap();
-        std::fs::write(leaf_dir.join("src/lib.rs"), "").unwrap();
-        std::fs::write(
-            leaf_dir.join("Cargo.toml"),
-            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
-             dreamvm = { path = \"../../../other-checkout/crates/dreamvm\" }\n",
-        )
-        .unwrap();
-        let leaf = parse_leaf_manifest(&leaf_dir.join("Cargo.toml")).expect("a library crate");
-        let expected = leaf_dir.join("../../../other-checkout");
-        assert_eq!(
-            leaf.sdk_path_deps,
-            [leaf_dir.join("../../../other-checkout/crates/dreamvm")]
-        );
-
-        // The wrapper names the leaf's checkout, not the host's crates.
+        let checkout = |name: &str| {
+            let root = dir.path().join(name);
+            for krate in ["dreamvm", "dreamvm-host-runtime", "dreamvm-rustler-shim"] {
+                let crate_dir = root.join("crates").join(krate);
+                std::fs::create_dir_all(&crate_dir).unwrap();
+                std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
+            }
+            root
+        };
+        let host = checkout("host");
+        checkout("other");
+        let leaf = |sdk: &str| {
+            let leaf_dir = dir.path().join("app/native").join(sdk);
+            std::fs::create_dir_all(leaf_dir.join("src")).unwrap();
+            std::fs::write(leaf_dir.join("src/lib.rs"), "").unwrap();
+            std::fs::write(
+                leaf_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"leaf_{sdk}\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+                     dreamvm = {{ path = \"../../../{sdk}/crates/dreamvm\" }}\n"
+                ),
+            )
+            .unwrap();
+            parse_leaf_manifest(&leaf_dir.join("Cargo.toml")).expect("a library crate")
+        };
         let work = dir.path().join("work");
-        let host_crates = dir.path().join("host/crates");
-        let _ = build_dev_leaf_cdylib(&leaf, &host_crates, &work, &dir.path().join("target"));
+        let target = dir.path().join("target");
+        let host_crates = host.join("crates");
+
+        let foreign = leaf("other");
+        let diagnostics =
+            build_dev_leaf_cdylib(&foreign, &host_crates, &work, &target).unwrap_err();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("by path, which is not the DREAM source")
+                && diagnostics[0].message.contains("other/crates/dreamvm"),
+            "{}",
+            diagnostics[0].message
+        );
+        assert!(!work.join(wrapper_package_name(&foreign)).exists());
+
+        // A leaf in the host's own checkout builds against the host's crates.
+        let own = leaf("host");
+        let _ = build_dev_leaf_cdylib(&own, &host_crates, &work, &target);
         let wrapper =
-            std::fs::read_to_string(work.join(wrapper_package_name(&leaf)).join("Cargo.toml"))
+            std::fs::read_to_string(work.join(wrapper_package_name(&own)).join("Cargo.toml"))
                 .expect("generated wrapper manifest");
-        let runtime = expected.join("crates").join("dreamvm-host-runtime");
+        let runtime = host_crates.join("dreamvm-host-runtime");
         assert!(wrapper.contains(&format!("{runtime:?}")), "{wrapper}");
-        assert!(!wrapper.contains("host/crates"), "{wrapper}");
 
         let unrelated = dir.path().join("vendored/crates/dreamvm");
         std::fs::create_dir_all(&unrelated).unwrap();

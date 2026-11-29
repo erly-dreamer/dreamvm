@@ -33,8 +33,9 @@ pub use abi::{
 #[cfg(feature = "dev-reload-builder")]
 pub use builder::{
     DevCompileDiagnostic, DiscoveredLeafCrate, SdkDependencies, build_dev_leaf_cdylib,
-    cargo_workspace_root, discover_leaf_rust_crates, missing_rlib_crate_type, parse_leaf_manifest,
-    scan_crate_type_layout_hashes, sdk_checkout, sdk_dependencies, workspace_dependencies,
+    cargo_workspace_root, discover_leaf_rust_crates, foreign_sdk_path_message, in_checkout,
+    missing_rlib_crate_type, parse_leaf_manifest, scan_crate_type_layout_hashes, sdk_checkout,
+    sdk_dependencies, workspace_dependencies,
 };
 pub use listener_handoff::{
     ENV_HANDOFF_SOCK, ENV_LISTEN_MAP, ENV_REGISTER_SOCK, take_or_bind_listener,
