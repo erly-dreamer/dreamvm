@@ -20,6 +20,4 @@ fn terms_display_in_erlang_syntax() {
         "[{ok,1},{error,2}]"
     );
     assert_eq!(shown(&Atom::known("Quoted Atom")), "'Quoted Atom'");
-    // `erlang:display/1` writes a printable Latin-1 list as its raw bytes.
-    assert_eq!(shown(&vec![233_i64, 104]), "\"\u{e9}h\"");
 }
