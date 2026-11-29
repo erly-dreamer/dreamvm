@@ -24,7 +24,10 @@ changes to its Rust source or its Elixir wrapper.
   Elixir arguments into the Rust parameter types and encodes the result, so a
   Rust `Result<i64, SignatureError>` arrives as `{:ok, 1700000000}` or
   `{:error, :bad_signature}`. Arguments that do not decode raise
-  `ArgumentError`, as they would for any built-in function.
+  `ArgumentError`, as they would for any built-in function. A function on a
+  normal scheduler should finish quickly, so `verify_signature` checks sizes
+  before decoding or hashing anything: a signature must be exactly 64 hex
+  digits, and a payload over 64 KiB is `{:error, :payload_too_large}`.
 - **Companion modules (`companion_modules` in `dreamvm.toml`):** DREAM writes a
   small `.beam` file for `webhook_fast_bif`, so tools that look modules up on
   the code path, such as `code:which/1`, find it. The Elixir compiler still has

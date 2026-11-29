@@ -10,12 +10,18 @@ use dreamvm::codec::{Bytes, Encode};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
-/// Why a signature header was rejected. Each variant reaches Elixir as an
-/// atom: `:malformed_header` or `:bad_signature`.
+/// The largest payload `verify_signature` hashes. Keeping it bounded keeps
+/// each call short enough for a normal scheduler.
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Why a delivery was rejected. Each variant reaches Elixir as an atom:
+/// `:malformed_header`, `:payload_too_large`, or `:bad_signature`.
 #[derive(Debug, PartialEq, Eq, Encode)]
 pub enum SignatureError {
-    /// The header is not `t=<unix seconds>,v1=<hex digest>`.
+    /// The header is not `t=<unix seconds>,v1=<64 hex digits>`.
     MalformedHeader,
+    /// The payload is larger than [`MAX_PAYLOAD_BYTES`].
+    PayloadTooLarge,
     /// The digest does not match the payload, so it was signed with another
     /// secret or the payload changed in transit.
     BadSignature,
@@ -23,22 +29,28 @@ pub enum SignatureError {
 
 /// Checks a `webhook-signature` header of the form `t=<unix seconds>,v1=<hex>`.
 ///
-/// The sender signs `"<t>.<payload>"` with HMAC-SHA256. On success this
-/// returns the signed timestamp so the caller can reject old deliveries that
-/// an attacker replays. The comparison runs in constant time.
+/// The sender signs `"<t>.<payload>"` with HMAC-SHA256, using the timestamp
+/// exactly as it appears in the header. On success this returns the
+/// timestamp so the caller can reject old deliveries that an attacker
+/// replays. The comparison runs in constant time.
 ///
-/// This is short, bounded work, so it runs on the normal scheduler.
+/// The header and payload sizes are checked before any decoding or hashing,
+/// so every call is short, bounded work that runs on the normal scheduler.
 #[bif(module = "webhook_fast_bif", typed)]
 pub fn verify_signature(
     secret: &[u8],
     header: &str,
     payload: &[u8],
 ) -> Result<i64, SignatureError> {
-    let (timestamp, expected_hex) = parse_header(header).ok_or(SignatureError::MalformedHeader)?;
+    let (signed_timestamp, timestamp, expected_hex) =
+        parse_header(header).ok_or(SignatureError::MalformedHeader)?;
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(SignatureError::PayloadTooLarge);
+    }
     let expected = hex::decode(expected_hex).map_err(|_| SignatureError::MalformedHeader)?;
 
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any size");
-    mac.update(timestamp.to_string().as_bytes());
+    mac.update(signed_timestamp.as_bytes());
     mac.update(b".");
     mac.update(payload);
     mac.verify_slice(&expected)
@@ -60,10 +72,13 @@ pub fn digest_batch(payloads: Vec<Bytes>) -> Vec<String> {
         .collect()
 }
 
-/// Splits `t=1700000000,v1=ab12...` into its timestamp and hex digest.
-fn parse_header(header: &str) -> Option<(i64, &str)> {
+/// Splits `t=1700000000,v1=ab12...` into the timestamp text the sender
+/// signed, its value, and the hex digest. An HMAC-SHA256 digest is exactly
+/// 64 hex digits.
+fn parse_header(header: &str) -> Option<(&str, i64, &str)> {
     let (timestamp, digest) = header.split_once(',')?;
-    let timestamp = timestamp.strip_prefix("t=")?.parse().ok()?;
-    let digest = digest.strip_prefix("v1=")?;
-    Some((timestamp, digest))
+    let signed_timestamp = timestamp.strip_prefix("t=")?;
+    let value = signed_timestamp.parse().ok()?;
+    let digest = digest.strip_prefix("v1=").filter(|hex| hex.len() == 64)?;
+    Some((signed_timestamp, value, digest))
 }

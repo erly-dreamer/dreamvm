@@ -48,9 +48,13 @@ fn window_new(capacity: usize) -> ResourceArc<RollingWindow> {
 }
 
 /// Records `fingerprint`. Returns `true` the first time it is seen and `false`
-/// for a duplicate still inside the window.
+/// for a duplicate still inside the window. A window of capacity zero
+/// remembers nothing, so every fingerprint is new.
 #[rustler::nif]
 fn window_record(window: ResourceArc<RollingWindow>, fingerprint: String) -> bool {
+    if window.capacity == 0 {
+        return true;
+    }
     let mut seen = window.seen.lock().unwrap();
     if seen.members.contains(&fingerprint) {
         return false;

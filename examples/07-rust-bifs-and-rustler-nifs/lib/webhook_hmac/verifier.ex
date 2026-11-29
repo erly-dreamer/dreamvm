@@ -19,7 +19,8 @@ defmodule WebhookHmac.Verifier do
   Checks one delivery's signature.
 
   Returns `{:ok, timestamp}`, or `{:error, reason}` where `reason` is
-  `:missing_signature`, `:malformed_header`, or `:bad_signature`.
+  `:missing_signature`, `:malformed_header`, `:payload_too_large` (over
+  64 KiB), or `:bad_signature`.
   """
   def verify(secret, %{headers: headers, body: body}) do
     case LegacyNif.normalize_headers(headers) do

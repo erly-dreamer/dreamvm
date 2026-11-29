@@ -25,11 +25,47 @@ defmodule WebhookHmacTest do
                {:error, :bad_signature}
     end
 
-    test "rejects a header that is not t=...,v1=..." do
-      for header <- ["", "v1=00", "t=soon,v1=00", "t=1,v1=not-hex"] do
+    test "rejects a timestamp rewritten to the same number" do
+      # The signature covers the timestamp text, so "t=01" no longer matches
+      # a signature made over "1.<body>".
+      header = Sender.signature_header(@secret, "body", 1)
+      assert :webhook_fast_bif.verify_signature(@secret, header, "body") == {:ok, 1}
+
+      for rewritten <- ["t=01,", "t=+1,"] do
+        forged = String.replace(header, "t=1,", rewritten)
+
+        assert :webhook_fast_bif.verify_signature(@secret, forged, "body") ==
+                 {:error, :bad_signature}
+      end
+    end
+
+    test "rejects a header that is not t=...,v1=<64 hex digits>" do
+      digest = String.duplicate("ab", 32)
+
+      for header <- [
+            "",
+            "v1=#{digest}",
+            "t=soon,v1=#{digest}",
+            "t=1,v1=00",
+            "t=1,v1=#{digest}00",
+            "t=1,v1=" <> String.duplicate("zz", 32)
+          ] do
         assert :webhook_fast_bif.verify_signature(@secret, header, "") ==
                  {:error, :malformed_header}
       end
+    end
+
+    test "verifies payloads up to 64 KiB and rejects larger ones before hashing" do
+      limit = 64 * 1024
+      largest = :binary.copy("a", limit)
+      header = Sender.signature_header(@secret, largest, @now)
+      assert :webhook_fast_bif.verify_signature(@secret, header, largest) == {:ok, @now}
+
+      too_large = largest <> "a"
+      header = Sender.signature_header(@secret, too_large, @now)
+
+      assert :webhook_fast_bif.verify_signature(@secret, header, too_large) ==
+               {:error, :payload_too_large}
     end
 
     test "raises badarg for arguments that do not decode, like any BIF" do
@@ -68,6 +104,13 @@ defmodule WebhookHmacTest do
       assert LegacyNif.window_record(window, "c")
       assert LegacyNif.window_size(window) == 2
       assert LegacyNif.window_record(window, "a")
+    end
+
+    test "a window of capacity zero remembers nothing" do
+      window = LegacyNif.window_new(0)
+      assert LegacyNif.window_record(window, "a")
+      assert LegacyNif.window_record(window, "a")
+      assert LegacyNif.window_size(window) == 0
     end
 
     test "a window is shared by reference, not copied, between processes" do
