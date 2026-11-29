@@ -2933,15 +2933,21 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
             let state = hydrate_and_replay_isolated_sync::<G>(host, key, &branch_loaded(&branch))?;
             states.push((state, branch));
         }
-        // Merge into the live main copy, activating it from storage when it is not resident.
-        let local_main = host
-            .sync_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .is_some_and(|(_, d)| d.branch().is_none());
-        host.refuse_reconcile_without_local_main_copy(local_main)?;
-        let driver = host.resolve_or_activate_sync(key)?;
+        // Merge into the live main copy. A standalone host activates it from storage when it
+        // is not resident; in a cluster only the copy active here at this moment is used.
+        let driver = if host.in_cluster() {
+            host.sync_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+                .filter(|(_, d)| d.branch().is_none())
+                .map(|(_, d)| Arc::clone(d))
+                .ok_or(GrainError::ReconcileRefused(
+                    ReconcileRefusal::MainCopyNotLocal,
+                ))?
+        } else {
+            host.resolve_or_activate_sync(key)?
+        };
         let (done, slot) = ReplyResponder::new_sync();
         driver.handle_envelope(GrainEnvelope::MergeBranches {
             branches: states,
@@ -3492,15 +3498,21 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
                     .await?;
             states.push((state, branch));
         }
-        // Merge into the live main copy, activating it from storage when it is not resident.
-        let local_main = host
-            .async_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-            .is_some_and(|h| h.branch.is_none() && !h.tx.is_closed());
-        host.refuse_reconcile_without_local_main_copy(local_main)?;
-        let handle = host.resolve_or_activate_async(&key)?;
+        // Merge into the live main copy. A standalone host activates it from storage when it
+        // is not resident; in a cluster only the copy active here at this moment is used.
+        let handle = if host.in_cluster() {
+            host.async_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .filter(|h| h.branch.is_none() && !h.tx.is_closed())
+                .cloned()
+                .ok_or(GrainError::ReconcileRefused(
+                    ReconcileRefusal::MainCopyNotLocal,
+                ))?
+        } else {
+            host.resolve_or_activate_async(&key)?
+        };
         let (done, merged) = ReplyResponder::new_async();
         handle
             .tx
@@ -3508,7 +3520,7 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
                 branches: states,
                 done,
             })
-            .map_err(|_| GrainError::GrainNotFound)?;
+            .map_err(|_| GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal))?;
         match merged.await.map_err(|_| GrainError::GrainNotFound)? {
             Err(GrainError::Storage(StorageError::BranchChanged))
                 if attempt < RECONCILE_ATTEMPTS =>
@@ -6945,24 +6957,21 @@ impl GrainHost {
         Some(handle.clone())
     }
 
-    /// In a cluster, reconciliation merges only into a main copy already active on this node:
-    /// activating one here could fence the copy active on another node and drop its unsaved
-    /// state. A standalone host activates the main copy itself.
-    fn refuse_reconcile_without_local_main_copy(&self, local_main: bool) -> Result<(), GrainError> {
+    /// Whether this host routes grains across a cluster. Reconciliation there merges only
+    /// into a main copy already active on this node: activating one here could fence the
+    /// copy active on another node and drop its unsaved state.
+    fn in_cluster(&self) -> bool {
         #[cfg(all(feature = "cluster", feature = "tokio"))]
-        if !local_main
-            && self
-                .cluster_state
+        {
+            self.cluster_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some()
-        {
-            return Err(GrainError::ReconcileRefused(
-                ReconcileRefusal::MainCopyNotLocal,
-            ));
         }
-        let _ = local_main;
-        Ok(())
+        #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+        {
+            false
+        }
     }
 
     /// Removes `key`'s resident if it is the activation at `identity`. Branch activations
@@ -8950,33 +8959,22 @@ impl GrainHost {
                     return ClusterGrainRpcResp::CastOk;
                 };
                 if !via_arbiter {
+                    let options = self
+                        .lookup_type_options(&key.grain_type)
+                        .unwrap_or_else(GrainOptions::single);
                     #[cfg(feature = "beam-core")]
-                    {
-                        let local_beam = self
-                            .beam
-                            .residents
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get(&key)
-                            .cloned();
-                        if let Some(actor) = local_beam {
-                            self.enqueue_envelope_to_beam_actor(
-                                &actor,
-                                GrainEnvelope::Cast {
-                                    chain_id: chain_id.map(ChainId),
-                                    payload: payload.into_vec(),
-                                },
-                            );
-                            return ClusterGrainRpcResp::CastOk;
-                        }
+                    if let Some(actor) = self.local_beam_resident(&key, options) {
+                        self.enqueue_envelope_to_beam_actor(
+                            &actor,
+                            GrainEnvelope::Cast {
+                                chain_id: chain_id.map(ChainId),
+                                payload: payload.into_vec(),
+                            },
+                        );
+                        return ClusterGrainRpcResp::CastOk;
                     }
 
-                    let local_handle = self
-                        .async_residents
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&key)
-                        .cloned();
+                    let local_handle = self.local_async_resident(&key, options);
                     if let Some(h) = local_handle
                         && h.tx
                             .send(GrainEnvelope::Cast {
@@ -9390,16 +9388,12 @@ impl GrainHost {
             .as_ref()
             .map_or_else(GrainOptions::single, |(o, _)| *o);
 
-        // 1. Fast path if already locally resident on this Arbiter.
+        // 1. Fast path if already locally resident on this Arbiter. A branch activation whose
+        // node is back in the majority retires here, so the probe below finds the main copy
+        // wherever it runs instead of a local activation replacing it.
         #[cfg(feature = "beam-core")]
         {
-            let local_beam_ep = self
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(key)
-                .map(|a| a.epoch);
+            let local_beam_ep = self.local_beam_resident(key, options).map(|a| a.epoch);
             if let Some(ep) = local_beam_ep {
                 let rep = self
                     .dispatch_local_async_call_only(key, cid, request_id, payload)
@@ -9410,10 +9404,7 @@ impl GrainHost {
         }
 
         let local_resident_epoch = self
-            .async_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
+            .local_async_resident(key, options)
             .and_then(|h| (!h.tx.is_closed()).then_some(h.epoch));
         if let Some(ep) = local_resident_epoch {
             let rep = self
