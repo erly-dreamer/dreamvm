@@ -639,6 +639,7 @@ impl PrevalidatedBootImage {
                 }
                 frozen_atoms
             };
+            unpatch_unlinked_nif_stubs(&mut modules_by_id, &frozen_atoms);
             let static_bins: Vec<Option<Arc<TrackedBinBox>>> = self
                 .boot_bins
                 .iter()
@@ -2925,6 +2926,32 @@ fn write_rust_aligned_insns(out: &mut String, name: &str, insns: &[Insn]) {
         out.push('\n');
     }
     let _ = writeln!(out, "]);\n");
+}
+
+/// Puts back the Erlang entry of each NIF stub whose native function this
+/// executable does not link. The executable that captured the image may link
+/// more of them, as `dreamvm build` does when it captures a smaller runtime's
+/// image; a stub left calling its own export would then loop forever instead of
+/// raising `undef` from `erlang:nif_error/1`.
+fn unpatch_unlinked_nif_stubs(modules: &mut [Option<Arc<CodeModule>>], atoms: &FrozenAtomBase) {
+    for module in modules.iter_mut().flatten() {
+        let Some(module_name) = atoms
+            .get_str(module.name_atom)
+            .filter(|_| !module.nif_stub_entries.is_empty())
+        else {
+            continue;
+        };
+        let linked = |fun_atom: u32, arity: u8| {
+            atoms.get_str(fun_atom).is_some_and(|name| {
+                dreamvm_core_bif::CoreBifRegistry::resolve_by_names(module_name, name, arity)
+                    .is_some()
+            })
+        };
+        // The template decoded these modules and holds their only references.
+        if let Some(code) = Arc::get_mut(module) {
+            code.unpatch_unlinked_nif_stubs(linked);
+        }
+    }
 }
 
 #[cfg(test)]

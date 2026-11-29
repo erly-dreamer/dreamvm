@@ -26,7 +26,7 @@ use crate::{
     into_code_box,
 };
 
-const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD2";
+const SNAP_MOD_MAGIC: &[u8; 8] = b"DRMCMOD3";
 
 struct Writer {
     buf: Vec<u8>,
@@ -764,6 +764,14 @@ pub fn encode_module_meta(m: &CodeModule) -> Vec<u8> {
                 w.bool(*external_only);
             }
         }
+    }
+
+    w.len(m.nif_stub_entries.len());
+    for entry in &m.nif_stub_entries {
+        w.u32(entry.pc);
+        w.u32(entry.fun_atom);
+        w.u8(entry.arity);
+        w.u64(entry.original.0);
     }
 
     w.buf.extend_from_slice(&m.md5);
@@ -1654,6 +1662,17 @@ pub fn decode_module_meta(
         nro_vec.push(op);
     }
 
+    let stub_len = r.len_elems(17)?;
+    let mut nif_stub_entries = Vec::with_capacity(stub_len);
+    for _ in 0..stub_len {
+        nif_stub_entries.push(crate::NifStubEntry {
+            pc: r.u32()?,
+            fun_atom: r.u32()?,
+            arity: r.u8()?,
+            original: Insn(r.u64()?),
+        });
+    }
+
     let md5: [u8; 16] = r
         .take(16)?
         .try_into()
@@ -1790,6 +1809,7 @@ pub fn decode_module_meta(
         bs_creates: bsc_vec.into_boxed_slice(),
         record_defs: rd_vec.into_boxed_slice(),
         native_record_ops: nro_vec.into_boxed_slice(),
+        nif_stub_entries: alloc_code_slice(&nif_stub_entries),
         md5,
         fun_entry_id,
         raw_sha256,
@@ -1897,6 +1917,42 @@ mod tests {
             error.contains("exceeds remaining"),
             "expected the table-length admission error, got: {error}"
         );
+    }
+
+    #[test]
+    fn a_restored_nif_stub_entry_runs_its_erlang_body_when_its_native_function_is_missing() {
+        let body = Insn::ret(0);
+        let self_call = Insn::pack_ri32(crate::Opcode::BCallExtOnly, 0, 1, 0);
+        let mut module = CodeModule::new(
+            1,
+            &[self_call, self_call],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        );
+        module.nif_stub_entries = alloc_code_slice(&[
+            crate::NifStubEntry {
+                pc: 0,
+                fun_atom: 10,
+                arity: 1,
+                original: body,
+            },
+            crate::NifStubEntry {
+                pc: 1,
+                fun_atom: 11,
+                arity: 1,
+                original: body,
+            },
+        ]);
+        let meta = encode_module_meta(&module);
+        let mut restored =
+            decode_module_meta(module.insns.clone(), &meta, module.literal_pool.clone()).unwrap();
+        assert_eq!(restored.nif_stub_entries, module.nif_stub_entries);
+
+        restored.unpatch_unlinked_nif_stubs(|fun_atom, _| fun_atom == 11);
+        assert_eq!(restored.insns.as_ref(), [body, self_call]);
+        assert_eq!(restored.nif_stub_entries.len(), 1);
+        assert_eq!(restored.nif_stub_entries[0].fun_atom, 11);
     }
 
     #[test]

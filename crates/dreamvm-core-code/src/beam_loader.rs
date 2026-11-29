@@ -993,6 +993,7 @@ impl<'a> LowerCtx<'a> {
         // (`fun compress_stream_nif/3`) dispatch directly to `CoreBifRegistry` in both Interp & JIT.
         // A fast path that declines some calls keeps the Erlang entry those calls run.
         let module_name = self.atoms.resolve(self.mod_atom);
+        let mut nif_stub_entries = Vec::new();
         if module_name.as_deref() != Some("erlang") {
             let mod_atom = self.mod_atom;
             for fd in &functions {
@@ -1031,6 +1032,14 @@ impl<'a> LowerCtx<'a> {
                         ep
                     };
                     if let Some(slot) = self.insns.get_mut(patch_pc) {
+                        if !kernel_bif {
+                            nif_stub_entries.push(crate::NifStubEntry {
+                                pc: patch_pc as u32,
+                                fun_atom: fd.fun_atom,
+                                arity: fd.arity,
+                                original: *slot,
+                            });
+                        }
                         *slot =
                             Insn::pack_ri32(Opcode::BCallExtOnly, 0, u16::from(fd.arity), ext_idx);
                     }
@@ -1115,6 +1124,7 @@ impl<'a> LowerCtx<'a> {
             bs_creates: bcr.into_boxed_slice(),
             record_defs: rdefs.into_boxed_slice(),
             native_record_ops: nops.into_boxed_slice(),
+            nif_stub_entries: alloc_code_slice(&nif_stub_entries),
             md5: meta.md5,
             fun_entry_id: u32::MAX,
             raw_sha256: meta.raw_sha256,

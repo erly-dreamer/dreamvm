@@ -2599,6 +2599,9 @@ pub struct CodeModule {
     pub bs_creates: Box<[BsCreateBinDesc], OriginAlloc<Code>>,
     pub record_defs: Box<[RecordDefDesc], OriginAlloc<Code>>,
     pub native_record_ops: Box<[NativeRecordOp], OriginAlloc<Code>>,
+    /// Function entries the loader rewrote to call their own export because a
+    /// native function was registered for them; see [`NifStubEntry`].
+    pub nif_stub_entries: Box<[NifStubEntry], OriginAlloc<Code>>,
     pub md5: [u8; 16],
     /// The generation whose `mod_id` this generation's funs carry: the first of its
     /// module published with the same `md5`, as ERTS shares one fun entry between loads
@@ -2648,7 +2651,46 @@ pub struct CodeModule {
     pub x_regs_needed: u32,
 }
 
+/// A function entry the loader rewrote to call the function's own export, so
+/// that local calls reach the native function registered for it, as OTP's
+/// loader makes a loaded NIF the function's code.
+///
+/// The rewrite depends on which native functions the loading executable
+/// links. A boot image restored by an executable that links fewer of them
+/// puts `original` back through [`CodeModule::unpatch_unlinked_nif_stubs`];
+/// otherwise the export would call itself forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NifStubEntry {
+    /// The rewritten instruction's pc.
+    pub pc: u32,
+    pub fun_atom: u32,
+    pub arity: u8,
+    /// The instruction the rewrite replaced.
+    pub original: Insn,
+}
+
 impl CodeModule {
+    /// Restores the Erlang entry of every rewritten NIF stub whose native
+    /// function `is_linked(fun_atom, arity)` reports missing, so calls run the
+    /// stub's own body (normally `erlang:nif_error/1`).
+    pub fn unpatch_unlinked_nif_stubs(&mut self, is_linked: impl Fn(u32, u8) -> bool) {
+        let (linked, unlinked): (Vec<NifStubEntry>, Vec<NifStubEntry>) = self
+            .nif_stub_entries
+            .iter()
+            .partition(|entry| is_linked(entry.fun_atom, entry.arity));
+        if unlinked.is_empty() {
+            return;
+        }
+        let mut insns = self.insns.as_ref().to_vec();
+        for entry in &unlinked {
+            if let Some(slot) = insns.get_mut(entry.pc as usize) {
+                *slot = entry.original;
+            }
+        }
+        self.insns = CodeSlice::from_slice(&insns);
+        self.nif_stub_entries = alloc_code_slice(&linked);
+    }
+
     pub fn new(
         name_atom: u32,
         insns: &[Insn],
@@ -2712,6 +2754,7 @@ impl CodeModule {
             bs_creates: alloc_code_vec_with(0, |_| unreachable!()),
             record_defs: alloc_code_vec_with(0, |_| unreachable!()),
             native_record_ops: alloc_code_vec_with(0, |_| unreachable!()),
+            nif_stub_entries: alloc_code_slice(&[]),
             md5: [0; 16],
             fun_entry_id: u32::MAX,
             raw_sha256: [0; 32],
@@ -2859,6 +2902,7 @@ impl CodeModule {
             bs_creates: clone_code_box(&self.bs_creates),
             record_defs: clone_code_box(&self.record_defs),
             native_record_ops: clone_code_box(&self.native_record_ops),
+            nif_stub_entries: alloc_code_slice(&self.nif_stub_entries),
             md5: self.md5,
             fun_entry_id: self.fun_entry_id,
             raw_sha256: self.raw_sha256,
@@ -3677,6 +3721,7 @@ impl CodeModule {
             bs_creates: self.bs_creates.clone(),
             record_defs: self.record_defs.clone(),
             native_record_ops: self.native_record_ops.clone(),
+            nif_stub_entries: self.nif_stub_entries.clone(),
             md5: self.md5,
             fun_entry_id: self.fun_entry_id,
             raw_sha256: self.raw_sha256,
