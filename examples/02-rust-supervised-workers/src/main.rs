@@ -122,7 +122,7 @@ fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use supervisor_tree::ReplacementError;
+    use dreamvm::process::SupervisorOperationError;
 
     fn receipt(event_id: u64, worker_generation: u64) -> DeliveryReceipt {
         DeliveryReceipt {
@@ -178,10 +178,11 @@ mod tests {
             .expect("worker running");
         let outcome = deliver(&node, WEBHOOK_WORKER, 4, SimulatedUpstream::CorruptResponse);
         assert!(matches!(outcome, Err(CallError::ServerDown(_))));
-        assert_eq!(
+        assert!(matches!(
             supervisor_tree::wait_for_replacement(&supervisor, WEBHOOK_WORKER, &crashed),
-            Err(ReplacementError::SupervisorStopped)
-        );
+            Err(SupervisorOperationError::SupervisorStopped)
+        ));
+        assert!(!supervisor.is_alive());
         assert!(node.whereis(WEBHOOK_WORKER).is_none());
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }

@@ -116,6 +116,34 @@ impl<T> OneshotReceiver<T> {
             guard = self.inner.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    /// [`Self::blocking_recv`] that gives up at `deadline`, returning `Ok(None)`.
+    pub(crate) fn recv_until(
+        mut self,
+        deadline: std::time::Instant,
+    ) -> Result<Option<T>, RecvClosed> {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(val) = guard.value.take() {
+                self.done = true;
+                return Ok(Some(val));
+            }
+            if guard.sender_dropped {
+                self.done = true;
+                return Err(RecvClosed);
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            guard = self
+                .inner
+                .cv
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
 }
 
 impl<T> Future for OneshotReceiver<T> {

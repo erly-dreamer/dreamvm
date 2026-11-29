@@ -1,6 +1,6 @@
 //! The supervision tree that keeps webhook workers running.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dreamvm::prelude::*;
 use dreamvm::process::{
@@ -15,6 +15,9 @@ pub const WEBHOOK_WORKER: &str = "webhook_worker";
 
 /// The name of the dynamic worker for a high-priority tenant.
 pub const PRIORITY_WORKER: &str = "priority_webhook_worker";
+
+/// How long to wait for the supervisor to replace a crashed worker.
+const REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Starts `webhook_supervisor` with one shared webhook worker.
 ///
@@ -66,47 +69,15 @@ pub fn running_pid(
     }))
 }
 
-/// Why no replacement worker was found.
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReplacementError {
-    /// The supervisor exited, for example because its restart budget ran out.
-    SupervisorStopped,
-    /// No replacement was running before the deadline.
-    TimedOut(Duration),
-}
-
-impl std::fmt::Display for ReplacementError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SupervisorStopped => write!(f, "the supervisor stopped"),
-            Self::TimedOut(limit) => write!(f, "no replacement started within {limit:?}"),
-        }
-    }
-}
-
-impl std::error::Error for ReplacementError {}
-
-/// Asks the supervisor until it reports a running child `id` other than
-/// `crashed`. The supervisor starts a replacement and waits for it to finish
-/// initializing before it answers the next question, so the returned worker
-/// is ready for calls.
-///
-/// The deadline is checked between questions. Each question waits for the
-/// supervisor's answer, which a supervisor busy starting a slow child can
-/// delay past the deadline.
+/// Waits until the supervisor reports a running `id` worker other than
+/// `crashed`, and returns its pid. The supervisor answers only after the
+/// replacement has finished starting, so the worker is ready for calls.
 pub fn wait_for_replacement(
     supervisor: &SupervisorHandle,
-    id: &str,
+    id: &'static str,
     crashed: &Pid,
-) -> Result<Pid, ReplacementError> {
-    let limit = Duration::from_secs(5);
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        match running_pid(supervisor, id) {
-            Ok(Some(pid)) if &pid != crashed => return Ok(pid),
-            Ok(_) => {}
-            Err(_) => return Err(ReplacementError::SupervisorStopped),
-        }
-    }
-    Err(ReplacementError::TimedOut(limit))
+) -> Result<Pid, SupervisorOperationError> {
+    let replacement =
+        supervisor.wait_for_restart_blocking(atom(id), crashed, REPLACEMENT_TIMEOUT)?;
+    Ok(replacement.pid())
 }

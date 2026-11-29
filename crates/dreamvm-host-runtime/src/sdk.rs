@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 #[cfg(any(feature = "beam-core", feature = "config"))]
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -5921,6 +5921,15 @@ pub enum SupervisorOperationError {
         #[source]
         source: SupervisorChildStartError,
     },
+    /// [`SupervisorHandle::wait_for_restart`] saw no new instance of the
+    /// child before its timeout.
+    #[error("child '{id}' did not restart within {timeout:?}")]
+    TimedOut {
+        /// Child identifier.
+        id: Atom,
+        /// How long the wait lasted.
+        timeout: Duration,
+    },
 }
 
 type ChildStarterClosure = Arc<
@@ -6252,6 +6261,18 @@ pub struct SupervisorHandle {
     process: ProcessHandle,
     cmd_tx: mpsc::Sender<SupCommand>,
     tracker: SubtreeTracker,
+    /// Cleared by [`SupRunning`] when the supervisor loop ends, before its
+    /// command channel closes.
+    running: Arc<AtomicBool>,
+}
+
+/// Clears a supervisor's running flag when its loop returns or unwinds.
+struct SupRunning(Arc<AtomicBool>);
+
+impl Drop for SupRunning {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for SupervisorHandle {
@@ -6278,11 +6299,24 @@ impl SupervisorHandle {
         &self.process
     }
 
+    /// Returns `true` while the supervisor accepts operations.
+    ///
+    /// A supervisor that gave up (its restart intensity ran out, an
+    /// `auto_shutdown` fired, or its parent stopped it) reports `false` from the
+    /// moment its operations start failing with
+    /// [`SupervisorOperationError::SupervisorStopped`], even while its process
+    /// is still finishing its exit. [`Self::process`] reports the process's
+    /// own liveness.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.running.load(Ordering::Acquire) && self.process.is_alive()
+    }
+
     fn enqueue_cmd<T>(
         &self,
         make: impl FnOnce(crate::oneshot::OneshotSender<T>) -> SupCommand,
     ) -> Result<crate::oneshot::OneshotReceiver<T>, SupervisorOperationError> {
-        if !self.process.is_alive() {
+        if !self.is_alive() {
             return Err(SupervisorOperationError::SupervisorStopped);
         }
         let (tx, rx) = crate::oneshot::channel();
@@ -6422,6 +6456,102 @@ impl SupervisorHandle {
     pub async fn children(&self) -> Result<Vec<SupervisorChild>, SupervisorOperationError> {
         self.send_cmd_async(|reply| SupCommand::WhichChildren { reply })
             .await
+    }
+
+    /// Waits up to `timeout` until child `id` runs as a process other than
+    /// `previous`, and returns that new instance.
+    ///
+    /// Use it after a child crashed to wait for its replacement. The
+    /// supervisor answers only once the replacement has finished starting, so
+    /// the returned process is ready for calls.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use dreamvm_host_runtime::{Child, ProcessSpec, SupervisorSpec, Vm, VmConfig, atom};
+    /// # let vm = Vm::start_blocking(VmConfig::new()).unwrap();
+    /// # let worker = Child::process(atom("worker"), || {
+    /// #     ProcessSpec::async_task(|mut ctx| async move {
+    /// #         ctx.ready();
+    /// #         while ctx.recv::<i64>().await.is_some() {}
+    /// #         Ok(())
+    /// #     })
+    /// #     .registered(atom("worker"))
+    /// # });
+    /// let supervisor = vm
+    ///     .node()
+    ///     .spawn_supervisor_blocking(SupervisorSpec::new().child(worker))?;
+    /// let crashed = vm.node().whereis("worker").expect("running");
+    /// crashed.exit("kill");
+    /// let replacement = supervisor.wait_for_restart_blocking(
+    ///     atom("worker"),
+    ///     &crashed.pid(),
+    ///     Duration::from_secs(5),
+    /// )?;
+    /// assert_ne!(replacement.pid(), crashed.pid());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorOperationError::TimedOut`] when no new instance runs
+    /// by the deadline, [`SupervisorOperationError::NotFound`] when the
+    /// supervisor has no child `id`, and
+    /// [`SupervisorOperationError::SupervisorStopped`] when the supervisor
+    /// stopped, for example because its restart intensity ran out.
+    pub fn wait_for_restart_blocking(
+        &self,
+        id: Atom,
+        previous: &Pid,
+        timeout: Duration,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let timed_out = || SupervisorOperationError::TimedOut {
+            id: id.clone(),
+            timeout,
+        };
+        crate::blocking::run(|| {
+            let deadline = dreamvm_core_actor::instant_after(timeout);
+            loop {
+                let children = self
+                    .enqueue_cmd(|reply| SupCommand::WhichChildren { reply })?
+                    .recv_until(deadline)
+                    .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+                    .ok_or_else(timed_out)?;
+                let child = children
+                    .into_iter()
+                    .find(|child| child.id == id)
+                    .ok_or_else(|| SupervisorOperationError::NotFound(id.clone()))?;
+                if let SupervisorChildStatus::Running(handle) = child.status
+                    && handle.pid() != *previous
+                {
+                    return Ok(handle);
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(left.min(Duration::from_millis(1)));
+            }
+        })
+    }
+
+    /// Async twin of [`Self::wait_for_restart_blocking`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::wait_for_restart_blocking`].
+    pub async fn wait_for_restart(
+        &self,
+        id: Atom,
+        previous: &Pid,
+        timeout: Duration,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let supervisor = self.clone();
+        let previous = previous.clone();
+        crate::oneshot::spawn_blocking_async(move || {
+            supervisor.wait_for_restart_blocking(id, &previous, timeout)
+        })
+        .await
+        .map_err(|_| SupervisorOperationError::SupervisorStopped)?
     }
 
     /// Counts retained and active children synchronously.
@@ -6805,9 +6935,13 @@ fn run_supervisor<H: SupHost>(
     parent_raw: Option<RawWord>,
     spec: SupervisorSpec,
     tracker: SubtreeTracker,
+    running: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<SupCommand>,
     startup_tx: ReadySender<Result<(), SpecError>>,
 ) -> Result<(), ProcessExit> {
+    // Dropped before the `cmd_rx` parameter, so callers see the supervisor
+    // stop before their queued operations fail.
+    let _running = SupRunning(running);
     let mut drop_guard = SubtreeDropGuard {
         tracker: tracker.clone(),
         node: node.clone(),
@@ -8996,6 +9130,8 @@ impl Node {
 
         let tracker = SubtreeTracker::new();
         let tracker_for_fiber = tracker.clone();
+        let running = Arc::new(AtomicBool::new(true));
+        let running_for_fiber = Arc::clone(&running);
         let (cmd_tx, cmd_rx) = mpsc::channel::<SupCommand>();
         let (startup_tx, startup_rx) =
             ReadySender::<Result<(), SpecError>>::channel(wait.waker(self));
@@ -9010,6 +9146,7 @@ impl Node {
                 parent_raw,
                 spec,
                 tracker_for_fiber,
+                running_for_fiber,
                 cmd_rx,
                 startup_tx,
             )
@@ -9025,6 +9162,7 @@ impl Node {
                 parent_raw,
                 spec,
                 tracker_for_fiber,
+                running_for_fiber,
                 cmd_rx,
                 startup_tx,
             )
@@ -9059,6 +9197,7 @@ impl Node {
                     },
                     cmd_tx,
                     tracker,
+                    running,
                 };
                 if parent_raw.is_none() {
                     self.shutdown_track.record_top_supervisor(handle.clone());

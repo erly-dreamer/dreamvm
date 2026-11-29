@@ -225,6 +225,15 @@ async fn manage_dynamic_worker(
 
 Every method above also provides a `_blocking` counterpart.
 
+To wait for a crashed child's replacement before calling it again, pass the
+crashed pid to `wait_for_restart` (or `wait_for_restart_blocking`) with a
+timeout. It returns the new instance once that instance has finished starting,
+`SupervisorOperationError::TimedOut` if none runs before the deadline, and
+`SupervisorStopped` if the supervisor gave up because its restart intensity ran
+out. The returned process was alive when the wait returned; like any process,
+it can exit afterwards. `SupervisorHandle::is_alive` turns `false` as soon as
+operations start failing with `SupervisorStopped`.
+
 ## Tie shared resources to a service's lifecycle
 
 `ServiceInitContext::resource_owner()` and `ServiceContext::resource_owner()`

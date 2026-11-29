@@ -4,15 +4,18 @@
 //! answers in the same order of checks.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::{
-    AutoShutdown, Child, ProcessExit, ProcessSpec, RestartType, Shutdown, ShutdownOutcome,
-    SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError, SupervisorChildStatus,
-    SupervisorHandle, SupervisorOperationError, SupervisorSpec, Vm, VmConfig, atom, home,
+    AutoShutdown, Child, ProcessExit, ProcessHandle, ProcessSpec, RestartType, Shutdown,
+    ShutdownOutcome, SpawnError, SpecError, SupervisorChildCounts, SupervisorChildStartError,
+    SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec, Vm,
+    VmConfig, atom, home,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::Atom;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn vm() -> Vm {
     Vm::start_blocking(VmConfig::new()).expect("VM boots")
@@ -411,5 +414,95 @@ fn a_panicking_child_factory_is_a_failed_start() {
         .expect("the supervisor still starts children");
 
     drop(supervisor);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// The running child `id`, as `which_children/1` reports it.
+fn running(supervisor: &SupervisorHandle, id: &str) -> ProcessHandle {
+    supervisor
+        .children_blocking()
+        .expect("which_children")
+        .into_iter()
+        .find_map(|child| match child.status {
+            SupervisorChildStatus::Running(handle) if child.id == atom(id) => Some(handle),
+            _ => None,
+        })
+        .expect("child is running")
+}
+
+#[test]
+fn wait_for_restart_returns_the_replacement_or_a_typed_failure() {
+    let vm = vm();
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(1, Duration::from_secs(60))
+                .child(worker("w")),
+        )
+        .expect("supervisor starts");
+    let first = running(&supervisor, "w");
+
+    // Nothing crashed: the wait ends at its deadline with a typed error.
+    let limit = Duration::from_millis(50);
+    let started = Instant::now();
+    match supervisor.wait_for_restart_blocking(atom("w"), &first.pid(), limit) {
+        Err(SupervisorOperationError::TimedOut { id, timeout }) => {
+            assert_eq!((id, timeout), (atom("w"), limit));
+        }
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    assert!(started.elapsed() >= limit);
+    assert!(matches!(
+        supervisor.wait_for_restart_blocking(atom("nobody"), &first.pid(), limit),
+        Err(SupervisorOperationError::NotFound(id)) if id == atom("nobody")
+    ));
+
+    // A crash: the wait returns the new, running instance.
+    assert!(first.exit("kill"));
+    let second = supervisor
+        .wait_for_restart_blocking(atom("w"), &first.pid(), TIMEOUT)
+        .expect("the supervisor restarts the child");
+    assert_ne!(second.pid(), first.pid());
+    assert!(second.is_alive());
+
+    // A second crash exceeds the intensity: the supervisor gives up.
+    assert!(second.exit("kill"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let gave_up = runtime.block_on(supervisor.wait_for_restart(atom("w"), &second.pid(), TIMEOUT));
+    assert!(
+        matches!(gave_up, Err(SupervisorOperationError::SupervisorStopped)),
+        "{gave_up:?}"
+    );
+    assert!(!supervisor.is_alive());
+    drop(supervisor);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn a_supervisor_that_gave_up_is_not_alive_once_its_operations_fail() {
+    let vm = vm();
+    for _ in 0..50 {
+        let supervisor = vm
+            .node()
+            .spawn_supervisor_blocking(
+                SupervisorSpec::new()
+                    .intensity(0, Duration::from_secs(60))
+                    .child(worker("w")),
+            )
+            .expect("supervisor starts");
+        assert!(running(&supervisor, "w").exit("kill"));
+        let deadline = Instant::now() + TIMEOUT;
+        while supervisor.count_children_blocking().is_ok() {
+            assert!(Instant::now() < deadline, "the supervisor never stopped");
+        }
+        assert!(
+            !supervisor.is_alive(),
+            "operations fail with SupervisorStopped, so the supervisor is not alive"
+        );
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

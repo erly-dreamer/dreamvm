@@ -297,8 +297,12 @@ siblings stop in reverse order and `spawn_supervisor` returns
 `SpecError::InitialChild { id, source }` (`SupervisorChildStartError`). Running
 trees support `start_child`, `terminate_child`, `restart_child`, `delete_child`,
 `children`, and `count_children` (and `_blocking` twins) on `SupervisorHandle`,
-reporting `SupervisorOperationError`. Keep BEAM `{M, F, A}` children under OTP
-supervisors so OTP owns their `start_link` handshake.
+reporting `SupervisorOperationError`. After a child crashes,
+`wait_for_restart(id, &crashed_pid, timeout)` returns the replacement once it
+has finished starting, `TimedOut` at the deadline, or `SupervisorStopped` when
+the supervisor gave up. `SupervisorHandle::is_alive` turns `false` as soon as
+operations start failing with `SupervisorStopped`. Keep BEAM `{M, F, A}`
+children under OTP supervisors so OTP owns their `start_link` handshake.
 
 ## Panic containment
 
