@@ -1,75 +1,97 @@
-# Examples
+# DREAM Examples
 
-Each directory under `examples/` is a standalone, buildable project with an
-automated test for the behavior it teaches. Work through the tracks in order, or
-jump directly to the scenario that matches your application.
+Each directory in `examples/` (`01` to `14`) is a self-contained, runnable
+project written for someone evaluating or learning DREAM from scratch. Every
+example includes a `dreamvm.toml` manifest, so you can `cd` into any directory
+and run `dreamvm run` and `dreamvm test` without setting environment variables
+or running external databases.
 
-> **Coming from Elixir, Erlang, or Gleam?** Start with
-> [embedded-elixir](embedded-elixir/), then [gleam-service](gleam-service/).
-> For the full stock-OTP Rustler NIF conformance oracle, see
-> [`acceptance/rustler_oracle/`](../acceptance/rustler_oracle/).
+Commands assume the toolchains from `mise install` are active in your shell. If
+you do not activate `mise` globally, prefix each command with `mise exec --`.
 
-## Reading Tip
+## How Every Example Is Organized
 
-Every example README begins with a plain-English **Why this matters** summary
-and a **`## File Map`** table showing which files hold **DREAM / domain code**
-versus **host, build, or test scaffolding**. Check the File Map first to see
-which files you would write yourself.
+Every example `README.md` follows the same five sections:
 
-Commands below assume the toolchains from `mise install` are active in your
-shell; if you do not activate `mise` globally, prefix any command with
-`mise exec --`.
+1. **The Everyday Problem:** The concrete backend problem the project solves and
+   the trade-offs of standard locks, channels, dynamic NIFs, or sleep-based
+   tests.
+2. **New Concepts in Plain English:** Short definitions of the 2 to 4 new
+   concepts introduced in that example, bridging Rust and BEAM terminology.
+3. **Step-by-Step Walkthrough:** Numbered `Step 1`, `Step 2`, ... matching the
+   `// Step 1`, `# Step 1`, or `%% Step 1` comments in the example's code.
+4. **File Map:** Files in recommended reading order, separating **DREAM domain
+   code** from commented **host, web, cluster, and build support** files.
+5. **Run and Test:** Zero-argument `dreamvm run` and `dreamvm test` commands,
+   plus an optional `### Try It Live` section with interactive commands such as
+   `dreamvm dev`, `dreamvm test --sim`, `dreamvm build`, and `dreamvm top`.
 
-## Track 1: Pure-Rust Actors, Supervision, and Durable Grains
+## Where Should You Start?
 
-Start here if you want BEAM's process model, supervision trees, or virtual
-actors in Rust without linking the BEAM bytecode engine or installing Erlang.
+- **Rust developer new to BEAM (actors, supervision, and Tokio integration):**
+  Start at [`01-rust-rate-limiter`](01-rust-rate-limiter/README.md), continue to
+  [`02-rust-supervised-workers`](02-rust-supervised-workers/README.md), and read
+  [`03-rust-process-homes`](03-rust-process-homes/README.md) for mixing async
+  I/O, blocking threads, and sequential fibers.
+- **Elixir developer adding Rust or adopting DREAM:**
+  Start at [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md)
+  (Elixir `use DreamVM.Grain`), then read
+  [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) to
+  port an existing Rustler NIF or write `#[bif(typed)]` functions, and
+  [`06-rust-and-elixir-services`](06-rust-and-elixir-services/README.md) for a
+  Rust program embedding a Mix project with `dreamvm dev` live reload.
+- **Erlang / OTP developer:**
+  Start at [`12-deterministic-sim-and-chaos`](12-deterministic-sim-and-chaos/README.md)
+  (`rebar3` Erlang tested under deterministic simulation), read
+  [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) for
+  sandboxed `.erl` rule evaluation, and see `-behaviour(dreamvm_grain)` in the
+  [durable grains guide](../docs/guides/durable-grains.md).
+- **Gleam developer:**
+  Start at [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) to
+  supervise and call a typed `#[term(tuple)]` Rust service from Gleam.
+- **Phoenix LiveView in Rust:**
+  Jump to [`10-phoenix-rust-liveview`](10-phoenix-rust-liveview/README.md) for
+  compile-time-checked `heex!` and `heex_svg!` views mounted through
+  `DreamVM.LiveView.Adapter`.
+- **Stateful virtual actors ("grains") and multi-node clusters:**
+  Read [`04-rust-durable-grains`](04-rust-durable-grains/README.md) (Rust) or
+  [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) (Elixir) on a
+  single node first, then step up to the 3-node cluster in
+  [`11-distributed-cluster-and-grains`](11-distributed-cluster-and-grains/README.md).
+- **Sandboxed tenant plugins, single-binary ops, or standalone `erly-*` crates:**
+  Read [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) for
+  synchronous `ScriptSandbox`, [`13-single-binary-and-ops`](13-single-binary-and-ops/README.md)
+  for `dreamvm build` (`build/ops_demo`), `dreamvm top`, and
+  `dreamvm inspect crashdump`, and
+  [`14-standalone-erly-inspector`](14-standalone-erly-inspector/README.md) for
+  parsing `.beam` and ETF bytes in pure Rust without linking the VM.
 
-| Example | Profile / Stack | What You Will See | Run / Test |
-| --- | --- | --- | --- |
-| [native-counter](native-counter/) | `actors` (Rust) | A typed `TypedGenServer` service with request/reply calls, casts, and clean VM drain | `cargo run --manifest-path examples/native-counter/Cargo.toml` |
-| [native-supervision](native-supervision/) | `actors` (Rust) | Automatic worker restart behind a stable registered name when a child crashes | `cargo run --manifest-path examples/native-supervision/Cargo.toml` |
-| [tokio-host](tokio-host/) | `actors` + Tokio (Rust) | Lending an existing application Tokio runtime to DREAM with async startup and drain | `cargo run --manifest-path examples/tokio-host/Cargo.toml` |
-| [process-homes](process-homes/) | `actors, fiber` (Rust) | One typed protocol across Async, Thread (with admission ceiling), and Fiber homes | `cargo run --manifest-path examples/process-homes/Cargo.toml` |
-| [durable-grains](durable-grains/) | `actors, grains` (Rust) | Keyed virtual actors with lazy wake, cycle-safe sagas, WAL crash replay, reminders, and schema upcasting | `cargo run --manifest-path examples/durable-grains/Cargo.toml` |
+## All Fourteen Examples at a Glance
 
-## Track 2: Embedding and Sandboxing BEAM
+| Example | Track and Profile | What You Will Build and Learn | Commands |
+| :--- | :--- | :--- | :--- |
+| [`01-rust-rate-limiter`](01-rust-rate-limiter/README.md) | Track 1: Pure Rust (`actors` + Tokio) | Per-workspace token-bucket `TypedGenServer`: calls, casts, `ServiceSpec::typed`, and lending the host Tokio runtime | `dreamvm run` / `dreamvm test` |
+| [`02-rust-supervised-workers`](02-rust-supervised-workers/README.md) | Track 1: Pure Rust (`actors`) | Supervised webhook dispatcher: a stable registered name across crashes, `Transient` restart intensity, and dynamic children | `dreamvm run` / `dreamvm test` |
+| [`03-rust-process-homes`](03-rust-process-homes/README.md) | Track 1: Pure Rust (`actors, fiber`) | Document ingestion across `Async` I/O, bounded `Thread` hashing (`thread_ceiling(1)`), and `Fiber` orchestration (`trap_exit`) | `dreamvm run` / `dreamvm test` |
+| [`04-rust-durable-grains`](04-rust-durable-grains/README.md) | Track 1: Pure Rust (`actors, grains`) | Payment ledger `GrainSpec` on `FsWalGrainStore`: `RequestId` dedup, `CallChain` transfers, recorded effect replay, reminders, and `upcast` | `dreamvm run` / `dreamvm test` |
+| [`05-sandboxed-tenant-rules`](05-sandboxed-tenant-rules/README.md) | Track 2: Sandbox (`beam-core`) | Synchronous promo rules in `ScriptSandbox` (`PureScript`): an `ErlangApp` `build.rs`, reduction budgets, a memory quota, blocked BIFs, and `with_audit_sink` | `dreamvm run` / `dreamvm test` |
+| [`06-rust-and-elixir-services`](06-rust-and-elixir-services/README.md) | Track 3: Polyglot (Rust embedding Mix) | `VmConfig::from_project()` embedding `beam/`: `DreamVM.Native.spawn_link`, `#[beam_module]`, a shared catalog resource, `inspect_state`, and `dreamvm dev` | `dreamvm run` / `dreamvm test` / `dreamvm dev` |
+| [`07-rust-bifs-and-rustler-nifs`](07-rust-bifs-and-rustler-nifs/README.md) | Track 3: Polyglot (Mix + Rust BIFs + Rustler) | Webhook HMAC verification comparing `#[bif(typed)]` (`dirty_cpu`) side by side with an unchanged statically linked `#[rustler::nif]` crate | `dreamvm run` / `dreamvm test` |
+| [`08-elixir-durable-grains`](08-elixir-durable-grains/README.md) | Track 3: Elixir (`use DreamVM.Grain`) | Store gift card grains with `storage_dir`: lazy wake, retry dedup, recorded receipt replay, card-to-card transfers, and passivation | `dreamvm run` / `dreamvm test` |
+| [`09-gleam-and-rust-workers`](09-gleam-and-rust-workers/README.md) | Track 3: Polyglot (Gleam + Rust) | Typed Gleam search app supervising a `#[term(tuple)]` Rust BM25 scorer through `dreamvm_native` with clean OTP shutdown | `dreamvm run` / `dreamvm test` |
+| [`10-phoenix-rust-liveview`](10-phoenix-rust-liveview/README.md) | Track 3: LiveView (`dreamvm-liveview`) | Real-time service status dashboard on Phoenix (`DreamVM.LiveView.Adapter`): `heex!`, `heex_svg!`, `KeyedRows`, and `HostProtocol` calls | `dreamvm run` / `dreamvm test` / `dreamvm dev` |
+| [`11-distributed-cluster-and-grains`](11-distributed-cluster-and-grains/README.md) | Track 4: Cluster (`actors, cluster, grains`) | 3-node pure-Rust `VmCluster`: per-member `enable_cluster_grains`, `migrate_to`, `Consistency` quorum, and `reconcile_branches` | `dreamvm run` / `dreamvm test` |
+| [`12-deterministic-sim-and-chaos`](12-deterministic-sim-and-chaos/README.md) | Track 4: Simulation (`[[test.sim]]`) | `rebar3` distributed job leases under `net,vfs` chaos: virtual-time jumps, fault shrinking, `.sim.cbor` reproducers, and `--replay` | `dreamvm run` / `dreamvm test` / `dreamvm test --sim` |
+| [`13-single-binary-and-ops`](13-single-binary-and-ops/README.md) | Track 4: Ops (`dreamvm build` + `dreamvm top`) | Packaging Elixir + Rust into `build/ops_demo` (`aot-only`) plus `dreamvm top` and `dreamvm inspect crashdump` | `dreamvm run` / `dreamvm test` / `dreamvm build` |
+| [`14-standalone-erly-inspector`](14-standalone-erly-inspector/README.md) | Track 5: Standalone (`erly-beam` + `erly-etf`) | Pure-Rust tool parsing `.beam` chunks, MD5 digests, and ETF payloads without linking the DREAM VM | `dreamvm run` / `dreamvm test` |
 
-Embed Erlang or Elixir inside a Rust host, from synchronous, Tokio-free rule
-evaluation to live-reloaded Elixir modules.
+Run each command from inside the example directory, for example
+`cd examples/01-rust-rate-limiter`.
 
-| Example | Profile / Stack | What You Will See | Run / Test |
-| --- | --- | --- | --- |
-| [script-sandbox](script-sandbox/) | `beam-core` (Rust + Erlang) | In-process BEAM rule evaluation with call restrictions, a reduction budget, and a binary quota | `cargo run --locked --manifest-path examples/script-sandbox/Cargo.toml` |
-| [calling-beam](calling-beam/) | `full` (Rust + Erlang + Elixir) | Calling stdlib and compiled Elixir modules via typed imports, eval, deferred replies, and typed failures | `cargo test --manifest-path examples/calling-beam/Cargo.toml` |
-| [embedded-rules](embedded-rules/) | `full` + `dreamvm-build` (Rust + Erlang) | Cargo compiling and bundling an Erlang app into a standalone Rust binary with two-way calls | `cargo run --manifest-path examples/embedded-rules/Cargo.toml` |
-| [embedded-elixir](embedded-elixir/) | `full` + Tokio (Rust + Elixir) | Filesystem-backed Elixir calling a typed Rust service with live reload and OTP `:sys` inspection | `cargo test --frozen --manifest-path examples/embedded-elixir/Cargo.toml` |
+## Related Projects
 
-## Track 3: Polyglot Erlang, Elixir, and Gleam
-
-Attach Rust handlers and supervised services directly to OTP behaviors, Gleam
-applications, and cross-language test suites.
-
-| Example | Profile / Stack | What You Will See | Run / Test |
-| --- | --- | --- | --- |
-| [native-event-handler](native-event-handler/) | `full` (Rust + OTP `gen_event`) | Linked Rust `#[bif]` callbacks implementing an OTP `gen_event` handler inside the real event manager | `cargo test --manifest-path examples/native-event-handler/Cargo.toml` |
-| [gleam-service](gleam-service/) | `full` + `dreamvm-build` (Gleam + OTP + Rust) | A Gleam OTP application starting, calling, and cleanly stopping a supervised Rust service | `cargo test --manifest-path examples/gleam-service/Cargo.toml` |
-| [interop-testing](interop-testing/) | `full` + `dreamvm-test` (Rust + Erlang) | Inline Erlang compilation for fast tests alongside committed `.beam` fixtures verified against OTP | `cargo test --manifest-path examples/interop-testing/Cargo.toml` |
-
-## Track 4: LiveView and NIF Migration
-
-Full-framework Phoenix LiveView integration and migrating existing Rustler NIF
-projects onto DREAM.
-
-| Example | Profile / Stack | What You Will See | Run / Test |
-| --- | --- | --- | --- |
-| [tokenboard](tokenboard/) | `full` + `dreamvm-liveview` (Rust + Phoenix) | Typed Rust LiveView assigns, events, components, and escaped templates served over real Phoenix | See [tokenboard/README.md](tokenboard/README.md) |
-
-## Additional references
-
-- The independent [Phoenix acceptance application](../acceptance/phoenix_app/)
+- The [Phoenix acceptance application](../acceptance/phoenix_app/README.md)
   exercises BEAM-only Phoenix LiveView, Channels, PubSub, Presence, TLS, and
   LiveDashboard.
-- The [Rust process cookbook](../docs/guides/cookbook.md) and the
-  [assembly guide](../docs/reference/rust-sdk/assembly.md) cover additional
-  patterns and packaging workflows.
+- The [Rustler NIF oracle](../acceptance/rustler_oracle/README.md) runs a stock
+  OTP Rustler conformance suite against DREAM.

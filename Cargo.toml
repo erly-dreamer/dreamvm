@@ -66,11 +66,6 @@ exclude = [
     "tests/external-consumers/gleam-cache-oracle",
 ]
 
-[patch.crates-io]
-# Standalone SDK examples name the published crate; this patch resolves the
-# local implementation while the SDK is unpublished.
-dreamvm = { path = "crates/dreamvm" }
-
 [workspace.package]
 version = "0.1.0-dev"
 edition = "2024"

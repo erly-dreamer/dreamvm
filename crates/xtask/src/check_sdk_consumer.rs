@@ -1,10 +1,142 @@
 //! SDK consumer check: compiles and tests the public Rust facade from external consumer workspaces.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cargo_metadata::{DependencyKind, MetadataCommand};
+
+use DependencyKind::{Build, Development, Normal};
+
+/// How a standalone consumer selects the `dreamvm` facade.
+enum Profile {
+    /// `dreamvm` with its default (`full`) features.
+    Default,
+    /// `dreamvm` with default features off and exactly these features.
+    Features(&'static [&'static str]),
+    /// No direct `dreamvm` dependency, and no `dreamvm-*` package at all in
+    /// the normal graph (standalone `erly-*` crates).
+    Standalone,
+    /// No direct `dreamvm` dependency; the graph is not otherwise limited.
+    Unchecked,
+}
+
+/// A standalone Cargo project outside the root workspace that consumes the
+/// public crates the way an application would.
+struct Consumer {
+    /// Directory holding `Cargo.toml`, relative to the workspace root.
+    dir: &'static str,
+    /// Cargo package name.
+    package: &'static str,
+    /// Exactly the declared dependencies the manifest may name.
+    dependencies: &'static [(&'static str, DependencyKind)],
+    profile: Profile,
+    /// Whether `cargo test` runs the tests or only compiles them.
+    run_tests: bool,
+}
+
+/// Every Cargo manifest under `examples/` plus the LiveView parity harness.
+/// Examples whose Rust code is a leaf crate built by `dreamvm` itself (07, 09,
+/// 10, 13) are exercised by `dreamvm run` and `dreamvm test` instead.
+const EXAMPLES: &[Consumer] = &[
+    Consumer {
+        dir: "examples/01-rust-rate-limiter",
+        package: "rust-rate-limiter",
+        dependencies: &[("dreamvm", Normal), ("tokio", Normal)],
+        profile: Profile::Features(&["actors"]),
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/02-rust-supervised-workers",
+        package: "rust-supervised-workers",
+        dependencies: &[("dreamvm", Normal)],
+        profile: Profile::Features(&["actors"]),
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/03-rust-process-homes",
+        package: "rust-process-homes",
+        dependencies: &[("dreamvm", Normal), ("tokio", Normal)],
+        profile: Profile::Features(&["actors", "fiber"]),
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/04-rust-durable-grains",
+        package: "rust-durable-grains",
+        dependencies: &[("dreamvm", Normal), ("tempfile", Normal), ("tokio", Normal)],
+        profile: Profile::Features(&["actors", "grains"]),
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/05-sandboxed-tenant-rules",
+        package: "sandboxed-tenant-rules",
+        dependencies: &[("dreamvm", Normal), ("dreamvm-build", Build)],
+        profile: Profile::Features(&["beam-core"]),
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/06-rust-and-elixir-services",
+        package: "rust-and-elixir-services",
+        dependencies: &[("dreamvm", Normal)],
+        profile: Profile::Default,
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/11-distributed-cluster-and-grains",
+        package: "distributed-cluster-and-grains",
+        dependencies: &[("dreamvm", Normal), ("tokio", Normal)],
+        profile: Profile::Features(&["actors", "cluster", "grains"]),
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/12-deterministic-sim-and-chaos/rust",
+        package: "lease-sim-tests",
+        dependencies: &[("dreamvm-test", Development)],
+        profile: Profile::Unchecked,
+        run_tests: true,
+    },
+    Consumer {
+        dir: "examples/14-standalone-erly-inspector",
+        package: "standalone-erly-inspector",
+        dependencies: &[
+            ("erly-beam", Normal),
+            ("erly-etf", Normal),
+            ("erly-symbols", Normal),
+        ],
+        profile: Profile::Standalone,
+        run_tests: true,
+    },
+    // The LiveView parity harness's real HTTP/WebSocket differential needs an
+    // explicitly prepared Phoenix application (`just liveview-parity`), so
+    // only its binary and test targets are compiled here.
+    Consumer {
+        dir: "acceptance/liveview_parity",
+        package: "dreamvm-liveview-parity",
+        dependencies: &[
+            ("dreamvm", Normal),
+            ("dreamvm-liveview", Normal),
+            ("dreamvm-acceptance", Development),
+            ("dreamvm-test", Development),
+            ("tokio", Development),
+            ("serde_json", Development),
+        ],
+        profile: Profile::Default,
+        run_tests: false,
+    },
+];
+
+/// Packages that only the BEAM bytecode engine needs. A `dreamvm` profile
+/// without `beam-core` or `full` must not link any of them.
+fn is_beam_engine_package(name: &str) -> bool {
+    matches!(
+        name,
+        "dreamvm-ets"
+            | "dreamvm-bif-io"
+            | "dreamvm-core-code"
+            | "dreamvm-core-exec"
+            | "dreamvm-core-jit"
+    ) || (name.starts_with("dreamvm-bif-") && name != "dreamvm-core-bif")
+}
 
 pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
     let root = MetadataCommand::new()
@@ -19,118 +151,7 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         .workspace_root
         .join("tests/external-consumers/rustler-allocator-declined/Cargo.toml");
 
-    let native_only = HashSet::from([("dreamvm".to_owned(), DependencyKind::Normal)]);
-    let embedded_rules = HashSet::from([
-        ("dreamvm".to_owned(), DependencyKind::Normal),
-        ("dreamvm-build".to_owned(), DependencyKind::Build),
-    ]);
-    let native_with_tokio = HashSet::from([
-        ("dreamvm".to_owned(), DependencyKind::Normal),
-        ("tokio".to_owned(), DependencyKind::Normal),
-    ]);
-    let interop_test = HashSet::from([
-        ("dreamvm".to_owned(), DependencyKind::Normal),
-        ("dreamvm-test".to_owned(), DependencyKind::Development),
-    ]);
-    let examples = [
-        (
-            "native-counter",
-            "dreamvm-native-counter-example",
-            native_only.clone(),
-        ),
-        (
-            "native-supervision",
-            "dreamvm-native-supervision-example",
-            native_only.clone(),
-        ),
-        (
-            "gleam-service",
-            "dreamvm-gleam-service-example",
-            HashSet::from([
-                ("dreamvm".to_owned(), DependencyKind::Normal),
-                ("dreamvm-build".to_owned(), DependencyKind::Build),
-                ("dreamvm-test".to_owned(), DependencyKind::Development),
-                ("tempfile".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-        (
-            "native-event-handler",
-            "dreamvm-native-event-handler-example",
-            HashSet::from([
-                ("dreamvm".to_owned(), DependencyKind::Normal),
-                (
-                    "dreamvm-test-support".to_owned(),
-                    DependencyKind::Development,
-                ),
-                ("dreamvm-test".to_owned(), DependencyKind::Development),
-                ("tempfile".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-        (
-            "tokenboard",
-            "dreamvm-tokenboard-example",
-            HashSet::from([
-                ("dreamvm".to_owned(), DependencyKind::Normal),
-                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
-            ]),
-        ),
-        (
-            "acceptance/liveview_parity",
-            "dreamvm-liveview-parity",
-            HashSet::from([
-                ("dreamvm".to_owned(), DependencyKind::Normal),
-                ("dreamvm-liveview".to_owned(), DependencyKind::Normal),
-                ("dreamvm-acceptance".to_owned(), DependencyKind::Development),
-                ("dreamvm-test".to_owned(), DependencyKind::Development),
-                ("tokio".to_owned(), DependencyKind::Development),
-                ("serde_json".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-        (
-            "embedded-rules",
-            "dreamvm-embedded-rules-example",
-            embedded_rules,
-        ),
-        (
-            "embedded-elixir",
-            "dreamvm-embedded-elixir-example",
-            native_with_tokio.clone(),
-        ),
-        (
-            "calling-beam",
-            "dreamvm-calling-beam-example",
-            native_only.clone(),
-        ),
-        (
-            "process-homes",
-            "dreamvm-process-homes-example",
-            native_only.clone(),
-        ),
-        (
-            "tokio-host",
-            "dreamvm-tokio-host-example",
-            native_with_tokio,
-        ),
-        (
-            "interop-testing",
-            "dreamvm-interop-testing-example",
-            interop_test,
-        ),
-        (
-            "script-sandbox",
-            "dreamvm-script-sandbox-example",
-            native_only,
-        ),
-        (
-            "durable-grains",
-            "dreamvm-durable-grains-example",
-            HashSet::from([
-                ("dreamvm".to_owned(), DependencyKind::Normal),
-                ("tokio".to_owned(), DependencyKind::Normal),
-                ("tempfile".to_owned(), DependencyKind::Development),
-            ]),
-        ),
-    ];
+    let examples = EXAMPLES;
 
     // Resolve the standalone consumer and example graphs concurrently, once per
     // manifest (`graph.packages` already holds each package's declared
@@ -144,18 +165,15 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         let fixture_handle = s.spawn(|| MetadataCommand::new().manifest_path(&manifest).exec());
         let example_handles: Vec<_> = examples
             .iter()
-            .map(|(name, _, _)| {
-                let rel = if name.contains('/') {
-                    format!("{name}/Cargo.toml")
-                } else {
-                    format!("examples/{name}/Cargo.toml")
-                };
-                let example_manifest = root.workspace_root.join(rel);
+            .map(|example| {
+                let example_manifest = root.workspace_root.join(example.dir).join("Cargo.toml");
                 s.spawn(move || {
                     MetadataCommand::new()
                         .manifest_path(&example_manifest)
                         .exec()
-                        .map_err(|error| format!("could not resolve {name} graph: {error}"))
+                        .map_err(|error| {
+                            format!("could not resolve {} graph: {error}", example.dir)
+                        })
                 })
             })
             .collect();
@@ -485,200 +503,18 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         ));
     }
 
-    for ((name, package_name, expected_dependencies), graph_result) in
-        examples.iter().zip(example_graph_results)
-    {
+    for (example, graph_result) in examples.iter().zip(example_graph_results) {
         let graph = graph_result?;
-        let example_package = graph
-            .packages
-            .iter()
-            .find(|package| package.name.as_str() == *package_name)
-            .ok_or_else(|| format!("examples must include {package_name}"))?;
-        let example_dependencies = dependencies(example_package);
-        if &example_dependencies != expected_dependencies {
-            return Err(format!(
-                "{name} has unexpected dependencies: found {example_dependencies:?}, expected {expected_dependencies:?}"
-            ));
-        }
-
-        if *name == "durable-grains" {
-            let sdk = example_package
-                .dependencies
-                .iter()
-                .find(|dependency| dependency.name == "dreamvm")
-                .ok_or_else(|| "durable-grains must depend on dreamvm".to_owned())?;
-            let requested: HashSet<&str> = sdk.features.iter().map(String::as_str).collect();
-            let expected = HashSet::from(["actors", "grains"]);
-            if sdk.uses_default_features || requested != expected {
-                return Err(format!(
-                    "durable-grains must disable default features and request `actors` + `grains`; default_features={}, features={:?}",
-                    sdk.uses_default_features, sdk.features
-                ));
-            }
-            let forbidden_beam_packages = [
-                "dreamvm-ets",
-                "dreamvm-bif-io",
-                "dreamvm-core-code",
-                "dreamvm-core-exec",
-                "dreamvm-core-jit",
-            ];
-            let forbidden_found = graph
-                .packages
-                .iter()
-                .map(|package| package.name.as_str())
-                .filter(|pkg| {
-                    forbidden_beam_packages.contains(pkg)
-                        || (pkg.starts_with("dreamvm-bif-") && *pkg != "dreamvm-core-bif")
-                })
-                .collect::<Vec<_>>();
-            if !forbidden_found.is_empty() {
-                return Err(format!(
-                    "durable-grains (`actors, grains`) graph links BEAM engine packages: {forbidden_found:?}"
-                ));
-            }
-        }
-
-        if matches!(
-            *name,
-            "native-counter" | "native-supervision" | "process-homes" | "tokio-host"
-        ) {
-            let sdk = example_package
-                .dependencies
-                .iter()
-                .find(|dependency| dependency.name == "dreamvm")
-                .ok_or_else(|| format!("{name} must depend on dreamvm"))?;
-            let valid_features = match (*name, sdk.features.as_slice()) {
-                ("native-counter" | "native-supervision" | "tokio-host", [f]) => f == "actors",
-                ("process-homes", [f]) => f == "native-processes",
-                ("process-homes", [a, b]) => {
-                    (a == "actors" && b == "fiber") || (a == "fiber" && b == "actors")
-                }
-                _ => false,
-            };
-            if sdk.uses_default_features || !valid_features {
-                return Err(format!(
-                    "{name} must request only `actors` (or `actors` + `fiber` / legacy `native-processes` for process-homes); default_features={}, features={:?}",
-                    sdk.uses_default_features, sdk.features
-                ));
-            }
-        }
-
-        if *name == "script-sandbox" {
-            let sdk = example_package
-                .dependencies
-                .iter()
-                .find(|dependency| dependency.name == "dreamvm")
-                .ok_or_else(|| "script-sandbox must depend on dreamvm".to_owned())?;
-            if sdk.uses_default_features
-                || !matches!(sdk.features.as_slice(), [f] if f == "beam-core")
-            {
-                return Err(format!(
-                    "script-sandbox must disable default features and request only `beam-core`; default_features={}, features={:?}",
-                    sdk.uses_default_features, sdk.features
-                ));
-            }
-            let sandbox_manifest = root
-                .workspace_root
-                .join("examples/script-sandbox/Cargo.toml");
-            let tree_out = Command::new("cargo")
-                .current_dir(&root.workspace_root)
-                .env("CARGO_TARGET_DIR", root.target_directory.as_str())
-                .args([
-                    "tree",
-                    "--frozen",
-                    "--manifest-path",
-                    sandbox_manifest.as_str(),
-                    "-e",
-                    "normal",
-                    "--prefix",
-                    "none",
-                ])
-                .output()
-                .map_err(|error| {
-                    format!("failed to inspect `script-sandbox` dependency tree: {error}")
-                })?;
-            if !tree_out.status.success() {
-                return Err(format!(
-                    "`cargo tree` failed for `script-sandbox`:\n{}",
-                    String::from_utf8_lossy(&tree_out.stderr)
-                ));
-            }
-            let tree_stdout = String::from_utf8_lossy(&tree_out.stdout);
-            let forbidden = [
-                "tokio",
-                "mio",
-                "corosensei",
-                "ring",
-                "libz-sys",
-                "zstd-sys",
-                "dreamvm-cluster",
-                "memmap2",
-            ];
-            let mut found_forbidden = Vec::new();
-            for line in tree_stdout.lines() {
-                let Some(pkg) = line.split_whitespace().next() else {
-                    continue;
-                };
-                if forbidden.contains(&pkg) || pkg.starts_with("cranelift") {
-                    found_forbidden.push(pkg.to_owned());
-                }
-            }
-            found_forbidden.sort();
-            found_forbidden.dedup();
-            if !found_forbidden.is_empty() {
-                return Err(format!(
-                    "`script-sandbox` (`beam-core`) graph must pull 0 forbidden packages, found: {found_forbidden:?}"
-                ));
-            }
-        }
-
-        if graph
-            .packages
-            .iter()
-            .any(|package| package.name.as_str() == "dreamvm-cli")
-        {
-            return Err(format!("{name} must not pull in dreamvm-cli"));
-        }
-        let archive_features = graph
-            .resolve
-            .as_ref()
-            .into_iter()
-            .flat_map(|resolve| &resolve.nodes)
-            .flat_map(|node| &node.features)
-            .filter(|feature| matches!(feature.as_str(), "embedded-otp" | "embedded-elixir"))
-            .collect::<Vec<_>>();
-        if !archive_features.is_empty() {
-            return Err(format!(
-                "{name} must not enable embedded runtime archives; found {archive_features:?}"
-            ));
-        }
-
-        if matches!(
-            *name,
-            "native-counter" | "native-supervision" | "process-homes" | "tokio-host"
-        ) {
-            let forbidden_native_packages = [
-                "dreamvm-ets",
-                "dreamvm-cluster",
-                "dreamvm-bif-io",
-                "dreamvm-core-code",
-                "dreamvm-core-exec",
-                "dreamvm-core-jit",
-            ];
-            let forbidden_found = graph
-                .packages
-                .iter()
-                .map(|package| package.name.as_str())
-                .filter(|name| {
-                    forbidden_native_packages.contains(name)
-                        || (name.starts_with("dreamvm-bif-") && *name != "dreamvm-core-bif")
-                })
-                .collect::<Vec<_>>();
-            if !forbidden_found.is_empty() {
-                return Err(format!(
-                    "native-only {name} graph links BEAM engine packages: {forbidden_found:?}"
-                ));
-            }
+        check_example_graph(example, &graph)?;
+        if let Profile::Features(wanted) = example.profile {
+            let manifest = root.workspace_root.join(example.dir).join("Cargo.toml");
+            let linked = normal_build_packages(
+                example.dir,
+                root.workspace_root.as_str(),
+                root.target_directory.as_str(),
+                manifest.as_str(),
+            )?;
+            check_profile_closure(example.dir, wanted, &linked)?;
         }
     }
 
@@ -933,13 +769,10 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                     if index >= examples_ref.len() {
                         break;
                     }
-                    let (name, _, _) = &examples_ref[index];
-                    let rel = if name.contains('/') {
-                        format!("{name}/Cargo.toml")
-                    } else {
-                        format!("examples/{name}/Cargo.toml")
-                    };
-                    let example_manifest = root_ref.workspace_root.join(rel);
+                    let example = &examples_ref[index];
+                    let name = example.dir;
+                    let example_manifest =
+                        root_ref.workspace_root.join(example.dir).join("Cargo.toml");
                     let mut command = Command::new("cargo");
                     command
                         .current_dir(&root_ref.workspace_root)
@@ -951,21 +784,18 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                             example_manifest.as_str(),
                             "--all-targets",
                         ]);
-                    // The LiveView parity harness's real HTTP/WebSocket differential needs
-                    // an explicitly prepared Phoenix application (`just liveview-parity`).
-                    // Compile its binary and test targets here without starting Phoenix.
-                    if *name == "acceptance/liveview_parity" {
+                    if !example.run_tests {
                         command.arg("--no-run");
                     }
                     let outcome = match command.output() {
                         Ok(output) if output.status.success() => Ok(()),
                         Ok(output) => Err(format!(
-                            "{name} example failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
+                            "{name} failed (exit {}):\nstdout:\n{}\nstderr:\n{}",
                             output.status.code().unwrap_or(-1),
                             String::from_utf8_lossy(&output.stdout),
                             String::from_utf8_lossy(&output.stderr),
                         )),
-                        Err(error) => Err(format!("failed to check {name} example: {error}")),
+                        Err(error) => Err(format!("failed to check {name}: {error}")),
                     };
                     *results_ref[index].lock().expect("example slot lock") = Some(outcome);
                 }
@@ -981,4 +811,173 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
 
     eprintln!("check-sdk-consumer: ok");
     Ok(())
+}
+
+/// Check one standalone consumer's declared dependencies, `dreamvm` profile,
+/// and resolved package graph.
+fn check_example_graph(example: &Consumer, graph: &cargo_metadata::Metadata) -> Result<(), String> {
+    let name = example.dir;
+    let package = graph
+        .packages
+        .iter()
+        .find(|package| package.name.as_str() == example.package)
+        .ok_or_else(|| format!("{name} must define package {}", example.package))?;
+    let found: HashSet<(String, DependencyKind)> = package
+        .dependencies
+        .iter()
+        .map(|dependency| (dependency.name.to_string(), dependency.kind))
+        .collect();
+    let expected: HashSet<(String, DependencyKind)> = example
+        .dependencies
+        .iter()
+        .map(|(dependency, kind)| ((*dependency).to_owned(), *kind))
+        .collect();
+    if found != expected {
+        return Err(format!(
+            "{name} has unexpected dependencies: found {found:?}, expected {expected:?}"
+        ));
+    }
+
+    let linked: Vec<&str> = graph
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    let sdk = package
+        .dependencies
+        .iter()
+        .find(|dependency| dependency.name == "dreamvm");
+    match (&example.profile, sdk) {
+        (Profile::Default, Some(sdk)) => {
+            if !sdk.uses_default_features {
+                return Err(format!(
+                    "{name} must use the default `dreamvm` features; features={:?}",
+                    sdk.features
+                ));
+            }
+        }
+        (Profile::Features(wanted), Some(sdk)) => {
+            let requested: HashSet<&str> = sdk.features.iter().map(String::as_str).collect();
+            let wanted_set: HashSet<&str> = wanted.iter().copied().collect();
+            if sdk.uses_default_features || requested != wanted_set {
+                return Err(format!(
+                    "{name} must disable default features and request exactly {wanted:?}; default_features={}, features={:?}",
+                    sdk.uses_default_features, sdk.features
+                ));
+            }
+        }
+        (Profile::Standalone, None) => {
+            let runtime: Vec<&str> = linked
+                .iter()
+                .copied()
+                .filter(|package| package.starts_with("dreamvm"))
+                .collect();
+            if !runtime.is_empty() {
+                return Err(format!(
+                    "{name} uses standalone crates only but links {runtime:?}"
+                ));
+            }
+        }
+        (Profile::Unchecked, None) => {}
+        (_, Some(_)) => return Err(format!("{name} must not depend on `dreamvm` directly")),
+        (_, None) => return Err(format!("{name} must depend on `dreamvm`")),
+    }
+
+    if linked.contains(&"dreamvm-cli") {
+        return Err(format!("{name} must not pull in dreamvm-cli"));
+    }
+    let archive_features = graph
+        .resolve
+        .as_ref()
+        .into_iter()
+        .flat_map(|resolve| &resolve.nodes)
+        .flat_map(|node| &node.features)
+        .filter(|feature| matches!(feature.as_str(), "embedded-otp" | "embedded-elixir"))
+        .collect::<Vec<_>>();
+    if !archive_features.is_empty() {
+        return Err(format!(
+            "{name} must not enable embedded runtime archives; found {archive_features:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The packages `cargo tree` reports for an example's normal (non-dev,
+/// non-build) dependency graph. Unlike `cargo metadata`, this is the graph
+/// Cargo actually builds, so a weak `dep?/feature` reference does not count as
+/// linking `dep`.
+fn normal_build_packages(
+    name: &str,
+    workspace_root: &str,
+    target_dir: &str,
+    manifest: &str,
+) -> Result<BTreeSet<String>, String> {
+    let tree_out = Command::new("cargo")
+        .current_dir(workspace_root)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .args([
+            "tree",
+            "--frozen",
+            "--manifest-path",
+            manifest,
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .map_err(|error| format!("failed to inspect the {name} dependency tree: {error}"))?;
+    if !tree_out.status.success() {
+        return Err(format!(
+            "`cargo tree` failed for {name}:\n{}",
+            String::from_utf8_lossy(&tree_out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&tree_out.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// A feature-selected `dreamvm` profile links only what it asks for:
+/// - without `beam-core`, none of the BEAM engine packages, and no
+///   `dreamvm-cluster` unless `cluster` is requested;
+/// - with `beam-core`, which evaluates BEAM code synchronously, no Tokio,
+///   fibers, TLS, compression, clustering, or Cranelift code generator.
+fn check_profile_closure(
+    name: &str,
+    wanted: &[&str],
+    linked: &BTreeSet<String>,
+) -> Result<(), String> {
+    let excluded = |package: &str| {
+        if wanted.contains(&"beam-core") {
+            matches!(
+                package,
+                "tokio"
+                    | "mio"
+                    | "corosensei"
+                    | "ring"
+                    | "libz-sys"
+                    | "zstd-sys"
+                    | "dreamvm-cluster"
+                    | "memmap2"
+            ) || package.starts_with("cranelift")
+        } else {
+            is_beam_engine_package(package)
+                || (package == "dreamvm-cluster" && !wanted.contains(&"cluster"))
+        }
+    };
+    let found: Vec<&str> = linked
+        .iter()
+        .map(String::as_str)
+        .filter(|package| excluded(package))
+        .collect();
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} ({wanted:?}) links packages its profile excludes: {found:?}"
+        ))
+    }
 }

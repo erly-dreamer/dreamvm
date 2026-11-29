@@ -166,6 +166,11 @@
 //!   Files allowed to still carry violations are listed with a reason in
 //!   `crates/xtask/doc-style-baseline.txt`, a ledger that only shrinks. Wired
 //!   into `just gate`.
+//! - `check-examples`: static shape check for the numbered `examples/NN-name/`
+//!   projects: contiguous numbering, a `dreamvm.toml`, a link from
+//!   `examples/README.md`, the five README sections, tracked File Map paths,
+//!   and README walkthrough steps that match the code's `Step N:` comments.
+//!   Wired into `just gate`.
 //! - `surface-inventory [--write]`: renders
 //!   `docs/reference/rust-sdk/surface-inventory.md` from the shipped surface (the
 //!   `#[bif]` attributes + their `stability:` tags and `dreamvm`'s
@@ -203,6 +208,7 @@ mod check_compat_matrix;
 mod check_determinism_hygiene;
 mod check_doc_links;
 mod check_doc_style;
+mod check_examples;
 mod check_layers;
 mod check_parity_hygiene;
 mod check_profiles;
@@ -315,6 +321,7 @@ pub(crate) fn main() {
         Some("check-compat-matrix") => exit_on_err(check_compat_matrix::cmd_check_compat_matrix()),
         Some("check-doc-links") => exit_on_err(check_doc_links::cmd_check_doc_links()),
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
+        Some("check-examples") => exit_on_err(check_examples::cmd_check_examples()),
         Some("check-parity-hygiene") => {
             let write = args.any(|a| a == "--write-baseline");
             exit_on_err(check_parity_hygiene::cmd_check_parity_hygiene(write))
@@ -594,6 +601,10 @@ pub(crate) fn usage() {
     eprintln!(
         "  check-doc-style       enforce the double-hyphen rule on docs/ and the top-level \
          *.md files; CLI flags, code blocks, tables and links are exempt; fast-fail gate"
+    );
+    eprintln!(
+        "  check-examples        numbered examples/NN-name/ projects: dreamvm.toml, index link, \
+         the five README sections, tracked File Map paths, matching Step N comments"
     );
     eprintln!(
         "  check-parity-hygiene  shrink-only anti-drift check blocking ERTS-costume symbols, \
@@ -930,27 +941,13 @@ fn cmd_preflight() -> Result<(), String> {
                 "check",
                 "--lint",
                 "--deny-lints",
+                // The lint walks each directory recursively (skipping `target/`
+                // and dot directories), so new examples are covered as they land.
+                "examples",
                 "acceptance/liveview_parity/src",
                 "acceptance/liveview_parity/tests",
-                "examples/gleam-service/src",
-                "examples/gleam-service/tests",
-                "examples/native-event-handler/src",
-                "examples/native-event-handler/tests",
-                "examples/tokenboard/src",
                 "crates/dreamvm-liveview/src",
                 "crates/dreamvm-liveview/tests",
-                "examples/embedded-rules/src",
-                "examples/embedded-rules/tests",
-                "examples/embedded-elixir/src",
-                "examples/embedded-elixir/tests",
-                "examples/calling-beam/src",
-                "examples/calling-beam/tests",
-                "examples/interop-testing/src",
-                "examples/interop-testing/tests",
-                "examples/native-counter/src",
-                "examples/native-supervision/src",
-                "examples/process-homes/src",
-                "examples/tokio-host/src",
                 "tests/external-consumers/native-sdk/src",
             ],
             None,
@@ -1026,6 +1023,7 @@ fn cmd_preflight() -> Result<(), String> {
         ),
         ("xtask check-doc-links", &["xtask", "check-doc-links"], None),
         ("xtask check-doc-style", &["xtask", "check-doc-style"], None),
+        ("xtask check-examples", &["xtask", "check-examples"], None),
         (
             "xtask check-parity-hygiene",
             &["xtask", "check-parity-hygiene"],

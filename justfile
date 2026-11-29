@@ -116,6 +116,7 @@ integrity-core: _guard-cargo-target
     sweep_step "compat matrix"         'cargo xtask check-compat-matrix'
     sweep_step "doc links"             'cargo xtask check-doc-links'
     sweep_step "doc style"             'cargo xtask check-doc-style'
+    sweep_step "examples"              'cargo xtask check-examples'
     sweep_step "parity hygiene"        'cargo xtask check-parity-hygiene'
     sweep_step "determinism hygiene"   'cargo xtask check-determinism-hygiene'
     sweep_step "surface inventory"     'cargo xtask surface-inventory'
@@ -202,7 +203,9 @@ gate: _guard-cargo-target
     sweep_step "SDK consumers" 'cargo xtask check-sdk-consumer'
     sweep_step "gleam-cache oracle" 'cargo xtask check-gleam-cache-oracle'
     sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm --no-fail-fast'
-    sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- check --lint --deny-lints acceptance/liveview_parity/src acceptance/liveview_parity/tests examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/gleam-service/src examples/gleam-service/tests examples/native-event-handler/src examples/native-event-handler/tests examples/tokenboard/src crates/dreamvm-liveview/src crates/dreamvm-liveview/tests examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
+    # The lint walks directories recursively, so naming `examples` covers each
+    # example as it lands.
+    sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- check --lint --deny-lints examples acceptance/liveview_parity/src acceptance/liveview_parity/tests crates/dreamvm-liveview/src crates/dreamvm-liveview/tests tests/external-consumers/native-sdk/src'
     # Last because that is the honest reading order, so a red corpus verdict
     # arrives alongside whatever else broke instead of masking it.
     sweep_step "corpus coverage" 'cargo xtask corpus-coverage --check'
