@@ -6461,7 +6461,9 @@ impl SupervisorHandle {
     ///
     /// Use it after a child crashed to wait for its replacement. The
     /// supervisor answers only once the replacement has finished starting, so
-    /// the returned process is ready for calls.
+    /// the returned process is ready for calls. The result is a snapshot: the
+    /// process was alive when the wait returned and can exit at any time
+    /// after, like any other process.
     ///
     /// ```
     /// # use std::time::Duration;
@@ -6492,7 +6494,8 @@ impl SupervisorHandle {
     /// # Errors
     ///
     /// Returns [`SupervisorOperationError::TimedOut`] when no new instance runs
-    /// by the deadline, [`SupervisorOperationError::NotFound`] when the
+    /// by the deadline (one deadline, `timeout` from the call, bounds the whole
+    /// wait), [`SupervisorOperationError::NotFound`] when the
     /// supervisor has no child `id`, and
     /// [`SupervisorOperationError::SupervisorStopped`] when the supervisor
     /// stopped, for example because its restart intensity ran out.
@@ -6502,37 +6505,12 @@ impl SupervisorHandle {
         previous: &Pid,
         timeout: Duration,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
-        let timed_out = || SupervisorOperationError::TimedOut {
-            id: id.clone(),
-            timeout,
-        };
-        crate::blocking::run(|| {
-            let deadline = dreamvm_core_actor::instant_after(timeout);
-            loop {
-                let children = self
-                    .enqueue_cmd(|reply| SupCommand::WhichChildren { reply })?
-                    .recv_until(deadline)
-                    .map_err(|_| SupervisorOperationError::SupervisorStopped)?
-                    .ok_or_else(timed_out)?;
-                let child = children
-                    .into_iter()
-                    .find(|child| child.id == id)
-                    .ok_or_else(|| SupervisorOperationError::NotFound(id.clone()))?;
-                if let SupervisorChildStatus::Running(handle) = child.status
-                    && handle.pid() != *previous
-                {
-                    return Ok(handle);
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(timed_out());
-                }
-                std::thread::sleep(left.min(Duration::from_millis(1)));
-            }
-        })
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        crate::blocking::run(|| self.wait_for_restart_until(&id, previous, deadline, timeout))
     }
 
-    /// Async twin of [`Self::wait_for_restart_blocking`].
+    /// Async twin of [`Self::wait_for_restart_blocking`]. The deadline also
+    /// bounds the wait for a blocking-pool thread to run it.
     ///
     /// # Errors
     ///
@@ -6543,13 +6521,77 @@ impl SupervisorHandle {
         previous: &Pid,
         timeout: Duration,
     ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let deadline = dreamvm_core_actor::instant_after(timeout);
+        let timed_out = SupervisorOperationError::TimedOut {
+            id: id.clone(),
+            timeout,
+        };
         let supervisor = self.clone();
         let previous = previous.clone();
-        crate::oneshot::spawn_blocking_async(move || {
-            supervisor.wait_for_restart_blocking(id, &previous, timeout)
-        })
-        .await
-        .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+        let wait = crate::oneshot::spawn_blocking_async(move || {
+            supervisor.wait_for_restart_until(&id, &previous, deadline, timeout)
+        });
+        // Tokio's blocking pool can be saturated; a fresh OS thread cannot.
+        #[cfg(feature = "tokio")]
+        let joined = match self
+            .process
+            .node
+            .core
+            .inner
+            .tokio
+            .spawn(tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                wait,
+            ))
+            .await
+        {
+            Ok(Ok(joined)) => joined,
+            Ok(Err(_elapsed)) => return Err(timed_out),
+            Err(_join) => return Err(SupervisorOperationError::SupervisorStopped),
+        };
+        #[cfg(not(feature = "tokio"))]
+        let joined = {
+            let _ = timed_out;
+            wait.await
+        };
+        joined.map_err(|_| SupervisorOperationError::SupervisorStopped)?
+    }
+
+    fn wait_for_restart_until(
+        &self,
+        id: &Atom,
+        previous: &Pid,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<ProcessHandle, SupervisorOperationError> {
+        let timed_out = || SupervisorOperationError::TimedOut {
+            id: id.clone(),
+            timeout,
+        };
+        loop {
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            let children = self
+                .enqueue_cmd(|reply| SupCommand::WhichChildren { reply })?
+                .recv_until(deadline)
+                .map_err(|_| SupervisorOperationError::SupervisorStopped)?
+                .ok_or_else(timed_out)?;
+            let child = children
+                .into_iter()
+                .find(|child| child.id == *id)
+                .ok_or_else(|| SupervisorOperationError::NotFound(id.clone()))?;
+            // A replacement that exited after starting stays listed as running
+            // until the supervisor handles its exit; keep waiting for the next.
+            if let SupervisorChildStatus::Running(handle) = child.status
+                && handle.pid() != *previous
+                && handle.is_alive()
+            {
+                return Ok(handle);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(1)));
+        }
     }
 
     /// Counts retained and active children synchronously.

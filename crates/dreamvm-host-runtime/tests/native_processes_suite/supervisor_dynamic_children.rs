@@ -13,7 +13,7 @@ use dreamvm_host_runtime::{
     VmConfig, atom, home,
 };
 use dreamvm_nif::core_codec::OwnedTerm;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -504,5 +504,64 @@ fn a_supervisor_that_gave_up_is_not_alive_once_its_operations_fail() {
             "operations fail with SupervisorStopped, so the supervisor is not alive"
         );
     }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn wait_for_restart_skips_a_replacement_that_already_exited() {
+    let vm = vm();
+    // The second instance exits when told to; the others keep running.
+    let generation = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let factory_generation = Arc::clone(&generation);
+    let flaky = Child::process(atom("flaky"), move || {
+        let this = factory_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            while ctx.recv::<OwnedTerm>().await.is_some() {
+                if this == 2 {
+                    return Err(ProcessExit::stop("told_to_exit"));
+                }
+            }
+            Ok(())
+        })
+    });
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(5, Duration::from_secs(60))
+                .child(flaky),
+        )
+        .expect("supervisor starts");
+    let first = running(&supervisor, "flaky");
+
+    // One deadline bounds the wait, checked before the supervisor is asked.
+    let nobody = Pid::new(atom("nonode@nohost"), 0, 0, 0);
+    assert!(matches!(
+        supervisor.wait_for_restart_blocking(atom("flaky"), &nobody, Duration::ZERO),
+        Err(SupervisorOperationError::TimedOut { .. })
+    ));
+
+    assert!(first.exit("kill"));
+    let second = supervisor
+        .wait_for_restart_blocking(atom("flaky"), &first.pid(), TIMEOUT)
+        .expect("the second instance");
+    // Once the second instance is gone, a wait never returns it, even while
+    // the supervisor still lists it before handling its exit.
+    second.send_blocking(atom("exit")).expect("tell it to exit");
+    let deadline = Instant::now() + TIMEOUT;
+    while second.is_alive() {
+        assert!(
+            Instant::now() < deadline,
+            "the second instance never exited"
+        );
+    }
+    let third = supervisor
+        .wait_for_restart_blocking(atom("flaky"), &first.pid(), TIMEOUT)
+        .expect("a live replacement");
+    assert_ne!(third.pid(), second.pid());
+    assert!(third.is_alive());
+    assert_eq!(generation.load(std::sync::atomic::Ordering::SeqCst), 3);
+    drop(supervisor);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
