@@ -1368,6 +1368,41 @@ mod branch_turns {
         assert_eq!(RUNS.load(Ordering::SeqCst) - before, 1);
     }
 
+    /// A branch handler's own `StaleEpoch` is that call's reply; work queued behind it
+    /// still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_handler_error_leaves_queued_work_alone() {
+        HOLDING.store(false, Ordering::SeqCst);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<HeldCounter>(store.clone())
+            .expect("register");
+        let grain = Arc::new(host.grain::<HeldCounter>("queued").expect("ref"));
+        host.quorum().set_voters(3, 1);
+
+        let held = tokio::spawn({
+            let grain = Arc::clone(&grain);
+            async move { grain.call(0).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !HOLDING.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "turn never started");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // Poll the failing call once so it is queued before the cast.
+        let mut failing = Box::pin(grain.call(-1));
+        tokio::select! {
+            biased;
+            _ = &mut failing => panic!("the call ran before the held turn finished"),
+            () = std::future::ready(()) => {}
+        }
+        grain.cast(5).expect("cast accepted");
+        RELEASE.notify_one();
+        assert_eq!(held.await.expect("join"), Ok(0));
+        assert_eq!(failing.await, Err(own_stale_epoch()));
+        assert_eq!(grain.call(1).await, Ok(6), "the queued cast ran");
+    }
+
     /// A cast a branch accepted before the heal still lands in the branch.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cast_accepted_before_heal_reaches_the_branch() {

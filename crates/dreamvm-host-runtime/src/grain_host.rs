@@ -1450,11 +1450,17 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         self.host.extension::<T>()
     }
 
+    /// Stops the activation after a fence or admission failure. A branch turn never writes
+    /// the fenced main copy, so its errors are only that turn's result.
     fn inspect_error(&self, err: &GrainError) {
-        if matches!(
-            err,
-            GrainError::StaleEpoch(_) | GrainError::MinorityPartition | GrainError::LeaseExpired
-        ) {
+        if !matches!(self.journal, TurnJournalMode::MinorityBranch { .. })
+            && matches!(
+                err,
+                GrainError::StaleEpoch(_)
+                    | GrainError::MinorityPartition
+                    | GrainError::LeaseExpired
+            )
+        {
             *self
                 .zombie_error
                 .lock()
@@ -2168,7 +2174,18 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                 if res.is_ok() {
                     self.turns_completed.fetch_add(1, Ordering::Relaxed);
                 }
+                // A branch turn never writes the fenced main copy, so its errors are only
+                // that turn's result.
+                let branch_turn = matches!(
+                    *self
+                        .ctx
+                        .turn_mode
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner),
+                    LocalTurnMode::MinorityBranch(_)
+                );
                 if let Err(ref e) = res
+                    && !branch_turn
                     && matches!(
                         e,
                         GrainError::StaleEpoch(_)
