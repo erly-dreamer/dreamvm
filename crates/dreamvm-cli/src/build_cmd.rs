@@ -295,7 +295,7 @@ impl CrateEntry {
         &self,
         manifest_dir: &Path,
         generated_dir: &Path,
-        source_root: &str,
+        source_root: &Path,
     ) -> String {
         let default_features = if self.default_features {
             String::new()
@@ -361,21 +361,26 @@ impl CrateEntry {
 /// crate: the copy `dreamvm build` extracts from its own executable.
 const DEFAULT_SOURCE_ROOT: &str = ".dreamvm/source/dreamvm";
 
-fn bundled_dream_workspace_path(path: &Path, source_root: &str) -> Option<PathBuf> {
+fn bundled_dream_workspace_path(path: &Path, source_root: &Path) -> Option<PathBuf> {
     let relative = dream_workspace_relative(path)?;
-    Some(Path::new(source_root).join(relative))
+    Some(source_root.join(relative))
 }
 
 /// The DREAM workspace this executable was built from, when it still exists.
+///
+/// This is the path Cargo built it at, not a canonical one: on Windows a
+/// canonical path is a `\\?\` path, in which `/` does not separate
+/// components.
 fn own_dream_workspace() -> Option<PathBuf> {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    workspace
+        .join("Cargo.toml")
+        .is_file()
+        .then(|| workspace.to_path_buf())
 }
 
 fn dream_workspace_relative(path: &Path) -> Option<PathBuf> {
-    let workspace = own_dream_workspace()?;
+    let workspace = own_dream_workspace()?.canonicalize().ok()?;
     let source = path.canonicalize().ok()?;
     let relative = source.strip_prefix(workspace).ok()?;
     if relative.components().next()?.as_os_str() != "crates" {
@@ -1109,21 +1114,26 @@ fn generated_runner_features(manifest: &BuildManifest) -> Vec<String> {
 }
 
 /// The `dreamvm-runner` dependency line emitted in the generated `Cargo.toml`.
-fn runner_dep_line(manifest: &BuildManifest, source_root: &str) -> String {
+/// A TOML string naming `source_root/crates/<name>`.
+fn source_crate_path(source_root: &Path, name: &str) -> String {
+    toml_string(&source_root.join("crates").join(name).display().to_string())
+}
+
+fn runner_dep_line(manifest: &BuildManifest, source_root: &Path) -> String {
     let features = generated_runner_features(manifest)
         .iter()
         .map(|feature| toml_string(feature))
         .collect::<Vec<_>>()
         .join(", ");
-    let runner_path = toml_string(&format!("{source_root}/crates/dreamvm-runner"));
+    let runner_path = source_crate_path(source_root, "dreamvm-runner");
     format!(
         "dreamvm-runner = {{ version = \"={}\", path = {runner_path}, default-features = false, features = [{features}] }}\n",
         runner_version(),
     )
 }
 
-fn sdk_crate_patch(crate_name: &str, subdir: &str, source_root: &str) -> String {
-    let crate_path = toml_string(&format!("{source_root}/crates/{subdir}"));
+fn sdk_crate_patch(crate_name: &str, subdir: &str, source_root: &Path) -> String {
+    let crate_path = source_crate_path(source_root, subdir);
     format!(
         "{crate_name} = {{ version = \"={}\", path = {crate_path} }}\n",
         runner_version()
@@ -1136,8 +1146,8 @@ fn sdk_crate_patch(crate_name: &str, subdir: &str, source_root: &str) -> String 
 /// No version is written here: the shim's own crate version (the Rustler
 /// release it mirrors) must already satisfy the consuming crate's `rustler`
 /// requirement for the patch to bind, exactly like a normal Cargo patch.
-fn rustler_shim_patch(source_root: &str) -> String {
-    let shim_path = toml_string(&format!("{source_root}/crates/dreamvm-rustler-shim"));
+fn rustler_shim_patch(source_root: &Path) -> String {
+    let shim_path = source_crate_path(source_root, "dreamvm-rustler-shim");
     format!("rustler = {{ path = {shim_path} }}\n")
 }
 
@@ -1608,7 +1618,12 @@ fn generate_cargo_toml(
     manifest_dir: &Path,
     generated_dir: &Path,
 ) -> String {
-    generate_cargo_toml_with_source_root(manifest, manifest_dir, generated_dir, DEFAULT_SOURCE_ROOT)
+    generate_cargo_toml_with_source_root(
+        manifest,
+        manifest_dir,
+        generated_dir,
+        Path::new(DEFAULT_SOURCE_ROOT),
+    )
 }
 
 /// Generate the `Cargo.toml` for the thin assembled runner crate, resolving
@@ -1621,7 +1636,7 @@ fn generate_cargo_toml_with_source_root(
     manifest: &BuildManifest,
     manifest_dir: &Path,
     generated_dir: &Path,
-    source_root: &str,
+    source_root: &Path,
 ) -> String {
     let mut deps = runner_dep_line(manifest, source_root);
     for entry in &manifest.native.crates {
@@ -1663,7 +1678,7 @@ fn generate_cargo_toml_with_source_root(
 /// The `[patch.crates-io]` table that resolves the SDK crates (and the
 /// `rustler` shim) external native crates ask for from `source_root`, or an
 /// empty string when none needs one.
-fn sdk_patches(manifest: &BuildManifest, manifest_dir: &Path, source_root: &str) -> String {
+fn sdk_patches(manifest: &BuildManifest, manifest_dir: &Path, source_root: &Path) -> String {
     let needs_liveview_patch = manifest
         .native
         .crates
@@ -2332,10 +2347,10 @@ fn generate_and_build(
         EXIT_BUILD_FAILED
     })?;
     let (source_root, bundled_lock) = match (sdk_workspace, crate_dir.scratch_root()) {
-        (Some(workspace), _) => (
-            workspace.display().to_string(),
-            workspace.join("Cargo.lock"),
-        ),
+        (Some(workspace), _) => {
+            let lock = workspace.join("Cargo.lock");
+            (workspace, lock)
+        }
         (None, Some(scratch_root)) => {
             let (cached_source, archive_hash) = materialize_cached_runtime_source(
                 scratch_root,
@@ -2346,7 +2361,10 @@ fn generate_and_build(
                 EXIT_BUILD_FAILED
             })?;
             (
-                format!("../sources/{archive_hash}/dreamvm"),
+                Path::new("..")
+                    .join("sources")
+                    .join(archive_hash)
+                    .join("dreamvm"),
                 cached_source.join("dreamvm/Cargo.lock"),
             )
         }
@@ -2356,7 +2374,7 @@ fn generate_and_build(
                 return Err(EXIT_BUILD_FAILED);
             }
             (
-                DEFAULT_SOURCE_ROOT.to_string(),
+                PathBuf::from(DEFAULT_SOURCE_ROOT),
                 crate_dir
                     .path()
                     .join(DEFAULT_SOURCE_ROOT)
@@ -6197,12 +6215,8 @@ mod tests {
 
         let generated = dir.path().join("generated");
         std::fs::create_dir_all(generated.join("src")).unwrap();
-        let toml = generate_cargo_toml_with_source_root(
-            &manifest,
-            &project,
-            &generated,
-            &source_root.display().to_string(),
-        );
+        let toml =
+            generate_cargo_toml_with_source_root(&manifest, &project, &generated, &source_root);
         assert!(!toml.contains("[patch.crates-io]"), "{toml}");
         std::fs::write(generated.join("Cargo.toml"), toml).unwrap();
         std::fs::write(generated.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -6262,7 +6276,7 @@ mod tests {
         write_generated_cargo_config(
             &generated,
             &archives,
-            &sdk_patches(&manifest, &project, DEFAULT_SOURCE_ROOT),
+            &sdk_patches(&manifest, &project, Path::new(DEFAULT_SOURCE_ROOT)),
         )
         .unwrap();
         std::fs::write(generated.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -6280,6 +6294,35 @@ mod tests {
             out.status.success(),
             "the generated crate's own SDK patch must win over the project's:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn source_crate_paths_join_components_and_survive_toml() {
+        let manifest = BuildManifest::parse("[project]\nruntime = \"minimal\"\n").unwrap();
+        for root in [
+            Path::new(r"C:\repo\dreamvm"),
+            Path::new("../sources/abc/dreamvm"),
+        ] {
+            let line = runner_dep_line(&manifest, root);
+            let parsed: toml::Table = toml::from_str(&line).expect(&line);
+            assert_eq!(
+                parsed["dreamvm-runner"]["path"].as_str(),
+                Some(
+                    root.join("crates")
+                        .join("dreamvm-runner")
+                        .display()
+                        .to_string()
+                        .as_str()
+                ),
+                "{line}"
+            );
+        }
+        let workspace = own_dream_workspace().expect("tests run inside the DREAM workspace");
+        assert_eq!(
+            Some(workspace.as_path()),
+            Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2),
+            "the emitted workspace is the path Cargo built from, never a verbatim canonical path"
         );
     }
 
@@ -6335,7 +6378,7 @@ mod tests {
         );
 
         let manifest = BuildManifest::parse("[project]\nruntime = \"elixir\"\n").unwrap();
-        let root = format!("../sources/{first_hash}/dreamvm");
+        let root = Path::new("../sources").join(&first_hash).join("dreamvm");
         let toml_a =
             generate_cargo_toml_with_source_root(&manifest, scratch.path(), ws_a.path(), &root);
         let toml_b =
