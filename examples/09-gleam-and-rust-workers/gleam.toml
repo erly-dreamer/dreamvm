@@ -1,0 +1,13 @@
+name = "doc_search"
+version = "0.1.0"
+target = "erlang"
+
+[dependencies]
+gleam_stdlib = ">= 1.0.5 and < 2.0.0"
+
+[dev-dependencies]
+gleeunit = ">= 1.9.0 and < 2.0.0"
+
+[erlang]
+# The OTP application callback (`start/2`) lives in the Erlang bridge module.
+application_start_module = "doc_search_ffi"

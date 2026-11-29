@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "doc-search-scorer"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+# The full `dreamvm` SDK: typed services the BEAM side can start and call.
+dreamvm = { path = "../../../../crates/dreamvm" }

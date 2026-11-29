@@ -1,0 +1,10 @@
+# A Gleam project that runs on DREAM with a Rust crate loaded into the VM.
+# `dreamvm run` builds the Rust crate and the Gleam package, then runs
+# `doc_search.main()`; `dreamvm test` runs `gleam test` and `cargo test`.
+[project]
+name = "gleam-and-rust-workers"
+runtime = "otp"
+beam = { kind = "gleam" }
+
+[rust]
+manifest = "native/scorer/Cargo.toml"

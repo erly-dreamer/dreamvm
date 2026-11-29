@@ -1,0 +1,95 @@
+//// A typed Gleam search API over the supervised Rust BM25 scorer.
+////
+//// Each custom type below compiles to a tagged Erlang tuple, for example
+//// `Document(id, text)` is `{document, Id, Text}`. The Rust crate in
+//// `native/scorer` declares the same shapes with `#[term(tuple)]`.
+
+import gleam/float
+import gleam/int
+import gleam/io
+import gleam/list
+
+pub type Document {
+  Document(id: String, text: String)
+}
+
+pub type RankQuery {
+  RankQuery(text: String, limit: Int)
+}
+
+pub type ScoredDoc {
+  ScoredDoc(id: String, score: Float)
+}
+
+pub type ScorerStopped {
+  ScorerStopped(documents: Int, queries: Int)
+}
+
+/// The requests and replies that travel to and from the Rust scorer.
+type ScorerCall {
+  Index(Document)
+  Search(RankQuery)
+}
+
+type ScorerReply {
+  Indexed(count: Int)
+  Ranked(List(ScoredDoc))
+}
+
+@external(erlang, "doc_search_ffi", "start_app")
+pub fn start() -> Nil
+
+@external(erlang, "doc_search_ffi", "stop_app")
+pub fn stop() -> ScorerStopped
+
+@external(erlang, "doc_search_ffi", "call")
+fn call(request: ScorerCall) -> ScorerReply
+
+/// Adds a document and returns how many the index now holds.
+pub fn index_doc(doc: Document) -> Int {
+  let assert Indexed(count) = call(Index(doc))
+  count
+}
+
+/// The best `limit` documents for `text`, highest score first.
+pub fn search(text: String, limit: Int) -> List(ScoredDoc) {
+  let assert Ranked(docs) = call(Search(RankQuery(text, limit)))
+  docs
+}
+
+pub fn main() -> Nil {
+  // Step 1: Start the OTP application. Its supervisor starts the Rust scorer.
+  start()
+  io.println(
+    "Step 1: started doc_search; the supervisor started the Rust scorer",
+  )
+
+  // Step 2: Index three runbook articles and run a typed BM25 query.
+  let assert Ok(count) =
+    [
+      Document("rb-101", "Restart a node after a quorum lease timeout"),
+      Document("rb-202", "Rotate TLS certificates before they expire"),
+      Document("rb-303", "Lease renewal fails when clocks drift"),
+    ]
+    |> list.map(index_doc)
+    |> list.last
+  io.println("Step 2: indexed " <> int.to_string(count) <> " runbooks")
+
+  search("quorum lease timeout", 3)
+  |> list.each(fn(doc) {
+    io.println(
+      "Step 2:   " <> doc.id <> " scored " <> float.to_string(doc.score),
+    )
+  })
+
+  // Step 3: Stop the application. The scorer's `terminate` sends its final
+  // stats before the process exits.
+  let ScorerStopped(documents, queries) = stop()
+  io.println(
+    "Step 3: stopped doc_search; the scorer's terminate reported "
+    <> int.to_string(documents)
+    <> " documents and "
+    <> int.to_string(queries)
+    <> " query",
+  )
+}
