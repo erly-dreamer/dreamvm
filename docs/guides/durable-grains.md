@@ -535,12 +535,16 @@ partition-branch reconciliation.
 
 #### Availability grains across a network split
 
-A Rust `GrainSpec` or `SyncGrainSpec` with `PartitionPolicy::Availability`
-keeps serving on a node that has lost the majority: that node records its
-turns in a side copy, a branch, which is saved in the grain store after every
-turn. As soon as the node is back in the majority, it stops using the branch
-and its next call or cast goes to the grain's main copy, so callers there
-never see the branch's partial state.
+A grain with `PartitionPolicy::Availability` keeps serving on a node that has
+lost the majority: that node records its turns in a side copy, a branch, which
+is saved in the grain store after every turn. As soon as the node is back in
+the majority, it stops using the branch and its next call or cast goes to the
+grain's main copy, so callers there never see the branch's partial state.
+
+A Rust grain's branch starts from the stored branch or `initial_state`, so
+`MERGE` sees only what happened while the node was cut off. If the cut-off
+node was running the grain's main copy, that copy keeps its own state aside
+while the branch serves, and resumes it after the heal.
 
 After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
@@ -549,7 +553,8 @@ keeping updates the main copy has made but not yet saved, then saves the
 merged state (`Snapshot` and `Journal`) and deletes the merged branches. If the
 main copy is not active, reconciliation activates it first. With
 `DurabilityMode::None` the merged state lives only in that activation, as any
-`None` grain's state does.
+`None` grain's state does. Erlang and Elixir grains need no call: their main
+copy folds the stored branches with `merge/3` the next time it activates.
 
 ### Inspect live grains (`dreamvm top --grains`)
 

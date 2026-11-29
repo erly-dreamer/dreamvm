@@ -198,6 +198,13 @@ does not stop a turn that is already running on a minority branch under
 after the purge returns. Grain types that need a purge to be final should keep
 the default `PartitionPolicy::Consistency`, which rejects minority turns.
 
+An Erlang or Elixir grain with `partition => availability` whose main copy is
+active on a node that loses the majority records its branch on top of the main
+copy's state, so a `merge/3` that adds the branch to the main copy counts the
+main copy's state twice. A main copy that is not active on the cut-off node is
+not affected: its branch starts from `activate(Id, fresh)`. Rust `GrainSpec`
+and `SyncGrainSpec` grains are not affected.
+
 ## Upgrades and acceptance
 
 Same-ERTS release handling and code change paths are implemented. Replacing the
