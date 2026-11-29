@@ -18,7 +18,10 @@ use dreamvm_host_runtime::config::unified::{
     SubcommandKind, TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedDreamToml,
     UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
 };
-use dreamvm_host_runtime::dev_reload::{missing_rlib_crate_type, sdk_checkout};
+use dreamvm_host_runtime::dev_reload::{
+    cargo_workspace_root, missing_rlib_crate_type, sdk_checkout, sdk_dependencies,
+    workspace_dependencies,
+};
 use sha2::{Digest, Sha256};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -666,10 +669,10 @@ pub(crate) fn discover_rust_crates(
         BuildError::BadEntry(format!("cannot parse {}: {e}", cargo_toml_path.display()))
     })?;
     let manifest_parent = cargo_toml_path.parent().unwrap_or(manifest_dir);
-    let workspace_root = find_cargo_workspace_root(manifest_parent, manifest_dir, &root_doc);
+    let workspace_root = cargo_workspace_root(manifest_parent, Some(manifest_dir), &root_doc);
     manifest.rust.lockfile_path = Some(workspace_root.join("Cargo.lock"));
 
-    let ws_deps = read_workspace_dependencies(&workspace_root);
+    let ws_deps = workspace_dependencies(&workspace_root);
     let mut member_manifests: Vec<(PathBuf, toml::Table)> = Vec::new();
     if root_doc.contains_key("package") {
         member_manifests.push((cargo_toml_path.clone(), root_doc.clone()));
@@ -711,7 +714,7 @@ pub(crate) fn discover_rust_crates(
         };
         let pkg_dir = pkg_toml.parent().unwrap_or(manifest_parent);
         let is_lib = pkg_doc.contains_key("lib") || pkg_dir.join("src/lib.rs").is_file();
-        let dep_usage = inspect_package_sdk_usage(pkg_doc, pkg_dir, &ws_deps, &workspace_root);
+        let dep_usage = sdk_dependencies(pkg_doc, pkg_dir, &ws_deps, &workspace_root);
 
         let selected = if !manifest.rust.packages.is_empty() {
             let wanted = manifest.rust.packages.iter().any(|p| p == pkg_name);
@@ -727,7 +730,8 @@ pub(crate) fn discover_rust_crates(
             wanted
         } else {
             is_lib
-                && (dep_usage.any_dream_or_rustler()
+                && (dep_usage.rustler
+                    || dep_usage.sdk
                     || (explicit_manifest && single_package_manifest))
         };
 
@@ -774,125 +778,6 @@ pub(crate) fn discover_rust_crates(
 
     manifest.native.crates = discovered;
     Ok(())
-}
-
-#[derive(Default)]
-struct SdkDepUsage {
-    rustler: bool,
-    dreamvm_liveview: bool,
-    dreamvm_nif: bool,
-    dreamvm: bool,
-    sdk_path_deps: Vec<PathBuf>,
-}
-
-impl SdkDepUsage {
-    fn any_dream_or_rustler(&self) -> bool {
-        self.rustler || self.dreamvm_liveview || self.dreamvm_nif || self.dreamvm
-    }
-}
-
-fn inspect_package_sdk_usage(
-    pkg_doc: &toml::Table,
-    pkg_dir: &Path,
-    ws_deps: &toml::Table,
-    workspace_root: &Path,
-) -> SdkDepUsage {
-    let mut usage = SdkDepUsage::default();
-    let mut tables = Vec::new();
-    if let Some(deps) = pkg_doc.get("dependencies").and_then(toml::Value::as_table) {
-        tables.push(deps);
-    }
-    if let Some(targets) = pkg_doc.get("target").and_then(toml::Value::as_table) {
-        for target_cfg in targets.values().filter_map(toml::Value::as_table) {
-            if let Some(deps) = target_cfg
-                .get("dependencies")
-                .and_then(toml::Value::as_table)
-            {
-                tables.push(deps);
-            }
-        }
-    }
-    for deps in tables {
-        for (key, val) in deps {
-            let mut actual_pkg = key.as_str();
-            let mut path_dep = None;
-            if let Some(tbl) = val.as_table() {
-                if let Some(p) = tbl.get("package").and_then(toml::Value::as_str) {
-                    actual_pkg = p;
-                } else if tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true)
-                    && let Some(ws_tbl) = ws_deps.get(key).and_then(toml::Value::as_table)
-                {
-                    if let Some(p) = ws_tbl.get("package").and_then(toml::Value::as_str) {
-                        actual_pkg = p;
-                    }
-                    if let Some(path) = ws_tbl.get("path").and_then(toml::Value::as_str) {
-                        path_dep = Some(workspace_root.join(path));
-                    }
-                }
-                if let Some(path) = tbl.get("path").and_then(toml::Value::as_str) {
-                    path_dep = Some(pkg_dir.join(path));
-                }
-            }
-            let is_path_dep = path_dep.is_some();
-            match actual_pkg {
-                "rustler" => usage.rustler = true,
-                "dreamvm-liveview" => {
-                    usage.dreamvm_liveview = !is_path_dep;
-                    usage.dreamvm_nif = true;
-                }
-                "dreamvm" => {
-                    usage.dreamvm = !is_path_dep;
-                    usage.dreamvm_nif = true;
-                }
-                "dreamvm-nif" => usage.dreamvm_nif = true,
-                _ => continue,
-            }
-            if actual_pkg != "rustler"
-                && let Some(path) = path_dep
-            {
-                usage.sdk_path_deps.push(path);
-            }
-        }
-    }
-    usage
-}
-
-fn find_cargo_workspace_root(
-    manifest_parent: &Path,
-    project_root: &Path,
-    root_doc: &toml::Table,
-) -> PathBuf {
-    if root_doc.contains_key("workspace") {
-        return manifest_parent.to_path_buf();
-    }
-    for ancestor in manifest_parent.ancestors().skip(1).take(4) {
-        let candidate = ancestor.join("Cargo.toml");
-        if candidate.is_file()
-            && let Ok(raw) = std::fs::read_to_string(&candidate)
-            && let Ok(doc) = toml::from_str::<toml::Table>(&raw)
-            && doc.contains_key("workspace")
-        {
-            return ancestor.to_path_buf();
-        }
-        if ancestor == project_root {
-            break;
-        }
-    }
-    manifest_parent.to_path_buf()
-}
-
-fn read_workspace_dependencies(workspace_root: &Path) -> toml::Table {
-    let Ok(raw) = std::fs::read_to_string(workspace_root.join("Cargo.toml")) else {
-        return toml::Table::new();
-    };
-    let Ok(doc) = toml::from_str::<toml::Table>(&raw) else {
-        return toml::Table::new();
-    };
-    doc.get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(toml::Value::as_table)
-        .cloned()
-        .unwrap_or_default()
 }
 
 fn expand_workspace_member(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, BuildError> {
