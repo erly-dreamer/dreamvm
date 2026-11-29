@@ -238,7 +238,7 @@ fn specs_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String
                 return Ok(EXIT_SUCCESS);
             }
             if !args.no_compile {
-                project.compile_beam("dev", &project.child_env("dev", None))?;
+                project.compile_beam("dev", &project.child_env("dev", None), None)?;
             }
             let mut roots: Vec<PathBuf> = project
                 .beam_lib_dirs("dev")

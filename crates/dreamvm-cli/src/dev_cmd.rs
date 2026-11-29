@@ -3445,7 +3445,7 @@ fn run_rust_outer(
         }
     };
     if let Err(err) =
-        crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env)
+        crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env, &[])
     {
         eprintln!("dreamvm dev: {err}");
         return ExitCode::FAILURE;
@@ -4416,9 +4416,12 @@ fn run_rust_outer_unix_supervisor(
         if next_beam_stamps != beam_stamps {
             beam_stamps = next_beam_stamps;
             eprintln!("[dreamvm dev] BEAM sources changed; recompiling...");
-            if let Err(err) =
-                crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env)
-            {
+            if let Err(err) = crate::project::compile_beam_projects(
+                &args.managed_beam,
+                "dev",
+                &args.project_env,
+                &[],
+            ) {
                 eprintln!("[dreamvm dev] {err}; the running generation keeps serving");
                 continue;
             }

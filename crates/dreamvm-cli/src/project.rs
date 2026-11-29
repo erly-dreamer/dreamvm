@@ -271,8 +271,10 @@ impl Project {
         &self,
         mix_env: &str,
         envs: &[(String, OsString)],
+        native: Option<&NativePrep>,
     ) -> Result<(), String> {
-        compile_beam_projects(&self.beam_projects(), mix_env, envs)
+        let mix_envs = native.map(NativePrep::mix_env).unwrap_or_default();
+        compile_beam_projects(&self.beam_projects(), mix_env, envs, &mix_envs)
     }
 
     /// The `[rust]` leaf library crates a BEAM-outer project loads into its VM:
@@ -379,8 +381,8 @@ impl Project {
 
     /// Environment a child process needs to reproduce this project's context:
     /// `DREAMVM_CONFIG`, `DREAMVM_PROFILE`, `DREAMVM_PROJECT_LOCKED`,
-    /// `DREAMVM_BEAM_LIB_DIRS`, configured runtime roots, preloaded leaf
-    /// crates, and the companion modules loaded through `ERL_AFLAGS`.
+    /// `DREAMVM_BEAM_LIB_DIRS`, configured runtime roots, and preloaded leaf
+    /// crates. Mix children also need [`NativePrep::mix_env`].
     pub(crate) fn child_env(
         &self,
         mix_env: &str,
@@ -429,18 +431,50 @@ impl Project {
             {
                 envs.push((PRELOAD_CDYLIBS_ENV.to_owned(), joined));
             }
-            if let Some(ebin) = &native.companion_ebin {
-                let mut aflags = std::env::var("ERL_AFLAGS").unwrap_or_default();
-                for flag in companion_erl_flags(ebin) {
-                    // Launcher flags split on whitespace outside quotes.
-                    let quote = if flag.contains('"') { '\'' } else { '"' };
-                    aflags.push_str(&format!(" {quote}{flag}{quote}"));
-                }
-                envs.push(("ERL_AFLAGS".to_owned(), OsString::from(aflags.trim_start())));
-            }
         }
         envs
     }
+}
+
+impl NativePrep {
+    /// The environment a Mix child adds to [`Project::child_env`]: an
+    /// `ERL_AFLAGS` that loads the companion modules before Mix prunes the
+    /// code path (see [`companion_erl_aflags`]). Other children find the
+    /// companion `ebin` on their code path directly.
+    pub(crate) fn mix_env(&self) -> Vec<(String, OsString)> {
+        self.companion_ebin
+            .iter()
+            .map(|ebin| {
+                let inherited = std::env::var_os("ERL_AFLAGS");
+                let aflags = companion_erl_aflags(ebin, inherited.as_deref());
+                ("ERL_AFLAGS".to_owned(), aflags)
+            })
+            .collect()
+    }
+}
+
+/// `ERL_AFLAGS` with [`companion_erl_flags`] for `ebin` ahead of the
+/// `inherited` `ERL_AFLAGS`, so a user `-extra` still comes after them. Each generated
+/// character that would split or quote a launcher argument is
+/// backslash-escaped, which OTP's `erl` and the `dreamvm` launchers both read
+/// literally.
+pub(crate) fn companion_erl_aflags(ebin: &Path, inherited: Option<&std::ffi::OsStr>) -> OsString {
+    let mut aflags = String::new();
+    for flag in companion_erl_flags(ebin) {
+        for c in flag.chars() {
+            if c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '#') {
+                aflags.push('\\');
+            }
+            aflags.push(c);
+        }
+        aflags.push(' ');
+    }
+    let mut aflags = OsString::from(aflags.trim_end());
+    if let Some(user) = inherited.filter(|user| !user.is_empty()) {
+        aflags.push(" ");
+        aflags.push(user);
+    }
+    aflags
 }
 
 /// `erl` flags that put the companion `ebin` on the code path and load its
@@ -499,7 +533,8 @@ pub(crate) fn cargo_binary_in(manifest: &Path, bin: Option<&str>) -> Option<Carg
 
 /// Fetch dependencies when needed and compile each BEAM subproject.
 ///
-/// `mix_env` selects `MIX_ENV` for Mix and the matching rebar3 profile.
+/// `mix_env` selects `MIX_ENV` for Mix and the matching rebar3 profile;
+/// `mix_envs` are added to `envs` for Mix only (see [`NativePrep::mix_env`]).
 ///
 /// # Errors
 ///
@@ -508,14 +543,16 @@ pub(crate) fn compile_beam_projects(
     projects: &[BeamProject],
     mix_env: &str,
     envs: &[(String, OsString)],
+    mix_envs: &[(String, OsString)],
 ) -> Result<(), String> {
     for project in projects {
         match project.kind {
             BeamProjectKind::Mix => {
+                let envs = [envs, mix_envs].concat();
                 if !project.dir.join("deps").is_dir() && project.dir.join("mix.lock").is_file() {
-                    run_mix(project, &["deps.get"], mix_env, envs)?;
+                    run_mix(project, &["deps.get"], mix_env, &envs)?;
                 }
-                run_mix(project, &["compile"], mix_env, envs)?;
+                run_mix(project, &["compile"], mix_env, &envs)?;
             }
             BeamProjectKind::Rebar3 => {
                 let profile = rebar3_profile(mix_env);
@@ -976,6 +1013,22 @@ mod tests {
         assert_eq!(
             cargo_target_dir(tmp.path()),
             Ok(tmp.path().join("_build/dream-dev-target"))
+        );
+    }
+
+    #[test]
+    fn companion_aflags_precede_the_users_and_escape_their_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ebin = tmp.path().join("companion ebin");
+        write(&ebin.join("fast_bif.beam"), "");
+        let aflags = companion_erl_aflags(&ebin, Some(std::ffi::OsStr::new("-extra user_arg")));
+        let aflags = aflags.to_string_lossy();
+        let escaped_ebin = ebin.display().to_string().replace(' ', "\\ ");
+        assert_eq!(
+            aflags,
+            format!(
+                "-pa {escaped_ebin} -eval code:ensure_modules_loaded([\\'fast_bif\\']). -extra user_arg"
+            )
         );
     }
 

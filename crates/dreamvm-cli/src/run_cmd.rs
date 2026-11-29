@@ -83,7 +83,7 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
         ProjectShape::RustBinary(binary) => {
             let mut envs = project.child_env(mix_env, None);
             envs.extend(overrides);
-            project.compile_beam(mix_env, &envs)?;
+            project.compile_beam(mix_env, &envs, None)?;
             run_cargo_binary(
                 &project,
                 &binary,
@@ -96,7 +96,7 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
             let native = project.prepare_native()?;
             let mut envs = project.child_env(mix_env, Some(&native));
             envs.extend(overrides);
-            project.compile_beam(mix_env, &envs)?;
+            project.compile_beam(mix_env, &envs, Some(&native))?;
             run_beam_project(&project, &native, &envs, &args.app_args)
         }
         ProjectShape::RustLibrary(manifest) => {
@@ -162,11 +162,12 @@ fn run_beam_project(
         .as_ref()
         .filter(|p| p.kind == BeamProjectKind::Mix)
         .map(|p| p.dir.clone());
+    let mix_envs = [envs, native.mix_env().as_slice()].concat();
 
     let mut command = match (entry, &mix_dir) {
         (Some(ProjectEntry::Mix(task)), _) => {
             let dir = mix_dir.clone().unwrap_or_else(|| project.dir.clone());
-            let mut command = crate::project::self_command(&dir, envs)?;
+            let mut command = crate::project::self_command(&dir, &mix_envs)?;
             command.arg("mix").args(&task);
             forward_to_mix_task(&mut command, &task, app_args);
             command
@@ -198,7 +199,7 @@ fn run_beam_project(
                 elixir_atom(&module),
                 elixir_atom(&function)
             ));
-            let mut command = crate::project::self_command(dir, envs)?;
+            let mut command = crate::project::self_command(dir, &mix_envs)?;
             let task = ["run".to_owned(), "-e".to_owned(), code];
             command.arg("mix").args(&task);
             forward_to_mix_task(&mut command, &task, app_args);
@@ -219,7 +220,7 @@ fn run_beam_project(
             app_args,
         )?,
         (None, Some(dir)) => {
-            let mut command = crate::project::self_command(dir, envs)?;
+            let mut command = crate::project::self_command(dir, &mix_envs)?;
             let task: Vec<String> = default_mix_task(dir)
                 .into_iter()
                 .map(str::to_owned)

@@ -150,7 +150,7 @@ fn run_sim(args: &TestArgs) -> Result<ExitCode, TestError> {
     let mut pa = Vec::new();
     let mut scenarios = Vec::new();
     if let Some(project) = &project {
-        project.compile_beam("test", &project.child_env("test", None))?;
+        project.compile_beam("test", &project.child_env("test", None), None)?;
         pa.extend(project.ebin_dirs("test"));
         scenarios.clone_from(&project.config().test_sim);
     }
@@ -295,11 +295,17 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
         NativePrep::default()
     };
     let envs = project.child_env("test", Some(&native));
-    project.compile_beam("test", &envs)?;
+    project.compile_beam("test", &envs, Some(&native))?;
 
     if run_beam {
+        let mix_envs = [envs.clone(), native.mix_env()].concat();
         for beam in &beam_projects {
-            let code = run_beam_suite(beam, &envs, &args.filters, &args.runner_args)?;
+            let suite_envs = if beam.kind == BeamProjectKind::Mix {
+                &mix_envs
+            } else {
+                &envs
+            };
+            let code = run_beam_suite(beam, suite_envs, &args.filters, &args.runner_args)?;
             if code != 0 {
                 return Ok(exit_code(code));
             }
