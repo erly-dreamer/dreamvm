@@ -177,10 +177,10 @@ analogue for differential testing. Public Erlang-visible extensions use a
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm::prelude::*` names 47 common-path items.
+`use dreamvm::prelude::*` names 49 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (47 items)
+### Curated prelude (49 items)
 
 - `AsyncCall`
 - `AsyncHandleCall`
@@ -188,6 +188,7 @@ The named modules below remain the complete facade.
 - `AtomLimit`
 - `BirthMonitorReceipt`
 - `Bytes`
+- `CallError`
 - `CallbackCtx`
 - `CallbackError`
 - `CallbackResult`
@@ -219,6 +220,7 @@ The named modules below remain the complete facade.
 - `ServiceSpec`
 - `ShutdownError`
 - `ShutdownOutcome`
+- `SpawnError`
 - `SupervisorSpec`
 - `TypedAction`
 - `TypedCallReply`
