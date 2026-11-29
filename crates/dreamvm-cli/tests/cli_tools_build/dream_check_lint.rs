@@ -155,3 +155,38 @@ fn the_retired_lint_verb_is_an_unknown_subcommand() {
         .code(2)
         .stderr(predicate::str::contains("unrecognized subcommand"));
 }
+
+#[test]
+fn bare_check_type_checks_a_virtual_workspace_without_root_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(
+        dir.path().join("dreamvm.toml"),
+        "[project]\nname = \"shop\"\nruntime = \"none\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pricing\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("pricing/src")).unwrap();
+    std::fs::write(
+        dir.path().join("pricing/Cargo.toml"),
+        "[package]\nname = \"pricing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pricing/src/lib.rs"),
+        "pub fn total() -> u32 { \"not a number\" }\n",
+    )
+    .unwrap();
+    dreamvm()
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("DREAMVM_CONFIG")
+        .env("CARGO_TARGET_DIR", dir.path().join("target"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("mismatched types"));
+}

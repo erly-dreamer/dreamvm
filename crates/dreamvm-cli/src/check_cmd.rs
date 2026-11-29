@@ -192,14 +192,17 @@ fn lint_phase(args: &CheckArgs, project: Option<&Project>) -> Result<u8, String>
                 dirs.push(src);
             }
             dirs.retain(|dir| dir.is_dir());
-            if dirs.is_empty() {
-                return Ok(EXIT_SUCCESS);
-            }
             (dirs, manifest.filter(|_| !args.no_compile))
         }
         None => (vec![PathBuf::from(".")], None),
     };
-    let mut status = crate::lint_cmd::lint_paths(&paths, args.advisory, args.deny_lints);
+    // The scanner needs source directories and `cargo check` needs a manifest;
+    // a virtual workspace root has the second without the first.
+    let mut status = if paths.is_empty() {
+        EXIT_SUCCESS
+    } else {
+        crate::lint_cmd::lint_paths(&paths, args.advisory, args.deny_lints)
+    };
     if let Some(manifest) = manifest {
         let mut cargo = Command::new("cargo");
         cargo
