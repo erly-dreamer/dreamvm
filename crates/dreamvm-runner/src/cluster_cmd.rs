@@ -489,9 +489,8 @@ fn int_term(n: i64) -> Term {
 
 /// `cluster rpc <node> <Mod> <Fun> [--arg ...]`: dial `<node>` as a transient
 /// hidden node and issue a single generic `rpc:call(Mod, Fun, Args)` over the
-/// real dist wire, printing the reply term on stdout in the same `{term:?}`
-/// render the other RPC verbs use for their diagnostics. The reusable building
-/// block the fixed verbs specialise; the ClusterLab harness shells out to it.
+/// real dist wire, printing the reply term on stdout in Erlang term syntax, as
+/// `dreamvm run` prints results. The ClusterLab harness shells out to it.
 async fn probe_rpc(args: RpcArgs) -> u8 {
     let module = match rpc_atom(&args.module, "module") {
         Ok(module) => module,
@@ -546,10 +545,7 @@ async fn probe_rpc(args: RpcArgs) -> u8 {
 
     match outcome {
         Ok(term) => {
-            // Parseable single-line render: the same `{term:?}` form the other
-            // verbs print for pids / diagnostics. Stable enough for a harness to
-            // match against; richer rendering is a follow-up if needed.
-            println!("{term:?}");
+            println!("{}", erly_syntax::dialect::Dialect::Erlang.term(&term));
             EXIT_SUCCESS
         }
         Err(e) => {

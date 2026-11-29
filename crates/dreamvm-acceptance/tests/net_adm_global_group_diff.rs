@@ -187,11 +187,8 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
 
     // `net_adm:names/0` -> {ok, [{Name, Port}, ...]}
     // Called on n1 via RPC. The reply must be {ok, [{Name, Port}, ...]} where
-    // `Name` is an Erlang charlist (list of character codes). The debug format
-    // prints charlists as `List { elements: [SmallInteger(N), ...], tail: Nil }`,
-    // so we cannot directly use `contains("nan1")` -- instead verify the shape:
-    // `ok` for success and at least one `Integer(...)` or `SmallInteger(...)`
-    // entry for the port number (any registered node provides one).
+    // `Name` is an Erlang charlist, which `cluster rpc` prints as its
+    // character codes (`[110, 97, 110, 49]`).
     let names_reply = lab
         .rpc(n1, "net_adm", "names", &[])
         .expect("cluster rpc net_adm:names/0 on n1 must succeed");
@@ -203,31 +200,22 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
     // the embedded EPMD only bound to 127.0.0.1 but net_adm:names/0 connects
     // to the hostname's IP address (which may be non-loopback).
     assert!(
-        names_reply.contains("\"ok\""),
+        names_reply.starts_with("{ok, ["),
         "net_adm:names/0 on n1 must return {{ok, ...}} (not an error). \
          Got: {names_reply:?}"
     );
 
     // The registry must be non-empty: at minimum n1 itself is registered.
-    // EPMD returns names as Erlang charlists; the port is an integer.
-    // The debug format for a non-empty list includes `Integer(` or
-    // `SmallInteger(` for the port number entries.
-    let has_ports = names_reply.contains("Integer(");
+    let has_ports = !names_reply.starts_with("{ok, []}");
     assert!(
         has_ports,
         "net_adm:names/0 must include at least one registered node (got an empty or \
          malformed list). Got: {names_reply:?}"
     );
 
-    // Verify the short name `nan1` is present by checking its character codes.
-    // Erlang charlist representation of "nan1":
-    //   n=110, a=97, n=110, 1=49
-    // All four codes must appear in the names list (not in the port integer).
-    // Note: SmallInteger(110) for 'n' appears twice; checking for 110 and 49
-    // (the '1' character) is enough to distinguish "nan1" from other names.
-    let has_nan1_codes = names_reply.contains("SmallInteger(110)")
-        && names_reply.contains("SmallInteger(97)")
-        && names_reply.contains("SmallInteger(49)");
+    // Verify the short name `nan1` is present by its character codes
+    // (n=110, a=97, n=110, 1=49).
+    let has_nan1_codes = names_reply.contains("{[110, 97, 110, 49], ");
     assert!(
         has_nan1_codes,
         "net_adm:names/0 must include n1's own short name 'nan1' \

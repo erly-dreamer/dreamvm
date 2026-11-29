@@ -280,12 +280,7 @@ fn cross_node_priority_kill_matches_cbeam() {
         let dream_host = drive(&lab, DREAM_NODE, fun, &[CBEAM_NODE]);
         let cbeam_host = drive(&lab, CBEAM_NODE, fun, &[DREAM_NODE]);
         println!("{fun}: DREAM-exits/C-target = {dream_host}; C-exits/DREAM-target = {cbeam_host}");
-        let oracle = format!(
-            "Tuple([{}])",
-            ["kill_probe", trap, via, "killed"]
-                .map(|atom| format!("Atom(Atom {{ inner: \"{atom}\" }})"))
-                .join(", ")
-        );
+        let oracle = format!("{{kill_probe, {trap}, {via}, killed}}");
         results.push((fun, oracle, dream_host, cbeam_host));
     }
     for (fun, oracle, dream_host, cbeam_host) in &results {

@@ -1337,21 +1337,29 @@ pub fn curl_post_json(port: u16, ca_pem: &Path, path: &str, body: &str) -> std::
         .expect("spawn curl")
 }
 
-/// Decode an Erlang charlist printed as `List { ... SmallInteger(X) ... }` into a Rust String.
+/// Decode a non-empty Erlang charlist that `cluster rpc` printed as
+/// `[104, 105]` into a Rust String.
 pub fn decode_charlist(rendered: &str) -> Option<String> {
-    if !rendered.contains("List {") {
-        return None;
-    }
-    let mut out = String::new();
-    let mut found = false;
-    for cap in rendered.split("SmallInteger(").skip(1) {
-        if let Some(end) = cap.find(')')
-            && let Ok(n) = cap[..end].parse::<u32>()
-            && let Some(c) = char::from_u32(n)
-        {
-            out.push(c);
-            found = true;
-        }
-    }
-    found.then_some(out)
+    let codes = rendered.trim().strip_prefix('[')?.strip_suffix(']')?;
+    codes
+        .split(',')
+        .map(|code| code.trim().parse::<u32>().ok().and_then(char::from_u32))
+        .collect()
+}
+
+/// Whether a term that `cluster rpc` printed in Erlang syntax contains the
+/// atom `atom`, bare or quoted, as a whole token, so `connected` does not
+/// match `send_never_connected`.
+pub fn has_atom(reply: &str, atom: &str) -> bool {
+    reply.contains(&format!("'{atom}'"))
+        || reply
+            .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '.')))
+            .any(|token| token == atom)
+}
+
+/// The first atom in a term that `cluster rpc` printed in Erlang syntax.
+pub fn first_atom(reply: &str) -> Option<&str> {
+    reply
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '.')))
+        .find(|token| token.starts_with(|c: char| c.is_ascii_lowercase()))
 }

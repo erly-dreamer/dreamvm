@@ -422,18 +422,14 @@ write_dream_toml() {
 # the running daemon / erl node, the deltas reflect the REAL load window, not a
 # transient idle host VM.
 #
-# Counter renders differ per leg and are normalised by attr_parse.py:
-#   - DREAM (`cluster rpc`)  prints the erly_etf::Term in Rust-Debug form, e.g.
-#       reductions          -> Tuple([SmallInteger(40), SmallInteger(0)])
-#       garbage_collection  -> Tuple([SmallInteger(65), Integer(42775), SmallInteger(0)])
-#     (big counters render as Integer(i32) / BigInt(BigInt { digits: [...] })).
-#   - C BEAM (`erl_call`)    prints the Erlang term text, e.g.
+# Both legs print Erlang term text: DREAM through `cluster rpc` and C BEAM
+# through `erl_call`, e.g.
 #       reductions          -> {215213, 1054}
 #       scheduler_wall_time -> [{1,A,T},{2,...},...]
-# attr_parse.py extracts the leading integer(s) from either render.
+# The snapshot parser below extracts the leading integer(s) from it.
 
 # DREAM: read one statistics key off the LIVE daemon via `cluster rpc`. Prints
-# the raw Rust-Debug Term render on stdout (or empty on failure). reductions and
+# the Erlang term text on stdout (or empty on failure). reductions and
 # garbage_collection only; DREAM has no scheduler_wall_time system_flag.
 dream_stat() {
   local node="$1" key="$2"
@@ -470,28 +466,8 @@ snapshot() {
 import os, sys, re, json
 
 def ints(s):
-    # Reconstruct any integer from a Rust-Debug Term or an Erlang term text.
-    # BigInt(BigInt { sign: Positive, digits: [a, b, c] }) -> little-endian b256.
-    out = []
-    if not s:
-        return out
-    s = s.strip()
-    # Pull BigInt blocks first (and blank them so their inner ints aren't
-    # double-counted), reconstructing each from its little-endian digit list.
-    def big(m):
-        neg = "Negative" in m.group(1)
-        digs = [int(x) for x in re.findall(r"\d+", m.group(2))]
-        v = 0
-        for d in reversed(digs):
-            v = v * 256 + d
-        out.append(-v if neg else v)
-        return " "  # erase
-    s = re.sub(r"BigInt\s*\{([^}]*?)digits:\s*\[([^\]]*)\]\s*\}", big, s)
-    # Remaining SmallInteger(N)/Integer(N) (Rust) or bare ints (Erlang text).
-    # Drop variant-name digits by stripping the wrappers to their value first.
-    s = re.sub(r"(?:SmallInteger|Integer)\((-?\d+)\)", r" \1 ", s)
-    out += [int(x) for x in re.findall(r"-?\d+", s)]
-    return out
+    # Every integer in an Erlang term text, in order.
+    return [int(x) for x in re.findall(r"-?\d+", s or "")]
 
 red = ints(os.environ.get("RED", ""))
 gc  = ints(os.environ.get("GC", ""))

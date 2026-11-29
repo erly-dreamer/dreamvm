@@ -332,13 +332,13 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
         .expect("get_result/0 on n1 must round-trip over RPC");
     println!("dsi get_result -> {result}");
 
-    // The captured outcome render is the debug form of
+    // The captured outcome is
     //   {result, ReplyStatus, ChildRanNode, DownReason}
     // ReplyStatus = ok, ChildRanNode = 'n2@127.0.0.1', DownReason = normal.
     //
-    // The `cluster rpc` verb prints the reply as `{term:?}` (erly_etf::Term
-    // Debug), so atoms render with their text; we assert on substrings, the same
-    // way the smoke test asserts `reply.contains("n1@127.0.0.1")`.
+    // The `cluster rpc` verb prints the reply in Erlang term syntax; we assert
+    // on substrings, the same way the smoke test asserts
+    // `reply.contains("n1@127.0.0.1")`.
 
     // 1. The SPAWN_REPLY came back ok (OTP: a successful spawn_request delivers
     //    {spawn_reply, ReqId, ok, Pid} to the initiator -- erl_bif_port /
@@ -378,8 +378,7 @@ fn dream_as_initiator_spawn_request_daemon_to_daemon() {
 
 /// Whether the captured `{result, ReplyStatus, ...}` shows `ReplyStatus = ok`.
 ///
-/// The result tuple renders (Term Debug) roughly as
-/// `Tuple([Atom(result), Atom(ok), Atom('n2@127.0.0.1'), Atom(normal)])`. An
+/// The result tuple prints as `{result, ok, 'n2@127.0.0.1', normal}`. An
 /// `{error, _}` / `no_reply` reply status would render the second element as a
 /// nested `{error, ...}` tuple or the `no_reply` atom instead of a bare `ok`, so
 /// the absence of those negative markers plus the presence of `ok` is the

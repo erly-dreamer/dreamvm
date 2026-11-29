@@ -49,12 +49,10 @@ use std::time::Duration;
 
 use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 
-/// The probe fixture prints through `cluster rpc`, which renders the reply term
-/// with Rust's `Debug`. An atom therefore appears as `Atom { inner: "name" }`,
-/// so match on the quoted name rather than the bare word -- `"connected"` alone
-/// would also match `send_never_connected`.
+/// Whether the printed reply holds `atom` as a whole atom: `connected` must not
+/// match `send_never_connected`.
 fn says(reply: &str, atom: &str) -> bool {
-    reply.contains(&format!("\"{atom}\""))
+    harness::has_atom(reply, atom)
 }
 
 fn drive(lab: &ClusterLab, node: &str, func: &str, args: &[&str]) -> String {

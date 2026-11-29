@@ -71,19 +71,13 @@ fn probe_ebin(dir: &Path) -> Option<PathBuf> {
     compile_fixture(&src, &dir.join("ebin"))
 }
 
-/// Extract the first `Atom(Atom { inner: "X" })` from a printed reply term.
+/// The first atom of a printed reply term.
 ///
-/// The control plane prints the decoded reply in Rust `Debug` form, so a bare
-/// boolean answer arrives as `Atom(Atom { inner: "true" })`. Matching the atom
-/// exactly -- rather than substring-searching the whole line -- keeps `false`
-/// from being read as a truthy reply just because some other atom in a larger
-/// term happened to contain the letters.
+/// Matching the atom exactly -- rather than substring-searching the whole line
+/// -- keeps `false` from being read as a truthy reply just because some other
+/// atom in a larger term happened to contain the letters.
 fn atom_reply(printed: &str) -> Option<String> {
-    let marker = "Atom(Atom { inner: \"";
-    let start = printed.find(marker)? + marker.len();
-    let rest = &printed[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_owned())
+    harness::first_atom(printed).map(str::to_owned)
 }
 
 /// `global_lock_probe:F(Res, Peer)` on `node`, returning the reply atom.

@@ -852,7 +852,7 @@ fn two_node_mnesia_frag_distributes_matching_otp() {
 
     // Distribution: BOTH nodes hold fragment copies, balanced 2-per-node. The
     // driver folds the `frag_dist` {Node, Count} list into a clean atom so the
-    // harness matches an atom (not a Debug-rendered integer), same convention as
+    // harness matches an atom (not a printed integer), same convention as
     // the `ok` / `ram_copies` matches above. OTP: balanced_across_2.
     let exp_dist = oracle_step("frag", "frag_distribution");
     let dist = drive(&lab, N5, "frag_distribution", &[]);

@@ -48,11 +48,10 @@ const DREAM: &str = "sodream@127.0.0.1";
 const CBEAM: &str = "socbeam@127.0.0.1";
 const TARGET: &str = "sotarget@127.0.0.1";
 
-/// The probes print through `cluster rpc`, which renders the reply term with
-/// Rust's `Debug`: an atom appears as `Atom { inner: "name" }`. Match on the
-/// quoted text so a fragment of one observation cannot satisfy another.
+/// Whether the printed reply holds `observation` as a whole atom, so a
+/// fragment of one observation cannot satisfy another.
 fn says(reply: &str, observation: &str) -> bool {
-    reply.contains(&format!("\"{observation}\""))
+    harness::has_atom(reply, observation)
 }
 
 fn drive(lab: &ClusterLab, node: &str, func: &str, args: &[&str]) -> String {

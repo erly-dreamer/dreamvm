@@ -664,7 +664,7 @@ peers over Erlang distribution without requiring a local DREAM daemon.
 | `cluster nodes PEER` | List nodes visible from the probe connection. |
 | `cluster status PEER` | Report connected nodes, hidden nodes, and uptime. |
 | `cluster app-status APP PEER` | Report whether an OTP application is running, loaded, or absent. |
-| `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term. |
+| `cluster rpc NODE MODULE FUNCTION` | Make an `rpc:call` and print the returned term in Erlang syntax, such as `{ok, 42}`. |
 | `cluster global-converge N1 N2` | Check global-name convergence between two nodes. |
 
 Probes accept `--name`, `--cookie`, and `--epmd-address`. RPC arguments use
