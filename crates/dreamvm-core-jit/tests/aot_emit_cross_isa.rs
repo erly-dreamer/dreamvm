@@ -17,7 +17,7 @@ use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_jit::aot_object_format::{
     Architecture, BinaryFormat, File, Object, ObjectSection, ObjectSymbol, SectionKind, SymbolScope,
 };
-use dreamvm_core_jit::{AotTargetTriple, ClosedWorldAotContext, compile_module_aot_object};
+use dreamvm_core_jit::{AotTargetTriple, compile_module_aot_object};
 use dreamvm_core_word::{AtomTable, FrozenAtomBase};
 
 fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
@@ -207,8 +207,7 @@ map_sum(#{alpha := X, beta := Y, gamma := Z} = M) ->
 
 /// The loader rewrites `lists:reverse/2`'s stub to reach the native function this
 /// test links. An executable that does not link it keeps the stub's Erlang body,
-/// so the object compiled here must not bind there, and no other object may call
-/// into it directly.
+/// so the object compiled here must not bind there.
 #[test]
 fn an_aot_object_binds_only_where_the_loader_made_the_same_nif_stub_rewrites() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -245,9 +244,4 @@ fn an_aot_object_binds_only_where_the_loader_made_the_same_nif_stub_rewrites() {
     assert_ne!(compiled.meta.aot_key, code_mod.raw_sha256);
     assert_eq!(lacking.aot_key(), lacking.raw_sha256);
     assert_ne!(lacking.aot_key(), compiled.meta.aot_key);
-
-    assert_eq!(
-        ClosedWorldAotContext::from_modules(&[code_mod], &frozen).callee_count(),
-        0
-    );
 }

@@ -323,10 +323,7 @@ impl ClosedWorldAotContext {
             if mod_counts.get(&code_mod.name_atom).copied().unwrap_or(0) != 1 {
                 continue;
             }
-            // A direct call would bypass the binding check of `CodeModule::aot_key`,
-            // which keeps native code with another executable's NIF stub rewrites
-            // from running.
-            if !is_aot_admitted(code_mod) || !code_mod.nif_stub_entries.is_empty() {
+            if !is_aot_admitted(code_mod) {
                 continue;
             }
             let Ok(module_name) = validate_frozen_atoms_coverage(code_mod, frozen_atoms) else {

@@ -2677,7 +2677,8 @@ impl CodeModule {
     /// The rewrites follow the native functions the loading executable links,
     /// so an object compiled by one executable binds in another only when both
     /// rewrote the same stub entries; otherwise the module runs from its
-    /// instructions.
+    /// instructions. Closed-world direct calls follow the binding: they run only
+    /// while the callee's export points at the object they were linked against.
     #[must_use]
     pub fn aot_key(&self) -> [u8; 32] {
         let mut key = self.raw_sha256;
