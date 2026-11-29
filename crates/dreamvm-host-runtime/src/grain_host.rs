@@ -6392,6 +6392,8 @@ impl GrainHost {
         self: &Arc<Self>,
         key: &GrainKey,
     ) -> Result<usize, GrainError> {
+        // Before entering the runtime: a grain's own turn would wait on itself.
+        refuse_reconcile_from_own_turn(key)?;
         let th = self
             .tokio_handle
             .clone()

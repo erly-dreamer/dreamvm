@@ -1676,6 +1676,56 @@ mod reconcile_from_own_turn {
             }
         }
 
+        static BLOCKING_HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
+
+        /// Reconciles its own branches with the blocking entry point.
+        struct BlockingSelfReconciler;
+
+        impl GrainSpec for BlockingSelfReconciler {
+            const GRAIN_TYPE: &'static str = "blocking_self_reconciler";
+            const OPTIONS: GrainOptions = GrainOptions::single()
+                .durability(DurabilityMode::Snapshot)
+                .partition(PartitionPolicy::Availability);
+
+            type Key = String;
+            type State = i64;
+            type Call = ();
+            type Reply = usize;
+            type Cast = ();
+
+            const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+            fn initial_state(_key: &String) -> i64 {
+                0
+            }
+
+            async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<usize, GrainError> {
+                let host = BLOCKING_HOST.get().and_then(Weak::upgrade).expect("host");
+                let key = host.grain::<Self>(ctx.id())?.key().clone();
+                host.reconcile_branches_blocking(&key)
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn blocking_turn_cannot_reconcile_its_own_grain() {
+            let (_atoms, host) = standalone_host();
+            BLOCKING_HOST
+                .set(Arc::downgrade(&host))
+                .expect("first host");
+            let store = Arc::new(InMemoryGrainStore::new());
+            host.register_grain::<BlockingSelfReconciler>(store.clone())
+                .expect("register");
+            let grain = host.grain::<BlockingSelfReconciler>("api").expect("ref");
+            super::super::put_empty_branch(&store, grain.key());
+            let reply = tokio::time::timeout(Duration::from_secs(5), grain.call(()))
+                .await
+                .expect("the turn did not deadlock");
+            assert_eq!(
+                reply,
+                Err(GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn))
+            );
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn async_turn_cannot_reconcile_its_own_grain() {
             let (_atoms, host) = standalone_host();
