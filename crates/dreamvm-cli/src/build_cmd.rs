@@ -125,6 +125,8 @@ impl Default for ResolvedRustBuild {
 /// Resolved `[build]` codegen, tree-shaking, allocator, and runtime feature settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedBuildPolicy {
+    /// The `[profiles.<name>]` layer selected by `--profile`, `prod` by default.
+    pub profile: String,
     /// `[build] output`, relative to the manifest directory.
     pub output: Option<PathBuf>,
     pub codegen: BuildCodegen,
@@ -138,6 +140,7 @@ pub(crate) struct ResolvedBuildPolicy {
 impl Default for ResolvedBuildPolicy {
     fn default() -> Self {
         Self {
+            profile: "prod".to_owned(),
             output: None,
             codegen: BuildCodegen::Jit,
             shake: TreeShakeMode::None,
@@ -577,6 +580,7 @@ impl BuildManifest {
                 companion_modules: eff.rust_companion_modules.clone(),
             },
             build: ResolvedBuildPolicy {
+                profile: resolved.active_profile.clone(),
                 output: eff.build_output.clone(),
                 codegen: eff.codegen,
                 shake: eff.shake,
@@ -2874,12 +2878,17 @@ fn print_built(output: &Path, manifest: &BuildManifest) {
         .ok()
         .and_then(|cwd| output.strip_prefix(cwd).ok().map(Path::to_path_buf))
         .unwrap_or_else(|| output.to_path_buf());
-    eprintln!(
-        "built {} (profile=prod, codegen={}, runtime={})",
+    eprintln!("{}", built_summary(&shown, manifest));
+}
+
+fn built_summary(shown: &Path, manifest: &BuildManifest) -> String {
+    format!(
+        "built {} (profile={}, codegen={}, runtime={})",
         shown.display(),
+        manifest.build.profile,
         manifest.build.codegen.as_str(),
         manifest.runtime.profile.as_str(),
-    );
+    )
 }
 
 /// The project's own Cargo binary when it owns `main`: the same selection
@@ -4610,6 +4619,31 @@ mod tests {
         .expect("parse");
         let binary = rust_outer_binary(&manifest, dir.path()).expect("a binary target");
         assert_eq!(binary.bin, "server");
+    }
+
+    #[test]
+    fn the_build_summary_names_the_selected_profile() {
+        let text = "[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n\
+                    [profiles.staging.build]\ncodegen = \"aot\"\n";
+        let default = BuildManifest::parse(text).unwrap();
+        assert_eq!(
+            built_summary(Path::new("build/app"), &default),
+            "built build/app (profile=prod, codegen=jit, runtime=minimal)"
+        );
+        let staging = BuildManifest::parse_with_overrides(
+            text,
+            &UnifiedCliOverrides {
+                profile: Some("staging".to_owned()),
+                ..Default::default()
+            },
+            &UnifiedEnvOverrides::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            built_summary(Path::new("build/app"), &staging),
+            "built build/app (profile=staging, codegen=aot, runtime=minimal)"
+        );
     }
 
     #[test]
