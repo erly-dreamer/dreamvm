@@ -533,6 +533,24 @@ idempotent. See
 for a runnable 3-node cluster demonstrating quorum leases, live migration, and
 partition-branch reconciliation.
 
+#### Availability grains across a network split
+
+A Rust `GrainSpec` or `SyncGrainSpec` with `PartitionPolicy::Availability`
+keeps serving on a node that has lost the majority: that node records its
+turns in a side copy, a branch, which is saved in the grain store after every
+turn. As soon as the node is back in the majority, it stops using the branch
+and its next call or cast goes to the grain's main copy, so callers there
+never see the branch's partial state.
+
+After the heal, call `node.grain_host().reconcile_branches(&key, now_ms)` (or
+`reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
+main copy. It folds each stored branch into the live main copy with `MERGE`,
+keeping updates the main copy has made but not yet saved, then saves the
+merged state (`Snapshot` and `Journal`) and deletes the merged branches. If the
+main copy is not active, reconciliation activates it first. With
+`DurabilityMode::None` the merged state lives only in that activation, as any
+`None` grain's state does.
+
 ### Inspect live grains (`dreamvm top --grains`)
 
 Query grain metrics programmatically via `node.grain_info()` and

@@ -118,7 +118,8 @@ async fn run() -> Result<Report, Error> {
     println!("Step 3: hits seen on alpha {minority_counter:?}, on beta {majority_counter:?}");
 
     // Step 4: Restore message delivery to alpha, fold its branch into the
-    // main copy on the owner node, and stop all three nodes.
+    // main copy on the owner node, read the merged totals from alpha, and
+    // stop all three nodes.
     cluster.heal();
     wait_for_majority_lease(alpha, true).await?;
     let counter_key = beta.node().grain::<ApiHitCounter>(&counter).key().clone();
@@ -127,14 +128,15 @@ async fn run() -> Result<Report, Error> {
         .grain_host()
         .reconcile_branches(&counter_key, now_ms())
         .await?;
-    let reconciled_counter = beta
+    // Back in the majority, alpha's calls reach the main copy on beta again.
+    let reconciled_counter = alpha
         .node()
         .grain::<ApiHitCounter>(&counter)
         .call(CounterCall::Totals)
         .await?;
     let wallet_after_heal = wallet_from_alpha.call(WalletCall::Balance).await?;
     println!(
-        "Step 4: merged {branches_merged} branch: {reconciled_counter:?}; wallet {wallet_after_heal:?}"
+        "Step 4: merged {branches_merged} branch; alpha reads {reconciled_counter:?}; wallet {wallet_after_heal:?}"
     );
 
     let mut shutdown = Vec::new();
@@ -235,7 +237,7 @@ mod tests {
         assert_eq!(report.minority_counter, hits(&[("alpha", 4)]));
         assert_eq!(report.majority_counter, hits(&[("alpha", 2), ("beta", 2)]));
 
-        // Step 4: 2 + 4 alpha hits and 2 beta hits, each counted once.
+        // Step 4: alpha reads 2 + 4 alpha hits and 2 beta hits, each counted once.
         assert_eq!(report.branches_merged, 1);
         assert_eq!(
             report.reconciled_counter,

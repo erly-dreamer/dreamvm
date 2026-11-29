@@ -274,10 +274,12 @@ configurations without Tokio:
   drops the in-memory resident immediately without calling `on_passivate` or
   writing a snapshot (used to test ungraceful crash recovery).
 - `reconcile_branches(&self, key: &GrainKey, now_ms: u64) -> Result<usize, GrainError>` (`async`),
-  `reconcile_branches_blocking`, and `reconcile_sync_branches`: fold trailing
-  minority branch journal entries, invoke `MERGE` against the primary state (or
-  `initial_state` if the primary timeline never activated), persist a fenced
-  snapshot at a new epoch, and delete merged branch records.
+  `reconcile_branches_blocking`, and `reconcile_sync_branches`: run on the node
+  that hosts the main copy. Replay each stored minority branch, fold it with
+  `MERGE` into the live main copy (activating it from storage or
+  `initial_state` first if it is not resident, so unsaved updates are kept),
+  persist the result as a fenced snapshot for `Snapshot` and `Journal` grains,
+  and delete the merged branch records. Returns the number of branches merged.
 
 ## Durability, deduplication, and zombie teardown invariants
 

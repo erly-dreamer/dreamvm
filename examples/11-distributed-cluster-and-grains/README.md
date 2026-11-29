@@ -59,9 +59,10 @@ owner node and lets DREAM route requests to it, move it, and fence it.
    serving the wallet. The hit counter keeps counting on both sides: `alpha`
    records hits in its own branch, `beta` in the main copy.
 4. **Step 4 - Restore message delivery and reconcile:** `cluster.heal()` lets
-   messages flow again, `alpha` renews its lease, and `beta` (the counter's
-   owner) runs `reconcile_branches`. The merged counter holds every hit exactly
-   once. All three nodes then drain.
+   messages flow again, `alpha` renews its lease and stops using its branch,
+   and `beta` (the counter's owner) runs `reconcile_branches`, folding the
+   branch into the live main copy. `alpha` then reads the merged counter, which
+   holds every hit exactly once. All three nodes then drain.
 
 ## File Map
 
@@ -104,7 +105,7 @@ Step 2: moved tenant-1 to gamma@127.0.0.1; retried spend -> Charged { balance: 7
 Step 3: alpha (1 of 3) wallet spend -> Err(LeaseExpired)
 Step 3: gamma (2 of 3) wallet spend -> Charged { balance: 50 }
 Step 3: hits seen on alpha {"alpha": 4}, on beta {"alpha": 2, "beta": 2}
-Step 4: merged 1 branch: {"alpha": 6, "beta": 2}; wallet Balance(50)
+Step 4: merged 1 branch; alpha reads {"alpha": 6, "beta": 2}; wallet Balance(50)
 Step 4: stopped all nodes: [Drained, Drained, Drained]
 ```
 

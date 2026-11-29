@@ -31,8 +31,7 @@ pub struct ApiHitCounter;
 impl GrainSpec for ApiHitCounter {
     const GRAIN_TYPE: &'static str = "api_hit_counter";
     const OPTIONS: GrainOptions = GrainOptions::single()
-        // Record every committed hit in storage, so reconciling after a split
-        // rebuilds the main copy from storage with nothing missing.
+        // Record every committed hit in storage, so a crash loses no hits.
         .durability(DurabilityMode::Journal)
         // Keep accepting hits on a minority node instead of refusing them.
         .partition(PartitionPolicy::Availability);
