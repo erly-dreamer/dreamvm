@@ -1,0 +1,7 @@
+# An Elixir Mix project that runs on DREAM. `dreamvm run` compiles it and
+# calls the walkthrough; `dreamvm test` runs the ExUnit suite in test/.
+[project]
+name = "elixir-durable-grains"
+runtime = "elixir"
+beam = { kind = "mix" }
+entry = "Elixir.GiftCards.Walkthrough:run/0"
