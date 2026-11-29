@@ -12,7 +12,6 @@ use crate::dev_reload::abi::{
     ABI_STAMP_SYMBOL, AbiStamp, DEV_REGISTER_SYMBOL, DevHostProxyAlloc, DevRegisterEntryFn,
     DevStaticStr, DreamDevHostVtable, HostAllocFns, PinnedDlopenError,
 };
-use dreamvm_core_bif::CoreBifRegistration;
 
 fn last_dlerror() -> String {
     let p = unsafe { libc::dlerror() };
@@ -73,9 +72,7 @@ pub(crate) fn pinned_static_str(s: DevStaticStr) -> Option<&'static str> {
         .then_some("")
         .or_else(|| core::str::from_utf8(unsafe { core::slice::from_raw_parts(s.ptr, s.len) }).ok())
 }
-pub(crate) fn pinned_bif_registration(
-    ptr: *const CoreBifRegistration,
-) -> Option<&'static CoreBifRegistration> {
+pub(crate) fn pinned_registration<T>(ptr: *const T) -> Option<&'static T> {
     unsafe { ptr.as_ref() }
 }
 pub(crate) fn reborrow_checked_any<T: Any + Send + Sync + 'static>(

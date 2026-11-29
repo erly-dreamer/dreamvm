@@ -120,6 +120,40 @@ fn registrations() -> &'static HashMap<&'static str, &'static CompiledNativeChil
     &INDEX
 }
 
+/// Service types registered by `[rust]` leaf crates loaded at run time.
+static LOADED_REGISTRATIONS: LazyLock<
+    RwLock<HashMap<&'static str, &'static CompiledNativeChildRegistration>>,
+> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Make a service type from a loaded leaf crate startable through
+/// `dreamvm_native:spawn_link/2,3`. A later generation of the same crate
+/// replaces it; a type this executable links itself keeps its own constructor.
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+pub(crate) fn register_loaded_native_child(registration: &'static CompiledNativeChildRegistration) {
+    if registrations().contains_key(registration.name) {
+        return;
+    }
+    LOADED_REGISTRATIONS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(registration.name, registration);
+}
+
+/// The registration for `name`, linked or loaded.
+fn registration(name: &str) -> Option<&'static CompiledNativeChildRegistration> {
+    registrations().get(name).copied().or_else(|| {
+        LOADED_REGISTRATIONS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .copied()
+    })
+}
+
 /// Builds the service home for a VM-provided type, or `None` for another type.
 pub type VmNativeChildStart = fn(&str, &Arc<AtomTable>) -> Option<Box<dyn ServiceHomeObj>>;
 
@@ -185,6 +219,13 @@ impl NativeChildHost {
 
     fn known_types(&self) -> Vec<&'static str> {
         let mut known: Vec<&'static str> = registrations().keys().copied().collect();
+        known.extend(
+            LOADED_REGISTRATIONS
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .copied(),
+        );
         if let Some(vm_children) = self.vm_children {
             known.extend_from_slice(vm_children.types);
         }
@@ -518,7 +559,7 @@ fn start_native_child<'call>(
         return ok_tuple(env, child);
     }
 
-    let Some(&registration) = registrations().get(type_name.as_str()) else {
+    let Some(registration) = registration(type_name.as_str()) else {
         return unknown_native_type(env, type_raw, &host);
     };
     let (Ok(arguments), Ok(reply_ref)) = (

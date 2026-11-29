@@ -27,6 +27,8 @@ mod dream_observer_backend_osmon_diff;
 mod dream_otp_version_discovery_diff;
 mod dream_ram_file_tar_diff;
 mod dream_rebar3_compile;
+#[cfg(unix)]
+mod dream_run_project_leaf;
 mod dream_snmpc_mib_compile_diff;
 mod dream_test_sim_cli;
 mod dream_typer_opaque_diff;

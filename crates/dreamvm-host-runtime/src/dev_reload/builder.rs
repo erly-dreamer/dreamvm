@@ -504,6 +504,7 @@ pub extern "C" fn __dreamvm_dev_register(
             slayout.supports_state_migration,
         );
     }}
+    dreamvm_host_runtime::dev_reload::submit_native_children(vtable);
     {rustler_glue}
     0
 }}

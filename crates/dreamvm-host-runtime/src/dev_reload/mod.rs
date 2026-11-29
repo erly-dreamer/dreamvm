@@ -28,7 +28,7 @@ pub use abi::{
     ABI_STAMP_FORMAT_VERSION, ABI_STAMP_MAGIC, ABI_STAMP_SYMBOL, AbiStamp, AbiStampMismatch,
     DEV_HOST_VTABLE_VERSION, DEV_REGISTER_SYMBOL, DevHostProxyAlloc, DevRegisterEntryFn,
     DevStaticStr, DreamDevHostVtable, PinnedDlopenError, blake3_single_chunk,
-    borrow_verified_dev_resource, core_word_abi_digest,
+    borrow_verified_dev_resource, core_word_abi_digest, submit_native_children,
 };
 #[cfg(feature = "dev-reload-builder")]
 pub use builder::{

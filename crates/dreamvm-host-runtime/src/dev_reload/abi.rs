@@ -18,7 +18,7 @@ pub const ABI_STAMP_MAGIC: [u8; 8] = *b"DRMDEV01";
 pub const ABI_STAMP_FORMAT_VERSION: u32 = 1;
 
 /// Current `DreamDevHostVtable` wire revision.
-pub const DEV_HOST_VTABLE_VERSION: u32 = 2;
+pub const DEV_HOST_VTABLE_VERSION: u32 = 3;
 
 /// Symbol name exported by every `dreamvm_dev_reload` leaf `cdylib` carrying its `64 B` [`AbiStamp`].
 pub const ABI_STAMP_SYMBOL: &str = "__DREAMVM_ABI_STAMP";
@@ -543,6 +543,9 @@ pub struct DreamDevHostVtable {
         extern "C" fn(ctx: *mut c_void, module: DevStaticStr, function: DevStaticStr, arity: u32),
     /// Registers a `dreamvm-liveview` view's static template fingerprint.
     pub submit_liveview: extern "C" fn(ctx: *mut c_void, view_name: DevStaticStr, fingerprint: u64),
+    /// Registers a `dreamvm::register_service!` type (a pointer to its
+    /// `CompiledNativeChildRegistration`) so BEAM code can start it.
+    pub submit_native_child: extern "C" fn(ctx: *mut c_void, registration: *const c_void),
     /// Optional function pointer (`usize`) to the host's `rustler::__private::host_dispatch_boxed_core_nif`.
     pub host_rustler_dispatch_fn: usize,
     /// Optional function pointer (`usize`) to the host's `rustler::__private::register_dev_rustler_module_init`.
@@ -553,6 +556,20 @@ pub struct DreamDevHostVtable {
     pub host_rustler_current_domain_fn: usize,
     /// Optional function pointer (`usize`) to the host's `rustler::__private::host_alloc_erased_resource`.
     pub host_rustler_alloc_erased_fn: usize,
+}
+
+/// Submit every `dreamvm::register_service!` type linked into this leaf
+/// `cdylib` to the loading host through `vtable`.
+pub fn submit_native_children(vtable: &DreamDevHostVtable) {
+    #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
+    for registration in inventory::iter::<crate::CompiledNativeChildRegistration> {
+        (vtable.submit_native_child)(
+            vtable.collector_ctx,
+            core::ptr::from_ref(registration).cast(),
+        );
+    }
+    #[cfg(not(all(feature = "runtime-base", feature = "beam-core")))]
+    let _ = vtable;
 }
 
 /// Entrypoint signature exported by a `dreamvm_dev_reload` leaf `cdylib`.

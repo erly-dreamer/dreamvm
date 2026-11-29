@@ -113,6 +113,8 @@ struct StagedCollector {
     services: Vec<(&'static str, &'static str, u64, bool)>,
     imports: Vec<(&'static str, &'static str, u32)>,
     liveviews: Vec<(&'static str, u64)>,
+    #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
+    native_children: Vec<&'static crate::CompiledNativeChildRegistration>,
 }
 
 struct CrateHistory {
@@ -350,6 +352,7 @@ impl DevReloadRegistry {
                 submit_service_layout: submit_service_layout_cb,
                 submit_beam_import: submit_beam_import_cb,
                 submit_liveview: submit_liveview_cb,
+                submit_native_child: submit_native_child_cb,
                 host_rustler_dispatch_fn: rustler_dispatch_fn,
                 host_rustler_register_module_fn: rustler_reg_mod_fn,
                 host_rustler_register_resource_fn: rustler_reg_res_fn,
@@ -370,7 +373,13 @@ impl DevReloadRegistry {
 
             let mut updated_bifs = Vec::with_capacity(staged.bifs.len());
             let mut touched_modules = Vec::new();
-            for (pkg_name, reg) in &staged.bifs {
+            // A leaf links its own copy of the runtime crates this host is
+            // built from; their BIFs must keep the host's slots.
+            for (pkg_name, reg) in staged
+                .bifs
+                .iter()
+                .filter(|(_, reg)| !host_bif_packages().contains(reg.native_impl))
+            {
                 let _ = CoreBifRegistry::upsert_dev_bif(reg, pkg_name, next_gen);
                 updated_bifs.push((reg.module.to_owned(), reg.function.to_owned(), reg.arity));
                 if !touched_modules.iter().any(|m| m == reg.module) {
@@ -476,6 +485,11 @@ impl DevReloadRegistry {
                 modules: history.modules.clone(),
             };
             record_dev_crate_info(published_info);
+
+            #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
+            for registration in &staged.native_children {
+                crate::native_children::register_loaded_native_child(registration);
+            }
 
             let mut beam_imports = Vec::new();
             for &(m, f, a) in &staged.imports {
@@ -642,6 +656,39 @@ std::thread_local! {
         core::cell::RefCell::new(StagedCollector::default());
 }
 
+/// Cargo packages whose `#[bif]` registrations are linked into this host.
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+fn host_bif_packages() -> &'static std::collections::HashSet<&'static str> {
+    static PACKAGES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            dreamvm_resources::inventory::iter::<CoreBifRegistration>
+                .into_iter()
+                .map(|reg| reg.native_impl)
+                .collect()
+        });
+    &PACKAGES
+}
+
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+extern "C" fn submit_native_child_cb(ctx: *mut c_void, registration: *const c_void) {
+    #[cfg(all(feature = "runtime-base", feature = "beam-core"))]
+    if let Some(registration) = crate::dev_reload::dlopen_ffi::pinned_registration(
+        registration.cast::<crate::CompiledNativeChildRegistration>(),
+    ) {
+        with_collector(ctx, |c| c.native_children.push(registration));
+    }
+    #[cfg(not(all(feature = "runtime-base", feature = "beam-core")))]
+    let _ = (ctx, registration);
+}
+
 #[cfg(all(
     unix,
     feature = "dev-reload",
@@ -655,7 +702,7 @@ extern "C" fn submit_bif_cb(
     let Some(pkg) = crate::dev_reload::dlopen_ffi::pinned_static_str(crate_name) else {
         return;
     };
-    let Some(reg_ref) = crate::dev_reload::dlopen_ffi::pinned_bif_registration(reg) else {
+    let Some(reg_ref) = crate::dev_reload::dlopen_ffi::pinned_registration(reg) else {
         return;
     };
     with_collector(ctx, |c| c.bifs.push((pkg, reg_ref)));
