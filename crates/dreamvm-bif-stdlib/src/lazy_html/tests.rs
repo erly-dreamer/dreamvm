@@ -1,7 +1,7 @@
 //! Focused unit tests for `LazyHTML` HTML5 parsing, serialization, and CSS selectors.
 
 use super::parser::{ParseLimits, parse_document, parse_fragment};
-use super::selector::SelectorList;
+use super::selector::{MatchMemo, SelectorList};
 use super::{LazyHtmlDoc, NodeId, NodeKind};
 
 fn query_tags_and_texts(
@@ -10,13 +10,14 @@ fn query_tags_and_texts(
     selector: &str,
 ) -> Vec<(String, String)> {
     let sel = SelectorList::parse(selector).expect("valid selector");
+    let mut memo = MatchMemo::default();
     let mut out = Vec::new();
     let mut stack = Vec::new();
     for &root in roots {
         stack.push(root);
         while let Some(id) = stack.pop() {
             if let NodeKind::Element { tag, .. } = &doc.node(id).kind
-                && sel.matches(doc, id)
+                && sel.matches(doc, id, &mut memo)
             {
                 out.push((tag.clone(), doc.collect_text(&[id], None)));
             }
@@ -299,6 +300,10 @@ fn nth_child_formula_is_total_at_i64_extremes() {
         2
     );
     assert_eq!(
+        query_tags_and_texts(&doc, &roots, "li:nth-child(n-9223372036854775808)").len(),
+        2
+    );
+    assert_eq!(
         query_tags_and_texts(&doc, &roots, "li:nth-child(-n+9223372036854775807)").len(),
         2
     );
@@ -458,4 +463,49 @@ fn registered_nif_surface_matches_lazy_html_0_1_14_exports() {
     ];
     exports.sort_unstable();
     assert_eq!(registered, exports);
+}
+
+#[test]
+fn html_end_tag_before_body_opens_body_so_trailing_comments_reach_the_document() {
+    let (doc, roots) = parse_document(
+        "<!doctype html><html><head><title>Page</title></head></html><!--tail-->",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(roots.len(), 3, "doctype, html, and the trailing comment");
+    assert_eq!(
+        doc.serialize_html(&roots, false),
+        "<html><head><title>Page</title></head><body></body></html><!--tail-->"
+    );
+}
+
+#[test]
+fn nested_is_descendant_selectors_match_in_polynomial_time() {
+    let html = format!("{}{}", "<div>".repeat(50), "</div>".repeat(50));
+    let mut selector = ".missing div".to_owned();
+    for _ in 0..7 {
+        selector = format!(":is({selector}) div");
+    }
+    let finished = finishes_within(std::time::Duration::from_secs(10), move || {
+        let (doc, roots) = parse_fragment(&html, ParseLimits::default()).unwrap();
+        assert!(query_tags_and_texts(&doc, &roots, &selector).is_empty());
+    });
+    assert!(
+        finished,
+        "nested :is() re-evaluated inner selectors per path"
+    );
+
+    let (doc, roots) = parse_fragment(
+        "<section class=\"a\"><div><p class=\"b\"><span>hit</span></p></div></section>",
+        ParseLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, ":is(:is(.a div) .b) span").len(),
+        1
+    );
+    assert_eq!(
+        query_tags_and_texts(&doc, &roots, ":is(:is(.b div) .a) span").len(),
+        0
+    );
 }

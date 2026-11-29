@@ -15,7 +15,7 @@ use dreamvm_core_heap::region::compute_flatmap_flags;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 
 use super::parser::{ParseLimits, parse_document, parse_fragment};
-use super::selector::SelectorList;
+use super::selector::{MatchMemo, SelectorList};
 use super::{Attr, LazyHtmlDoc, LazyHtmlResource, Namespace, NodeId, NodeKind, is_ascii_ws_only};
 
 #[inline]
@@ -647,6 +647,7 @@ fn cbif_query_2<'call>(
         );
     };
 
+    let mut memo = MatchMemo::default();
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = Vec::new();
@@ -654,7 +655,7 @@ fn cbif_query_2<'call>(
         stack.push(root);
         while let Some(id) = stack.pop() {
             if matches!(lh.doc.node(id).kind, NodeKind::Element { .. })
-                && selectors.matches(&lh.doc, id)
+                && selectors.matches(&lh.doc, id, &mut memo)
                 && seen.insert(id)
             {
                 matched.push(id);
@@ -697,13 +698,14 @@ fn cbif_filter_2<'call>(
         );
     };
 
+    let mut memo = MatchMemo::default();
     let matched: Vec<NodeId> = lh
         .roots
         .iter()
         .copied()
         .filter(|&id| {
             matches!(lh.doc.node(id).kind, NodeKind::Element { .. })
-                && selectors.matches(&lh.doc, id)
+                && selectors.matches(&lh.doc, id, &mut memo)
         })
         .collect();
 

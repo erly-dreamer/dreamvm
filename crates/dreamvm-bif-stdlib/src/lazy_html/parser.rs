@@ -663,7 +663,15 @@ impl TreeBuilder<'_> {
             return Ok(());
         }
         if matches!(lower.as_str(), "html" | "body") {
-            if !self.is_fragment && self.body_el.is_some() {
+            let in_template = self.open.iter().any(|e| {
+                matches!(&self.doc.node(e.elem_id).kind, NodeKind::Element { tag, .. } if tag == "template")
+            });
+            if !self.is_fragment && !in_template {
+                // Before a body exists these end tags first open it, as WHATWG's
+                // "after head" insertion mode does.
+                if self.body_el.is_none() {
+                    let _ = self.ensure_body()?;
+                }
                 self.stage = match (lower.as_str(), self.stage) {
                     ("body", DocStage::InBody) => DocStage::AfterBody,
                     ("html", DocStage::InBody | DocStage::AfterBody) => DocStage::AfterAfterBody,
