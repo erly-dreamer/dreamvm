@@ -1,0 +1,8 @@
+# A pure-Rust project that uses only the standalone erly crates.
+# `dreamvm run` and `dreamvm test` call Cargo; no VM is started.
+[project]
+name = "standalone-erly-inspector"
+runtime = "none"
+
+[rust]
+manifest = "Cargo.toml"
