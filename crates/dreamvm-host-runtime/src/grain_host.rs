@@ -10539,4 +10539,38 @@ mod healed_branch_tests {
                 .is_none()
         );
     }
+
+    /// Two reconciliations that listed the same branch merge it once.
+    #[test]
+    fn a_branch_merges_into_the_main_copy_once() {
+        let host = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<Counter>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<Counter>("api").expect("ref");
+        let timeout = Duration::from_secs(1);
+
+        host.quorum().set_voters(3, 1);
+        assert_eq!(grain.call_blocking(40, timeout), Ok(40));
+        host.quorum().set_voters(3, 2);
+        let stored = store.list_branches(grain.key()).expect("branches");
+        let listed = vec![(
+            encode_grain_bytes(&40_i64).expect("encode"),
+            stored[0].meta.clone(),
+        )];
+
+        let main = host
+            .resolve_or_activate_sync(grain.key())
+            .expect("main copy");
+        for expected in [1_u64, 0] {
+            let (done, slot) = ReplyResponder::new_sync();
+            main.handle_envelope(GrainEnvelope::MergeBranches {
+                branches: listed.clone(),
+                done,
+            });
+            let merged = wait_sync_reply(&slot, timeout).expect("merge");
+            assert_eq!(merged, encode_grain_bytes(&expected).expect("encode"));
+        }
+        assert_eq!(grain.call_blocking(0, timeout), Ok(40));
+    }
 }
