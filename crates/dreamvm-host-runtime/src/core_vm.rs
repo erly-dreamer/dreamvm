@@ -1545,6 +1545,17 @@ impl VmIsolate {
         self.isolate_state.as_ref()
     }
 
+    /// Drops `value`, which a process run under this isolate's memory quota
+    /// allocated (a result or an exit reason), under that quota again, so the
+    /// account sees the release. Dropped outside the quota it stays charged
+    /// for good, and the isolate eventually refuses every allocation.
+    pub(crate) fn release_in_scope<T>(&self, value: T) {
+        match &self.isolate_state {
+            Some(st) => st.enter_scope(|| drop(value)),
+            None => drop(value),
+        }
+    }
+
     /// Returns whether kernel I/O servers (`user`, `init`) were started in this VM.
     #[doc(hidden)]
     #[must_use]
@@ -3042,7 +3053,7 @@ impl VmIsolate {
         let lits = &cs_arc.global_literals();
         let atoms = &self.atoms;
         let cs = Some(&*cs_arc);
-        if let Some(ret) = &rec.normal_return {
+        let outcome = if let Some(ret) = &rec.normal_return {
             ExecOutcome::Value(detached_to_etf_with_code(ret, atoms, lits, cs))
         } else if let Some((cls_atom, rsn_det)) = &rec.uncaught_exception {
             let class = atoms
@@ -3056,7 +3067,9 @@ impl VmIsolate {
                 .resolve(ATOM_ERROR)
                 .unwrap_or_else(|| "error".to_owned());
             ExecOutcome::Exception { class, reason }
-        }
+        };
+        self.release_in_scope(rec);
+        outcome
     }
 }
 

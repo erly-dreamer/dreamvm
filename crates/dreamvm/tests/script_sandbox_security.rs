@@ -309,6 +309,28 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
             r#"script raised error:{bad_rule,7,[<<"tier">>,1.500000e+00]}"#
         );
 
+        // A reason built from shared subterms prints 2^20 leaves in full; the
+        // message stops at its cap and the whole term stays in `reason`.
+        let shared = sandbox
+            .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (20_i64,), 100_000)
+            .expect_err("raise_shared raises");
+        let message = shared.to_string();
+        assert!(message.starts_with("script raised error:{{{{"), "{message}");
+        assert!(message.ends_with("..."), "{message}");
+        assert!(message.len() <= "script raised error:".len() + 1024 + 3);
+        let ScriptEvalError::Exception { reason, .. } = shared else {
+            panic!("expected an exception, got {shared:?}");
+        };
+        assert_eq!(reason.display_limited(6), "{{{{{{...");
+        drop(reason);
+        // The sandbox gets back the memory the exception used and keeps working.
+        assert_eq!(
+            sandbox
+                .eval_call::<_, i64>("sec_probe", "allowed_helper", (1_i64,), 100_000)
+                .expect("a call after a large exception"),
+            11
+        );
+
         // Pure map roundtrip works.
         let mut input_map = BTreeMap::new();
         input_map.insert("alpha".to_owned(), 4_i64);
@@ -872,23 +894,35 @@ fn vm_isolate_builder_seals_host_modules_before_boot_atoms_and_zero_delta_burn()
 }
 
 #[test]
-fn an_exception_message_stops_at_its_cap() {
+fn results_handed_to_the_host_release_their_quota() {
     let mut sandbox = ScriptSandbox::builder()
         .with_surface(SandboxSurface::PureScript)
         .with_beam_module(sec_probe_beam())
         .build()
         .expect("build PureScript sandbox");
-    // A reason built from shared subterms prints 2^20 leaves in full; the
-    // message stops at its cap and the whole term stays in `reason`.
-    let shared = sandbox
-        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (20_i64,), 100_000)
-        .expect_err("raise_shared raises");
-    let message = shared.to_string();
-    assert!(message.starts_with("script raised error:{{{{"), "{message}");
-    assert!(message.ends_with("..."), "{message}");
-    assert!(message.len() <= "script raised error:".len() + 1024 + 3);
-    let ScriptEvalError::Exception { reason, .. } = shared else {
-        panic!("expected an exception, got {shared:?}");
+    let call = |sandbox: &mut ScriptSandbox| {
+        let _: (Atom, i64, i64, Vec<i64>) = sandbox
+            .eval_call(
+                "sec_probe",
+                "pure_compute",
+                (10_i64, vec![1_i64; 50]),
+                100_000,
+            )
+            .expect("pure_compute");
+        let _ = sandbox
+            .eval_call::<_, OwnedTerm>("sec_probe", "raise_rule_error", (7_i64,), 100_000)
+            .expect_err("raise_rule_error raises");
     };
-    assert_eq!(reason.display_limited(6), "{{{{{{...");
+    call(&mut sandbox);
+    let settled = sandbox.memory_snapshot().processes_bytes;
+    for _ in 0..200 {
+        call(&mut sandbox);
+    }
+    let after = sandbox.memory_snapshot().processes_bytes;
+    // Each call's result and exception are freed on the host; the account
+    // must see those frees, or it grows by about a kilobyte per call.
+    assert!(
+        after <= settled + 16 * 1024,
+        "process bytes grew from {settled} to {after} over 200 calls"
+    );
 }

@@ -867,6 +867,7 @@ impl ScriptSandbox {
         let atoms = self.vm.atoms();
         let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
         let word = detached.materialize_into(&mut owner);
+        self.vm.release_in_scope(detached);
         let scratch = TurnByteScratch::new();
         owner
             .with_turn_read(word, |read, bw| {
@@ -1069,26 +1070,32 @@ impl ScriptSandbox {
                     .vm
                     .sim_cluster_mut()
                     .and_then(|sim| sim.take_completed_record(pid));
-                let Some(rec) = rec else {
+                let Some(mut rec) = rec else {
                     self.cleanup_failed_call(pid);
                     return Err(ScriptEvalError::FuelExhausted {
                         budget_reds: max_fuel_reds,
                     });
                 };
 
-                if let Some(ret) = rec.normal_return {
+                if let Some(ret) = rec.normal_return.take() {
+                    self.vm.release_in_scope(rec);
                     return Ok(ret);
                 }
 
-                let (cls_atom, rsn_det) = rec
-                    .uncaught_exception
-                    .unwrap_or((ATOM_ERROR, rec.exit_reason));
+                let (cls_atom, rsn_det) = rec.uncaught_exception.take().unwrap_or_else(|| {
+                    let reason = core::mem::replace(
+                        &mut rec.exit_reason,
+                        DetachedTerm::immediate(RawWord::nil()),
+                    );
+                    (ATOM_ERROR, reason)
+                });
                 let class = atoms
                     .resolve(cls_atom)
                     .unwrap_or_else(|| "error".to_owned());
 
                 let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
                 let word = rsn_det.materialize_into(&mut owner);
+                self.vm.release_in_scope((rec, rsn_det));
                 let system_limit_atom = atoms.lookup("system_limit");
 
                 if cls_atom == ATOM_ERROR && word.as_atom() == Some(ATOM_UNDEF) {
