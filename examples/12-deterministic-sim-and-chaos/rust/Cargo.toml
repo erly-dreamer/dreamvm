@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "lease-sim-tests"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dev-dependencies]
+# Embedded test VMs: `SimVm` (one simulated node), `SimCluster` (several
+# simulated nodes), and `OtpOracle` (compares against the pinned OTP).
+dreamvm-test = { path = "../../../crates/dreamvm-test" }

@@ -1,0 +1,8 @@
+{application, lease_sim, [
+    {description, "Job lease coordinator tested under deterministic simulation"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib]},
+    {env, []},
+    {modules, []}
+]}.

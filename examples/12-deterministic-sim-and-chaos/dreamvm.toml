@@ -1,0 +1,26 @@
+# An Erlang (rebar3) project with Rust simulation tests.
+#
+# `dreamvm run` compiles the rebar3 app and calls `entry`.
+# `dreamvm test` runs `rebar3 eunit`, then `cargo test` in `rust/`.
+# `dreamvm test --sim` runs each `[[test.sim]]` scenario below on simulated
+# nodes, with the compiled rebar3 modules loaded on every node.
+[project]
+name = "deterministic-sim-and-chaos"
+runtime = "otp"
+beam = { kind = "rebar3" }
+entry = "lease_sim_suite:walkthrough/0"
+
+[rust]
+manifest = "rust/Cargo.toml"
+
+# The fenced lease must keep "at most one worker commits" across 100 seeds
+# with random network faults (`net`) and disk-full faults (`vfs`) added on
+# top of the scenario's own one-way split.
+[[test.sim]]
+module = "lease_sim_suite"
+function = "run_fenced_cluster"
+nodes = 3
+schedulers = 2
+seeds = 100
+max_turns = 50_000
+chaos = "net,vfs"
