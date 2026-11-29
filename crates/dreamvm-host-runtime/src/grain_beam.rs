@@ -1708,6 +1708,10 @@ impl GrainHost {
                     d.resolve(Ok(Vec::new()));
                 }
             }
+            // BEAM grains merge their branches when they activate.
+            GrainEnvelope::MergeBranches { done, .. } => {
+                done.resolve(Err(GrainError::GrainNotFound))
+            }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             GrainEnvelope::FreezeForHandoff { .. } => {}
         }

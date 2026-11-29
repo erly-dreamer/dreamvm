@@ -2423,4 +2423,150 @@ mod cluster_sdk_tests {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
         }
     }
+
+    /// An `Availability` counter that saves state only on passivation.
+    struct SnapshotHitCounter;
+
+    impl GrainSpec for SnapshotHitCounter {
+        const GRAIN_TYPE: &'static str = "sdk_snapshot_hit_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<dreamvm::grain::MergeFn<i64>> = Some(|main, branch, _meta| {
+            *main += branch;
+            Ok(())
+        });
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// Waits until `vm` does (or does not) hold the 120 ms majority lease.
+    async fn wait_for_lease(vm: &dreamvm::distribution::NamedVm, held: bool) {
+        let lease = Duration::from_millis(120);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            if vm
+                .node()
+                .grain_host()
+                .quorum()
+                .is_lease_valid(lease, now_ms)
+                == held
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}: lease never became held={held}",
+                vm.name()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn heal_and_reconcile_keep_unsaved_owner_hits_and_retire_the_minority_branch() {
+        let cut = NodeName::parse("heal_n1@127.0.0.1").unwrap();
+        let owner = NodeName::parse("heal_n2@127.0.0.1").unwrap();
+        let third = NodeName::parse("heal_n3@127.0.0.1").unwrap();
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("grain-heal-cluster-cookie")
+                .node(cut.clone(), VmConfig::new())
+                .node(owner.clone(), VmConfig::new())
+                .node(third.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start 3-node VmCluster");
+        let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let voters = [cut.clone(), owner.clone(), third.clone()];
+        for member in cluster.members() {
+            // The short consistency lease bounds how fast the cut-off node notices the split.
+            member
+                .node()
+                .register_grain::<ShortLeaseConsistencyGrain>(Arc::clone(&store))
+                .expect("register lease grain");
+            member
+                .node()
+                .register_grain::<SnapshotHitCounter>(Arc::clone(&store))
+                .expect("register counter");
+            enable_cluster_grains(member, voters.iter().cloned())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+        let on_cut = cluster.member(&cut).unwrap();
+        let on_owner = cluster.member(&owner).unwrap();
+        let ring = on_cut
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..500)
+            .map(|i| format!("endpoint-{i}"))
+            .find(|id| {
+                let key = on_cut.node().grain::<SnapshotHitCounter>(id).key().clone();
+                ring.owner_for(&key).unwrap().node == owner
+            })
+            .expect("an id owned by the owner node");
+        let from_cut = on_cut.node().grain::<SnapshotHitCounter>(&id);
+        let from_owner = on_owner.node().grain::<SnapshotHitCounter>(&id);
+
+        // The owner's copy stays active and never snapshots these hits.
+        assert_eq!(from_cut.call(100).await, Ok(100));
+
+        cluster
+            .partition(std::slice::from_ref(&cut), &[owner.clone(), third.clone()])
+            .expect("partition");
+        wait_for_lease(on_cut, false).await;
+        assert_eq!(
+            from_cut.call(40).await,
+            Ok(40),
+            "branch on the cut-off node"
+        );
+        assert_eq!(from_owner.call(1).await, Ok(101), "main copy on the owner");
+
+        cluster.heal();
+        wait_for_lease(on_cut, true).await;
+        let key = from_owner.key().clone();
+        assert_eq!(
+            on_owner
+                .node()
+                .grain_host()
+                .reconcile_branches(&key, 0)
+                .await,
+            Ok(1)
+        );
+        // The formerly cut-off node reaches the merged main copy on its first call.
+        assert_eq!(from_cut.call(0).await, Ok(141));
+        assert_eq!(from_owner.call(0).await, Ok(141));
+
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
+        }
+    }
 }

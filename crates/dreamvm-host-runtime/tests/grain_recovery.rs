@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
-    DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions, GrainStorageAdapter,
-    InMemoryGrainStore, ReminderSchedule,
+    BranchMeta, DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions,
+    GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy, ReminderSchedule,
 };
 use dreamvm_core_word::AtomTable;
-use dreamvm_host_runtime::grain_host::{GrainHost, ReminderDelivery, SyncGrainCtx, SyncGrainSpec};
+use dreamvm_host_runtime::grain_host::{
+    GrainHost, MergeFn, ReminderDelivery, SyncGrainCtx, SyncGrainSpec,
+};
 
 struct ReminderGrain;
 
@@ -233,6 +235,232 @@ fn purge_discards_the_cached_minority_branch() {
         .filter(|record| matches!(record, JournalRecord::TurnCommit { .. }))
         .count();
     assert_eq!(commits, 1);
+}
+
+const NONE: u8 = 0;
+const SNAPSHOT: u8 = 1;
+const JOURNAL: u8 = 2;
+
+const fn durability(mode: u8) -> DurabilityMode {
+    match mode {
+        NONE => DurabilityMode::None,
+        SNAPSHOT => DurabilityMode::Snapshot,
+        _ => DurabilityMode::Journal,
+    }
+}
+
+fn add_branch(main: &mut i64, branch: i64, _meta: &BranchMeta) -> Result<(), GrainError> {
+    *main += branch;
+    Ok(())
+}
+
+/// An `Availability` counter, one grain type per durability mode.
+struct HitCounter<const MODE: u8>;
+
+impl<const MODE: u8> SyncGrainSpec for HitCounter<MODE> {
+    const GRAIN_TYPE: &'static str = match MODE {
+        NONE => "hits_none",
+        SNAPSHOT => "hits_snapshot",
+        _ => "hits_journal",
+    };
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(durability(MODE))
+        .partition(PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+/// Two hosts sharing one store: `main` keeps a majority, `cut_off` is in the minority.
+fn split_hosts(store: &Arc<InMemoryGrainStore>) -> (Arc<GrainHost>, Arc<GrainHost>) {
+    let main = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+    let cut_off = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+    main.quorum().set_voters(3, 2);
+    cut_off.quorum().set_voters(3, 1);
+    for host in [&main, &cut_off] {
+        host.register_sync_grain::<HitCounter<SNAPSHOT>>(store.clone())
+            .expect("register snapshot counter");
+        host.register_sync_grain::<HitCounter<JOURNAL>>(store.clone())
+            .expect("register journal counter");
+        host.register_sync_grain::<HitCounter<NONE>>(store.clone())
+            .expect("register volatile counter");
+    }
+    (main, cut_off)
+}
+
+fn sync_split_heal_and_reconcile<const MODE: u8>() {
+    let timeout = Duration::from_secs(1);
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (main, cut_off) = split_hosts(&store);
+    let on_main = main.sync_grain::<HitCounter<MODE>>("api").expect("ref");
+    let on_cut = cut_off.sync_grain::<HitCounter<MODE>>("api").expect("ref");
+    let mode = durability(MODE);
+
+    // The main copy stays active with hits it has not yet persisted.
+    assert_eq!(on_main.call_blocking(100, timeout), Ok(100));
+    assert_eq!(on_cut.call_blocking(40, timeout), Ok(40), "branch turn");
+
+    cut_off.quorum().set_voters(3, 2);
+    assert_eq!(main.reconcile_sync_branches(on_main.key(), 1), Ok(1));
+    assert_eq!(
+        on_main.call_blocking(0, timeout),
+        Ok(140),
+        "{mode:?}: the merge keeps the live main copy's hits"
+    );
+    if MODE != NONE {
+        // The healed node serves the reconciled copy instead of its branch.
+        assert_eq!(
+            on_cut.call_blocking(1, timeout),
+            Ok(141),
+            "{mode:?}: healed node"
+        );
+    }
+
+    // A main copy that is not active merges the same way.
+    let cold_main = main.sync_grain::<HitCounter<MODE>>("cold").expect("ref");
+    let cold_cut = cut_off.sync_grain::<HitCounter<MODE>>("cold").expect("ref");
+    cut_off.quorum().set_voters(3, 1);
+    assert_eq!(cold_cut.call_blocking(5, timeout), Ok(5), "branch turn");
+    cut_off.quorum().set_voters(3, 2);
+    assert_eq!(main.reconcile_sync_branches(cold_main.key(), 1), Ok(1));
+    assert_eq!(
+        cold_main.call_blocking(0, timeout),
+        Ok(5),
+        "{mode:?}: inactive main copy"
+    );
+}
+
+#[test]
+fn sync_reconcile_after_heal_without_durability() {
+    sync_split_heal_and_reconcile::<NONE>();
+}
+
+#[test]
+fn sync_reconcile_after_heal_with_snapshots() {
+    sync_split_heal_and_reconcile::<SNAPSHOT>();
+}
+
+#[test]
+fn sync_reconcile_after_heal_with_a_journal() {
+    sync_split_heal_and_reconcile::<JOURNAL>();
+}
+
+#[cfg(feature = "tokio")]
+mod async_reconcile {
+    use std::sync::Arc;
+
+    use dreamvm_core_actor::grain::{
+        GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
+    };
+    use dreamvm_core_word::AtomTable;
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainHost, GrainSpec, MergeFn};
+
+    use super::{JOURNAL, NONE, SNAPSHOT, add_branch, durability};
+
+    /// The async twin of [`super::HitCounter`].
+    struct AsyncHitCounter<const MODE: u8>;
+
+    impl<const MODE: u8> GrainSpec for AsyncHitCounter<MODE> {
+        const GRAIN_TYPE: &'static str = match MODE {
+            NONE => "async_hits_none",
+            SNAPSHOT => "async_hits_snapshot",
+            _ => "async_hits_journal",
+        };
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(durability(MODE))
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    async fn split_heal_and_reconcile<const MODE: u8>() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let main = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        let cut_off = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        main.quorum().set_voters(3, 2);
+        cut_off.quorum().set_voters(3, 1);
+        for host in [&main, &cut_off] {
+            host.register_grain::<AsyncHitCounter<MODE>>(store.clone())
+                .expect("register");
+        }
+        let on_main = main.grain::<AsyncHitCounter<MODE>>("api").expect("ref");
+        let on_cut = cut_off.grain::<AsyncHitCounter<MODE>>("api").expect("ref");
+        let mode = durability(MODE);
+
+        assert_eq!(on_main.call(100).await, Ok(100));
+        assert_eq!(on_cut.call(40).await, Ok(40), "branch turn");
+
+        cut_off.quorum().set_voters(3, 2);
+        assert_eq!(main.reconcile_branches(on_main.key(), 1).await, Ok(1));
+        assert_eq!(
+            on_main.call(0).await,
+            Ok(140),
+            "{mode:?}: the merge keeps the live main copy's hits"
+        );
+        if MODE != NONE {
+            assert_eq!(on_cut.call(1).await, Ok(141), "{mode:?}: healed node");
+        }
+
+        let cold_main = main.grain::<AsyncHitCounter<MODE>>("cold").expect("ref");
+        let cold_cut = cut_off.grain::<AsyncHitCounter<MODE>>("cold").expect("ref");
+        cut_off.quorum().set_voters(3, 1);
+        assert_eq!(cold_cut.call(5).await, Ok(5), "branch turn");
+        cut_off.quorum().set_voters(3, 2);
+        assert_eq!(main.reconcile_branches(cold_main.key(), 1).await, Ok(1));
+        assert_eq!(
+            cold_main.call(0).await,
+            Ok(5),
+            "{mode:?}: inactive main copy"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_reconcile_after_heal_without_durability() {
+        split_heal_and_reconcile::<NONE>().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_reconcile_after_heal_with_snapshots() {
+        split_heal_and_reconcile::<SNAPSHOT>().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_reconcile_after_heal_with_a_journal() {
+        split_heal_and_reconcile::<JOURNAL>().await;
+    }
 }
 
 /// A VM extension whose `Drop` looks up another extension on the same host.
