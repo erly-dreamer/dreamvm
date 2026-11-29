@@ -538,6 +538,11 @@ partition-branch reconciliation.
 
 #### Availability grains across a network split
 
+`PartitionPolicy::Availability` is experimental. Keep the default
+`PartitionPolicy::Consistency` unless a grain must keep accepting writes on a
+cut-off node and its `MERGE` can combine the copies; see
+[known limitations](../reference/known-limitations.md#durable-grains).
+
 A grain with `PartitionPolicy::Availability` keeps serving on a node that has
 lost the majority: that node records its turns in a side copy, a branch, which
 is saved in the grain store after every turn. As soon as the node is back in

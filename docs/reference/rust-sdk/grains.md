@@ -95,7 +95,10 @@ implements `dreamvm::codec::Encode` and `for<'de> dreamvm::codec::Decode<'de>`
 - `GrainOptions::single()` and `GrainOptions::stateless_worker(max_local_workers: u32)`
 - `.durability(DurabilityMode::{None, Snapshot, Journal})`
 - `.journal_filter(JournalFilter::{All, CallsAndRemindersOnly})`
-- `.partition(PartitionPolicy::{Consistency { lease_ttl }, Availability})`
+- `.partition(PartitionPolicy::{Consistency { lease_ttl }, Availability})`:
+  `Consistency` is the default and the recommended policy. `Availability` is
+  experimental; see
+  [known limitations](../known-limitations.md#durable-grains).
 - `.reentrancy(ReentrancyPolicy::{None, CallChain, Interleave})`
 - `.idle_timeout(Option<Duration>)`
 - `.drain_window(Duration)`
