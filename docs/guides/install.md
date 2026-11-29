@@ -115,6 +115,13 @@ dreamvm build --eject build/ejected-app
 cargo check --manifest-path build/ejected-app/Cargo.toml
 ```
 
+A native crate can instead depend on the SDK by path into the DREAM checkout
+that built `dreamvm`, as the repository's examples do
+(`dreamvm = { path = "../../../../crates/dreamvm" }`). The generated workspace
+then builds against that checkout rather than `.dreamvm/source`, so an ejected
+copy needs the checkout at the same path and is not self-contained. Depend on
+`dreamvm = "=0.1.0-dev"` for an eject that builds anywhere.
+
 Assembled application binaries (`build/<name>`) carry only the configured runtime
 and application bundles; keep the workstation `dreamvm` binary on `PATH` for
 subsequent `dreamvm build` runs.
