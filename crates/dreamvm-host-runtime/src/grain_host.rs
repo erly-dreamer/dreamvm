@@ -6710,25 +6710,29 @@ impl GrainHost {
         Some(handle.clone())
     }
 
+    /// Removes the resident activation of `key` at exactly `epoch`. Every caller passes its
+    /// own activation's epoch, and branch activations all use epoch 1, so an older or newer
+    /// activation holding the key is left in place.
     fn remove_sync_resident(&self, key: &GrainKey, epoch: GrainEpoch) {
         self.directory.invalidate_if_epoch_at_most(key, epoch);
         let mut map = self
             .sync_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if map.get(key).is_some_and(|(ep, _)| *ep <= epoch) {
+        if map.get(key).is_some_and(|(ep, _)| *ep == epoch) {
             map.remove(key);
         }
     }
 
     #[cfg(feature = "tokio")]
+    /// Async twin of [`Self::remove_sync_resident`].
     fn remove_async_resident(&self, key: &GrainKey, epoch: GrainEpoch) {
         self.directory.invalidate_if_epoch_at_most(key, epoch);
         let mut map = self
             .async_residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if map.get(key).is_some_and(|h| h.epoch <= epoch) {
+        if map.get(key).is_some_and(|h| h.epoch == epoch) {
             map.remove(key);
         }
     }
@@ -10583,7 +10587,7 @@ mod healed_branch_tests {
     use dreamvm_core_word::AtomTable;
 
     use super::{
-        ChainId, GrainEnvelope, GrainHost, ReplyResponder, SyncGrainCtx, SyncGrainSpec,
+        ChainId, GrainEnvelope, GrainEpoch, GrainHost, ReplyResponder, SyncGrainCtx, SyncGrainSpec,
         encode_grain_bytes, wait_sync_reply,
     };
 
@@ -10660,6 +10664,38 @@ mod healed_branch_tests {
                 .snapshot
                 .is_none()
         );
+    }
+
+    /// A main copy leaving under its own epoch never removes the branch activation that
+    /// holds the key now, even though branch activations use epoch 1.
+    #[test]
+    fn removing_a_main_copy_by_epoch_keeps_a_branch_activation() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_sync_grain::<Counter>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let key = host
+            .sync_grain::<Counter>("api")
+            .expect("ref")
+            .key()
+            .clone();
+
+        host.quorum().set_voters(3, 2);
+        let main = host.resolve_or_activate_sync(&key).expect("main copy");
+        let main_epoch = host.sync_residents.lock().unwrap()[&key].0;
+        assert!(main_epoch > GrainEpoch(1));
+        host.evict_without_passivate_blocking(&key, Duration::from_secs(1));
+        host.quorum().set_voters(3, 1);
+        let branch = host
+            .resolve_or_activate_sync(&key)
+            .expect("branch activation");
+
+        host.remove_sync_resident(&key, main_epoch);
+        assert!(Arc::ptr_eq(
+            &host.resolve_or_activate_sync(&key).expect("resident"),
+            &branch
+        ));
+        drop(main);
     }
 
     /// Two reconciliations that listed the same branch merge it once.
