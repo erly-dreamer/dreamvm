@@ -118,8 +118,9 @@ pub enum ScriptEvalError {
     /// The called BEAM function terminated with an uncaught exception (`error`, `exit`, or `throw`).
     ///
     /// Displays as `script raised Class:Reason` with the reason in Erlang term
-    /// syntax, for example `script raised error:{badmatch,3}`.
-    #[error("script raised {class}:{reason}")]
+    /// syntax, for example `script raised error:{badmatch,3}`, cut to 1 KiB by
+    /// [`OwnedTerm::display_limited`]. The whole term stays in `reason`.
+    #[error("script raised {class}:{}", .reason.display_limited(1024))]
     Exception {
         /// Erlang exception class (`"error"`, `"exit"`, or `"throw"`).
         class: String,

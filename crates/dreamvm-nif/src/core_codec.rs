@@ -4358,27 +4358,88 @@ impl fmt::Debug for OwnedTerm {
 }
 
 /// Erlang term syntax, as `erlang:display/1` prints the term: `{badmatch,3}`,
-/// `[1,2]`, `'Quoted Atom'`. A term the printer cannot spell falls back to
-/// the [`Debug`](fmt::Debug) form.
+/// `[1,2]`, `'Quoted Atom'`, and a remote pid as `<Channel.Number.Serial>`. A
+/// term the printer cannot spell falls back to the [`Debug`](fmt::Debug) form.
+///
+/// The output has no length limit, and a term that shares subterms prints
+/// each share in full, so a small term can print enormously. Use
+/// [`OwnedTerm::display_limited`] for text from an untrusted source.
 impl fmt::Display for OwnedTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let slab = &self.inner.slab;
-        let text = self.inner.atoms.as_deref().and_then(|atoms| {
+        match self.render(None) {
+            Some(bytes) => f.write_str(&String::from_utf8_lossy(&bytes)),
+            None => fmt::Debug::fmt(self, f),
+        }
+    }
+}
+
+/// What the term printer needs to spell a remote pid, port, or reference: the
+/// node table the term was detached with.
+struct NodeTablePrinter<'a> {
+    nodes: &'a NodeIdentityTable,
+    atoms: &'a AtomTable,
+}
+
+impl dreamvm_core_heap::term_printer::TermPrinterHost for NodeTablePrinter<'_> {
+    fn external_identity(&self, words: &[RawWord]) -> Option<String> {
+        dreamvm_core_heap::term_printer::external_identity_text(self.nodes, self.atoms, words)
+    }
+
+    /// Loaded code is out of reach here.
+    fn local_fun(
+        &self,
+        _flags: u8,
+        _packed: u64,
+    ) -> Option<dreamvm_core_heap::term_printer::LocalFunIdentity> {
+        None
+    }
+}
+
+impl OwnedTerm {
+    /// [`Display`](fmt::Display) text cut to at most `max_bytes` bytes, then
+    /// `...` when the term did not fit. The printer stops at the cap, so this
+    /// is cheap however large the term would print.
+    #[must_use]
+    pub fn display_limited(&self, max_bytes: usize) -> String {
+        let Some(mut bytes) = self.render(Some(max_bytes.saturating_add(1))) else {
+            return format!("{self:?}");
+        };
+        let cut = bytes.len() > max_bytes;
+        bytes.truncate(max_bytes);
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if cut {
+            text.push_str("...");
+        }
+        text
+    }
+
+    /// The `%T` bytes of this term, up to `max_bytes`. A remote identity needs
+    /// the node table; a term with a local fun, whose entry only loaded code
+    /// knows, prints without it (`#Fun<>`, `#External<>`).
+    fn render(&self, max_bytes: Option<usize>) -> Option<Vec<u8>> {
+        let inner = &*self.inner;
+        let atoms = inner.atoms.as_deref()?;
+        let slab = &inner.slab;
+        let host = inner
+            .nodes
+            .as_deref()
+            .map(|nodes| NodeTablePrinter { nodes, atoms });
+        let print = |host: Option<&dyn dreamvm_core_heap::term_printer::TermPrinterHost>| {
             slab.with_turn_read(&[], |read, _| {
                 dreamvm_core_heap::term_printer::render_term(
                     read,
                     atoms,
-                    None,
+                    host,
                     slab.root,
                     i64::MAX,
-                    None,
+                    max_bytes,
                 )
                 .ok()
             })
-        });
-        match text {
-            Some(bytes) => f.write_str(&String::from_utf8_lossy(&bytes)),
-            None => fmt::Debug::fmt(self, f),
+        };
+        match host {
+            Some(ref host) => print(Some(host)).or_else(|| print(None)),
+            None => print(None),
         }
     }
 }

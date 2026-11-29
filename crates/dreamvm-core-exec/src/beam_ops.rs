@@ -9659,42 +9659,13 @@ fn format_external_identity(
     env.heap
         .with_turn_read(arg, |read, _| {
             let words = read.space_slice(arg.0).get(arg.ptr_index()..)?;
-            external_identity_text(env.code_server?, atoms, words)
+            dreamvm_core_heap::term_printer::external_identity_text(
+                &env.code_server?.nodes,
+                atoms,
+                words,
+            )
         })
         .flatten()
-}
-
-/// The `%T` and `*_to_list/1` spelling of the remote pid, port, or reference whose boxed
-/// words are `words`. Its channel is the node name's atom index (`dist_entry_channel_no`).
-fn external_identity_text(cs: &CodeServer, atoms: &AtomTable, words: &[RawWord]) -> Option<String> {
-    let hdr = dreamvm_core_word::HeaderWord(words.first()?.0);
-    if hdr.subtag_raw() != dreamvm_core_word::HDR_EXTERNAL_ID {
-        return None;
-    }
-    let kind = hdr.flags() & 0b11;
-    let w1 = words.get(1)?.0;
-    let ref_parts = dreamvm_core_word::erly_bridge::external_ref_parts(words);
-    let slot = match ref_parts {
-        Some((slot, _, _)) => slot,
-        None => dreamvm_core_word::NodeSlot(hdr.payload() as u32),
-    };
-    let (node_name, _creation) = cs.nodes.resolve(slot)?;
-    let channel = atoms.intern(&node_name);
-    Some(match (kind, ref_parts) {
-        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PID, _) => {
-            format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
-        }
-        (dreamvm_core_word::erly_bridge::EXT_ID_KIND_PORT, _) => format!("#Port<{channel}.{w1}>"),
-        (_, Some((_, ids, len))) => {
-            let mut text = format!("#Ref<{channel}");
-            for id in ids.iter().take(len).rev() {
-                text.push_str(&format!(".{id}"));
-            }
-            text.push('>');
-            text
-        }
-        _ => return None,
-    })
 }
 
 /// Encodes `args_raw[0]` with the options in `args_raw[1]` (when `arity == 2`) as
@@ -15022,7 +14993,11 @@ struct TurnPrinterHost<'e> {
 
 impl dreamvm_core_heap::term_printer::TermPrinterHost for TurnPrinterHost<'_> {
     fn external_identity(&self, words: &[RawWord]) -> Option<String> {
-        external_identity_text(self.code_server?, self.atoms, words)
+        dreamvm_core_heap::term_printer::external_identity_text(
+            &self.code_server?.nodes,
+            self.atoms,
+            words,
+        )
     }
 
     fn local_fun(

@@ -41,6 +41,7 @@ const SEC_PROBE_ERL: &str = r#"
     atom_bomb/2,
     decode_unseen_atom_term/1,
     raise_rule_error/1,
+    raise_shared/1,
     allowed_helper/1
 ]).
 
@@ -135,6 +136,14 @@ atom_bomb_loop(Prefix, Left, Acc) ->
 
 decode_unseen_atom_term(Etf) when is_binary(Etf) ->
     binary_to_term(Etf).
+
+raise_shared(N) ->
+    erlang:error(shared(N, leaf)).
+
+shared(0, T) ->
+    T;
+shared(N, T) ->
+    shared(N - 1, {T, T}).
 
 raise_rule_error(X) ->
     erlang:error({bad_rule, X, [<<"tier">>, 1.5]}).
@@ -860,4 +869,26 @@ fn vm_isolate_builder_seals_host_modules_before_boot_atoms_and_zero_delta_burn()
         0xCAFE_BEEF_9999_1111,
         "DEFAULT_SEED in base vm_config must not override DeterministicSim entropy_seed"
     );
+}
+
+#[test]
+fn an_exception_message_stops_at_its_cap() {
+    let mut sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::PureScript)
+        .with_beam_module(sec_probe_beam())
+        .build()
+        .expect("build PureScript sandbox");
+    // A reason built from shared subterms prints 2^20 leaves in full; the
+    // message stops at its cap and the whole term stays in `reason`.
+    let shared = sandbox
+        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (20_i64,), 100_000)
+        .expect_err("raise_shared raises");
+    let message = shared.to_string();
+    assert!(message.starts_with("script raised error:{{{{"), "{message}");
+    assert!(message.ends_with("..."), "{message}");
+    assert!(message.len() <= "script raised error:".len() + 1024 + 3);
+    let ScriptEvalError::Exception { reason, .. } = shared else {
+        panic!("expected an exception, got {shared:?}");
+    };
+    assert_eq!(reason.display_limited(6), "{{{{{{...");
 }

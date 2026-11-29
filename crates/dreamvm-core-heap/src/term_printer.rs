@@ -17,7 +17,8 @@ use dreamvm_core_word::{
     AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_NATIVE_FUN, CLOSURE_FLAG_WIRE_FUN,
     EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP,
     HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN,
-    HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HeaderWord, NodeIdentityTable, NodeSlot, RawWord, TAG_BOXED,
+    TAG_CONS, TAG_TUPLE, erly_bridge,
 };
 
 use crate::bigint::OwnedBigInt;
@@ -82,6 +83,44 @@ pub fn render_term<'a, S: TermSource<'a>>(
         printer.out.extend_from_slice(b"... ");
     }
     Ok(printer.out)
+}
+
+/// The `%T` and `*_to_list/1` spelling of the remote pid, port, or reference whose boxed
+/// words are `words`, with its node resolved through `nodes`. Its channel is the node
+/// name's atom index in `atoms` (`dist_entry_channel_no`).
+pub fn external_identity_text(
+    nodes: &NodeIdentityTable,
+    atoms: &AtomTable,
+    words: &[RawWord],
+) -> Option<String> {
+    let hdr = HeaderWord(words.first()?.0);
+    if hdr.subtag_raw() != HDR_EXTERNAL_ID {
+        return None;
+    }
+    let kind = hdr.flags() & 0b11;
+    let w1 = words.get(1)?.0;
+    let ref_parts = erly_bridge::external_ref_parts(words);
+    let slot = match ref_parts {
+        Some((slot, _, _)) => slot,
+        None => NodeSlot(hdr.payload() as u32),
+    };
+    let (node_name, _creation) = nodes.resolve(slot)?;
+    let channel = atoms.intern(&node_name);
+    Some(match (kind, ref_parts) {
+        (erly_bridge::EXT_ID_KIND_PID, _) => {
+            format!("<{channel}.{}.{}>", w1 as u32, w1 >> 32)
+        }
+        (erly_bridge::EXT_ID_KIND_PORT, _) => format!("#Port<{channel}.{w1}>"),
+        (_, Some((_, ids, len))) => {
+            let mut text = format!("#Ref<{channel}");
+            for id in ids.iter().take(len).rev() {
+                text.push_str(&format!(".{id}"));
+            }
+            text.push('>');
+            text
+        }
+        _ => return None,
+    })
 }
 
 /// `pid_to_list/1` spelling of a local pid.

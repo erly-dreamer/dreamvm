@@ -114,6 +114,31 @@ async fn two_named_vms_form_a_mesh_and_deliver_across_it() {
         .expect("erlang:send/2 to the encoded pid on a");
     assert_eq!(next("a BEAM send to the encoded pid").await, 45);
 
+    // A term a returns that holds b's pid displays it as pid_to_list/1 on a
+    // spells it: `<Channel.Number.Serial>`, not `#External<>`.
+    let remote: OwnedTerm = vm_a
+        .node()
+        .eval(
+            "erlang",
+            "hd",
+            vec![OwnedTerm::encode(&vec![target.clone()]).expect("encode [Pid]")],
+            TIMEOUT,
+        )
+        .await
+        .expect("erlang:hd/1 on a");
+    let listed: OwnedTerm = vm_a
+        .node()
+        .eval(
+            "erlang",
+            "pid_to_list",
+            vec![OwnedTerm::encode(&target).expect("encode b's pid")],
+            TIMEOUT,
+        )
+        .await
+        .expect("erlang:pid_to_list/1 on a");
+    assert_eq!(format!("\"{remote}\""), listed.to_string());
+    assert!(!remote.to_string().contains("External"), "{remote}");
+
     for (member, outcome) in cluster.stop().await {
         assert_eq!(
             outcome.expect("member stops"),
