@@ -103,7 +103,7 @@ fn abi_stamp_rejects_every_corrupted_field_before_execution() {
     bad_target.target_profile_digest[15] ^= 0x80;
     assert_eq!(
         host.verify(&bad_target),
-        Err(AbiStampMismatch::TargetOrProfileMismatch)
+        Err(AbiStampMismatch::BuildMismatch)
     );
 
     let mut bad_word = host;

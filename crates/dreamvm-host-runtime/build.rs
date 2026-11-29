@@ -30,6 +30,31 @@ fn main() {
     println!("cargo:rustc-env=DREAMVM_DEV_TARGET={target}");
     println!("cargo:rustc-env=DREAMVM_DEV_PROFILE_FLAGS={profile}:opt={opt_level}");
 
+    // Every enabled feature that can change a type's layout across the
+    // dev-reload boundary: a leaf must be built with exactly this set.
+    const NON_ABI_FEATURES: &[&str] = &[
+        "default",
+        "dev-reload",
+        "dev-reload-beam",
+        "dev-reload-builder",
+        "dev-reload-leaf",
+        "force-dev-reload",
+        "embedded-otp",
+        "embedded-elixir",
+    ];
+    let mut abi_features: Vec<String> = env::vars()
+        .filter_map(|(key, _)| {
+            key.strip_prefix("CARGO_FEATURE_")
+                .map(|name| name.to_ascii_lowercase().replace('_', "-"))
+        })
+        .filter(|name| !NON_ABI_FEATURES.contains(&name.as_str()))
+        .collect();
+    abi_features.sort();
+    println!(
+        "cargo:rustc-env=DREAMVM_DEV_ABI_FEATURES={}",
+        abi_features.join(",")
+    );
+
     let is_unix = env::var_os("CARGO_CFG_UNIX").is_some();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let has_dev_reload = env::var_os("CARGO_FEATURE_DEV_RELOAD").is_some();

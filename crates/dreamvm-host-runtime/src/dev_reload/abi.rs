@@ -15,7 +15,29 @@ use dreamvm_core_word::{HeaderWord, RawWord, TAG_MASK};
 pub const ABI_STAMP_MAGIC: [u8; 8] = *b"DRMDEV01";
 
 /// Current `.dreamvm_abi_stamp` wire revision.
-pub const ABI_STAMP_FORMAT_VERSION: u32 = 1;
+pub const ABI_STAMP_FORMAT_VERSION: u32 = 2;
+
+/// Enabled `dreamvm-host-runtime` features that change type layouts across the
+/// dev-reload boundary (comma-separated, sorted). A leaf `cdylib` must be
+/// built with exactly this set.
+pub const ABI_FEATURES: &str = env!("DREAMVM_DEV_ABI_FEATURES");
+
+/// Target, profile, SDK version, and [`ABI_FEATURES`] folded into
+/// [`AbiStamp::target_profile_digest`].
+const HOST_BUILD_IDENTITY: &str = concat!(
+    env!("DREAMVM_DEV_TARGET"),
+    "::",
+    env!("DREAMVM_DEV_PROFILE_FLAGS"),
+    "::dreamvm=",
+    env!("CARGO_PKG_VERSION"),
+    "::features=",
+    env!("DREAMVM_DEV_ABI_FEATURES")
+);
+
+const _: () = assert!(
+    HOST_BUILD_IDENTITY.len() <= 1024,
+    "the build identity must fit one BLAKE3 chunk"
+);
 
 /// Current `DreamDevHostVtable` wire revision.
 pub const DEV_HOST_VTABLE_VERSION: u32 = 3;
@@ -234,7 +256,8 @@ pub struct AbiStamp {
     pub vtable_version: u32,
     /// Truncated 128-bit BLAKE3 digest of `rustc -vV` (compiler version + commit hash + LLVM).
     pub rustc_digest: [u8; 16],
-    /// Truncated 128-bit BLAKE3 digest of `TARGET` + `PROFILE` + `OPT_LEVEL`.
+    /// Truncated 128-bit BLAKE3 digest of `TARGET` + `PROFILE` + `OPT_LEVEL`,
+    /// the SDK version, and the layout-relevant runtime features.
     pub target_profile_digest: [u8; 16],
     /// Truncated 128-bit BLAKE3 digest of `dreamvm-core-word` + `CoreBifRegistration` layout.
     pub core_word_digest: [u8; 16],
@@ -259,8 +282,9 @@ pub enum AbiStampMismatch {
     },
     /// Leaf `cdylib` was compiled with a different `rustc` version or commit hash.
     RustcMismatch,
-    /// Leaf `cdylib` was compiled for a different target triple or incompatible profile flags.
-    TargetOrProfileMismatch,
+    /// Leaf `cdylib` was compiled for a different target triple, profile, SDK
+    /// version, or runtime feature set.
+    BuildMismatch,
     /// `dreamvm-core-word` or `CoreBifRegistration` layout constants diverged.
     CoreWordAbiMismatch,
 }
@@ -282,11 +306,15 @@ impl fmt::Display for AbiStampMismatch {
                  (rebuild with matching rustc {})",
                 env!("DREAMVM_DEV_RUSTC_VV")
             ),
-            Self::TargetOrProfileMismatch => write!(
+            Self::BuildMismatch => write!(
                 f,
-                "target triple or profile flags mismatch (host target={}, profile={})",
+                "leaf cdylib was built for a different target, profile, DREAM version, or \
+                 runtime feature set (host target={}, profile={}, dreamvm={}, features={}); \
+                 rebuild it with exactly these `dreamvm-host-runtime` features",
                 env!("DREAMVM_DEV_TARGET"),
-                env!("DREAMVM_DEV_PROFILE_FLAGS")
+                env!("DREAMVM_DEV_PROFILE_FLAGS"),
+                env!("CARGO_PKG_VERSION"),
+                ABI_FEATURES
             ),
             Self::CoreWordAbiMismatch => {
                 write!(
@@ -304,15 +332,11 @@ impl AbiStamp {
     /// Compile-time stamp of the running host process.
     pub const HOST: Self = Self::from_parts(
         env!("DREAMVM_DEV_RUSTC_VV").as_bytes(),
-        concat!(
-            env!("DREAMVM_DEV_TARGET"),
-            "::",
-            env!("DREAMVM_DEV_PROFILE_FLAGS")
-        )
-        .as_bytes(),
+        HOST_BUILD_IDENTITY.as_bytes(),
     );
 
-    /// Deterministically constructs an [`AbiStamp`] from raw `rustc` and `target/profile` slices.
+    /// Deterministically constructs an [`AbiStamp`] from raw `rustc` and build-identity
+    /// (target, profile, SDK version, runtime features) slices.
     #[must_use]
     pub const fn from_parts(rustc_vv: &[u8], target_and_profile: &[u8]) -> Self {
         Self {
@@ -406,7 +430,7 @@ impl AbiStamp {
             return Err(AbiStampMismatch::RustcMismatch);
         }
         if candidate.target_profile_digest != self.target_profile_digest {
-            return Err(AbiStampMismatch::TargetOrProfileMismatch);
+            return Err(AbiStampMismatch::BuildMismatch);
         }
         if candidate.core_word_digest != self.core_word_digest {
             return Err(AbiStampMismatch::CoreWordAbiMismatch);
@@ -729,4 +753,37 @@ pub fn borrow_verified_dev_resource<'a, T: Any + Send + Sync + 'static>(
     }
     let _ = (stored, expected);
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stamp_carries_only_layout_relevant_runtime_features() {
+        let features: Vec<&str> = ABI_FEATURES.split(',').collect();
+        assert!(
+            !features.iter().any(|f| f.starts_with("dev-reload")
+                || *f == "force-dev-reload"
+                || f.starts_with("embedded-")),
+            "{ABI_FEATURES}"
+        );
+        assert!(HOST_BUILD_IDENTITY.ends_with(&format!("::features={ABI_FEATURES}")));
+        assert!(HOST_BUILD_IDENTITY.contains(concat!("::dreamvm=", env!("CARGO_PKG_VERSION"))));
+    }
+
+    #[test]
+    fn a_leaf_built_with_other_runtime_features_is_rejected_before_loading() {
+        let rustc = env!("DREAMVM_DEV_RUSTC_VV").as_bytes();
+        let host = AbiStamp::from_parts(
+            rustc,
+            b"x86_64::debug:opt=0::dreamvm=1::features=actors,beam-core,ets",
+        );
+        let leaf =
+            AbiStamp::from_parts(rustc, b"x86_64::debug:opt=0::dreamvm=1::features=beam-core");
+        let mismatch = host.verify(&leaf).expect_err("feature sets differ");
+        assert_eq!(mismatch, AbiStampMismatch::BuildMismatch);
+        assert!(mismatch.to_string().contains("features="), "{mismatch}");
+        assert_eq!(host.verify(&host), Ok(()));
+    }
 }

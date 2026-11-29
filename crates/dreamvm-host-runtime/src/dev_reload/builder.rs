@@ -358,10 +358,20 @@ pub fn build_dev_leaf_cdylib(
     // The leaf's `.dreamvm_abi_stamp` must carry the host's profile flags, so a
     // release host builds its leaves with `--release` and forced dlopen support.
     let host_is_release = env!("DREAMVM_DEV_PROFILE_FLAGS").starts_with("release:");
-    let (cargo_profile, host_runtime_features) = if host_is_release {
-        ("release", r#"["dev-reload", "force-dev-reload"]"#)
-    } else {
-        ("dev", r#"["dev-reload"]"#)
+    // Its runtime crate also carries exactly the host's layout-relevant
+    // features, so the two agree on every type that crosses the boundary.
+    let cargo_profile = if host_is_release { "release" } else { "dev" };
+    let host_runtime_features = {
+        let mut features = vec!["dev-reload"];
+        if host_is_release {
+            features.push("force-dev-reload");
+        }
+        features.extend(
+            crate::dev_reload::abi::ABI_FEATURES
+                .split(',')
+                .filter(|name| !name.is_empty()),
+        );
+        format!("{features:?}")
     };
     let host_opt_toml = env!("DREAMVM_DEV_PROFILE_FLAGS")
         .split_once(":opt=")

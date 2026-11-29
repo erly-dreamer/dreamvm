@@ -1,7 +1,9 @@
-//! `dreamvm run` in a BEAM-outer project with a `[rust]` leaf crate on the
-//! default SDK: the CLI builds the leaf, every child `dreamvm` loads it, the
-//! host's own runtime BIFs keep serving kernel boot, and the leaf's
-//! `register_service!` type starts through `dreamvm_native:spawn_link/3`.
+//! `dreamvm run` in a BEAM-outer project with a `[rust]` leaf crate that
+//! selects only `beam-core`: the CLI builds the leaf against the host's own
+//! runtime features, every child `dreamvm` loads it, the host's runtime BIFs
+//! keep serving kernel boot, the leaf's `register_service!` type starts
+//! through `dreamvm_native:spawn_link/3`, and a panicking constructor reports
+//! `{error, {rust_panic, Message}}` instead of unwinding into the host.
 
 use std::path::Path;
 use std::process::Command;
@@ -47,6 +49,12 @@ impl HandleCall<CounterCall> for Counter {
 }
 
 dreamvm::register_service!("leaf_counter", counter);
+
+fn exploding(_args: &Vec<OwnedTerm>) -> ServiceSpec {
+    panic!("leaf constructor refused")
+}
+
+dreamvm::register_service!("leaf_exploding", exploding);
 "#;
 
 const PROBE_ERL: &str = "-module(leaf_probe).\n\
@@ -55,7 +63,9 @@ main() ->\n\
     T = ets:new(probe, [set]),\n\
     true = ets:insert(T, {k, 1}),\n\
     {ok, C} = dreamvm_native:spawn_link(leaf_counter, [], leaf_counter),\n\
-    io:format(\"probe ~p~n\", [gen_server:call(C, {increment, 42})]).\n";
+    io:format(\"probe ~p~n\", [gen_server:call(C, {increment, 42})]),\n\
+    {error, {rust_panic, Why}} = dreamvm_native:spawn_link(leaf_exploding, [], leaf_exploding),\n\
+    io:format(\"panic ~s~n\", [Why]).\n";
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
@@ -64,7 +74,7 @@ fn write(path: &Path, text: &str) {
 
 #[test]
 #[ignore = "builds a leaf crate against the full DREAM SDK"]
-fn run_preloads_a_default_sdk_leaf_and_starts_its_service() {
+fn run_preloads_a_beam_core_leaf_and_starts_its_services() {
     let otp = support::canonical_otp().expect("pinned OTP is required");
     let project = support::tempdir("run-project-leaf");
     std::fs::create_dir(project.join(".git")).expect("mark repository root");
@@ -73,7 +83,7 @@ fn run_preloads_a_default_sdk_leaf_and_starts_its_service() {
         &project.join("native/service/Cargo.toml"),
         &format!(
             "[workspace]\n\n[package]\nname = \"leaf-service\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-             [dependencies]\ndreamvm = {{ path = {:?} }}\n",
+             [dependencies]\ndreamvm = {{ path = {:?}, default-features = false, features = [\"beam-core\"] }}\n",
             sdk.canonicalize().expect("SDK crate")
         ),
     );
@@ -108,5 +118,9 @@ fn run_preloads_a_default_sdk_leaf_and_starts_its_service() {
     assert!(
         stdout.contains("probe {count,42}"),
         "the preloaded service did not answer\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("panic leaf constructor refused"),
+        "the constructor panic was not reported\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
