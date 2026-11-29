@@ -88,7 +88,7 @@ Erlang. `dreamvm run` prints:
 
 ```text
 Step 1: gold member, 3 items, cart 12000: discount 1800, total 10200 (rule gold_member)
-Step 2: try_shell() raised error:undef; erlang:self() refused: undefined or disallowed call erlang:self/0
+Step 2: try_shell(): script raised error:undef; erlang:self(): undefined or disallowed call erlang:self/0
 Step 3: spin_forever(0): script evaluation exhausted 2000 reduction fuel; binary_bomb(1 MiB): script evaluation exceeded memory quota
 Step 3: the sandbox still works: standard member, 12 items, cart 15000: discount 1500, total 13500 (rule bulk_order)
 Step 4: audit event MemoryHardRefusal { category: "binary_bytes", requested: 1048576, current: 0, limit: 262144 }

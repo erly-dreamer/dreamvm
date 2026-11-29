@@ -117,6 +117,14 @@ let (status, value): (Atom, Atom) = result.decode()?;
 # }
 ```
 
+`OwnedTerm`'s `Display` prints the term in Erlang syntax, as
+`erlang:display/1` does: `{badmatch,3}`, `[<<"tier">>,1.500000e+00]`,
+`'Quoted Atom'`, and a pid from another node as `<Channel.Number.Serial>`.
+`Display` has no length limit, and a term that shares subterms prints each
+share in full, so use `term.display_limited(max_bytes)` for a term from an
+untrusted source: it stops at the cap and ends with `...` when the term did not
+fit. `ScriptEvalError` prints an exception reason that way.
+
 Mint correlation references with `Node::make_ref`, which returns a canonical
 `Ref` implementing `Encode`:
 

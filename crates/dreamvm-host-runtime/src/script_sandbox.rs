@@ -116,7 +116,10 @@ pub enum ScriptEvalError {
     #[error("script evaluation exceeded atom delta limit")]
     AtomLimitExceeded,
     /// The called BEAM function terminated with an uncaught exception (`error`, `exit`, or `throw`).
-    #[error("script raised {class}: {reason:?}")]
+    ///
+    /// Displays as `script raised Class:Reason` with the reason in Erlang term
+    /// syntax, for example `script raised error:{badmatch,3}`.
+    #[error("script raised {class}:{reason}")]
     Exception {
         /// Erlang exception class (`"error"`, `"exit"`, or `"throw"`).
         class: String,

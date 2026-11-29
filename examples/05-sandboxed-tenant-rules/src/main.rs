@@ -43,14 +43,7 @@ fn step_2_block_host_access(rules: &mut TenantSandbox) -> (ScriptEvalError, Scri
     let self_pid = rules
         .call::<_, OwnedTerm>("erlang", "self", (), PROBE_BUDGET_REDS)
         .expect_err("the pure surface hides erlang:self/0");
-    let raised = match &shell {
-        ScriptEvalError::Exception { class, reason } => match reason.as_atom() {
-            Some(reason) => format!("raised {class}:{reason}"),
-            None => format!("raised {class}"),
-        },
-        other => other.to_string(),
-    };
-    println!("Step 2: try_shell() {raised}; erlang:self() refused: {self_pid}");
+    println!("Step 2: try_shell(): {shell}; erlang:self(): {self_pid}");
     (shell, self_pid)
 }
 

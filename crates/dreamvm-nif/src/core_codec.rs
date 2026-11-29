@@ -4357,6 +4357,32 @@ impl fmt::Debug for OwnedTerm {
     }
 }
 
+/// Erlang term syntax, as `erlang:display/1` prints the term: `{badmatch,3}`,
+/// `[1,2]`, `'Quoted Atom'`. A term the printer cannot spell falls back to
+/// the [`Debug`](fmt::Debug) form.
+impl fmt::Display for OwnedTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slab = &self.inner.slab;
+        let text = self.inner.atoms.as_deref().and_then(|atoms| {
+            slab.with_turn_read(&[], |read, _| {
+                dreamvm_core_heap::term_printer::render_term(
+                    read,
+                    atoms,
+                    None,
+                    slab.root,
+                    i64::MAX,
+                    None,
+                )
+                .ok()
+            })
+        });
+        match text {
+            Some(bytes) => f.write_str(&String::from_utf8_lossy(&bytes)),
+            None => fmt::Debug::fmt(self, f),
+        }
+    }
+}
+
 fn off_vm_atom_table() -> Arc<AtomTable> {
     static SHARED_OFF_VM_ATOMS: OnceLock<std::sync::RwLock<Arc<AtomTable>>> = OnceLock::new();
     let cell = SHARED_OFF_VM_ATOMS

@@ -40,6 +40,7 @@ const SEC_PROBE_ERL: &str = r#"
     map_bomb/1,
     atom_bomb/2,
     decode_unseen_atom_term/1,
+    raise_rule_error/1,
     allowed_helper/1
 ]).
 
@@ -134,6 +135,9 @@ atom_bomb_loop(Prefix, Left, Acc) ->
 
 decode_unseen_atom_term(Etf) when is_binary(Etf) ->
     binary_to_term(Etf).
+
+raise_rule_error(X) ->
+    erlang:error({bad_rule, X, [<<"tier">>, 1.5]}).
 
 allowed_helper(X) ->
     X + 10.
@@ -285,6 +289,16 @@ fn pure_script_blocks_all_forbidden_surfaces_and_allows_pure_compute() {
         assert_eq!(fib10, 55);
         assert_eq!(sum, (3 + 5 + 7));
         assert_eq!(rev, vec![7, 5, 3]);
+
+        // An exception's reason prints in Erlang term syntax, exactly as
+        // `erlang:display/1` prints it on the pinned OTP.
+        let raised = sandbox
+            .eval_call::<_, OwnedTerm>("sec_probe", "raise_rule_error", (7_i64,), 100_000)
+            .expect_err("raise_rule_error raises");
+        assert_eq!(
+            raised.to_string(),
+            r#"script raised error:{bad_rule,7,[<<"tier">>,1.500000e+00]}"#
+        );
 
         // Pure map roundtrip works.
         let mut input_map = BTreeMap::new();
