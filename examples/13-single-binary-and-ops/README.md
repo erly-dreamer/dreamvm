@@ -78,7 +78,6 @@ Read the files in this order:
 | `lib/ops_demo/walkthrough.ex` | **Entrypoint** | Runs Steps 1-4; `start_sessions/0` is Step 1 without output, for calling on a running node |
 | `test/ops_demo_test.exs` | **Tests** | Checks redaction, the key-free child spec, the health sample, and the snapshot file |
 | `mix.exs`, `native/vault_worker/Cargo.toml` | **Build Manifest** | The Mix project, and the Rust crate with its `dreamvm` features |
-| `.cargo/config.toml` | **Build Manifest** | Points Cargo at this repository's `dreamvm` crate for `dreamvm test` and `cargo test` |
 
 The project uses the `elixir` runtime. DREAM links the Rust crate into every
 VM the project starts: `dreamvm run`, `dreamvm test`, and the built

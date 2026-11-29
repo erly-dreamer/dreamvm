@@ -12,5 +12,6 @@ publish = false
 # `grains` links the grain runtime that `OpsDemo.SessionGrain` runs on; the
 # `aot-only` runtime that `dreamvm build` selects does not include it.
 # Leaving the default `full` profile off keeps the code generator out of the
-# `aot-only` executable.
-dreamvm = { version = "=0.1.0-dev", default-features = false, features = ["beam-core", "grains"] }
+# `aot-only` executable. The path points at the SDK in this repository; a
+# project outside it depends on `dreamvm = "=0.1.0-dev"` instead.
+dreamvm = { path = "../../../../crates/dreamvm", default-features = false, features = ["beam-core", "grains"] }

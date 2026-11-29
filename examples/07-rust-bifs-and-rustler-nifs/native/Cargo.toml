@@ -3,9 +3,3 @@
 [workspace]
 members = ["webhook_bifs", "legacy_rustler"]
 resolver = "3"
-
-# Inside the DREAM repository, build against the SDK source next to this
-# example. `dreamvm run`, `dreamvm test`, and `dreamvm build` supply the SDK
-# themselves, so a project outside the repository does not need this.
-[patch.crates-io]
-dreamvm = { path = "../../../crates/dreamvm" }

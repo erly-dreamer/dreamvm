@@ -1,5 +1,0 @@
-# DREAM's crates are not on crates.io yet, so this points Cargo at the copy in
-# this repository when `dreamvm test` or `cargo test` builds native/vault_worker.
-# `dreamvm build` supplies its own copy and does not read this file.
-[patch.crates-io]
-dreamvm = { path = "../../crates/dreamvm" }

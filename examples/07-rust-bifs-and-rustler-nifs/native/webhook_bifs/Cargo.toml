@@ -6,7 +6,9 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
-dreamvm = "=0.1.0-dev"
+# The SDK in this repository. A project outside it depends on
+# `dreamvm = "=0.1.0-dev"` instead.
+dreamvm = { path = "../../../../crates/dreamvm" }
 hex = "0.4"
 hmac = "0.12"
 sha2 = "0.10"
