@@ -120,4 +120,31 @@ mod tests {
         assert_eq!(report.shutdown, ShutdownOutcome::Drained);
         assert!(report.host_runtime_alive);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_larger_than_the_bucket_needs_burst_credits() {
+        let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current()))
+            .await
+            .expect("vm starts");
+        let limiter = spawn_limiter(vm.node()).await.expect("limiter starts");
+
+        // Refill never lifts the bucket above 5 tokens, so a cost of 6 is
+        // refused outright rather than told to wait.
+        let oversized = CheckQuota { cost: 6 };
+        let refused = limiter
+            .call(oversized.clone(), CALL_TIMEOUT)
+            .await
+            .expect("call");
+        assert_eq!(refused, QuotaDecision::ExceedsCapacity { capacity: 5 });
+
+        // Burst credits can cover it.
+        limiter
+            .cast(GrantBurstCredits { credits: 1 })
+            .await
+            .expect("cast");
+        let allowed = limiter.call(oversized, CALL_TIMEOUT).await.expect("call");
+        assert_eq!(allowed, QuotaDecision::Allowed { remaining: 0 });
+
+        assert_eq!(vm.stop().await.expect("stop"), ShutdownOutcome::Drained);
+    }
 }

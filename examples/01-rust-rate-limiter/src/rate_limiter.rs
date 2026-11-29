@@ -26,6 +26,8 @@ pub enum QuotaDecision {
     /// The bucket is short; enough tokens will have refilled after this many
     /// milliseconds.
     RetryAfterMs(u64),
+    /// The request costs more than a full bucket holds, so waiting cannot help.
+    ExceedsCapacity { capacity: u32 },
 }
 
 /// Adds extra tokens, for example after a billing webhook reports that the
@@ -84,6 +86,8 @@ impl TypedGenServer for RateLimiter {
         grant: GrantBurstCredits,
         _: &mut ServiceContext<'_>,
     ) -> TypedAction<Self> {
+        // Count the tokens earned so far first, so the grant adds to them.
+        self.refill();
         self.tokens = self.tokens.saturating_add(grant.credits);
         TypedAction::Continue
     }
@@ -100,6 +104,11 @@ impl HandleCall<CheckQuota> for RateLimiter {
             self.tokens -= request.cost;
             QuotaDecision::Allowed {
                 remaining: self.tokens,
+            }
+        } else if request.cost > self.capacity {
+            // Burst credits could have covered it, but refill stops at capacity.
+            QuotaDecision::ExceedsCapacity {
+                capacity: self.capacity,
             }
         } else {
             let wait = self.wait_for(request.cost - self.tokens);
