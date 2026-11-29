@@ -110,7 +110,7 @@ pub enum JitCompileError {
     },
     /// Pre-linked `.text` AOT artifact's `aot_key` did not match [`CodeModule::aot_key`]
     /// (or was the uninitialized all-zero digest).
-    AotSha256Mismatch,
+    AotKeyMismatch,
     /// Pre-linked `.text` AOT artifact's `fast_rx_addrs` length did not match `CodeModule::func_fast_rx_ptrs`.
     AotFastSlotsMismatch {
         expected: usize,
@@ -152,8 +152,8 @@ impl core::fmt::Display for JitCompileError {
                 f,
                 "module references unfrozen runtime atom id {atom_id} (FrozenAtomBase len = {frozen_len})"
             ),
-            Self::AotSha256Mismatch => {
-                f.write_str("AOT artifact SHA-256 does not match loaded CodeModule")
+            Self::AotKeyMismatch => {
+                f.write_str("AOT artifact key does not match the loaded module's `aot_key`")
             }
             Self::AotFastSlotsMismatch { expected, got } => write!(
                 f,
@@ -346,7 +346,7 @@ pub fn bind_static_aot_module(
         });
     }
     if expected_aot_key == [0u8; 32] || module.aot_key() != expected_aot_key {
-        return Err(JitCompileError::AotSha256Mismatch);
+        return Err(JitCompileError::AotKeyMismatch);
     }
     if artifact.fast_rx_addrs().len() != module.fast_jit_slots_len() {
         return Err(JitCompileError::AotFastSlotsMismatch {

@@ -172,7 +172,7 @@ compute(X) -> X * 10 + 1.
     bad_sha[0] ^= 0xFF;
     assert!(matches!(
         bind_static_aot_module(code_mod_v1, bad_sha, wrap_demo_static_artifact(fast_slots)),
-        Err(JitCompileError::AotSha256Mismatch)
+        Err(JitCompileError::AotKeyMismatch)
     ));
     assert!(matches!(
         bind_static_aot_module(

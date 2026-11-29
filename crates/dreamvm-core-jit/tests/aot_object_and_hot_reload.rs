@@ -358,18 +358,18 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
         let _ = server.register_module(pad_mod);
 
         let rt_target_v1 = load_beam_module(&target_v1_beam, &runtime_atoms).unwrap();
-        // Verify SHA-256 mismatch, zero-digest, and fast-slot count mismatch are rejected fail-closed.
+        // Verify key mismatch, zero key, and fast-slot count mismatch are rejected fail-closed.
         let mut wrong_sha = aot_target.meta.aot_key;
         wrong_sha[0] ^= 0xFF;
         let probe_dummy = entry_only_artifact_from_addr(static_target.entry_rx_addr());
         assert!(matches!(
             bind_static_aot_module(&rt_target_v1, wrong_sha, probe_dummy),
-            Err(JitCompileError::AotSha256Mismatch)
+            Err(JitCompileError::AotKeyMismatch)
         ));
         let probe_zero = entry_only_artifact_from_addr(static_target.entry_rx_addr());
         assert!(matches!(
             bind_static_aot_module(&rt_target_v1, [0u8; 32], probe_zero),
-            Err(JitCompileError::AotSha256Mismatch)
+            Err(JitCompileError::AotKeyMismatch)
         ));
         let probe_bad_slots = entry_only_artifact_from_addr(static_target.entry_rx_addr());
         assert!(matches!(
