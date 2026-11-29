@@ -81,7 +81,8 @@ pub struct TopArgs {
     /// Inspect an offline CBOR crashdump or `dreamvm:snapshot/1` file instead of a live VM.
     #[arg(long = "dump", value_name = "FILE", conflicts_with = "node")]
     pub dump: Option<PathBuf>,
-    /// Preload `.beam` files from DIR when sampling a local in-process `CoreVm`.
+    /// Load the `.beam` files in DIR into the local VM that `dreamvm top` starts
+    /// when neither `--node` nor `--dump` is given.
     #[arg(long = "pa", value_name = "DIR")]
     pub beam_paths: Vec<PathBuf>,
 }

@@ -155,7 +155,8 @@ pub(crate) enum DebugSubcommand {
         /// Jump backward along the causal happens-before message edge (`step-cause`).
         #[arg(long)]
         step_cause: bool,
-        /// Periodic zero-swizzle `[RawWord]` slice checkpoint interval (`32` default).
+        /// Scheduler turns between saved replay checkpoints; a smaller interval makes
+        /// stepping back faster and uses more memory.
         #[arg(long, default_value_t = 32)]
         checkpoint_interval: usize,
         /// Scripted replay commands (`goto N`, `step [K]`, `step-back [K]`, `step-cause`, `inspect`, `branch ...`).
