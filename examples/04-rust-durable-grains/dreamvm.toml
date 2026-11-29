@@ -1,0 +1,8 @@
+# A pure-Rust project: `dreamvm run` runs src/main.rs and `dreamvm test`
+# runs its tests. The `dreamvm` features it uses are chosen in Cargo.toml.
+[project]
+name = "rust-durable-grains"
+runtime = "none"
+
+[rust]
+manifest = "Cargo.toml"
