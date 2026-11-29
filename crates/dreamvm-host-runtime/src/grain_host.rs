@@ -2109,9 +2109,9 @@ struct SyncActivation<G: SyncGrainSpec> {
     alive: AtomicBool,
     /// The branch this activation started on in a minority partition.
     branch: Option<BranchId>,
-    /// A main copy's state while its node is in the minority and its turns run on the
-    /// branch state in `ctx.state`.
-    main_aside: Mutex<Option<G::State>>,
+    /// A main copy's state while its node is in the minority, with the branch whose state
+    /// its turns run on in `ctx.state`.
+    main_aside: Mutex<Option<(BranchId, G::State)>>,
     turn_key: Option<Arc<GrainKey>>,
 }
 
@@ -2288,7 +2288,9 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match mode {
-            LocalTurnMode::MinorityBranch(branch_id) if aside.is_none() => {
+            LocalTurnMode::MinorityBranch(branch_id)
+                if aside.as_ref().is_none_or(|(id, _)| *id != branch_id) =>
+            {
                 let ctx = &self.ctx;
                 let stored = ctx
                     .store
@@ -2303,10 +2305,13 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     )?)?,
                     None => G::initial_state(&ctx.typed_key),
                 };
-                *aside = Some(core::mem::replace(&mut *state, branch));
+                let previous = core::mem::replace(&mut *state, branch);
+                // Moving to a newer branch keeps the main copy aside, not the old branch.
+                let main = aside.take().map_or(previous, |(_, main)| main);
+                *aside = Some((branch_id, main));
             }
             LocalTurnMode::Primary => {
-                if let Some(main) = aside.take() {
+                if let Some((_, main)) = aside.take() {
                     *state = main;
                 }
             }
@@ -3633,7 +3638,7 @@ impl Drop for LiveTurnGuard {
 /// The branch state a main-copy activation's branch turns share while its node is in the
 /// minority.
 #[cfg(feature = "tokio")]
-type BranchSide<G> = Arc<Mutex<Option<Arc<Mutex<<G as GrainSpec>::State>>>>>;
+type BranchSide<G> = Arc<Mutex<Option<(BranchId, Arc<Mutex<<G as GrainSpec>::State>>)>>>;
 
 /// The branch state for a main copy's branch turn: the one already in use, else the stored
 /// branch `branch_id`, else `initial_state`.
@@ -3645,8 +3650,10 @@ async fn main_copy_branch_state<G: GrainSpec>(
     branch_id: BranchId,
     side: &BranchSide<G>,
 ) -> Result<Arc<Mutex<G::State>>, GrainError> {
-    if let Some(branch) = side.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-        return Ok(branch);
+    if let Some((id, branch)) = side.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+        && *id == branch_id
+    {
+        return Ok(Arc::clone(branch));
     }
     let stored = store
         .list_branches(key)?
@@ -3659,9 +3666,14 @@ async fn main_copy_branch_state<G: GrainSpec>(
         None => G::initial_state(&G::Key::decode_grain_id(&key.grain_id)?),
     };
     let mut side = side.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(Arc::clone(
-        side.get_or_insert_with(|| Arc::new(Mutex::new(state))),
-    ))
+    match side.as_ref() {
+        Some((id, branch)) if *id == branch_id => Ok(Arc::clone(branch)),
+        _ => {
+            let branch = Arc::new(Mutex::new(state));
+            *side = Some((branch_id, Arc::clone(&branch)));
+            Ok(branch)
+        }
+    }
 }
 
 #[cfg(feature = "tokio")]
@@ -4662,6 +4674,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                 );
                 if merged.is_ok() {
                     state_rev.fetch_add(1, Ordering::AcqRel);
+                    // The merged branch is consumed; a later partition starts a new one.
+                    branch_side
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
                 }
                 done.resolve(merged);
             }

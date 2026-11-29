@@ -567,6 +567,29 @@ mod async_reconcile {
         );
     }
 
+    /// A second partition after a reconcile starts its branch fresh, not from the
+    /// previous, already merged branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_main_copy_second_partition_starts_a_fresh_branch() {
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 2);
+        host.register_grain::<AsyncHitCounter<SNAPSHOT>>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<AsyncHitCounter<SNAPSHOT>>("api").expect("ref");
+
+        assert_eq!(grain.call(100).await, Ok(100));
+        host.quorum().set_voters(3, 1);
+        assert_eq!(grain.call(40).await, Ok(40), "first branch");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
+
+        host.quorum().set_voters(3, 1);
+        assert_eq!(grain.call(5).await, Ok(5), "second branch");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
+        assert_eq!(grain.call(0).await, Ok(145));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_main_copy_cut_off_without_durability() {
         main_copy_cut_off::<NONE>().await;
