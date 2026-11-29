@@ -367,6 +367,63 @@ fn sync_reconcile_after_heal_with_a_journal() {
     sync_split_heal_and_reconcile::<JOURNAL>();
 }
 
+/// The node holding the active main copy falls into the minority itself.
+fn sync_main_copy_cut_off<const MODE: u8>() {
+    let timeout = Duration::from_secs(1);
+    let (_atoms, host) = standalone_host();
+    host.quorum().set_voters(3, 2);
+    host.register_sync_grain::<HitCounter<MODE>>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.sync_grain::<HitCounter<MODE>>("api").expect("ref");
+    let mode = durability(MODE);
+
+    assert_eq!(grain.call_blocking(100, timeout), Ok(100));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(
+        grain.call_blocking(40, timeout),
+        Ok(40),
+        "{mode:?}: the branch holds only the hits recorded while cut off"
+    );
+    host.quorum().set_voters(3, 2);
+    assert_eq!(host.reconcile_sync_branches(grain.key(), 1), Ok(1));
+    assert_eq!(
+        grain.call_blocking(0, timeout),
+        Ok(140),
+        "{mode:?}: each hit counted once"
+    );
+
+    // Passivating while cut off saves the main copy, not the branch.
+    let parked = host.sync_grain::<HitCounter<MODE>>("parked").expect("ref");
+    assert_eq!(parked.call_blocking(100, timeout), Ok(100));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(parked.call_blocking(40, timeout), Ok(40), "branch turn");
+    host.passivate_grain_blocking(parked.key(), timeout)
+        .expect("passivate");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(host.reconcile_sync_branches(parked.key(), 1), Ok(1));
+    let saved = if MODE == NONE { 0 } else { 100 };
+    assert_eq!(
+        parked.call_blocking(0, timeout),
+        Ok(saved + 40),
+        "{mode:?}: passivated main copy"
+    );
+}
+
+#[test]
+fn sync_main_copy_cut_off_without_durability() {
+    sync_main_copy_cut_off::<NONE>();
+}
+
+#[test]
+fn sync_main_copy_cut_off_with_snapshots() {
+    sync_main_copy_cut_off::<SNAPSHOT>();
+}
+
+#[test]
+fn sync_main_copy_cut_off_with_a_journal() {
+    sync_main_copy_cut_off::<JOURNAL>();
+}
+
 #[cfg(feature = "tokio")]
 mod async_reconcile {
     use std::sync::Arc;
@@ -374,6 +431,8 @@ mod async_reconcile {
     use dreamvm_core_actor::grain::{
         GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
     };
+    use std::time::Duration;
+
     use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, MergeFn};
 
     use super::{JOURNAL, NONE, SNAPSHOT, add_branch, durability, standalone_host};
@@ -465,6 +524,62 @@ mod async_reconcile {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_reconcile_after_heal_with_a_journal() {
         split_heal_and_reconcile::<JOURNAL>().await;
+    }
+
+    /// The node holding the active main copy falls into the minority itself.
+    async fn main_copy_cut_off<const MODE: u8>() {
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 2);
+        host.register_grain::<AsyncHitCounter<MODE>>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<AsyncHitCounter<MODE>>("api").expect("ref");
+        let mode = durability(MODE);
+
+        assert_eq!(grain.call(100).await, Ok(100));
+        host.quorum().set_voters(3, 1);
+        assert_eq!(
+            grain.call(40).await,
+            Ok(40),
+            "{mode:?}: the branch holds only the hits recorded while cut off"
+        );
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_branches(grain.key(), 1).await, Ok(1));
+        assert_eq!(
+            grain.call(0).await,
+            Ok(140),
+            "{mode:?}: each hit counted once"
+        );
+
+        // Passivating while cut off saves the main copy, not the branch.
+        let parked = host.grain::<AsyncHitCounter<MODE>>("parked").expect("ref");
+        assert_eq!(parked.call(100).await, Ok(100));
+        host.quorum().set_voters(3, 1);
+        assert_eq!(parked.call(40).await, Ok(40), "branch turn");
+        host.passivate_grain_blocking(parked.key(), Duration::from_secs(1))
+            .expect("passivate");
+        host.quorum().set_voters(3, 2);
+        assert_eq!(host.reconcile_branches(parked.key(), 1).await, Ok(1));
+        let saved = if MODE == NONE { 0 } else { 100 };
+        assert_eq!(
+            parked.call(0).await,
+            Ok(saved + 40),
+            "{mode:?}: passivated main copy"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_main_copy_cut_off_without_durability() {
+        main_copy_cut_off::<NONE>().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_main_copy_cut_off_with_snapshots() {
+        main_copy_cut_off::<SNAPSHOT>().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_main_copy_cut_off_with_a_journal() {
+        main_copy_cut_off::<JOURNAL>().await;
     }
 }
 

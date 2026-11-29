@@ -2049,6 +2049,9 @@ struct SyncActivation<G: SyncGrainSpec> {
     turns_completed: AtomicU64,
     alive: AtomicBool,
     minority_branch: bool,
+    /// A main copy's state while its node is in the minority and its turns run on the
+    /// branch state in `ctx.state`.
+    main_aside: Mutex<Option<G::State>>,
 }
 
 impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
@@ -2202,7 +2205,52 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             self.ctx.options.schema,
             now_ms,
         )?;
-        branch_turn_mode(mode, self.minority_branch, self.ctx.epoch)
+        let mode = branch_turn_mode(mode, self.minority_branch, self.ctx.epoch)?;
+        if !self.minority_branch {
+            self.swap_state_for(mode)?;
+        }
+        Ok(mode)
+    }
+
+    /// A main copy whose node falls into the minority keeps its main state aside and runs
+    /// its branch turns on the stored branch state (or `initial_state`), so the branch holds
+    /// only what happened while the node was cut off. Majority turns get the main state back.
+    fn swap_state_for(&self, mode: LocalTurnMode) -> Result<(), GrainError> {
+        let mut aside = self
+            .main_aside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .ctx
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match mode {
+            LocalTurnMode::MinorityBranch(branch_id) if aside.is_none() => {
+                let ctx = &self.ctx;
+                let stored = ctx
+                    .store
+                    .list_branches(&ctx.key)?
+                    .into_iter()
+                    .find(|b| b.branch_id == branch_id);
+                let branch = match stored {
+                    Some(b) => decode_grain_bytes(&hydrate_and_replay_isolated_sync::<G>(
+                        &ctx.host,
+                        &ctx.key,
+                        &branch_loaded(&b),
+                    )?)?,
+                    None => G::initial_state(&ctx.typed_key),
+                };
+                *aside = Some(core::mem::replace(&mut *state, branch));
+            }
+            LocalTurnMode::Primary => {
+                if let Some(main) = aside.take() {
+                    *state = main;
+                }
+            }
+            LocalTurnMode::MinorityBranch(_) => {}
+        }
+        Ok(())
     }
 
     /// Folds reconciled branches into the live state and, when durable, persists the
@@ -2211,6 +2259,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         if self.minority_branch {
             return Err(GrainError::MinorityPartition);
         }
+        self.swap_state_for(LocalTurnMode::Primary)?;
         let ctx = &self.ctx;
         merge_branches_into(
             &ctx.host,
@@ -2597,6 +2646,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         if !self.alive.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
+        self.swap_state_for(LocalTurnMode::Primary)?;
         G::on_passivate(&self.ctx)?;
         if matches!(
             self.ctx.options.durability,
@@ -2617,7 +2667,9 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 self.ctx.options.schema,
                 now_ms,
             );
-            if let Ok(LocalTurnMode::MinorityBranch(branch_id)) = turn_mode {
+            if self.minority_branch
+                && let Ok(LocalTurnMode::MinorityBranch(branch_id)) = turn_mode
+            {
                 self.ctx.host.persist_minority_branch_snapshot(
                     self.ctx.store.as_ref(),
                     &self.ctx.key,
@@ -2992,6 +3044,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             turns_completed: AtomicU64::new(0),
             alive: AtomicBool::new(true),
             minority_branch,
+            main_aside: Mutex::new(None),
         }))
     }
 }
@@ -3489,6 +3542,40 @@ impl Drop for LiveTurnGuard {
     }
 }
 
+/// The branch state a main-copy activation's branch turns share while its node is in the
+/// minority.
+#[cfg(feature = "tokio")]
+type BranchSide<G> = Arc<Mutex<Option<Arc<Mutex<<G as GrainSpec>::State>>>>>;
+
+/// The branch state for a main copy's branch turn: the one already in use, else the stored
+/// branch `branch_id`, else `initial_state`.
+#[cfg(feature = "tokio")]
+async fn main_copy_branch_state<G: GrainSpec>(
+    host: &Arc<GrainHost>,
+    store: &dyn GrainStorageAdapter,
+    key: &GrainKey,
+    branch_id: BranchId,
+    side: &BranchSide<G>,
+) -> Result<Arc<Mutex<G::State>>, GrainError> {
+    if let Some(branch) = side.lock().unwrap_or_else(PoisonError::into_inner).clone() {
+        return Ok(branch);
+    }
+    let stored = store
+        .list_branches(key)?
+        .into_iter()
+        .find(|b| b.branch_id == branch_id);
+    let state = match stored {
+        Some(b) => decode_grain_bytes(
+            &hydrate_and_replay_isolated_async::<G>(host, key, &branch_loaded(&b)).await?,
+        )?,
+        None => G::initial_state(&G::Key::decode_grain_id(&key.grain_id)?),
+    };
+    let mut side = side.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(
+        side.get_or_insert_with(|| Arc::new(Mutex::new(state))),
+    ))
+}
+
 #[cfg(feature = "tokio")]
 fn abort_admitted_turn(turn: AdmittedTurn, err: &GrainError) {
     match turn {
@@ -3748,6 +3835,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
     let mut in_flight_turns: FuturesUnordered<TurnPollFuture> = FuturesUnordered::new();
     let mut pending_passivate: Option<(bool, u64, Option<ReplyResponder>)> = None;
     let mut pending_merges: Vec<(Vec<BranchState>, ReplyResponder)> = Vec::new();
+    let branch_side: BranchSide<G> = Arc::new(Mutex::new(None));
     #[cfg(feature = "cluster")]
     let mut pending_handoff_freeze: Option<
         tokio::sync::oneshot::Sender<Result<HandoffFreezeResult, GrainError>>,
@@ -3805,6 +3893,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
         let key = key.clone();
         let typed_key = typed_key.clone();
         let state = Arc::clone(&state);
+        let branch_side = Arc::clone(&branch_side);
         let state_rev = Arc::clone(&state_rev);
         let cursor = Arc::clone(&cursor);
         let dedup_ring = Arc::clone(&dedup_ring);
@@ -3841,6 +3930,33 @@ async fn run_async_grain_actor<G: GrainSpec>(
             let admission_res = host
                 .check_local_turn_mode(&key, options.partition, options.schema, now_ms)
                 .and_then(|mode| branch_turn_mode(mode, minority_branch, epoch));
+            // A main copy whose node falls into the minority keeps its main state aside: its
+            // branch turns run on the stored branch state (or `initial_state`), so the branch
+            // holds only what happened while the node was cut off.
+            let (admission_res, state) = match admission_res {
+                Ok(LocalTurnMode::MinorityBranch(branch_id)) if !minority_branch => {
+                    match main_copy_branch_state::<G>(
+                        &host,
+                        store.as_ref(),
+                        &key,
+                        branch_id,
+                        &branch_side,
+                    )
+                    .await
+                    {
+                        Ok(branch) => (admission_res, branch),
+                        Err(e) => (Err(e), state),
+                    }
+                }
+                Ok(LocalTurnMode::Primary) => {
+                    branch_side
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    (admission_res, state)
+                }
+                other => (other, state),
+            };
 
             let build_journal_mode = |mode: LocalTurnMode| -> TurnJournalMode {
                 match mode {
