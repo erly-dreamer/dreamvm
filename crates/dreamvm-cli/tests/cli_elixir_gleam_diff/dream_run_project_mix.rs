@@ -130,3 +130,30 @@ fn build_stages_the_rust_binary_that_owns_main_beside_a_managed_mix_project() {
          Mix application:\n{printed}\nbuild stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn run_forwards_arguments_to_a_mix_run_script_entry_verbatim() {
+    let project = mix_project();
+    std::fs::write(
+        project.join("argv.exs"),
+        "IO.inspect(System.argv(), label: \"argv\")\n",
+    )
+    .expect("write script");
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        "[project]\nname = \"run_probe\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\" }\n\
+         entry = \"mix run argv.exs\"\n",
+    )
+    .expect("write dreamvm.toml");
+    let output = dreamvm_run(&project, &["--", "--port", "4000"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dreamvm run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(r#"argv: ["--port", "4000"]"#),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

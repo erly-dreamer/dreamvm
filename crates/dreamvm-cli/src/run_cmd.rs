@@ -167,13 +167,8 @@ fn run_beam_project(
         (Some(ProjectEntry::Mix(task)), _) => {
             let dir = mix_dir.clone().unwrap_or_else(|| project.dir.clone());
             let mut command = crate::project::self_command(&dir, envs)?;
-            let runs = task.first().is_some_and(|name| name == "run");
-            command.arg("mix").args(task);
-            if runs {
-                forward_to_mix_run(&mut command, app_args);
-            } else {
-                command.args(app_args);
-            }
+            command.arg("mix").args(&task);
+            forward_to_mix_task(&mut command, &task, app_args);
             command
         }
         (
@@ -204,8 +199,9 @@ fn run_beam_project(
                 elixir_atom(&function)
             ));
             let mut command = crate::project::self_command(dir, envs)?;
-            command.args(["mix", "run", "-e", &code]);
-            forward_to_mix_run(&mut command, app_args);
+            let task = ["run".to_owned(), "-e".to_owned(), code];
+            command.arg("mix").args(&task);
+            forward_to_mix_task(&mut command, &task, app_args);
             command
         }
         (
@@ -224,13 +220,12 @@ fn run_beam_project(
         )?,
         (None, Some(dir)) => {
             let mut command = crate::project::self_command(dir, envs)?;
-            let task = default_mix_task(dir);
+            let task: Vec<String> = default_mix_task(dir)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             command.arg("mix").args(&task);
-            if task[0] == "run" {
-                forward_to_mix_run(&mut command, app_args);
-            } else {
-                command.args(app_args);
-            }
+            forward_to_mix_task(&mut command, &task, app_args);
             command
         }
         (None, None)
@@ -256,12 +251,44 @@ fn run_beam_project(
     crate::project::run_child(command, "the project").map(exit_code)
 }
 
-/// `mix run` stops parsing its own options at `--`, so forwarded arguments
-/// reach `System.argv/0` verbatim.
-fn forward_to_mix_run(command: &mut Command, app_args: &[String]) {
-    if !app_args.is_empty() {
-        command.arg("--").args(app_args);
+/// Append forwarded arguments to a Mix task. While `mix run` is still parsing
+/// its own options, a `--` first ends them so the arguments reach
+/// `System.argv/0` verbatim; after a script path or an explicit `--` they
+/// already do. Other tasks parse their arguments themselves.
+fn forward_to_mix_task(command: &mut Command, task: &[String], app_args: &[String]) {
+    if !app_args.is_empty() && mix_run_parses_options_after(task) {
+        command.arg("--");
     }
+    command.args(app_args);
+}
+
+/// Whether `mix <task>` would still read the next argument as one of
+/// `mix run`'s own options (pinned Mix `run.ex`: `OptionParser.parse_head!/2`
+/// stops at the first positional argument or `--`).
+fn mix_run_parses_options_after(task: &[String]) -> bool {
+    const TAKES_VALUE: &[&str] = &[
+        "-e",
+        "--eval",
+        "-r",
+        "--require",
+        "-c",
+        "--config",
+        "--parallel-require",
+    ];
+    let Some(("run", options)) = task.split_first().map(|(name, rest)| (name.as_str(), rest))
+    else {
+        return false;
+    };
+    let mut options = options.iter();
+    while let Some(arg) = options.next() {
+        if arg == "--" || !arg.starts_with('-') {
+            return false;
+        }
+        if TAKES_VALUE.contains(&arg.as_str()) {
+            options.next();
+        }
+    }
+    true
 }
 
 fn erl_command(
@@ -334,6 +361,24 @@ mod tests {
     fn elixir_atoms_are_quoted() {
         assert_eq!(elixir_atom("Elixir.App"), ":\"Elixir.App\"");
         assert_eq!(elixir_atom("a\"b"), ":\"a\\\"b\"");
+    }
+
+    #[test]
+    fn the_separator_is_added_only_while_mix_run_parses_options() {
+        let task = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert!(mix_run_parses_options_after(&task(&["run", "--no-halt"])));
+        assert!(mix_run_parses_options_after(&task(&[
+            "run",
+            "-e",
+            "IO.puts(1)"
+        ])));
+        assert!(!mix_run_parses_options_after(&task(&["run", "script.exs"])));
+        assert!(!mix_run_parses_options_after(&task(&[
+            "run",
+            "--no-halt",
+            "--"
+        ])));
+        assert!(!mix_run_parses_options_after(&task(&["phx.server"])));
     }
 
     #[test]
