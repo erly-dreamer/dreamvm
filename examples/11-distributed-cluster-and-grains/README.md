@@ -53,14 +53,15 @@ owner node and lets DREAM route requests to it, move it, and fence it.
    node running the wallet, calls `migrate_to(&gamma)`. The client then
    retries its earlier spend with the same `RequestId`; the wallet on `gamma`
    returns the original reply and does not charge again.
-3. **Step 3 - Split `alpha` from the other two:** Messages between `alpha` and
-   the other nodes are dropped. Once `alpha`'s majority lease runs out, its
-   wallet call fails with `LeaseExpired` while `gamma` keeps serving the
-   wallet. The hit counter keeps counting on both sides: `alpha` records hits
-   in its own branch, `beta` in the main copy.
-4. **Step 4 - Reconnect and reconcile:** The links come back, `alpha` renews
-   its lease, and `beta` (the counter's owner) runs `reconcile_branches`. The
-   merged counter holds every hit exactly once. All three nodes then drain.
+3. **Step 3 - Split `alpha` from the other two:** `cluster.partition` drops
+   messages between `alpha` and the other nodes. Once `alpha`'s majority lease
+   runs out, its wallet call fails with `LeaseExpired` while `gamma` keeps
+   serving the wallet. The hit counter keeps counting on both sides: `alpha`
+   records hits in its own branch, `beta` in the main copy.
+4. **Step 4 - Reconnect and reconcile:** `cluster.heal()` lets messages flow
+   again, `alpha` renews its lease, and `beta` (the counter's owner) runs
+   `reconcile_branches`. The merged counter holds every hit exactly once. All
+   three nodes then drain.
 
 ## File Map
 
