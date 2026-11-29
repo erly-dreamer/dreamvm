@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "rust-and-elixir-services"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+# The default `full` profile runs Erlang and Elixir code next to Rust services.
+dreamvm = { path = "../../crates/dreamvm" }

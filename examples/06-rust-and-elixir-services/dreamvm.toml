@@ -1,0 +1,11 @@
+# A Rust program that embeds DREAM and runs the Elixir application in beam/.
+# `dreamvm run` compiles the Mix project, then runs `src/main.rs`, which boots
+# the VM from this file with `VmConfig::from_project()`.
+[project]
+name = "rust-and-elixir-services"
+runtime = "elixir"
+beam = { kind = "mix", project = "beam" }
+start_apps = ["fulfillment"]
+
+[rust]
+manifest = "Cargo.toml"

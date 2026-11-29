@@ -1,0 +1,124 @@
+# Example 06: Rust and Elixir Services
+
+## The Everyday Problem
+
+An online store keeps an in-memory cache of stock levels so checkout can
+reserve items without a database round trip for every click. The team wants
+that cache in Rust, while the order workflow and the regional tax rules stay in
+Elixir, where the business logic already lives.
+
+The usual way to split the work is two services talking over HTTP or gRPC.
+That adds serialization, a network hop on every reservation, and a second
+deployment to keep running. This example runs both halves in one program: a
+Rust binary boots DREAM, the Elixir application supervises the Rust cache like
+any other child process, and each side calls the other directly.
+
+## New Concepts in Plain English
+
+- **Booting from the project file (`VmConfig::from_project`):** `main` reads
+  `dreamvm.toml` to learn that the program needs Elixir, where the compiled
+  Mix application is, and which application to start (`fulfillment`). The Rust
+  code does not hard-code paths or versions.
+- **A Rust service the Elixir supervisor starts (`register_service!`,
+  `:dreamvm_native.spawn_link/3`):** The Rust crate registers its
+  `InventoryCache` service under the name `inventory_cache`. Elixir's
+  supervisor starts it with `:dreamvm_native.spawn_link/3`, which returns
+  `{:ok, pid}` like a GenServer's `start_link`, so restarts and shutdown follow
+  normal OTP rules. Elixir then talks to it with `GenServer.call/2`. For Rust
+  developers: a supervisor is a process that starts child processes and
+  restarts them when they fail.
+- **Calling Elixir from Rust with types (`#[beam_module]`, `#[import]`):** A
+  body-less Rust signature such as `fn calculate(region: String,
+  subtotal_cents: i64) -> i64` becomes a function that runs
+  `Fulfillment.TaxPolicy.calculate/2`. When the Elixir code raises, Rust gets
+  `ImportError::Raised` with the Elixir exception instead of a crash. For
+  Elixir developers: a Rust `Result` is either `Ok(value)` or `Err(error)`,
+  much like `{:ok, value}` and `{:error, reason}`.
+- **Shared data and live inspection (`#[resource]`, `#[derive(Inspect)]`):** A
+  resource is Rust data that Elixir holds as an opaque reference. The catalog
+  is created once in Rust; Elixir can keep and pass around its reference while
+  every holder sees the same value. `#[derive(Inspect)]` lets
+  `:dreamvm_native.inspect_state/1` show the cache's fields as an Elixir map,
+  with `#[inspect(redact)]` fields replaced by `:"$redacted"`.
+
+## Step-by-Step Walkthrough
+
+`dreamvm run` compiles the Mix project in `beam/`, then runs `src/main.rs`:
+
+1. **Step 1 - Boot from `dreamvm.toml` and place an order from Elixir:**
+   `Vm::start_blocking(VmConfig::from_project()?)` starts DREAM and the
+   `fulfillment` application, whose supervisor starts the Rust inventory cache.
+   Rust then calls Elixir's `Checkout.place_order("mug", 2, "US-CA")`, which
+   asks the cache for the price and reserves two mugs.
+2. **Step 2 - Call Elixir from Rust:** Rust asks the cache for a poster's
+   price, then calls `TaxPolicy.calculate/2` through the typed import for
+   Germany. For `"Atlantis"`, which has no tax rate, the Elixir function raises
+   and Rust receives `ImportError::Raised` with the exception message.
+3. **Step 3 - Share the catalog and inspect the cache:** Elixir returns the
+   catalog reference it got from the cache. Rust reads it and sees the lookup
+   count from the earlier steps, because every handle points at the same
+   catalog. `Checkout.cache_state/0` shows the cache's fields, with the
+   warehouse API key redacted.
+4. **Step 4 - Reload Elixir code under a running Rust service:**
+   `code:load_file/1` loads a fresh copy of the compiled `TaxPolicy` module, as
+   a deployment does after recompiling. The cache keeps its process id and its
+   reservation count.
+
+## File Map
+
+Read the files in this order:
+
+| File | Role | What It Does |
+| :--- | :--- | :--- |
+| `src/stock_service.rs` | **DREAM (Rust)** | The `InventoryCache` service, its requests (`reserve`, `price`, `catalog`), and `register_service!` |
+| `src/catalog_resource.rs` | **DREAM (Rust)** | `CatalogIndex`, the `#[resource]` that Rust and Elixir share |
+| `beam/lib/fulfillment/checkout.ex` | **DREAM (Elixir)** | Places orders with `GenServer.call/2` and reads the cache state with `:dreamvm_native.inspect_state/1` |
+| `beam/lib/fulfillment/tax_policy.ex` | **DREAM (Elixir)** | Regional tax rates; raises for an unknown region |
+| `src/tax_import.rs` | **DREAM (Rust)** | The `#[beam_module]` declaration that calls `TaxPolicy.calculate/2` from Rust |
+| `beam/lib/fulfillment/application.ex` | **Host Support (OTP)** | The Elixir supervisor that starts the Rust cache with `:dreamvm_native.spawn_link/3` |
+| `src/lib.rs` | **Host Support** | Makes the service a library, so `dreamvm test` can load it into the ExUnit VM |
+| `src/main.rs` | **Entrypoint & Tests** | Boots DREAM from `dreamvm.toml`, runs Steps 1-4, and checks the results in a test |
+| `beam/test/fulfillment_test.exs` | **Tests (ExUnit)** | Orders, stock limits, tax errors, redaction, and restarts through the supervisor |
+| `dreamvm.toml` | **Config** | Declares the Elixir runtime, the `beam/` Mix project, and the application to start |
+| `Cargo.toml` | **Build Manifest** | Depends on `dreamvm` with its default features |
+| `beam/mix.exs` | **Build Manifest** | The Mix project for the `fulfillment` application |
+
+The project uses the default `dreamvm` profile, which links the BEAM engine,
+OTP and Elixir support, and Rust services. Elixir and Erlang come from the
+versions installed for the project (for example with `mise install`).
+
+## Run and Test
+
+```bash
+cd examples/06-rust-and-elixir-services
+dreamvm run
+dreamvm test
+```
+
+Use the `dreamvm` commands rather than plain `cargo run`: they compile the Mix
+project first and tell the Rust program where its compiled Elixir code is.
+`dreamvm test` runs the ExUnit suite in `beam/` and then `cargo test`.
+
+Expected output from `dreamvm run`:
+
+```text
+Step 1: Elixir placed an order through the Rust cache: OrderSummary { remaining: 3, subtotal_cents: 2400, tax_cents: 174 }
+Step 2: a 2500 cent poster has 475 cents of German tax
+Step 2: Atlantis -> ImportError::Raised: no tax rate for region "Atlantis"
+Step 3: the catalog handle Elixir holds has served 2 lookups
+Step 3: cache state seen from Elixir: %{available: %{"mug" => 3, "poster" => 2, "tote" => 10}, reservations: 1, warehouse_api_key: :"$redacted"}
+Step 4: reloaded Elixir.Fulfillment.TaxPolicy; same cache process: true, reservations kept: 1
+```
+
+### Try It Live
+
+```bash
+dreamvm dev
+```
+
+`dreamvm dev` builds and starts the program, then watches `src/` and
+`beam/lib/`. When you save a change, for example a new rate in
+`beam/lib/fulfillment/tax_policy.ex`, it recompiles and starts a new copy of
+the program while the old one keeps running until the new one is ready. The
+new copy starts from the initial stock; Step 4 shows how a module reload inside
+one running program keeps the Rust service's state.
