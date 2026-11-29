@@ -12350,11 +12350,8 @@ impl SchedulerShard {
         );
         self.transition_slot_wait(slot_idx, dreamvm_core_actor::WaitBucket::Exited, exit_ns);
 
-        // Freeze post-mortem `IncidentRecord` on abnormal exits (`reason != normal` and `reason != shutdown`).
-        let is_benign_exit = reason.as_atom().is_some_and(|a| {
-            a == ATOM_NORMAL || self.atoms.resolve(a).as_deref() == Some("shutdown")
-        });
-        if !is_benign_exit {
+        // Freeze a post-mortem `IncidentRecord` on an abnormal exit.
+        if !is_normal_like_exit(&reason, &self.atoms) {
             if let Some(reg_atom) = self.dir.registered_name_of(actor.hot.pid) {
                 let _ = self.dir.record_abnormal_crash(
                     dreamvm_core_actor::RecentCrashKey::RegisteredName(reg_atom),
@@ -12921,6 +12918,25 @@ impl SchedulerShard {
             self.evacuate_offline_run_queue();
         }
     }
+}
+
+/// `normal`, `shutdown`, and `{shutdown, _}`: the exit reasons OTP does not
+/// report as a crash (`proc_lib:crash_report/4`). Every other reason, including
+/// a result a helper exits with (`exit({ok, Result})`), is abnormal.
+fn is_normal_like_exit(reason: &DetachedTerm, atoms: &AtomTable) -> bool {
+    if let Some(a) = reason.as_atom() {
+        return a == ATOM_NORMAL || atoms.eq_str(a, "shutdown");
+    }
+    let mut tmp = RegionOwner::with_capacity(16, 2);
+    let root = reason.materialize_into(&mut tmp);
+    tmp.with_turn_read(root, |read, root| {
+        read.tuple_arity(root) == Some(2)
+            && read
+                .tuple_element_1based(root, 1)
+                .and_then(BrandWord::as_atom)
+                .is_some_and(|a| atoms.eq_str(a, "shutdown"))
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn extract_actor_fault_reason(

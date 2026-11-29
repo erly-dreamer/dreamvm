@@ -138,8 +138,11 @@ and Rust/BEAM boundary crossings, alongside per-actor four-bucket wait profiles
 (`executing_ns`, `run_queue_wait_ns`, `receive_wait_ns`, and
 `trap_offload_wait_ns`).
 
-When a process crashes abnormally, DREAM assigns a monotonic `IncidentId` and
-records the crashed pid, exit reason, causal context, and recent senders.
+When a process exits abnormally (any reason other than `normal`, `shutdown`,
+or `{shutdown, _}`), DREAM assigns a monotonic `IncidentId` and records the
+crashed pid, exit reason, causal context, and recent senders. A helper that
+exits with its result, as the Erlang and Elixir compilers do with
+`exit({ok, Result})`, also records an incident.
 `dreamvm:incident_info/1` returns that record (pass `latest`, `all`, or an
 id); the stitched stacktrace is in the exception's crash report and exit
 reason, not in this map:

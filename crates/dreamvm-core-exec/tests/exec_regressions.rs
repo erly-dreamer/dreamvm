@@ -318,6 +318,26 @@ fn refused_loading_batch_preserves_the_prepared_image() {
     assert!(matches!(image, dreamvm_core_code::StagedImage::Decoded(_)));
 }
 
+/// An incident freezes an abnormal exit. `normal`, `shutdown`, and
+/// `{shutdown, _}` are the reasons OTP treats as normal
+/// (`proc_lib:crash_report/4`); a result-carrying exit such as `{ok, _}` is
+/// abnormal, as a linked process would see.
+#[test]
+fn incidents_skip_normal_shutdown_and_shutdown_tuple_exits() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "exits", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+    let reasons: Vec<String> = sim
+        .dir
+        .incidents
+        .recent()
+        .into_iter()
+        .map(|i| i.exit_reason)
+        .collect();
+    assert_eq!(reasons, ["{ok,result}", "boom"]);
+}
+
 #[test]
 fn incident_exports_the_observed_budget_and_rejects_other_faults() {
     use dreamvm_core_exec::incident_export::reconstruct_sim_scenario_from_incident as export;

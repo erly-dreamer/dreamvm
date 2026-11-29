@@ -5,7 +5,7 @@
          other_fault/0, task_id_on_refusal/1, module_switch/0,
          load_after_refusal/1, dead_send_context/1, unknown_lineage_sender/0,
          inspect_foreign_telemetry/1, wait/0, fault_with_pid/0,
-         port_command_force_live_pid/0]).
+         port_command_force_live_pid/0, exits/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -67,6 +67,16 @@ register_controller() -> register(application_controller, self()).
 fault() -> error(replay_failure).
 fault_with_pid() -> error({replay_failure, self()}).
 other_fault() -> error(other_failure).
+
+%% OTP's compiler helpers exit with their result (compile.erl `do_compile/2`
+%% runs `exit(IntFun())` under `spawn_monitor/1`).
+exits() ->
+    [exit_and_wait(R) || R <- [normal, shutdown, {shutdown, stopped}, {ok, result}, boom]],
+    true.
+
+exit_and_wait(Reason) ->
+    {Pid, Ref} = spawn_monitor(fun() -> exit(Reason) end),
+    receive {'DOWN', Ref, process, Pid, Reason} -> ok end.
 
 task_id_on_refusal(Dead) ->
     Id = {id(1), [id(2), id(3), id(4)]},
