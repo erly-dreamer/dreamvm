@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use dreamvm_host_runtime::config::unified::{
     BeamProjectKind, EffectiveDreamConfig, ManifestSearch, ProjectRuntime, ResolvedDreamConfig,
     SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides, load_and_resolve_unified,
+    rebar3_profile,
 };
 use dreamvm_host_runtime::dev_reload::{
     DevReloadRegistry, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
@@ -162,23 +163,10 @@ impl Project {
         self.config()
             .beam_projects
             .iter()
-            .map(|spec| {
-                let dir = spec
-                    .project
-                    .clone()
-                    .or_else(|| {
-                        spec.manifest
-                            .as_deref()
-                            .and_then(Path::parent)
-                            .filter(|parent| !parent.as_os_str().is_empty())
-                            .map(Path::to_path_buf)
-                    })
-                    .map_or_else(|| self.dir.clone(), |dir| self.path(&dir));
-                BeamProject {
-                    kind: spec.kind,
-                    dir,
-                    tool: spec.tool.as_deref().map(|tool| self.path(tool)),
-                }
+            .map(|spec| BeamProject {
+                kind: spec.kind,
+                dir: spec.project_dir(&self.dir),
+                tool: spec.tool.as_deref().map(|tool| self.path(tool)),
             })
             .collect()
     }
@@ -222,26 +210,7 @@ impl Project {
     /// Library directories (each holding `<app>/ebin`) the BEAM subprojects
     /// compile into under `mix_env` (`dev`, `test`, or `prod`).
     pub(crate) fn beam_lib_dirs(&self, mix_env: &str) -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = self
-            .beam_projects()
-            .iter()
-            .map(|project| match project.kind {
-                BeamProjectKind::Mix => project.dir.join("_build").join(mix_env).join("lib"),
-                BeamProjectKind::Rebar3 => project
-                    .dir
-                    .join("_build")
-                    .join(rebar3_profile(mix_env))
-                    .join("lib"),
-                BeamProjectKind::Gleam => project.dir.join("build/dev/erlang"),
-            })
-            .collect();
-        for app in &self.config().applications {
-            if let Some(parent) = self.path(&app.path).parent() {
-                dirs.push(parent.to_path_buf());
-            }
-        }
-        dirs.dedup();
-        dirs
+        self.config().beam_lib_dirs(&self.dir, mix_env)
     }
 
     /// Every `ebin` directory below the compiled library directories and code paths.
@@ -538,15 +507,6 @@ pub(crate) fn compile_beam_projects(
         }
     }
     Ok(())
-}
-
-/// The rebar3 profile that matches a Mix environment name.
-fn rebar3_profile(mix_env: &str) -> &str {
-    match mix_env {
-        "test" => "test",
-        "prod" => "prod",
-        _ => "default",
-    }
 }
 
 fn uses_liveview(leaf: &DiscoveredLeafCrate) -> bool {

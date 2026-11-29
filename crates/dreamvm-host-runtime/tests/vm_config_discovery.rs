@@ -408,3 +408,42 @@ fn vm_config_from_project_dir_applies_runtime_limits_schedulers_and_max_memory()
         "expected max_memory diagnostic, got: {tiny_err}"
     );
 }
+
+#[test]
+fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
+        .expect("pinned OTP must be installed");
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("rust_outer");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join("dreamvm.toml"),
+        "[project]\nname = \"rust_outer\"\nruntime = \"otp\"\n\
+         beam = { kind = \"mix\", project = \"beam\" }\n\n[vm]\nschedulers = 1\n",
+    )
+    .unwrap();
+    // Where `mix compile` puts the application in the environment this
+    // process selects (`MIX_ENV`, else the `dev` profile).
+    let mix_env = std::env::var("MIX_ENV").unwrap_or_else(|_| "dev".to_owned());
+    let ebin = repo.join(format!("beam/_build/{mix_env}/lib/probe/ebin"));
+    std::fs::create_dir_all(&ebin).unwrap();
+    std::fs::write(repo.join("probe.erl"), "-module(probe).\n-export([answer/0]).\nanswer() -> 42.\n")
+        .unwrap();
+    let status = std::process::Command::new(otp.executable("erlc").expect("erlc"))
+        .arg("-o")
+        .arg(&ebin)
+        .arg(repo.join("probe.erl"))
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("run erlc");
+    assert!(status.success(), "erlc failed");
+
+    let cfg = VmConfig::from_project_dir(&repo).expect("load the project");
+    let vm = Vm::start_blocking(cfg).expect("boot the project VM");
+    let answer: i64 = vm
+        .node()
+        .eval_blocking("probe", "answer", &[] as &[i64], scaled_deadline(Duration::from_secs(5)))
+        .expect("the compiled Mix application is on the code path");
+    assert_eq!(answer, 42);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

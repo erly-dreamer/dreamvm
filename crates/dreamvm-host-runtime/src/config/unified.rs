@@ -555,6 +555,24 @@ pub struct BeamBuildSpec {
     pub timeout_seconds: Option<u64>,
 }
 
+impl BeamBuildSpec {
+    /// The subproject directory: `project`, else the parent of `manifest`,
+    /// else `project_dir`. Relative paths resolve against `project_dir`.
+    #[must_use]
+    pub fn project_dir(&self, project_dir: &Path) -> PathBuf {
+        self.project
+            .clone()
+            .or_else(|| {
+                self.manifest
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })
+            .map_or_else(|| project_dir.to_path_buf(), |dir| project_dir.join(dir))
+    }
+}
+
 /// Explicit `[[project.applications]]` entry when embedding pre-built OTP application trees.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2201,6 +2219,48 @@ pub struct EffectiveDreamConfig {
     // [test]
     /// Optional default simulation scenarios (`[[test.sim]]`).
     pub test_sim: Vec<TestSimScenarioSpec>,
+}
+
+impl EffectiveDreamConfig {
+    /// Library directories (each holding `<app>/ebin`) that the BEAM
+    /// subprojects compile into under the Mix environment `mix_env` (`dev`,
+    /// `test`, or `prod`), plus the parent of each `[[project.applications]]`
+    /// path. Relative paths resolve against `project_dir`.
+    #[must_use]
+    pub fn beam_lib_dirs(&self, project_dir: &Path, mix_env: &str) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .beam_projects
+            .iter()
+            .map(|spec| {
+                let dir = spec.project_dir(project_dir);
+                match spec.kind {
+                    BeamProjectKind::Mix => dir.join("_build").join(mix_env).join("lib"),
+                    BeamProjectKind::Rebar3 => dir
+                        .join("_build")
+                        .join(rebar3_profile(mix_env))
+                        .join("lib"),
+                    BeamProjectKind::Gleam => dir.join("build/dev/erlang"),
+                }
+            })
+            .collect();
+        for app in &self.applications {
+            if let Some(parent) = project_dir.join(&app.path).parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        dirs.dedup();
+        dirs
+    }
+}
+
+/// The rebar3 profile that matches a Mix environment name.
+#[must_use]
+pub fn rebar3_profile(mix_env: &str) -> &str {
+    match mix_env {
+        "test" => "test",
+        "prod" => "prod",
+        _ => "default",
+    }
 }
 
 /// JSON value representation for deterministic `dreamvm config effective --json` output.

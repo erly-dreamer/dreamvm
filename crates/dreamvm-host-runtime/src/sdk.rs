@@ -10614,6 +10614,12 @@ impl VmConfig {
     /// `DREAMVM_BEAM_LIB_DIRS`, or walking upward from the current working
     /// directory to `.git`) and build a configured [`VmConfig`].
     ///
+    /// The code path includes the compiled output of each configured BEAM
+    /// subproject, such as a Mix project's `_build/<MIX_ENV>/lib`, so a Rust
+    /// binary started with plain `cargo run` or `cargo test` finds it too.
+    /// `MIX_ENV` selects the environment; without it the `prod` and `test`
+    /// profiles use `prod` and `test`, and every other profile uses `dev`.
+    ///
     /// # Errors
     ///
     /// Returns [`ConfigError`] if no `dreamvm.toml` is found, configuration
@@ -10769,11 +10775,25 @@ impl VmConfig {
                 cfg =
                     cfg.library_dir(resolved.anchor_path("project.code_paths", cp, &manifest_dir));
             }
-            if let Some(lib_dirs) = std::env::var_os("DREAMVM_BEAM_LIB_DIRS") {
-                for dir in std::env::split_paths(&lib_dirs) {
-                    if !dir.as_os_str().is_empty() {
-                        cfg = cfg.library_dir(dir);
-                    }
+            // `dreamvm` exports the compiled BEAM library directories; under a
+            // plain `cargo run` or `cargo test` derive them the way it does.
+            let lib_dirs = match std::env::var_os("DREAMVM_BEAM_LIB_DIRS") {
+                Some(lib_dirs) => std::env::split_paths(&lib_dirs).collect(),
+                None => {
+                    let mix_env = std::env::var("MIX_ENV")
+                        .ok()
+                        .filter(|env| !env.is_empty())
+                        .unwrap_or_else(|| match resolved.active_profile.as_str() {
+                            "prod" => "prod".to_owned(),
+                            "test" => "test".to_owned(),
+                            _ => "dev".to_owned(),
+                        });
+                    eff.beam_lib_dirs(&manifest_dir, &mix_env)
+                }
+            };
+            for dir in lib_dirs {
+                if !dir.as_os_str().is_empty() {
+                    cfg = cfg.library_dir(dir);
                 }
             }
             if !eff.start_apps.is_empty() {

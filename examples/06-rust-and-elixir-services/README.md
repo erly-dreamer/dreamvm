@@ -99,9 +99,11 @@ dreamvm run
 dreamvm test
 ```
 
-Use the `dreamvm` commands rather than plain `cargo run`: they compile the Mix
-project first and tell the Rust program where its compiled Elixir code is.
-`dreamvm test` runs the ExUnit suite in `beam/` and then `cargo test`.
+`dreamvm run` compiles the Mix project before it starts the Rust program, and
+`dreamvm test` runs the ExUnit suite in `beam/` and then `cargo test`. Plain
+`cargo run` and `cargo test` also work once the Mix project is compiled:
+`VmConfig::from_project()` finds the compiled Elixir code in
+`beam/_build/dev/lib` (or the environment `MIX_ENV` names).
 
 Expected output from `dreamvm run`:
 
