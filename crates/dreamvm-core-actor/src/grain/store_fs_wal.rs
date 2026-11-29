@@ -109,11 +109,11 @@ impl FsWalGrainStore {
         config: FsWalConfig,
     ) -> Result<Self, StorageError> {
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root).map_err(io_err)?;
+        create_owner_dir_all(&root).map_err(io_err)?;
         set_owner_dir_permissions(&root);
         // Keep the lock file at a stable inode across WAL compaction and store opens.
         let lock_path = root.join("store.lock");
-        let root_lock = OpenOptions::new()
+        let root_lock = owner_only_options()
             .create(true)
             .truncate(false)
             .read(true)
@@ -131,7 +131,7 @@ impl FsWalGrainStore {
         let mut shards = Vec::with_capacity(FS_WAL_SHARDS);
         for shard_idx in 0..FS_WAL_SHARDS {
             let shard_dir = root.join(format!("shard_{shard_idx:02}"));
-            fs::create_dir_all(&shard_dir).map_err(io_err)?;
+            create_owner_dir_all(&shard_dir).map_err(io_err)?;
             set_owner_dir_permissions(&shard_dir);
             let wal_path = shard_dir.join("wal.log");
             if wal_path.exists() {
@@ -200,7 +200,7 @@ impl FsWalGrainStore {
             ));
         }
         let frame = encode_framed(&WAL_MAGIC, payload)?;
-        let mut file = OpenOptions::new()
+        let mut file = owner_only_options()
             .create(true)
             .append(true)
             .open(&shard.wal_path)
@@ -240,7 +240,7 @@ impl FsWalGrainStore {
     fn compact_shard_wal(&self, shard: &mut FsShardState) -> Result<(), StorageError> {
         let tmp_path = shard.shard_dir.join("wal.log.tmp");
         {
-            let mut file = OpenOptions::new()
+            let mut file = owner_only_options()
                 .create(true)
                 .write(true)
                 .truncate(true)
@@ -1254,6 +1254,23 @@ fn purged_record_bytes(rec: &GrainRecordState, key_len: usize) -> u64 {
     bytes
 }
 
+/// Creates `path` and any missing parents as owner-only (`0o700` on Unix).
+fn create_owner_dir_all(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// [`OpenOptions`] that create a new file as owner-only (`0o600` on Unix).
+fn owner_only_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 #[cfg(unix)]
 fn set_owner_dir_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -1271,3 +1288,36 @@ fn set_owner_file_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_owner_file_permissions(_path: &Path) {}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{create_owner_dir_all, owner_only_options};
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[test]
+    fn store_paths_are_owner_only_from_creation() {
+        let base = std::env::temp_dir().join(format!("fs_wal_modes_{}", std::process::id()));
+        let nested = base.join("root").join("shard_00");
+        create_owner_dir_all(&nested).expect("create dirs");
+        let file = nested.join("wal.log");
+        owner_only_options()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .expect("create file");
+        let modes = [mode(&base.join("root")), mode(&nested), mode(&file)];
+        std::fs::remove_dir_all(&base).expect("clean up");
+        assert_eq!(modes[0] & 0o077, 0, "root dir {:o}", modes[0]);
+        assert_eq!(modes[1] & 0o077, 0, "shard dir {:o}", modes[1]);
+        assert_eq!(modes[2] & 0o077, 0, "WAL file {:o}", modes[2]);
+    }
+}
