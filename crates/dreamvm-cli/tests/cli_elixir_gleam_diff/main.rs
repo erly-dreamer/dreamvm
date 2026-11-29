@@ -30,4 +30,5 @@ mod dream_mix_release_embedded_boot;
 mod dream_new_mixed;
 mod dream_plug_bandit_diff;
 mod dream_plug_crypto_pubsub_diff;
+mod dream_run_project_mix;
 mod dream_toolchain_29_1_2_deltas_diff;

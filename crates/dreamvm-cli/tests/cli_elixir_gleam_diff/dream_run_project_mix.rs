@@ -1,0 +1,68 @@
+//! `dreamvm run` in a Mix project: arguments after `--` reach the entry
+//! verbatim as binaries, the launch keeps the selected `MIX_ENV`, and invalid
+//! run options are usage errors before anything starts.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use crate::support;
+
+const MIX_EXS: &str = "defmodule RunProbe.MixProject do\n  use Mix.Project\n\n  \
+def project, do: [app: :run_probe, version: \"0.1.0\", elixir: \"~> 1.20\", deps: []]\n\n  \
+def application, do: []\nend\n";
+
+const PROBE_EX: &str = "defmodule RunProbe do\n  \
+def main(args), do: IO.inspect({Mix.env(), args}, label: \"probe\")\nend\n";
+
+fn mix_project() -> support::TempDir {
+    let project = support::tempdir("run-project-mix");
+    std::fs::create_dir(project.join(".git")).expect("mark repository root");
+    std::fs::create_dir(project.join("lib")).expect("create lib");
+    std::fs::write(project.join("mix.exs"), MIX_EXS).expect("write mix.exs");
+    std::fs::write(project.join("lib/run_probe.ex"), PROBE_EX).expect("write module");
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        "[project]\nname = \"run_probe\"\nruntime = \"elixir\"\nbeam = { kind = \"mix\" }\n\
+         entry = \"Elixir.RunProbe:main/1\"\n",
+    )
+    .expect("write dreamvm.toml");
+    project
+}
+
+fn dreamvm_run(project: &Path, args: &[&str]) -> std::process::Output {
+    let mut run = Command::new(support::dream_bin());
+    run.arg("run")
+        .args(args)
+        .current_dir(project)
+        .env_remove("DREAMVM_CONFIG")
+        .env_remove("MIX_ENV");
+    support::output_bounded(&mut run, support::scaled(Duration::from_secs(60)))
+}
+
+#[test]
+fn run_forwards_arguments_to_a_mix_entry_in_the_selected_environment() {
+    let project = mix_project();
+    let output = dreamvm_run(&project, &["--release", "--", "--port", "4000"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "dreamvm run failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains(r#"probe: {:prod, ["--port", "4000"]}"#),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn run_rejects_invalid_project_run_options() {
+    let project = mix_project();
+    for (flag, value) in [("--slice-reductions", "bogus"), ("--log-level", "loud")] {
+        let output = dreamvm_run(&project, &[flag, value]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
+        assert!(stderr.contains(flag), "{flag}: {stderr}");
+    }
+}

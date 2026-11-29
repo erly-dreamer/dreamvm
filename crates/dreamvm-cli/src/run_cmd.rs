@@ -47,6 +47,7 @@ fn exit_code(code: i32) -> ExitCode {
 }
 
 fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
+    args.validate_overrides()?;
     let profile = args.effective_profile();
     let Some(project) = Project::discover(
         args.config.as_deref(),
@@ -67,9 +68,21 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
     } else {
         "dev"
     };
+    // The launched program reads the same settings the flags select.
+    let mut overrides = vec![("MIX_ENV".to_owned(), OsString::from(mix_env))];
+    if let Some(level) = &args.log_level {
+        overrides.push(("DREAMVM_LOG_LEVEL".to_owned(), OsString::from(level)));
+    }
+    if let Some(policy) = &args.slice_reductions {
+        overrides.push((
+            "DREAMVM_SLICE_REDUCTIONS".to_owned(),
+            OsString::from(policy),
+        ));
+    }
     match project.shape() {
         ProjectShape::RustBinary(binary) => {
-            let envs = project.child_env(mix_env, None);
+            let mut envs = project.child_env(mix_env, None);
+            envs.extend(overrides);
             project.compile_beam(mix_env, &envs)?;
             run_cargo_binary(
                 &project,
@@ -81,7 +94,8 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
         }
         ProjectShape::Beam => {
             let native = project.prepare_native()?;
-            let envs = project.child_env(mix_env, Some(&native));
+            let mut envs = project.child_env(mix_env, Some(&native));
+            envs.extend(overrides);
             project.compile_beam(mix_env, &envs)?;
             run_beam_project(&project, &native, &envs, &args.app_args)
         }
@@ -171,14 +185,21 @@ fn run_beam_project(
                     elixir_atom(app)
                 ));
             }
-            let call_args = if arity == 1 { "[System.argv()]" } else { "[]" };
+            // Elixir entries take binaries (`System.argv/0`); Erlang entries
+            // take charlists (`init:get_plain_arguments/0`).
+            let call_args = match arity {
+                0 => "[]",
+                _ if module.starts_with("Elixir.") => "[System.argv()]",
+                _ => "[Enum.map(System.argv(), &String.to_charlist/1)]",
+            };
             code.push_str(&format!(
                 "apply({}, {}, {call_args})",
                 elixir_atom(&module),
                 elixir_atom(&function)
             ));
             let mut command = crate::project::self_command(dir, envs)?;
-            command.args(["mix", "run", "-e", &code]).args(app_args);
+            command.args(["mix", "run", "-e", &code]);
+            forward_to_mix_run(&mut command, app_args);
             command
         }
         (
@@ -197,10 +218,13 @@ fn run_beam_project(
         )?,
         (None, Some(dir)) => {
             let mut command = crate::project::self_command(dir, envs)?;
-            command
-                .arg("mix")
-                .args(default_mix_task(dir))
-                .args(app_args);
+            let task = default_mix_task(dir);
+            command.arg("mix").args(&task);
+            if task[0] == "run" {
+                forward_to_mix_run(&mut command, app_args);
+            } else {
+                command.args(app_args);
+            }
             command
         }
         (None, None)
@@ -224,6 +248,14 @@ fn run_beam_project(
     };
     command.stdin(std::process::Stdio::inherit());
     crate::project::run_child(command, "the project").map(exit_code)
+}
+
+/// `mix run` stops parsing its own options at `--`, so forwarded arguments
+/// reach `System.argv/0` verbatim.
+fn forward_to_mix_run(command: &mut Command, app_args: &[String]) {
+    if !app_args.is_empty() {
+        command.arg("--").args(app_args);
+    }
 }
 
 fn erl_command(

@@ -224,12 +224,47 @@ fn quote_atom(name: &str) -> String {
     quoted
 }
 
+impl RunArgs {
+    /// Check `--log-level` and `--slice-reductions` before anything starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the flag and the accepted values.
+    pub fn validate_overrides(&self) -> Result<(), String> {
+        if let Some(level) = &self.log_level
+            && dreamvm_host_runtime::logging::Threshold::from_atom_name(level).is_none()
+        {
+            return Err(format!(
+                "--log-level {level:?}: expected emergency, alert, critical, error, warning, \
+                 notice, info, debug, all, or none"
+            ));
+        }
+        if let Some(policy) = &self.slice_reductions {
+            dreamvm_host_runtime::config::SlicePolicyConfig::parse(policy)
+                .map_err(|error| format!("--slice-reductions: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The arity-1 entry argument in the entry language's own convention:
+/// binaries for an Elixir module (as `System.argv/0`), charlists for an
+/// Erlang module (as `init:get_plain_arguments/0`).
+fn plain_arguments_expr(module: &str) -> &'static str {
+    if module.starts_with("Elixir.") {
+        "[unicode:characters_to_binary(A) || A <- init:get_plain_arguments()]"
+    } else {
+        "init:get_plain_arguments()"
+    }
+}
+
 /// `erl` flags that start `start_apps` in order and then call `entry`.
 ///
 /// A call halts the node with status 0 when the function returns and 1 when
 /// it raises. Without an entry the node keeps running after the applications
 /// start. `app_args` become the plain arguments (`init:get_plain_arguments/0`)
-/// and the argument of an arity-1 entry.
+/// and the argument of an arity-1 entry: binaries for an Elixir module,
+/// charlists for an Erlang module.
 #[must_use]
 pub fn entry_erl_flags(
     entry: Option<(&str, &str, u32)>,
@@ -255,7 +290,7 @@ pub fn entry_erl_flags(
     let eval = match entry {
         Some((module, function, arity)) => {
             let args = if arity == 1 {
-                "init:get_plain_arguments()"
+                plain_arguments_expr(module)
             } else {
                 ""
             };
@@ -315,7 +350,15 @@ pub(crate) fn dispatch(args: RunArgs, provider: &mut RuntimeBundleProvider) -> E
 }
 
 fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCode {
-    let (entry, start_apps) = match EMBEDDED_PROJECT_ENTRY.get() {
+    if let Err(error) = args.validate_overrides() {
+        eprintln!("error: {error}");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    // An explicit manifest selects its own entry over the embedded one.
+    let embedded = EMBEDDED_PROJECT_ENTRY
+        .get()
+        .filter(|_| args.config.is_none());
+    let (entry, start_apps) = match embedded {
         Some(embedded) => (
             embedded.entry.map(str::to_owned),
             embedded
@@ -382,7 +425,20 @@ fn run_packaged(args: &RunArgs, provider: &mut RuntimeBundleProvider) -> ExitCod
         &code_dirs,
         &args.app_args,
     );
-    daemon_cmd::run_as_erl_tool_with_bundle("erl", flags, provider.resolve(), false)
+    let daemon_args = daemon_cmd::DaemonArgs {
+        config: args.config.clone(),
+        profile: args.effective_profile(),
+        log_level: args.log_level.clone(),
+        slice_reductions: args.slice_reductions.clone(),
+        erl_flags: flags,
+        ..daemon_cmd::DaemonArgs::default()
+    };
+    let (daemon_args, launch_state) =
+        match daemon_cmd::prepare_erl_tool_daemon_args("erl", daemon_args) {
+            Ok(pair) => pair,
+            Err(code) => return code,
+        };
+    daemon_cmd::run_with_bundle_and_launch_state(daemon_args, launch_state, provider.resolve())
 }
 
 #[cfg(test)]
@@ -495,12 +551,38 @@ mod tests {
         assert_eq!(&flags[..3], ["-noshell", "-pa", "ebin"]);
         let eval = &flags[4];
         assert!(eval.starts_with("try {ok, _} = application:ensure_all_started('app'), "));
-        assert!(eval.contains("'Elixir.App':'run!'(init:get_plain_arguments()) of _ ->"));
+        assert!(eval.contains(
+            "'Elixir.App':'run!'([unicode:characters_to_binary(A) || A <- init:get_plain_arguments()]) of _ ->"
+        ));
         assert_eq!(&flags[5..], ["-extra", "--port", "4000"]);
+
+        let erlang = entry_erl_flags(Some(("app", "main", 1)), &[], &[], &[]);
+        assert!(erlang[2].contains("'app':'main'(init:get_plain_arguments())"));
 
         let keep_running = entry_erl_flags(None, &["app".to_owned()], &[], &[]);
         assert!(keep_running[2].contains("ok of ok -> ok"));
         assert!(!keep_running[2].contains("erlang:halt(0)"));
+    }
+
+    #[test]
+    fn run_overrides_are_validated() {
+        let mut run = args(&[], &[]);
+        assert!(run.validate_overrides().is_ok());
+        run.slice_reductions = Some("bogus".to_owned());
+        assert!(
+            run.validate_overrides()
+                .unwrap_err()
+                .contains("--slice-reductions")
+        );
+        run.slice_reductions = Some("cooperative".to_owned());
+        run.log_level = Some("loud".to_owned());
+        assert!(
+            run.validate_overrides()
+                .unwrap_err()
+                .contains("--log-level")
+        );
+        run.log_level = Some("debug".to_owned());
+        assert!(run.validate_overrides().is_ok());
     }
 
     #[test]
