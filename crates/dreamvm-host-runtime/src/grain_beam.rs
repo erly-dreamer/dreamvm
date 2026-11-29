@@ -26,10 +26,10 @@ use dreamvm_core_actor::grain::{
     DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DurabilityMode,
     ForwardingBuffer, FsWalGrainStore, GrainEpoch, GrainError, GrainKey, GrainOptions,
     GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord, JournalReplayCursor,
-    JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome, ReentrancyPolicy,
-    ReminderId, ReminderRecord, ReminderSchedule, RequestDedupRing, RequestId, SnapshotPayloadKind,
-    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, build_snapshot_record,
-    filter_should_journal,
+    JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome, ReconcileRefusal,
+    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, RequestDedupRing, RequestId,
+    SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
+    build_snapshot_record, filter_should_journal,
 };
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
@@ -970,6 +970,11 @@ pub(crate) fn alloc_grain_error_term<'call>(
             let bin = env.alloc_bytes(msg.as_bytes())?;
             env.alloc_tuple(&[tag, bin])?
         }
+        GrainError::ReconcileRefused(why) => {
+            let tag = env.intern_atom("reconcile_refused")?;
+            let why = env.intern_atom(reconcile_refusal_atom(*why))?;
+            env.alloc_tuple(&[tag, why])?
+        }
     };
     env.alloc_tuple(&[err_atom, reason])
 }
@@ -1188,6 +1193,11 @@ fn alloc_error_on_heap_mut(
             let t = RawWord::atom(atoms.intern("invalid_key"));
             let b = dreamvm_core_heap::binary::alloc_binary_raw(heap, msg.as_bytes());
             heap.alloc_tuple(&[t, b])
+        }
+        GrainError::ReconcileRefused(why) => {
+            let t = RawWord::atom(atoms.intern("reconcile_refused"));
+            let w = RawWord::atom(atoms.intern(reconcile_refusal_atom(*why)));
+            heap.alloc_tuple(&[t, w])
         }
     };
     Ok(heap.alloc_tuple(&[err_atom, reason]))
@@ -1912,6 +1922,14 @@ fn abort_beam_actor_as_zombie(
 
     let evict = DetachedTerm::immediate(RawWord::atom(atoms.intern("evict_zombie")));
     send_ctrl_to_actor(atoms, dir, actor.pid, evict);
+}
+
+/// The BEAM atom naming a [`ReconcileRefusal`].
+const fn reconcile_refusal_atom(why: ReconcileRefusal) -> &'static str {
+    match why {
+        ReconcileRefusal::OwnTurn => "own_turn",
+        ReconcileRefusal::MainCopyNotLocal => "main_copy_not_local",
+    }
 }
 
 fn convert_beam_env_to_grain_env(

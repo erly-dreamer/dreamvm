@@ -38,10 +38,11 @@ pub use dreamvm_core_actor::grain::{
     GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainResidence,
     GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore, JournalFilter,
     JournalRecord, JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, MemFaultInjector,
-    PartitionPolicy, PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId,
-    ReminderRecord, ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId,
-    SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
-    build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
+    PartitionPolicy, PassivationOutcome, QuorumLease, ReconcileRefusal, ReentrancyGate,
+    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReminderScheduler,
+    RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch,
+    StatelessWorkerPool, StorageError, build_snapshot_record, filter_should_journal,
+    wake_with_schema_upcast,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::Bytes;
@@ -100,6 +101,44 @@ fn merge_branches_into<S: GrainCodec>(
         host.clear_local_branch(key);
     }
     encode_grain_bytes(&(merged_ids.len() as u64))
+}
+
+std::thread_local! {
+    /// Keys of the `Availability` grains whose turn is running on this thread, innermost
+    /// last. Reconciling one of them from inside its own turn would wait on itself.
+    static TURN_KEYS: core::cell::RefCell<Vec<Arc<GrainKey>>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks `key`'s turn as running on this thread until dropped.
+struct TurnKeyScope;
+
+impl TurnKeyScope {
+    fn enter(key: &Arc<GrainKey>) -> Self {
+        TURN_KEYS.with(|keys| keys.borrow_mut().push(Arc::clone(key)));
+        Self
+    }
+}
+
+impl Drop for TurnKeyScope {
+    fn drop(&mut self) {
+        TURN_KEYS.with(|keys| {
+            keys.borrow_mut().pop();
+        });
+    }
+}
+
+/// Refuses a reconciliation started from inside a turn of the grain it would merge into.
+fn refuse_reconcile_from_own_turn(key: &GrainKey) -> Result<(), GrainError> {
+    if TURN_KEYS.with(|keys| keys.borrow().iter().any(|k| **k == *key)) {
+        return Err(GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn));
+    }
+    Ok(())
+}
+
+/// The key an activation marks its turns with, for `Availability` grains only.
+fn turn_key(key: &GrainKey, options: GrainOptions) -> Option<Arc<GrainKey>> {
+    (options.partition == PartitionPolicy::Availability).then(|| Arc::new(key.clone()))
 }
 
 /// The mode a turn runs in. A branch activation runs every turn it accepted on its own
@@ -2037,6 +2076,7 @@ struct SyncActivation<G: SyncGrainSpec> {
     /// A main copy's state while its node is in the minority and its turns run on the
     /// branch state in `ctx.state`.
     main_aside: Mutex<Option<G::State>>,
+    turn_key: Option<Arc<GrainKey>>,
 }
 
 impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
@@ -2054,6 +2094,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
 
     fn handle_envelope(&self, env: GrainEnvelope) {
         let _turn_guard = self.run_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn_key = self.turn_key.as_ref().map(TurnKeyScope::enter);
         if !self.alive.load(Ordering::Acquire) {
             if let GrainEnvelope::Call { reply, .. } = env {
                 reply.resolve(Err(GrainError::GrainNotFound));
@@ -3018,6 +3059,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             alive: AtomicBool::new(true),
             branch,
             main_aside: Mutex::new(None),
+            turn_key: turn_key(&key, options),
         }))
     }
 }
@@ -3198,6 +3240,7 @@ struct TurnPollFuture {
     explicit_suspend_depth: Arc<AtomicU64>,
     suspend_cb: Arc<SuspendCallbacks>,
     auto_suspended: bool,
+    turn_key: Option<Arc<GrainKey>>,
 }
 
 #[cfg(feature = "tokio")]
@@ -3213,7 +3256,11 @@ impl Future for TurnPollFuture {
             this.auto_suspended = false;
             (this.suspend_cb.on_end_suspend)(this.chain_id);
         }
-        match this.inner.as_mut().poll(cx) {
+        let polled = {
+            let _turn_key = this.turn_key.as_ref().map(TurnKeyScope::enter);
+            this.inner.as_mut().poll(cx)
+        };
+        match polled {
             core::task::Poll::Ready(done) => core::task::Poll::Ready(done),
             core::task::Poll::Pending => {
                 if this.policy == ReentrancyPolicy::Interleave
@@ -3806,6 +3853,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
     // Every sender is gone; the actor stops once the turns it accepted finish.
     let mut mailbox_closed = false;
     let branch_side: BranchSide<G> = Arc::new(Mutex::new(None));
+    let turn_key = turn_key(&key, options);
     #[cfg(feature = "cluster")]
     let mut pending_handoff_freeze: Option<
         tokio::sync::oneshot::Sender<Result<HandoffFreezeResult, GrainError>>,
@@ -4409,6 +4457,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
             explicit_suspend_depth: depth_for_poll,
             suspend_cb: suspend_cb_outer,
             auto_suspended: false,
+            turn_key: turn_key.clone(),
         }
     };
 
@@ -6167,6 +6216,7 @@ impl GrainHost {
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
     /// quorum is absent, or storage fails.
     pub fn reconcile_sync_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
+        refuse_reconcile_from_own_turn(key)?;
         let factory = self
             .sync_types
             .lock()
@@ -6192,6 +6242,7 @@ impl GrainHost {
     /// quorum is absent, or storage fails.
     #[cfg(feature = "tokio")]
     pub async fn reconcile_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
+        refuse_reconcile_from_own_turn(key)?;
         let async_factory = self
             .async_types
             .lock()

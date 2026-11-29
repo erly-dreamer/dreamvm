@@ -37,6 +37,6 @@ pub use store_mem::{FaultAction, FaultOp, IN_MEMORY_SHARDS, InMemoryGrainStore, 
 pub use types::{
     ActivationMode, BranchId, ChainId, DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW,
     DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DurabilityMode, GrainEpoch, GrainError,
-    GrainKey, GrainOptions, JournalFilter, PartitionPolicy, ReentrancyPolicy, ReminderId,
-    RequestId, StaleEpoch, StorageError,
+    GrainKey, GrainOptions, JournalFilter, PartitionPolicy, ReconcileRefusal, ReentrancyPolicy,
+    ReminderId, RequestId, StaleEpoch, StorageError,
 };

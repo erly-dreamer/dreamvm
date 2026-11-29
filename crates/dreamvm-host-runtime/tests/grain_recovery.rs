@@ -1488,3 +1488,152 @@ mod retired_state_drop {
         assert_eq!(main, Ok(1));
     }
 }
+
+/// Stores a branch with no turns, as a cut-off node leaves one.
+fn put_empty_branch(store: &InMemoryGrainStore, key: &dreamvm_core_actor::grain::GrainKey) {
+    use dreamvm_core_actor::grain::{BranchId, BranchRecord};
+    let branch_id = BranchId(5);
+    store
+        .put_branch(
+            key,
+            &BranchRecord {
+                branch_id,
+                schema: 1,
+                snapshot: None,
+                journal_entries: Vec::new(),
+                meta: BranchMeta {
+                    branch_id,
+                    created_epoch_ms: 1,
+                    node_name: "cut@127.0.0.1".into(),
+                    creation: 1,
+                },
+            },
+        )
+        .expect("put branch");
+}
+
+mod reconcile_from_own_turn {
+    use std::sync::{Arc, OnceLock, Weak};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
+        ReconcileRefusal,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainHost, MergeFn, SyncGrainCtx, SyncGrainSpec};
+
+    use super::{add_branch, standalone_host};
+
+    static SYNC_HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
+
+    /// A counter whose call reconciles its own branches.
+    struct SelfReconciler;
+
+    impl SyncGrainSpec for SelfReconciler {
+        const GRAIN_TYPE: &'static str = "self_reconciler";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = ();
+        type Reply = usize;
+        type Cast = ();
+
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<usize, GrainError> {
+            let host = SYNC_HOST.get().and_then(Weak::upgrade).expect("host");
+            let key = host.sync_grain::<Self>(ctx.id())?.key().clone();
+            host.reconcile_sync_branches(&key)
+        }
+    }
+
+    #[test]
+    fn sync_turn_cannot_reconcile_its_own_grain() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_atoms, host) = standalone_host();
+            SYNC_HOST.set(Arc::downgrade(&host)).expect("first host");
+            let store = Arc::new(InMemoryGrainStore::new());
+            host.register_sync_grain::<SelfReconciler>(store.clone())
+                .expect("register");
+            let grain = host.sync_grain::<SelfReconciler>("api").expect("ref");
+            super::put_empty_branch(&store, grain.key());
+            let _ = done_tx.send(grain.call_blocking((), Duration::from_secs(5)));
+        });
+        let reply = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the turn did not deadlock");
+        assert_eq!(
+            reply,
+            Err(GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn))
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    mod async_turn {
+        use std::sync::{Arc, OnceLock, Weak};
+        use std::time::Duration;
+
+        use dreamvm_core_actor::grain::{
+            DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
+            ReconcileRefusal,
+        };
+        use dreamvm_host_runtime::grain_host::{GrainCtx, GrainHost, GrainSpec, MergeFn};
+
+        use super::super::{add_branch, standalone_host};
+
+        static ASYNC_HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
+
+        struct AsyncSelfReconciler;
+
+        impl GrainSpec for AsyncSelfReconciler {
+            const GRAIN_TYPE: &'static str = "async_self_reconciler";
+            const OPTIONS: GrainOptions = GrainOptions::single()
+                .durability(DurabilityMode::Snapshot)
+                .partition(PartitionPolicy::Availability);
+
+            type Key = String;
+            type State = i64;
+            type Call = ();
+            type Reply = usize;
+            type Cast = ();
+
+            const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+            fn initial_state(_key: &String) -> i64 {
+                0
+            }
+
+            async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<usize, GrainError> {
+                let host = ASYNC_HOST.get().and_then(Weak::upgrade).expect("host");
+                let key = host.grain::<Self>(ctx.id())?.key().clone();
+                host.reconcile_branches(&key).await
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn async_turn_cannot_reconcile_its_own_grain() {
+            let (_atoms, host) = standalone_host();
+            ASYNC_HOST.set(Arc::downgrade(&host)).expect("first host");
+            let store = Arc::new(InMemoryGrainStore::new());
+            host.register_grain::<AsyncSelfReconciler>(store.clone())
+                .expect("register");
+            let grain = host.grain::<AsyncSelfReconciler>("api").expect("ref");
+            super::super::put_empty_branch(&store, grain.key());
+            let reply = tokio::time::timeout(Duration::from_secs(5), grain.call(()))
+                .await
+                .expect("the turn did not deadlock");
+            assert_eq!(
+                reply,
+                Err(GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn))
+            );
+        }
+    }
+}

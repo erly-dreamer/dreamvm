@@ -459,6 +459,16 @@ impl From<StaleEpoch> for StorageError {
     }
 }
 
+/// Why branch reconciliation refused to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileRefusal {
+    /// It was called from a turn of the grain it would reconcile, which would wait on itself.
+    OwnTurn,
+    /// In a cluster, the grain's main copy is not active on this node, so merging here could
+    /// fence the copy that is active elsewhere and drop its unsaved state.
+    MainCopyNotLocal,
+}
+
 /// Unified typed error surface for core grain operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GrainError {
@@ -489,6 +499,7 @@ pub enum GrainError {
     ReminderNotFound(ReminderId),
     HandoffFailed(String),
     InvalidKey(String),
+    ReconcileRefused(ReconcileRefusal),
 }
 
 impl fmt::Display for GrainError {
@@ -532,6 +543,13 @@ impl fmt::Display for GrainError {
             Self::ReminderNotFound(id) => write!(f, "reminder {:?} not found", id),
             Self::HandoffFailed(msg) => write!(f, "grain handoff failed: {msg}"),
             Self::InvalidKey(msg) => write!(f, "invalid grain key: {msg}"),
+            Self::ReconcileRefused(ReconcileRefusal::OwnTurn) => {
+                f.write_str("cannot reconcile a grain's branches from inside one of its own turns")
+            }
+            Self::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal) => f.write_str(
+                "the grain's main copy is not active on this node; call the grain to activate \
+                 it, then reconcile on the node that hosts it",
+            ),
         }
     }
 }
