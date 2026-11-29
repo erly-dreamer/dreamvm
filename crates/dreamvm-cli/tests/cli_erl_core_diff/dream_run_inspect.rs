@@ -387,7 +387,7 @@ fn dream_toml_code_paths_resolve_a_bare_module() {
     dreamvm_cli()
         .args([
             "run",
-            "--config",
+            "--manifest",
             toml.to_str().unwrap(),
             "factorial",
             "factorial:fact/1",
@@ -424,7 +424,7 @@ fn malformed_dream_toml_is_a_usage_error() {
     dreamvm_cli()
         .args([
             "run",
-            "--config",
+            "--manifest",
             toml.to_str().unwrap(),
             fixture_path("factorial").to_str().unwrap(),
             "factorial:fact/1",

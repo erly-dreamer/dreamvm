@@ -69,7 +69,7 @@ resolved setting alongside its winning provenance source (`cli`, `env:...`,
 `base:dreamvm.toml`, or `default`). Pass `--locked` to omit
 `dreamvm.local.toml`, matching `dreamvm build` and CI evaluation. Both commands
 choose the file the same way as `dreamvm build`: `--manifest FILE` (or its
-alias `--config FILE`), then `DREAMVM_CONFIG`, then the nearest `dreamvm.toml`
+alias `--manifest-path FILE`), then `DREAMVM_CONFIG`, then the nearest `dreamvm.toml`
 from the current directory up to the repository root. See the
 [unified configuration reference](configuration.md) for every field and
 precedence rule.
@@ -189,7 +189,7 @@ $ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
 
 | Option | Purpose |
 | --- | --- |
-| `--manifest`, `--config FILE` | Explicit `dreamvm.toml` manifest or runtime config file. |
+| `--manifest FILE` | Explicit `dreamvm.toml` manifest or runtime config file (alias `--manifest-path`). |
 | `--profile NAME` | Active profile (`dev` by default; overrides `DREAMVM_PROFILE`). |
 | `--release` | Run in release mode (selects `prod` profile unless `--profile` is set). |
 | `--log-level LEVEL` | Override the primary log level (`emergency`..`debug`, `all`, or `none`). |

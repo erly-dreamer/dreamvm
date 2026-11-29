@@ -261,7 +261,7 @@ verify = "server"
         .stdout(predicate::str::contains("project=standalone_ok"));
 
     // Without `dreamvm.toml` (including when an ignored `dream.toml` exists) and without
-    // `--config` / `DREAMVM_CONFIG`, `dreamvm config effective` exits 2 (`EXIT_USAGE`):
+    // `--manifest` / `DREAMVM_CONFIG`, `dreamvm config effective` exits 2 (`EXIT_USAGE`):
     std::fs::write(
         empty_cwd.join("dream.toml"),
         "[project]\nname = \"ignored\"\n",
@@ -283,7 +283,7 @@ verify = "server"
     .unwrap();
     let sim_json_out = dreamvm_cli()
         .current_dir(&empty_cwd)
-        .args(["config", "effective", "--json", "--config"])
+        .args(["config", "effective", "--json", "--manifest"])
         .arg(&sim_cfg)
         .output()
         .unwrap();
@@ -307,7 +307,7 @@ verify = "server"
 
     let sim_tbl_out = dreamvm_cli()
         .current_dir(&empty_cwd)
-        .args(["config", "effective", "--config"])
+        .args(["config", "effective", "--manifest"])
         .arg(&sim_cfg)
         .output()
         .unwrap();
@@ -316,7 +316,7 @@ verify = "server"
     assert!(sim_tbl.contains("test.sim"), "table:\n{sim_tbl}");
     assert!(sim_tbl.contains("module=cluster_sim"), "table:\n{sim_tbl}");
 
-    // Explicit `--config FILE` AND `DREAMVM_CONFIG=FILE` behave identically and are
+    // Explicit `--manifest FILE` AND `DREAMVM_CONFIG=FILE` behave identically and are
     // not blocked by an unrelated malformed CWD `dreamvm.toml`:
     let dirty_cwd = dir.path().join("dirty_cwd");
     std::fs::create_dir_all(&dirty_cwd).unwrap();
@@ -325,7 +325,7 @@ verify = "server"
 
     dreamvm_cli()
         .current_dir(&dirty_cwd)
-        .args(["config", "check", "--config"])
+        .args(["config", "check", "--manifest"])
         .arg(&standalone)
         .assert()
         .success()
@@ -339,7 +339,7 @@ verify = "server"
         .success()
         .stdout(predicate::str::contains("project=standalone_ok"));
 
-    // Explicit `--config /path/settings.toml` and `DREAMVM_CONFIG=/path/settings.toml` invoked
+    // Explicit `--manifest /path/settings.toml` and `DREAMVM_CONFIG=/path/settings.toml` invoked
     // inside a valid project subdirectory (`nested` under `repo` where `repo/dreamvm.toml` sets
     // `name = "upward_service"` and `[node.tls]`) NEVER walk upward or inherit parent settings:
     let minimal_settings = dir.path().join("settings.toml");
@@ -347,7 +347,7 @@ verify = "server"
 
     let sub_cli_eff = dreamvm_cli()
         .current_dir(&nested)
-        .args(["config", "effective", "--json", "--config"])
+        .args(["config", "effective", "--json", "--manifest"])
         .arg(&minimal_settings)
         .output()
         .unwrap();
@@ -455,7 +455,7 @@ fn runner_anchors_manifest_relative_code_paths_and_toolchain_roots() {
     )
     .unwrap();
 
-    // Invoking `dreamvm run` from a subdirectory with `--config /abs/proj/dreamvm.toml`
+    // Invoking `dreamvm run` from a subdirectory with `--manifest /abs/proj/dreamvm.toml`
     // resolves `code_paths = ["ebin"]` and `[toolchain] otp_root = "rel_otp"` relative to `proj`:
     dreamvm_cli()
         .current_dir(&sub)
@@ -465,7 +465,7 @@ fn runner_anchors_manifest_relative_code_paths_and_toolchain_roots() {
             "subdir_fact",
             "subdir_fact:fact/1",
             "5",
-            "--config",
+            "--manifest",
             manifest.to_str().unwrap(),
         ])
         .assert()
@@ -487,7 +487,7 @@ fn runner_anchors_manifest_relative_code_paths_and_toolchain_roots() {
             "subdir_fact",
             "subdir_fact:fact/1",
             "5",
-            "--config",
+            "--manifest",
             bad_manifest.to_str().unwrap(),
         ])
         .assert()
@@ -519,7 +519,7 @@ fn runner_anchors_manifest_relative_code_paths_and_toolchain_roots() {
             "subdir_fact",
             "subdir_fact:fact/1",
             "5",
-            "--config",
+            "--manifest",
             custom_cfg.to_str().unwrap(),
         ])
         .assert()
@@ -719,8 +719,8 @@ fn config_check_and_effective_select_files_like_build() {
     )
     .unwrap();
 
-    // `--manifest` and its `--config` alias select a file of any name:
-    for flag in ["--manifest", "--config"] {
+    // `--manifest` and its `--manifest-path` alias select a file of any name:
+    for flag in ["--manifest", "--manifest-path"] {
         dreamvm_cli()
             .current_dir(&proj)
             .args(["config", "check", flag])
@@ -971,7 +971,7 @@ fn explicit_manifest_from_subdir_loads_sibling_local_override_and_check_prints_f
 
     dreamvm_cli()
         .current_dir(root)
-        .args(["config", "check", "--config", "settings.toml"])
+        .args(["config", "check", "--manifest", "settings.toml"])
         .assert()
         .success()
         .stdout(predicate::str::contains("ok: settings.toml valid"));
@@ -1051,16 +1051,16 @@ fn dreamvm_run_with_config_applies_resolved_vm_topology_and_limits() {
         .env_remove("DREAMVM_MAX_PROCESSES")
         .args([
             "run",
-            "--config",
+            "--manifest",
             custom_toml.to_str().unwrap(),
             beam_path.to_str().unwrap(),
             "run_cfg_probe:report/0",
         ])
         .output()
-        .expect("run dreamvm run --config");
+        .expect("run dreamvm run --manifest");
     assert!(
         run_out.status.success(),
-        "dreamvm run --config failed:\nstdout:\n{}\nstderr:\n{}",
+        "dreamvm run --manifest failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
     );

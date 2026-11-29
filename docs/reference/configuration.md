@@ -57,11 +57,11 @@ For `vm.args` flag support levels and production tuning advice, see
 
 Name a configuration file explicitly with:
 
-- **`--manifest FILE`** on `run`, `test`, `check`, `build`, `config check`, and
-  `config effective`. `run`, `build`, and the `config` commands also accept
-  `--config FILE` as an alias. On `dreamvm check`, `--config` is a phase
-  selector that runs only configuration validation, not a file path.
-- **`--config FILE`** on `dreamvm daemon`.
+- **`--manifest FILE`** (alias `--manifest-path FILE`) on `run`, `test`,
+  `check`, `build`, `config check`, and `config effective`. On
+  `dreamvm check`, `--config` is a phase selector that runs only
+  configuration validation, not a file path.
+- **`--config FILE`** on `dreamvm daemon` and the `erl` launcher.
 - **`PATH`** on `dreamvm dev`, which names the project directory instead of a
   file. (`dreamvm doctor` checks the executable and host prerequisites and
   does not read a manifest; validate a specific file with
