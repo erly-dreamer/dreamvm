@@ -261,6 +261,10 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// `u64` monotonic `max_epoch` fence so future activations of `key` start fresh at a
     /// strictly higher epoch with zero retained payload allocations.
     ///
+    /// A grain host calls this while `key` is reserved against activation, so an
+    /// implementation must not activate or call that same grain from inside `purge_grain`;
+    /// such a call waits for the purge to finish and never returns.
+    ///
     /// Returns `Ok(true)` if `key` was present in the store, or `Ok(false)` if never stored.
     fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError>;
 

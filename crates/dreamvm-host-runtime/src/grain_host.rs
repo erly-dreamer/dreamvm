@@ -5088,8 +5088,9 @@ pub struct GrainHost {
     arbiter: ArbiterShard,
     reminders: Mutex<ReminderScheduler>,
     local_branches: Mutex<HashMap<GrainKey, BranchRecord>>,
-    /// Keys a purge holds reserved against activation; `purge_done` wakes waiters.
-    purging: Mutex<std::collections::HashSet<GrainKey>>,
+    /// Keys reserved against activation, with the number of purges holding each;
+    /// `purge_done` wakes waiters.
+    purging: Mutex<HashMap<GrainKey, usize>>,
     purge_done: Condvar,
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     cluster_state: Mutex<Option<Arc<ClusterHostState>>>,
@@ -5152,7 +5153,7 @@ impl GrainHost {
             arbiter,
             reminders: Mutex::new(ReminderScheduler::new()),
             local_branches: Mutex::new(HashMap::new()),
-            purging: Mutex::new(std::collections::HashSet::new()),
+            purging: Mutex::new(HashMap::new()),
             purge_done: Condvar::new(),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             cluster_state: Mutex::new(None),
@@ -7521,7 +7522,7 @@ impl GrainHost {
     ) -> MutexGuard<'a, T> {
         loop {
             let mut purging = self.purging.lock().unwrap_or_else(PoisonError::into_inner);
-            while purging.contains(key) {
+            while purging.contains_key(key) {
                 purging = self
                     .purge_done
                     .wait(purging)
@@ -7534,7 +7535,7 @@ impl GrainHost {
                 .purging
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .contains(key)
+                .contains_key(key)
             {
                 return registry;
             }
@@ -7545,10 +7546,12 @@ impl GrainHost {
     /// its grain type activates with.
     fn reserve_and_remove_resident(&self, key: &GrainKey) -> Option<RemovedResident> {
         let reserve = || {
-            self.purging
+            *self
+                .purging
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(key.clone());
+                .entry(key.clone())
+                .or_insert(0) += 1;
             self.directory.invalidate(key);
         };
         #[cfg(feature = "tokio")]
@@ -7596,10 +7599,16 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_for_key(key);
-        self.purging
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
+        {
+            // A concurrent purge of the same key keeps it reserved until it finishes too.
+            let mut purging = self.purging.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(holders) = purging.get_mut(key) {
+                *holders -= 1;
+                if *holders == 0 {
+                    purging.remove(key);
+                }
+            }
+        }
         self.purge_done.notify_all();
         Ok(purged?)
     }
@@ -10154,13 +10163,14 @@ mod purge_tests {
             // back into the host.
             let host = self.host.get().and_then(Weak::upgrade).expect("host");
             let _ = host.info();
-            let excluded = host.purging.lock().expect("purging").contains(key)
+            let excluded = host.purging.lock().expect("purging").contains_key(key)
                 && host.async_residents.try_lock().is_ok();
             self.activation_excluded
                 .lock()
                 .expect("probe")
                 .push(excluded);
-            if let Some(during) = self.during_purge.lock().expect("probe").take() {
+            let during = self.during_purge.lock().expect("probe").take();
+            if let Some(during) = during {
                 during();
             }
             self.inner.purge_grain(key)
@@ -10229,5 +10239,55 @@ mod purge_tests {
         assert_eq!(waited.expect("caller finished").expect("fresh call"), 1);
         // The purge did not evict the activation that waited for it.
         assert_eq!(grain.call(0).await.expect("call"), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_purge_finishing_first_keeps_a_concurrent_purge_reserved() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let probe = Arc::new(PurgeProbe::default());
+        probe.host.set(Arc::downgrade(&host)).expect("host once");
+        host.register_grain::<Counter>(Arc::clone(&probe) as Arc<dyn GrainStorageAdapter>)
+            .expect("register");
+        let grain = host.grain::<Counter>("twice").expect("grain ref");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(grain.call(5).await.expect("call"), 5);
+
+        // While the first purge is in its adapter call, a second purge of the same key runs to
+        // completion; the first must still hold its reservation afterward.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second_host = Arc::clone(&host);
+        let key = grain.key().clone();
+        *probe.during_purge.lock().expect("probe") = Some(Box::new(move || {
+            let (purger, purged_key) = (Arc::clone(&second_host), key.clone());
+            std::thread::spawn(move || {
+                purger
+                    .evict_and_purge_grain_blocking(&purged_key, timeout)
+                    .expect("second purge");
+            })
+            .join()
+            .expect("second purge thread");
+            let still_reserved = second_host
+                .purging
+                .lock()
+                .expect("purging")
+                .contains_key(&key);
+            let _ = tx.send(still_reserved);
+        }));
+        host.evict_and_purge_grain(grain.key(), timeout)
+            .await
+            .expect("first purge");
+        assert!(
+            rx.recv().expect("probe ran"),
+            "the second purge lifted the first's reservation"
+        );
+        assert!(
+            !host
+                .purging
+                .lock()
+                .expect("purging")
+                .contains_key(grain.key())
+        );
+        assert_eq!(grain.call(1).await.expect("call after purges"), 1);
     }
 }
