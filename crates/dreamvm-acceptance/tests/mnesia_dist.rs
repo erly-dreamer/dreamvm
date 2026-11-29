@@ -394,13 +394,20 @@ fn two_node_mnesia_replicates_matching_otp() {
         "d storage on n1 -- OTP oracle: {exp_storage_d}. got {s:?}"
     );
 
-    // system_info(tables) agree: [d, schema, t] on both. The list renders the
-    // table atoms; assert schema + both user tables are present on each node.
+    // system_info(tables) agree: [d, schema, t] on both. The reply is an Erlang
+    // atom list; assert schema + both user tables are elements on each node.
     for node in [N1, N2] {
         let t = drive(&lab, node, "tables", &[]);
-        for want in ["schema", "\"d\"", "\"t\""] {
+        let tables: Vec<&str> = t
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .split(',')
+            .map(str::trim)
+            .collect();
+        for want in ["schema", "d", "t"] {
             assert!(
-                t.contains(want),
+                tables.contains(&want),
                 "tables on {node} must include {want} -- OTP: [d, schema, t]. got {t:?}"
             );
         }
