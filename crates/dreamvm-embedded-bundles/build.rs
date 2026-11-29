@@ -60,7 +60,7 @@ fn main() {
     // Re-run when this script, the pins, the Elixir facade source, or the license dirs change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
-    println!("cargo:rerun-if-changed=sources/dreamvm_elixir.ex");
+    println!("cargo:rerun-if-changed=../dreamvm-host-runtime/sources/dreamvm_elixir.ex");
     println!("cargo:rerun-if-changed=licenses/otp");
     println!("cargo:rerun-if-changed=licenses/elixir");
     let workspace_grain = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1071,7 +1071,7 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
         .parent()
         .and_then(Path::parent)
         .expect("workspace root above crates/dreamvm-embedded-bundles");
-    let wrapper_rel = "crates/dreamvm-embedded-bundles/sources/dreamvm_elixir.ex";
+    let wrapper_rel = "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex";
     let grain_rel = "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex";
     let source = workspace_root.join(wrapper_rel);
     let grain_source = workspace_root.join(grain_rel);
@@ -1338,7 +1338,7 @@ fn build_script_hash() -> u64 {
     for name in [
         "build.rs",
         "build_support.rs",
-        "sources/dreamvm_elixir.ex",
+        "../dreamvm-host-runtime/sources/dreamvm_elixir.ex",
         "../dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);

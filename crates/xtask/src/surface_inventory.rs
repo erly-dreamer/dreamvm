@@ -258,7 +258,7 @@ fn extend_with_support_module_exports(
         }
     }
 
-    let elixir_src_path = root.join("crates/dreamvm-embedded-bundles/sources/dreamvm_elixir.ex");
+    let elixir_src_path = root.join("crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex");
     let elixir_src = std::fs::read_to_string(&elixir_src_path)
         .map_err(|e| format!("reading {}: {e}", elixir_src_path.display()))?;
     for (module, fname, arity) in parse_elixir_wrapper_defs(&elixir_src) {
@@ -278,7 +278,7 @@ fn extend_with_support_module_exports(
 }
 
 /// Extract `(module_name, fn_name, arity)` public `def` exports (including defaulted parameters)
-/// from `crates/dreamvm-embedded-bundles/sources/dreamvm_elixir.ex`.
+/// from `crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex`.
 fn parse_elixir_wrapper_defs(src: &str) -> Vec<(String, String, u32)> {
     let mut out = Vec::new();
     let mut current_mod: Option<String> = None;

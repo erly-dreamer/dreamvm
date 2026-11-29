@@ -70,6 +70,22 @@ const KNOWN_FIXTURES: &[(&str, &str)] = &[
         "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Grain.beam",
         "crates/dreamvm-host-runtime/sources/dreamvm_grain_elixir.ex",
     ),
+    (
+        "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.beam",
+        "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex",
+    ),
+    (
+        "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Debug.beam",
+        "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex",
+    ),
+    (
+        "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Native.beam",
+        "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex",
+    ),
+    (
+        "crates/dreamvm-host-runtime/fixtures/Elixir.DreamVM.Sim.beam",
+        "crates/dreamvm-host-runtime/sources/dreamvm_elixir.ex",
+    ),
 ];
 
 pub fn cmd_normalize_fixture_paths(args: &[String]) -> Result<(), String> {

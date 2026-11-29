@@ -52,6 +52,36 @@ fn vm_config_with_elixir_boots_and_evaluates_elixir_stdlib() {
 }
 
 #[test]
+fn vm_config_with_elixir_loads_the_public_dreamvm_elixir_modules() {
+    let config = VmConfig::with_elixir()
+        .expect("VmConfig::with_elixir must discover OTP + Elixir")
+        .schedulers(1);
+    let vm = Vm::start_blocking(config).expect("start VM with discovered Elixir");
+    for (module, function, arity) in [
+        ("Elixir.DreamVM.Native", "spawn_link", 3_i64),
+        ("Elixir.DreamVM", "build_info", 0),
+        ("Elixir.DreamVM.Sim", "module_info", 0),
+        ("Elixir.DreamVM.Debug", "module_info", 0),
+    ] {
+        let exported: bool = vm
+            .node()
+            .eval_blocking(
+                "erlang",
+                "function_exported",
+                &[
+                    OwnedTerm::encode(&erly_symbols::Atom::known(module)).expect("module"),
+                    OwnedTerm::encode(&erly_symbols::Atom::known(function)).expect("function"),
+                    OwnedTerm::encode(&arity).expect("arity"),
+                ],
+                scaled_deadline(Duration::from_secs(5)),
+            )
+            .expect("erlang:function_exported/3 succeeds");
+        assert!(exported, "{module}:{function}/{arity} is not loaded");
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
 fn vm_config_from_project_dir_supports_native_none_and_otp_manifests() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("proj");
