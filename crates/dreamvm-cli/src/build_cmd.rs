@@ -18,7 +18,7 @@ use dreamvm_host_runtime::config::unified::{
     SubcommandKind, TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedDreamToml,
     UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
 };
-use dreamvm_host_runtime::dev_reload::missing_rlib_crate_type;
+use dreamvm_host_runtime::dev_reload::{missing_rlib_crate_type, sdk_checkout};
 use sha2::{Digest, Sha256};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -1730,17 +1730,20 @@ fn is_external_entry(entry: &CrateEntry, manifest_dir: &Path) -> bool {
     }
 }
 
-/// The DREAM workspace that a native crate's SDK `path` dependency points
-/// into, which the generated crate must then build against.
+/// The DREAM checkout ([`sdk_checkout`]) that a native crate's SDK `path`
+/// dependency points into, which the generated crate must then build against.
 ///
-/// Cargo cannot redirect a path dependency, so a runner from the bundled
-/// source would put a second copy of every SDK crate into the same graph.
-/// Only the workspace this executable was built from qualifies, because the
-/// generated code targets that runner.
+/// A runner from the bundled source would put a second copy of every SDK
+/// crate into the same graph. Only the checkout this executable was built
+/// from qualifies, because the generated code targets that runner.
 fn sdk_path_workspace(
     manifest: &BuildManifest,
     manifest_dir: &Path,
 ) -> Result<Option<PathBuf>, BuildError> {
+    let own = own_dream_workspace();
+    let own_canonical = own.as_deref().and_then(|path| path.canonicalize().ok());
+    let is_own =
+        |checkout: &Path| own_canonical.is_some() && checkout.canonicalize().ok() == own_canonical;
     let mut workspace = None;
     for entry in manifest
         .native
@@ -1749,7 +1752,7 @@ fn sdk_path_workspace(
         .filter(|entry| is_external_entry(entry, manifest_dir))
     {
         for path in &entry.sdk_path_deps {
-            if dream_workspace_relative(path).is_none() {
+            if !sdk_checkout(path).is_some_and(|checkout| is_own(&checkout)) {
                 return Err(BuildError::BadEntry(format!(
                     "Rust crate {:?} depends on {} by path, which is not the DREAM source this \
                      `dreamvm` was built from; depend on the SDK by version instead (for example \
@@ -1759,7 +1762,7 @@ fn sdk_path_workspace(
                     runner_version(),
                 )));
             }
-            workspace = own_dream_workspace();
+            workspace.clone_from(&own);
         }
     }
     Ok(workspace)

@@ -29,6 +29,24 @@ pub struct DiscoveredLeafCrate {
     /// The 1-based `Cargo.toml` line of a `[lib] crate-type` that lists no
     /// `rlib`; see [`missing_rlib_crate_type`].
     pub crate_type_without_rlib: Option<usize>,
+    /// The DREAM checkout the crate's SDK `path` dependency points into, if
+    /// any; see [`sdk_checkout`].
+    pub sdk_checkout: Option<PathBuf>,
+}
+
+/// The DREAM checkout that `sdk_crate_dir`, the target of a `path`
+/// dependency on an SDK crate such as `dreamvm`, belongs to: the directory
+/// whose `crates/` also holds the host runtime and the Rustler shim.
+///
+/// Cargo cannot redirect a path dependency, so a crate that depends on the
+/// SDK this way builds against that checkout's crates and no others.
+#[must_use]
+pub fn sdk_checkout(sdk_crate_dir: &Path) -> Option<PathBuf> {
+    let crates = sdk_crate_dir.parent()?;
+    let is_checkout = crates.file_name()? == "crates"
+        && crates.join("dreamvm-host-runtime/Cargo.toml").is_file()
+        && crates.join("dreamvm-rustler-shim/Cargo.toml").is_file();
+    is_checkout.then(|| crates.parent().map(Path::to_path_buf))?
 }
 
 /// The 1-based line of a `[lib] crate-type` in `manifest_text` that lists no
@@ -127,11 +145,15 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> 
 
     let deps = doc.get("dependencies");
     let uses_rustler = deps.and_then(|d| d.get("rustler")).is_some();
-    let uses_dream_sdk = deps.is_some_and(|d| {
-        d.get("dreamvm").is_some()
-            || d.get("dreamvm-liveview").is_some()
-            || d.get("dreamvm-core-bif").is_some()
-    });
+    let sdk_deps = ["dreamvm", "dreamvm-liveview", "dreamvm-core-bif"]
+        .into_iter()
+        .filter_map(|name| deps.and_then(|d| d.get(name)))
+        .collect::<Vec<_>>();
+    let uses_dream_sdk = !sdk_deps.is_empty();
+    let sdk_checkout = sdk_deps
+        .iter()
+        .filter_map(|dep| dep.get("path").and_then(toml::Value::as_str))
+        .find_map(|path| sdk_checkout(&crate_dir.join(path)));
 
     Some(DiscoveredLeafCrate {
         crate_ident: pkg_name.replace('-', "_"),
@@ -141,6 +163,7 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> 
         uses_rustler,
         uses_dream_sdk,
         crate_type_without_rlib: missing_rlib_crate_type(&raw),
+        sdk_checkout,
     })
 }
 
@@ -368,6 +391,13 @@ pub fn build_dev_leaf_cdylib(
             rendered: String::new(),
         }]);
     }
+    // A leaf that names a checkout's SDK by path links that checkout's crates;
+    // the ABI stamp still refuses a leaf built against a different host.
+    let checkout_crates = leaf
+        .sdk_checkout
+        .as_ref()
+        .map(|checkout| checkout.join("crates"));
+    let dream_crates_dir = checkout_crates.as_deref().unwrap_or(dream_crates_dir);
     let wrapper_pkg = wrapper_package_name(leaf);
     let wrapper_ident = wrapper_pkg.replace('-', "_");
     let wrapper_dir = work_dir.join(&wrapper_pkg);
@@ -780,6 +810,7 @@ mod tests {
             uses_rustler: false,
             uses_dream_sdk: true,
             crate_type_without_rlib: None,
+            sdk_checkout: None,
         };
         let first = wrapper_package_name(&leaf("/projects/a/native/native_math"));
         let second = wrapper_package_name(&leaf("/projects/b/native/native_math"));
@@ -828,6 +859,44 @@ mod tests {
             missing_rlib_crate_type("[package]\nname = \"plain\"\n"),
             None
         );
+    }
+
+    #[test]
+    fn a_leaf_with_a_path_dependency_on_a_checkout_builds_against_that_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("other-checkout");
+        for name in ["dreamvm", "dreamvm-host-runtime", "dreamvm-rustler-shim"] {
+            let crate_dir = checkout.join("crates").join(name);
+            std::fs::create_dir_all(&crate_dir).unwrap();
+            std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
+        }
+        let leaf_dir = dir.path().join("app/native/leaf");
+        std::fs::create_dir_all(leaf_dir.join("src")).unwrap();
+        std::fs::write(leaf_dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            leaf_dir.join("Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\n[dependencies]\n\
+             dreamvm = { path = \"../../../other-checkout/crates/dreamvm\" }\n",
+        )
+        .unwrap();
+        let leaf = parse_leaf_manifest(&leaf_dir.join("Cargo.toml")).expect("a library crate");
+        let expected = leaf_dir.join("../../../other-checkout");
+        assert_eq!(leaf.sdk_checkout.as_deref(), Some(expected.as_path()));
+
+        // The wrapper names the leaf's checkout, not the host's crates.
+        let work = dir.path().join("work");
+        let host_crates = dir.path().join("host/crates");
+        let _ = build_dev_leaf_cdylib(&leaf, &host_crates, &work, &dir.path().join("target"));
+        let wrapper =
+            std::fs::read_to_string(work.join(wrapper_package_name(&leaf)).join("Cargo.toml"))
+                .expect("generated wrapper manifest");
+        let runtime = expected.join("crates").join("dreamvm-host-runtime");
+        assert!(wrapper.contains(&format!("{runtime:?}")), "{wrapper}");
+        assert!(!wrapper.contains("host/crates"), "{wrapper}");
+
+        let unrelated = dir.path().join("vendored/crates/dreamvm");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        assert_eq!(sdk_checkout(&unrelated), None);
     }
 
     #[test]
