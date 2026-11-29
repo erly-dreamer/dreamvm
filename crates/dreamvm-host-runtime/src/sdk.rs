@@ -9986,6 +9986,9 @@ pub struct VmConfig {
     plain_arguments: Vec<String>,
     #[cfg(feature = "beam-core")]
     start_applications: Vec<String>,
+    /// Primary `logger` level a project manifest or `DREAMVM_LOG_LEVEL` selected.
+    #[cfg(feature = "beam-core")]
+    logger_level: Option<String>,
     #[cfg(feature = "beam-core")]
     runtime_bundle: Option<RuntimeBundle>,
     #[cfg(feature = "beam-core")]
@@ -10016,6 +10019,8 @@ impl VmConfig {
             plain_arguments: Vec::new(),
             #[cfg(feature = "beam-core")]
             start_applications: Vec::new(),
+            #[cfg(feature = "beam-core")]
+            logger_level: None,
             #[cfg(feature = "beam-core")]
             runtime_bundle: None,
             #[cfg(feature = "beam-core")]
@@ -10583,6 +10588,9 @@ impl VmConfig {
             if !eff.start_apps.is_empty() {
                 cfg = cfg.start_applications(eff.start_apps.iter().cloned());
             }
+            if is_non_default("logging.level") {
+                cfg.logger_level = Some(eff.log_level.clone());
+            }
         }
 
         Ok(cfg)
@@ -11020,6 +11028,7 @@ fn boot_applications(
     node: &Node,
     code_path: &CodePath,
     applications: &[String],
+    logger_level: Option<&str>,
 ) -> Result<(), BootError> {
     use erly_etf::Term as EtfTerm;
     let beam_error = |error: BeamBootError| BootError::Beam(Box::new(error));
@@ -11112,6 +11121,15 @@ fn boot_applications(
         if application == "kernel" {
             // kernel starts the code server; give it this VM's code path.
             script.push(apply("code", "add_pathsz", vec![dirs.clone()])?);
+            // kernel starts the logger; set the selected level before the
+            // remaining applications log anything.
+            if let Some(level) = logger_level {
+                script.push(apply(
+                    "logger",
+                    "set_primary_config",
+                    vec![atom("level")?, atom(level)?],
+                )?);
+            }
         }
     }
 
@@ -11304,7 +11322,12 @@ impl Vm {
             match application_code_path {
                 Some(code_path) if !applications.is_empty() => {
                     node.core.inner.run_with_memory_quota(|| {
-                        boot_applications(&node, &code_path, &applications)
+                        boot_applications(
+                            &node,
+                            &code_path,
+                            &applications,
+                            config.logger_level.as_deref(),
+                        )
                     })?;
                     true
                 }

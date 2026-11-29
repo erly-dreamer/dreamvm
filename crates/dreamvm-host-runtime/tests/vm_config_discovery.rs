@@ -95,6 +95,38 @@ fn vm_config_from_project_dir_supports_native_none_and_otp_manifests() {
 }
 
 #[test]
+fn vm_config_from_project_applies_the_resolved_log_level_to_the_logger() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("proj");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let allows_debug = |manifest: &str| -> bool {
+        std::fs::write(repo.join("dreamvm.toml"), manifest).unwrap();
+        let config = VmConfig::from_project_dir(&repo).expect("load otp project");
+        let vm = Vm::start_blocking(config).expect("start otp VM");
+        let allowed: bool = vm
+            .node()
+            .eval_blocking(
+                "logger",
+                "allow",
+                &[
+                    erly_symbols::Atom::known("debug"),
+                    erly_symbols::Atom::known("lists"),
+                ],
+                scaled_deadline(Duration::from_secs(5)),
+            )
+            .expect("logger:allow/2 succeeds");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+        allowed
+    };
+    let base = "[project]\nname = \"log_demo\"\nruntime = \"otp\"\n\n[vm]\nschedulers = 1\n";
+    assert!(!allows_debug(base), "OTP's default level is notice");
+    assert!(
+        allows_debug(&format!("{base}\n[logging]\nlevel = \"debug\"\n")),
+        "the resolved level must reach the logger"
+    );
+}
+
+#[test]
 fn vm_config_honors_locked_local_override_standalone_dreamvm_config_and_malformed_manifest() {
     const LOCKED_SENTINEL: &str = "DREAMVM_CONFIG_DISCOVERY_LOCKED_CHILD";
     const STANDALONE_SENTINEL: &str = "DREAMVM_CONFIG_DISCOVERY_STANDALONE_CHILD";
