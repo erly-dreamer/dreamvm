@@ -375,7 +375,8 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
 | `jit` | `aot` plus dynamic Cranelift runtime compilation. | Links Cranelift and `memmap2` |
 | `beam-std` | `beam-core` + `ets` + `fs` + `net` + `crypto` + `asn1` + `json` + `logging`. | Not linked |
 | `mobile-aot` | `beam-std` + `aot` + `tls` for platforms that forbid runtime JIT allocation. | Not linked (`cranelift-*` and `memmap2` omitted) |
-| `full` / `server` | Default SDK (`full`) and runner (`server`) preset: `beam-std` + `jit` + `aot` + `fiber` + `ports` + `tls` + `password` + `zstd` + `os-mon` + `rustler-compat` + `cluster`/`distribution` + `grains`. | Links Cranelift and `memmap2` |
+| `grains` | Durable virtual actors (`DreamVM.Grain`, `dreamvm_grain`). | Not linked |
+| `full` / `server` | Default SDK (`full`) and runner (`server`) preset: `beam-std` + `jit` + `aot` + `fiber` + `ports` + `tls` + `password` + `zstd` + `os-mon` + `rustler-compat` + `cluster`/`distribution` + `grains`. `codegen = "aot-only"` builds `server` without `jit`, keeping `grains`. | Links Cranelift and `memmap2` |
 
 ## Recognized environment variables
 

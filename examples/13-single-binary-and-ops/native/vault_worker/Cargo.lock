@@ -244,7 +244,6 @@ name = "dreamvm"
 version = "0.1.0-dev"
 dependencies = [
  "dreamvm-bif-macro",
- "dreamvm-cluster",
  "dreamvm-core-bif",
  "dreamvm-core-code",
  "dreamvm-core-heap",

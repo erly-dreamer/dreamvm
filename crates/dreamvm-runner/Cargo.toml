@@ -59,6 +59,7 @@ rustler-compat = [
     "dreamvm-host-runtime/rustler-compat",
 ]
 logging = ["beam-core", "dreamvm-host-runtime/logging"]
+grains = ["beam-core", "dreamvm-host-runtime/grains"]
 distribution = [
     "beam-core",
     "dreamvm-host-runtime/cluster",
@@ -95,6 +96,7 @@ server = [
     "rustler-compat",
     "distribution",
     "dist-tls",
+    "grains",
 ]
 embedded-otp = [
     "beam-core",

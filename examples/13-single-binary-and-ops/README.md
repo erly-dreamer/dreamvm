@@ -81,8 +81,8 @@ Read the files in this order:
 
 The project uses the `elixir` runtime. DREAM links the Rust crate into every
 VM the project starts: `dreamvm run`, `dreamvm test`, and the built
-executable. The crate asks `dreamvm` only for `beam-core` and `grains`, so it
-does not bring the code generator back into the `aot-only` executable.
+executable. The crate asks `dreamvm` only for `beam-core`, so it does not
+bring the code generator back into the `aot-only` executable.
 
 ## Run and Test
 

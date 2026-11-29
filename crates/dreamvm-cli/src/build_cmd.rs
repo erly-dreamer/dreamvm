@@ -1054,6 +1054,7 @@ fn generated_runner_features(manifest: &BuildManifest) -> Vec<String> {
             "rustler-compat".to_owned(),
             "distribution".to_owned(),
             "dist-tls".to_owned(),
+            "grains".to_owned(),
         ]
     } else {
         manifest.build.runtime_features.clone()
@@ -4446,6 +4447,10 @@ mod tests {
             .find(|line| line.starts_with("dreamvm-runner ="))
             .unwrap();
         assert!(dep.contains("\"aot\""), "{dep}");
+        assert!(
+            dep.contains("\"grains\""),
+            "aot-only keeps the server preset's grain runtime: {dep}"
+        );
         assert!(!dep.contains("\"jit\""), "aot-only must omit jit: {dep}");
         assert!(
             !dep.contains("\"server\""),
