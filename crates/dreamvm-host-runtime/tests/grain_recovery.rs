@@ -159,6 +159,66 @@ fn reminder_dispatch_replaces_cached_peer_residence() {
     );
 }
 
+/// A VM extension whose `Drop` looks up another extension on the same host.
+struct ReadsExtensionOnDrop {
+    host: std::sync::Weak<GrainHost>,
+    dropped: std::sync::mpsc::Sender<()>,
+}
+
+struct OtherExtension;
+
+impl Drop for ReadsExtensionOnDrop {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.upgrade() {
+            let _ = host.extension::<OtherExtension>();
+        }
+        let _ = self.dropped.send(());
+    }
+}
+
+#[test]
+fn replacing_an_extension_drops_the_old_value_outside_the_lock() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.insert_extension(Arc::new(OtherExtension));
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    host.insert_extension(Arc::new(ReadsExtensionOnDrop {
+        host: Arc::downgrade(&host),
+        dropped: dropped_tx.clone(),
+    }));
+    let replacer = Arc::clone(&host);
+    std::thread::spawn(move || {
+        replacer.insert_extension(Arc::new(ReadsExtensionOnDrop {
+            host: Arc::downgrade(&replacer),
+            dropped: dropped_tx,
+        }));
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the replaced extension's Drop ran without deadlocking");
+}
+
+#[cfg(feature = "beam-core")]
+#[test]
+fn shutdown_drops_extensions_outside_the_lock() {
+    use dreamvm_host_runtime::core_vm::VmIsolate;
+
+    let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let vm = VmIsolate::new();
+        let host = vm.grain_host();
+        host.insert_extension(Arc::new(OtherExtension));
+        host.insert_extension(Arc::new(ReadsExtensionOnDrop {
+            host: Arc::downgrade(&host),
+            dropped: dropped_tx,
+        }));
+        drop(vm);
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("shutdown dropped the extension without deadlocking");
+}
+
 #[cfg(feature = "tokio")]
 struct AsyncWalGrain;
 

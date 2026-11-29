@@ -5470,10 +5470,14 @@ impl GrainHost {
             .default_store
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(InMemoryGrainStore::new());
-        self.extensions
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        // Drop extensions after releasing the lock: a `Drop` may look up another extension.
+        let extensions = std::mem::take(
+            &mut *self
+                .extensions
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        drop(extensions);
     }
 
     /// Look up or initialize the singleton [`GrainHost`] attached to `atoms` (supporting
@@ -5572,10 +5576,13 @@ impl GrainHost {
     /// Register a VM-scoped typed capability accessible from any grain in this VM via
     /// [`GrainCtx::extension`] or [`SyncGrainCtx::extension`] without process-global statics.
     pub fn insert_extension<T: Send + Sync + 'static>(&self, value: Arc<T>) {
-        self.extensions
+        let replaced = self
+            .extensions
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(std::any::TypeId::of::<T>(), value);
+        // Dropped after the lock is released: a `Drop` may look up another extension.
+        drop(replaced);
     }
 
     /// Retrieve a VM-scoped typed capability previously registered via [`Self::insert_extension`].
