@@ -58,19 +58,28 @@ pub fn sdk_checkout(sdk_crate_dir: &Path) -> Option<PathBuf> {
 /// stock Erlang/OTP.
 #[must_use]
 pub fn missing_rlib_crate_type(manifest_text: &str) -> Option<usize> {
-    let doc: toml::Table = toml::from_str(manifest_text).ok()?;
-    let types = doc.get("lib")?.get("crate-type")?.as_array()?;
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        lib: Option<Lib>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Lib {
+        #[serde(rename = "crate-type")]
+        crate_type: Option<toml::Spanned<Vec<String>>>,
+    }
+    let types = toml::from_str::<Manifest>(manifest_text)
+        .ok()?
+        .lib?
+        .crate_type?;
     if types
+        .get_ref()
         .iter()
-        .any(|kind| matches!(kind.as_str(), Some("rlib" | "lib")))
+        .any(|kind| matches!(kind.as_str(), "rlib" | "lib"))
     {
         return None;
     }
-    let line = manifest_text
-        .lines()
-        .position(|line| line.trim_start().starts_with("crate-type"))
-        .map_or(1, |index| index + 1);
-    Some(line)
+    let start = types.span().start;
+    Some(manifest_text[..start].matches('\n').count() + 1)
 }
 
 /// Deduplicated compiler diagnostic extracted from `cargo --message-format=json`.
@@ -849,6 +858,13 @@ mod tests {
             diagnostics[0].message
         );
 
+        assert_eq!(
+            missing_rlib_crate_type(
+                "[package]\nname = \"q\"\n[lib]\n\"crate-type\" = [\"cdylib\"]\n"
+            ),
+            Some(4),
+            "a quoted key is the same key"
+        );
         for linkable in ["[\"cdylib\", \"rlib\"]", "[\"lib\"]"] {
             assert_eq!(
                 missing_rlib_crate_type(&format!("[lib]\ncrate-type = {linkable}\n")),
