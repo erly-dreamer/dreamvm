@@ -37,11 +37,6 @@ crashdump = { format = "cbor", path = "ops_demo.dump.cbor" }
 # code generator. `./build/ops_demo doctor --compat` then reports `jit: false`.
 codegen = "aot-only"
 
-[profiles.prod.rust]
-# Build the vault crate without its `dev-runtime` default, so it does not
-# switch the full SDK (and its runtime code generator) back on.
-default_features = false
-
 [profiles.prod.logging]
 level = "warning"
 

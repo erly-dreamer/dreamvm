@@ -81,20 +81,21 @@ Read the files in this order:
 | `.cargo/config.toml` | **Build Manifest** | Points Cargo at this repository's `dreamvm` crate for `dreamvm test` and `cargo test` |
 
 The project uses the `elixir` runtime. DREAM links the Rust crate into every
-VM the project starts: `dreamvm run` and `dreamvm test` load it into the full
-development runtime (its `dev-runtime` default feature), and `dreamvm build`
-links it without that feature (`[profiles.prod.rust] default_features =
-false`), so the `aot-only` executable gets no code generator back through
-the crate's `dreamvm` dependency.
+VM the project starts: `dreamvm run`, `dreamvm test`, and the built
+executable. The crate asks `dreamvm` only for `beam-core` and `grains`, so it
+does not bring the code generator back into the `aot-only` executable.
 
 ## Run and Test
 
 ```bash
 cd examples/13-single-binary-and-ops
-dreamvm config check
+dreamvm check
 dreamvm run
 dreamvm test
 ```
+
+`dreamvm check` validates `dreamvm.toml`, type-checks the Rust crate, and
+checks the specs of the compiled Elixir modules.
 
 Expected output from `dreamvm run` (the memory figures vary):
 
