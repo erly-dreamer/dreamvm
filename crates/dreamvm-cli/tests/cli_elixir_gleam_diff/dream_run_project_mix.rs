@@ -55,6 +55,10 @@ fn run_forwards_arguments_to_a_mix_entry_in_the_selected_environment() {
         stdout.contains(r#"probe: {:prod, ["--port", "4000"]}"#),
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
+    assert!(
+        !stderr.contains("found quoted atom"),
+        "the generated entry call quotes atoms Elixir accepts bare:\n{stderr}"
+    );
 }
 
 #[test]

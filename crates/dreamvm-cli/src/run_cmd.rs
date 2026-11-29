@@ -342,7 +342,19 @@ fn default_mix_task(dir: &Path) -> Vec<&'static str> {
     }
 }
 
+/// An Elixir atom literal, quoted only when Elixir requires it (Elixir warns
+/// about quotes around letters, digits, and underscores with an optional
+/// trailing `!` or `?`).
 fn elixir_atom(name: &str) -> String {
+    let body = name.strip_suffix(['!', '?']).unwrap_or(name);
+    let plain = body
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain {
+        return format!(":{name}");
+    }
     let escaped: String = name
         .chars()
         .flat_map(|c| match c {
@@ -358,8 +370,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn elixir_atoms_are_quoted() {
+    fn elixir_atoms_are_quoted_only_when_required() {
+        assert_eq!(elixir_atom("run"), ":run");
+        assert_eq!(elixir_atom("verify!"), ":verify!");
+        assert_eq!(elixir_atom("ready?"), ":ready?");
+        assert_eq!(elixir_atom("_private"), ":_private");
         assert_eq!(elixir_atom("Elixir.App"), ":\"Elixir.App\"");
+        assert_eq!(elixir_atom("a-b"), ":\"a-b\"");
+        assert_eq!(elixir_atom("a?b"), ":\"a?b\"");
+        assert_eq!(elixir_atom("1st"), ":\"1st\"");
         assert_eq!(elixir_atom("a\"b"), ":\"a\\\"b\"");
     }
 
