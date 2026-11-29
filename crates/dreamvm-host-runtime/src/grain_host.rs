@@ -2869,6 +2869,13 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
         states.push((state, branch.meta.clone()));
     }
     // Merge into the live main copy, activating it from storage when it is not resident.
+    let local_main = host
+        .sync_residents
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .is_some_and(|(_, d)| !d.is_minority_branch());
+    host.refuse_reconcile_without_local_main_copy(local_main)?;
     let driver = host.resolve_or_activate_sync(key)?;
     let (done, slot) = ReplyResponder::new_sync();
     driver.handle_envelope(GrainEnvelope::MergeBranches {
@@ -3406,6 +3413,13 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
         states.push((state, branch.meta.clone()));
     }
     // Merge into the live main copy, activating it from storage when it is not resident.
+    let local_main = host
+        .async_residents
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .is_some_and(|h| !h.minority_branch && !h.tx.is_closed());
+    host.refuse_reconcile_without_local_main_copy(local_main)?;
     let handle = host.resolve_or_activate_async(&key)?;
     let (done, merged) = ReplyResponder::new_async();
     handle
@@ -6741,6 +6755,26 @@ impl GrainHost {
             return None;
         }
         Some(handle.clone())
+    }
+
+    /// In a cluster, reconciliation merges only into a main copy already active on this node:
+    /// activating one here could fence the copy active on another node and drop its unsaved
+    /// state. A standalone host activates the main copy itself.
+    fn refuse_reconcile_without_local_main_copy(&self, local_main: bool) -> Result<(), GrainError> {
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        if !local_main
+            && self
+                .cluster_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        {
+            return Err(GrainError::ReconcileRefused(
+                ReconcileRefusal::MainCopyNotLocal,
+            ));
+        }
+        let _ = local_main;
+        Ok(())
     }
 
     /// Removes the resident activation of `key` at exactly `epoch`. Every caller passes its

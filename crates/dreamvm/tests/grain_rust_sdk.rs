@@ -2554,6 +2554,18 @@ mod cluster_sdk_tests {
         cluster.heal();
         wait_for_lease(on_cut, true).await;
         let key = from_owner.key().clone();
+        // Only the node hosting the main copy may reconcile; elsewhere it would fence that copy.
+        let on_third = cluster.member(&third).unwrap();
+        for elsewhere in [on_third, on_cut] {
+            assert_eq!(
+                elsewhere.node().grain_host().reconcile_branches(&key).await,
+                Err(GrainError::ReconcileRefused(
+                    dreamvm::grain::ReconcileRefusal::MainCopyNotLocal
+                )),
+                "{}",
+                elsewhere.name()
+            );
+        }
         assert_eq!(
             on_owner.node().grain_host().reconcile_branches(&key).await,
             Ok(1)
