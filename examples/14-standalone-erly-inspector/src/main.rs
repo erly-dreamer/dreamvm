@@ -129,10 +129,10 @@ mod tests {
             step_2_round_trip_report(&audit)?,
             INVENTORY_BEAM.len() as i64
         );
-        assert_eq!(
-            decode_with_prefix(&encode_report(&audit))?,
-            report_term(&audit)
-        );
+        // `term_to_binary/1` of the same report, written by Erlang/OTP.
+        let from_otp: &[u8] = include_bytes!("../fixtures/inventory_audit.etf");
+        assert_eq!(encode_report(&audit), from_otp);
+        assert_eq!(decode_with_prefix(from_otp)?, report_term(&audit));
         Ok(())
     }
 

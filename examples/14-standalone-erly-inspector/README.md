@@ -57,6 +57,7 @@ virtual machine and no Erlang installation needed at run time.
 | `src/main.rs` | **Entrypoint & Tests** | Runs Steps 1 to 3 and checks the results against what `beam_lib` reports |
 | `fixtures/inventory.erl` | **Fixture Source** | The small Erlang module that `fixtures/inventory.beam` was compiled from |
 | `fixtures/inventory.beam` | **Fixture** | Compiled with `erlc +deterministic fixtures/inventory.erl` |
+| `fixtures/inventory_audit.etf` | **Fixture** | The Step 2 report as written by Erlang's `term_to_binary/1`; the tests compare the Rust encoding with it byte for byte |
 | `dreamvm.toml` | **Config** | Marks this directory as a pure-Rust DREAM project |
 | `Cargo.toml` | **Build Manifest** | Depends only on `erly-beam`, `erly-etf`, and `erly-symbols` |
 
