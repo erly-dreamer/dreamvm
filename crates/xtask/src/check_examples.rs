@@ -5,7 +5,8 @@
 //!
 //! - directories are named `NN-name` and numbered `01`, `02`, ... without gaps;
 //! - each one has a tracked `dreamvm.toml` that parses as TOML;
-//! - `examples/README.md` links each one;
+//! - `examples/README.md` links each one, and the root `README.md` links
+//!   `examples/README.md`;
 //! - each `README.md` has exactly the five `## ` sections in [`SECTIONS`] order
 //!   (headings inside fenced code blocks do not count);
 //! - every path in the first column of the `## File Map` table is a tracked
@@ -50,6 +51,9 @@ pub(crate) fn cmd_check_examples() -> Result<(), String> {
         }
     }
 
+    if !read("README.md").is_some_and(|readme| readme.contains("](examples/README.md)")) {
+        errors.push("README.md: add a link to `examples/README.md`".to_owned());
+    }
     let index = read("examples/README.md").unwrap_or_default();
     for (position, (dir, files)) in examples.iter().enumerate() {
         let expected = position + 1;
