@@ -2221,23 +2221,70 @@ pub struct EffectiveDreamConfig {
     pub test_sim: Vec<TestSimScenarioSpec>,
 }
 
+/// Where Mix compiles a project: its environment (`MIX_ENV`) and build
+/// directory (`MIX_BUILD_PATH`, else `_build/<env>` in the Mix project).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixBuild {
+    /// The Mix environment, such as `dev`, `test`, or `prod`.
+    pub env: String,
+    /// `MIX_BUILD_PATH`, relative to the Mix project when not absolute.
+    pub build_path: Option<PathBuf>,
+}
+
+impl MixBuild {
+    /// Mix environment `env`, with the process's `MIX_BUILD_PATH`.
+    #[must_use]
+    pub fn new(env: impl Into<String>) -> Self {
+        Self {
+            env: env.into(),
+            build_path: std::env::var_os("MIX_BUILD_PATH")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from),
+        }
+    }
+
+    /// The process's `MIX_ENV`, else the environment that `profile` selects:
+    /// `prod` and `test` map to themselves and every other profile to `dev`.
+    #[must_use]
+    pub fn for_profile(profile: &str) -> Self {
+        let env = std::env::var("MIX_ENV")
+            .ok()
+            .filter(|env| !env.is_empty())
+            .unwrap_or_else(|| match profile {
+                "prod" | "test" => profile.to_owned(),
+                _ => "dev".to_owned(),
+            });
+        Self::new(env)
+    }
+
+    /// `<build>/lib` for the Mix project in `project`.
+    #[must_use]
+    pub fn lib_dir(&self, project: &Path) -> PathBuf {
+        match &self.build_path {
+            Some(build) => project.join(build).join("lib"),
+            None => project.join("_build").join(&self.env).join("lib"),
+        }
+    }
+}
+
 impl EffectiveDreamConfig {
     /// Library directories (each holding `<app>/ebin`) that the BEAM
-    /// subprojects compile into under the Mix environment `mix_env` (`dev`,
-    /// `test`, or `prod`), plus the parent of each `[[project.applications]]`
-    /// path. Relative paths resolve against `project_dir`.
+    /// subprojects compile into under `mix` (rebar3 uses the matching
+    /// profile), plus the parent of each `[[project.applications]]` path.
+    /// Relative paths resolve against `project_dir`.
     #[must_use]
-    pub fn beam_lib_dirs(&self, project_dir: &Path, mix_env: &str) -> Vec<PathBuf> {
+    pub fn beam_lib_dirs(&self, project_dir: &Path, mix: &MixBuild) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = self
             .beam_projects
             .iter()
             .map(|spec| {
                 let dir = spec.project_dir(project_dir);
                 match spec.kind {
-                    BeamProjectKind::Mix => dir.join("_build").join(mix_env).join("lib"),
-                    BeamProjectKind::Rebar3 => {
-                        dir.join("_build").join(rebar3_profile(mix_env)).join("lib")
-                    }
+                    BeamProjectKind::Mix => mix.lib_dir(&dir),
+                    BeamProjectKind::Rebar3 => dir
+                        .join("_build")
+                        .join(rebar3_profile(&mix.env))
+                        .join("lib"),
                     BeamProjectKind::Gleam => dir.join("build/dev/erlang"),
                 }
             })
@@ -4293,6 +4340,26 @@ pub fn init_dreamvm_toml_in_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mix_lib_dirs_follow_the_environment_or_mix_build_path() {
+        let project = Path::new("/app/beam");
+        let env = MixBuild {
+            env: "test".to_owned(),
+            build_path: None,
+        };
+        assert_eq!(env.lib_dir(project), project.join("_build/test/lib"));
+        let relative = MixBuild {
+            env: "test".to_owned(),
+            build_path: Some(PathBuf::from("out/mix")),
+        };
+        assert_eq!(relative.lib_dir(project), project.join("out/mix/lib"));
+        let absolute = MixBuild {
+            env: "test".to_owned(),
+            build_path: Some(PathBuf::from("/builds/beam")),
+        };
+        assert_eq!(absolute.lib_dir(project), Path::new("/builds/beam/lib"));
+    }
 
     #[test]
     fn byte_size_and_duration_spec_parse_human_units_and_integers() {

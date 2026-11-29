@@ -62,6 +62,22 @@ fn run_forwards_arguments_to_a_mix_entry_in_the_selected_environment() {
 }
 
 #[test]
+fn run_compiles_and_runs_mix_in_the_environment_of_the_selected_profile() {
+    let project = mix_project();
+    let output = dreamvm_run(&project, &["--profile", "test"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("probe: {:test, []}"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        project.join("_build/test/lib/run_probe/ebin").is_dir(),
+        "the test profile must compile into _build/test\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
 fn run_rejects_invalid_project_run_options() {
     let project = mix_project();
     for (flag, value) in [("--slice-reductions", "bogus"), ("--log-level", "loud")] {

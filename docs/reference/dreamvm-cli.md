@@ -190,7 +190,7 @@ $ dreamvm run example.beam example:handle/1 '{ok,[1,2,3]}'
 | Option | Purpose |
 | --- | --- |
 | `--manifest FILE` | Explicit `dreamvm.toml` manifest or runtime config file (alias `--manifest-path`). |
-| `--profile NAME` | Active profile (`dev` by default; overrides `DREAMVM_PROFILE`). |
+| `--profile NAME` | Active profile (`dev` by default; overrides `DREAMVM_PROFILE`). A Mix project compiles and runs under `MIX_ENV` when it is set, else the profile's environment: `prod` and `test` map to themselves and other profiles to `dev`. `MIX_BUILD_PATH` is honored, and `VmConfig::from_project()` reads the same build directory. |
 | `--release` | Run in release mode (selects `prod` profile unless `--profile` is set). |
 | `--log-level LEVEL` | Override the primary log level (`emergency`..`debug`, `all`, or `none`). |
 | `--slice-reductions N\|cooperative` | Scheduler preemption slice reduction budget. |

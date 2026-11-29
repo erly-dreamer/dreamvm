@@ -10618,7 +10618,8 @@ impl VmConfig {
     /// subproject, such as a Mix project's `_build/<MIX_ENV>/lib`, so a Rust
     /// binary started with plain `cargo run` or `cargo test` finds it too.
     /// `MIX_ENV` selects the environment; without it the `prod` and `test`
-    /// profiles use `prod` and `test`, and every other profile uses `dev`.
+    /// profiles use `prod` and `test`, and every other profile uses `dev`, as
+    /// `dreamvm run` does. `MIX_BUILD_PATH` replaces `_build/<MIX_ENV>`.
     ///
     /// # Errors
     ///
@@ -10779,17 +10780,10 @@ impl VmConfig {
             // plain `cargo run` or `cargo test` derive them the way it does.
             let lib_dirs = match std::env::var_os("DREAMVM_BEAM_LIB_DIRS") {
                 Some(lib_dirs) => std::env::split_paths(&lib_dirs).collect(),
-                None => {
-                    let mix_env = std::env::var("MIX_ENV")
-                        .ok()
-                        .filter(|env| !env.is_empty())
-                        .unwrap_or_else(|| match resolved.active_profile.as_str() {
-                            "prod" => "prod".to_owned(),
-                            "test" => "test".to_owned(),
-                            _ => "dev".to_owned(),
-                        });
-                    eff.beam_lib_dirs(&manifest_dir, &mix_env)
-                }
+                None => eff.beam_lib_dirs(
+                    &manifest_dir,
+                    &crate::config::unified::MixBuild::for_profile(&resolved.active_profile),
+                ),
             };
             for dir in lib_dirs {
                 if !dir.as_os_str().is_empty() {

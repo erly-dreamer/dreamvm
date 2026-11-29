@@ -15,9 +15,9 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use dreamvm_host_runtime::config::unified::{
-    BeamProjectKind, EffectiveDreamConfig, ManifestSearch, ProjectRuntime, ResolvedDreamConfig,
-    SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides, load_and_resolve_unified,
-    rebar3_profile,
+    BeamProjectKind, EffectiveDreamConfig, ManifestSearch, MixBuild, ProjectRuntime,
+    ResolvedDreamConfig, SubcommandKind, UnifiedCliOverrides, UnifiedEnvOverrides,
+    load_and_resolve_unified, rebar3_profile,
 };
 use dreamvm_host_runtime::dev_reload::{
     DevReloadRegistry, DiscoveredLeafCrate, build_dev_leaf_cdylib, discover_leaf_rust_crates,
@@ -233,7 +233,8 @@ impl Project {
     /// Library directories (each holding `<app>/ebin`) the BEAM subprojects
     /// compile into under `mix_env` (`dev`, `test`, or `prod`).
     pub(crate) fn beam_lib_dirs(&self, mix_env: &str) -> Vec<PathBuf> {
-        self.config().beam_lib_dirs(&self.dir, mix_env)
+        self.config()
+            .beam_lib_dirs(&self.dir, &MixBuild::new(mix_env))
     }
 
     /// Every `ebin` directory below the compiled library directories and code paths.

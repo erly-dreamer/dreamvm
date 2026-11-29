@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use dreamvm_host_runtime::config::unified::{
-    BeamProjectKind, SubcommandKind, discover_project_root,
+    BeamProjectKind, MixBuild, SubcommandKind, discover_project_root,
 };
 use dreamvm_runner::{ProjectEntry, RunArgs, RunInvocation, RuntimeBundleProvider};
 
@@ -63,11 +63,8 @@ fn run_project(args: &RunArgs) -> Result<ExitCode, String> {
         );
         return Ok(ExitCode::from(EXIT_USAGE));
     };
-    let mix_env = if project.profile() == "prod" {
-        "prod"
-    } else {
-        "dev"
-    };
+    let mix_env = MixBuild::for_profile(project.profile()).env;
+    let mix_env = mix_env.as_str();
     // The launched program reads the same settings the flags select.
     let mut overrides = vec![("MIX_ENV".to_owned(), OsString::from(mix_env))];
     if let Some(level) = &args.log_level {
@@ -299,12 +296,8 @@ fn erl_command(
     call: Option<(&str, &str, u32)>,
     app_args: &[String],
 ) -> Result<Command, String> {
-    let mix_env = if project.profile() == "prod" {
-        "prod"
-    } else {
-        "dev"
-    };
-    let mut code_dirs = project.ebin_dirs(mix_env);
+    let mix_env = MixBuild::for_profile(project.profile()).env;
+    let mut code_dirs = project.ebin_dirs(&mix_env);
     code_dirs.extend(native.companion_ebin.iter().cloned());
     let flags =
         dreamvm_runner::entry_erl_flags(call, &project.config().start_apps, &code_dirs, app_args);
