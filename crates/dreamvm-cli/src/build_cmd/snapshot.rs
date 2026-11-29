@@ -97,15 +97,11 @@ pub(super) fn emit_boot_snapshot_module(
         return Ok(None);
     };
 
-    let extra_support = [
-        ("dreamvm.beam", dreamvm_host_runtime::DREAMVM_MODULE_BEAM),
-        (
-            "dreamvm_native.beam",
-            dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
-        ),
-    ];
-    let image = capture_bundle_snapshot_with_support(&runtime_bundle, &extra_support)
-        .map_err(|e| e.to_string())?;
+    let image = capture_bundle_snapshot_with_support(
+        &runtime_bundle,
+        dreamvm_host_runtime::RUNNER_SUPPORT_MODULES,
+    )
+    .map_err(|e| e.to_string())?;
     let frozen_atoms = image.frozen_atom_base().map_err(|e| e.to_string())?;
     let rust_source = image.emit_rust_rodata_module("dreamvm_runner::__snapshot_rt");
 

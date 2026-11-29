@@ -3,8 +3,8 @@
 //! BEAM support modules that every embedded VM running BEAM code loads.
 //!
 //! Each entry is a committed `.beam` built from `sources/` by
-//! `cargo xtask gen-fixtures`. The CLI boots OTP's real `init` and loads only
-//! the modules it needs itself.
+//! `cargo xtask gen-fixtures`. The CLI boots OTP's real `init` and loads
+//! [`RUNNER_SUPPORT_MODULES`] on top of it.
 
 /// The steps a fiber home runs as BEAM in its own process
 /// (`sources/__dreamvm_host.erl`).
@@ -25,6 +25,19 @@ pub const DREAMVM_SIM_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_s
 
 /// `dreamvm_grain:*` (`sources/dreamvm_grain.erl`).
 pub const DREAMVM_GRAIN_MODULE_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_grain.beam");
+
+/// The DREAM modules every VM the `dreamvm` command runs loads after OTP's boot
+/// modules, as `(module, beam)` pairs: `__dreamvm_host` (which ends a Rust
+/// service that stops as a `gen_server` does), `dreamvm`, `dreamvm_native`,
+/// `dreamvm_debug`, and `dreamvm_sim`.
+#[cfg(feature = "beam-core")]
+pub const RUNNER_SUPPORT_MODULES: &[(&str, &[u8])] = &[
+    ("__dreamvm_host", DREAMVM_HOST_BEAM),
+    ("dreamvm", DREAMVM_MODULE_BEAM),
+    ("dreamvm_native", DREAMVM_NATIVE_MODULE_BEAM),
+    ("dreamvm_debug", DREAMVM_DEBUG_MODULE_BEAM),
+    ("dreamvm_sim", DREAMVM_SIM_MODULE_BEAM),
+];
 
 /// `DreamVM.Grain` (`sources/dreamvm_grain_elixir.ex`).
 pub const ELIXIR_DREAMVM_GRAIN_BEAM: &[u8] =

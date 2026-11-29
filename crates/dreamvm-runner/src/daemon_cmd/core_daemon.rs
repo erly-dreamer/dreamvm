@@ -2234,22 +2234,8 @@ fn capture_standard_boot_snapshot(
     if vm.preload_boot_support_modules().is_err() {
         return None;
     }
-    for (bytes, label) in [
-        (dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam"),
-        (
-            dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
-            "dreamvm_native.beam",
-        ),
-        (
-            dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
-            "dreamvm_debug.beam",
-        ),
-        (
-            dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
-            "dreamvm_sim.beam",
-        ),
-    ] {
-        if vm.load_bytes(bytes, label).is_err() {
+    for &(mod_name, bytes) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES {
+        if vm.load_bytes(bytes, mod_name).is_err() {
             return None;
         }
     }

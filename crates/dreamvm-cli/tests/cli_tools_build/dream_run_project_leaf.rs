@@ -2,8 +2,10 @@
 //! selects only `beam-core`: the CLI builds the leaf against the host's own
 //! runtime features, every child `dreamvm` loads it, the host's runtime BIFs
 //! keep serving kernel boot, the leaf's `register_service!` type starts
-//! through `dreamvm_native:spawn_link/3`, and a panicking constructor reports
-//! `{error, {rust_panic, Message}}` instead of unwinding into the host.
+//! through `dreamvm_native:spawn_link/3` under an OTP supervisor, and a
+//! panicking constructor reports `{error, {rust_panic, Message}}` instead of
+//! unwinding into the host. The service traps exits, so the supervisor's
+//! shutdown ends it the way it ends a `gen_server`, with reason `shutdown`.
 
 use std::path::Path;
 use std::process::Command;
@@ -34,6 +36,10 @@ impl TypedGenServer for Counter {
     type Calls = CounterCall;
     type Cast = NoMessage;
     type Info = NoMessage;
+
+    fn trap_exit() -> bool {
+        true
+    }
 }
 
 impl HandleCall<CounterCall> for Counter {
@@ -58,14 +64,27 @@ dreamvm::register_service!("leaf_exploding", exploding);
 "#;
 
 const PROBE_ERL: &str = "-module(leaf_probe).\n\
--export([main/0]).\n\
+-behaviour(supervisor).\n\
+-export([main/0, init/1]).\n\
 main() ->\n\
     T = ets:new(probe, [set]),\n\
     true = ets:insert(T, {k, 1}),\n\
-    {ok, C} = dreamvm_native:spawn_link(leaf_counter, [], leaf_counter),\n\
+    {ok, Sup} = supervisor:start_link(?MODULE, []),\n\
+    C = whereis(leaf_counter),\n\
     io:format(\"probe ~p~n\", [gen_server:call(C, {increment, 42})]),\n\
+    Ref = monitor(process, C),\n\
+    unlink(Sup),\n\
+    exit(Sup, shutdown),\n\
+    receive {'DOWN', Ref, process, C, Reason} -> io:format(\"stopped ~p~n\", [Reason])\n\
+    after 10000 -> io:format(\"stop timed out~n\")\n\
+    end,\n\
     {error, {rust_panic, Why}} = dreamvm_native:spawn_link(leaf_exploding, [], leaf_exploding),\n\
-    io:format(\"panic ~s~n\", [Why]).\n";
+    io:format(\"panic ~s~n\", [Why]).\n\
+init([]) ->\n\
+    Child = #{id => leaf_counter,\n\
+              start => {dreamvm_native, spawn_link, [leaf_counter, [], leaf_counter]},\n\
+              shutdown => 5000},\n\
+    {ok, {#{strategy => one_for_one}, [Child]}}.\n";
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
@@ -118,6 +137,11 @@ fn run_preloads_a_beam_core_leaf_and_starts_its_services() {
     assert!(
         stdout.contains("probe {count,42}"),
         "the preloaded service did not answer\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("stopped shutdown") && !stderr.contains("undef"),
+        "the supervisor's shutdown did not end the trap_exit service with `shutdown`\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
         stdout.contains("panic leaf constructor refused"),

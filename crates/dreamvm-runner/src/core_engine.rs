@@ -51,12 +51,7 @@ pub(crate) fn runner_support_modules_fingerprint() -> [u8; 32] {
 
     let mut hasher = Sha256::new();
     hasher.update(dreamvm_host_runtime::core_vm::boot_support_modules_fingerprint());
-    for blob in [
-        dreamvm_host_runtime::DREAMVM_MODULE_BEAM,
-        dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
-        dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
-        dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
-    ] {
+    for &(_, blob) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES {
         hasher.update((blob.len() as u64).to_le_bytes());
         hasher.update(blob);
     }
@@ -694,39 +689,15 @@ fn finish_core_vm_setup(
 ) -> Result<VmIsolate, String> {
     vm.claim_os_signals(daemon_cmd::route_os_signal)
         .map_err(|e| format!("failed to claim OS signals: {e}"))?;
-    if vm
-        .atoms()
-        .lookup("dreamvm")
-        .and_then(|a| vm.code_server().active_id_of(a))
-        .is_none()
-    {
-        vm.load_bytes(dreamvm_host_runtime::DREAMVM_MODULE_BEAM, "dreamvm.beam")
-            .map_err(|e| format!("failed to load the dreamvm support module: {e}"))?;
-    }
-    for (mod_name, bytes, file_label) in [
-        (
-            "dreamvm_native",
-            dreamvm_host_runtime::DREAMVM_NATIVE_MODULE_BEAM,
-            "dreamvm_native.beam",
-        ),
-        (
-            "dreamvm_debug",
-            dreamvm_host_runtime::DREAMVM_DEBUG_MODULE_BEAM,
-            "dreamvm_debug.beam",
-        ),
-        (
-            "dreamvm_sim",
-            dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM,
-            "dreamvm_sim.beam",
-        ),
-    ] {
+    // A restored boot snapshot may already hold some of these modules.
+    for &(mod_name, bytes) in dreamvm_host_runtime::RUNNER_SUPPORT_MODULES {
         if vm
             .atoms()
             .lookup(mod_name)
             .and_then(|a| vm.code_server().active_id_of(a))
             .is_none()
         {
-            vm.load_bytes(bytes, file_label)
+            vm.load_bytes(bytes, mod_name)
                 .map_err(|e| format!("failed to load the {mod_name} support module: {e}"))?;
         }
     }
