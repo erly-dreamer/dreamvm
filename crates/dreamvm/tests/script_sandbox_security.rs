@@ -925,4 +925,14 @@ fn results_handed_to_the_host_release_their_quota() {
         after <= settled + 16 * 1024,
         "process bytes grew from {settled} to {after} over 200 calls"
     );
+
+    // An off-heap binary handed to the host is the host's copy: the sandbox's
+    // buffer is released with the call.
+    let before = sandbox.memory_snapshot().binary_bytes;
+    let bytes: Bytes = sandbox
+        .eval_call("sec_probe", "binary_bomb", (4096_i64,), 100_000)
+        .expect("a 4 KiB binary");
+    assert_eq!(bytes.len(), 4096);
+    drop(bytes);
+    assert_eq!(sandbox.memory_snapshot().binary_bytes, before);
 }

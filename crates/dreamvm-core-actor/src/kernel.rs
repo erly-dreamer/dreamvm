@@ -319,6 +319,25 @@ impl DetachedTerm {
         }
     }
 
+    /// A copy that shares no off-heap binary with `self`: each owned binary is
+    /// copied into a fresh buffer allocated by the caller. A term leaving a
+    /// quota-bounded isolate goes out this way, so the isolate's buffers are
+    /// released with the isolate's copy, where its quota sees the release.
+    /// Snapshot-borrowed binaries own no buffer and stay shared.
+    #[must_use]
+    pub fn with_own_binaries(&self) -> Self {
+        let Self::Slab(slab) = self else {
+            return self.clone();
+        };
+        let mut copy = slab.clone();
+        for bin in copy.shared_bins.iter_mut() {
+            if !bin.is_snapshot_borrowed() {
+                *bin = Arc::new(bin.prefix(bin.len()).expect("a whole-length prefix"));
+            }
+        }
+        Self::Slab(copy)
+    }
+
     /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`, literals
     /// included, as OTP's `copy_struct` does for signals such as exit reasons: every
     /// edge to a shared subterm gets its own copy, since OTP builds without

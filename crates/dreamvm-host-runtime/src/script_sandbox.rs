@@ -865,9 +865,12 @@ impl ScriptSandbox {
         let detached = self.eval_call_detached(module, function, &args, max_fuel_reds)?;
         let cs = self.vm.code_server();
         let atoms = self.vm.atoms();
-        let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
-        let word = detached.materialize_into(&mut owner);
+        // The result leaves the sandbox as a host-owned copy; the sandbox's own
+        // copy, binaries included, is released under its quota.
+        let exported = detached.with_own_binaries();
         self.vm.release_in_scope(detached);
+        let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
+        let word = exported.materialize_into(&mut owner);
         let scratch = TurnByteScratch::new();
         owner
             .with_turn_read(word, |read, bw| {
@@ -1093,9 +1096,10 @@ impl ScriptSandbox {
                     .resolve(cls_atom)
                     .unwrap_or_else(|| "error".to_owned());
 
-                let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
-                let word = rsn_det.materialize_into(&mut owner);
+                let exported = rsn_det.with_own_binaries();
                 self.vm.release_in_scope((rec, rsn_det));
+                let mut owner = RegionOwner::with_literals(64, 16, cs.global_literals());
+                let word = exported.materialize_into(&mut owner);
                 let system_limit_atom = atoms.lookup("system_limit");
 
                 if cls_atom == ATOM_ERROR && word.as_atom() == Some(ATOM_UNDEF) {
