@@ -49,7 +49,9 @@ use std::path::{Path, PathBuf};
 #[path = "build_support.rs"]
 mod build_support;
 
-use build_support::{ElixirZipPolicy, OtpZipPolicy, elixir_version_matches_pin};
+use build_support::{
+    ElixirZipPolicy, OtpZipPolicy, choose_elixir_root, elixir_version_matches_pin,
+};
 
 const FALLBACK_OTP_PIN: &str = "29.1.2";
 const FALLBACK_ELIXIR_PIN: &str = "1.20.5-otp-29";
@@ -909,11 +911,11 @@ fn discover_otp_root() -> Option<PathBuf> {
 }
 
 /// Resolve the Elixir install root (the directory containing `lib/elixir/ebin`)
-/// at build time, mirroring the runtime `discover_elixir_root`: explicit env
-/// first, else `elixir`/`iex`/`mix` on PATH resolved to its real path and walked
-/// up two levels (`<root>/bin/elixir` -> `<root>`), falling back to the `mise`
-/// installation matching `dreamvm/mise.toml` (handling `mise` shims or external
-/// consumer workspaces that do not duplicate `elixir` in their own `mise.toml`).
+/// at build time: explicit env first, else the `mise` installation named by the
+/// exact `dreamvm/mise.toml` pin (handling `mise` shims or external consumer
+/// workspaces that do not duplicate `elixir` in their own `mise.toml`), else
+/// `elixir`/`iex`/`mix` on PATH resolved to its real path and walked up two
+/// levels (`<root>/bin/elixir` -> `<root>`), preferring a pinned `VERSION`.
 fn discover_elixir_root() -> Option<PathBuf> {
     for key in ["DREAMVM_EMBED_ELIXIR_ROOT", "DREAMVM_ELIXIR_ROOT"] {
         if let Some(v) = std::env::var_os(key)
@@ -925,8 +927,7 @@ fn discover_elixir_root() -> Option<PathBuf> {
             }
         }
     }
-    let pinned = pinned_tool_version("elixir");
-    let mut path_fallback: Option<PathBuf> = None;
+    let mut path_roots: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
         let exe_suffixes: &[&str] = if cfg!(windows) {
             &["", ".exe", ".bat", ".cmd"]
@@ -949,22 +950,18 @@ fn discover_elixir_root() -> Option<PathBuf> {
                     if let Some(root) = real.parent().and_then(Path::parent)
                         && is_usable_elixir_root(root)
                     {
-                        if pinned.as_deref().is_none_or(|pin| {
-                            elixir_version_matches_pin(&elixir_version(root), pin)
-                        }) {
-                            return Some(root.to_path_buf());
-                        }
-                        if path_fallback.is_none() {
-                            path_fallback = Some(root.to_path_buf());
-                        }
+                        path_roots.push(root.to_path_buf());
                     }
                 }
             }
         }
     }
-    discover_mise_pinned_install("elixir")
-        .filter(|p| is_usable_elixir_root(p))
-        .or(path_fallback)
+    choose_elixir_root(
+        pinned_tool_version("elixir").as_deref(),
+        discover_mise_pinned_install("elixir").filter(|p| is_usable_elixir_root(p)),
+        path_roots,
+        elixir_version,
+    )
 }
 
 /// Read the OTP version string from the install root. Prefers the precise

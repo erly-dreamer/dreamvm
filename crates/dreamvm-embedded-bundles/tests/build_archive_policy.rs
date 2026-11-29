@@ -9,8 +9,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use build_support::{
-    ElixirZipPolicy, OtpZipPolicy, archive_stamp, elixir_version_matches_pin, inspect_archive,
-    pack_tree,
+    ElixirZipPolicy, OtpZipPolicy, archive_stamp, choose_elixir_root, elixir_version_matches_pin,
+    inspect_archive, pack_tree,
 };
 
 fn write(path: &Path, bytes: &[u8]) {
@@ -541,4 +541,47 @@ fn elixir_version_file_matches_its_mise_pin() {
     ));
     assert!(!elixir_version_matches_pin("1.19.4", "1.20.5-otp-29"));
     assert!(!elixir_version_matches_pin("1.20.0", "1.20.0-rc.6-otp-29"));
+}
+
+#[test]
+fn exact_mise_elixir_pin_outranks_a_same_version_path_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let install = |dir: &str, version: &str| {
+        let root = temp.path().join(dir);
+        write(&root.join("VERSION"), version.as_bytes());
+        root
+    };
+    let mise_otp29 = install("mise/installs/elixir/1.20.5-otp-29", "1.20.5\n");
+    let path_otp28 = install("path/elixir-1.20.5-otp-28", "1.20.5\n");
+    let path_old = install("path/elixir-1.19.4", "1.19.4\n");
+    let version_of = |root: &Path| {
+        std::fs::read_to_string(root.join("VERSION"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let pin = Some("1.20.5-otp-29");
+
+    assert_eq!(
+        choose_elixir_root(
+            pin,
+            Some(mise_otp29.clone()),
+            vec![path_old.clone(), path_otp28.clone()],
+            version_of
+        ),
+        Some(mise_otp29)
+    );
+    assert_eq!(
+        choose_elixir_root(
+            pin,
+            None,
+            vec![path_old.clone(), path_otp28.clone()],
+            version_of
+        ),
+        Some(path_otp28)
+    );
+    assert_eq!(
+        choose_elixir_root(pin, None, vec![path_old.clone()], version_of),
+        Some(path_old)
+    );
 }

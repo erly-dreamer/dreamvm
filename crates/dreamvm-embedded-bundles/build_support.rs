@@ -896,6 +896,26 @@ pub(crate) fn build_frozen_atoms_from_archives(archives: &[&[u8]]) -> Result<Vec
     Ok(frozen.to_bytes())
 }
 
+/// Picks the Elixir root to embed: the mise install named by the exact pin
+/// (`<version>-otp-<major>`), else the first PATH root whose `VERSION` matches
+/// the pin's version, else the first PATH root. Two builds of one Elixir
+/// version for different OTP majors share a `VERSION`, so only the mise
+/// directory name identifies the pinned OTP build.
+pub(crate) fn choose_elixir_root(
+    pin: Option<&str>,
+    mise_install: Option<PathBuf>,
+    path_roots: Vec<PathBuf>,
+    version_of: impl Fn(&Path) -> String,
+) -> Option<PathBuf> {
+    if mise_install.is_some() {
+        return mise_install;
+    }
+    let matching = path_roots
+        .iter()
+        .find(|root| pin.is_none_or(|pin| elixir_version_matches_pin(&version_of(root), pin)));
+    matching.or(path_roots.first()).cloned()
+}
+
 /// Whether an Elixir install whose `VERSION` file reads `version` is the one a
 /// mise `elixir` pin names.
 pub(crate) fn elixir_version_matches_pin(version: &str, pin: &str) -> bool {
