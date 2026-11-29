@@ -6261,17 +6261,22 @@ pub struct SupervisorHandle {
     process: ProcessHandle,
     cmd_tx: mpsc::Sender<SupCommand>,
     tracker: SubtreeTracker,
-    /// Cleared by [`SupRunning`] when the supervisor loop ends, before its
+    /// Cleared by [`SupInbox`] when the supervisor loop ends, before its
     /// command channel closes.
     running: Arc<AtomicBool>,
 }
 
-/// Clears a supervisor's running flag when its loop returns or unwinds.
-struct SupRunning(Arc<AtomicBool>);
+/// The supervisor loop's end of its [`SupervisorHandle`]s' command channel.
+struct SupInbox {
+    commands: mpsc::Receiver<SupCommand>,
+    running: Arc<AtomicBool>,
+}
 
-impl Drop for SupRunning {
+impl Drop for SupInbox {
+    /// Runs before `commands` closes, so a handle whose queued operation
+    /// fails with `SupervisorStopped` already reports the supervisor stopped.
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.running.store(false, Ordering::Release);
     }
 }
 
@@ -6935,13 +6940,9 @@ fn run_supervisor<H: SupHost>(
     parent_raw: Option<RawWord>,
     spec: SupervisorSpec,
     tracker: SubtreeTracker,
-    running: Arc<AtomicBool>,
-    cmd_rx: mpsc::Receiver<SupCommand>,
+    inbox: SupInbox,
     startup_tx: ReadySender<Result<(), SpecError>>,
 ) -> Result<(), ProcessExit> {
-    // Dropped before the `cmd_rx` parameter, so callers see the supervisor
-    // stop before their queued operations fail.
-    let _running = SupRunning(running);
     let mut drop_guard = SubtreeDropGuard {
         tracker: tracker.clone(),
         node: node.clone(),
@@ -7006,7 +7007,7 @@ fn run_supervisor<H: SupHost>(
 
     loop {
         // 1. Drain any pending dynamic `SupervisorHandle` commands.
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while let Ok(cmd) = inbox.commands.try_recv() {
             match cmd {
                 SupCommand::StartChild { child, reply } => {
                     // supervisor.erl checks the specification before the id.
@@ -9137,8 +9138,11 @@ impl Node {
         let tracker = SubtreeTracker::new();
         let tracker_for_fiber = tracker.clone();
         let running = Arc::new(AtomicBool::new(true));
-        let running_for_fiber = Arc::clone(&running);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<SupCommand>();
+        let (cmd_tx, commands) = mpsc::channel::<SupCommand>();
+        let inbox = SupInbox {
+            commands,
+            running: Arc::clone(&running),
+        };
         let (startup_tx, startup_rx) =
             ReadySender::<Result<(), SpecError>>::channel(wait.waker(self));
 
@@ -9152,8 +9156,7 @@ impl Node {
                 parent_raw,
                 spec,
                 tracker_for_fiber,
-                running_for_fiber,
-                cmd_rx,
+                inbox,
                 startup_tx,
             )
         })
@@ -9168,8 +9171,7 @@ impl Node {
                 parent_raw,
                 spec,
                 tracker_for_fiber,
-                running_for_fiber,
-                cmd_rx,
+                inbox,
                 startup_tx,
             )
         })
