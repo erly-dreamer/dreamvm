@@ -13,10 +13,13 @@ defmodule GiftCardsTest do
     %{card: card}
   end
 
-  test "a retried top-up with the same request_id is applied once", %{card: card} do
+  test "a card wakes on its first call, and a retried top-up is applied once", %{card: card} do
     alice = card.("alice")
+    assert DreamVM.Grain.info(alice) == :undefined
     assert {:ok, 5_000} = DreamVM.Grain.call(alice, {:top_up, 5_000}, request_id: 1)
     assert {:ok, 5_000} = DreamVM.Grain.call(alice, {:top_up, 5_000}, request_id: 1)
+    assert %{status: :active, pid: pid} = DreamVM.Grain.info(alice)
+    assert is_pid(pid)
     assert {:ok, 6_000} = DreamVM.Grain.call(alice, {:top_up, 1_000}, request_id: 2)
   end
 
@@ -61,9 +64,10 @@ defmodule GiftCardsTest do
     {:ok, _} = DreamVM.Grain.call(alice, {:top_up, 700})
     before = DreamVM.Grain.info()
 
-    assert Walkthrough.await_sleep(alice, fn ->
-             DreamVM.Grain.call(alice, {:redeem, 700, "sale-1"})
-           end)
+    assert :ok =
+             Walkthrough.await_sleep(alice, fn ->
+               DreamVM.Grain.call(alice, {:redeem, 700, "sale-1"})
+             end)
 
     assert DreamVM.Grain.info(alice) == :undefined
     assert {:ok, %{balance: 0, redemptions: 1}} = DreamVM.Grain.call(alice, :inspect)

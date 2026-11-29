@@ -8,21 +8,28 @@ defmodule GiftCards.Walkthrough do
   @alice {CardGrain, "card-alice"}
 
   def run do
+    # Each run stores its cards in a new directory of its own and removes
+    # only that directory when it finishes.
+    storage_dir = Path.join(System.tmp_dir!(), "gift-cards-#{System.pid()}-#{System.os_time()}")
+    File.mkdir!(storage_dir)
     {:ok, _} = PosReceipts.start_link([])
-    step_1_register_top_up_and_retry()
-    step_2_redeem_crash_and_recover()
-    step_3_transfer_between_cards()
-    step_4_sleep_at_zero_and_wake()
-    step_5_grain_counters()
+
+    try do
+      step_1_register_top_up_and_retry(storage_dir)
+      step_2_redeem_crash_and_recover()
+      step_3_transfer_between_cards()
+      step_4_sleep_at_zero_and_wake()
+      step_5_grain_counters()
+    after
+      File.rm_rf!(storage_dir)
+    end
   end
 
   # Step 1: Register the card grain with a storage directory, top up Alice's
   # card, and send the same request again as a retry. The retry carries the
   # same `request_id`, so DREAM returns the first reply instead of adding the
   # money twice.
-  defp step_1_register_top_up_and_retry do
-    storage_dir = Path.join(System.tmp_dir!(), "gift-cards-walkthrough")
-    File.rm_rf!(storage_dir)
+  defp step_1_register_top_up_and_retry(storage_dir) do
     :ok = CardGrain.register_grain(storage_dir: storage_dir)
 
     {:ok, balance} = DreamVM.Grain.call(@alice, {:top_up, 5_000}, request_id: 1001)
@@ -49,7 +56,10 @@ defmodule GiftCards.Walkthrough do
   end
 
   # Step 3: Move 1,200 cents from Alice's card to Bob's. Bob's card wakes up
-  # on its first call, and Alice's card waits for Bob's reply.
+  # on its first call, and Alice's card waits for Bob's reply. The two cards
+  # commit independently: if Bob's card does not answer in time, Alice's card
+  # keeps the debit and reports the transfer as unresolved, so it needs to be
+  # reconciled.
   defp step_3_transfer_between_cards do
     {:ok, %{balance: alice, to_balance: bob}} =
       DreamVM.Grain.call(@alice, {:transfer, "card-bob", 1_200})
@@ -61,11 +71,11 @@ defmodule GiftCards.Walkthrough do
   # which writes a snapshot and stops its process. Asking for the card again
   # wakes it from that snapshot.
   defp step_4_sleep_at_zero_and_wake do
-    asleep =
+    :ok =
       await_sleep(@alice, fn -> DreamVM.Grain.call(@alice, {:redeem, 2_000, "sale-7002"}) end)
 
     %{active_grains: active} = DreamVM.Grain.info(CardGrain)
-    IO.puts("Step 4: card-alice is empty and asleep: #{asleep}; active cards: #{active}")
+    IO.puts("Step 4: card-alice is empty and asleep; active cards: #{active}")
 
     {:ok, card} = DreamVM.Grain.call(@alice, :inspect)
     IO.puts("Step 4: woke card-alice: balance #{card.balance}, redemptions #{card.redemptions}")
@@ -90,25 +100,26 @@ defmodule GiftCards.Walkthrough do
     %{pid: pid} = DreamVM.Grain.info(card)
     ref = Process.monitor(pid)
     Process.exit(pid, :kill)
-
-    receive do
-      {:DOWN, ^ref, :process, ^pid, :killed} -> :ok
-    end
+    await_down(ref, pid, :killed)
   end
 
   @doc """
-  Runs `fun` (a call that makes the card go to sleep) and returns `true` once
-  the card's process has stopped.
+  Runs `fun` (a call that makes the card go to sleep) and returns `:ok` once
+  the card's process has stopped normally.
   """
   def await_sleep(card, fun) do
     %{pid: pid} = DreamVM.Grain.info(card)
     ref = Process.monitor(pid)
     {:ok, _} = fun.()
+    await_down(ref, pid, :normal)
+  end
 
+  defp await_down(ref, pid, expected) do
     receive do
-      {:DOWN, ^ref, :process, ^pid, _reason} -> true
+      {:DOWN, ^ref, :process, ^pid, ^expected} -> :ok
+      {:DOWN, ^ref, :process, ^pid, other} -> raise "card process exited with #{inspect(other)}"
     after
-      5_000 -> false
+      5_000 -> raise "card process #{inspect(pid)} did not stop within 5 seconds"
     end
   end
 end

@@ -59,7 +59,11 @@ committed call to disk, and puts empty cards to sleep.
    journal with the same balance and receipt, and the till still counts one
    request.
 3. **Step 3 - Transfer between cards:** Alice sends 1,200 cents to Bob. Bob's
-   card wakes up for the call, and the two balances are 2,000 and 1,200.
+   card wakes up for the call, and the two balances are 2,000 and 1,200. Each
+   card commits its own change, so a transfer is two separate commits. If
+   Bob's card does not answer in time, Alice's card keeps the debit and
+   replies `{:error, {:transfer_unresolved, ...}}`, because Bob may or may not
+   have been credited; that transfer needs to be reconciled.
 4. **Step 4 - Sleep at zero and wake from disk:** Alice spends her last 2,000
    cents. Her empty card writes a snapshot and stops, so one card is still
    active. Asking for her card again wakes it from the snapshot with a zero
@@ -87,6 +91,10 @@ Elixir, and the grain host. `DreamVM.Grain` ships with that runtime, so
 
 ## Run and Test
 
+You need the `dreamvm` command on your `PATH`; see
+[Installing DREAM](../../docs/guides/install.md). It includes Erlang/OTP and
+Elixir, so no separate Elixir installation is needed.
+
 ```bash
 cd examples/08-elixir-durable-grains
 dreamvm run
@@ -100,7 +108,7 @@ Step 1: topped up card-alice to 5000; the retry also returned 5000
 Step 2: redeemed 1800, balance 3200, receipt rcpt-1-card-alice-1800
 Step 2: after the crash, balance 3200, receipt rcpt-1-card-alice-1800, till requests 1
 Step 3: transferred 1200, card-alice 2000, card-bob 1200
-Step 4: card-alice is empty and asleep: true; active cards: 1
+Step 4: card-alice is empty and asleep; active cards: 1
 Step 4: woke card-alice: balance 0, redemptions 2
 Step 5: activations 4, passivations 1, snapshot restores 1
 ```

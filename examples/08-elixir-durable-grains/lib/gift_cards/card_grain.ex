@@ -63,14 +63,22 @@ defmodule GiftCards.CardGrain do
   # Move money to another card. Save the debit with `put_state/1` before
   # calling the other card, then read the state back with `state/0` after
   # the call, because other calls in the same chain may have changed it.
+  # The two cards commit independently. If the other card does not confirm
+  # (for example the call times out), it may or may not have been credited,
+  # so this card keeps the debit and reports the transfer as unresolved for
+  # someone to reconcile.
   def handle_call({:transfer, to_card, cents}, _from, state)
       when cents > 0 and cents <= state.balance do
     :ok = DreamVM.Grain.put_state(%{state | balance: state.balance - cents})
 
-    {:ok, to_balance} = DreamVM.Grain.call({__MODULE__, to_card}, {:top_up, cents}, 5_000)
+    case DreamVM.Grain.call({__MODULE__, to_card}, {:top_up, cents}, 5_000) do
+      {:ok, to_balance} ->
+        latest = DreamVM.Grain.state()
+        {:reply, {:ok, %{balance: latest.balance, to_balance: to_balance}}}
 
-    latest = DreamVM.Grain.state()
-    {:reply, {:ok, %{balance: latest.balance, to_balance: to_balance}}}
+      other ->
+        {:reply, {:error, {:transfer_unresolved, to_card, cents, other}}}
+    end
   end
 
   def handle_call({:transfer, _to_card, _cents}, _from, state),
