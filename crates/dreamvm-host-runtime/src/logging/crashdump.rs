@@ -2,7 +2,7 @@
 //! DREAM's structured crashdump model, encoders, and reader.
 //!
 //! [`CrashDump`] is defined in [`erly_crashdump::cbor`] and can be serialized
-//! to versioned CBOR for `dreamvm crashdump`, or mapped to OTP-shaped text
+//! to versioned CBOR for `dreamvm inspect crashdump`, or mapped to OTP-shaped text
 //! through [`erly_crashdump::encode`]. Composition roots populate the model
 //! from live snapshots owned by the scheduler, process table, code server,
 //! ETS, ports, distribution, memory counters, and logging backend.
@@ -456,7 +456,7 @@ fn map_distribution(node: Option<&NodeInfo>) -> DistributionSummary {
 ///
 /// Render a [`CrashDump`] to pretty (indented) JSON for operator consumption.
 ///
-/// This is what `dreamvm crashdump <file>` prints. Serialisation of a plain data
+/// This is what `dreamvm inspect crashdump <file>` prints. Serialisation of a plain data
 /// model to JSON cannot fail in practice; on the impossible error a diagnostic
 /// JSON object is returned rather than panicking on the reader path.
 pub fn crashdump_to_json(dump: &CrashDump) -> String {
@@ -481,7 +481,7 @@ pub fn query_crashdump_json(
 /// section filtering (`processes`, `schedulers`, `memory`, `ets`, `modules`, `ports`,
 /// `flight_ring`, `wait_profiles`, `incidents`, `native_actors`, `shadow_stacks`, `recent_log`, `build_info`).
 ///
-/// Shared across `dreamvm crashdump query` and `dreamvm mcp`.
+/// Shared across `dreamvm inspect crashdump query` and `dreamvm mcp`.
 pub fn query_crashdump_value(
     dump: &CrashDump,
     tier: SnapshotTier,
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn build_info_section_round_trips_and_renders() {
         // The E3 native manifest: a generated binary's build_info survives the
-        // CBOR round trip and its crate names surface in the `dreamvm crashdump`
+        // CBOR round trip and its crate names surface in the `dreamvm inspect crashdump`
         // JSON view -- "which native crate versions was this node running".
         let mut dump = representative_dump();
         dump.build_info = Some(BuildInfoSection {

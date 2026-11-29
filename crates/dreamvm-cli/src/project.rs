@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use dreamvm_host_runtime::config::unified::{
-    BeamProjectKind, EffectiveDreamConfig, ResolvedDreamConfig, SubcommandKind,
+    BeamProjectKind, EffectiveDreamConfig, ProjectRuntime, ResolvedDreamConfig, SubcommandKind,
     UnifiedCliOverrides, UnifiedEnvOverrides, discover_project_root,
     load_and_resolve_unified_from_dir,
 };
@@ -67,9 +67,10 @@ pub(crate) struct CargoBinary {
 pub(crate) enum ProjectShape {
     /// A Cargo binary owns `main` (optionally with managed BEAM subprojects).
     RustBinary(CargoBinary),
-    /// BEAM code owns the entry point (Mix, rebar3, Gleam, or prebuilt applications).
+    /// A BEAM runtime owns the entry point (Mix, rebar3, Gleam, prebuilt
+    /// applications, or `[rust]` leaf crates under a BEAM runtime).
     Beam,
-    /// A Rust library with no binary target and no BEAM code.
+    /// A Rust library with no binary target under `runtime = "none"`.
     RustLibrary(PathBuf),
     /// Neither Rust nor BEAM sources are configured.
     Empty,
@@ -221,7 +222,7 @@ impl Project {
     pub(crate) fn shape(&self) -> ProjectShape {
         if let Some(binary) = self.cargo_binary() {
             ProjectShape::RustBinary(binary)
-        } else if self.has_beam_code() {
+        } else if self.has_beam_code() || self.config().runtime != ProjectRuntime::None {
             ProjectShape::Beam
         } else if let Some(manifest) = self.rust_manifest() {
             ProjectShape::RustLibrary(manifest)

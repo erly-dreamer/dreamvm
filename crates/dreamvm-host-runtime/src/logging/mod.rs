@@ -53,7 +53,7 @@
 //! - [`DREAMVM_LOG_HANDLER_BEAM`] is the embedded handler module the boot
 //!   preamble registers with OTP's `logger`.
 //! - The [`crashdump`] module provides the versioned CBOR model, the OTP-shaped
-//!   text encoder, and the JSON view `dreamvm crashdump` prints.
+//!   text encoder, and the JSON view `dreamvm inspect crashdump` prints.
 //!
 //! # Related crates
 //!

@@ -467,7 +467,7 @@ pub fn read_crashdump<R: Read>(mut r: R) -> Result<CrashDump, CrashDumpError> {
     }
 }
 
-/// Tiered query granularity shared across `dreamvm:snapshot/1`, `dreamvm crashdump query`, and `dreamvm mcp`.
+/// Tiered query granularity shared across `dreamvm:snapshot/1`, `dreamvm inspect crashdump query`, and `dreamvm mcp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotTier {

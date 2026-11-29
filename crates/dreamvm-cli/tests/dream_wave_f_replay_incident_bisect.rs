@@ -1,5 +1,5 @@
 //! Wave F Batch 2 end-to-end CLI & engine integration tests covering:
-//! 1. `dreamvm incident export` reconstructing a `.sim.cbor` scenario from a crash-frozen CBOR
+//! 1. `dreamvm debug export` reconstructing a `.sim.cbor` scenario from a crash-frozen CBOR
 //!    snapshot (`FlightRing` + `CausalToken` + `StateLineage` + mailbox heads) with `ddmin`
 //!    schedule shrinking, followed by `dreamvm test --sim --scenario <out.sim.cbor>` bit-exact
 //!    verification!
@@ -9,7 +9,7 @@
 //!    branching healing/partitioning/dropping timers/permuting turns)!
 //! 3. `dreamvm debug dap` advertising `"supportsStepBack": true` and stepping backward across
 //!    CoW line breakpoints via zero-swizzle `ActorSliceCheckpoint` restore!
-//! 4. `dreamvm bisect --scenario <path> --good <rev> --bad <rev>` over a real multi-commit
+//! 4. `dreamvm debug bisect --scenario <path> --good <rev> --bad <rev>` over a real multi-commit
 //!    temporary `git` repository:
 //!    - pinpointing the exact culprit commit across multiple commits,
 //!    - handling `125` build-error commits cleanly via `skip`, and
@@ -171,11 +171,11 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         "expected StateLineage transitions in dump: {lin_json}"
     );
 
-    // 2. Export `.sim.cbor` scenario via `dreamvm incident export`:
+    // 2. Export `.sim.cbor` scenario via `dreamvm debug export`:
     let scenario_path = tmp.path().join("exported.sim.cbor");
     let exp_out = cargo_bin_cmd!("dreamvm")
         .args([
-            "incident",
+            "debug",
             "export",
             "--dump",
             dump_path.to_str().unwrap(),
@@ -190,10 +190,10 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
             "--json",
         ])
         .output()
-        .expect("incident export");
+        .expect("debug export");
     assert!(
         exp_out.status.success(),
-        "incident export stderr: {}",
+        "debug export stderr: {}",
         String::from_utf8_lossy(&exp_out.stderr)
     );
     let exp_json: Value = serde_json::from_slice(&exp_out.stdout).expect("export json");
@@ -533,6 +533,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
 
     let bisect_out = cargo_bin_cmd!("dreamvm")
         .args([
+            "debug",
             "bisect",
             "--scenario",
             scenario_path.to_str().unwrap(),
@@ -547,7 +548,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
             "--json",
         ])
         .output()
-        .expect("dreamvm bisect");
+        .expect("dreamvm debug bisect");
     assert!(
         bisect_out.status.success(),
         "bisect stderr: {}",
@@ -561,7 +562,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
     );
 
     // Now append a commit where the scenario input surface diverged (`126` / `scenario_surface_diverged`)
-    // and verify `dreamvm bisect` reports `"scenario input surface diverged at <commit>"` cleanly!
+    // and verify `dreamvm debug bisect` reports `"scenario input surface diverged at <commit>"` cleanly!
     std::fs::write(repo.join("state.txt"), "diverged\n").expect("write diverged");
     git_in(&repo, &["add", "state.txt"]);
     git_in(&repo, &["commit", "-m", "commit-6-diverged"]);
@@ -569,6 +570,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
 
     let div_out = cargo_bin_cmd!("dreamvm")
         .args([
+            "debug",
             "bisect",
             "--scenario",
             scenario_path.to_str().unwrap(),
@@ -583,7 +585,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
             "--json",
         ])
         .output()
-        .expect("dreamvm bisect diverged");
+        .expect("dreamvm debug bisect diverged");
     assert_eq!(div_out.status.code(), Some(2));
     let dj: Value = serde_json::from_slice(&div_out.stdout).expect("diverged json");
     assert_eq!(dj["status"], "surface_diverged");

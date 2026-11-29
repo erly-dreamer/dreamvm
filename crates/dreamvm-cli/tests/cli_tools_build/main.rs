@@ -5,6 +5,7 @@ pub(crate) mod support;
 
 #[cfg(unix)]
 mod dream_build_producer_signal_cleanup;
+mod dream_check_lint;
 mod dream_code_coverage_diff;
 #[cfg(unix)]
 mod dream_common_test_suite_diff;
@@ -21,7 +22,6 @@ mod dream_erlc_compile;
 mod dream_escript_flat_body_memory;
 mod dream_escript_run;
 mod dream_escript_stdout_drain;
-mod dream_lint;
 mod dream_mcp_triage_cli;
 mod dream_observer_backend_osmon_diff;
 mod dream_otp_version_discovery_diff;

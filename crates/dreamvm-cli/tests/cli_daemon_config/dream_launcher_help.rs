@@ -187,16 +187,7 @@ fn copied_application_native_help_does_not_assume_the_stock_executable_name() {
         .expect("copy DREAM application executable");
 
     for command in [
-        "run",
-        "inspect",
-        "crashdump",
-        "daemon",
-        "cluster",
-        "doctor",
-        "link",
-        "build",
-        "new",
-        "lint",
+        "run", "inspect", "daemon", "cluster", "doctor", "link", "build", "new", "check",
     ] {
         let output = std::process::Command::new(&application)
             .args([command, "--help"])

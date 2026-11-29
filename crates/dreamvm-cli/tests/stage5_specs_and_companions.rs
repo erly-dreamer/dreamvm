@@ -216,7 +216,7 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    let stub_beam = tmp.join(".dreamvm/companion_ebin/native_calc.beam");
+    let stub_beam = tmp.join(".dreamvm/companions/ebin/native_calc.beam");
     assert!(
         stub_beam.is_file(),
         "expected companion stub at {}",

@@ -1,6 +1,6 @@
-//! End-to-end `dreamvm lint` behavior (E6, docs/reference/native-lints.md):
-//! the catalog queries (`--explain` / `--list`) and the warn-vs-deny exit
-//! contract, driven through the real binary.
+//! End-to-end `dreamvm check --lint` behavior (docs/reference/native-lints.md):
+//! the catalog queries (`--explain-lint` / `--list-lints`), the warn-vs-deny
+//! exit contract, and the scanner-only path mode, driven through the real binary.
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -15,7 +15,7 @@ fn dreamvm() -> Command {
 #[test]
 fn explain_renders_the_page_for_a_known_lint() {
     dreamvm()
-        .args(["lint", "--explain", "DVM-L010"])
+        .args(["check", "--explain-lint", "DVM-L010"])
         .assert()
         .success()
         .stdout(predicate::str::contains("DVM-L010"))
@@ -27,7 +27,7 @@ fn explain_renders_the_page_for_a_known_lint() {
 #[test]
 fn explain_accepts_a_short_id_form() {
     dreamvm()
-        .args(["lint", "--explain", "l1"])
+        .args(["check", "--explain", "l1"])
         .assert()
         .success()
         .stdout(predicate::str::contains("DVM-L001"));
@@ -36,7 +36,7 @@ fn explain_accepts_a_short_id_form() {
 #[test]
 fn explain_rejects_an_unknown_lint_with_usage_exit() {
     dreamvm()
-        .args(["lint", "--explain", "DVM-L999"])
+        .args(["check", "--explain", "DVM-L999"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains("unknown lint"));
@@ -45,7 +45,7 @@ fn explain_rejects_an_unknown_lint_with_usage_exit() {
 #[test]
 fn list_prints_the_whole_catalog_including_the_reserved_l050() {
     dreamvm()
-        .args(["lint", "--list"])
+        .args(["check", "--list-lints"])
         .assert()
         .success()
         .stdout(predicate::str::contains("DVM-L001"))
@@ -58,7 +58,7 @@ fn warn_by_default_reports_but_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("lib.rs"), PANIC_IN_DROP).unwrap();
     dreamvm()
-        .args(["lint"])
+        .args(["check", "--lint"])
         .arg(dir.path())
         .assert()
         .success() // warn-by-default never fails
@@ -71,7 +71,7 @@ fn deny_lints_turns_a_finding_into_a_nonzero_exit() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("lib.rs"), PANIC_IN_DROP).unwrap();
     dreamvm()
-        .args(["lint", "--deny-lints"])
+        .args(["check", "--lint", "--deny-lints"])
         .arg(dir.path())
         .assert()
         .code(1)
@@ -87,7 +87,7 @@ fn a_clean_crate_passes_even_under_deny() {
     )
     .unwrap();
     dreamvm()
-        .args(["lint", "--deny-lints"])
+        .args(["check", "--lint", "--deny-lints"])
         .arg(dir.path())
         .assert()
         .success()
@@ -101,8 +101,57 @@ fn item_level_allow_suppresses_end_to_end() {
     let src = "struct Guard;\n#[allow(dreamvm::l010)]\nimpl Drop for Guard {\n    fn drop(&mut self) { panic!(\"boom\"); }\n}\n";
     std::fs::write(dir.path().join("lib.rs"), src).unwrap();
     dreamvm()
-        .args(["lint", "--deny-lints"])
+        .args(["check", "--lint", "--deny-lints"])
         .arg(dir.path())
         .assert()
         .success(); // the sole finding is suppressed, so deny has nothing to fail on
+}
+
+#[test]
+fn bare_check_outside_a_project_explains_how_to_check_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    dreamvm()
+        .arg("check")
+        .current_dir(dir.path())
+        .env_remove("DREAMVM_CONFIG")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("no `dreamvm.toml` found"))
+        .stderr(predicate::str::contains("dreamvm check --lint PATH"));
+}
+
+#[test]
+fn bare_check_in_a_project_runs_config_and_lint_phases() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(
+        dir.path().join("dreamvm.toml"),
+        "[project]\nname = \"guarded\"\nruntime = \"none\"\n\n[rust]\nmanifest = \"Cargo.toml\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"guarded\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), PANIC_IN_DROP).unwrap();
+    dreamvm()
+        .args(["check", "--no-compile", "--deny-lints"])
+        .current_dir(dir.path().join("src"))
+        .env_remove("DREAMVM_CONFIG")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("config ok"))
+        .stderr(predicate::str::contains("DVM-L010"));
+}
+
+#[test]
+fn the_retired_lint_verb_is_an_unknown_subcommand() {
+    dreamvm()
+        .args(["lint", "--list"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unrecognized subcommand"));
 }

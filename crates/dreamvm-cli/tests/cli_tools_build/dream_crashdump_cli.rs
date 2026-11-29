@@ -1,4 +1,4 @@
-//! `dreamvm crashdump` over real CBOR and OTP text dumps.
+//! `dreamvm inspect crashdump` over real CBOR and OTP text dumps.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -44,7 +44,7 @@ fn write_temp_crashdump() -> support::TempFile {
 fn crashdump_reads_real_cbor_and_prints_json() {
     let path = write_temp_crashdump();
     dreamvm_cli()
-        .args(["crashdump", path.to_str().unwrap()])
+        .args(["inspect", "crashdump", path.to_str().unwrap()])
         .assert()
         .success()
         .stdout(predicate::str::contains("\"magic\""))
@@ -67,7 +67,7 @@ fn crashdump_reads_real_otp_text_and_preserves_quoted_atom_names() {
     let path = support::tempfile("cli-otp-crashdump", ".dump", PINNED_OTP_MINIMAL_DUMP);
 
     let assertion = dreamvm_cli()
-        .args(["crashdump", path.to_str().unwrap()])
+        .args(["inspect", "crashdump", path.to_str().unwrap()])
         .assert()
         .success();
     let json: serde_json::Value =
@@ -86,7 +86,7 @@ fn crashdump_on_non_crashdump_file_is_a_bad_dump_error() {
     // A file that is not a DREAM crashdump (plain text) exits 3, not a panic.
     let path = support::tempfile("cli-notdump", ".bin", b"this is not cbor");
     dreamvm_cli()
-        .args(["crashdump", path.to_str().unwrap()])
+        .args(["inspect", "crashdump", path.to_str().unwrap()])
         .assert()
         .code(3)
         .stderr(predicate::str::contains("could not be decoded"));
@@ -95,7 +95,7 @@ fn crashdump_on_non_crashdump_file_is_a_bad_dump_error() {
 #[test]
 fn crashdump_on_missing_file_is_a_usage_error() {
     dreamvm_cli()
-        .args(["crashdump", "/nonexistent/path/to/dream.cbor"])
+        .args(["inspect", "crashdump", "/nonexistent/path/to/dream.cbor"])
         .assert()
         .code(2)
         .stderr(predicate::str::contains("cannot read"));
@@ -106,6 +106,7 @@ fn crashdump_query_supports_summary_and_section_tiers() {
     let path = write_temp_crashdump();
     let summary_out = dreamvm_cli()
         .args([
+            "inspect",
             "crashdump",
             "query",
             path.to_str().unwrap(),
@@ -121,6 +122,7 @@ fn crashdump_query_supports_summary_and_section_tiers() {
 
     let sec_out = dreamvm_cli()
         .args([
+            "inspect",
             "crashdump",
             "query",
             path.to_str().unwrap(),
