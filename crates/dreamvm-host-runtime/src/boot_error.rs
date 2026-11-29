@@ -38,6 +38,17 @@ pub enum BootExecError {
         /// Detached failure reason term.
         reason: OwnedTerm,
     },
+    /// An application to start has no `.app` file on the code path, usually
+    /// because its BEAM project has not been compiled yet.
+    #[error(
+        "the `{application}` application is not on the code path; compile its BEAM project \
+         first (for example with `dreamvm run`, `dreamvm test`, or `mix compile`), or add its \
+         `ebin` directory with `VmConfig::library_dir`"
+    )]
+    MissingApplication {
+        /// The application that could not be found.
+        application: Atom,
+    },
     /// Starting a kernel process (`application_controller`, `logger`, etc.) failed.
     #[error("boot kernel_process '{name}' failed")]
     KernelProcess {

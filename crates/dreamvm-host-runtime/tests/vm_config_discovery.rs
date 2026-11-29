@@ -455,3 +455,26 @@ fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
     assert_eq!(answer, 42);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn starting_an_application_that_is_not_on_the_code_path_says_how_to_fix_it() {
+    let config = VmConfig::with_otp()
+        .expect("VmConfig::with_otp must discover OTP")
+        .schedulers(1)
+        .start_applications(["not_compiled_app"]);
+    let error = match Vm::start_blocking(config) {
+        Ok(vm) => {
+            let _ = vm.stop_blocking();
+            panic!("a missing application must fail the boot");
+        }
+        Err(error) => error,
+    };
+    let debug = format!("{error:?}");
+    for text in [error.to_string(), debug] {
+        assert!(
+            text.contains("`not_compiled_app`") && text.contains("dreamvm run"),
+            "{text}"
+        );
+        assert!(!text.contains("RawWord"), "{text}");
+    }
+}

@@ -11378,6 +11378,16 @@ fn boot_failure(reason: OwnedTerm) -> crate::boot_error::BootExecError {
     if let Ok((_, module, function, arity, (_, cause, _))) = reason.decode::<Apply>()
         && let Ok(arity) = u32::try_from(arity)
     {
+        // `application:ensure_all_started/1` reports an application without
+        // a `.app` file as `{App, {"no such file or directory", "App.app"}}`.
+        if let Ok((application, (error, _))) = cause.decode::<(Atom, (Vec<u32>, OwnedTerm))>()
+            && error
+                .iter()
+                .copied()
+                .eq("no such file or directory".chars().map(u32::from))
+        {
+            return BootExecError::MissingApplication { application };
+        }
         return BootExecError::ApplyFailed {
             mfa: Mfa::new(module, function, arity),
             reason: cause,
