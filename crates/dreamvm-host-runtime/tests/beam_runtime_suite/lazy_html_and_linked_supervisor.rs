@@ -10,7 +10,7 @@ use dreamvm_host_runtime::{
 };
 use erly_symbols::{Atom, Pid};
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(10);
 
 const LAZY_HTML_EX_SOURCE: &str = r#"
 defmodule LazyHTML.NIF do
