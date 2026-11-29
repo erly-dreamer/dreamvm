@@ -52,34 +52,57 @@ fn vm_config_with_elixir_boots_and_evaluates_elixir_stdlib() {
 }
 
 #[test]
-fn vm_config_with_elixir_loads_the_public_dreamvm_elixir_modules() {
+fn vm_config_with_elixir_loads_the_public_dreamvm_elixir_modules_on_first_use() {
     let config = VmConfig::with_elixir()
         .expect("VmConfig::with_elixir must discover OTP + Elixir")
         .schedulers(1);
     let vm = Vm::start_blocking(config).expect("start VM with discovered Elixir");
-    for (module, function, arity) in [
-        ("Elixir.DreamVM.Native", "spawn_link", 3_i64),
-        ("Elixir.DreamVM", "build_info", 0),
-        ("Elixir.DreamVM.Sim", "module_info", 0),
-        ("Elixir.DreamVM.Debug", "module_info", 0),
-        ("Elixir.DreamVM.Grain", "module_info", 0),
-        ("dreamvm_grain", "module_info", 0),
-    ] {
-        let exported: bool = vm
-            .node()
+    let atom = |name: &str| OwnedTerm::encode(&erly_symbols::Atom::known(name)).expect("atom");
+    let eval = |module: &str, function: &str, args: &[OwnedTerm]| -> OwnedTerm {
+        vm.node()
             .eval_blocking(
-                "erlang",
-                "function_exported",
-                &[
-                    OwnedTerm::encode(&erly_symbols::Atom::known(module)).expect("module"),
-                    OwnedTerm::encode(&erly_symbols::Atom::known(function)).expect("function"),
-                    OwnedTerm::encode(&arity).expect("arity"),
-                ],
+                module,
+                function,
+                args,
                 scaled_deadline(Duration::from_secs(5)),
             )
-            .expect("erlang:function_exported/3 succeeds");
-        assert!(exported, "{module}:{function}/{arity} is not loaded");
+            .unwrap_or_else(|e| panic!("{module}:{function} failed: {e:?}"))
+    };
+    for module in [
+        "Elixir.DreamVM",
+        "Elixir.DreamVM.Native",
+        "Elixir.DreamVM.Sim",
+        "Elixir.DreamVM.Debug",
+        "Elixir.DreamVM.Grain",
+    ] {
+        // Like Elixir's own modules, they are on the code path, not preloaded...
+        let loaded = eval("code", "is_loaded", &[atom(module)]);
+        assert_eq!(
+            loaded.as_atom().map(|a| a.as_str().to_owned()).as_deref(),
+            Some("false"),
+            "{module} is preloaded"
+        );
+        // ...and the first call loads them.
+        let name = eval(module, "module_info", &[atom("module")]);
+        assert_eq!(
+            name.as_atom().map(|a| a.as_str().to_owned()).as_deref(),
+            Some(module)
+        );
     }
+    let exported: bool = vm
+        .node()
+        .eval_blocking(
+            "erlang",
+            "function_exported",
+            &[
+                atom("Elixir.DreamVM.Native"),
+                atom("spawn_link"),
+                OwnedTerm::encode(&3_i64).expect("arity"),
+            ],
+            scaled_deadline(Duration::from_secs(5)),
+        )
+        .expect("erlang:function_exported/3 succeeds");
+    assert!(exported, "DreamVM.Native.spawn_link/3 is not exported");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

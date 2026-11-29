@@ -206,4 +206,6 @@ pub use support_modules::{
     DREAMVM_NATIVE_MODULE_BEAM, DREAMVM_SIM_MODULE_BEAM, ELIXIR_DREAMVM_GRAIN_BEAM,
 };
 #[cfg(feature = "beam-core")]
-pub use support_modules::{ELIXIR_SUPPORT_MODULES, RUNNER_SUPPORT_MODULES};
+pub use support_modules::{
+    ELIXIR_SUPPORT_MODULES, RUNNER_SUPPORT_MODULES, add_elixir_support_path,
+};

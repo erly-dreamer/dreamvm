@@ -574,6 +574,32 @@ impl EmbeddedArchive {
         }
     }
 
+    /// Build an archive under `root` holding `files`, each a path relative to
+    /// `root` and its bytes. The entries are stored uncompressed; this suits
+    /// a handful of small modules assembled at runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics if writing to the in-memory archive fails, which happens only
+    /// for an entry name the ZIP format cannot hold.
+    #[must_use]
+    pub fn from_files(root: impl Into<Arc<str>>, files: &[(&str, &[u8])]) -> Self {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (path, bytes) in files {
+            zip.start_file(*path, options)
+                .and_then(|()| zip.write_all(bytes).map_err(Into::into))
+                .expect("an in-memory ZIP accepts every entry");
+        }
+        let bytes = zip
+            .finish()
+            .expect("an in-memory ZIP finishes")
+            .into_inner();
+        Self::from_zip_bytes(bytes, root)
+    }
+
     /// Build an archive handle whose SHA-256 was computed when the blob was built.
     ///
     /// `sha256` must be the digest of exactly `bytes`; the handle reports it
@@ -1122,6 +1148,24 @@ mod tests {
             w.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn an_archive_built_from_files_serves_its_modules() {
+        let archive = EmbeddedArchive::from_files(
+            "/__support__",
+            &[
+                ("lib/app/ebin/m.beam", b"BEAM-M"),
+                ("lib/app/ebin/n.beam", b"BEAM-N"),
+            ],
+        );
+        let ebin = Path::new("/__support__/lib/app/ebin");
+        assert_eq!(
+            archive.read_module_bytes(ebin, "m").as_deref(),
+            Some(&b"BEAM-M"[..])
+        );
+        assert!(archive.contains_module(ebin, "n"));
+        assert!(!archive.contains_module(ebin, "o"));
     }
 
     /// An explicitly stored empty directory lists as empty, not as absent.

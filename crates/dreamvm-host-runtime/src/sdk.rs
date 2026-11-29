@@ -11484,6 +11484,10 @@ impl Vm {
                     cp.add_pathz(lib_dir.clone());
                 }
             }
+            // An Elixir VM finds the public `DreamVM` modules whichever Elixir it runs.
+            if matches!(cp.resolve_module_name_cow("elixir"), Ok(Some(_))) {
+                crate::support_modules::add_elixir_support_path(&mut cp);
+            }
             application_code_path = Some(cp.clone());
             config.core = config.core.with_code_path(cp);
         }
