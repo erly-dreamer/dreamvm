@@ -36,6 +36,29 @@ fn help_flag_exits_0() {
 }
 
 #[test]
+fn otp_discovery_sentinel_only_refuses_the_erl_probe() {
+    // The probe sets exactly `1`; other values and non-`erl` commands run normally.
+    for value in ["", "0", "1"] {
+        dreamvm_cli()
+            .env("DREAMVM_OTP_DISCOVERY", value)
+            .arg("--help")
+            .assert()
+            .success();
+    }
+    for probe in [
+        &["-noshell", "-eval", "halt()."][..],
+        &["erl", "-noshell", "-eval", "halt()."][..],
+    ] {
+        dreamvm_cli()
+            .env("DREAMVM_OTP_DISCOVERY", "1")
+            .args(probe)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("cannot use it for OTP discovery"));
+    }
+}
+
+#[test]
 fn run_help_exits_0() {
     dreamvm_cli()
         .args(["run", "--help"])

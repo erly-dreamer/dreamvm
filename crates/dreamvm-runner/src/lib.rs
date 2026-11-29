@@ -945,6 +945,14 @@ fn argv0_basename(argv0: &str) -> &str {
 #[cfg(feature = "beam-std")]
 const LAUNCHER_OWN_OPTIONS: &[&str] = &["-h", "--help", "-V", "--version"];
 
+/// Whether this process is an OTP discovery probe, which sets the sentinel to
+/// exactly `1` and runs `erl`, so a `dreamvm` standing in for `erl` refuses it.
+#[cfg(feature = "beam-std")]
+fn is_otp_discovery_probe() -> bool {
+    std::env::var_os(dreamvm_host_runtime::toolchain_discovery::OTP_DISCOVERY_SENTINEL_ENV)
+        .is_some_and(|v| v == "1")
+}
+
 #[cfg(feature = "beam-std")]
 fn is_emulator_self_exec(args: &[String]) -> bool {
     args.first().is_some_and(|first| {
@@ -1224,7 +1232,7 @@ pub fn dispatch_compat_tool_with_bundle(bundle: &RuntimeBundle) -> Option<ExitCo
     }
     let exit = match tool {
         tool if OTP_SHIM_NAMES.contains(&tool) => {
-            if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
+            if is_otp_discovery_probe() {
                 eprintln!(
                     "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
                 );
@@ -1402,13 +1410,6 @@ pub fn intercept_pre_clap_entry(provider: &mut RuntimeBundleProvider) -> Option<
         return Some(exit);
     }
 
-    if std::env::var_os("DREAMVM_OTP_DISCOVERY").is_some() {
-        eprintln!(
-            "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
-        );
-        return Some(ExitCode::FAILURE);
-    }
-
     if let Some(argv0) = std::env::args().next() {
         let tool = argv0_basename(&argv0);
         if link_cmd::COMPAT_BASENAMES.contains(&tool) {
@@ -1419,13 +1420,22 @@ pub fn intercept_pre_clap_entry(provider: &mut RuntimeBundleProvider) -> Option<
         }
     }
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if is_otp_discovery_probe()
+        && (is_emulator_self_exec(&args) || args.first().is_some_and(|a| a == "erl"))
+    {
+        eprintln!(
+            "dreamvm: erl on PATH resolves to dreamvm itself; cannot use it for OTP discovery"
+        );
+        return Some(ExitCode::FAILURE);
+    }
+
     if let Some(exit) = compat_help::dispatch() {
         return Some(exit);
     }
 
     initialize_runtime_support();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if is_emulator_self_exec(&args) {
         let bundle = provider.resolve();
         return Some(daemon_cmd::run_as_erl_tool_with_bundle(
