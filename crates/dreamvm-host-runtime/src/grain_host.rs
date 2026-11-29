@@ -10835,7 +10835,7 @@ mod healed_branch_tests {
 
     use dreamvm_core_actor::grain::{
         BranchMeta, DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter,
-        InMemoryGrainStore, PartitionPolicy,
+        InMemoryGrainStore, PartitionPolicy, StorageError,
     };
     use dreamvm_core_word::AtomTable;
 
@@ -10987,7 +10987,10 @@ mod healed_branch_tests {
         assert_eq!(host.reconcile_sync_branches(&key), Ok(1));
 
         // The branch activation still runs a turn it accepted before the heal.
-        assert!(call(&branch, 5).is_err());
+        assert_eq!(
+            call(&branch, 5),
+            Err(GrainError::Storage(StorageError::BranchSealed))
+        );
         assert!(store.list_branches(&key).expect("branches").is_empty());
         assert_eq!(host.reconcile_sync_branches(&key), Ok(0));
     }
@@ -11091,7 +11094,7 @@ mod merge_order_tests {
 
     use dreamvm_core_actor::grain::{
         BranchId, BranchMeta, BranchRecord, DurabilityMode, GrainError, GrainOptions,
-        GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy,
+        GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy,
     };
     use dreamvm_core_word::AtomTable;
     use tokio::sync::Notify;
@@ -11109,9 +11112,12 @@ mod merge_order_tests {
 
     impl GrainSpec for HeldMain {
         const GRAIN_TYPE: &'static str = "merge_order_counter";
+        // Interleaving admits later turns while the held one waits, so only the merge's
+        // mailbox exclusivity keeps the read behind it.
         const OPTIONS: GrainOptions = GrainOptions::single()
             .durability(DurabilityMode::Snapshot)
-            .partition(PartitionPolicy::Availability);
+            .partition(PartitionPolicy::Availability)
+            .reentrancy(ReentrancyPolicy::Interleave);
 
         type Key = String;
         type State = i64;

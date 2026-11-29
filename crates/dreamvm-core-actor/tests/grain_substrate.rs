@@ -2103,3 +2103,72 @@ fn fs_wal_purge_grain_reclaims_state_fences_stale_epoch_and_enforces_owner_permi
     assert!(rehydrated.journal.is_empty());
     assert!(rehydrated.reminders.is_empty());
 }
+
+/// A crash that tears the branch merge's WAL frame leaves none of the merge: the branch is
+/// still stored and unsealed, and the main copy has no merged snapshot.
+#[test]
+fn wal_torn_branch_merge_frame_replays_as_no_merge() {
+    let dir = TempDirGuard::new("torn_branch_merge");
+    let key = GrainKey::from_static("hits", b"api");
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+    let branch_id = BranchId(91);
+    let branch = BranchRecord {
+        branch_id,
+        schema: 1,
+        snapshot: None,
+        journal_entries: Vec::new(),
+        meta: BranchMeta {
+            branch_id,
+            created_epoch_ms: 1,
+            node_name: "cut@n3".into(),
+            creation: 1,
+        },
+    };
+    store.put_branch(&key, &branch).expect("branch");
+    let before_merge = store.wal_file_len(&key).expect("len");
+    let merged = SnapshotRecord {
+        epoch,
+        last_turn_seq: 1,
+        schema: 1,
+        payload_kind: SnapshotPayloadKind::OpaqueBytes,
+        bytes: b"merged".to_vec(),
+        dedup_entries: Vec::new(),
+    };
+    store
+        .merge_branches(
+            &key,
+            epoch,
+            Some((&merged, 1)),
+            std::slice::from_ref(&branch),
+        )
+        .expect("merge");
+    let wal = store.wal_path_for_key(&key);
+    let after_merge = store.wal_file_len(&key).expect("len");
+    assert!(after_merge > before_merge);
+    drop(store);
+
+    // Cut the merge frame short, as a crash mid-write would.
+    OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .expect("open wal")
+        .set_len(after_merge - 3)
+        .expect("truncate");
+
+    let store = FsWalGrainStore::open(&dir.0).expect("reopen");
+    assert_eq!(
+        store.list_branches(&key).expect("list"),
+        vec![branch.clone()]
+    );
+    assert!(
+        store
+            .fence_bump_and_load(&key, 1)
+            .expect("load")
+            .snapshot
+            .is_none()
+    );
+    store
+        .put_branch(&key, &branch)
+        .expect("the branch is not sealed");
+}
