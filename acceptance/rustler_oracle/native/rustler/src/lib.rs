@@ -813,7 +813,7 @@ fn dirty_serde_text(
     rustler::SerdeTerm(value.to_uppercase())
 }
 
-// D2's exact-VM handoff is installed at the common native-dispatch boundary,
+// A dirty call's exact-VM handoff is installed at the common native-dispatch boundary,
 // not at one bytecode call opcode. The Elixir probe invokes this unchanged
 // body through direct MFA, an external fun, apply/2, and apply/3.
 #[allow(unsafe_code)]
