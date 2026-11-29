@@ -522,6 +522,11 @@ impl NativeShardState {
             self.dir.release_pid(actor_pid);
             return;
         };
+        // As a BEAM process does, end liveness and cancel the timers addressed
+        // to this process before any link or monitor hears of the exit, so an
+        // observer that saw the `DOWN` finds the process dead and its timers
+        // gone (OTP's `erts_cancel_bif_timers` runs before exit signals go out).
+        self.dir.begin_exit(actor_pid);
         if actor.hot.active_timer.is_some() {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
