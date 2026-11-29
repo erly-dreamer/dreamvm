@@ -290,34 +290,24 @@ fn resolve_elixir_tool_with(
     path_var: Option<&OsStr>,
 ) -> Result<ToolInvocation, ToolchainError> {
     let otp_bin = discover_otp_root_with(otp_env, None, path_var)?.map(|r| r.join("bin"));
-
-    if let Some(root) = discover_elixir_root_with(elixir_env, None, None)?
-        && let Some(exe) = bin_executable(&root, tool)
-    {
-        let mut prepend = vec![root.join("bin")];
-        if let Some(bin) = otp_bin {
-            prepend.push(bin);
+    let explicit_elixir = discover_elixir_root_with(elixir_env, None, None)?;
+    // Host Elixir launchers start `erl`, so they run only beside a host Erlang.
+    if let Some(otp_bin) = &otp_bin {
+        let host_elixir = match explicit_elixir.filter(|root| bin_executable(root, tool).is_some())
+        {
+            Some(root) => Some(root),
+            None => discover_elixir_root_with(None, None, path_var)?,
+        };
+        if let Some(root) = host_elixir
+            && let Some(exe) = bin_executable(&root, tool)
+        {
+            return Ok(ToolInvocation {
+                program: exe,
+                prefix_args: Vec::new(),
+                path_prepend: vec![root.join("bin"), otp_bin.clone()],
+            }
+            .into_absolute());
         }
-        return Ok(ToolInvocation {
-            program: exe,
-            prefix_args: Vec::new(),
-            path_prepend: prepend,
-        }
-        .into_absolute());
-    }
-    if let Some(root) = discover_elixir_root_with(None, None, path_var)?
-        && let Some(exe) = bin_executable(&root, tool)
-    {
-        let mut prepend = vec![root.join("bin")];
-        if let Some(bin) = otp_bin {
-            prepend.push(bin);
-        }
-        return Ok(ToolInvocation {
-            program: exe,
-            prefix_args: Vec::new(),
-            path_prepend: prepend,
-        }
-        .into_absolute());
     }
     if let Some(dreamvm) = find_dreamvm_on_path(path_var) {
         return Ok(ToolInvocation {
@@ -327,11 +317,17 @@ fn resolve_elixir_tool_with(
         }
         .into_absolute());
     }
+    let Some(otp_bin) = otp_bin else {
+        return Err(ToolchainError::ToolNotFound {
+            tool: "erl",
+            guidance: "Elixir tools need Erlang: set DREAMVM_OTP_ROOT, install Erlang (`mise install`), or put `dreamvm` on PATH",
+        });
+    };
     if let Some(exe) = find_executables_on_path(tool, path_var).into_iter().next() {
         return Ok(ToolInvocation {
             program: exe,
             prefix_args: Vec::new(),
-            path_prepend: otp_bin.into_iter().collect(),
+            path_prepend: vec![otp_bin],
         }
         .into_absolute());
     }
@@ -342,6 +338,9 @@ fn resolve_elixir_tool_with(
 }
 
 /// Resolve the Elixir compiler (`elixirc`).
+///
+/// A host Elixir install is used only when a host Erlang is also found, since
+/// its launchers start `erl`; otherwise `dreamvm elixirc` on `PATH` is used.
 ///
 /// # Errors
 ///
@@ -360,6 +359,9 @@ pub fn resolve_elixirc() -> Result<ToolInvocation, ToolchainError> {
 }
 
 /// Resolve the Mix build tool (`mix`).
+///
+/// A host Elixir install is used only when a host Erlang is also found, since
+/// its launchers start `erl`; otherwise `dreamvm mix` on `PATH` is used.
 ///
 /// # Errors
 ///
@@ -646,6 +648,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ToolchainError::ToolNotFound { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elixir_tools_without_erlang_fall_back_to_dreamvm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elixir = tmp.path().join("elixir");
+        std::fs::create_dir_all(elixir.join("lib/elixir/ebin")).unwrap();
+        write_exec(&elixir.join("bin/mix"));
+        write_exec(&elixir.join("bin/elixirc"));
+        let dvm_dir = tmp.path().join("dvm-bin");
+        let dvm = dvm_dir.join("dreamvm");
+        write_exec(&dvm);
+        let path_var = std::env::join_paths([&dvm_dir]).unwrap();
+
+        // Host Elixir with no Erlang cannot run, so `dreamvm <tool>` is chosen.
+        for tool in ["mix", "elixirc"] {
+            let inv =
+                resolve_elixir_tool_with(tool, None, Some(elixir.as_os_str()), Some(&path_var))
+                    .unwrap();
+            assert_eq!(inv.program, dvm, "{tool}");
+            assert_eq!(inv.prefix_args, vec![tool.to_owned()]);
+        }
+
+        // Without `dreamvm`, the error names the missing Erlang.
+        let err =
+            resolve_elixir_tool_with("mix", None, Some(elixir.as_os_str()), None).unwrap_err();
+        assert!(
+            matches!(err, ToolchainError::ToolNotFound { tool: "erl", .. }),
+            "{err}"
+        );
     }
 
     #[cfg(unix)]
