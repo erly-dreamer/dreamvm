@@ -184,6 +184,14 @@ async fn install_rules(node: &Node) -> Result<(), CompileError> {
 For test-focused OTP and Elixir VM builders, see
 [Testing from Rust](../../guides/testing-from-rust.md).
 
+Every embedded VM with the BEAM engine (`beam-core` or `full`) loads DREAM's
+own BEAM modules at boot: the Erlang modules `dreamvm`, `dreamvm_native`,
+`dreamvm_debug`, `dreamvm_sim`, and `dreamvm_grain`, and their Elixir names
+`DreamVM`, `DreamVM.Native`, `DreamVM.Debug`, `DreamVM.Sim`, and
+`DreamVM.Grain`. Elixir code finds them whichever Elixir installation the VM
+uses, including one found by `VmConfig::from_project` or
+`VmConfig::with_elixir`.
+
 ## Immutable `RuntimeBundle` archives
 
 `RuntimeBundle` attaches validated in-memory ZIP archives to one `VmConfig`:

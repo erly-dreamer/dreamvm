@@ -17,7 +17,7 @@ For task-oriented walkthroughs, read the
 | --- | --- | --- | --- | --- |
 | `#[bif(typed)]` / `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
 | `TypedGenServer` | Scheduler-owned `RustService` process (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
-| `ProcessSpec::async_task` | Tokio task | `.await` (`AsyncCtx` and Tokio I/O) | Yes | Do not call `*_blocking` `Node` methods directly |
+| `ProcessSpec::async_task` | Future polled on a VM scheduler, with Tokio's context entered for timers and I/O | `.await` (`AsyncCtx` and Tokio I/O); each `.await` frees the scheduler thread | Yes | Do not call `*_blocking` `Node` methods directly |
 | `ProcessSpec::thread` | Dedicated OS thread | Blocking `ThreadCtx`, `Node::*_blocking`, and OS/FFI calls | Yes | Consumes one `VmConfig::thread_ceiling` permit |
 | `ProcessSpec::fiber` | Coroutine stack on a VM scheduler (`fiber` feature) | `Fiber` methods (`recv`, `call`, `sleep`, `apply`) | Yes | Only `Fiber` methods park; OS blocking stalls the scheduler |
 | Off-VM `Node` caller | Host Tokio task or OS thread | Async `.await` or `*_blocking` `Node` methods | Yes | Non-owning route; returns `VmStopped` after shutdown |

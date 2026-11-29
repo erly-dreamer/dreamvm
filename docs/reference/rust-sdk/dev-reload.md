@@ -116,15 +116,21 @@ slot-recycling `ColdHandleId.generation`.
 
 1. **64-byte `.dreamvm_abi_stamp` check before execution:** Every leaf dev
    `cdylib` exports a `64`-byte `AbiStamp` (`magic = "DRMDEV01"`, format and
-   vtable versions, `rustc -vV` BLAKE3 digest, target/profile BLAKE3 digest,
-   and word/ABI layout BLAKE3 digest). Any single-byte mismatch is
-   rejected before `__dreamvm_dev_register` executes.
-2. **Permanent mapping (`RTLD_NODELETE`):** Loaded generations are mapped with
+   vtable versions, `rustc -vV` BLAKE3 digest, a build digest covering the
+   target, profile, `dreamvm` SDK version, and the runtime's layout-relevant
+   Cargo features, and a word/ABI layout BLAKE3 digest). Any single-byte
+   mismatch is rejected before `__dreamvm_dev_register` executes.
+2. **Leaves match the host feature set:** `dreamvm dev` builds each leaf
+   against exactly the host executable's runtime features. A leaf that enables
+   fewer features is built with the host's set; a leaf that needs a feature the
+   host lacks is rejected, with a message naming the host's features, before
+   it registers anything.
+3. **Permanent mapping (`RTLD_NODELETE`):** Loaded generations are mapped with
    `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and remain mapped for the duration of
    the development session. Active async futures, dirty NIF closures, fiber
    frames, static string slices, and `Drop` vtables from prior generations stay
    valid until process exit.
-3. **Unified host allocator:** Leaf dev `cdylib`s route heap allocations and
+4. **Unified host allocator:** Leaf dev `cdylib`s route heap allocations and
    deallocations through the host's `DreamDevHostVtable`, preventing
    cross-allocator `free` mismatches when values cross threads or generations.
 

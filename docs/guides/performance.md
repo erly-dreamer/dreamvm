@@ -49,7 +49,7 @@ a `#[rustler::nif(schedule = "DirtyCpu" | "DirtyIo")]` NIF. See
 
 | Home | Spawn cost | Scales to | If you block |
 | --- | --- | --- | --- |
-| Async | Cheapest | Many thousands | Stalls a Tokio worker |
+| Async | Cheapest | Many thousands | Stalls a DREAM scheduler thread |
 | Thread | One OS thread each | Bounded by `thread_ceiling` | Safe, the thread is its own |
 | Fiber | Fixed stack | Moderate | Stalls the whole scheduler thread |
 

@@ -179,7 +179,8 @@ bytecode. It has a pid, a mailbox, links, monitors, and supervision like any
 other process.
 
 **Process home**: where a native process's Rust body executes: **async** (a
-Tokio task), **thread** (a dedicated OS thread), or **fiber** (a coroutine
+future polled on a VM scheduler thread with Tokio's context entered for timers
+and I/O), **thread** (a dedicated OS thread), or **fiber** (a coroutine
 stack on a VM scheduler thread). The home changes what may block and how the
 process yields, but not its BEAM-visible identity. See
 [Process homes](../guides/process-homes.md).

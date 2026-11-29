@@ -307,6 +307,12 @@ DREAM catches unwinding Rust panics at native boundaries:
 - BIF panics raise `error:rust_panic` in the calling BEAM process.
 - Service, async, thread, or fiber panics exit that process with
   `{rust_panic, Message}` (UTF-8 binary capped at 256 bytes).
+- A panic in a registered service constructor (`register_service!`) makes
+  `dreamvm_native:spawn_link/2,3` (`DreamVM.Native.spawn_link/2,3`) return
+  `{error, {rust_panic, Message}}`.
+- A Rustler NIF panic raises `error:nif_panicked`, as on stock Rustler.
+- These rules also hold for a crate that `dreamvm dev` loads as a hot-reload
+  leaf: its panics are caught inside the leaf and reported the same way.
 - Pre-acknowledgement panics return `SpawnError::InitFailed` (`rust_panic`),
   and panicking `Child` factories return `SpawnError::FactoryPanicked` (counted
   against restart intensity on automatic restarts).
