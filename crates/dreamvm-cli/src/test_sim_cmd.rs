@@ -7,7 +7,8 @@ use std::process::ExitCode;
 
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_exec::sim_cluster_multi::{
-    MultiNodeSimCluster, SimHierarchyRng, SimProbeFailure, SimStreamTag, shrink_sim_counterexample,
+    MultiNodeSimCluster, SimFailureKind, SimHierarchyRng, SimProbeFailure, SimStreamTag,
+    shrink_sim_counterexample,
 };
 use dreamvm_core_word::ATOM_OK;
 use dreamvm_host_runtime::logging::sim_reproducer::{
@@ -194,6 +195,7 @@ fn execute_single_sim_run(
     for blob in spec.beam_blobs {
         if let Err(e) = cluster.load_beam_on_all_nodes(blob) {
             return Err(SimProbeFailure {
+                kind: SimFailureKind::LoadFailed,
                 failure_reason: e,
                 summary: cluster.run_until_quiescent(1_000, 0),
             });
@@ -223,7 +225,11 @@ fn execute_single_sim_run(
             Some(rec) => {
                 if rec.uncaught_exception.is_some() {
                     return Err(SimProbeFailure {
-                        failure_reason: format!("uncaught_exception:{:?}", rec.exit_reason),
+                        kind: SimFailureKind::UncaughtException,
+                        failure_reason: format!(
+                            "uncaught_exception:{}",
+                            erlang_text(&rec.exit_reason, &cluster.nodes[0].atoms)
+                        ),
                         summary,
                     });
                 }
@@ -242,7 +248,11 @@ fn execute_single_sim_run(
                         .unwrap_or(false);
                     if is_err_tuple {
                         return Err(SimProbeFailure {
-                            failure_reason: format!("invariant_failed:{ret:?}"),
+                            kind: SimFailureKind::InvariantFailed,
+                            failure_reason: format!(
+                                "invariant_failed:{}",
+                                erlang_text(ret, &cluster.nodes[0].atoms)
+                            ),
                             summary,
                         });
                     }
@@ -250,6 +260,7 @@ fn execute_single_sim_run(
             }
             None => {
                 return Err(SimProbeFailure {
+                    kind: SimFailureKind::Incomplete,
                     failure_reason: format!("entrypoint_did_not_complete_within_{max_turns}_turns"),
                     summary,
                 });
@@ -258,6 +269,20 @@ fn execute_single_sim_run(
     }
 
     Ok((summary.trace_digest, summary.virtual_ms, summary.turns))
+}
+
+/// `term` in Erlang syntax, as `erlang:display/1` prints it.
+fn erlang_text(term: &DetachedTerm, atoms: &dreamvm_core_word::AtomTable) -> String {
+    let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
+    let root = term.materialize_into(&mut scratch);
+    scratch
+        .with_turn_read(root, |read, _| {
+            dreamvm_core_heap::term_printer::render_term(read, atoms, None, root, i64::MAX, None)
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        })
+        .flatten()
+        .unwrap_or_else(|| format!("{term:?}"))
 }
 
 fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCode {

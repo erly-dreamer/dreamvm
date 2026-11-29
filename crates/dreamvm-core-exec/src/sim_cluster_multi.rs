@@ -3104,9 +3104,26 @@ impl MultiNodeSimCluster {
 // Zeller `ddmin` Fault Shrinker & Preemption-Coalescing Schedule Minimizer
 // ============================================================================
 
+/// How a simulated scenario failed. [`shrink_sim_counterexample`] keeps a
+/// smaller candidate only when it fails the same way as the original run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimFailureKind {
+    /// The scenario's code could not be loaded.
+    LoadFailed,
+    /// The entry process exited with an uncaught exception.
+    UncaughtException,
+    /// The entry point returned `{error, ...}`.
+    InvariantFailed,
+    /// The entry point did not finish within the turn horizon.
+    Incomplete,
+    /// A process crash was recorded as an incident.
+    Incident,
+}
+
 /// Outcome of one candidate evaluation during [`shrink_sim_counterexample`].
 #[derive(Clone, Debug)]
 pub struct SimProbeFailure {
+    pub kind: SimFailureKind,
     pub failure_reason: String,
     pub summary: MultiNodeRunSummary,
 }
@@ -3117,6 +3134,10 @@ pub struct SimProbeFailure {
 /// 2. **Turn-Horizon Prefix Truncation**: binary-searches `max_turns` to the shortest failing prefix;
 /// 3. **Schedule-Switch Coalescing**: tests larger `burst_turns` (`[16, 8, 4, 2]`) to collapse
 ///    interleaving switches down to a minimal human-readable counterexample.
+///
+/// Every phase keeps a candidate only when it fails with the original run's
+/// [`SimFailureKind`]: a horizon too short for the entry point to finish is a
+/// different failure, not a smaller reproducer of the original one.
 #[allow(clippy::too_many_arguments)]
 pub fn shrink_sim_counterexample<F>(
     scenario: &str,
@@ -3132,6 +3153,10 @@ where
     F: FnMut(&[SimFaultEntry], usize, usize) -> Option<SimProbeFailure>,
 {
     let mut best_failure = run_probe(initial_faults, initial_max_turns, 1)?;
+    let kind = best_failure.kind;
+    let mut run_probe = |faults: &[SimFaultEntry], max_turns, burst| {
+        run_probe(faults, max_turns, burst).filter(|failure| failure.kind == kind)
+    };
     let mut best_faults: Vec<SimFaultEntry> = initial_faults.to_vec();
 
     // Phase 1: Zeller's `ddmin` over `best_faults`:
@@ -3538,6 +3563,56 @@ mod tests {
         };
         assert!(fabric.upgrade().is_none(), "simulation retained its fabric");
         assert!(dirs.iter().all(|dir| dir.upgrade().is_none()));
+    }
+
+    fn probe_failure(kind: SimFailureKind, turns: usize) -> SimProbeFailure {
+        SimProbeFailure {
+            kind,
+            failure_reason: format!("{kind:?}"),
+            summary: MultiNodeRunSummary {
+                turns,
+                schedule_switches: 0,
+                virtual_ms: 0,
+                trace_digest: 0,
+                net_delivered_and_dropped: (0, 0),
+                causal_steps: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn shrinking_keeps_only_candidates_that_fail_the_same_way() {
+        // The invariant breaks only after 40 turns; any shorter horizon or a
+        // run without the one causal fault fails differently, by not finishing.
+        let fault = |step| SimFaultEntry {
+            step,
+            kind: "drop_rate".into(),
+            node_a: "a@sim".into(),
+            node_b: "b@sim".into(),
+            param: 50,
+            detail: String::new(),
+        };
+        let faults = [fault(1), fault(2), fault(3), fault(4)];
+        let shrunk = shrink_sim_counterexample(
+            "probe",
+            7,
+            &["a@sim", "b@sim"],
+            1,
+            1_000,
+            100,
+            &faults,
+            |candidate, max_turns, _burst| {
+                if max_turns >= 40 && candidate.iter().any(|f| f.step == 3) {
+                    Some(probe_failure(SimFailureKind::InvariantFailed, 40))
+                } else {
+                    Some(probe_failure(SimFailureKind::Incomplete, max_turns))
+                }
+            },
+        )
+        .expect("the original run fails");
+        assert_eq!(shrunk.failure_reason, "InvariantFailed");
+        assert_eq!(shrunk.faults, [fault(3)]);
+        assert_eq!(shrunk.max_turns, 40);
     }
 
     #[test]

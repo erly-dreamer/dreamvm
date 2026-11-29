@@ -24,7 +24,7 @@ use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::{CodeServer, beam_loader};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_exec::sim_cluster_multi::{
-    MultiNodeSimCluster, SimProbeFailure, shrink_sim_counterexample,
+    MultiNodeSimCluster, SimFailureKind, SimProbeFailure, shrink_sim_counterexample,
 };
 use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
 use erly_crashdump::sim_reproducer::{SimFaultEntry, read_sim_reproducer, write_sim_reproducer};
@@ -563,6 +563,7 @@ fn multinode_sim_bit_identical_determinism_timeout_compression_fifo_and_ddmin_sh
         let sum = cl.run_until_quiescent(1_000, max_turns);
         let rec = cl.nodes[0].completed_record(target)?;
         rec.uncaught_exception.as_ref().map(|_| SimProbeFailure {
+            kind: SimFailureKind::UncaughtException,
             failure_reason: format!("{:?}", rec.exit_reason),
             summary: sum,
         })

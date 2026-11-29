@@ -13,7 +13,7 @@ use erly_crashdump::sim_reproducer::{
 
 use crate::provenance::digest_str_fnv1a;
 use crate::sim_cluster_multi::{
-    MAX_SIM_NODES, MultiNodeSimCluster, SimProbeFailure, shrink_sim_counterexample,
+    MAX_SIM_NODES, MultiNodeSimCluster, SimFailureKind, SimProbeFailure, shrink_sim_counterexample,
 };
 
 fn parse_mfa(mfa: &str) -> Option<(&str, &str, u8)> {
@@ -248,6 +248,7 @@ pub fn reconstruct_sim_scenario_from_incident(
                 })
             })?;
             return Some(SimProbeFailure {
+                kind: SimFailureKind::Incident,
                 failure_reason: format!("incident:{}", matching.exit_reason),
                 summary,
             });
@@ -255,6 +256,7 @@ pub fn reconstruct_sim_scenario_from_incident(
         if let Some(rec) = cluster.nodes[0].completed_record(pid) {
             if rec.uncaught_exception.is_some() {
                 return Some(SimProbeFailure {
+                    kind: SimFailureKind::UncaughtException,
                     failure_reason: format!("uncaught_exception:{:?}", rec.exit_reason),
                     summary,
                 });
@@ -273,6 +275,7 @@ pub fn reconstruct_sim_scenario_from_incident(
                     .unwrap_or(false);
                 if is_err {
                     return Some(SimProbeFailure {
+                        kind: SimFailureKind::InvariantFailed,
                         failure_reason: format!("invariant_failed:{ret:?}"),
                         summary,
                     });
@@ -282,6 +285,7 @@ pub fn reconstruct_sim_scenario_from_incident(
         for sim in &cluster.nodes {
             if let Some(last_inc) = sim.dir.incidents.recent().last() {
                 return Some(SimProbeFailure {
+                    kind: SimFailureKind::Incident,
                     failure_reason: format!("incident:{}", last_inc.exit_reason),
                     summary,
                 });

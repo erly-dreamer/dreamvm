@@ -131,14 +131,17 @@ dreamvm test --sim --replay split_brain.sim.cbor
 
 The shrinker removes all six random faults (`shrunk 6 -> 0 faults`), because
 the scenario's own one-way split is enough to cause the bug. It then
-shortens the run as far as any failure remains. In this release that second
-pass accepts any failure, including a run cut off before the entry point
-finishes, so the saved reproducer reports
-`entrypoint_did_not_complete_within_1_turns` rather than the split-brain
-result. `--replay` still runs it twice and confirms the trace digest is
+shortens the run to the fewest turns that still end in the same split-brain
+result, and the replay reports it:
+
+```text
+reproduced counterexample (seed=0x0000000051a02026, faults=0, digest=0x035f60e4696ac47b, deterministic=true): invariant_failed:{error,{split_brain,[{'node_c@sim',2},{'node_b@sim',1}]}}
+```
+
+`--replay` runs the reproducer twice and confirms the trace digest is
 identical (`deterministic=true`). The Rust test
 `unfenced_lease_lets_two_workers_commit_after_a_one_way_split` checks the
-split-brain result itself for several seeds.
+split-brain result for several seeds.
 
 Standard tools work too: `rebar3 eunit` in this directory, and `cargo test`
 in `rust/`.
