@@ -308,3 +308,58 @@ fn a_monitor_from_a_dropped_body_does_not_outlive_it() {
     assert!(target.is_alive());
     let _ = vm.stop_blocking();
 }
+
+#[test]
+fn installed_monitors_hear_of_an_exit_before_queued_ones() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+    // The target's last turn blocks its scheduler until told to return, so a
+    // monitor sent meanwhile stays queued in its inbox, undrained, when it exits.
+    let (in_last_turn_tx, in_last_turn) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let target = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            ctx.ready();
+            let _ = ctx.recv::<OwnedTerm>().await;
+            in_last_turn_tx.send(()).expect("test listens");
+            release_rx.recv().expect("test releases");
+            Ok(())
+        }))
+        .expect("target starts");
+    let target_pid = target.pid();
+    let (installed, queued, order) = caller()
+        .block_on(node.with_process(async |ctx| {
+            let installed = ctx.monitor(&target_pid).expect("monitor");
+            ctx.send(target_pid.clone(), atom("go"))
+                .await
+                .expect("send go");
+            in_last_turn.recv().expect("target in its last turn");
+            let queued = ctx.monitor(&target_pid).expect("second monitor");
+            release.send(()).expect("release the target");
+            let mut order = Vec::new();
+            while order.len() < 2 {
+                match ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await {
+                    Ok(Delivery::Down {
+                        mref, reason_atom, ..
+                    }) => order.push((mref, reason_atom)),
+                    Ok(_) => {}
+                    Err(error) => panic!("no DOWN: {error:?}"),
+                }
+            }
+            (installed, queued, order)
+        }))
+        .expect("body returns");
+    // OTP tells the monitors the process held before it answers signals still
+    // queued for it, which get `noproc`.
+    assert_eq!(
+        order,
+        [
+            (installed.reference().clone(), Some("normal".to_owned())),
+            (queued.reference().clone(), Some("noproc".to_owned())),
+        ]
+    );
+    assert_eq!(
+        vm.stop_blocking(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+}

@@ -526,7 +526,9 @@ impl NativeShardState {
         // to this process before any link or monitor hears of the exit, so an
         // observer that saw the `DOWN` finds the process dead and its timers
         // gone (OTP's `erts_cancel_bif_timers` runs before exit signals go out).
-        self.dir.begin_exit(actor_pid);
+        // Signals queued after the last drain are answered below, once the
+        // installed links and monitors have been told.
+        let queued = self.dir.begin_exit(actor_pid);
         if actor.hot.active_timer.is_some() {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
@@ -602,6 +604,9 @@ impl NativeShardState {
                     reason: exit_signal_reason.clone(),
                 },
             );
+        }
+        if let Some(queued) = queued {
+            self.dir.answer_signals_after_exit(actor_pid, queued);
         }
 
         self.results

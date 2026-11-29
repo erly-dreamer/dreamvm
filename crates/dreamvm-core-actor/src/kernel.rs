@@ -4811,23 +4811,22 @@ impl PidSlotDirectory {
     /// alive, as OTP's `ERTS_PSFLG_EXITING` makes `is_process_alive_1`
     /// (erl_bif_info.c) wait for the termination, and a signal sent from here on
     /// gets the answer an exited process gives. [`Self::release_pid`] frees the slot.
-    pub fn begin_exit(&self, pid: RawWord) {
-        let Some((sched, generation, slot_idx)) = pid.as_pid() else {
-            return;
-        };
-        let Some(slot) = self
+    ///
+    /// Returns the signals still queued for the process. The caller answers them
+    /// with [`Self::answer_signals_after_exit`] after it has sent the exit and
+    /// `DOWN` signals of the links and monitors the process had installed, which
+    /// OTP notifies first.
+    #[must_use = "answer the queued signals with `answer_signals_after_exit`"]
+    pub fn begin_exit(&self, pid: RawWord) -> Option<Vec<SignalEnvelope, OriginAlloc<Processes>>> {
+        let (sched, generation, slot_idx) = pid.as_pid()?;
+        let slot = self
             .shards
             .get(sched as usize)
-            .and_then(|shard| shard.slot_arc(slot_idx))
-        else {
-            return;
-        };
+            .and_then(|shard| shard.slot_arc(slot_idx))?;
         let timers = self.cancel_bif_timers_of(&slot, generation);
         let residual = slot.close_inbox(generation, false);
         drop(timers);
-        if let Some(residual) = residual {
-            self.answer_signals_after_exit(pid, residual);
-        }
+        residual
     }
 
     /// Releases a current reservation, including one already closed by
@@ -7009,7 +7008,7 @@ mod kernel_tests {
     fn pid_release_requires_the_current_reservation() {
         let dir = PidSlotDirectory::new(1, 1, 2, 3);
         let (_, first, index) = dir.reserve_pid_on(0);
-        dir.begin_exit(first);
+        let _ = dir.begin_exit(first);
         dir.release_pid(first);
         dir.release_pid(first);
         assert_eq!(dir.live_actors.load(Ordering::Relaxed), 0);
@@ -7077,7 +7076,7 @@ mod kernel_tests {
         assert_eq!(dir.earliest_bif_timer_deadline(), Some(10));
 
         // A BEAM exit ends liveness first; a native process may only release its pid.
-        dir.begin_exit(exiting);
+        let _ = dir.begin_exit(exiting);
         dir.release_pid(native);
         assert_eq!(dir.read_bif_timer(1), None);
         assert_eq!(dir.read_bif_timer(2), None);

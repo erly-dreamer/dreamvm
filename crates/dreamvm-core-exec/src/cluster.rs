@@ -12741,7 +12741,9 @@ impl SchedulerShard {
                 reset_epoch,
             }
         });
-        self.dir.begin_exit(pid);
+        // Liveness ends and the process's timers go now; signals still queued for
+        // it are answered once its links and monitors have heard of the exit.
+        let queued = self.dir.begin_exit(pid);
         // Tables pass to their heirs and owner-tracked Rust resources run `on_owner_down`
         // BEFORE `drop(actor)` / GC `force_close` (`on_exit_release_tables` + `on_exit_owner_resources`).
         if let Some(subs) = self.dir.subsystems() {
@@ -12770,6 +12772,9 @@ impl SchedulerShard {
                     reason: reason.clone(),
                 },
             );
+        }
+        if let Some(queued) = queued {
+            self.dir.answer_signals_after_exit(pid, queued);
         }
         // An exiting process removes the monitors it holds, as OTP's
         // `erts_proc_exit_handle_monitor` (`erl_monitor_link.c`) does, so targets stop
