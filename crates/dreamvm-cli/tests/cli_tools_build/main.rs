@@ -30,6 +30,7 @@ mod dream_rebar3_compile;
 #[cfg(unix)]
 mod dream_run_project_leaf;
 mod dream_snmpc_mib_compile_diff;
+mod dream_test_project_cli;
 mod dream_test_sim_cli;
 mod dream_typer_opaque_diff;
 mod dream_xref_live_analysis_diff;

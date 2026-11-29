@@ -97,31 +97,55 @@ pub(crate) fn run(args: TestArgs) -> ExitCode {
     };
     match result {
         Ok(code) => code,
-        Err(message) => {
+        Err(TestError::Usage(message)) => {
             eprintln!("dreamvm test: {message}");
             ExitCode::from(EXIT_USAGE)
+        }
+        Err(TestError::Failed(message)) => {
+            eprintln!("dreamvm test: {message}");
+            ExitCode::FAILURE
         }
     }
 }
 
-fn exit_code(code: i32) -> ExitCode {
-    ExitCode::from(u8::try_from(code).unwrap_or(1))
+/// Why `dreamvm test` stopped before its suites passed.
+enum TestError {
+    /// The invocation or project configuration is invalid (exit 2).
+    Usage(String),
+    /// Preparing the project or running a suite failed (exit 1).
+    Failed(String),
 }
 
-fn discover(args: &TestArgs) -> Result<Option<Project>, String> {
+impl From<String> for TestError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+/// Every failing suite exits 1, whatever status its runner used.
+fn exit_code(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn discover(args: &TestArgs) -> Result<Option<Project>, TestError> {
     Project::discover(
         args.manifest.as_deref(),
         args.profile.as_deref(),
         args.locked,
         SubcommandKind::Test,
     )
+    .map_err(TestError::Usage)
 }
 
 // ---------------------------------------------------------------------------
 // `--sim`
 // ---------------------------------------------------------------------------
 
-fn run_sim(args: &TestArgs) -> Result<ExitCode, String> {
+fn run_sim(args: &TestArgs) -> Result<ExitCode, TestError> {
     let project = discover(args)?;
     let mut pa = Vec::new();
     let mut scenarios = Vec::new();
@@ -138,11 +162,12 @@ fn run_sim(args: &TestArgs) -> Result<ExitCode, String> {
     }
     let many = scenarios.len() > 1;
     let mut failed = false;
-    for scenario in &scenarios {
+    for (ordinal, scenario) in (1..).zip(&scenarios) {
         let function = scenario.function.as_deref().unwrap_or("sim_entry");
         let reproducer = if many {
             Some(scenario_reproducer_path(
                 args.out_reproducer.as_deref(),
+                ordinal,
                 &scenario.module,
                 function,
             ))
@@ -209,11 +234,17 @@ fn sim_options(
     }
 }
 
-/// `<module>_<function>.sim.cbor`, or `<stem>_<module>_<function>.sim.cbor`
-/// beside `--out-reproducer`.
-fn scenario_reproducer_path(base: Option<&Path>, module: &str, function: &str) -> PathBuf {
+/// `<module>_<function>_<n>.sim.cbor` for the `n`th `[[test.sim]]` scenario,
+/// or `<stem>_<module>_<function>_<n>.sim.cbor` beside `--out-reproducer`.
+/// The ordinal keeps two scenarios with the same entry apart.
+fn scenario_reproducer_path(
+    base: Option<&Path>,
+    ordinal: usize,
+    module: &str,
+    function: &str,
+) -> PathBuf {
     let Some(base) = base else {
-        return PathBuf::from(format!("{module}_{function}.sim.cbor"));
+        return PathBuf::from(format!("{module}_{function}_{ordinal}.sim.cbor"));
     };
     let name = base
         .file_name()
@@ -223,14 +254,14 @@ fn scenario_reproducer_path(base: Option<&Path>, module: &str, function: &str) -
         .strip_suffix(".sim.cbor")
         .or_else(|| name.rsplit_once('.').map(|(stem, _)| stem))
         .unwrap_or(name);
-    base.with_file_name(format!("{stem}_{module}_{function}.sim.cbor"))
+    base.with_file_name(format!("{stem}_{module}_{function}_{ordinal}.sim.cbor"))
 }
 
 // ---------------------------------------------------------------------------
 // BEAM and Rust suites
 // ---------------------------------------------------------------------------
 
-fn run_suites(args: &TestArgs) -> Result<ExitCode, String> {
+fn run_suites(args: &TestArgs) -> Result<ExitCode, TestError> {
     let Some(project) = discover(args)? else {
         return run_without_project(args);
     };
@@ -239,7 +270,7 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, String> {
     let run_beam = !args.rust && !beam_projects.is_empty();
     let run_rust = !args.beam && rust_manifest.is_some();
     if !run_beam && !run_rust {
-        return Err(format!(
+        return Err(TestError::Usage(format!(
             "{} configures no {} test suite; set `[project] beam` or `[rust] manifest`",
             project.manifest_path.display(),
             if args.rust {
@@ -249,13 +280,13 @@ fn run_suites(args: &TestArgs) -> Result<ExitCode, String> {
             } else {
                 "BEAM or Rust"
             }
-        ));
+        )));
     }
     if run_beam && run_rust && !args.runner_args.is_empty() {
-        return Err(
+        return Err(TestError::Usage(
             "arguments after `--` go to one test runner; pass `--rust` or `--beam` to choose it"
                 .to_owned(),
-        );
+        ));
     }
 
     let native = if run_beam {
@@ -408,7 +439,7 @@ fn run_cargo_test(
 }
 
 /// Outside a project: the build file in the current directory picks the runner.
-fn run_without_project(args: &TestArgs) -> Result<ExitCode, String> {
+fn run_without_project(args: &TestArgs) -> Result<ExitCode, TestError> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot read the current directory: {error}"))?;
     let detected = [
@@ -424,18 +455,28 @@ fn run_without_project(args: &TestArgs) -> Result<ExitCode, String> {
             dir: cwd,
             tool: None,
         };
-        return run_beam_suite(&project, &[], &args.filters, &args.runner_args).map(exit_code);
+        return Ok(exit_code(run_beam_suite(
+            &project,
+            &[],
+            &args.filters,
+            &args.runner_args,
+        )?));
     }
     if cwd.join("Cargo.toml").is_file() {
         let manifest = cwd.join("Cargo.toml");
-        return run_cargo_test(&cwd, &manifest, &[], &args.filters, &args.runner_args)
-            .map(exit_code);
+        return Ok(exit_code(run_cargo_test(
+            &cwd,
+            &manifest,
+            &[],
+            &args.filters,
+            &args.runner_args,
+        )?));
     }
-    Err(
+    Err(TestError::Usage(
         "no `dreamvm.toml`, `mix.exs`, `gleam.toml`, `rebar.config`, or `Cargo.toml` found here; \
          run `dreamvm init` to configure a project, or `dreamvm test --sim` for a simulation"
             .to_owned(),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -460,12 +501,16 @@ mod tests {
     #[test]
     fn scenario_reproducers_never_collide() {
         assert_eq!(
-            scenario_reproducer_path(None, "m", "f"),
-            PathBuf::from("m_f.sim.cbor")
+            scenario_reproducer_path(None, 1, "m", "f"),
+            PathBuf::from("m_f_1.sim.cbor")
+        );
+        assert_ne!(
+            scenario_reproducer_path(None, 1, "m", "f"),
+            scenario_reproducer_path(None, 2, "m", "f"),
         );
         assert_eq!(
-            scenario_reproducer_path(Some(Path::new("out/fail.sim.cbor")), "m", "f"),
-            PathBuf::from("out/fail_m_f.sim.cbor")
+            scenario_reproducer_path(Some(Path::new("out/fail.sim.cbor")), 2, "m", "f"),
+            PathBuf::from("out/fail_m_f_2.sim.cbor")
         );
     }
 
