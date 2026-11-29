@@ -1024,10 +1024,10 @@ pub mod prelude {
     pub use crate::introspection::Inspect;
     pub use crate::messaging::{Delivery, DownObject, Request};
     pub use crate::process::{
-        AsyncCall, AsyncHandleCall, Atom, BirthMonitorReceipt, CallbackCtx, CallbackError,
-        CallbackResult, Child, Fun, FunControl, HandleCall, NoMessage, Node, NodeName, Pid,
-        ProcessDest, ProcessExit, ProcessHandle, ProcessSpec, SerializedServiceContext,
-        ServiceContext, ServiceInitContext, ServiceSpec, SupervisorSpec, TypedAction,
-        TypedCallReply, TypedGenServer, async_calls, atom, calls, mfa,
+        AsyncCall, AsyncHandleCall, Atom, BirthMonitorReceipt, CallError, CallbackCtx,
+        CallbackError, CallbackResult, Child, Fun, FunControl, HandleCall, NoMessage, Node,
+        NodeName, Pid, ProcessDest, ProcessExit, ProcessHandle, ProcessSpec,
+        SerializedServiceContext, ServiceContext, ServiceInitContext, ServiceSpec, SpawnError,
+        SupervisorSpec, TypedAction, TypedCallReply, TypedGenServer, async_calls, atom, calls, mfa,
     };
 }

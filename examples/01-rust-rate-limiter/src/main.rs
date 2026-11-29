@@ -9,7 +9,6 @@ mod rate_limiter;
 use std::time::Duration;
 
 use dreamvm::prelude::*;
-use dreamvm::process::{CallError, SpawnError};
 use rate_limiter::{CheckQuota, GrantBurstCredits, QuotaDecision, RateLimiter};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;

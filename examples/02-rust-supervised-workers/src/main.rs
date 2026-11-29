@@ -9,7 +9,6 @@ mod webhook_worker;
 use std::time::Duration;
 
 use dreamvm::prelude::*;
-use dreamvm::process::CallError;
 use protocol::{DeliverWebhook, DeliveryReceipt, SimulatedUpstream};
 use supervisor_tree::{PRIORITY_WORKER, WEBHOOK_WORKER};
 

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use dreamvm::prelude::*;
-use dreamvm::process::{RestartType, SpawnError};
+use dreamvm::process::RestartType;
 
 use crate::fiber_coordinator::COORDINATOR;
 use crate::protocol::{CoordinatorMessage, DigestReport, VerifyDigest};
