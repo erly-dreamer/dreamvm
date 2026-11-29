@@ -84,7 +84,8 @@ pub struct DevArgs {
     #[arg(skip)]
     pub(crate) managed_beam: Vec<crate::project::BeamProject>,
 
-    /// The Cargo manifest of a Rust-outer project's binary (`None` uses `PATH/Cargo.toml`).
+    /// The project's Cargo manifest: a Rust-outer project's binary, or the
+    /// `[rust] manifest` of a BEAM-outer project (`None` uses `PATH/Cargo.toml`).
     #[arg(skip)]
     pub(crate) rust_manifest: Option<PathBuf>,
 
@@ -247,7 +248,7 @@ impl GlobalDevSession {
 /// background watcher and terminal shortcuts act directly on the live VM.
 pub fn attach_live_node_to_dev_session(vm: &VmIsolate, node: Node) {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Ok(session) = ensure_global_dev_session(&cwd) else {
+    let Ok(session) = ensure_global_dev_session(&cwd, &cwd) else {
         return;
     };
     let handle = LiveVmDevHandle {
@@ -281,11 +282,16 @@ pub fn activate_implicit_mix_iex_dev_mode() {
     }
     DEV_MODE_ACTIVE.store(true, Ordering::Release);
     if let Ok(cwd) = std::env::current_dir() {
-        let _ = ensure_global_dev_session(&cwd);
+        let _ = ensure_global_dev_session(&cwd, &cwd);
     }
 }
 
-fn ensure_global_dev_session(project_root: &Path) -> Result<Arc<GlobalDevSession>, String> {
+/// The process-wide dev session. Its leaf builds use the Cargo configuration
+/// seen from `cargo_dir`, the directory of the project's Cargo manifest.
+fn ensure_global_dev_session(
+    project_root: &Path,
+    cargo_dir: &Path,
+) -> Result<Arc<GlobalDevSession>, String> {
     let mut guard = GLOBAL_DEV_SESSION
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -296,7 +302,7 @@ fn ensure_global_dev_session(project_root: &Path) -> Result<Arc<GlobalDevSession
         cargo_target_dir,
         work_dir,
         dream_crates_dir,
-    } = crate::project::LeafBuildDirs::for_project(project_root)?;
+    } = crate::project::LeafBuildDirs::for_cargo_dir(cargo_dir)?;
     let registry = Arc::new(crate::project::new_leaf_registry(
         &work_dir.join("generations"),
     ));
@@ -346,7 +352,7 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
     cs.set_dev_reload_enabled(true);
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Ok(session) = ensure_global_dev_session(&cwd) else {
+    let Ok(session) = ensure_global_dev_session(&cwd, &cwd) else {
         return;
     };
     let rustler_lease = vm.rustler_lease();
@@ -2816,6 +2822,7 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
         }
         ProjectShape::Beam => {
             args.project_leaves = Some(project.leaf_crates());
+            args.rust_manifest = project.rust_manifest();
             args.project_env = project.child_env("dev", None);
             let primary = project.beam_projects().into_iter().next();
             let (root, tool) = match primary {
@@ -2861,7 +2868,12 @@ fn run_beam_outer(
     bundle: RuntimeBundle,
     overlay: Option<DevOverlayServer>,
 ) -> ExitCode {
-    let session = match ensure_global_dev_session(root) {
+    let cargo_dir = args
+        .rust_manifest
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(root);
+    let session = match ensure_global_dev_session(root, cargo_dir) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("dreamvm dev: {err}");
@@ -3425,7 +3437,13 @@ fn run_rust_outer(
     args: &DevArgs,
     overlay: Option<DevOverlayServer>,
 ) -> ExitCode {
-    let target_dir = crate::project::cargo_target_dir(root);
+    let target_dir = match crate::project::cargo_target_dir(outer_crate_root(root, args)) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(err) =
         crate::project::compile_beam_projects(&args.managed_beam, "dev", &args.project_env)
     {

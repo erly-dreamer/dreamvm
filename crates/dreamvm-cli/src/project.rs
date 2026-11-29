@@ -185,6 +185,15 @@ impl Project {
             .collect()
     }
 
+    /// The directory whose Cargo configuration Rust builds use: that of
+    /// `[rust] manifest`, else the project directory.
+    pub(crate) fn cargo_dir(&self) -> PathBuf {
+        self.rust_manifest()
+            .as_deref()
+            .and_then(Path::parent)
+            .map_or_else(|| self.dir.clone(), Path::to_path_buf)
+    }
+
     /// `[rust] manifest`, or `Cargo.toml` beside `dreamvm.toml`.
     pub(crate) fn rust_manifest(&self) -> Option<PathBuf> {
         match &self.config().rust_manifest {
@@ -301,7 +310,7 @@ impl Project {
         let leaves = self.leaf_crates();
         let mut prep = NativePrep::default();
         if !leaves.is_empty() {
-            let dirs = LeafBuildDirs::for_project(&self.dir)?;
+            let dirs = LeafBuildDirs::for_cargo_dir(&self.cargo_dir())?;
             for leaf in &leaves {
                 eprintln!("dreamvm: building Rust crate `{}`", leaf.package_name);
                 let cdylib = build_dev_leaf_cdylib(
@@ -646,27 +655,43 @@ pub(crate) fn find_on_path(tool: &str) -> Option<PathBuf> {
         .find(|candidate| this.is_none() || candidate.canonicalize().ok() != this)
 }
 
-/// The target directory Cargo itself would use from `project_root`, which
+/// The target directory Cargo itself would use from `cargo_dir`, which
 /// honours `CARGO_TARGET_DIR` and `build.target-dir` in `.cargo/config.toml`,
-/// or `<project>/_build/dream-dev-target` when no Cargo manifest is in reach.
-pub(crate) fn cargo_target_dir(project_root: &Path) -> PathBuf {
-    cargo_metadata_target_dir(project_root)
-        .unwrap_or_else(|| project_root.join("_build/dream-dev-target"))
-}
-
-fn cargo_metadata_target_dir(dir: &Path) -> Option<PathBuf> {
+/// or `<cargo_dir>/_build/dream-dev-target` when no `Cargo.toml` is in
+/// `cargo_dir` or a parent.
+///
+/// # Errors
+///
+/// Returns Cargo's diagnostic when a manifest is in reach but `cargo metadata`
+/// fails, for example on a malformed `Cargo.toml` or `.cargo/config.toml`.
+pub(crate) fn cargo_target_dir(cargo_dir: &Path) -> Result<PathBuf, String> {
+    if !cargo_dir
+        .ancestors()
+        .any(|dir| dir.join("Cargo.toml").is_file())
+    {
+        return Ok(cargo_dir.join("_build/dream-dev-target"));
+    }
     let output = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(dir)
-        .stderr(std::process::Stdio::null())
+        .current_dir(cargo_dir)
         .output()
+        .map_err(|error| format!("cannot run `cargo metadata`: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`cargo metadata` in {} failed:\n{}",
+            cargo_dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
+    }
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
         .ok()
-        .filter(|output| output.status.success())?;
-    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    metadata
-        .get("target_directory")
-        .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
+        .and_then(|metadata| {
+            metadata
+                .get("target_directory")?
+                .as_str()
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| "`cargo metadata` printed no target_directory".to_owned())
 }
 
 /// Directories used to build leaf crates for in-process loading.
@@ -677,16 +702,18 @@ pub(crate) struct LeafBuildDirs {
 }
 
 impl LeafBuildDirs {
-    /// Cargo's target directory for the project (see [`cargo_target_dir`]),
-    /// its `dream-dev-rustler` work directory, and the DREAM crate sources the
+    /// Cargo's target directory as seen from `cargo_dir`, the directory of the
+    /// project's Cargo manifest (see [`cargo_target_dir`]), its
+    /// `dream-dev-rustler` work directory, and the DREAM crate sources the
     /// wrappers link against.
     ///
     /// # Errors
     ///
-    /// Returns a message when the work directory cannot be created or the
-    /// DREAM sources cannot be located or extracted.
-    pub(crate) fn for_project(project_root: &Path) -> Result<Self, String> {
-        let cargo_target_dir = cargo_target_dir(project_root);
+    /// Returns a message when Cargo cannot report its target directory, the
+    /// work directory cannot be created, or the DREAM sources cannot be
+    /// located or extracted.
+    pub(crate) fn for_cargo_dir(cargo_dir: &Path) -> Result<Self, String> {
+        let cargo_target_dir = cargo_target_dir(cargo_dir)?;
         let work_dir = cargo_target_dir.join("dream-dev-rustler");
         std::fs::create_dir_all(&work_dir)
             .map_err(|error| format!("cannot create {}: {error}", work_dir.display()))?;
@@ -937,7 +964,7 @@ mod tests {
             Some(dir) => PathBuf::from(dir),
             None => tmp.path().join("shared-target"),
         };
-        assert_eq!(cargo_target_dir(tmp.path()), expected);
+        assert_eq!(cargo_target_dir(tmp.path()), Ok(expected));
     }
 
     #[test]
@@ -945,7 +972,41 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
             cargo_target_dir(tmp.path()),
-            tmp.path().join("_build/dream-dev-target")
+            Ok(tmp.path().join("_build/dream-dev-target"))
         );
+    }
+
+    #[test]
+    fn a_nested_rust_manifest_selects_its_own_cargo_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("dreamvm.toml"),
+            "[project]\nname = \"app\"\nruntime = \"otp\"\n\n[rust]\nmanifest = \"nested/Cargo.toml\"\n",
+        );
+        write(
+            &tmp.path().join("nested/Cargo.toml"),
+            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n",
+        );
+        write(&tmp.path().join("nested/src/lib.rs"), "\n");
+        write(
+            &tmp.path().join("nested/.cargo/config.toml"),
+            "[build]\ntarget-dir = \"nested-target\"\n",
+        );
+        let project = load(tmp.path());
+        assert_eq!(project.cargo_dir(), tmp.path().join("nested"));
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(
+                cargo_target_dir(&project.cargo_dir()),
+                Ok(tmp.path().join("nested/nested-target"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_cargo_metadata_failure_is_reported_rather_than_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("Cargo.toml"), "[package\n");
+        let error = cargo_target_dir(tmp.path()).expect_err("a broken manifest is an error");
+        assert!(error.contains("Cargo.toml"), "{error}");
     }
 }
