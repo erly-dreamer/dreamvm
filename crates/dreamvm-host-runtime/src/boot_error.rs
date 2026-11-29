@@ -31,7 +31,7 @@ pub enum SchedulerRuntimeError {
 #[derive(Debug, thiserror::Error)]
 pub enum BootExecError {
     /// A boot `apply` step raised or returned an error.
-    #[error("boot apply {mfa} failed")]
+    #[error("boot apply {mfa} failed: {}", reason.display_limited(1024))]
     ApplyFailed {
         /// Failed `M:F/A`.
         mfa: Mfa,
@@ -50,7 +50,7 @@ pub enum BootExecError {
         application: Atom,
     },
     /// Starting a kernel process (`application_controller`, `logger`, etc.) failed.
-    #[error("boot kernel_process '{name}' failed")]
+    #[error("boot kernel_process '{name}' failed: {}", reason.display_limited(1024))]
     KernelProcess {
         /// Kernel process registered name.
         name: Atom,
