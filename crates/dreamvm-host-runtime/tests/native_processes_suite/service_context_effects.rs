@@ -46,6 +46,12 @@ impl TypedGenServer for Recorder {
     type Info = OwnedTerm;
 
     fn handle_cast(&mut self, msg: OwnedTerm, ctx: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        // Resources this service creates are owned by this very process.
+        let me = ctx.self_pid();
+        assert_eq!(
+            Some(ctx.resource_owner().pid().raw()),
+            RawWord::local_pid_from_numbers(me.id(), me.serial())
+        );
         if let Ok((_, gone)) = msg.decode::<(Atom, erly_symbols::Pid)>() {
             // A gone pid yields an immediate noproc DOWN.
             ctx.monitor(&gone).expect("monitor");
