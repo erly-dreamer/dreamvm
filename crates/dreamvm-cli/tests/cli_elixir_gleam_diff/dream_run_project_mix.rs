@@ -308,3 +308,56 @@ fn build_verify_specs_checks_a_rust_outer_project_with_the_manifest_elixir_befor
         "a build that fails its spec check must not publish"
     );
 }
+
+#[test]
+fn build_compiles_mix_with_the_companion_modules_already_loaded() {
+    let project = support::tempdir("build-mix-companions");
+    std::fs::create_dir(project.join(".git")).expect("mark repository root");
+    std::fs::create_dir_all(project.join("src")).expect("create src");
+    std::fs::create_dir_all(project.join("beam/lib")).expect("create beam/lib");
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"bif_shop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+    // Read by companion discovery, never compiled.
+    std::fs::write(
+        project.join("src/bifs.rs"),
+        "#[bif(module = \"probe_bif\", arity = 2)]\nfn sum(_ctx: u8, _args: u8) {}\n",
+    )
+    .expect("write bifs.rs");
+    // A release compile that treats the undefined-module warning as an error.
+    std::fs::write(
+        project.join("beam/mix.exs"),
+        "defmodule BifShop.MixProject do\n  use Mix.Project\n\n  \
+         def project, do: [app: :bif_shop, version: \"0.1.0\", elixir: \"~> 1.20\", deps: [], \
+         elixirc_options: [warnings_as_errors: true]]\n\n  \
+         def application, do: []\nend\n",
+    )
+    .expect("write mix.exs");
+    std::fs::write(
+        project.join("beam/lib/bif_shop.ex"),
+        "defmodule BifShop do\n  def sum(a, b), do: :probe_bif.sum(a, b)\nend\n",
+    )
+    .expect("write module");
+    std::fs::write(
+        project.join("dreamvm.toml"),
+        "[project]\nname = \"bif_shop\"\nruntime = \"elixir\"\n\
+         beam = { kind = \"mix\", project = \"beam\" }\n\n\
+         [rust]\nmanifest = \"Cargo.toml\"\ncompanion_modules = [\"probe_bif\"]\n",
+    )
+    .expect("write dreamvm.toml");
+
+    let target = support::tempdir("build-mix-companions-target");
+    let mut build = Command::new(support::dream_bin());
+    build
+        .arg("build")
+        .current_dir(&*project)
+        .env_remove("DREAMVM_CONFIG")
+        .env("CARGO_TARGET_DIR", &*target);
+    let output = support::output_bounded(&mut build, Duration::from_secs(120));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "dreamvm build failed:\n{stderr}");
+    assert!(!stderr.contains("probe_bif.sum/2 is undefined"), "{stderr}");
+}

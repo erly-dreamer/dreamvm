@@ -29,7 +29,7 @@ pub(crate) const PRELOAD_CDYLIBS_ENV: &str = "DREAMVM_PRELOAD_CDYLIBS";
 
 /// The `.beam` for the `DreamVM.LiveView.Adapter` module that
 /// `dreamvm-liveview` leaf crates call into.
-const LIVEVIEW_ADAPTER_BEAM: &[u8] =
+pub(crate) const LIVEVIEW_ADAPTER_BEAM: &[u8] =
     include_bytes!("../../dreamvm-liveview/fixtures/Elixir.DreamVM.LiveView.Adapter.beam");
 
 /// A loaded `dreamvm.toml` project.

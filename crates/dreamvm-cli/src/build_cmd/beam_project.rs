@@ -201,11 +201,15 @@ impl ProducedApplications {
     }
 }
 
+/// Run every producer. `companion_ebin` holds the companion stubs and the
+/// LiveView adapter, which Mix compiles against (loaded through `ERL_AFLAGS`,
+/// since Mix prunes code paths outside the project's dependencies).
 pub(super) fn produce(
     projects: &[BeamProjectSection],
     manifest_dir: &Path,
     build_workspace: &Path,
     package_cache_override: Option<&Path>,
+    companion_ebin: Option<&Path>,
 ) -> Result<ProducedApplications, BuildError> {
     let tool_environment = (!projects.is_empty())
         .then(ProducerToolEnvironment::install)
@@ -253,6 +257,7 @@ pub(super) fn produce(
                     host_path,
                     producer_path,
                     package_cache.as_ref(),
+                    companion_ebin,
                 )?);
             }
             BeamProjectSection::Rebar3(producer) => {
@@ -366,6 +371,7 @@ fn run_mix_producer(
     host_path: &std::ffi::OsStr,
     producer_path: &std::ffi::OsStr,
     package_cache: Option<&ProducerPackageCache>,
+    companion_ebin: Option<&Path>,
 ) -> Result<Vec<ApplicationSection>, BuildError> {
     let project = resolve_project(manifest_dir, &producer.project, "Mix", "mix.exs")?;
     let tool = resolve_mix_tool(manifest_dir, producer.tool.as_deref(), host_path)?;
@@ -399,9 +405,14 @@ fn run_mix_producer(
         deps_result?;
     }
 
-    let compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"])
+    let mut compile = ProducerCommand::mix(&tool, &project, &workspace, &["compile"])
         .with_package_cache(package_cache, ProducerPackageManager::Mix)
         .with_path(producer_path);
+    if let Some(ebin) = companion_ebin {
+        let inherited = std::env::var_os("ERL_AFLAGS");
+        let aflags = crate::project::companion_erl_aflags(ebin, inherited.as_deref());
+        compile = compile.with_env("ERL_AFLAGS", aflags);
+    }
     let compile_result = run_producer_command(&compile, producer.timeout_seconds);
     ensure_lock_unchanged(&lock_path, lock_before.as_deref(), "Mix")?;
     compile_result?;

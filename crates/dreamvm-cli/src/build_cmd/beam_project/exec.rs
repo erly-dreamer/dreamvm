@@ -232,6 +232,11 @@ impl ProducerCommand {
         }
     }
 
+    pub(super) fn with_env(mut self, name: &str, value: std::ffi::OsString) -> Self {
+        self.env.insert(name.into(), value);
+        self
+    }
+
     pub(super) fn with_path(mut self, path: &std::ffi::OsStr) -> Self {
         self.env.insert("PATH".into(), path.to_owned());
         self

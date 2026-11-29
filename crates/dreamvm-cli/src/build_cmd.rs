@@ -2126,11 +2126,22 @@ fn generate_and_build(
             eprintln!("dreamvm build: {error}");
             EXIT_BUILD_FAILED
         })?;
+        let companions =
+            resolve_companion_modules_for_manifest(manifest, &manifest_dir).map_err(|error| {
+                eprintln!("dreamvm build: {error}");
+                EXIT_BUILD_FAILED
+            })?;
+        let companion_ebin = stage_companion_ebin(manifest, &companions, workspace.path())
+            .map_err(|error| {
+                eprintln!("dreamvm build: {error}");
+                EXIT_BUILD_FAILED
+            })?;
         let produced = beam_project::produce(
             &manifest.beam_projects,
             &manifest_dir,
             workspace.path(),
             options.package_cache,
+            companion_ebin.as_deref(),
         )
         .map_err(|error| {
             eprintln!("dreamvm build: {error}");
@@ -2199,11 +2210,22 @@ fn generate_and_build(
         }
     };
 
+    let companions = resolve_companion_modules_for_manifest(&effective_manifest, &manifest_dir)
+        .map_err(|error| {
+            eprintln!("dreamvm build: {error}");
+            EXIT_BUILD_FAILED
+        })?;
+    let companion_ebin = stage_companion_ebin(&effective_manifest, &companions, crate_dir.path())
+        .map_err(|error| {
+        eprintln!("dreamvm build: {error}");
+        EXIT_BUILD_FAILED
+    })?;
     let produced = beam_project::produce(
         &effective_manifest.beam_projects,
         &manifest_dir,
         crate_dir.path(),
         options.package_cache,
+        companion_ebin.as_deref(),
     )
     .map_err(|error| {
         eprintln!("dreamvm build: {error}");
@@ -2291,6 +2313,7 @@ fn generate_and_build(
         &effective_manifest,
         &manifest_dir,
         crate_dir.path(),
+        &companions,
     ) {
         Ok(bundle) => bundle,
         Err(error) => {
@@ -3058,10 +3081,46 @@ fn resolve_companion_modules_for_manifest(
     .map_err(BuildError::BadApplication)
 }
 
+/// Write the companion stubs, and the LiveView adapter when a native crate
+/// uses `dreamvm-liveview`, into `<workspace>/.dreamvm/companions/ebin` for the
+/// producers to compile against. `None` when there is nothing to stage.
+fn stage_companion_ebin(
+    manifest: &BuildManifest,
+    companions: &[dreamvm_build::CompanionModuleInput],
+    workspace: &Path,
+) -> Result<Option<PathBuf>, BuildError> {
+    let liveview = manifest
+        .native
+        .crates
+        .iter()
+        .any(|entry| entry.uses_dreamvm_liveview);
+    let ebin = workspace.join(".dreamvm/companions/ebin");
+    let _ = std::fs::remove_dir_all(&ebin);
+    if companions.is_empty() && !liveview {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&ebin).map_err(|error| {
+        BuildError::BadApplication(format!("cannot create {}: {error}", ebin.display()))
+    })?;
+    dreamvm_build::write_companion_stubs_to_ebin(&ebin, companions).map_err(|error| {
+        BuildError::BadApplication(format!("cannot synthesize companion stubs: {error}"))
+    })?;
+    if liveview {
+        let adapter = ebin.join("Elixir.DreamVM.LiveView.Adapter.beam");
+        std::fs::write(&adapter, crate::project::LIVEVIEW_ADAPTER_BEAM).map_err(|error| {
+            BuildError::BadApplication(format!("cannot write {}: {error}", adapter.display()))
+        })?;
+    }
+    Ok(Some(ebin))
+}
+
+/// Pack the applications, and the `companions` staged before the producers
+/// ran, into the generated crate.
 fn materialize_application_bundle(
     manifest: &BuildManifest,
     manifest_dir: &Path,
     crate_dir: &Path,
+    companions: &[dreamvm_build::CompanionModuleInput],
 ) -> Result<MaterializedApplicationBundle, BuildError> {
     ensure_generated_subdirectory(crate_dir, &[".dreamvm"]).map_err(|error| {
         BuildError::BadApplication(format!(
@@ -3069,7 +3128,6 @@ fn materialize_application_bundle(
             crate_dir.join(".dreamvm").display()
         ))
     })?;
-    let companions = resolve_companion_modules_for_manifest(manifest, manifest_dir)?;
     if manifest.applications.is_empty() && companions.is_empty() {
         remove_generated_directory(&crate_dir.join(".dreamvm/applications"))?;
         return Ok(MaterializedApplicationBundle::default());
@@ -4146,6 +4204,15 @@ mod tests {
     }
 
     use super::*;
+
+    fn materialize_for_test(
+        manifest: &BuildManifest,
+        manifest_dir: &Path,
+        crate_dir: &Path,
+    ) -> Result<MaterializedApplicationBundle, BuildError> {
+        let companions = resolve_companion_modules_for_manifest(manifest, manifest_dir)?;
+        materialize_application_bundle(manifest, manifest_dir, crate_dir, &companions)
+    }
 
     fn test_target_root() -> PathBuf {
         std::env::current_exe()
@@ -5522,20 +5589,20 @@ mod tests {
             toolchain: ToolchainSection::default(),
         };
 
-        materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        materialize_for_test(&manifest("1.0.0"), dir.path(), &generated).unwrap();
         let first = generated.join(".dreamvm/applications/probe-1.0.0.zip");
         let original_archive = std::fs::read(&first).unwrap();
         let mut permissions = std::fs::metadata(&first).unwrap().permissions();
         permissions.set_readonly(true);
         std::fs::set_permissions(&first, permissions).unwrap();
-        materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        materialize_for_test(&manifest("1.0.0"), dir.path(), &generated).unwrap();
         assert!(
             std::fs::metadata(&first).unwrap().permissions().readonly(),
             "byte-identical application archives must retain their metadata"
         );
 
         std::fs::write(root.join("ebin/probe.beam"), probe_beam(true)).unwrap();
-        materialize_application_bundle(&manifest("1.0.0"), dir.path(), &generated).unwrap();
+        materialize_for_test(&manifest("1.0.0"), dir.path(), &generated).unwrap();
         assert_ne!(
             std::fs::read(&first).unwrap(),
             original_archive,
@@ -5550,7 +5617,7 @@ mod tests {
             b"{application, probe, [{vsn, \"2.0.0\"}, {modules, [probe]}]}.",
         )
         .unwrap();
-        materialize_application_bundle(&manifest("2.0.0"), dir.path(), &generated).unwrap();
+        materialize_for_test(&manifest("2.0.0"), dir.path(), &generated).unwrap();
         assert!(!first.exists(), "old application archive must be removed");
         assert!(
             generated
@@ -5572,7 +5639,7 @@ mod tests {
             project: ProjectSection::default(),
             toolchain: ToolchainSection::default(),
         };
-        materialize_application_bundle(&empty, dir.path(), &generated).unwrap();
+        materialize_for_test(&empty, dir.path(), &generated).unwrap();
         assert!(!generated.join(".dreamvm/applications").exists());
     }
 
@@ -5619,7 +5686,7 @@ mod tests {
             project: ProjectSection::default(),
             toolchain: ToolchainSection::default(),
         };
-        materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        materialize_for_test(&manifest, dir.path(), &generated).unwrap();
 
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"outside");
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"also outside");
@@ -5650,7 +5717,7 @@ mod tests {
         ))
         .unwrap();
         let generated = dir.path().join("generated");
-        let error = materialize_application_bundle(&manifest, dir.path(), &generated).unwrap_err();
+        let error = materialize_for_test(&manifest, dir.path(), &generated).unwrap_err();
         assert!(error.to_string().contains("archive roots"));
         assert!(error.to_string().contains("overlap"));
     }
@@ -5681,8 +5748,8 @@ mod tests {
             root.display().to_string()
         ))
         .unwrap();
-        let error = materialize_application_bundle(&manifest, dir.path(), &dir.path().join("out"))
-            .unwrap_err();
+        let error =
+            materialize_for_test(&manifest, dir.path(), &dir.path().join("out")).unwrap_err();
 
         assert!(matches!(&error, BuildError::BadApplication(_)));
         assert!(
@@ -6019,7 +6086,7 @@ mod tests {
             )
         );
 
-        materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        materialize_for_test(&manifest, dir.path(), &generated).unwrap();
         snapshot::emit_boot_snapshot_module(&manifest, &generated, None, None).unwrap();
         let boot_rs = std::fs::read_to_string(generated.join("src/boot_snapshot.rs")).unwrap();
         assert!(boot_rs.contains("#![forbid(unsafe_code)]"));
@@ -6082,8 +6149,7 @@ mod tests {
         ));
         syn::parse_file(&main_src).expect("generated AOT main.rs must be valid Rust");
 
-        let mut app_bundle =
-            materialize_application_bundle(&manifest, dir.path(), &generated).unwrap();
+        let mut app_bundle = materialize_for_test(&manifest, dir.path(), &generated).unwrap();
         let mut rt_arch = MaterializedRuntimeArchives::default();
         apply_tree_shaking(&manifest, &generated, &mut app_bundle, &mut rt_arch).unwrap();
 

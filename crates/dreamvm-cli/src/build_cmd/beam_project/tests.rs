@@ -668,6 +668,7 @@ fi
         &std::env::var_os("PATH").unwrap_or_default(),
         &std::env::var_os("PATH").unwrap_or_default(),
         Some(&package_cache),
+        None,
     )
     .unwrap();
 
@@ -723,6 +724,7 @@ fi
         normalized.path(),
         &std::env::var_os("PATH").unwrap_or_default(),
         &std::env::var_os("PATH").unwrap_or_default(),
+        None,
         None,
     )
     .unwrap();
@@ -780,6 +782,7 @@ fn missing_mix_lock_names_the_resolved_recovery_command() {
         normalized.path(),
         &std::env::var_os("PATH").unwrap_or_default(),
         &std::env::var_os("PATH").unwrap_or_default(),
+        None,
         None,
     )
     .unwrap_err()
