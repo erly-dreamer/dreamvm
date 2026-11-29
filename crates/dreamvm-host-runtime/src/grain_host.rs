@@ -14,9 +14,11 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use std::collections::HashSet;
 #[cfg(feature = "tokio")]
 use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tokio")]
 use std::future::Future;
 #[cfg(feature = "tokio")]

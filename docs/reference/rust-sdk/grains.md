@@ -335,8 +335,15 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
 - `put_reminder`, `ack_or_advance_reminder`, and `list_shard_reminders`: persist,
   acknowledge/delete (`OneShot`) or advance (`Repeating`), and rehydrate
   `ReminderId`-keyed timers by shard.
-- `put_branch`, `list_branches`, and `delete_branch`: store and clean up
-  `BranchRecord` timelines for `PartitionPolicy::Availability`.
+- `put_branch` and `list_branches`: store and list `BranchRecord` timelines
+  for `PartitionPolicy::Availability`. `put_branch` fails with
+  `StorageError::BranchSealed` for a branch that was already merged.
+- `merge_branches(&self, key, epoch, snapshot: Option<(&SnapshotRecord, u64)>, merged: &[BranchRecord])`:
+  in one atomic step, checks that every branch in `merged` is still stored
+  exactly as given (else `StorageError::BranchChanged`, writing nothing),
+  writes the merged snapshot under the `epoch` fence, deletes the branches, and
+  seals their IDs. A crash therefore leaves either the whole merge or none of
+  it.
 - `list_keys_by_type(&self, grain_type: &Atom, cursor: u64, limit: usize) -> Result<ListKeysPage, StorageError>`:
   paginates stored keys of one `grain_type` for background schema compaction
   (`rewrite/1`), never for unbounded hot-path scans.
@@ -356,7 +363,7 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | Variant | Cause |
 | --- | --- |
 | `StaleEpoch(StaleEpoch { attempted_epoch, current_epoch })` | Another incarnation bumped the storage fence past `attempted_epoch`, or a zombie activation aborted queued waiters |
-| `Storage(StorageError)` | Underlying storage failure (`NonMonotonicJournal`, `CorruptData`, `Io`, `NotFound`, or `InjectedFault`) |
+| `Storage(StorageError)` | Underlying storage failure (`NonMonotonicJournal`, `CorruptData`, `Io`, `NotFound`, or `InjectedFault`), a branch rewritten while it was merging (`BranchChanged`, after reconciliation retried), or a branch turn that committed after its branch was merged (`BranchSealed`) |
 | `MinorityPartition` | `PartitionPolicy::Consistency` activation or turn rejected because `live_voters * 2 <= configured_voters` |
 | `LeaseExpired` | Host node failed to renew its majority-quorum lease within `lease_ttl` under `PartitionPolicy::Consistency` |
 | `ReentrantStateConflict { start_rev, current_rev }` | A reentrant turn mutated state while an outer BEAM turn was suspended and the outer turn returned a stale derived state without reloading `state/0` |

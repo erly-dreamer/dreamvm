@@ -500,6 +500,9 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
   `append_journal`, reminder persistence, and branch persistence against SQLite,
   PostgreSQL, or FoundationDB while preserving DREAM's epoch-fencing contract.
+  `merge_branches` must be one transaction: check the branches are unchanged,
+  write the snapshot, delete the branches, and remember their IDs so a later
+  `put_branch` for one of them fails.
 
 Run a storage-wide schema rewrite while other writers are stopped, because
 built-in store pagination uses numeric offsets.
@@ -553,8 +556,13 @@ After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
 main copy. It folds each stored branch into the live main copy with `MERGE`,
 keeping updates the main copy has made but not yet saved, then saves the
-merged state (`Snapshot` and `Journal`) and deletes the merged branches. Calls
-that arrive after the merge starts wait for it, so they see the merged state.
+merged state (`Snapshot` and `Journal`) and deletes the merged branches in one
+storage operation, so a crash or a retried reconciliation never merges a branch
+twice. A branch write that lands while reconciliation runs makes it start over,
+so the write is merged rather than deleted. A branch turn that commits after
+its branch was merged fails with `StorageError::BranchSealed` instead of
+recreating the branch. Calls that arrive after the merge starts wait for it, so
+they see the merged state.
 With `DurabilityMode::None` the merged state lives only in that activation, as
 any `None` grain's state does. Erlang and Elixir grains need no call: their
 main copy folds the stored branches with `merge/3` the next time it activates.
