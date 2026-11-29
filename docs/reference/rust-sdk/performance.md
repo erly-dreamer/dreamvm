@@ -56,8 +56,8 @@ Process homes trade off wakeup, stack, and thread resources:
   `handle_info` callbacks directly on a VM scheduler as a `RustService` process
   (using Tokio only when a handler opts into `AsyncHandleCall` or
   `TypedCallReply::defer`).
-- `ProcessSpec::async_task` runs an async receive loop on Tokio for timers and
-  socket I/O.
+- `ProcessSpec::async_task` runs an async receive loop polled on a DREAM
+  scheduler, using Tokio's context for timers and socket I/O.
 - `ProcessSpec::thread` dedicates one OS thread bounded by
   `VmConfig::thread_ceiling`.
 - `ProcessSpec::fiber` runs sequential code on a fixed-size coroutine stack

@@ -139,8 +139,10 @@ and Rust/BEAM boundary crossings, alongside per-actor four-bucket wait profiles
 `trap_offload_wait_ns`).
 
 When a process crashes abnormally, DREAM assigns a monotonic `IncidentId` and
-freezes its causal senders, recent `FlightRing` events, wait profile, stitched
-stacktrace, and any `#[derive(Inspect)]` native state:
+records the crashed pid, exit reason, causal context, and recent senders.
+`dreamvm:incident_info/1` returns that record (pass `latest`, `all`, or an
+id); the stitched stacktrace is in the exception's crash report and exit
+reason, not in this map:
 
 ```erlang
 {ok, IncidentMap} = dreamvm:incident_info(1).

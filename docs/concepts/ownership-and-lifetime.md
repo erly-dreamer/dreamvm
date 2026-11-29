@@ -16,7 +16,9 @@ Three types reach a running VM, and only one of them owns it.
 ```rust,ignore
 let vm = Vm::start_blocking(VmConfig::new())?; // Unique owner of threads and shutdown
 let node = vm.node();                          // Cheap, cloneable client handle
-let worker = node.spawn_service_blocking(ServiceSpec::typed(|| RateLimiter::new(10)))?;
+let worker = node.spawn_service_blocking(ServiceSpec::typed(|| {
+    RateLimiter::new(5, Duration::from_secs(10))
+}))?;
 
 drop(node);    // Leaves the VM and worker running
 drop(worker);  // Leaves the worker running inside the VM

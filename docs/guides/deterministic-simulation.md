@@ -68,8 +68,10 @@ Nodes = dreamvm_sim:node_names(),
 %% One-way partition: block node_a@sim -> node_b@sim while node_b@sim -> node_a@sim flows:
 ok = dreamvm_sim:partition([node_a@sim], [node_b@sim], #{asymmetric => true}),
 
-%% Jump virtual monotonic time forward by 65 seconds without sleeping:
+%% Jump virtual monotonic time forward by 65 seconds without sleeping; the
+%% jump applies at the next scheduler boundary, so wait one tick to reach it:
 ok = dreamvm_sim:advance_time(65000),
+receive after 1 -> ok end,
 
 %% Inject deterministic disk-full on a path prefix:
 ok = dreamvm_sim:inject_fs_fault(node_a@sim, <<"/var/lib/state">>, enospc),
@@ -85,8 +87,10 @@ link jitter, messages from `PidA` to `PidB` never reorder on a live connection
 unless the link is reset. `dreamvm_sim:advance_time/1` returns `ok`
 immediately and takes effect at the next scheduler boundary: the simulator
 moves the virtual clock and fires due timers before it runs the next turn. The
-calling process sees the new time only after it yields, for example by
-blocking in `receive` or `timer:sleep/1`. Outside simulation, `dreamvm_sim:is_active/0` returns
+calling process sees the new time only after it yields, so follow the call
+with a short wait such as `receive after 1 -> ok end`. Prefer that to
+`timer:sleep/1`, which raises `undef` in a simulation unless `timer.beam` is on
+the simulated nodes' code path. Outside simulation, `dreamvm_sim:is_active/0` returns
 `false` and mutating calls return `{error, not_in_simulation}`.
 
 ## Automatic counterexample shrinking and `.sim.cbor` replay

@@ -47,11 +47,16 @@ automatically so the next crash captures the full trail.
 
 When a request crosses from Phoenix or Erlang into a Rust service and back into
 BEAM, separate language stacktraces force you to correlate failures by hand.
-Uncaught exceptions and crash-frozen incidents (`dreamvm:incident_info/1`) in
-DREAM emit one continuous stitched stacktrace across Erlang (`.erl`), Elixir
-(`.ex`), Gleam (`.gleam` line metadata from standard BEAM `Line` chunks),
-`ShadowRing` tail-call frames, explicit `[boundary:async | service | thread | fiber]`
-markers at each Rust/BEAM crossing, and native Rust frames.
+In DREAM, the stacktrace of an uncaught exception is one continuous stitched
+trace across Erlang (`.erl`), Elixir (`.ex`), Gleam (`.gleam` line metadata
+from standard BEAM `Line` chunks), `ShadowRing` tail-call frames, explicit
+`[boundary:async | service | thread | fiber]` markers at each Rust/BEAM
+crossing, and native Rust frames. Read it where the exception is reported: the
+crash report in the log, the `{'EXIT', Pid, Reason}` or `'DOWN'` reason, or a
+`try ... catch Class:Reason:Stack` in your own code.
+`dreamvm:incident_info/1` returns the incident's crashed pid, exit reason,
+causal context, and recent senders, not a stacktrace. To inspect a live node,
+use `dreamvm top --node NODE`.
 
 ## Isolate breakpoints and bound process freezes
 

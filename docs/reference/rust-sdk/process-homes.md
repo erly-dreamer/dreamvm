@@ -17,7 +17,7 @@ For task-oriented walkthroughs, read the
 | --- | --- | --- | --- | --- |
 | `#[bif(typed)]` / `#[bif]` | Calling BEAM process's scheduler (or dirty pool when `schedule` is set) | Does not wait on normal scheduler | Not applicable | No own pid or mailbox; normal BIFs must never block |
 | `TypedGenServer` | Scheduler-owned `RustService` process (Tokio used only for `AsyncHandleCall` / `defer`) | `AsyncHandleCall` (`.await`), `TypedCallReply::defer`, or `TypedCallReply::import` | Yes | Synchronous `HandleCall` callbacks run on the VM scheduler and must stay short |
-| `ProcessSpec::async_task` | Future polled on a VM scheduler, with Tokio's context entered for timers and I/O | `.await` (`AsyncCtx` and Tokio I/O); each `.await` frees the scheduler thread | Yes | Do not call `*_blocking` `Node` methods directly |
+| `ProcessSpec::async_task` | Future polled on a DREAM scheduler thread; Tokio supplies only the timer and I/O context | `.await` (`AsyncCtx` and Tokio I/O); an `.await` that waits frees the scheduler thread, while an already-ready one continues without yielding | Yes | Never block inside a poll step (it stalls the DREAM scheduler); do not call `*_blocking` `Node` methods directly |
 | `ProcessSpec::thread` | Dedicated OS thread | Blocking `ThreadCtx`, `Node::*_blocking`, and OS/FFI calls | Yes | Consumes one `VmConfig::thread_ceiling` permit |
 | `ProcessSpec::fiber` | Coroutine stack on a VM scheduler (`fiber` feature) | `Fiber` methods (`recv`, `call`, `sleep`, `apply`) | Yes | Only `Fiber` methods park; OS blocking stalls the scheduler |
 | Off-VM `Node` caller | Host Tokio task or OS thread | Async `.await` or `*_blocking` `Node` methods | Yes | Non-owning route; returns `VmStopped` after shutdown |
@@ -166,8 +166,11 @@ Additional service contracts:
 
 ## Async receive loops (`ProcessSpec::async_task`)
 
-`ProcessSpec::async_task` runs an async receive loop polled inside the VM's
-owned (or `VmConfig::tokio_handle`-lent) Tokio runtime context:
+`ProcessSpec::async_task` runs an async receive loop as a future that a DREAM
+scheduler thread polls. The poll runs inside the VM's owned (or
+`VmConfig::tokio_handle`-lent) Tokio runtime context, so Tokio timers and I/O
+work, but Tokio does not schedule the process. Blocking inside a poll step
+stalls that DREAM scheduler thread:
 
 ```rust
 use dreamvm::prelude::*;

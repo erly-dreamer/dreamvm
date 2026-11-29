@@ -56,7 +56,7 @@ matching process home while keeping one uniform `Pid` and mailbox model:
 
 | Process home | How it waits | Scheduler placement | Best fit |
 | --- | --- | --- | --- |
-| **Async** (`ProcessSpec::async_task`) | `.await` futures | Owned or borrowed Tokio executor | Network I/O, HTTP, database clients, timers |
+| **Async** (`ProcessSpec::async_task`) | `.await` futures | Polled on a DREAM scheduler; Tokio's context (owned or borrowed runtime) supplies timers and I/O | Network I/O, HTTP, database clients, timers |
 | **Thread** (`ProcessSpec::thread`) | Blocking syscalls or FFI | Admission-bounded OS thread pool (`thread_ceiling`) | Blocking C libraries, synchronous disk or CPU work |
 | **Fiber** (`ProcessSpec::fiber`, `fiber` feature) | Sequential mailbox `recv` | VM scheduler coroutine stack (4,000-reduction slices) | Sequential protocols and direct BEAM calls |
 
@@ -67,7 +67,10 @@ let pdf_worker = node.spawn_process(ProcessSpec::thread(run_blocking_pdf)).await
 let seq_worker = node.spawn_process(ProcessSpec::fiber(run_state_machine)).await?;
 ```
 
-A fiber gives you a sequential *style*, not permission to block; a thread
+An async process yields only where an `.await` actually waits: blocking inside
+a poll step stalls the DREAM scheduler thread, and an `.await` on a future that
+is already ready continues without yielding. A fiber gives you a sequential
+*style*, not permission to block; a thread
 process makes blocking safe by giving it a private OS thread bounded by
 `thread_ceiling`. Dirty schedulers serve the same purpose for BIFs: a separate
 pool where work that would monopolize a normal scheduler thread can run without

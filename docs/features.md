@@ -34,28 +34,30 @@ DREAM gives each stateful Rust worker a lightweight process identity (`Pid`), a
 private message queue (`mailbox`), and a supervisor (`SupervisorSpec`) that
 restarts it from clean state if it panics. `Vm` owns the runtime threads and
 graceful shutdown, while `vm.node()` returns a cheap, cloneable `Node` handle
-for spawning and calling actors across `Async` tasks (Tokio I/O), bounded
+for spawning and calling actors across `Async` processes (futures polled by
+DREAM's schedulers, with Tokio timers and I/O), bounded
 `Thread` pools (blocking calls), and optional `Fiber` coroutines.
 
 ```rust,ignore
-// Excerpt from examples/01-rust-rate-limiter and examples/02-rust-supervised-workers:
-let vm = Vm::start_blocking(VmConfig::new())?;
-let node = vm.node();
-let sup = node.spawn_supervisor_blocking(
-    SupervisorSpec::new().intensity(3, Duration::from_secs(60)),
-)?;
-sup.start_child_blocking(Child::service(
-    atom("rate_limiter"),
-    ServiceSpec::typed(|| RateLimiter::new(10)).registered(atom("rate_limiter")),
-))?;
-let decision: QuotaDecision = node.call_blocking(
-    atom("rate_limiter"),
-    CheckQuota { cost: 3 },
-    Duration::from_secs(2),
-)?;
-assert_eq!(decision, QuotaDecision::Allowed { remaining: 7 });
-assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+// From examples/01-rust-rate-limiter/src/main.rs
+let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current())).await?;
+let node = vm.node().clone();
+
+// A bucket of 5 tokens that refills one token every 10 seconds.
+let acme = node
+    .spawn_service(ServiceSpec::typed(|| RateLimiter::new(5, Duration::from_secs(10))))
+    .await?;
+
+let decision = acme.call(CheckQuota { cost: 2 }, Duration::from_secs(2)).await?;
+assert_eq!(decision, QuotaDecision::Allowed { remaining: 3 });
+
+acme.cast(GrantBurstCredits { credits: 4 }).await?;
+assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
 ```
+
+To restart a crashed worker from clean state, start it under a
+`SupervisorSpec` as
+[02-rust-supervised-workers](../examples/02-rust-supervised-workers/) does.
 
 - **Examples:** [01-rust-rate-limiter](../examples/01-rust-rate-limiter/),
   [02-rust-supervised-workers](../examples/02-rust-supervised-workers/),
@@ -425,8 +427,8 @@ $ dreamvm test --sim --replay split_brain.sim.cbor
 ```erlang
 ok = dreamvm_sim:partition([node_a@sim], [node_b@sim], #{asymmetric => true}),
 ok = dreamvm_sim:advance_time(65000),
-%% Yield a turn so the simulator applies the virtual clock jump while partitioned:
-timer:sleep(1),
+%% The jump applies at the next scheduler boundary, so wait one tick to reach it:
+receive after 1 -> ok end,
 ok = dreamvm_sim:heal_network().
 ```
 
@@ -446,8 +448,10 @@ state with redacted secrets, set editor breakpoints and step deterministically
 inside an isolated simulation session, and replay or bisect captured multi-node
 failures. DREAM organizes observability and debugging into three workflows:
 
-- **Live, non-intrusive inspection:** `dreamvm top`, `dreamvm inspect`, and
-  `erly-inspect` query running nodes without pausing them. Every scheduler
+- **Live, non-intrusive inspection:** `dreamvm top --node NODE` and
+  `erly-inspect` query running nodes without pausing them, while
+  `dreamvm inspect` reads `.beam` files, crash dumps, and the linked Rustler
+  inventory offline. Every scheduler
   records recent context switches, sends, receives, and Rust boundary crossings
   in a lock-free `2 MiB` per-scheduler event ring, `dreamvm-alloc` attributes
   Rust heap bytes to each actor (`DreamVM.Native.info/0,1`), and
@@ -455,8 +459,8 @@ failures. DREAM organizes observability and debugging into three workflows:
   service fields with automatic secret redaction
   (`DreamVM.Native.inspect_state/1,2`). A tail-call history buffer, armed on
   demand or automatically after a qualifying supervisor crash and restart,
-  preserves frames across tail-recursive loops and stitches Erlang, Elixir,
-  Gleam, and Rust frames into one stacktrace.
+  preserves frames across tail-recursive loops, and an uncaught exception's
+  stacktrace stitches Erlang, Elixir, Gleam, and Rust frames into one trace.
 - **Editor breakpoints and stepping in simulation:** `dreamvm debug dap`
   launches or runs targets inside an isolated deterministic simulation session
   for IDE breakpoints, forward stepping, and reverse stepping.

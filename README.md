@@ -52,7 +52,8 @@ What you can build with DREAM:
 
 - **Supervised Rust actors and process homes.** Give Rust workers isolated
   state, typed request/reply protocols (`TypedGenServer`), links, monitors, and
-  supervision trees across Tokio async tasks, bounded OS thread pools, and
+  supervision trees across async processes (futures that DREAM's schedulers
+  poll, with Tokio supplying timers and I/O), bounded OS thread pools, and
   optional coroutine fibers.
 - **Durable keyed virtual actors (grains).** Model accounts, workflows, device
   twins, or sessions by logical ID in Rust, Elixir (`DreamVM.Grain`), or Erlang
@@ -145,41 +146,43 @@ dreamvm run
 ```
 
 To run the same example directly with Cargo instead of the `dreamvm` CLI, run
-`cargo run` from inside `examples/01-rust-rate-limiter`. The four-step
-walkthrough boots DREAM on the host Tokio runtime, runs synchronous quota
-calls until `RetryAfterMs` triggers, tops up credits asynchronously via `cast`,
-and drains cleanly:
+`cargo run` from inside `examples/01-rust-rate-limiter`. The walkthrough
+starts DREAM on the program's own Tokio runtime, spawns one rate limiter
+process per workspace, spends tokens until one workspace has to wait, tops it
+up with a cast, and stops DREAM while the host runtime keeps running (the retry
+delay depends on timing):
 
 ```text
-Step 1: started RateLimiter on borrowed Tokio runtime
-Step 2: allowed burst calls, then denied with RetryAfterMs
-Step 3: topped up credits via GrantBurstCredits cast
-Step 4: drained cleanly (ShutdownOutcome::Drained)
+Step 1: started one rate limiter process each for acme and globex
+Step 2: acme burst 1: Allowed { remaining: 3 }
+Step 2: acme burst 2: Allowed { remaining: 1 }
+Step 2: acme burst 3: RetryAfterMs(9999)
+Step 2: globex is unaffected: Allowed { remaining: 4 }
+Step 3: after a burst grant, acme gets Allowed { remaining: 3 }
+Step 4: DREAM stopped (Drained); host runtime still running: true
 ```
 
-The [complete example](examples/01-rust-rate-limiter/) lends an existing
-Tokio runtime (`VmConfig::tokio_handle`) and runs a typed Rust *gen server* (a
-long-lived process that owns state and answers requests one turn at a time).
-`Vm` owns the runtime threads and graceful shutdown; `vm.node()` returns a
-cheap, cloneable `Node` handle for spawning and calling actors.
+The core of the [complete example](examples/01-rust-rate-limiter/) is a typed
+Rust *gen server* (a long-lived process that owns state and answers requests
+one turn at a time). `Vm` owns DREAM's schedulers and graceful shutdown;
+`vm.node()` returns a cheap, cloneable `Node` handle for spawning and calling
+processes:
 
-Minimal standalone actor snippet (booting DREAM's own runtime with
-`Vm::start_blocking`):
+```rust,ignore
+// From examples/01-rust-rate-limiter/src/main.rs
+let vm = Vm::start(VmConfig::new().tokio_handle(tokio::runtime::Handle::current())).await?;
+let node = vm.node().clone();
 
-```rust
-let vm = Vm::start_blocking(VmConfig::new())?;
-let node = vm.node();
+// A bucket of 5 tokens that refills one token every 10 seconds.
+let acme = node
+    .spawn_service(ServiceSpec::typed(|| RateLimiter::new(5, Duration::from_secs(10))))
+    .await?;
 
-let limiter = node.spawn_service_blocking(
-    ServiceSpec::typed(|| RateLimiter::new(10)),
-)?;
-let decision: QuotaDecision = limiter.call_blocking(
-    CheckQuota { cost: 3 },
-    std::time::Duration::from_secs(2),
-)?;
-assert_eq!(decision, QuotaDecision::Allowed { remaining: 7 });
+let decision = acme.call(CheckQuota { cost: 2 }, Duration::from_secs(2)).await?;
+assert_eq!(decision, QuotaDecision::Allowed { remaining: 3 });
 
-assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+acme.cast(GrantBurstCredits { credits: 4 }).await?;
+assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
 ```
 
 After [building and installing `dreamvm`](docs/guides/install.md), scaffold a
@@ -192,9 +195,11 @@ dreamvm new --erlang my-erlang-app
 dreamvm new --gleam my-gleam-app
 ```
 
-Each starter includes a `dreamvm.toml` manifest so `dreamvm run`, `dreamvm dev`,
-`dreamvm test`, `dreamvm check`, and `dreamvm build` (outputting to
-`build/<name>`) work from inside the directory with default settings.
+Each starter includes a `dreamvm.toml` manifest, so the project commands work
+from inside the directory without flags. `dreamvm new` prints the next steps:
+the native starter is a Rust library, so run its tests with `dreamvm test`.
+For a mixed starter, `dreamvm build` writes `build/<name>` (hyphens in the
+directory name become underscores), and `./build/<name> run` starts it.
 
 ### Four compilation profiles (`dreamvm`)
 
