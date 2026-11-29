@@ -6,6 +6,9 @@
 //! panicking constructor reports `{error, {rust_panic, Message}}` instead of
 //! unwinding into the host. The service traps exits, so the supervisor's
 //! shutdown ends it the way it ends a `gen_server`, with reason `shutdown`.
+//! A second, default-run check calls the support module that ending uses
+//! (`'__dreamvm_host':stop_service/5`) in a `dreamvm erl` VM, so a VM that
+//! stops loading it fails without building a leaf crate.
 
 use std::path::Path;
 use std::process::Command;
@@ -85,6 +88,30 @@ init([]) ->\n\
               start => {dreamvm_native, spawn_link, [leaf_counter, [], leaf_counter]},\n\
               shutdown => 5000},\n\
     {ok, {#{strategy => one_for_one}, [Child]}}.\n";
+
+/// Ends a process through `'__dreamvm_host':stop_service/5`, as a stopping
+/// Rust service does, and prints its exit reason.
+const STOP_SERVICE_PROBE: &str = "Pid = spawn(fun() -> receive go -> \
+'__dreamvm_host':stop_service(probe, go, state, undefined, shutdown) end end), \
+Ref = monitor(process, Pid), Pid ! go, \
+receive {'DOWN', Ref, process, Pid, Reason} -> io:format(\"stopped ~p~n\", [Reason]) \
+after 10000 -> io:format(\"stop timed out~n\") end, halt().";
+
+#[test]
+fn cli_run_vms_load_the_service_stop_support_module() {
+    let mut erl = Command::new(support::dream_bin());
+    erl.args(["erl", "-noshell", "-eval", STOP_SERVICE_PROBE])
+        .env("ERL_CRASH_DUMP_SECONDS", "0")
+        .stdin(std::process::Stdio::null());
+    let output = support::output_bounded(&mut erl, Duration::from_secs(60));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("stopped shutdown"),
+        "'__dreamvm_host':stop_service/5 did not end the process with `shutdown`\n\
+         stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
 
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
