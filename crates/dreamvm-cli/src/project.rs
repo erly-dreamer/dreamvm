@@ -784,8 +784,11 @@ pub(crate) fn preload_cdylibs_from_env() -> Result<(), String> {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .map(|stem| {
-                stem.trim_start_matches("lib")
-                    .trim_start_matches("dreamvm_dev_shim_")
+                // `libdreamvm_dev_shim_<package>_<manifest hash>`
+                let name = stem
+                    .trim_start_matches("lib")
+                    .trim_start_matches("dreamvm_dev_shim_");
+                name.rsplit_once('_').map_or(name, |(package, _)| package)
             })
             .unwrap_or("leaf")
             .to_owned();

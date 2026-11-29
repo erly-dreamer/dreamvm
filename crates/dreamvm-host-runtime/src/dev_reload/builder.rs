@@ -327,7 +327,7 @@ pub fn build_dev_leaf_cdylib(
     work_dir: &Path,
     cargo_target_dir: &Path,
 ) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
-    let wrapper_pkg = format!("dreamvm-dev-shim-{}", leaf.package_name);
+    let wrapper_pkg = wrapper_package_name(leaf);
     let wrapper_ident = wrapper_pkg.replace('-', "_");
     let wrapper_dir = work_dir.join(&wrapper_pkg);
     let src_dir = wrapper_dir.join("src");
@@ -664,6 +664,21 @@ pub extern "C" fn __dreamvm_dev_register(
     Err(diagnostics)
 }
 
+/// The wrapper crate's package (and directory) name. Two projects sharing one
+/// Cargo target can each have a leaf with the same package name, so the name
+/// also carries a short FNV-1a hash of the leaf's canonical manifest path.
+fn wrapper_package_name(leaf: &DiscoveredLeafCrate) -> String {
+    let manifest =
+        std::fs::canonicalize(&leaf.manifest_path).unwrap_or_else(|_| leaf.manifest_path.clone());
+    let hash = manifest
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("dreamvm-dev-shim-{}-{:08x}", leaf.package_name, hash as u32)
+}
+
 fn configure_dev_reload_rustflags(
     cmd: &mut Command,
     encoded_env: Option<&str>,
@@ -712,6 +727,29 @@ mod tests {
             }
         }
         (rustflags, encoded)
+    }
+
+    #[test]
+    fn same_named_leaves_of_different_projects_get_distinct_wrappers() {
+        let leaf = |dir: &str| DiscoveredLeafCrate {
+            package_name: "native_math".to_owned(),
+            crate_ident: "native_math".to_owned(),
+            manifest_path: PathBuf::from(dir).join("Cargo.toml"),
+            crate_dir: PathBuf::from(dir),
+            uses_rustler: false,
+            uses_dream_sdk: true,
+        };
+        let first = wrapper_package_name(&leaf("/projects/a/native/native_math"));
+        let second = wrapper_package_name(&leaf("/projects/b/native/native_math"));
+        assert_ne!(first, second);
+        assert!(
+            first.starts_with("dreamvm-dev-shim-native_math-"),
+            "{first}"
+        );
+        assert_eq!(
+            first,
+            wrapper_package_name(&leaf("/projects/a/native/native_math"))
+        );
     }
 
     #[test]
