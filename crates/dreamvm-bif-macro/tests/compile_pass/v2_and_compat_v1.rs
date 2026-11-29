@@ -51,7 +51,23 @@ fn v2_self<'ctx, 'call, 'vm>(
     BifRet::ok(BifVal::nil())
 }
 
+// Authored names that match the generated shim's own parameters.
+#[bif(module = "erlang", name = "named_env", arity = 1)]
+fn env<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    BifRet::ok(args[0])
+}
+
+#[bif(module = "erlang", name = "named_args", arity = 0, wants_process = true)]
+fn args<'ctx, 'call, 'vm>(
+    _env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    BifRet::ok(BifVal::nil())
+}
+
 fn main() {
+    let _: CoreBifFn = env_shim;
+    let _: CoreBifFn = args_shim;
     let _: CoreBifFn = stmt_default_shim;
     let _: CoreBifFn = inv_default_shim;
     let _: CoreBifFn = grouped_id_shim;
