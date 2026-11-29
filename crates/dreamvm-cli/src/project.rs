@@ -650,12 +650,27 @@ pub(crate) fn find_on_path(tool: &str) -> Option<PathBuf> {
         .find(|candidate| this.is_none() || candidate.canonicalize().ok() != this)
 }
 
-/// `CARGO_TARGET_DIR`, or `<project>/_build/dream-dev-target`.
+/// The target directory Cargo itself would use from `project_root`, which
+/// honours `CARGO_TARGET_DIR` and `build.target-dir` in `.cargo/config.toml`,
+/// or `<project>/_build/dream-dev-target` when no Cargo manifest is in reach.
 pub(crate) fn cargo_target_dir(project_root: &Path) -> PathBuf {
-    match std::env::var("CARGO_TARGET_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
-        _ => project_root.join("_build/dream-dev-target"),
-    }
+    cargo_metadata_target_dir(project_root)
+        .unwrap_or_else(|| project_root.join("_build/dream-dev-target"))
+}
+
+fn cargo_metadata_target_dir(dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    metadata
+        .get("target_directory")
+        .and_then(serde_json::Value::as_str)
+        .map(PathBuf::from)
 }
 
 /// Directories used to build leaf crates for in-process loading.
@@ -666,8 +681,8 @@ pub(crate) struct LeafBuildDirs {
 }
 
 impl LeafBuildDirs {
-    /// `CARGO_TARGET_DIR` (or `<project>/_build/dream-dev-target`), its
-    /// `dream-dev-rustler` work directory, and the DREAM crate sources the
+    /// Cargo's target directory for the project (see [`cargo_target_dir`]),
+    /// its `dream-dev-rustler` work directory, and the DREAM crate sources the
     /// wrappers link against.
     ///
     /// # Errors
@@ -908,5 +923,33 @@ mod tests {
         .err()
         .expect("missing manifest is an error");
         assert!(error.contains("missing.toml"), "{error}");
+    }
+
+    #[test]
+    fn cargo_target_dir_follows_the_cargo_config_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+        );
+        write(&tmp.path().join("src/lib.rs"), "\n");
+        write(
+            &tmp.path().join(".cargo/config.toml"),
+            "[build]\ntarget-dir = \"shared-target\"\n",
+        );
+        let expected = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => tmp.path().join("shared-target"),
+        };
+        assert_eq!(cargo_target_dir(tmp.path()), expected);
+    }
+
+    #[test]
+    fn cargo_target_dir_without_a_manifest_stays_in_the_project_build_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            cargo_target_dir(tmp.path()),
+            tmp.path().join("_build/dream-dev-target")
+        );
     }
 }
