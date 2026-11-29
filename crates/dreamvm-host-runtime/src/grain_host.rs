@@ -102,37 +102,12 @@ fn merge_branches_into<S: GrainCodec>(
     encode_grain_bytes(&(merged_ids.len() as u64))
 }
 
-/// Whether `res` came from a minority-branch activation that retired because its node is
-/// back in the majority, so the caller should route the call again.
-#[cfg(feature = "tokio")]
-fn healed_branch_reply(handle: &AsyncGrainHandle, res: &Result<Vec<u8>, GrainError>) -> bool {
-    handle.minority_branch && matches!(res, Err(GrainError::StaleEpoch(_)))
-}
-
-/// BEAM twin of [`healed_branch_reply`].
-#[cfg(all(feature = "beam-core", feature = "tokio"))]
-fn healed_beam_branch_reply(
-    actor: &crate::grain_beam::BeamGrainActor,
-    res: &Result<Vec<u8>, GrainError>,
-) -> bool {
-    actor.minority_branch && matches!(res, Err(GrainError::StaleEpoch(_)))
-}
-
-/// A minority-branch activation never runs a majority turn. Once its node is back in the
-/// majority, its turns fail as stale: the activation retires and callers reach the main
-/// copy. Every branch turn is already in the stored branch record that reconciliation merges.
-pub(crate) fn branch_turn_mode(
-    mode: LocalTurnMode,
-    minority_branch: bool,
-    epoch: GrainEpoch,
-) -> Result<LocalTurnMode, GrainError> {
-    if minority_branch && mode == LocalTurnMode::Primary {
-        return Err(GrainError::StaleEpoch(StaleEpoch {
-            attempted_epoch: epoch.as_u64(),
-            current_epoch: epoch.as_u64().saturating_add(1),
-        }));
-    }
-    Ok(mode)
+/// The mode a turn runs in. A branch activation runs every turn it accepted on its own
+/// branch, even one that starts after its node is back in the majority, so an accepted call
+/// or cast is never dropped or run twice. Routing stops sending it new work once the node
+/// heals.
+pub(crate) fn activation_turn_mode(mode: LocalTurnMode, branch: Option<BranchId>) -> LocalTurnMode {
+    branch.map_or(mode, LocalTurnMode::MinorityBranch)
 }
 
 // ============================================================================
@@ -2057,7 +2032,8 @@ struct SyncActivation<G: SyncGrainSpec> {
     last_active_mono_ms: AtomicU64,
     turns_completed: AtomicU64,
     alive: AtomicBool,
-    minority_branch: bool,
+    /// The branch this activation started on in a minority partition.
+    branch: Option<BranchId>,
     /// A main copy's state while its node is in the minority and its turns run on the
     /// branch state in `ctx.state`.
     main_aside: Mutex<Option<G::State>>,
@@ -2065,7 +2041,7 @@ struct SyncActivation<G: SyncGrainSpec> {
 
 impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
     fn is_minority_branch(&self) -> bool {
-        self.minority_branch
+        self.branch.is_some()
     }
 
     fn last_active_mono_ms(&self) -> u64 {
@@ -2214,8 +2190,8 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             self.ctx.options.schema,
             now_ms,
         )?;
-        let mode = branch_turn_mode(mode, self.minority_branch, self.ctx.epoch)?;
-        if !self.minority_branch {
+        let mode = activation_turn_mode(mode, self.branch);
+        if self.branch.is_none() {
             self.swap_state_for(mode)?;
         }
         Ok(mode)
@@ -2265,7 +2241,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
     /// Folds reconciled branches into the live state and, when durable, persists the
     /// result as a snapshot at this activation's epoch.
     fn merge_branches(&self, branches: Vec<BranchState>) -> Result<Vec<u8>, GrainError> {
-        if self.minority_branch {
+        if self.branch.is_some() {
             return Err(GrainError::MinorityPartition);
         }
         self.swap_state_for(LocalTurnMode::Primary)?;
@@ -2669,25 +2645,16 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                     .unwrap_or_else(PoisonError::into_inner);
                 encode_grain_bytes(&*s)?
             };
-            let now_ms = current_epoch_ms();
-            let turn_mode = self.ctx.host.check_local_turn_mode(
-                &self.ctx.key,
-                self.ctx.options.partition,
-                self.ctx.options.schema,
-                now_ms,
-            );
-            if self.minority_branch
-                && let Ok(LocalTurnMode::MinorityBranch(branch_id)) = turn_mode
-            {
+            if let Some(branch_id) = self.branch {
                 self.ctx.host.persist_minority_branch_snapshot(
                     self.ctx.store.as_ref(),
                     &self.ctx.key,
                     branch_id,
                     self.ctx.options.schema,
                     state_bytes,
-                    now_ms,
+                    current_epoch_ms(),
                 )?;
-            } else if !self.minority_branch {
+            } else {
                 let last_seq = self
                     .ctx
                     .cursor
@@ -2735,7 +2702,7 @@ trait SyncTypeFactory: Send + Sync {
         key: GrainKey,
         epoch: GrainEpoch,
         loaded: Option<LoadedGrainRecord>,
-        minority_branch: bool,
+        branch: Option<BranchId>,
     ) -> Result<Arc<dyn SyncInstanceDriver>, GrainError>;
     fn reconcile_branches(
         &self,
@@ -2921,7 +2888,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
         key: GrainKey,
         epoch: GrainEpoch,
         loaded: Option<LoadedGrainRecord>,
-        minority_branch: bool,
+        branch: Option<BranchId>,
     ) -> Result<Arc<dyn SyncInstanceDriver>, GrainError> {
         let typed_key = G::Key::decode_grain_id(&key.grain_id)?;
         let options = G::options();
@@ -3049,7 +3016,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             last_active_mono_ms: AtomicU64::new(current_monotonic_ms()),
             turns_completed: AtomicU64::new(0),
             alive: AtomicBool::new(true),
-            minority_branch,
+            branch,
             main_aside: Mutex::new(None),
         }))
     }
@@ -3182,7 +3149,7 @@ trait AsyncTypeFactory: Send + Sync {
         key: GrainKey,
         epoch: GrainEpoch,
         loaded: Option<LoadedGrainRecord>,
-        minority_branch: bool,
+        branch: Option<BranchId>,
     ) -> AsyncGrainHandle;
     fn reconcile_branches(
         &self,
@@ -3447,7 +3414,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         key: GrainKey,
         epoch: GrainEpoch,
         loaded: Option<LoadedGrainRecord>,
-        minority_branch: bool,
+        branch: Option<BranchId>,
     ) -> AsyncGrainHandle {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let last_active_mono_ms = Arc::new(AtomicU64::new(current_monotonic_ms()));
@@ -3455,7 +3422,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         let finished_task = Arc::clone(&finished);
         let handle = AsyncGrainHandle {
             epoch,
-            minority_branch,
+            minority_branch: branch.is_some(),
             tx,
             last_active_mono_ms: Arc::clone(&last_active_mono_ms),
             finished,
@@ -3482,7 +3449,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
                 key,
                 epoch,
                 loaded,
-                minority_branch,
+                branch,
                 rx,
                 last_active_mono_ms,
             )
@@ -3768,7 +3735,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
     key: GrainKey,
     epoch: GrainEpoch,
     loaded: Option<LoadedGrainRecord>,
-    minority_branch: bool,
+    branch: Option<BranchId>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
     last_active_mono_ms: Arc<AtomicU64>,
 ) {
@@ -3836,6 +3803,8 @@ async fn run_async_grain_actor<G: GrainSpec>(
     let mut in_flight_turns: FuturesUnordered<TurnPollFuture> = FuturesUnordered::new();
     let mut pending_passivate: Option<(bool, u64, Option<ReplyResponder>)> = None;
     let mut pending_merges: Vec<(Vec<BranchState>, ReplyResponder)> = Vec::new();
+    // Every sender is gone; the actor stops once the turns it accepted finish.
+    let mut mailbox_closed = false;
     let branch_side: BranchSide<G> = Arc::new(Mutex::new(None));
     #[cfg(feature = "cluster")]
     let mut pending_handoff_freeze: Option<
@@ -3930,12 +3899,12 @@ async fn run_async_grain_actor<G: GrainSpec>(
             let now_ms = current_epoch_ms();
             let admission_res = host
                 .check_local_turn_mode(&key, options.partition, options.schema, now_ms)
-                .and_then(|mode| branch_turn_mode(mode, minority_branch, epoch));
+                .map(|mode| activation_turn_mode(mode, branch));
             // A main copy whose node falls into the minority keeps its main state aside: its
             // branch turns run on the stored branch state (or `initial_state`), so the branch
             // holds only what happened while the node was cut off.
             let (admission_res, state) = match admission_res {
-                Ok(LocalTurnMode::MinorityBranch(branch_id)) if !minority_branch => {
+                Ok(LocalTurnMode::MinorityBranch(branch_id)) if branch.is_none() => {
                     match main_copy_branch_state::<G>(
                         &host,
                         store.as_ref(),
@@ -4539,7 +4508,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
             }
 
             for (branches, done) in pending_merges.drain(..) {
-                if minority_branch {
+                if branch.is_some() {
                     done.resolve(Err(GrainError::MinorityPartition));
                     continue;
                 }
@@ -4617,7 +4586,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     let pass_res: Result<(), GrainError> = async {
                         G::on_passivate(&pass_ctx).await?;
                         // A branch activation's turns are already in its branch record.
-                        if !minority_branch
+                        if branch.is_none()
                             && matches!(
                                 options.durability,
                                 DurabilityMode::Snapshot | DurabilityMode::Journal
@@ -4690,6 +4659,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     d.resolve(Ok(Vec::new()));
                 }
             }
+
+            if mailbox_closed {
+                host.remove_async_resident(&key, epoch);
+                return;
+            }
         }
 
         tokio::select! {
@@ -4725,10 +4699,12 @@ async fn run_async_grain_actor<G: GrainSpec>(
 
             () = wake_notify.notified() => {}
 
-            maybe_env = rx.recv() => {
+            // A pending merge is exclusive: earlier turns drain first, and later envelopes wait
+            // in the mailbox, in order, until the merge is done.
+            maybe_env = rx.recv(), if !mailbox_closed && pending_merges.is_empty() => {
                 let Some(env) = maybe_env else {
-                    host.remove_async_resident(&key, epoch);
-                    return;
+                    mailbox_closed = true;
+                    continue;
                 };
                 match env {
                     GrainEnvelope::Call {
@@ -6671,21 +6647,11 @@ impl GrainHost {
             .is_ok_and(|mode| mode == LocalTurnMode::Primary)
     }
 
-    /// Stops a minority-branch activation whose node is back in the majority. Waiting
-    /// callers see `StaleEpoch` and retry against the main copy.
-    #[cfg(feature = "tokio")]
-    fn retire_healed_branch(&self, key: &GrainKey, handle: &AsyncGrainHandle) {
-        let _ = handle
-            .tx
-            .send(GrainEnvelope::EvictWithoutPassivate { done: None });
-        self.clear_local_branch(key);
-    }
-
     /// The local BEAM resident of `key`, retiring a minority-branch activation whose node is
     /// back in the majority so the caller routes to the main copy instead.
     #[cfg(all(feature = "beam-core", feature = "cluster", feature = "tokio"))]
     fn local_beam_resident(
-        &self,
+        self: &Arc<Self>,
         key: &GrainKey,
         options: GrainOptions,
     ) -> Option<Arc<crate::grain_beam::BeamGrainActor>> {
@@ -6696,7 +6662,7 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
             .cloned()?;
-        if actor.minority_branch && self.minority_branch_healed(key, options) {
+        if actor.branch.is_some() && self.minority_branch_healed(key, options) {
             self.retire_healed_beam_branch(&actor);
             return None;
         }
@@ -6717,8 +6683,10 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner);
         let handle = residents.get(key)?;
         if handle.minority_branch && self.minority_branch_healed(key, options) {
-            self.retire_healed_branch(key, handle);
+            // The branch activation finishes the turns it accepted, then stops once its
+            // last sender is gone; new work goes to the main copy.
             residents.remove(key);
+            self.clear_local_branch(key);
             return None;
         }
         Some(handle.clone())
@@ -6781,7 +6749,7 @@ impl GrainHost {
                     key.clone(),
                     GrainEpoch(idx),
                     None,
-                    false,
+                    None,
                 )?;
                 list.push(Arc::clone(&driver));
                 return Ok(driver);
@@ -6790,6 +6758,9 @@ impl GrainHost {
             return Ok(Arc::clone(&list[rr]));
         }
 
+        // Declared before the lock so a retired activation, and any user state it owns, drops
+        // only after the residents lock is released.
+        let _retired: Option<SyncResidentEntry>;
         let mut residents = self.lock_unless_purging(&self.sync_residents, key);
         if self.is_stopped() {
             return Err(GrainError::GrainNotFound);
@@ -6798,8 +6769,11 @@ impl GrainHost {
             if !(existing.is_minority_branch() && self.minority_branch_healed(key, options)) {
                 return Ok(Arc::clone(existing));
             }
-            residents.remove(key);
+            // Back in the majority: new work goes to the main copy.
+            _retired = residents.remove(key);
             self.clear_local_branch(key);
+        } else {
+            _retired = None;
         }
 
         let now_ms = current_epoch_ms();
@@ -6825,7 +6799,7 @@ impl GrainHost {
                 key.clone(),
                 GrainEpoch(1),
                 branch_loaded,
-                true,
+                Some(branch_id),
             )?;
             self.total_activations.fetch_add(1, Ordering::AcqRel);
             residents.insert(key.clone(), (GrainEpoch(1), Arc::clone(&driver)));
@@ -6851,7 +6825,7 @@ impl GrainHost {
             key.clone(),
             epoch,
             act.loaded,
-            false,
+            None,
         ) {
             Ok(d) => d,
             Err(e) => {
@@ -6879,27 +6853,15 @@ impl GrainHost {
                 self.bump_seq(),
             ))
         });
-        let mut retried = false;
-        loop {
-            let driver = self.resolve_or_activate_sync(key)?;
-            let (reply, slot) = ReplyResponder::new_sync();
-            driver.handle_envelope(GrainEnvelope::Call {
-                chain_id: cid,
-                request_id,
-                payload: payload.clone(),
-                reply,
-            });
-            let reply = wait_sync_reply(&slot, timeout);
-            // The node regained the majority after this call reached its branch activation.
-            if !retried
-                && driver.is_minority_branch()
-                && matches!(reply, Err(GrainError::StaleEpoch(_)))
-            {
-                retried = true;
-                continue;
-            }
-            return reply;
-        }
+        let driver = self.resolve_or_activate_sync(key)?;
+        let (reply, slot) = ReplyResponder::new_sync();
+        driver.handle_envelope(GrainEnvelope::Call {
+            chain_id: cid,
+            request_id,
+            payload,
+            reply,
+        });
+        wait_sync_reply(&slot, timeout)
     }
 
     fn dispatch_sync_cast(
@@ -6947,7 +6909,7 @@ impl GrainHost {
                     key_clone.clone(),
                     GrainEpoch((idx as u64) + 1),
                     None,
-                    false,
+                    None,
                 );
                 handles.push(h);
                 RawWord::small(idx as i64)
@@ -6966,7 +6928,9 @@ impl GrainHost {
             if !(existing.minority_branch && self.minority_branch_healed(key, options)) {
                 return Ok(existing.clone());
             }
-            self.retire_healed_branch(key, existing);
+            // Back in the majority: the branch activation finishes the turns it accepted,
+            // and new work goes to the main copy.
+            self.clear_local_branch(key);
         }
         residents.remove(key);
 
@@ -6993,7 +6957,7 @@ impl GrainHost {
                 key.clone(),
                 GrainEpoch(1),
                 branch_loaded,
-                true,
+                Some(branch_id),
             );
             self.total_activations.fetch_add(1, Ordering::AcqRel);
             residents.insert(key.clone(), handle.clone());
@@ -7037,7 +7001,7 @@ impl GrainHost {
             key.clone(),
             act.residence.epoch,
             act.loaded,
-            false,
+            None,
         );
         self.total_activations.fetch_add(1, Ordering::AcqRel);
         residents.insert(key.clone(), handle.clone());
@@ -7298,7 +7262,6 @@ impl GrainHost {
                 };
                 if handle.tx.send(env).is_ok()
                     && let Ok(res) = rx.await
-                    && !healed_branch_reply(&handle, &res)
                 {
                     return res;
                 }
@@ -7309,25 +7272,18 @@ impl GrainHost {
 
         #[cfg(feature = "beam-core")]
         if self.beam.get_type(&key.grain_type).is_some() {
-            let mut retried = false;
-            loop {
-                let actor = self.resolve_or_activate_beam(key)?;
-                let (reply, rx) = ReplyResponder::new_async();
-                self.enqueue_envelope_to_beam_actor(
-                    &actor,
-                    GrainEnvelope::Call {
-                        chain_id: cid,
-                        request_id,
-                        payload: payload.clone(),
-                        reply,
-                    },
-                );
-                let res = rx.await.map_err(|_| GrainError::GrainNotFound)?;
-                if retried || !healed_beam_branch_reply(&actor, &res) {
-                    return res;
-                }
-                retried = true;
-            }
+            let actor = self.resolve_or_activate_beam(key)?;
+            let (reply, rx) = ReplyResponder::new_async();
+            self.enqueue_envelope_to_beam_actor(
+                &actor,
+                GrainEnvelope::Call {
+                    chain_id: cid,
+                    request_id,
+                    payload,
+                    reply,
+                },
+            );
+            return rx.await.map_err(|_| GrainError::GrainNotFound)?;
         }
 
         let is_sync_rust = self
@@ -7445,16 +7401,12 @@ impl GrainHost {
                 reply,
             };
             if handle.tx.send(env).is_ok() {
-                let res = if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
+                if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
                     h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
                 }) {
-                    tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))
-                } else {
-                    wait_sync_reply(&slot, timeout)
-                };
-                if !healed_branch_reply(&handle, &res) {
-                    return res;
+                    return tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout));
                 }
+                return wait_sync_reply(&slot, timeout);
             }
         }
         Err(GrainError::GrainNotFound)
@@ -9004,7 +8956,7 @@ impl GrainHost {
             reassembled.key.clone(),
             reassembled.new_epoch,
             Some(loaded),
-            false,
+            None,
         );
 
         let m = cs.coord.local_member();
@@ -9503,9 +9455,7 @@ impl GrainHost {
                     reply,
                 },
             );
-            if let Ok(res) = rx.await
-                && !healed_beam_branch_reply(&actor, &res)
-            {
+            if let Ok(res) = rx.await {
                 return res;
             }
         }
@@ -9523,7 +9473,6 @@ impl GrainHost {
             };
             if handle.tx.send(env).is_ok()
                 && let Ok(res) = rx.await
-                && !healed_branch_reply(&handle, &res)
             {
                 return res;
             }
@@ -10630,10 +10579,10 @@ mod healed_branch_tests {
         }
     }
 
-    /// A call that reached a branch activation just before its node regained the majority
-    /// must not run against the branch state as if it were the main copy.
+    /// A call a branch activation accepted just before its node regained the majority runs
+    /// once, on the branch, and never writes the main copy.
     #[test]
-    fn a_branch_activation_refuses_a_majority_turn() {
+    fn a_branch_activation_runs_an_accepted_turn_on_its_branch() {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let host = GrainHost::get_or_init_for_atoms(&atoms);
         let store = Arc::new(InMemoryGrainStore::new());
@@ -10659,11 +10608,13 @@ mod healed_branch_tests {
             payload: encode_grain_bytes(&7_i64).expect("encode"),
             reply,
         });
-        assert!(matches!(
+        assert_eq!(
             wait_sync_reply(&slot, Duration::from_secs(1)),
-            Err(GrainError::StaleEpoch(_))
-        ));
-        assert!(store.list_branches(&key).expect("branches").is_empty());
+            Ok(encode_grain_bytes(&7_i64).expect("encode"))
+        );
+        let branches = store.list_branches(&key).expect("branches");
+        let snap = branches[0].snapshot.as_ref().expect("branch snapshot");
+        assert_eq!(super::decode_grain_bytes::<i64>(&snap.bytes), Ok(7));
         assert!(
             store
                 .fence_bump_and_load(&key, 1)
@@ -10738,5 +10689,135 @@ mod healed_branch_tests {
             assert_eq!(merged, encode_grain_bytes(&expected).expect("encode"));
         }
         assert_eq!(grain.call_blocking(0, timeout), Ok(40));
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod merge_order_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        BranchId, BranchMeta, BranchRecord, DurabilityMode, GrainError, GrainOptions,
+        GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy,
+    };
+    use dreamvm_core_word::AtomTable;
+    use tokio::sync::Notify;
+
+    use super::{
+        ChainId, GrainCtx, GrainEnvelope, GrainHost, GrainSpec, ReplyResponder, decode_grain_bytes,
+        encode_grain_bytes,
+    };
+
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static RELEASE: Notify = Notify::const_new();
+
+    /// A counter whose zero call holds its turn until released.
+    struct HeldMain;
+
+    impl GrainSpec for HeldMain {
+        const GRAIN_TYPE: &'static str = "merge_order_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<super::MergeFn<i64>> =
+            Some(|main: &mut i64, branch: i64, _meta: &BranchMeta| {
+                *main += branch;
+                Ok(())
+            });
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            if delta == 0 {
+                HOLDING.store(true, Ordering::SeqCst);
+                RELEASE.notified().await;
+            }
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// Work that arrives after a merge waits for it, even while an earlier turn is running.
+    /// One runtime thread makes the order deterministic: each yield lets the actor take what
+    /// is in its mailbox before the held turn is released.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_after_a_merge_sees_the_merged_state() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<HeldMain>(store.clone())
+            .expect("register");
+        let grain = Arc::new(host.grain::<HeldMain>("api").expect("ref"));
+        let key = grain.key().clone();
+        let meta = BranchMeta {
+            branch_id: BranchId(9),
+            created_epoch_ms: 1,
+            node_name: "cut@127.0.0.1".into(),
+            creation: 1,
+        };
+        store
+            .put_branch(
+                &key,
+                &BranchRecord {
+                    branch_id: BranchId(9),
+                    schema: 1,
+                    snapshot: None,
+                    journal_entries: Vec::new(),
+                    meta: meta.clone(),
+                },
+            )
+            .expect("branch");
+
+        let held = tokio::spawn({
+            let grain = Arc::clone(&grain);
+            async move { grain.call(0).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !HOLDING.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "turn never started");
+            tokio::task::yield_now().await;
+        }
+        let handle = host.resolve_or_activate_async(&key).expect("main copy");
+        let (merge_done, merged) = ReplyResponder::new_async();
+        let (read_reply, read) = ReplyResponder::new_async();
+        handle
+            .tx
+            .send(GrainEnvelope::MergeBranches {
+                branches: vec![(encode_grain_bytes(&40_i64).expect("encode"), meta)],
+                done: merge_done,
+            })
+            .expect("merge");
+        handle
+            .tx
+            .send(GrainEnvelope::Call {
+                chain_id: ChainId(2),
+                request_id: None,
+                payload: encode_grain_bytes(&1_i64).expect("encode"),
+                reply: read_reply,
+            })
+            .expect("read");
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        RELEASE.notify_one();
+
+        assert_eq!(held.await.expect("join"), Ok(0));
+        let merged = merged.await.expect("merge reply").expect("merge");
+        assert_eq!(decode_grain_bytes::<u64>(&merged), Ok(1));
+        let read = read.await.expect("read reply").expect("read");
+        assert_eq!(decode_grain_bytes::<i64>(&read), Ok(41));
     }
 }

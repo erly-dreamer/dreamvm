@@ -1209,3 +1209,282 @@ mod fs_wal_schema_upcast {
         assert_eq!(vm.stop().await.unwrap(), ShutdownOutcome::Drained);
     }
 }
+
+/// A branch counter whose negative calls fail with the handler's own `StaleEpoch`.
+struct StaleReporter;
+
+static STALE_REPORTER_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn own_stale_epoch() -> GrainError {
+    GrainError::StaleEpoch(dreamvm_core_actor::grain::StaleEpoch {
+        attempted_epoch: 7,
+        current_epoch: 8,
+    })
+}
+
+impl SyncGrainSpec for StaleReporter {
+    const GRAIN_TYPE: &'static str = "stale_reporter";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Snapshot)
+        .partition(PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        STALE_REPORTER_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if delta < 0 {
+            return Err(own_stale_epoch());
+        }
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+/// A handler's own `StaleEpoch` on a branch is its reply, not a reason to run it again.
+#[test]
+fn sync_branch_handler_stale_epoch_runs_once() {
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<StaleReporter>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.sync_grain::<StaleReporter>("api").expect("ref");
+    host.quorum().set_voters(3, 1);
+    assert_eq!(
+        grain.call_blocking(-1, Duration::from_secs(1)),
+        Err(own_stale_epoch())
+    );
+    assert_eq!(
+        STALE_REPORTER_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[cfg(feature = "tokio")]
+mod branch_turns {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
+        PartitionPolicy,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, MergeFn, decode_grain_bytes};
+    use tokio::sync::Notify;
+
+    use super::{add_branch, own_stale_epoch, standalone_host};
+
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static RELEASE: Notify = Notify::const_new();
+
+    /// A branch counter: negative calls fail with the handler's own `StaleEpoch`,
+    /// and a zero call holds its turn until released.
+    struct HeldCounter;
+
+    impl GrainSpec for HeldCounter {
+        const GRAIN_TYPE: &'static str = "held_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = i64;
+
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            RUNS.fetch_add(1, Ordering::SeqCst);
+            if delta < 0 {
+                return Err(own_stale_epoch());
+            }
+            if delta == 0 {
+                HOLDING.store(true, Ordering::SeqCst);
+                RELEASE.notified().await;
+            }
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+
+        async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.update(|n| *n += delta);
+            Ok(())
+        }
+    }
+
+    /// A handler's own `StaleEpoch` on a branch is its reply, not a reason to run it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_branch_handler_stale_epoch_runs_once() {
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<HeldCounter>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<HeldCounter>("stale").expect("ref");
+        host.quorum().set_voters(3, 1);
+        let before = RUNS.load(Ordering::SeqCst);
+        assert_eq!(grain.call(-1).await, Err(own_stale_epoch()));
+        assert_eq!(RUNS.load(Ordering::SeqCst) - before, 1);
+    }
+
+    /// A cast a branch accepted before the heal still lands in the branch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cast_accepted_before_heal_reaches_the_branch() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<HeldCounter>(store.clone())
+            .expect("register");
+        let grain = Arc::new(host.grain::<HeldCounter>("held").expect("ref"));
+        host.quorum().set_voters(3, 1);
+
+        let held = tokio::spawn({
+            let grain = Arc::clone(&grain);
+            async move { grain.call(0).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !HOLDING.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "turn never started");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        grain.cast(5).expect("cast accepted");
+        host.quorum().set_voters(3, 2);
+        RELEASE.notify_one();
+        assert_eq!(held.await.expect("join"), Ok(0));
+
+        // Wait until the branch record holds the cast.
+        let branch_value = || {
+            store.list_branches(grain.key()).ok().and_then(|branches| {
+                let snap = branches.first()?.snapshot.as_ref()?;
+                decode_grain_bytes::<i64>(&snap.bytes).ok()
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while branch_value() != Some(5) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cast never reached the branch: {:?}",
+                branch_value()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
+        assert_eq!(grain.call(1).await, Ok(6));
+    }
+}
+
+mod retired_state_drop {
+    use std::sync::{Arc, OnceLock, Weak};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
+    };
+    use dreamvm_core_word::{BrandWord, RawWord};
+    use dreamvm_host_runtime::grain_host::{GrainHost, MergeFn, SyncGrainCtx, SyncGrainSpec};
+    use dreamvm_nif::core_codec::{
+        BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
+    };
+
+    use super::standalone_host;
+
+    static HOST: OnceLock<Weak<GrainHost>> = OnceLock::new();
+
+    /// A count whose destructor inspects the host that held it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct InspectsHostOnDrop(i64);
+
+    impl Drop for InspectsHostOnDrop {
+        fn drop(&mut self) {
+            if let Some(host) = HOST.get().and_then(Weak::upgrade) {
+                let _ = host.info();
+            }
+        }
+    }
+
+    impl BeamEncode for InspectsHostOnDrop {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            self.0.encode_beam(sink)
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for InspectsHostOnDrop {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            Ok(Self(i64::decode_beam(dec, word)?))
+        }
+    }
+
+    struct DropProbe;
+
+    impl SyncGrainSpec for DropProbe {
+        const GRAIN_TYPE: &'static str = "drop_probe";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = InspectsHostOnDrop;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<MergeFn<InspectsHostOnDrop>> = Some(|main, branch, _meta| {
+            main.0 += branch.0;
+            Ok(())
+        });
+
+        fn initial_state(_key: &String) -> InspectsHostOnDrop {
+            InspectsHostOnDrop(0)
+        }
+
+        fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                n.0 += delta;
+                n.0
+            }))
+        }
+    }
+
+    /// Retiring a healed branch activation drops its state outside the host's locks.
+    #[test]
+    fn retiring_a_branch_drops_its_state_outside_the_lock() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_atoms, host) = standalone_host();
+            HOST.set(Arc::downgrade(&host)).expect("first host");
+            host.register_sync_grain::<DropProbe>(Arc::new(InMemoryGrainStore::new()))
+                .expect("register");
+            let grain = host.sync_grain::<DropProbe>("api").expect("ref");
+            host.quorum().set_voters(3, 1);
+            let branch = grain.call_blocking(4, Duration::from_secs(1));
+            host.quorum().set_voters(3, 2);
+            let main = grain.call_blocking(1, Duration::from_secs(1));
+            let _ = done_tx.send((branch, main));
+        });
+        let (branch, main) = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("retiring the branch did not deadlock");
+        assert_eq!(branch, Ok(4));
+        assert_eq!(main, Ok(1));
+    }
+}
