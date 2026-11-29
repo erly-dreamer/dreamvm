@@ -287,13 +287,19 @@ impl<const MODE: u8> SyncGrainSpec for HitCounter<MODE> {
     }
 }
 
+/// A standalone host, which runs while its atom table is alive.
+fn standalone_host() -> (Arc<AtomTable>, Arc<GrainHost>) {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    (atoms, host)
+}
+
 /// Two hosts sharing one store: `main` keeps a majority, `cut_off` is in the minority.
-fn split_hosts(store: &Arc<InMemoryGrainStore>) -> (Arc<GrainHost>, Arc<GrainHost>) {
-    let main = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
-    let cut_off = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
-    main.quorum().set_voters(3, 2);
-    cut_off.quorum().set_voters(3, 1);
-    for host in [&main, &cut_off] {
+fn split_hosts(store: &Arc<InMemoryGrainStore>) -> [(Arc<AtomTable>, Arc<GrainHost>); 2] {
+    let (main, cut_off) = (standalone_host(), standalone_host());
+    main.1.quorum().set_voters(3, 2);
+    cut_off.1.quorum().set_voters(3, 1);
+    for (_, host) in [&main, &cut_off] {
         host.register_sync_grain::<HitCounter<SNAPSHOT>>(store.clone())
             .expect("register snapshot counter");
         host.register_sync_grain::<HitCounter<JOURNAL>>(store.clone())
@@ -301,13 +307,13 @@ fn split_hosts(store: &Arc<InMemoryGrainStore>) -> (Arc<GrainHost>, Arc<GrainHos
         host.register_sync_grain::<HitCounter<NONE>>(store.clone())
             .expect("register volatile counter");
     }
-    (main, cut_off)
+    [main, cut_off]
 }
 
 fn sync_split_heal_and_reconcile<const MODE: u8>() {
     let timeout = Duration::from_secs(1);
     let store = Arc::new(InMemoryGrainStore::new());
-    let (main, cut_off) = split_hosts(&store);
+    let [(_main_atoms, main), (_cut_atoms, cut_off)] = split_hosts(&store);
     let on_main = main.sync_grain::<HitCounter<MODE>>("api").expect("ref");
     let on_cut = cut_off.sync_grain::<HitCounter<MODE>>("api").expect("ref");
     let mode = durability(MODE);
@@ -368,10 +374,9 @@ mod async_reconcile {
     use dreamvm_core_actor::grain::{
         GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
     };
-    use dreamvm_core_word::AtomTable;
-    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainHost, GrainSpec, MergeFn};
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, MergeFn};
 
-    use super::{JOURNAL, NONE, SNAPSHOT, add_branch, durability};
+    use super::{JOURNAL, NONE, SNAPSHOT, add_branch, durability, standalone_host};
 
     /// The async twin of [`super::HitCounter`].
     struct AsyncHitCounter<const MODE: u8>;
@@ -408,8 +413,8 @@ mod async_reconcile {
 
     async fn split_heal_and_reconcile<const MODE: u8>() {
         let store = Arc::new(InMemoryGrainStore::new());
-        let main = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
-        let cut_off = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        let (_main_atoms, main) = standalone_host();
+        let (_cut_atoms, cut_off) = standalone_host();
         main.quorum().set_voters(3, 2);
         cut_off.quorum().set_voters(3, 1);
         for host in [&main, &cut_off] {

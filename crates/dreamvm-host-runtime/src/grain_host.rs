@@ -3673,7 +3673,7 @@ async fn wake_and_replay_async<G: GrainSpec>(
 }
 
 #[cfg(feature = "tokio")]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_async_grain_actor<G: GrainSpec>(
     host: Arc<GrainHost>,
     store: Arc<dyn GrainStorageAdapter>,
@@ -6062,9 +6062,12 @@ impl GrainHost {
     /// Reconcile any unmerged `PartitionPolicy::Availability` branches for a registered
     /// [`SyncGrainSpec`] (`0` `tokio` required).
     ///
-    /// Folds any trailing branch journal entries into each branch's state, initializes a
-    /// never-activated majority winner via `initial_state`, invokes [`SyncGrainSpec::MERGE`],
-    /// writes a fenced snapshot at the new epoch, and deletes reconciled branch records.
+    /// Run it on the node that hosts the grain's main copy. Each stored branch is replayed
+    /// to its final state and folded with [`SyncGrainSpec::MERGE`] into the live main copy,
+    /// which is activated from storage (or `initial_state`) first if it is not resident, so
+    /// updates the main copy has not yet saved are kept. Durable grains then persist the
+    /// merged state as a fenced snapshot, and the merged branch records are deleted. Returns
+    /// the number of branches merged.
     ///
     /// # Errors
     ///
@@ -6087,10 +6090,12 @@ impl GrainHost {
 
     /// Reconcile any unmerged `PartitionPolicy::Availability` branches for `key` (`feature = "tokio"`).
     ///
-    /// Folds any trailing branch journal entries into each branch's state, initializes a
-    /// never-activated majority winner via `initial_state`, invokes [`GrainSpec::MERGE`] (or
-    /// [`SyncGrainSpec::MERGE`] for synchronous grains), writes a fenced snapshot at the new
-    /// epoch, and deletes reconciled branch records.
+    /// Run it on the node that hosts the grain's main copy. Each stored branch is replayed
+    /// to its final state and folded with [`GrainSpec::MERGE`] (or [`SyncGrainSpec::MERGE`]
+    /// for synchronous grains) into the live main copy, which is activated from storage (or
+    /// `initial_state`) first if it is not resident, so updates the main copy has not yet
+    /// saved are kept. Durable grains then persist the merged state as a fenced snapshot, and
+    /// the merged branch records are deleted. Returns the number of branches merged.
     ///
     /// # Errors
     ///
@@ -10502,7 +10507,8 @@ mod healed_branch_tests {
     /// must not run against the branch state as if it were the main copy.
     #[test]
     fn a_branch_activation_refuses_a_majority_turn() {
-        let host = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
         let store = Arc::new(InMemoryGrainStore::new());
         host.register_sync_grain::<Counter>(store.clone())
             .expect("register");
@@ -10543,7 +10549,8 @@ mod healed_branch_tests {
     /// Two reconciliations that listed the same branch merge it once.
     #[test]
     fn a_branch_merges_into_the_main_copy_once() {
-        let host = GrainHost::get_or_init_for_atoms(&Arc::new(AtomTable::with_bootstrap()));
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
         let store = Arc::new(InMemoryGrainStore::new());
         host.register_sync_grain::<Counter>(store.clone())
             .expect("register");
