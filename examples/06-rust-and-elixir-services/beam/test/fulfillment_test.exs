@@ -25,7 +25,7 @@ defmodule FulfillmentTest do
     assert Checkout.place_order("lamp", 1, "UK") == {:error, :unknown_sku}
   end
 
-  test "a TaxPolicy raise inside the Rust call becomes a reply, not a crash" do
+  test "a region without a tax rate is an error and reserves nothing" do
     pid = Process.whereis(:inventory_cache)
     assert Checkout.place_order("tote", 1, "Atlantis") == {:error, {:no_tax_rate, "Atlantis"}}
     assert Process.whereis(:inventory_cache) == pid

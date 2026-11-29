@@ -59,10 +59,13 @@ any other child process, and each side calls the other directly.
    count from the earlier steps, because every handle points at the same
    catalog. `Checkout.cache_state/0` shows the cache's fields, with the
    warehouse API key redacted.
-4. **Step 4 - Reload Elixir code under a running Rust service:**
-   `code:load_file/1` loads a fresh copy of the compiled `TaxPolicy` module, as
-   a deployment does after recompiling. The cache keeps its process id and its
-   reservation count.
+4. **Step 4 - Replace Elixir code under a running Rust service:** Rust
+   compiles `beam/updates/tax_policy.ex`, a new version of `TaxPolicy` with
+   Germany's rate raised to 20%, into the running VM with
+   `Code.compile_file/1`. Elixir prints a "redefining module" warning, and the
+   next German quote uses the new rate. The cache keeps its process id and its
+   reservation count, because replacing a module does not restart the
+   processes that call it.
 
 ## File Map
 
@@ -75,6 +78,7 @@ Read the files in this order:
 | `beam/lib/fulfillment/checkout.ex` | **DREAM (Elixir)** | Places orders with `GenServer.call/2` and reads the cache state with `:dreamvm_native.inspect_state/1` |
 | `beam/lib/fulfillment/tax_policy.ex` | **DREAM (Elixir)** | Regional tax rates; raises for an unknown region |
 | `src/tax_import.rs` | **DREAM (Rust)** | The `#[beam_module]` declaration that calls `TaxPolicy.calculate/2` from Rust |
+| `beam/updates/tax_policy.ex` | **DREAM (Elixir)** | The next version of `TaxPolicy`, which Step 4 loads into the running program |
 | `beam/lib/fulfillment/application.ex` | **Host Support (OTP)** | The Elixir supervisor that starts the Rust cache with `:dreamvm_native.spawn_link/3` |
 | `src/lib.rs` | **Host Support** | Makes the service a library, so `dreamvm test` can load it into the ExUnit VM |
 | `src/main.rs` | **Entrypoint & Tests** | Boots DREAM from `dreamvm.toml`, runs Steps 1-4, and checks the results in a test |
@@ -107,18 +111,19 @@ Step 2: a 2500 cent poster has 475 cents of German tax
 Step 2: Atlantis -> ImportError::Raised: no tax rate for region "Atlantis"
 Step 3: the catalog handle Elixir holds has served 2 lookups
 Step 3: cache state seen from Elixir: %{available: %{"mug" => 3, "poster" => 2, "tote" => 10}, reservations: 1, warehouse_api_key: :"$redacted"}
-Step 4: reloaded Elixir.Fulfillment.TaxPolicy; same cache process: true, reservations kept: 1
+Step 4: after the TaxPolicy update the poster has 500 cents of German tax; same cache process: true, reservations kept: 1
 ```
 
 ### Try It Live
 
 ```bash
-dreamvm dev
+dreamvm dev --once
 ```
 
-`dreamvm dev` builds and starts the program, then watches `src/` and
-`beam/lib/`. When you save a change, for example a new rate in
-`beam/lib/fulfillment/tax_policy.ex`, it recompiles and starts a new copy of
-the program while the old one keeps running until the new one is ready. The
-new copy starts from the initial stock; Step 4 shows how a module reload inside
-one running program keeps the Rust service's state.
+`dreamvm dev --once` compiles the Mix project and builds the Rust program the
+same way `dreamvm dev` would, then exits, which makes it a quick check that
+both halves build. A full `dreamvm dev` session rebuilds and restarts the
+program when you save a file under `src/` or `beam/lib/`, but this program
+runs its four steps and stops, so the session ends with it. To change code
+while the program keeps running, follow Step 4: compile the new module into
+the running VM, and the Rust service keeps its state.

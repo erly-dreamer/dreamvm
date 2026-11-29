@@ -42,8 +42,7 @@ struct Report {
     unknown_region_error: String,
     catalog_lookups: u64,
     cache_state: HashMap<Atom, OwnedTerm>,
-    same_pid_after_reload: bool,
-    reservations_after_reload: u32,
+    reload: Reload,
     shutdown: ShutdownOutcome,
 }
 
@@ -80,8 +79,9 @@ fn run() -> Result<Report, Error> {
     // Step 3: Get the shared catalog back from Elixir and inspect the cache.
     let (catalog_lookups, cache_state) = step_3_share_and_inspect(node)?;
 
-    // Step 4: Reload TaxPolicy while the Rust service keeps running.
-    let (same_pid_after_reload, reservations_after_reload) = step_4_reload(node, &cache)?;
+    // Step 4: Replace TaxPolicy with a new version while the Rust service
+    // keeps running.
+    let reload = step_4_reload(node, &cache, poster)?;
 
     let shutdown = vm.stop_blocking();
     Ok(Report {
@@ -90,8 +90,7 @@ fn run() -> Result<Report, Error> {
         unknown_region_error,
         catalog_lookups,
         cache_state,
-        same_pid_after_reload,
-        reservations_after_reload,
+        reload,
         shutdown,
     })
 }
@@ -144,23 +143,43 @@ fn step_3_share_and_inspect(node: &Node) -> Result<(u64, HashMap<Atom, OwnedTerm
     Ok((lookups, state.decode()?))
 }
 
-/// Loads a fresh copy of `TaxPolicy`, then checks that the cache is the same
-/// process and still holds its reservations.
-fn step_4_reload(node: &Node, cache: &ProcessHandle) -> Result<(bool, u32), Error> {
-    let (_, reloaded): (Atom, Atom) = node.eval_blocking(
-        "code",
-        "load_file",
-        &[atom("Elixir.Fulfillment.TaxPolicy")],
+/// The next version of `TaxPolicy`, which Step 4 loads into the running VM.
+const TAX_POLICY_UPDATE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/beam/updates/tax_policy.ex");
+
+/// What Step 4 observed after replacing `TaxPolicy`, read by the test below.
+#[allow(dead_code)]
+#[derive(Debug)]
+struct Reload {
+    german_tax: i64,
+    same_cache_pid: bool,
+    reservations: u32,
+}
+
+/// Compiles the updated `TaxPolicy` into the running VM, prices the poster
+/// again, and checks that the cache is the same process with the same
+/// reservations.
+fn step_4_reload(node: &Node, cache: &ProcessHandle, poster: i64) -> Result<Reload, Error> {
+    // `Code.compile_file/1` compiles and loads the module, replacing the
+    // version Mix built. Elixir prints a "redefining module" warning.
+    let _: OwnedTerm = node.eval_blocking(
+        "Elixir.Code",
+        "compile_file",
+        &[TAX_POLICY_UPDATE.to_owned()],
         TIMEOUT,
     )?;
-    let same_pid = node.whereis("inventory_cache").map(|c| c.pid()) == Some(cache.pid());
+    let german_tax = tax_policy::calculate_blocking(node, "DE".to_owned(), poster, TIMEOUT)?;
+    let same_cache_pid = node.whereis("inventory_cache").map(|c| c.pid()) == Some(cache.pid());
     let state: HashMap<Atom, OwnedTerm> = call_checkout(node, "cache_state")?;
-    let kept = reservations(&state)?;
+    let reservations = reservations(&state)?;
     println!(
-        "Step 4: reloaded {}; same cache process: {same_pid}, reservations kept: {kept}",
-        reloaded.as_str()
+        "Step 4: after the TaxPolicy update the poster has {german_tax} cents of German tax; \
+         same cache process: {same_cache_pid}, reservations kept: {reservations}"
     );
-    Ok((same_pid, kept))
+    Ok(Reload {
+        german_tax,
+        same_cache_pid,
+        reservations,
+    })
 }
 
 /// Calls a zero-argument function of `Fulfillment.Checkout`.
@@ -211,8 +230,11 @@ mod tests {
         );
         assert!(!report.cache_state.contains_key(&atom("catalog")));
 
-        assert!(report.same_pid_after_reload);
-        assert_eq!(report.reservations_after_reload, 1);
+        // The updated TaxPolicy charges 20% in Germany; the cache is the same
+        // process and still holds the mug reservation.
+        assert_eq!(report.reload.german_tax, 500);
+        assert!(report.reload.same_cache_pid);
+        assert_eq!(report.reload.reservations, 1);
         assert_eq!(report.shutdown, ShutdownOutcome::Drained);
     }
 }
