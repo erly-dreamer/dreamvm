@@ -70,7 +70,7 @@ Read the files in this order:
 | :--- | :--- | :--- |
 | `src/wallet_grain.rs` | **DREAM (Rust)** | `QuotaWallet`, a `Consistency` grain with a journal and a 400 ms majority lease |
 | `src/hit_counter_grain.rs` | **DREAM (Rust)** | `ApiHitCounter`, an `Availability` grain whose `MERGE` adds per-node hit counts |
-| `src/cluster_topology.rs` | **Cluster Support** | Starts the 3-node `VmCluster`, enables clustered grains on each member, finds grain names by owner, and cuts or restores one node's links |
+| `src/cluster_topology.rs` | **Cluster Support** | Starts the 3-node `VmCluster`, enables clustered grains on each member, finds grain names by owner, and waits on the majority lease |
 | `src/main.rs` | **Entrypoint & Tests** | Runs Steps 1-4 and checks every observed value in a test |
 | `dreamvm.toml` | **Config** | Marks the directory as a pure-Rust DREAM project (`runtime = "none"`) built from `Cargo.toml` |
 | `Cargo.toml` | **Build Manifest** | Depends on `dreamvm` with the `actors`, `cluster`, and `grains` features, plus `tokio` |

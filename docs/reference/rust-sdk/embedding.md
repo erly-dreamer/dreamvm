@@ -338,6 +338,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+To test how an application behaves when peers stop answering,
+`cluster.partition(&[a], &[b, c])` makes each member drop, on receipt, the
+application messages that arrive from the other side, in both directions.
+`cluster.heal()` restores delivery; dropped messages are not replayed, and a
+message already on the wire may arrive after the heal. This is not a full
+network split: the connections stay up, so no `nodedown` or `noconnection`
+`DOWN` fires, and link, monitor, and exit signals still cross. `partition`
+returns `VmClusterError::UnknownMember` for a name that is not a member,
+`OverlappingSides` for a member on both sides, and `HubTierPartition` for a
+`hub_tier` cluster, whose workers reach each other through core members.
+
 Single-node configuration uses `NamedNodeConfig`:
 
 ```rust,no_run

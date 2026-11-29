@@ -2351,8 +2351,6 @@ mod cluster_sdk_tests {
         }
 
         let vm1 = cluster.member(&n1).unwrap();
-        let vm2 = cluster.member(&n2).unwrap();
-        let vm3 = cluster.member(&n3).unwrap();
 
         // Find a key owned by `n1` so `vm1` hosts it locally.
         let ring = vm1
@@ -2389,10 +2387,9 @@ mod cluster_sdk_tests {
         // 2. Partition `vm1` from majority peers (`n2` & `n3`) via bidirectional message blackhole
         //    and wait `> lease_ttl` (`200ms`): `Consistency` calls on `vm1` MUST fail with
         //    `LeaseExpired` or `MinorityPartition`!
-        vm1.core_node().drop_messages(&n2, usize::MAX);
-        vm1.core_node().drop_messages(&n3, usize::MAX);
-        vm2.core_node().drop_messages(&n1, usize::MAX);
-        vm3.core_node().drop_messages(&n1, usize::MAX);
+        cluster
+            .partition(std::slice::from_ref(&n1), &[n2.clone(), n3.clone()])
+            .expect("partition members");
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         let fenced_err = g1
@@ -2412,11 +2409,8 @@ mod cluster_sdk_tests {
             "zombie-killed Consistency grain must never invoke on_passivate"
         );
 
-        // 3. Heal the partition (`clear_link_fault`) -> background heartbeat renews quorum lease!
-        vm1.core_node().clear_link_fault(&n2);
-        vm1.core_node().clear_link_fault(&n3);
-        vm2.core_node().clear_link_fault(&n1);
-        vm3.core_node().clear_link_fault(&n1);
+        // 3. Heal the partition -> background heartbeat renews quorum lease!
+        cluster.heal();
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(
             g1.call(7)

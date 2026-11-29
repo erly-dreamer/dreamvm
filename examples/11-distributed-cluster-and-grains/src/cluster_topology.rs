@@ -1,5 +1,5 @@
 //! Cluster support: start three connected nodes, turn on clustered grains,
-//! and cut or restore one node's network links for the walkthrough.
+//! and watch the majority lease that guards consistent grains.
 //!
 //! In production each node is its own server. Here all three run in one
 //! program, each with its own node name, scheduler pool, and TCP listener, and
@@ -107,28 +107,6 @@ pub fn id_owned_by<G: GrainSpec<Key = String>>(
         .ok_or_else(|| {
             format!("no `{prefix}-N` name is placed on {owner}; is it in the ring?").into()
         })
-}
-
-/// Cuts `isolated` off from the other two nodes in both directions.
-///
-/// The TCP connections stay open but every application message across them
-/// is dropped, which is what a broken switch or a firewall rule looks like to
-/// the nodes: peers stop answering, and nobody is told why.
-pub fn isolate(cluster: &VmCluster, isolated: &NodeName) {
-    for peer in cluster.members().iter().filter(|m| m.name() != *isolated) {
-        let island = cluster.member(isolated).expect("declared member");
-        island.core_node().drop_messages(&peer.name(), usize::MAX);
-        peer.core_node().drop_messages(isolated, usize::MAX);
-    }
-}
-
-/// Restores `isolated`'s links to the other two nodes.
-pub fn reconnect(cluster: &VmCluster, isolated: &NodeName) {
-    for peer in cluster.members().iter().filter(|m| m.name() != *isolated) {
-        let island = cluster.member(isolated).expect("declared member");
-        island.core_node().clear_link_fault(&peer.name());
-        peer.core_node().clear_link_fault(isolated);
-    }
 }
 
 /// Waits until `member` does (or does not) hold a valid majority lease.

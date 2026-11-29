@@ -175,3 +175,106 @@ async fn two_named_vms_spawn_captured_closures_with_literals_across_the_mesh() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partition_drops_messages_across_the_split_until_heal() {
+    let a = name("split_a@127.0.0.1");
+    let b = name("split_b@127.0.0.1");
+    let c = name("split_c@127.0.0.1");
+    let cluster = VmCluster::start(
+        VmClusterConfig::new("split-cluster-cookie")
+            .node(a.clone(), VmConfig::new())
+            .node(b.clone(), VmConfig::new())
+            .node(c.clone(), VmConfig::new()),
+    )
+    .await
+    .expect("cluster starts");
+
+    // A registered Rust process on every member reports what it receives.
+    let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel();
+    for member in cluster.members() {
+        let got_tx = got_tx.clone();
+        let here = member.name();
+        member
+            .node()
+            .spawn_process(
+                ProcessSpec::async_task(move |mut ctx| async move {
+                    ctx.ready();
+                    while let Some(Delivery::Info(value)) = ctx.recv::<u64>().await {
+                        got_tx.send((here.clone(), value)).expect("test listens");
+                    }
+                    Ok(())
+                })
+                .registered(Atom::known("split_echo")),
+            )
+            .await
+            .expect("receiver");
+    }
+    let send = async |from: &NodeName, to: &NodeName, value: u64| {
+        cluster
+            .member(from)
+            .expect("member")
+            .node()
+            .send(
+                NodeDest::name_on_node(Atom::known("split_echo"), to.clone()),
+                value,
+            )
+            .await
+            .expect("send");
+    };
+
+    let unknown = name("not_a_member@127.0.0.1");
+    assert!(
+        cluster
+            .partition(std::slice::from_ref(&a), std::slice::from_ref(&unknown))
+            .is_err(),
+        "a partition naming a non-member is rejected"
+    );
+
+    cluster
+        .partition(std::slice::from_ref(&a), &[b.clone(), c.clone()])
+        .expect("partition a from b and c");
+    // The connections stay up: nobody sees a nodedown.
+    assert_eq!(
+        cluster.member(&a).expect("a").connected_nodes().len(),
+        2,
+        "a keeps its connections"
+    );
+    send(&a, &b, 1).await;
+    send(&c, &a, 2).await;
+    // b and c are on the same side and still talk.
+    send(&b, &c, 3).await;
+    let delivered = tokio::time::timeout(TIMEOUT, got_rx.recv())
+        .await
+        .expect("b reaches c")
+        .expect("receivers alive");
+    assert_eq!(delivered, (c.clone(), 3));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        got_rx.try_recv().is_err(),
+        "nothing crosses the split while it holds"
+    );
+
+    cluster.heal();
+    send(&a, &b, 4).await;
+    send(&c, &a, 5).await;
+    let mut healed = Vec::new();
+    for _ in 0..2 {
+        healed.push(
+            tokio::time::timeout(TIMEOUT, got_rx.recv())
+                .await
+                .expect("delivery after heal")
+                .expect("receivers alive"),
+        );
+    }
+    healed.sort_by_key(|(_, value)| *value);
+    assert_eq!(healed, [(b.clone(), 4), (a.clone(), 5)]);
+
+    for (member, outcome) in cluster.stop().await {
+        assert_eq!(
+            outcome.expect("member stops"),
+            ShutdownOutcome::Drained,
+            "{member}"
+        );
+    }
+}

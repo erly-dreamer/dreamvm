@@ -571,9 +571,12 @@ impl VmClusterConfig {
     }
 }
 
-/// Why a [`VmCluster`] did not start.
+/// Why a [`VmCluster`] did not start, or rejected an operation.
 #[derive(Debug, thiserror::Error)]
 pub enum VmClusterError {
+    /// The operation named a node that is not a member of this cluster.
+    #[error("{0} is not a member of this cluster")]
+    UnknownMember(NodeName),
     /// The cluster's private EPMD could not start.
     #[error("{0}")]
     Epmd(#[from] EpmdStartError),
@@ -737,6 +740,73 @@ impl VmCluster {
     #[must_use]
     pub fn member(&self, name: &NodeName) -> Option<&NamedVm> {
         self.members.iter().find(|member| member.name() == *name)
+    }
+
+    /// Splits the network between `side_a` and `side_b` for a test or demo.
+    ///
+    /// From now until [`Self::heal`], every message sent from a member on one
+    /// side to a process on the other is silently dropped, in both directions.
+    /// The connections themselves stay up, so neither side sees `nodedown`:
+    /// peers just stop answering, the way they do behind a broken switch or a
+    /// firewall rule. Link, monitor, and exit signals still cross, so only
+    /// message traffic is cut. Members on the same side keep talking.
+    ///
+    /// ```
+    /// # use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
+    /// # use dreamvm_host_runtime::VmConfig;
+    /// # use erly_symbols::NodeName;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let a = NodeName::parse("a@127.0.0.1")?;
+    /// let b = NodeName::parse("b@127.0.0.1")?;
+    /// let c = NodeName::parse("c@127.0.0.1")?;
+    /// let cluster = VmCluster::start(
+    ///     VmClusterConfig::new("cookie")
+    ///         .node(a.clone(), VmConfig::new())
+    ///         .node(b.clone(), VmConfig::new())
+    ///         .node(c.clone(), VmConfig::new()),
+    /// )
+    /// .await?;
+    /// cluster.partition(&[a], &[b, c])?; // `a` is cut off from `b` and `c`
+    /// cluster.heal();
+    /// cluster.stop().await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmClusterError::UnknownMember`], before cutting anything, when
+    /// a name on either side is not a member.
+    pub fn partition(
+        &self,
+        side_a: &[NodeName],
+        side_b: &[NodeName],
+    ) -> Result<(), VmClusterError> {
+        let lookup = |name: &NodeName| {
+            self.member(name)
+                .ok_or_else(|| VmClusterError::UnknownMember(name.clone()))
+        };
+        let side_a = side_a.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
+        let side_b = side_b.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
+        for a in &side_a {
+            for b in &side_b {
+                a.node.drop_messages(&b.name(), usize::MAX);
+                b.node.drop_messages(&a.name(), usize::MAX);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends every [`Self::partition`]: messages flow between all members again.
+    ///
+    /// Messages sent while the split held stay dropped; nothing is replayed.
+    pub fn heal(&self) {
+        for receiver in &self.members {
+            for sender in &self.members {
+                receiver.node.clear_link_fault(&sender.name());
+            }
+        }
     }
 
     /// The address of the cluster's private EPMD.

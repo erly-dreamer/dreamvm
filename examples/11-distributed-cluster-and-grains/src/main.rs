@@ -10,9 +10,7 @@ mod wallet_grain;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cluster_topology::{
-    Nodes, id_owned_by, isolate, reconnect, start_cluster, wait_for_majority_lease,
-};
+use cluster_topology::{Nodes, id_owned_by, start_cluster, wait_for_majority_lease};
 use dreamvm::distribution::{NamedVm, VmCluster};
 use dreamvm::grain::{GrainError, RequestId};
 use dreamvm::prelude::*;
@@ -93,8 +91,13 @@ async fn run() -> Result<Report, Error> {
 
     // Step 3: Cut alpha off from beta and gamma. Once alpha's majority lease
     // runs out, alpha refuses wallet calls while beta and gamma keep serving,
-    // and both sides keep counting hits.
-    isolate(&cluster, &nodes.alpha);
+    // and both sides keep counting hits. The connections stay open but every
+    // message across the split is dropped, which is what a broken switch or a
+    // firewall rule looks like: peers stop answering, and nobody is told why.
+    cluster.partition(
+        std::slice::from_ref(&nodes.alpha),
+        &[nodes.beta.clone(), nodes.gamma.clone()],
+    )?;
     wait_for_majority_lease(alpha, false).await?;
     let minority_wallet = wallet_from_alpha
         .call(WalletCall::Spend { credits: 10 })
@@ -115,7 +118,7 @@ async fn run() -> Result<Report, Error> {
 
     // Step 4: Reconnect alpha, fold its branch into the main copy on the
     // owner node, and stop all three nodes.
-    reconnect(&cluster, &nodes.alpha);
+    cluster.heal();
     wait_for_majority_lease(alpha, true).await?;
     let counter_key = beta.node().grain::<ApiHitCounter>(&counter).key().clone();
     let branches_merged = beta
