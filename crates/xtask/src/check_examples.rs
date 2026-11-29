@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
+use crate::check_doc_links::extract_links_from_markdown;
 use crate::workspace::workspace_root;
 
 /// The five top-level sections of every example `README.md`, in order.
@@ -51,7 +52,7 @@ pub(crate) fn cmd_check_examples() -> Result<(), String> {
         }
     }
 
-    if !read("README.md").is_some_and(|readme| readme.contains("](examples/README.md)")) {
+    if !read("README.md").is_some_and(|readme| links_to(&readme, "examples/README.md")) {
         errors.push("README.md: add a link to `examples/README.md`".to_owned());
     }
     let index = read("examples/README.md").unwrap_or_default();
@@ -67,7 +68,7 @@ pub(crate) fn cmd_check_examples() -> Result<(), String> {
                  letters, digits, and hyphens)"
             )),
         }
-        if !index.contains(&format!("]({dir}/")) {
+        if !links_to(&index, &format!("{dir}/README.md")) {
             errors.push(format!(
                 "examples/README.md: add a link to `{dir}/README.md`"
             ));
@@ -87,6 +88,15 @@ pub(crate) fn cmd_check_examples() -> Result<(), String> {
         message.push('\n');
     }
     Err(message)
+}
+
+/// Whether `markdown` has a link (outside code) whose destination, without a
+/// `#fragment` or a leading `./`, is exactly `target`.
+fn links_to(markdown: &str, target: &str) -> bool {
+    extract_links_from_markdown(markdown).iter().any(|link| {
+        let path = link.dest.split('#').next().unwrap_or_default();
+        path.strip_prefix("./").unwrap_or(path) == target
+    })
 }
 
 /// Check one example directory, given its tracked files (relative to the
@@ -305,6 +315,27 @@ mod tests {
                 .find(|(p, _)| p == path)
                 .map(|(_, t)| t.clone())
         }
+    }
+
+    #[test]
+    fn links_to_matches_only_a_real_link_to_the_target() {
+        assert!(links_to(
+            "See [examples](examples/README.md).",
+            "examples/README.md"
+        ));
+        assert!(links_to(
+            "[x](./examples/README.md#start)",
+            "examples/README.md"
+        ));
+        assert!(!links_to(
+            "```md\n[examples](examples/README.md)\n```\n",
+            "examples/README.md"
+        ));
+        assert!(!links_to(
+            "`[examples](examples/README.md)`",
+            "examples/README.md"
+        ));
+        assert!(!links_to("[code](01-a/src/main.rs)", "01-a/README.md"));
     }
 
     #[test]
