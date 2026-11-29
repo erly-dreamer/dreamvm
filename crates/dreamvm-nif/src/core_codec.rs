@@ -4358,8 +4358,9 @@ impl fmt::Debug for OwnedTerm {
 }
 
 /// Erlang term syntax, as `erlang:display/1` prints the term: `{badmatch,3}`,
-/// `[1,2]`, `'Quoted Atom'`. A term the printer cannot spell falls back to
-/// the [`Debug`](fmt::Debug) form.
+/// `[1,2]`, `'Quoted Atom'`. Output that is not valid UTF-8 (a printable
+/// Latin-1 string such as `[233]`) is read as Latin-1. A term the printer
+/// cannot spell falls back to the [`Debug`](fmt::Debug) form.
 impl fmt::Display for OwnedTerm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let slab = &self.inner.slab;
@@ -4376,8 +4377,17 @@ impl fmt::Display for OwnedTerm {
                 .ok()
             })
         });
-        match text {
-            Some(bytes) => f.write_str(&String::from_utf8_lossy(&bytes)),
+        // The printer writes atoms as UTF-8 and printable strings as Latin-1
+        // bytes; output that is not UTF-8 reads as Latin-1.
+        match text.map(String::from_utf8) {
+            Some(Ok(text)) => f.write_str(&text),
+            Some(Err(bytes)) => f.write_str(
+                &bytes
+                    .into_bytes()
+                    .into_iter()
+                    .map(char::from)
+                    .collect::<String>(),
+            ),
             None => fmt::Debug::fmt(self, f),
         }
     }
