@@ -1,0 +1,11 @@
+# A Phoenix (Mix) project with one Rust crate. Before Mix starts, every
+# `dreamvm` command builds native/pulse_views and loads it into the VM.
+[project]
+name = "pulse"
+runtime = "elixir"
+beam = { kind = "mix" }
+# `dreamvm run` runs the walkthrough: one ExUnit file that prints each step.
+entry = "mix test test/walkthrough_test.exs"
+
+[rust]
+manifest = "native/pulse_views/Cargo.toml"

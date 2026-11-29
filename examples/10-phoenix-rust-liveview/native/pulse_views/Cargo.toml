@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "pulse_views"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+dreamvm = { path = "../../../../crates/dreamvm" }
+dreamvm-liveview = { path = "../../../../crates/dreamvm-liveview" }

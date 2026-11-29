@@ -1,0 +1,5 @@
+/_build/
+/deps/
+/.dreamvm/
+/build/
+/native/pulse_views/target/
