@@ -70,3 +70,16 @@ fn an_invalid_invocation_exits_2() {
         .code(2)
         .stderr(predicate::str::contains("dreamvm init"));
 }
+
+#[test]
+fn an_invalid_sim_seed_is_a_usage_error_before_any_work() {
+    let dir = repository();
+    dreamvm()
+        .args(["test", "--sim", "--seed", "bogus"])
+        .current_dir(dir.path())
+        .env_remove("DREAMVM_CONFIG")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--seed"))
+        .stderr(predicate::str::contains("invalid seed"));
+}

@@ -20,8 +20,8 @@ use serde_json::json;
 pub(crate) struct SimOptions {
     /// Number of deterministic seeds to explore.
     pub seeds: usize,
-    /// Starting 64-bit seed (decimal or `0x...` hex).
-    pub seed: String,
+    /// Starting 64-bit seed.
+    pub seed: u64,
     /// Number of simulated nodes (`1..=16`).
     pub nodes: usize,
     /// Scheduler shards per simulated node.
@@ -50,7 +50,7 @@ impl Default for SimOptions {
     fn default() -> Self {
         Self {
             seeds: 1,
-            seed: "0x51A02026".to_owned(),
+            seed: 0x51A0_2026,
             nodes: 3,
             schedulers: 2,
             chaos: String::new(),
@@ -66,7 +66,8 @@ impl Default for SimOptions {
     }
 }
 
-fn parse_seed_str(s: &str) -> Result<u64, String> {
+/// Parse a 64-bit seed written in decimal or as `0x...` hex.
+pub(crate) fn parse_seed_str(s: &str) -> Result<u64, String> {
     let trimmed = s.trim();
     if let Some(hex) = trimmed
         .strip_prefix("0x")
@@ -367,13 +368,7 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
         return dispatch_replay(replay_path, &beam_blobs, args.json);
     }
 
-    let base_seed = match parse_seed_str(&args.seed) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("dreamvm test --sim: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let base_seed = args.seed;
 
     let node_count = args.nodes.clamp(1, 16);
     let owned_names: Vec<String> = (0..node_count)

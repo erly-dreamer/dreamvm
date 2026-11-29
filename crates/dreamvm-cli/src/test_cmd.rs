@@ -48,8 +48,8 @@ pub(crate) struct TestArgs {
     #[arg(long, requires = "sim")]
     seeds: Option<usize>,
     /// Starting 64-bit seed, decimal or `0x...` hex (default `0x51A02026`).
-    #[arg(long, requires = "sim")]
-    seed: Option<String>,
+    #[arg(long, requires = "sim", value_parser = crate::test_sim_cmd::parse_seed_str)]
+    seed: Option<u64>,
     /// Number of simulated nodes, `1..=16` (default 3).
     #[arg(long, requires = "sim")]
     nodes: Option<usize>,
@@ -199,7 +199,7 @@ fn sim_options(
             .seeds
             .or_else(|| scenario.and_then(|s| s.seeds).map(saturating))
             .unwrap_or(defaults.seeds),
-        seed: args.seed.clone().unwrap_or(defaults.seed),
+        seed: args.seed.unwrap_or(defaults.seed),
         nodes: args
             .nodes
             .or_else(|| scenario.and_then(|s| s.nodes))
