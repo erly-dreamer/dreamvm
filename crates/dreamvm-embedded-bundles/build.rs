@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 #[path = "build_support.rs"]
 mod build_support;
 
-use build_support::{ElixirZipPolicy, OtpZipPolicy};
+use build_support::{ElixirZipPolicy, OtpZipPolicy, elixir_version_matches_pin};
 
 const FALLBACK_OTP_PIN: &str = "29.1.2";
 const FALLBACK_ELIXIR_PIN: &str = "1.20.5-otp-29";
@@ -219,10 +219,10 @@ fn embed_elixir() {
     };
     let version = elixir_version(&root);
 
-    match pinned_tool_version("elixir").map(|p| normalize_elixir_pin(&p)) {
-        Some(pinned) if version != pinned => panic!(
+    match pinned_tool_version("elixir") {
+        Some(pinned) if !elixir_version_matches_pin(&version, &pinned) => panic!(
             "dreamvm-embedded-bundles: embedded Elixir version mismatch: mise.toml pins \
-             elixir = \"{pinned}\" (normalized) but the Elixir root at {root} \
+             elixir = \"{pinned}\" but the Elixir root at {root} \
              reports \"{version}\". A wrong-version embedded Elixir will not match \
              the differential oracle. Point DREAMVM_ELIXIR_ROOT / \
              DREAMVM_EMBED_ELIXIR_ROOT at the pinned {pinned} install (run \
@@ -949,10 +949,9 @@ fn discover_elixir_root() -> Option<PathBuf> {
                     if let Some(root) = real.parent().and_then(Path::parent)
                         && is_usable_elixir_root(root)
                     {
-                        if pinned
-                            .as_deref()
-                            .is_none_or(|pin| elixir_version(root) == pin)
-                        {
+                        if pinned.as_deref().is_none_or(|pin| {
+                            elixir_version_matches_pin(&elixir_version(root), pin)
+                        }) {
                             return Some(root.to_path_buf());
                         }
                         if path_fallback.is_none() {
@@ -1014,23 +1013,6 @@ fn read_version_file(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let v = raw.trim().trim_end_matches('*').trim();
     (!v.is_empty()).then(|| v.to_string())
-}
-
-/// Strip a trailing `-otp-<digits>` from a mise Elixir pin so it compares to the
-/// install's own `VERSION`. mise names Elixir versions `<x.y.z[-rc.N]>-otp-<N>`
-/// (e.g. `1.20.2-otp-29`); the install carries only `1.20.2`. A pin without the
-/// suffix passes through unchanged. The optional `-rc.N` is part of the version
-/// proper and must survive normalization: a pre-release pin like
-/// `1.20.0-rc.6-otp-29` normalizes to `1.20.0-rc.6`, not to `1.20.0`.
-fn normalize_elixir_pin(pin: &str) -> String {
-    if let Some(idx) = pin.rfind("-otp-") {
-        let (head, tail) = pin.split_at(idx);
-        let suffix = &tail["-otp-".len()..];
-        if !head.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
-            return head.to_string();
-        }
-    }
-    pin.to_string()
 }
 
 /// Read a pinned tool version from the workspace `mise.toml` (`<key> = "X.Y.Z"`

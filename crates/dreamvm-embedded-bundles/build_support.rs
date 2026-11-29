@@ -895,3 +895,26 @@ pub(crate) fn build_frozen_atoms_from_archives(archives: &[&[u8]]) -> Result<Vec
         .map_err(|err| format!("failed to build FrozenAtomBase: {err}"))?;
     Ok(frozen.to_bytes())
 }
+
+/// Whether an Elixir install whose `VERSION` file reads `version` is the one a
+/// mise `elixir` pin names.
+pub(crate) fn elixir_version_matches_pin(version: &str, pin: &str) -> bool {
+    version == normalize_elixir_pin(pin)
+}
+
+/// Strip a trailing `-otp-<digits>` from a mise Elixir pin so it compares to the
+/// install's own `VERSION`. mise names Elixir versions `<x.y.z[-rc.N]>-otp-<N>`
+/// (e.g. `1.20.2-otp-29`); the install carries only `1.20.2`. A pin without the
+/// suffix passes through unchanged. The optional `-rc.N` is part of the version
+/// proper and must survive normalization: a pre-release pin like
+/// `1.20.0-rc.6-otp-29` normalizes to `1.20.0-rc.6`, not to `1.20.0`.
+fn normalize_elixir_pin(pin: &str) -> String {
+    if let Some(idx) = pin.rfind("-otp-") {
+        let (head, tail) = pin.split_at(idx);
+        let suffix = &tail["-otp-".len()..];
+        if !head.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return head.to_string();
+        }
+    }
+    pin.to_string()
+}

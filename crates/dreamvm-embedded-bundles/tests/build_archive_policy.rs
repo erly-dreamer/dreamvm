@@ -8,7 +8,10 @@ mod build_support;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use build_support::{ElixirZipPolicy, OtpZipPolicy, archive_stamp, inspect_archive, pack_tree};
+use build_support::{
+    ElixirZipPolicy, OtpZipPolicy, archive_stamp, elixir_version_matches_pin, inspect_archive,
+    pack_tree,
+};
 
 fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().expect("fixture file has a parent")).unwrap();
@@ -525,4 +528,17 @@ fn packaged_bundle_licenses_and_fallback_pins_match_workspace_sources() {
             "{const_name} in build.rs drifted from mise.toml `{mise_key}`"
         );
     }
+}
+
+#[test]
+fn elixir_version_file_matches_its_mise_pin() {
+    // mise names Elixir installs `<version>-otp-<major>`; `VERSION` holds the version.
+    assert!(elixir_version_matches_pin("1.20.5", "1.20.5-otp-29"));
+    assert!(elixir_version_matches_pin("1.20.5", "1.20.5"));
+    assert!(elixir_version_matches_pin(
+        "1.20.0-rc.6",
+        "1.20.0-rc.6-otp-29"
+    ));
+    assert!(!elixir_version_matches_pin("1.19.4", "1.20.5-otp-29"));
+    assert!(!elixir_version_matches_pin("1.20.0", "1.20.0-rc.6-otp-29"));
 }
