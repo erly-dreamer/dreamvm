@@ -1056,6 +1056,12 @@ impl ErlangApp {
 
 /// Fluent `build.rs` builder that builds a Gleam Erlang target project and
 /// packs its compiled OTP application archive into `OUT_DIR`.
+///
+/// Cargo reruns the build script when the project's sources, `gleam.toml`, or
+/// `manifest.toml` change. When the Gleam project directory also holds Cargo's
+/// `target/` (or a `_build/` or `deps/` directory), Cargo cannot watch the
+/// directory itself for new files, so creating `manifest.toml` for the first
+/// time needs one forced rebuild: touch `build.rs` and build again.
 #[derive(Debug, Clone)]
 pub struct GleamApp {
     name: String,
@@ -1252,6 +1258,13 @@ impl GleamApp {
 
 /// Fluent `build.rs` builder that compiles an Elixir Mix application into a
 /// staging `MIX_BUILD_PATH` and packs its OTP application archive into `OUT_DIR`.
+///
+/// Cargo reruns the build script when the project's sources, `mix.exs`,
+/// `mix.lock`, or `config/` files change. When the Mix project directory also
+/// holds Cargo's `target/` (or Mix's `_build/` or `deps/`), Cargo cannot watch
+/// the directory itself for new files, so creating `mix.lock` or the `config/`
+/// directory for the first time needs one forced rebuild: touch `build.rs` and
+/// build again.
 #[derive(Debug, Clone)]
 pub struct MixApp {
     name: String,
