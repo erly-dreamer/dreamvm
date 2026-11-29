@@ -485,6 +485,7 @@ fn boot_on_dream_with_env<'a>(
         .arg("127.0.0.1:0")
         .arg("--epmd-mode")
         .arg("embedded")
+        .arg("--")
         .arg("-mode")
         .arg("embedded")
         .env("DREAMVM_OTP_ROOT", otp_root)
