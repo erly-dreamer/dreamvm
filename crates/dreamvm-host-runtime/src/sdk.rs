@@ -9801,7 +9801,7 @@ impl PrepareProcessImportHost for ServiceContext<'_> {
     fn check_process_import_available(&self) -> Result<(), ImportError> {
         #[cfg(feature = "beam-core")]
         {
-            if self.node.core.inner.code_server.is_some() {
+            if self.node.core.current_code_server().is_some() {
                 return Ok(());
             }
         }
@@ -9823,7 +9823,7 @@ impl PrepareProcessImportHost for AsyncCtx {
     fn check_process_import_available(&self) -> Result<(), ImportError> {
         #[cfg(feature = "beam-core")]
         {
-            if self.node.core.inner.code_server.is_some() {
+            if self.node.core.current_code_server().is_some() {
                 return Ok(());
             }
         }
@@ -9874,7 +9874,7 @@ impl PrepareProcessImportHost for ThreadCtx<'_, '_> {
     fn check_process_import_available(&self) -> Result<(), ImportError> {
         #[cfg(feature = "beam-core")]
         {
-            if self.node.core.inner.code_server.is_some() {
+            if self.node.core.current_code_server().is_some() {
                 return Ok(());
             }
         }

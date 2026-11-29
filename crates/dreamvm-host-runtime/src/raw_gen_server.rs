@@ -770,7 +770,7 @@ impl ImportArgumentEncoder for Context<'_> {
 impl PrepareProcessImportHost for Context<'_> {
     #[cfg(feature = "beam-core")]
     fn check_process_import_available(&self) -> Result<(), ImportError> {
-        if self.node.core.inner.code_server.is_some() {
+        if self.node.core.current_code_server().is_some() {
             Ok(())
         } else {
             Err(ImportError::Unavailable)
