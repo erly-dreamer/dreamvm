@@ -104,6 +104,27 @@ fn daemon_check_sname_flag_sets_a_short_node_name() {
 }
 
 #[test]
+fn daemon_rejects_unknown_flags_before_the_erlang_flag_separator() {
+    // Only arguments after `--` are Erlang flags; a misspelled daemon option
+    // before it is a usage error instead of a silently ignored Erlang flag.
+    dreamvm_cli()
+        .args(["daemon", "--check", "--snmae", "probe"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unexpected argument '--snmae'"))
+        .stderr(predicate::str::contains("-- --snmae"));
+    dreamvm_cli()
+        .args(["daemon", "--check", "-sname", "probe"])
+        .assert()
+        .code(2);
+    dreamvm_cli()
+        .args(["daemon", "--check", "--", "-sname", "dream_after_separator"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("node dream_after_separator"));
+}
+
+#[test]
 fn daemon_explicit_name_flag_beats_forward_compat_name() {
     // An explicit --name wins over a `-name` in the forward-compat flags
     // (explicit CLI rung beats the vm.args projection via merge_over).

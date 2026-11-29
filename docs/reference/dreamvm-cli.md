@@ -398,7 +398,9 @@ supplied without choosing a domain (`[node] name` in `dreamvm.toml` or
 long names). `dreamvm daemon --name` always selects long names and
 `dreamvm daemon --sname` always selects short names.
 
-Arguments after `--` use standard Erlang runtime spelling:
+Arguments after `--` use standard Erlang runtime spelling. Before `--`,
+`dreamvm daemon` accepts only its own options, so a misspelled option or an
+Erlang flag such as `-name` placed there is a usage error (exit `2`):
 
 ```console
 $ dreamvm daemon -- -name api@127.0.0.1 -setcookie local-dev \

@@ -975,14 +975,14 @@ pub enum RunnerCommand {
         what: InspectWhat,
     },
     /// Run DREAM as a long-lived node.
-    Daemon(daemon_cmd::DaemonArgs),
+    Daemon(daemon_cmd::DaemonCommand),
     /// Inspect or probe a DREAM cluster.
     #[cfg(feature = "distribution")]
     Cluster(cluster_cmd::ClusterArgs),
     /// Check the local configuration and runtime prerequisites.
     Doctor(doctor_cmd::DoctorArgs),
     /// Start DREAM with an interactive Erlang shell.
-    Erl(daemon_cmd::DaemonArgs),
+    Erl(daemon_cmd::ErlCommand),
     /// Compile Erlang source files.
     Erlc {
         /// Erlang compiler options and source files.
@@ -1458,7 +1458,7 @@ pub fn dispatch_runner_command(
         RunnerCommand::Inspect { what } => cmd_inspect(what),
         RunnerCommand::Daemon(args) => {
             let bundle = provider.resolve();
-            daemon_cmd::run_with_bundle(args, bundle)
+            daemon_cmd::run_with_bundle(args.into_args(), bundle)
         }
         #[cfg(feature = "distribution")]
         RunnerCommand::Cluster(args) => cluster_cmd::run(args),
@@ -1467,10 +1467,11 @@ pub fn dispatch_runner_command(
             doctor_cmd::run(args, &bundle)
         }
         RunnerCommand::Erl(args) => {
-            let (args, launch_state) = match daemon_cmd::prepare_erl_tool_daemon_args("erl", args) {
-                Ok(pair) => pair,
-                Err(code) => return code,
-            };
+            let (args, launch_state) =
+                match daemon_cmd::prepare_erl_tool_daemon_args("erl", args.into_args()) {
+                    Ok(pair) => pair,
+                    Err(code) => return code,
+                };
             let bundle = provider.resolve();
             daemon_cmd::run_with_bundle_and_launch_state(args, launch_state, bundle)
         }

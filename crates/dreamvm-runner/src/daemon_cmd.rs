@@ -134,7 +134,66 @@ pub(crate) struct DaemonLaunchState {
     pub(crate) elixir_cli_startup: bool,
 }
 
-/// Arguments for `dreamvm daemon` and `dreamvm erl`.
+/// `dreamvm daemon`: the shared options, then Erlang runtime flags only after
+/// `--`, so a misspelled option is a usage error instead of an Erlang flag.
+#[derive(Args, Debug)]
+pub struct DaemonCommand {
+    #[command(flatten)]
+    args: DaemonArgs,
+
+    /// Erlang runtime flags that a release wrapper may pass
+    /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
+    /// `-proto_dist`, `-boot`, and `-mode`). Recognized options participate in
+    /// the same configuration precedence as their DREAM equivalents. Pass them
+    /// after `--`, for example `daemon -- -name n@h -setcookie c`.
+    ///
+    /// `-remsh n@host` connects this shell to a named remote node. Without an
+    /// explicit local `-name`/`-sname`, the target assigns DREAM a hidden dynamic
+    /// name. A named DREAM node can also serve remote shells from other BEAM
+    /// nodes.
+    #[arg(last = true, value_name = "ERL_FLAGS")]
+    erl_flags: Vec<String>,
+}
+
+impl DaemonCommand {
+    /// The parsed options with the Erlang flags after `--`.
+    #[must_use]
+    pub fn into_args(self) -> DaemonArgs {
+        DaemonArgs {
+            erl_flags: self.erl_flags,
+            ..self.args
+        }
+    }
+}
+
+/// `dreamvm erl`: the shared options, then `erl` emulator flags and arguments,
+/// which need no `--` as with `erl` itself.
+#[derive(Args, Debug)]
+pub struct ErlCommand {
+    #[command(flatten)]
+    args: DaemonArgs,
+
+    /// `erl` emulator flags and arguments.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ERL_FLAGS"
+    )]
+    erl_flags: Vec<String>,
+}
+
+impl ErlCommand {
+    /// The parsed options with the trailing `erl` flags.
+    #[must_use]
+    pub fn into_args(self) -> DaemonArgs {
+        DaemonArgs {
+            erl_flags: self.erl_flags,
+            ..self.args
+        }
+    }
+}
+
+/// Options shared by `dreamvm daemon` and `dreamvm erl`.
 #[derive(Args, Debug, Default)]
 pub struct DaemonArgs {
     /// Path to a `dreamvm.toml` VM-config file. If omitted, DREAM uses
@@ -253,21 +312,9 @@ pub struct DaemonArgs {
     #[arg(long = "slice-reductions", value_name = "N|cooperative")]
     pub slice_reductions: Option<String>,
 
-    /// Erlang runtime flags that a release wrapper may pass
-    /// (`-name`, `-sname`, `-setcookie`, `-config`, `-pa`, `-pz`,
-    /// `-proto_dist`, `-boot`, and `-mode`). Recognized options participate in
-    /// the same configuration precedence as their DREAM equivalents. Pass them
-    /// after `--`, for example `daemon -- -name n@h -setcookie c`.
-    ///
-    /// `-remsh n@host` connects this shell to a named remote node. Without an
-    /// explicit local `-name`/`-sname`, the target assigns DREAM a hidden dynamic
-    /// name. A named DREAM node can also serve remote shells from other BEAM
-    /// nodes.
-    #[arg(
-        trailing_var_arg = true,
-        allow_hyphen_values = true,
-        value_name = "ERL_FLAGS"
-    )]
+    /// Erlang runtime flags: the arguments after `--` for `dreamvm daemon`, or
+    /// every argument after the options for `dreamvm erl`.
+    #[arg(skip)]
     pub erl_flags: Vec<String>,
 
     /// Effective parsed VM and inline flags cached for reuse across boot resolution.
