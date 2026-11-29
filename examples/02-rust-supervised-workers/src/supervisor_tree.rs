@@ -90,6 +90,10 @@ impl std::error::Error for ReplacementError {}
 /// `crashed`. The supervisor starts a replacement and waits for it to finish
 /// initializing before it answers the next question, so the returned worker
 /// is ready for calls.
+///
+/// The deadline is checked between questions. Each question waits for the
+/// supervisor's answer, which a supervisor busy starting a slow child can
+/// delay past the deadline.
 pub fn wait_for_replacement(
     supervisor: &SupervisorHandle,
     id: &str,
