@@ -198,9 +198,11 @@ async fn receive_transfer(
         TRANSFER_FEE_CENTS
     };
 
-    // `ctx.effect` runs the outside call once and records its result in the
-    // WAL. When the account is rebuilt from the WAL, the recorded receipt is
-    // returned and the gateway is not called again.
+    // `ctx.effect` runs the outside call and records its result in the WAL.
+    // When the account is rebuilt from the WAL, the recorded receipt is
+    // returned and the gateway is not called again. A crash between the call
+    // and the record makes the rebuild call again; the transfer id is the
+    // gateway's idempotency key, so that repeat returns the first receipt.
     let receipt = ctx.effect(|| Ok(audit_gateway::report_transfer(&transfer_id, cents)))?;
 
     // A reminder is stored in the WAL too, so it fires even if the account is

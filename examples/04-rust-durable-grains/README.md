@@ -11,8 +11,8 @@ two transfers lock the same pair of accounts in opposite orders.
 
 Keeping each account in memory as its own actor avoids that lock contention,
 but then you have to build the rest yourself: loading accounts on demand,
-ignoring retried requests, recovering after a crash without repeating calls to
-outside services, firing timers for accounts that are not in memory, and
+ignoring retried requests, recovering after a crash without repeating
+recorded calls to outside services, firing timers for accounts that are not in memory, and
 reading records written by an older version of your code. This example shows
 DREAM doing those jobs for a small ledger.
 
@@ -35,8 +35,12 @@ DREAM doing those jobs for a small ledger.
   changed only inside `ctx.state(|s| ...)` and `ctx.update(|s| ...)`, so the
   Rust compiler stops you from holding it across an `.await`.
 - **Recorded effects, reminders, and upgrades.** `ctx.effect(...)` runs a call
-  to an outside service once and stores its result in the WAL, so rebuilding
-  an account reuses the result. `ctx.schedule_reminder(...)` stores a timer
+  to an outside service and stores its result in the WAL. When an account is
+  rebuilt from the WAL, the recorded result is reused instead of calling
+  again. If the process crashes after the outside call returns but before its
+  result is recorded, the rebuild makes the call again, which is why the call
+  carries an idempotency key that lets the service return its first answer.
+  `ctx.schedule_reminder(...)` stores a timer
   that wakes the account even when it is asleep. `upcast` and `upcast_entry`
   turn records written by an older schema version into the current shape.
 
@@ -56,10 +60,11 @@ DREAM doing those jobs for a small ledger.
   saving a snapshot, as a crash would. The next call replays his logged calls.
   His balance and receipt come back, and the audit gateway still shows one
   call because the replay reused the recorded receipt.
-- **Step 4 - A reminder wakes a sleeping account.** Puts Bob to sleep (the
-  number of accounts in memory drops from 2 to 1), then moves the reminder
-  clock to settlement time. The reminder wakes Bob and `on_reminder` records
-  a settlement notice.
+- **Step 4 - A reminder wakes a sleeping account after a restart.** Puts Bob
+  to sleep (the number of accounts in memory drops from 2 to 1), stops the VM,
+  and starts a new one over the same WAL. Moving the reminder clock to
+  settlement time fires the stored reminder, which wakes Bob from disk, and
+  `on_reminder` records a settlement notice.
 - **Step 5 - Read an account written by version 1.** Writes `"acct-vip"` with
   the old `LedgerGrainV1` (a snapshot of 45,000 cents plus one logged deposit
   of 5,000), then opens the same WAL with the current ledger. The account
@@ -74,7 +79,7 @@ DREAM doing those jobs for a small ledger.
 | `src/audit_gateway.rs` | **Host Support** | In-memory stand-in for an outside audit service that accepts idempotency keys and counts calls |
 | `src/main.rs` | **Entrypoint & Tests** | Starts the VM over a WAL directory, runs Steps 1 to 5, and tests restarts, upgrades, and call ordering |
 | `dreamvm.toml` | **Config** | Marks this directory as a pure-Rust DREAM project |
-| `Cargo.toml` | **Build Manifest** | Depends on `dreamvm` with the `actors` and `grains` features, plus `tokio` |
+| `Cargo.toml` | **Build Manifest** | Depends on `dreamvm` with the `actors` and `grains` features, plus `tokio` and `tempfile` for the WAL directory |
 
 This project uses the `actors` and `grains` features of `dreamvm`: Rust actors
 on DREAM's scheduler plus durable grains, with no Erlang installation needed.
@@ -92,11 +97,11 @@ dreamvm test
 ```text
 Step 1: deposit replied Balance(10000), retry replied Balance(10000), balance 10000
 Step 2: transfer replied Transferred { balance_cents: 7475, fee_cents: 25, receipt: "RCPT-acct-alice-transfer-1-2500" }, acct-bob balance 2500
-Step 3: rebuilt acct-bob with balance 2500 and receipt Some("RCPT-acct-alice-transfer-1-2500"); audit gateway calls: 1
-Step 4: accounts in memory 2 -> 1; 1 reminder fired; notices ["settled RCPT-acct-alice-transfer-1-2500"]
+Step 3: crashed acct-bob (accounts in memory 2 -> 1); rebuilt with balance 2500 and receipt Some("RCPT-acct-alice-transfer-1-2500"); audit gateway calls: 1
+Step 4: acct-bob asleep (accounts in memory 2 -> 1); after a restart 1 reminder fired; notices ["settled RCPT-acct-alice-transfer-1-2500"]
 Step 5: upgraded acct-vip from schema 1: balance 50000, VIP fee waiver true
 ```
 
-The tests run the same steps and also check that a new VM opened over the same
-WAL directory sees every committed change, and that a deposit sent during a
-transfer waits for the transfer to finish.
+The tests run the same steps and also check that the restarted VM sees every
+committed change, and that a deposit sent during a transfer waits for the
+transfer to finish.

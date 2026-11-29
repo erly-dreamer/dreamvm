@@ -28,14 +28,14 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let scratch = std::env::temp_dir().join(format!("rust-durable-grains-{}", std::process::id()));
-    let result = walkthrough(&scratch).await;
-    let _ = std::fs::remove_dir_all(&scratch);
-    result
+    // A new, empty directory that is deleted when `scratch` goes out of scope.
+    let scratch = tempfile::tempdir()?;
+    walkthrough(scratch.path()).await
 }
 
 async fn walkthrough(scratch: &Path) -> Result<()> {
-    let vm = start_ledger_vm(&scratch.join("ledger-wal")).await?;
+    let wal_dir = scratch.join("ledger-wal");
+    let vm = start_ledger_vm(&wal_dir).await?;
     let node = vm.node();
     let alice = node.grain::<LedgerGrain>("acct-alice");
     let bob = node.grain::<LedgerGrain>("acct-bob");
@@ -44,7 +44,7 @@ async fn walkthrough(scratch: &Path) -> Result<()> {
     step_1_idempotent_deposit(&alice).await?;
     step_2_reentrant_transfer(&alice, &bob, settle_at_ms).await?;
     step_3_rebuild_from_wal(node, &bob).await?;
-    step_4_reminder_wakes_sleeping_account(node, &bob, settle_at_ms).await?;
+    let (vm, _, _) = step_4_reminder_after_restart(vm, &wal_dir, settle_at_ms).await?;
     vm.stop().await?;
 
     step_5_upgrade_v1_account(&scratch.join("v1-wal")).await?;
@@ -91,40 +91,54 @@ async fn step_2_reentrant_transfer(
 
 // Step 3: drop acct-bob from memory without saving a snapshot, as a crash
 // would. The next call rebuilds him by replaying his WAL, and the recorded
-// receipt is reused rather than calling the audit gateway again.
+// receipt is reused rather than calling the audit gateway again. Returns the
+// number of accounts in memory right after the crash, then Bob's state and
+// the gateway's call count.
 async fn step_3_rebuild_from_wal(
     node: &Node,
     bob: &GrainRef<LedgerGrain>,
-) -> Result<(LedgerState, u32)> {
+) -> Result<(usize, LedgerState, u32)> {
+    let awake_before = node.grain_info().active_grains;
     node.grain_host()
         .evict_without_passivate_blocking(bob.key(), TIMEOUT);
+    let awake_after = node.grain_info().active_grains;
     let state = inspect(bob).await?;
     let gateway_calls = audit_gateway::calls_for("acct-alice-transfer-1");
     println!(
-        "Step 3: rebuilt acct-bob with balance {} and receipt {:?}; audit gateway calls: {gateway_calls}",
+        "Step 3: crashed acct-bob (accounts in memory {awake_before} -> {awake_after}); \
+         rebuilt with balance {} and receipt {:?}; audit gateway calls: {gateway_calls}",
         state.balance_cents, state.last_receipt
     );
-    Ok((state, gateway_calls))
+    Ok((awake_after, state, gateway_calls))
 }
 
 // Step 4: put acct-bob to sleep now (the 30 second idle timeout would do
-// the same), then move the reminder clock to settlement time. The reminder
-// wakes him and `on_reminder` records the notice.
-async fn step_4_reminder_wakes_sleeping_account(
-    node: &Node,
-    bob: &GrainRef<LedgerGrain>,
+// the same), restart the VM over the same WAL, then move the reminder clock
+// to settlement time. The stored reminder wakes Bob from disk and
+// `on_reminder` records the notice. Returns the new VM, the number of
+// accounts in memory after Bob went to sleep, and Bob's notices.
+async fn step_4_reminder_after_restart(
+    vm: Vm,
+    wal_dir: &Path,
     settle_at_ms: u64,
-) -> Result<Vec<String>> {
-    let awake_before = node.grain_info().active_grains;
-    node.grain_host()
+) -> Result<(Vm, usize, Vec<String>)> {
+    let bob = vm.node().grain::<LedgerGrain>("acct-bob");
+    let awake_before = vm.node().grain_info().active_grains;
+    vm.node()
+        .grain_host()
         .passivate_grain_blocking(bob.key(), TIMEOUT)?;
-    let awake_after = node.grain_info().active_grains;
-    let fired = node.grain_host().tick_due_reminders(settle_at_ms);
-    let notices = inspect(bob).await?.settlement_notices;
+    let awake_after = vm.node().grain_info().active_grains;
+    vm.stop().await?;
+
+    let vm = start_ledger_vm(wal_dir).await?;
+    let fired = vm.node().grain_host().tick_due_reminders(settle_at_ms);
+    let bob = vm.node().grain::<LedgerGrain>("acct-bob");
+    let notices = inspect(&bob).await?.settlement_notices;
     println!(
-        "Step 4: accounts in memory {awake_before} -> {awake_after}; {fired} reminder fired; notices {notices:?}"
+        "Step 4: acct-bob asleep (accounts in memory {awake_before} -> {awake_after}); \
+         after a restart {fired} reminder fired; notices {notices:?}"
     );
-    Ok(notices)
+    Ok((vm, awake_after, notices))
 }
 
 // Step 5: write acct-vip with the version 1 ledger (a snapshot plus one
@@ -170,11 +184,20 @@ fn one_day_from_now_ms() -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use dreamvm::embed::ShutdownOutcome;
 
     use super::*;
 
     const RECEIPT: &str = "RCPT-acct-alice-transfer-1-2500";
+
+    /// Fail promptly instead of hanging if two accounts ever wait on each other.
+    async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::time::timeout(TIMEOUT, work)
+            .await
+            .map_err(|_| Box::<dyn Error>::from("a transfer did not finish in time"))?
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn steps_keep_balances_receipts_and_reminders_across_restarts() -> Result<()> {
@@ -187,7 +210,7 @@ mod tests {
         let settle_at_ms = one_day_from_now_ms()?;
 
         assert_eq!(step_1_idempotent_deposit(&alice).await?, 10_000);
-        let transferred = step_2_reentrant_transfer(&alice, &bob, settle_at_ms).await?;
+        let transferred = bounded(step_2_reentrant_transfer(&alice, &bob, settle_at_ms)).await?;
         assert_eq!(
             transferred,
             LedgerReply::Transferred {
@@ -196,25 +219,33 @@ mod tests {
                 receipt: RECEIPT.into()
             }
         );
-        let (rebuilt, gateway_calls) = step_3_rebuild_from_wal(node, &bob).await?;
+
+        let (awake_after_crash, rebuilt, gateway_calls) =
+            step_3_rebuild_from_wal(node, &bob).await?;
+        assert_eq!(
+            awake_after_crash, 1,
+            "only acct-alice stays in memory after the crash"
+        );
         assert_eq!(
             (rebuilt.balance_cents, rebuilt.last_receipt.as_deref()),
             (2_500, Some(RECEIPT))
         );
         assert_eq!(gateway_calls, 1, "replay must reuse the recorded receipt");
-        let notices = step_4_reminder_wakes_sleeping_account(node, &bob, settle_at_ms).await?;
-        assert_eq!(notices, [format!("settled {RECEIPT}")]);
-        assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
 
-        // A fresh VM over the same WAL directory sees everything that committed.
-        let reopened = start_ledger_vm(&wal_dir).await?;
+        // The reminder fires in a new VM, so it must have come from the WAL.
+        let (reopened, awake_after_sleep, notices) =
+            step_4_reminder_after_restart(vm, &wal_dir, settle_at_ms).await?;
+        assert_eq!(
+            awake_after_sleep, 1,
+            "acct-bob left memory when he went to sleep"
+        );
+        assert_eq!(notices, [format!("settled {RECEIPT}")]);
+
+        // The new VM sees everything that committed before the restart.
         let alice = inspect(&reopened.node().grain::<LedgerGrain>("acct-alice")).await?;
         assert_eq!((alice.balance_cents, alice.transfers_sent), (7_475, 1));
         let bob = inspect(&reopened.node().grain::<LedgerGrain>("acct-bob")).await?;
-        assert_eq!(
-            (bob.balance_cents, bob.settlement_notices.len()),
-            (2_500, 1)
-        );
+        assert_eq!(bob.balance_cents, 2_500);
         assert_eq!(audit_gateway::calls_for("acct-alice-transfer-1"), 1);
         assert_eq!(reopened.stop().await?, ShutdownOutcome::Drained);
         Ok(())
@@ -235,26 +266,21 @@ mod tests {
         let carol = vm.node().grain::<LedgerGrain>("acct-carol");
         carol.call(LedgerCall::Deposit { cents: 5_000 }).await?;
 
-        // The deposit is not part of the transfer's call chain, so it queues
-        // behind the transfer instead of running in the middle of it.
+        // The transfer is sent first. The deposit is not part of its call
+        // chain, so it waits until the transfer has debited 1,025 cents.
         let transfer = LedgerCall::TransferTo {
             recipient: "acct-dave".into(),
             cents: 1_000,
             settle_at_ms: one_day_from_now_ms()?,
         };
-        let (sent, deposited) = tokio::join!(
-            carol.call(transfer),
-            carol.call(LedgerCall::Deposit { cents: 500 })
-        );
+        let deposit = LedgerCall::Deposit { cents: 500 };
+        let (sent, deposited) =
+            bounded(async { Ok(tokio::join!(carol.call(transfer), carol.call(deposit))) }).await?;
         assert!(matches!(
             sent?,
             LedgerReply::Transferred { fee_cents: 25, .. }
         ));
-        assert!(matches!(deposited?, LedgerReply::Balance(_)));
-        assert_eq!(
-            inspect(&carol).await?.balance_cents,
-            5_000 - 1_000 - 25 + 500
-        );
+        assert_eq!(deposited?, LedgerReply::Balance(5_000 - 1_000 - 25 + 500));
         assert_eq!(vm.stop().await?, ShutdownOutcome::Drained);
         Ok(())
     }
