@@ -22,14 +22,20 @@ defmodule OpsDemo.Walkthrough do
   # Step 1: Each user makes a request, which starts their session grain, and
   # the Rust vault issues each of them an API token.
   defp step_1_sessions_and_tokens do
-    tokens =
-      for user <- @users do
-        {:ok, _requests} = DreamVM.Grain.call({SessionGrain, user}, {:request, "/dashboard"})
-        {:token, token} = GenServer.call(:token_vault, {:issue, user})
-        token
-      end
+    tokens = start_sessions()
+    IO.puts("Step 1: #{length(tokens)} sessions started; first token #{hd(tokens)}")
+  end
 
-    IO.puts("Step 1: #{length(@users)} sessions started; first token #{hd(tokens)}")
+  @doc """
+  Starts one session per demo user and returns their tokens. It prints
+  nothing, so it can also be called on a running node over distribution.
+  """
+  def start_sessions do
+    for user <- @users do
+      {:ok, _requests} = DreamVM.Grain.call({SessionGrain, user}, {:request, "/dashboard"})
+      {:token, token} = GenServer.call(:token_vault, {:issue, user})
+      token
+    end
   end
 
   # Step 2: Look at the vault's live state the way an operator would. The

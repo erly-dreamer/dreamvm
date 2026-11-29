@@ -1,9 +1,9 @@
 //! `TokenVault`, a Rust service that issues API tokens for Elixir code.
 //!
-//! The vault holds a signing key that must never appear in logs, crash dumps,
-//! or debugging output. `#[derive(Inspect)]` lets operators look at the
-//! vault's live state, and `#[inspect(redact)]` replaces the key with
-//! `:"$redacted"` in everything those tools print.
+//! The vault holds a signing key that operators must not see.
+//! `#[derive(Inspect)]` lets them look at the vault's live state with
+//! `DreamVM.Native.inspect_state/1` (and in VM snapshots), and
+//! `#[inspect(redact)]` replaces the key there with `:"$redacted"`.
 //!
 //! Elixir starts the vault with
 //! `DreamVM.Native.spawn_link(:token_vault, %{signing_key: key}, :token_vault)`
@@ -32,7 +32,7 @@ enum VaultReply {
 
 #[derive(Inspect)]
 struct TokenVault {
-    /// The signing key. Shown as `:"$redacted"` by every inspection tool.
+    /// The signing key. Native state inspection shows `:"$redacted"`.
     #[inspect(redact)]
     signing_key: String,
     tokens_issued: u64,

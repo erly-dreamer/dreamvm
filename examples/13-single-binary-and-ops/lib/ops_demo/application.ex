@@ -13,19 +13,22 @@ defmodule OpsDemo.Application do
     :ok = OpsDemo.SessionGrain.register_grain(storage_dir: storage_dir)
 
     children = [
-      # `DreamVM.Native.spawn_link/3` starts the Rust service registered as
-      # `token_vault` in `native/vault_worker`, passes it the signing key, and
-      # registers it under the name `:token_vault`. The supervisor restarts it
-      # like any other child.
-      %{
-        id: :token_vault,
-        start:
-          {DreamVM.Native, :spawn_link,
-           [:token_vault, %{signing_key: signing_key()}, :token_vault]}
-      }
+      # The child spec names a start function with no arguments, so the key
+      # never appears in the spec `:supervisor.get_childspec/2` returns or in
+      # the supervisor's error reports, which print the start arguments.
+      %{id: :token_vault, start: {__MODULE__, :start_vault, []}}
     ]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: OpsDemo.Supervisor)
+  end
+
+  @doc """
+  Starts the Rust service registered as `token_vault` in
+  `native/vault_worker`, passes it the signing key, and registers it as
+  `:token_vault`. The supervisor calls this again for every restart.
+  """
+  def start_vault do
+    DreamVM.Native.spawn_link(:token_vault, %{signing_key: signing_key()}, :token_vault)
   end
 
   # In production the key comes from the environment or a secret store.

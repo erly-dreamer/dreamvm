@@ -22,6 +22,12 @@ defmodule OpsDemoTest do
     refute inspect(state) =~ "dev-signing-key"
   end
 
+  test "the vault's child spec does not carry the signing key" do
+    assert {:ok, spec} = :supervisor.get_childspec(OpsDemo.Supervisor, :token_vault)
+    assert spec.start == {OpsDemo.Application, :start_vault, []}
+    refute inspect(spec) =~ "dev-signing-key"
+  end
+
   test "a health sample shows the Rust vault and the live sessions" do
     before = Health.sample()
 

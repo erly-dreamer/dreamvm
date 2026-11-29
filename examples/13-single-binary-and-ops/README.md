@@ -8,11 +8,13 @@ container image with matching Erlang and Elixir packages, a Rust shared
 library copied into `priv/`, a release start script, and two sets of
 diagnostic tools: BEAM's `:observer` cannot see Rust memory, and Rust
 profilers cannot see BEAM processes or mailboxes. During an incident someone
-also has to make sure the signing key does not end up in a state dump.
+also has to make sure the signing key does not show up when an operator
+inspects the Rust component's state.
 
 This example builds the service into one executable with `dreamvm build`,
 then inspects it with one set of tools that sees Elixir processes, grains,
-and Rust services together, while keeping the key out of every report.
+and Rust services together. Inspecting the vault's state shows its counters
+but not its key.
 
 ## New Concepts in Plain English
 
@@ -20,7 +22,9 @@ and Rust services together, while keeping the key out of every report.
   Elixir runtime, the compiled Mix application, and the Rust crate into a
   single file. `snapshot = true` adds a boot image prepared at build time, so
   start-up skips loading and checking every module. `shake = "modules"`
-  leaves out modules the application can never call. Elixir developers can
+  leaves out modules the application can never call, and `codegen =
+  "aot-only"` compiles BEAM code ahead of time so the executable carries no
+  runtime code generator. Elixir developers can
   think of it as a Mix release plus the runtime in one file; Rust developers
   as a statically linked binary that happens to run Elixir.
 - **Profiles, targets, and where a setting came from (`[profiles.prod]`,
@@ -33,7 +37,10 @@ and Rust services together, while keeping the key out of every report.
   memory used by Rust code, native Rust processes, and live grains in one map.
   `inspect_state/1` shows a Rust service's fields, the way `:sys.get_state/1`
   shows a `GenServer`'s state, except that fields marked
-  `#[inspect(redact)]` come back as `:"$redacted"`.
+  `#[inspect(redact)]` come back as `:"$redacted"`. Redaction covers this
+  native state inspection (and the native state in snapshots); keeping the
+  key out of other places is ordinary code, such as the vault's child spec,
+  which starts it through a function that reads the key itself.
 - **Snapshots for later triage (`DreamVM.snapshot/1`, `dreamvm top --dump`,
   `dreamvm inspect crashdump query`):** A snapshot writes the running VM's
   processes, schedulers, memory, and native services to a CBOR file. The same
@@ -63,19 +70,22 @@ Read the files in this order:
 
 | File | Role | What It Does |
 | :--- | :--- | :--- |
-| `dreamvm.toml` | **Config (start here)** | The project, the Rust crate, `[build]` (`snapshot`, `shake`), `[observability]`, the `prod` profile, and the `linux-musl` target |
+| `dreamvm.toml` | **Config (start here)** | The project, the Rust crate, `[build]` (`snapshot`, `shake`), `[observability]`, the `prod` profile (`aot-only`), and the `linux-musl` target |
 | `native/vault_worker/src/lib.rs` | **DREAM (Rust)** | `TokenVault`, a typed service with `#[derive(Inspect)]` and a redacted signing key, registered as `token_vault` |
 | `lib/ops_demo/session_grain.ex` | **DREAM (Elixir)** | `SessionGrain`, one journaled grain per signed-in user |
-| `lib/ops_demo/application.ex` | **Host Support** | Starts the vault with `DreamVM.Native.spawn_link/3` under a supervisor and registers the grain with its `storage_dir` |
+| `lib/ops_demo/application.ex` | **Host Support** | Starts the vault under a supervisor through `start_vault/0` (`DreamVM.Native.spawn_link/3`) and registers the grain with its `storage_dir` |
 | `lib/ops_demo/health.ex` | **Host Support** | Turns `DreamVM.top/1` into a small health sample |
-| `lib/ops_demo/walkthrough.ex` | **Entrypoint** | Runs Steps 1-4 |
-| `test/ops_demo_test.exs` | **Tests** | Checks redaction, the health sample, and the snapshot file |
-| `mix.exs`, `native/vault_worker/Cargo.toml` | **Build Manifest** | The Mix project, and the Rust crate on the default `dreamvm` profile |
+| `lib/ops_demo/walkthrough.ex` | **Entrypoint** | Runs Steps 1-4; `start_sessions/0` is Step 1 without output, for calling on a running node |
+| `test/ops_demo_test.exs` | **Tests** | Checks redaction, the key-free child spec, the health sample, and the snapshot file |
+| `mix.exs`, `native/vault_worker/Cargo.toml` | **Build Manifest** | The Mix project, and the Rust crate with its `dreamvm` features |
 | `.cargo/config.toml` | **Build Manifest** | Points Cargo at this repository's `dreamvm` crate for `dreamvm test` and `cargo test` |
 
-The project uses the `elixir` runtime. The Rust crate depends on `dreamvm`
-with its default `full` profile, and DREAM links it into every VM the project
-starts: `dreamvm run`, `dreamvm test`, and the built executable.
+The project uses the `elixir` runtime. DREAM links the Rust crate into every
+VM the project starts: `dreamvm run` and `dreamvm test` load it into the full
+development runtime (its `dev-runtime` default feature), and `dreamvm build`
+links it without that feature (`[profiles.prod.rust] default_features =
+false`), so the `aot-only` executable gets no code generator back through
+the crate's `dreamvm` dependency.
 
 ## Run and Test
 
@@ -100,8 +110,8 @@ Step 4: wrote live_sample.dump.cbor (93839 bytes)
 
 ### Try It Live
 
-Build the executable with the `prod` profile and the committed lockfiles, run
-the walkthrough from it, and look at its configuration:
+Build the `aot-only` executable with the `prod` profile and the committed
+lockfiles, run the walkthrough from it, and check what it contains:
 
 ```bash
 dreamvm build --locked --profile prod
@@ -111,9 +121,10 @@ dreamvm build --locked --profile prod
 ./build/ops_demo config effective --profile prod --target x86_64-unknown-linux-musl
 ```
 
-`config effective` shows, for example, `logging.level warning profile:prod`,
+`doctor --compat` reports `jit: false` and `aot: true`. `config effective`
+shows, for example, `build.codegen aot-only profile:prod`,
 `build.snapshot true base:dreamvm.toml`, and, for the musl target,
-`build.codegen aot-only target:linux-musl`.
+`build.allocator system target:linux-musl`.
 
 Read the snapshot that the walkthrough wrote, without a running VM:
 
@@ -125,10 +136,20 @@ dreamvm inspect crashdump query --tier summary --section native_actors ./live_sa
 The second command lists the `token_vault` service with its Rust and VM
 memory.
 
-Run the service as a long-lived node and watch it from another terminal. The
-`prod` profile also serves `GET http://127.0.0.1:9090/readyz`:
+Run the service as a long-lived node. The `prod` profile also serves
+`GET http://127.0.0.1:9090/readyz`:
 
 ```bash
 ./build/ops_demo daemon --name ops_demo@127.0.0.1 --cookie demo-cookie
+```
+
+From another terminal, start the demo sessions on that node over Erlang
+distribution, then watch it:
+
+```bash
+dreamvm cluster rpc ops_demo@127.0.0.1 Elixir.OpsDemo.Walkthrough start_sessions --cookie demo-cookie
 dreamvm top --grains --node ops_demo@127.0.0.1 --cookie demo-cookie
 ```
+
+`dreamvm top` shows the `token_vault` native process and
+`grains: types=1  active=3`.
