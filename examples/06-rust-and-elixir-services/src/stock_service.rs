@@ -52,7 +52,7 @@ pub enum ShareCatalog {
 }
 
 /// Units on hand per SKU, the catalog, and the warehouse credentials.
-/// `#[derive(Inspect)]` lets `:dreamvm_native.inspect_state/1` show the
+/// `#[derive(Inspect)]` lets `DreamVM.Native.inspect_state/1` show the
 /// fields; the API key is shown as `:"$redacted"`.
 #[derive(Inspect)]
 pub struct InventoryCache {
@@ -78,7 +78,7 @@ fn start(init: &(Vec<(String, u32)>, String)) -> ServiceSpec {
 }
 
 // Lets Elixir start this service with
-// `:dreamvm_native.spawn_link(:inventory_cache, init, name)`.
+// `DreamVM.Native.spawn_link(:inventory_cache, init, name)`.
 dreamvm::register_service!("inventory_cache", start);
 
 impl TypedGenServer for InventoryCache {

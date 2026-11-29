@@ -126,7 +126,7 @@ fn step_2_unknown_region(node: &Node, subtotal: i64) -> Result<String, Error> {
 }
 
 /// Reads the catalog through the reference Elixir holds, then shows the
-/// cache's state as `:dreamvm_native.inspect_state/1` reports it.
+/// cache's state as `DreamVM.Native.inspect_state/1` reports it.
 fn step_3_share_and_inspect(node: &Node) -> Result<(u64, HashMap<Atom, OwnedTerm>), Error> {
     let catalog: Resource<CatalogIndex> = call_checkout(node, "catalog")?;
     let lookups = catalog.with_value(CatalogIndex::lookups)?;

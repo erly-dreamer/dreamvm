@@ -20,9 +20,9 @@ any other child process, and each side calls the other directly.
   Mix application is, and which application to start (`fulfillment`). The Rust
   code does not hard-code paths or versions.
 - **A Rust service the Elixir supervisor starts (`register_service!`,
-  `:dreamvm_native.spawn_link/3`):** The Rust crate registers its
+  `DreamVM.Native.spawn_link/3`):** The Rust crate registers its
   `InventoryCache` service under the name `inventory_cache`. Elixir's
-  supervisor starts it with `:dreamvm_native.spawn_link/3`, which returns
+  supervisor starts it with `DreamVM.Native.spawn_link/3`, which returns
   `{:ok, pid}` like a GenServer's `start_link`, so restarts and shutdown follow
   normal OTP rules. Elixir then talks to it with `GenServer.call/2`. For Rust
   developers: a supervisor is a process that starts child processes and
@@ -38,7 +38,7 @@ any other child process, and each side calls the other directly.
   resource is Rust data that Elixir holds as an opaque reference. The catalog
   is created once in Rust; Elixir can keep and pass around its reference while
   every holder sees the same value. `#[derive(Inspect)]` lets
-  `:dreamvm_native.inspect_state/1` show the cache's fields as an Elixir map,
+  `DreamVM.Native.inspect_state/1` show the cache's fields as an Elixir map,
   with `#[inspect(redact)]` fields replaced by `:"$redacted"`.
 
 ## Step-by-Step Walkthrough
@@ -75,11 +75,11 @@ Read the files in this order:
 | :--- | :--- | :--- |
 | `src/stock_service.rs` | **DREAM (Rust)** | The `InventoryCache` service, its requests (`reserve`, `price`, `catalog`), and `register_service!` |
 | `src/catalog_resource.rs` | **DREAM (Rust)** | `CatalogIndex`, the `#[resource]` that Rust and Elixir share |
-| `beam/lib/fulfillment/checkout.ex` | **DREAM (Elixir)** | Places orders with `GenServer.call/2` and reads the cache state with `:dreamvm_native.inspect_state/1` |
+| `beam/lib/fulfillment/checkout.ex` | **DREAM (Elixir)** | Places orders with `GenServer.call/2` and reads the cache state with `DreamVM.Native.inspect_state/1` |
 | `beam/lib/fulfillment/tax_policy.ex` | **DREAM (Elixir)** | Regional tax rates; raises for an unknown region |
 | `src/tax_import.rs` | **DREAM (Rust)** | The `#[beam_module]` declaration that calls `TaxPolicy.calculate/2` from Rust |
 | `beam/updates/tax_policy.ex` | **DREAM (Elixir)** | The next version of `TaxPolicy`, which Step 4 loads into the running program |
-| `beam/lib/fulfillment/application.ex` | **Host Support (OTP)** | The Elixir supervisor that starts the Rust cache with `:dreamvm_native.spawn_link/3` |
+| `beam/lib/fulfillment/application.ex` | **Host Support (OTP)** | The Elixir supervisor that starts the Rust cache with `DreamVM.Native.spawn_link/3` |
 | `src/lib.rs` | **Host Support** | Makes the service a library, so `dreamvm test` can load it into the ExUnit VM |
 | `src/main.rs` | **Entrypoint & Tests** | Boots DREAM from `dreamvm.toml`, runs Steps 1-4, and checks the results in a test |
 | `beam/test/fulfillment_test.exs` | **Tests (ExUnit)** | Orders, stock limits, tax errors, redaction, and restarts through the supervisor |

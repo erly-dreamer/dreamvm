@@ -47,7 +47,7 @@ defmodule Fulfillment.Checkout do
   `#[inspect(redact)]` in Rust show as `:"$redacted"`.
   """
   def cache_state do
-    {:ok, state} = :dreamvm_native.inspect_state(Process.whereis(@cache))
+    {:ok, state} = DreamVM.Native.inspect_state(Process.whereis(@cache))
     state
   end
 end
