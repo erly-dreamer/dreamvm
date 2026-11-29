@@ -116,7 +116,7 @@ $ dreamvm config effective --locked --json
 | --- | --- | --- | --- |
 | `name` | string | unset | Application or service name. Also determines default `build/<name>` output path. |
 | `runtime` | `"none" \| "minimal" \| "otp" \| "elixir"` | `"otp"` | Bundled runtime tier (`"none"` for Rust-only actor binaries). |
-| `entry` | string | unset | Optional default entrypoint for zero-arg `dreamvm run` (BEAM MFA such as `"my_app:main/0"` or Mix task such as `"mix phx.server"`). |
+| `entry` | string | unset | Default entry point for zero-argument `dreamvm run`: a call of arity 0 or 1 such as `"my_app:main/0"`, or a Mix task such as `"mix phx.server"`. Only a call is embedded in an assembled executable; see [entry rules](dreamvm-cli.md#run-a-project-or-a-single-beam-function-dreamvm-run). |
 | `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`). Mutually exclusive with `beam_projects` and `applications`. |
 | `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Mutually exclusive with `beam`. |
 | `applications` | array of tables | `[]` | Pre-built OTP application directories (`[[project.applications]]` with `name`, `path`, optional `version`). |
@@ -241,7 +241,7 @@ topology, and TLS/mTLS transport.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `node.name` | string | absent (`nonode@nohost`) | Node name (`name@host` or short `name`), supporting `${VAR}` environment interpolation. Overridden by `--name`/`--sname` or `DREAMVM_NODE`/`RELEASE_NODE`. |
+| `node.name` | string | absent (`nonode@nohost`) | Node name (`name@host` or short `name`), supporting `${VAR}` environment interpolation. Overridden by `DREAMVM_NODE`/`RELEASE_NODE`, and on `dreamvm daemon` by `--name NODE` (long names), `--sname NODE` (short names), or the Erlang spelling after `--` (`dreamvm daemon -- -sname NODE`). |
 | `node.cookie` | string | absent (`$HOME/.erlang.cookie`) | Distribution cookie, supporting `${VAR}` interpolation. Overridden by `--cookie` or `DREAMVM_COOKIE`/`RELEASE_COOKIE`/`ERL_COOKIE`. |
 | `node.cookie_file` | path | `$HOME/.erlang.cookie` | Explicit cookie file path overriding the default `$HOME/.erlang.cookie`. |
 | `node.cookie_mode` | `"auto_mint" \| "warn_if_missing" \| "fail_if_missing"` | `"auto_mint"` | Policy when no cookie is configured and the cookie file is absent (see table below). Overridden by `DREAMVM_COOKIE_MODE`. |
@@ -310,8 +310,6 @@ zero value fails startup. Omitting both writes to a single unbounded file.
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `health_bind` | `"host:port"` string | disabled | Enables the HTTP probe listener (`GET /healthz` returns `200` once bound; `GET /readyz` returns `503` during boot, `200` once `start_apps` and distribution readiness complete, and `503` again during shutdown). Overridden by `--healthz-addr` and `DREAMVM_HEALTH_BIND`. |
-| `flight_ring_events` | `0` or power of two | `65536` | Per-scheduler flight-recorder ring buffer event count resolved in `dreamvm config effective` for host/SDK configuration consumers (not yet wired by `dreamvm daemon` startup). |
-| `shadow_stack_on_crash` | boolean | `true` | Automatic tail-call shadow-stack arming setting resolved in `dreamvm config effective` for host/SDK configuration consumers (not yet wired by `dreamvm daemon` startup). |
 | `crashdump` | table (`[observability.crashdump]`) | enabled (`"both"`) | Crashdump settings (see below). |
 
 <a id="crashdump-table"></a>
@@ -361,8 +359,7 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
   `"fail_if_missing"`.
 - `[logging]` rotation requires both `rotate_bytes` and `rotate_files` to be
   positive; `[logging] format` must be `"text"` or `"json"`.
-- `[observability] flight_ring_events` must be `0` or a power of two;
-  `[observability.crashdump] format` must be `"both"`, `"cbor"`, or `"text"`.
+- `[observability.crashdump] format` must be `"both"`, `"cbor"`, or `"text"`.
 - `[rust] rustflags` refuses `panic = "abort"`.
 
 ## Composable Cargo features and presets

@@ -158,15 +158,22 @@ survival, `config/*.exs` live diffing, and `dreamvm:code_info/0,1`.
    positional module/MFA arguments inside a directory tree containing
    `dreamvm.toml`, `dreamvm run` prebuilds and preloads any `[rust]` leaf
    crates, compiles stale BEAM and Rust artifacts, and launches the project
-   entrypoint (`[project] entry`, the Rust binary target, or the BEAM app
-   default). Pass `--release` to build and run under the `prod` profile, and
-   place application arguments after `--` (for example,
-   `dreamvm run -- --port 4000`). On an assembled `build/<name>` binary,
-   `./build/<name> run` boots its build-time `project.entry` or `start_apps`.
+   entry point (see the entry rules below). Pass `--release` to build and run
+   under the `prod` profile, and place application arguments after `--` (for
+   example, `dreamvm run -- --port 4000`).
 2. **Single-MFA mode (`dreamvm run [MODULE.beam] module:function/arity [TERMS...]`):**
    Loads a `.beam` file directly (classic form) or resolves a module already on
    the code path (shorthand form), calls one exported function, and prints its
    return value using Erlang term syntax.
+
+**Entry rules.** `[project] entry` is either a call, `"module:function/0"` or
+`"module:function/1"` (an arity-1 function receives the arguments after `--`
+as a list of strings), or a Mix task such as `"mix phx.server"`.
+
+| Where `run` starts | What it runs |
+| --- | --- |
+| Project directory (`dreamvm run`) | A Rust binary project runs its Cargo binary. A BEAM project starts `start_apps` and then calls the entry, or runs the Mix task entry. Without an entry, a Mix project runs `mix phx.server` for Phoenix, `mix run --no-halt` for an application with a `mod:` callback, and `mix run` otherwise; a Gleam project runs `gleam run`; any other project starts `start_apps` and keeps running. A Rust library, or a project with nothing to start, exits `2`. |
+| Assembled executable (`./build/<name> run`) | Starts the `start_apps` embedded at build time, then calls the embedded entry (without an entry, the node keeps running after the applications start). Only a call entry is embedded; `dreamvm build` drops a Mix task entry because the executable has no project sources, so such a project needs `start_apps` (or a call entry) to run. With neither, `run` exits `2`. |
 
 With an OTP runtime, single-MFA mode boots OTP as `erl -noshell` does and calls
 the function in `init`'s boot process after the boot script with the registered
@@ -251,19 +258,22 @@ project cannot be prepared (whatever status the underlying runner used), and
 
 ## Validate config, lint native Rust, and verify BEAM specs (`dreamvm check`)
 
-`dreamvm check` operates in two modes:
+`dreamvm check` runs up to three phases: configuration, native Rust lints,
+and BEAM spec and behaviour verification. What it builds depends on whether you
+name files:
 
-- **Project mode (default `dreamvm check` with none of `--config`, `--lint`,
-  `--specs`):** Discovers `dreamvm.toml` and runs all applicable phases in
-  order: config validation, native Rust source linting plus `cargo check`
-  (when `[rust]` is present), and incremental BEAM compilation plus spec and
-  behaviour verification (when BEAM apps/projects are configured). Pass
-  `--no-compile` to skip compilation phases.
-- **Standalone phase modes (`--config`, `--lint`, `--specs`):** Run a single
-  phase directly. `dreamvm check --lint [paths...]` runs the `DVM-L0xx` native
-  Rust source scanner without requiring a manifest or `cargo check`, and
-  `dreamvm check --specs <paths...>` verifies existing `.beam` artifacts
-  directly without requiring a manifest or triggering BEAM/Cargo compilation.
+- **Project mode (`dreamvm check`, optionally with `--config`, `--lint`, or
+  `--specs` to select phases):** Discovers `dreamvm.toml` and checks the
+  project. The lint phase scans the project's Rust sources and then runs
+  `cargo check` when `[rust]` is present; the specs phase first compiles the
+  BEAM project (for example `mix compile` or `rebar3 compile`) and then
+  verifies its `.beam` files. Pass `--no-compile` to skip both builds and check
+  only what is already on disk.
+- **Path mode (`dreamvm check --lint PATH...` or `dreamvm check --specs
+  PATH...`):** Checks only the named `.rs` files, `.beam` files, or
+  directories. It needs no manifest and never builds anything. Outside a
+  project, `--lint` or `--specs` without a path checks the current directory
+  the same way.
 
 ```console
 $ dreamvm check
@@ -280,13 +290,13 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 | `--manifest FILE` | Path to `dreamvm.toml` manifest. |
 | `--profile NAME`, `--locked` | Select active profile or ignore `dreamvm.local.toml` (matching CI). |
 | `--config` | Run only `dreamvm.toml` config and environment validation. |
-| `--lint` | Run only the native Rust source scanner on provided paths (or CWD); requires no manifest or Cargo compile. |
-| `--specs` | Run only artifact-only BEAM `-spec`/`@spec` and `-behaviour`/`@behaviour` verification on `.beam` files or directories; requires no manifest or compile. |
+| `--lint` | Run only the native Rust lint phase (plus `cargo check` in project mode unless `--no-compile`). |
+| `--specs` | Run only BEAM `-spec`/`@spec` and `-behaviour`/`@behaviour` verification (compiling the BEAM project first in project mode unless `--no-compile`). |
 | `--deny-lints`, `--advisory` | Fail on lint findings (`--deny-lints`) or include allow-by-default advisory checks (`--advisory`). |
 | `--explain-lint ID` (alias `--explain`) | Print the explanation page for a lint ID or slug and exit (`0` if known, `2` if unknown). |
 | `--list-lints` | Print the complete native lint catalog and exit. |
 | `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. |
-| `--no-compile` | Skip incremental BEAM/Cargo compilation before checking in project mode. |
+| `--no-compile` | In project mode, skip the BEAM compile and `cargo check` and check existing artifacts only. |
 | `--json` | Emit machine-readable JSON diagnostics. |
 
 See [Native Rust lints](native-lints.md) for the full lint catalog and
@@ -357,7 +367,8 @@ Common options:
 | Option | Purpose |
 | --- | --- |
 | `--config FILE` | Read DREAM configuration. If omitted, `./dreamvm.toml` in the current directory is used when present (no upward walk). |
-| `--name NODE` | Start a distributed node named `name@host` (long names). |
+| `--name NODE` | Start a distributed node named `name@host` (long names, like `erl -name`). |
+| `--sname NODE` | Start a distributed node with a short name (like `erl -sname`). Cannot be combined with `--name`. |
 | `--cookie COOKIE` | Set the distribution cookie, including an explicitly empty value (`""`). |
 | `--beam-env inherit\|empty` | Choose whether BEAM code inherits host variables. Empty mode supplies a private tool `PATH`; either mode supplies a private `HOME` when none is set. |
 | `--beam-env-set NAME=VALUE` | Set one variable in the BEAM environment. An explicit `PATH` follows DREAM's private tool directory. Repeatable. |
@@ -384,7 +395,8 @@ host, so `-sname n@127.0.0.1` is refused at startup with
 for a dotted host; a host without a dot is valid under either domain. A name
 supplied without choosing a domain (`[node] name` in `dreamvm.toml` or
 `DREAMVM_NODE`) takes its domain from the name itself (a dotted host selects
-long names). `dreamvm daemon --name` always selects long names.
+long names). `dreamvm daemon --name` always selects long names and
+`dreamvm daemon --sname` always selects short names.
 
 Arguments after `--` use standard Erlang runtime spelling:
 
