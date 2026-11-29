@@ -329,8 +329,9 @@ pub struct HotGrainSnapshot {
     pub key: GrainKey,
     /// Implementation runtime (`"beam"`, `"rust_async"`, or `"rust_sync"`).
     pub kind: &'static str,
-    /// Backing BEAM actor PID when hosted as a BEAM process (`None` for pure-Rust grains).
-    pub pid: Option<RawWord>,
+    /// Backing BEAM actor pid word when hosted as a BEAM process (`None` for
+    /// pure-Rust grains), for `dreamvm_grain:info/0`'s `pid` field.
+    pub(crate) pid: Option<RawWord>,
     /// Active monotonic fencing epoch.
     pub epoch: u64,
     /// Pending mailbox/envelope depth.

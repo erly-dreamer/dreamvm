@@ -832,10 +832,10 @@ pub struct AsyncCtx {
 }
 
 impl AsyncCtx {
-    /// Immediate `RawWord` PID of this process.
+    /// The VM-internal word for this process's pid.
     #[inline]
     #[must_use]
-    pub fn raw_pid(&self) -> RawWord {
+    pub(crate) fn raw_pid(&self) -> RawWord {
         self.inner.raw_pid()
     }
 
@@ -1277,10 +1277,10 @@ impl ThreadCtx<'_, '_> {
         self.inner.apply_typed_caught(target, cohort)
     }
 
-    /// Immediate `RawWord` PID of this OS-thread process.
+    /// The VM-internal word for this OS-thread process's pid.
     #[inline]
     #[must_use]
-    pub fn raw_pid(&self) -> RawWord {
+    pub(crate) fn raw_pid(&self) -> RawWord {
         self.inner.raw_pid()
     }
 
@@ -1821,13 +1821,6 @@ impl ServiceInitContext<'_> {
         self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
-    /// Immediate `RawWord` PID assigned to the initializing service.
-    #[inline]
-    #[must_use]
-    pub const fn raw_pid(&self) -> RawWord {
-        self.raw_pid
-    }
-
     /// Process-bound `CoreResourceOwner` capability.
     #[inline]
     #[must_use]
@@ -1863,10 +1856,10 @@ impl ServiceContext<'_> {
         self.node.core.inner.raw_to_erly_pid(self.raw_pid)
     }
 
-    /// Immediate `RawWord` PID of this service.
+    /// The VM-internal word for this service's pid.
     #[inline]
     #[must_use]
-    pub const fn raw_pid(&self) -> RawWord {
+    pub(crate) const fn raw_pid(&self) -> RawWord {
         self.raw_pid
     }
 
@@ -2267,10 +2260,10 @@ impl SerializedServiceContext<'_> {
         self.async_ctx.self_pid()
     }
 
-    /// Immediate `RawWord` PID of this service.
+    /// The VM-internal word for this service's pid.
     #[inline]
     #[must_use]
-    pub fn raw_pid(&self) -> RawWord {
+    pub(crate) fn raw_pid(&self) -> RawWord {
         self.async_ctx.raw_pid()
     }
 
