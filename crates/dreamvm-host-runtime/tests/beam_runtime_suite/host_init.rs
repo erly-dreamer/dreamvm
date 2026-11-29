@@ -126,6 +126,21 @@ fn an_unconfigured_vm_answers_like_erl_with_no_arguments() {
     assert_eq!(missing, atom("error"));
     let plain: Vec<OwnedTerm> = init(&vm, "get_plain_arguments", &[]);
     assert!(plain.is_empty());
+    // The default `erl` boot script names itself after the release.
+    let (name, release): (Vec<i64>, Vec<i64>) = init(&vm, "script_id", &[]);
+    let otp_release: Vec<i64> = vm
+        .node()
+        .eval_blocking(
+            "erlang",
+            "system_info",
+            &[OwnedTerm::from_atom(atom("otp_release"))],
+            TIMEOUT,
+        )
+        .expect("otp_release");
+    assert_eq!(
+        (text(&name), text(&release)),
+        ("Erlang/OTP".to_owned(), text(&otp_release))
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
