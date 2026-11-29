@@ -3106,18 +3106,110 @@ impl MultiNodeSimCluster {
 
 /// How a simulated scenario failed. [`shrink_sim_counterexample`] keeps a
 /// smaller candidate only when it fails the same way as the original run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Each failure is identified by stable names only (an atom tag, a function),
+/// never by run-specific payloads such as pids, counts, or timestamps.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimFailureKind {
     /// The scenario's code could not be loaded.
     LoadFailed,
     /// The entry process exited with an uncaught exception.
-    UncaughtException,
-    /// The entry point returned `{error, ...}`.
-    InvariantFailed,
+    UncaughtException {
+        /// `error`, `exit`, or `throw`.
+        class: String,
+        /// The reason's atom, or the first atom of a tagged reason tuple.
+        tag: String,
+        /// `Module:Function/Arity` of the frame that raised it, when known.
+        location: String,
+    },
+    /// The entry point returned `{error, Reason}`.
+    InvariantFailed {
+        /// `Reason`'s atom, or the first atom of a tagged `Reason` tuple.
+        tag: String,
+    },
     /// The entry point did not finish within the turn horizon.
     Incomplete,
     /// A process crash was recorded as an incident.
-    Incident,
+    Incident {
+        /// The incident's reason-class and stack-spine fingerprint.
+        fingerprint: u64,
+    },
+}
+
+impl SimFailureKind {
+    /// The failure an entry point's `{error, Reason}` return value describes.
+    #[must_use]
+    pub fn invariant(ret: &DetachedTerm, atoms: &AtomTable) -> Self {
+        Self::InvariantFailed {
+            tag: with_detached_read(ret, |read, root| {
+                read.tuple_element_1based(root, 2)
+                    .map(|reason| term_tag(read, reason, atoms))
+            })
+            .flatten()
+            .unwrap_or_default(),
+        }
+    }
+
+    /// The failure an uncaught exception of `class` with `reason` describes;
+    /// `exit_reason` is the process's `{Reason, Stacktrace}` exit value.
+    #[must_use]
+    pub fn uncaught(
+        class: u32,
+        reason: &DetachedTerm,
+        exit_reason: &DetachedTerm,
+        atoms: &AtomTable,
+    ) -> Self {
+        Self::UncaughtException {
+            class: atoms.resolve(class).unwrap_or_default(),
+            tag: with_detached_read(reason, |read, root| term_tag(read, root, atoms))
+                .unwrap_or_default(),
+            location: with_detached_read(exit_reason, |read, root| {
+                let (frame, _) = read.as_cons(read.tuple_element_1based(root, 2)?)?;
+                let name = |i| {
+                    read.tuple_element_1based(frame, i)?
+                        .as_atom()
+                        .and_then(|a| atoms.resolve(a))
+                };
+                let arity = read.tuple_element_1based(frame, 3)?;
+                let arity = arity.as_small().or_else(|| {
+                    let mut count = 0;
+                    let mut cell = arity;
+                    while let Some((_, tail)) = read.as_cons(cell) {
+                        count += 1;
+                        cell = tail;
+                    }
+                    Some(count)
+                })?;
+                Some(format!("{}:{}/{arity}", name(1)?, name(2)?))
+            })
+            .flatten()
+            .unwrap_or_default(),
+        }
+    }
+}
+
+fn with_detached_read<R>(
+    term: &DetachedTerm,
+    f: impl for<'turn> FnOnce(
+        &dreamvm_core_heap::region::TurnRead<'_, 'turn>,
+        dreamvm_core_word::BrandWord<'turn>,
+    ) -> R,
+) -> Option<R> {
+    let mut scratch = RegionOwner::with_capacity(64, 8);
+    let root = term.materialize_into(&mut scratch);
+    scratch.with_turn_read(root, f)
+}
+
+/// An atom's name, or the name of a tuple's leading atom, else empty.
+fn term_tag<'turn>(
+    read: &dreamvm_core_heap::region::TurnRead<'_, 'turn>,
+    word: dreamvm_core_word::BrandWord<'turn>,
+    atoms: &AtomTable,
+) -> String {
+    word.as_atom()
+        .or_else(|| read.tuple_element_1based(word, 1)?.as_atom())
+        .and_then(|atom| atoms.resolve(atom))
+        .unwrap_or_default()
 }
 
 /// Outcome of one candidate evaluation during [`shrink_sim_counterexample`].
@@ -3153,7 +3245,7 @@ where
     F: FnMut(&[SimFaultEntry], usize, usize) -> Option<SimProbeFailure>,
 {
     let mut best_failure = run_probe(initial_faults, initial_max_turns, 1)?;
-    let kind = best_failure.kind;
+    let kind = best_failure.kind.clone();
     let mut run_probe = |faults: &[SimFaultEntry], max_turns, burst| {
         run_probe(faults, max_turns, burst).filter(|failure| failure.kind == kind)
     };
@@ -3567,8 +3659,11 @@ mod tests {
 
     fn probe_failure(kind: SimFailureKind, turns: usize) -> SimProbeFailure {
         SimProbeFailure {
+            failure_reason: match &kind {
+                SimFailureKind::InvariantFailed { tag } => tag.clone(),
+                other => format!("{other:?}"),
+            },
             kind,
-            failure_reason: format!("{kind:?}"),
             summary: MultiNodeRunSummary {
                 turns,
                 schedule_switches: 0,
@@ -3582,8 +3677,9 @@ mod tests {
 
     #[test]
     fn shrinking_keeps_only_candidates_that_fail_the_same_way() {
-        // The invariant breaks only after 40 turns; any shorter horizon or a
-        // run without the one causal fault fails differently, by not finishing.
+        // The split-brain invariant breaks only after 40 turns with fault 3. A
+        // shorter horizon does not finish, and without fault 3 the run fails
+        // with a different invariant: neither is the original failure.
         let fault = |step| SimFaultEntry {
             step,
             kind: "drop_rate".into(),
@@ -3602,15 +3698,23 @@ mod tests {
             100,
             &faults,
             |candidate, max_turns, _burst| {
-                if max_turns >= 40 && candidate.iter().any(|f| f.step == 3) {
-                    Some(probe_failure(SimFailureKind::InvariantFailed, 40))
+                let tag = if candidate.iter().any(|f| f.step == 3) {
+                    "split_brain"
+                } else {
+                    "stale_epoch"
+                };
+                if max_turns >= 40 {
+                    Some(probe_failure(
+                        SimFailureKind::InvariantFailed { tag: tag.into() },
+                        40,
+                    ))
                 } else {
                     Some(probe_failure(SimFailureKind::Incomplete, max_turns))
                 }
             },
         )
         .expect("the original run fails");
-        assert_eq!(shrunk.failure_reason, "InvariantFailed");
+        assert_eq!(shrunk.failure_reason, "split_brain");
         assert_eq!(shrunk.faults, [fault(3)]);
         assert_eq!(shrunk.max_turns, 40);
     }

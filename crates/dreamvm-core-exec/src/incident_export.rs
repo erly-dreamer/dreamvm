@@ -248,15 +248,22 @@ pub fn reconstruct_sim_scenario_from_incident(
                 })
             })?;
             return Some(SimProbeFailure {
-                kind: SimFailureKind::Incident,
+                kind: SimFailureKind::Incident {
+                    fingerprint: matching.fingerprint,
+                },
                 failure_reason: format!("incident:{}", matching.exit_reason),
                 summary,
             });
         }
         if let Some(rec) = cluster.nodes[0].completed_record(pid) {
-            if rec.uncaught_exception.is_some() {
+            if let Some((class, reason)) = &rec.uncaught_exception {
                 return Some(SimProbeFailure {
-                    kind: SimFailureKind::UncaughtException,
+                    kind: SimFailureKind::uncaught(
+                        *class,
+                        reason,
+                        &rec.exit_reason,
+                        &cluster.nodes[0].atoms,
+                    ),
                     failure_reason: format!("uncaught_exception:{:?}", rec.exit_reason),
                     summary,
                 });
@@ -275,7 +282,7 @@ pub fn reconstruct_sim_scenario_from_incident(
                     .unwrap_or(false);
                 if is_err {
                     return Some(SimProbeFailure {
-                        kind: SimFailureKind::InvariantFailed,
+                        kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
                         failure_reason: format!("invariant_failed:{ret:?}"),
                         summary,
                     });
@@ -285,7 +292,9 @@ pub fn reconstruct_sim_scenario_from_incident(
         for sim in &cluster.nodes {
             if let Some(last_inc) = sim.dir.incidents.recent().last() {
                 return Some(SimProbeFailure {
-                    kind: SimFailureKind::Incident,
+                    kind: SimFailureKind::Incident {
+                        fingerprint: last_inc.fingerprint,
+                    },
                     failure_reason: format!("incident:{}", last_inc.exit_reason),
                     summary,
                 });

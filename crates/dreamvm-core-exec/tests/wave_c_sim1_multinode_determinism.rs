@@ -562,11 +562,18 @@ fn multinode_sim_bit_identical_determinism_timeout_compression_fifo_and_ddmin_sh
         let target = cl.nodes[0].spawn_beam_mfa("sim_cluster_probe", "chaos_target", &[]);
         let sum = cl.run_until_quiescent(1_000, max_turns);
         let rec = cl.nodes[0].completed_record(target)?;
-        rec.uncaught_exception.as_ref().map(|_| SimProbeFailure {
-            kind: SimFailureKind::UncaughtException,
-            failure_reason: format!("{:?}", rec.exit_reason),
-            summary: sum,
-        })
+        rec.uncaught_exception
+            .as_ref()
+            .map(|(class, reason)| SimProbeFailure {
+                kind: SimFailureKind::uncaught(
+                    *class,
+                    reason,
+                    &rec.exit_reason,
+                    &cl.nodes[0].atoms,
+                ),
+                failure_reason: format!("{:?}", rec.exit_reason),
+                summary: sum,
+            })
     };
 
     let shrunk = shrink_sim_counterexample(
@@ -597,6 +604,15 @@ fn multinode_sim_bit_identical_determinism_timeout_compression_fifo_and_ddmin_sh
     let replay_fail = run_chaos_probe(&decoded.faults, decoded.max_turns, decoded.burst_turns)
         .expect("replaying .sim.cbor must reproduce exact failure");
     assert_eq!(replay_fail.summary.trace_digest, decoded.trace_digest);
+    // The shrinker compares failures by these stable names, not by payloads.
+    assert_eq!(
+        replay_fail.kind,
+        SimFailureKind::UncaughtException {
+            class: "error".into(),
+            tag: "wal_quorum_double_fault".into(),
+            location: "sim_cluster_probe:chaos_target/0".into(),
+        }
+    );
 }
 
 const PAIR_LINK_ERL: &str = r#"-module(sim_pair_link_probe).

@@ -223,9 +223,14 @@ fn execute_single_sim_run(
     if let Some(pid) = root_pid {
         match cluster.nodes[0].completed_record(pid) {
             Some(rec) => {
-                if rec.uncaught_exception.is_some() {
+                if let Some((class, reason)) = &rec.uncaught_exception {
                     return Err(SimProbeFailure {
-                        kind: SimFailureKind::UncaughtException,
+                        kind: SimFailureKind::uncaught(
+                            *class,
+                            reason,
+                            &rec.exit_reason,
+                            &cluster.nodes[0].atoms,
+                        ),
                         failure_reason: format!(
                             "uncaught_exception:{}",
                             erlang_text(&rec.exit_reason, &cluster.nodes[0].atoms)
@@ -248,7 +253,7 @@ fn execute_single_sim_run(
                         .unwrap_or(false);
                     if is_err_tuple {
                         return Err(SimProbeFailure {
-                            kind: SimFailureKind::InvariantFailed,
+                            kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
                             failure_reason: format!(
                                 "invariant_failed:{}",
                                 erlang_text(ret, &cluster.nodes[0].atoms)
