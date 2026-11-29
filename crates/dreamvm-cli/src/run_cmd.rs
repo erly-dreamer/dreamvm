@@ -167,7 +167,13 @@ fn run_beam_project(
         (Some(ProjectEntry::Mix(task)), _) => {
             let dir = mix_dir.clone().unwrap_or_else(|| project.dir.clone());
             let mut command = crate::project::self_command(&dir, envs)?;
-            command.arg("mix").args(task).args(app_args);
+            let runs = task.first().is_some_and(|name| name == "run");
+            command.arg("mix").args(task);
+            if runs {
+                forward_to_mix_run(&mut command, app_args);
+            } else {
+                command.args(app_args);
+            }
             command
         }
         (
