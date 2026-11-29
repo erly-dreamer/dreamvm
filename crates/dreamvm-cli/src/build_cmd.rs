@@ -1855,8 +1855,9 @@ pub struct BuildArgs {
     /// Overrides DREAMVM_BUILD_PACKAGE_CACHE.
     #[arg(long = "package-cache", value_name = "DIR")]
     package_cache: Option<PathBuf>,
-    /// Copy the assembled release binary to FILE. By default DREAM uses the
-    /// name `dreamvm` with the target's executable suffix, beside the manifest.
+    /// Copy the assembled release binary to FILE. Defaults to `[build] output`,
+    /// then `build/<project.name>` beside the manifest (`build/dreamvm` when
+    /// the project is unnamed), with the target's executable suffix.
     #[arg(long = "output", value_name = "FILE")]
     output: Option<PathBuf>,
     /// Rust target triple for the assembled executable.

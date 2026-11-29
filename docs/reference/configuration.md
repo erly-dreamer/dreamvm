@@ -55,16 +55,17 @@ For `vm.args` flag support levels and production tuning advice, see
 <a id="precedence-ladder"></a>
 ## Discovery and precedence ladder
 
-Explicit file flags depend on the command group:
+Name a configuration file explicitly with:
 
-- **Project commands (`build`, `test`, `check`):** Use `--manifest FILE`
-  (`dreamvm check --config` is a boolean phase filter, not a file path).
-  `dreamvm run` accepts either `--manifest FILE` or `--config FILE`.
-- **Runtime and config commands (`daemon`, `config check`,
-  `config effective`):** Use `--config FILE`. (`dreamvm doctor` checks
-  executable and host prerequisites and does not accept `--config`; validate a
-  specific file with `dreamvm config check --config FILE` or
-  `dreamvm daemon --check --config FILE`.)
+- **`--manifest FILE`** on `run`, `test`, `check`, `build`, `config check`, and
+  `config effective`. `run`, `build`, and the `config` commands also accept
+  `--config FILE` as an alias. On `dreamvm check`, `--config` is a phase
+  selector that runs only configuration validation, not a file path.
+- **`--config FILE`** on `dreamvm daemon`.
+- **`PATH`** on `dreamvm dev`, which names the project directory instead of a
+  file. (`dreamvm doctor` checks the executable and host prerequisites and
+  does not read a manifest; validate a specific file with
+  `dreamvm config check --manifest FILE` or `dreamvm daemon --check --config FILE`.)
 
 Workstation project commands (`run` in project mode, `dev`, `test`, `check`,
 `build`, `config check`, `config effective`) check their explicit file flag,
@@ -83,14 +84,14 @@ Every field resolves independently from highest to lowest priority:
 | --- | --- | --- |
 | 1 | Command-line flags (`--schedulers`, `--log-level`, `--name`, `--codegen`, ...) | `cli` |
 | 2 | Recognized environment variables (`DREAMVM_MAX_MEMORY`, `DREAMVM_LOG_LEVEL`, ...) | `env:<VAR>` |
-| 3 | External operator runtime file (`--config <FILE>` / `--manifest <FILE>` or `DREAMVM_CONFIG=<FILE>`) | `runtime-file:<PATH>` |
+| 3 | External operator runtime file (`--manifest <FILE>` / `--config <FILE>` or `DREAMVM_CONFIG=<FILE>`) | `runtime-file:<PATH>` |
 | 4 | Local developer override `dreamvm.local.toml` (loaded in `dev`, `test`, `run`, and unlocked `daemon`; omitted by `dreamvm build` and `--locked`) | `local:dreamvm.local.toml` |
 | 5 | Matching `[targets.<triple_or_family>]` in `dreamvm.toml` (exact triple precedes family alias) | `target:<KEY>` |
 | 6 | Active `[profiles.<name>]` in `dreamvm.toml` (`--profile` > `DREAMVM_PROFILE` > subcommand default: `dev`, `test`, or `prod`) | `profile:<NAME>` |
 | 7 | Base tables in `dreamvm.toml` | `base:dreamvm.toml` |
 | 8 | Built-in VM defaults | `default` |
 
-If `--config` or `DREAMVM_CONFIG` is explicitly set to a missing path, DREAM
+If an explicit file flag or `DREAMVM_CONFIG` names a missing path, DREAM
 fails with exit status `2` rather than falling back silently. A field absent
 from a higher rung does not shadow lower rungs or built-in defaults.
 

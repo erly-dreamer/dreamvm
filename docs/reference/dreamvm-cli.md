@@ -20,6 +20,7 @@ Once a project has `dreamvm.toml`, the everyday workflow takes zero flags:
 
 ```console
 $ dreamvm dev          # live hot-reload loop for BEAM, Gleam, config, and Rust
+$ dreamvm run          # build stale artifacts and start the project entry point
 $ dreamvm test         # run BEAM and Rust tests (add --sim for deterministic simulation)
 $ dreamvm check        # validate config, lint native Rust, and verify BEAM specs
 $ dreamvm build        # assemble build/<name>
@@ -85,6 +86,10 @@ $ cd sample-service
 $ dreamvm test
 ```
 
+After creating the project, `dreamvm new` prints the next commands to run:
+`dreamvm test` for a native project, or `dreamvm build` followed by
+`./build/<name> run` for a mixed project.
+
 The destination must not already exist. Its directory name becomes the Cargo
 package name; use `--name NAME` when they should differ.
 
@@ -100,7 +105,7 @@ beside its Rust service:
 $ dreamvm new --elixir sample-service
 $ cd sample-service
 $ dreamvm build
-$ ./build/sample-service elixir -e 'IO.inspect(SampleService.run())'
+$ ./build/sample_service elixir -e 'IO.inspect(SampleService.run())'
 {:count, 42}
 ```
 
@@ -109,8 +114,10 @@ and the Gleam starter is a Gleam project. Each includes a typed Rust service,
 `.cargo/config.toml` SDK patches so `cargo check` and `cargo test` work
 directly inside `native/service`, `.gitignore` entries for
 `/dreamvm.local.toml`, `/.dreamvm/`, and `/build/`, and a unified
-`dreamvm.toml` manifest. The assembled executable contains the application,
-native service, and runtime bundle.
+`dreamvm.toml` manifest. A mixed starter's `[project] name` replaces hyphens
+with underscores, so `sample-service` builds `build/sample_service`. The
+assembled executable contains the application, native service, and runtime
+bundle.
 
 ## Develop with hot reload (`dreamvm dev`)
 
@@ -210,12 +217,13 @@ $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.
 | Option | Purpose |
 | --- | --- |
 | `--manifest FILE`, `--profile NAME` | Explicit `dreamvm.toml` manifest and active profile (`test` by default; overrides `DREAMVM_PROFILE`). |
+| `--locked` | Ignore `dreamvm.local.toml`. |
 | `--rust`, `--beam` | Run only Rust (`cargo test`) or only BEAM (`mix test`, `gleam test`, `rebar3 eunit`/`ct`) tests. |
 | `--sim` | Run the single-OS-thread deterministic multi-node simulation engine (`SimDriver`). |
 | `--seeds N`, `--seed VALUE` | Number of deterministic seeds to explore and explicit starting 64-bit seed (decimal or `0x...` hex). |
 | `--nodes N`, `--schedulers N` | Isolated simulated nodes (`1..=16`) and virtual schedulers per node. |
 | `--max-turns N`, `--chaos LIST` | Turn budget per seed and comma-separated fault domains (`net`, `vfs`, or `net,vfs`). |
-| `--shrink`, `--out-reproducer FILE` | Minimize failing traces via `ddmin` + preemption coalescing and write `.sim.cbor` counterexamples. |
+| `--out-reproducer FILE` | Write a failing seed's `.sim.cbor` counterexample to `FILE`. |
 | `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample and verify bit-identical reproduction. |
 | `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`. |
 | `--json` | Emit structured JSON summary on stdout. |
@@ -236,6 +244,10 @@ distinct reproducer filename (`<module>_<function>.sim.cbor`, or
 `<stem>_<module>_<function>.sim.cbor` when `--out-reproducer` is set) so
 scenarios do not overwrite each other. When invoked with no `[[test.sim]]`,
 `--module`, or `--replay`, it runs the built-in cluster-quiescence scenario.
+
+`dreamvm test` exits `0` when every suite passes, `1` when a suite fails or the
+project cannot be prepared (whatever status the underlying runner used), and
+`2` for an invalid invocation or project configuration.
 
 ## Validate config, lint native Rust, and verify BEAM specs (`dreamvm check`)
 
@@ -258,7 +270,7 @@ $ dreamvm check
 $ dreamvm check --config
 $ dreamvm check --lint native/my_app/src
 $ dreamvm check --lint --deny-lints native/my_app/src
-$ dreamvm check --explain DVM-L001
+$ dreamvm check --explain-lint DVM-L001
 $ dreamvm check --list-lints
 $ dreamvm check --specs --stamp --json path/to/ebin
 ```
@@ -271,7 +283,7 @@ $ dreamvm check --specs --stamp --json path/to/ebin
 | `--lint` | Run only the native Rust source scanner on provided paths (or CWD); requires no manifest or Cargo compile. |
 | `--specs` | Run only artifact-only BEAM `-spec`/`@spec` and `-behaviour`/`@behaviour` verification on `.beam` files or directories; requires no manifest or compile. |
 | `--deny-lints`, `--advisory` | Fail on lint findings (`--deny-lints`) or include allow-by-default advisory checks (`--advisory`). |
-| `--explain ID`, `--explain-lint ID` | Print the explanation page for a lint ID or slug and exit (`0` if known, `2` if unknown). |
+| `--explain-lint ID` (alias `--explain`) | Print the explanation page for a lint ID or slug and exit (`0` if known, `2` if unknown). |
 | `--list-lints` | Print the complete native lint catalog and exit. |
 | `--stamp` | Stamp verified clean `.beam` files on disk with `-dreamvm_spec_verified(true)`. |
 | `--no-compile` | Skip incremental BEAM/Cargo compilation before checking in project mode. |
@@ -284,19 +296,20 @@ guidance on handling findings.
 
 `dreamvm build` reads `dreamvm.toml` (under the `prod` profile, ignoring
 `dreamvm.local.toml`) and writes a standalone executable to
-`build/<project.name><exe>` by default (falling back to `build/dreamvm<exe>`
-when `[project] name` is unset, adding `.exe` on Windows targets; overridden by
-`[build] output` or `--output`):
+`build/<project.name>` beside the manifest by default (`build/dreamvm` when
+`[project] name` is unset), adding the target's executable suffix (`.exe` on
+Windows, `.wasm` on `wasm32`). `--output FILE` takes precedence over
+`[build] output`, which is resolved relative to the manifest directory and
+takes precedence over the default:
 
 - **Rust-outer binary projects** (pure-Rust actors or a root Rust binary
   embedding BEAM): compiles the Cargo `--release` binary (honoring
   `[rust] manifest`, `[rust] bin`, and `--target`) and stages it to the
-  configured output path (`build/<project.name><exe>` by default).
+  configured output path.
 - **BEAM-outer projects** (`mix`, `rebar3`, `gleam`): compiles the BEAM
   producer and any linked Rust crates, packs the runtime bundle, embeds
   `project.entry` and `start_apps`, and assembles a standalone runner
-  executable at the configured output path (`build/<project.name><exe>` by
-  default).
+  executable at the configured output path.
 
 ```console
 $ dreamvm build
@@ -307,7 +320,7 @@ $ ./build/my_app daemon --start my_app
 | Option | Purpose |
 | --- | --- |
 | `--manifest FILE` | Path to `dreamvm.toml` (defaults to `DREAMVM_CONFIG` or upward discovery). |
-| `--output FILE` | Destination path (defaults to `[build] output`, `build/<project.name><exe>`, or `build/dreamvm<exe>` when `[project] name` is unset). |
+| `--output FILE` | Destination path (overrides `[build] output`; otherwise `build/<project.name>` beside the manifest). |
 | `--profile NAME` | Active `[profiles.<NAME>]` overlay (`prod` by default). |
 | `--target TRIPLE` | Rust target triple for cross-compilation. |
 | `--codegen MODE` | `jit` (default), `aot`, `aot-only` (omits Cranelift and `memmap2`), or `aot-closed` (direct cross-module calls, disables hot reload). |
@@ -670,6 +683,7 @@ subcommands use these conventions:
 | `run` (MFA mode) | `3` | Module or export could not be loaded. |
 | `run` (MFA mode) | `4` | Internal VM fault. |
 | `check` | `0` / `1` / `2` | Clean / check or denied lint failure / invalid usage, config, or unknown lint ID. |
+| `test` | `0` / `1` / `2` | Every suite passed / a suite failed or the project could not be prepared / invalid invocation or configuration. |
 | `cluster ping` | `0` / `1` | Peer answered / could not be reached. |
 | `cluster global-converge` | `0` / `1` | Printed `converged` / printed `divergent` or failed on stderr. |
 | `inspect crashdump` | `0` / `2` / `3` | Decoded and printed / file unreadable / invalid dump format or schema. |

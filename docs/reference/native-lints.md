@@ -30,7 +30,7 @@ and external SDK fixture in `just gate`.
 Every finding has a stable ID and an explanation page:
 
 ```console
-$ dreamvm check --explain DVM-L020
+$ dreamvm check --explain-lint DVM-L020
 $ dreamvm check --explain-lint DVM-L020
 $ dreamvm check --list-lints
 ```
