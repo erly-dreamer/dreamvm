@@ -7516,8 +7516,9 @@ impl GrainHost {
     }
 
     /// Evict `key` from in-memory residents (without writing a snapshot), clear its local
-    /// scheduled reminders, and purge its snapshot/journal/reminders/branches from its backing
-    /// [`GrainStorageAdapter`] while advancing its monotonic fencing epoch.
+    /// scheduled reminders and cached minority branch, and purge its
+    /// snapshot/journal/reminders/branches from its backing [`GrainStorageAdapter`] while
+    /// advancing its monotonic fencing epoch.
     ///
     /// # Errors
     ///
@@ -7533,6 +7534,7 @@ impl GrainHost {
         //    empty state at `next_epoch + 1` rather than having its new state wiped afterward.
         let store = self.store_for_grain_type(&key.grain_type);
         let purged = store.purge_grain(key)?;
+        self.clear_local_branch(key);
         self.reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -7552,17 +7554,21 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        // Remove the old resident handle first, then immediately fence & purge backing storage
-        // BEFORE awaiting `rx` so any concurrent `grain.call` waking a fresh activation observes
-        // the post-purge epoch and never has its newly persisted state overwritten!
-        let maybe_handle = self
-            .async_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-        self.directory.invalidate(key);
+        // Remove the resident and purge storage under the registry lock activation holds while
+        // it loads, so no activation can load pre-purge state in between. Release the lock
+        // before waiting on the old resident.
         let store = self.store_for_grain_type(&key.grain_type);
-        let purged = store.purge_grain(key)?;
+        let (maybe_handle, purged) = {
+            let mut residents = self
+                .async_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let maybe_handle = residents.remove(key);
+            self.directory.invalidate(key);
+            let purged = store.purge_grain(key)?;
+            self.clear_local_branch(key);
+            (maybe_handle, purged)
+        };
         self.reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -9922,5 +9928,168 @@ impl GrainHost {
             .insert(key.clone(), move_hint);
 
         Ok(final_res)
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod purge_tests {
+    use std::sync::{Arc, OnceLock, Weak};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        BranchId, BranchRecord, DurabilityMode, GrainError, GrainKey, GrainOptions,
+        GrainStorageAdapter, InMemoryGrainStore, JournalRecord, ListKeysPage, LoadedGrainRecord,
+        ReminderId, ReminderRecord, SnapshotRecord, StorageError,
+    };
+    use dreamvm_core_word::AtomTable;
+    use erly_symbols::Atom;
+
+    use super::{GrainCtx, GrainHost, GrainSpec};
+
+    struct Counter;
+
+    impl GrainSpec for Counter {
+        const GRAIN_TYPE: &'static str = "purge_probe_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            0
+        }
+
+        async fn handle_call(delta: u64, ctx: &GrainCtx<Self>) -> Result<u64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// Records, at the moment of each purge, whether activation was excluded.
+    #[derive(Default)]
+    struct PurgeProbe {
+        inner: InMemoryGrainStore,
+        host: OnceLock<Weak<GrainHost>>,
+        activation_excluded: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl GrainStorageAdapter for PurgeProbe {
+        fn fence_bump_and_load(
+            &self,
+            key: &GrainKey,
+            min_next_epoch: u64,
+        ) -> Result<LoadedGrainRecord, StorageError> {
+            self.inner.fence_bump_and_load(key, min_next_epoch)
+        }
+
+        fn put_snapshot(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: &SnapshotRecord,
+            prune_journal_through: u64,
+        ) -> Result<(), StorageError> {
+            self.inner
+                .put_snapshot(key, epoch, snapshot, prune_journal_through)
+        }
+
+        fn append_journal(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            records: &[JournalRecord],
+        ) -> Result<(), StorageError> {
+            self.inner.append_journal(key, epoch, records)
+        }
+
+        fn put_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder: &ReminderRecord,
+        ) -> Result<(), StorageError> {
+            self.inner.put_reminder(key, epoch, reminder)
+        }
+
+        fn ack_or_advance_reminder(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            reminder_id: ReminderId,
+            next_due_ms: Option<u64>,
+        ) -> Result<bool, StorageError> {
+            self.inner
+                .ack_or_advance_reminder(key, epoch, reminder_id, next_due_ms)
+        }
+
+        fn list_shard_reminders(
+            &self,
+            shard_idx: usize,
+            shard_count: usize,
+        ) -> Result<Vec<(GrainKey, ReminderRecord)>, StorageError> {
+            self.inner.list_shard_reminders(shard_idx, shard_count)
+        }
+
+        fn put_branch(&self, key: &GrainKey, branch: &BranchRecord) -> Result<(), StorageError> {
+            self.inner.put_branch(key, branch)
+        }
+
+        fn list_branches(&self, key: &GrainKey) -> Result<Vec<BranchRecord>, StorageError> {
+            self.inner.list_branches(key)
+        }
+
+        fn delete_branch(&self, key: &GrainKey, branch_id: BranchId) -> Result<bool, StorageError> {
+            self.inner.delete_branch(key, branch_id)
+        }
+
+        fn has_state(&self, key: &GrainKey) -> Result<bool, StorageError> {
+            self.inner.has_state(key)
+        }
+
+        fn purge_grain(&self, key: &GrainKey) -> Result<bool, StorageError> {
+            // Async activation holds the resident registry lock while it loads.
+            let host = self.host.get().and_then(Weak::upgrade).expect("host");
+            let excluded = host.async_residents.try_lock().is_err();
+            self.activation_excluded
+                .lock()
+                .expect("probe")
+                .push(excluded);
+            self.inner.purge_grain(key)
+        }
+
+        fn list_keys_by_type(
+            &self,
+            grain_type: &Atom,
+            cursor: u64,
+            limit: usize,
+        ) -> Result<ListKeysPage, StorageError> {
+            self.inner.list_keys_by_type(grain_type, cursor, limit)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_purge_excludes_activation_until_the_store_is_purged() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let probe = Arc::new(PurgeProbe::default());
+        probe.host.set(Arc::downgrade(&host)).expect("host once");
+        host.register_grain::<Counter>(Arc::clone(&probe) as Arc<dyn GrainStorageAdapter>)
+            .expect("register");
+        let grain = host.grain::<Counter>("acct").expect("grain ref");
+        assert_eq!(grain.call(5).await.expect("call"), 5);
+
+        let timeout = Duration::from_secs(5);
+        assert!(
+            host.evict_and_purge_grain(grain.key(), timeout)
+                .await
+                .expect("purge")
+        );
+        assert_eq!(*probe.activation_excluded.lock().expect("probe"), [true]);
+        assert_eq!(grain.call(1).await.expect("call after purge"), 1);
     }
 }

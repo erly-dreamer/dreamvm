@@ -159,6 +159,82 @@ fn reminder_dispatch_replaces_cached_peer_residence() {
     );
 }
 
+struct BranchCounter;
+
+impl SyncGrainSpec for BranchCounter {
+    const GRAIN_TYPE: &'static str = "purge_branch_counter";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Journal)
+        .partition(dreamvm_core_actor::grain::PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<dreamvm_host_runtime::grain_host::MergeFn<i64>> =
+        Some(|winner, branch, _meta| {
+            *winner += branch;
+            Ok(())
+        });
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+#[test]
+fn purge_discards_the_cached_minority_branch() {
+    use dreamvm_core_actor::grain::JournalRecord;
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<BranchCounter>(store.clone())
+        .expect("register");
+    let grain = host
+        .sync_grain::<BranchCounter>("branch")
+        .expect("grain reference");
+    let timeout = Duration::from_secs(1);
+
+    // Without quorum, turns write a minority branch.
+    host.quorum().set_voters(3, 1);
+    assert_eq!(grain.call_blocking(40, timeout).expect("branch turn"), 40);
+    let before = store.list_branches(grain.key()).expect("branches");
+    assert_eq!(before.len(), 1);
+
+    assert!(
+        host.evict_and_purge_grain_blocking(grain.key(), timeout)
+            .expect("purge")
+    );
+    assert!(
+        store
+            .list_branches(grain.key())
+            .expect("branches")
+            .is_empty()
+    );
+
+    // A fresh activation opens a fresh branch holding only its own turn.
+    assert_eq!(grain.call_blocking(1, timeout).expect("fresh turn"), 1);
+    let after = store.list_branches(grain.key()).expect("branches");
+    assert_eq!(after.len(), 1);
+    assert_ne!(after[0].branch_id, before[0].branch_id);
+    let commits = after[0]
+        .journal_entries
+        .iter()
+        .filter(|record| matches!(record, JournalRecord::TurnCommit { .. }))
+        .count();
+    assert_eq!(commits, 1);
+}
+
 /// A VM extension whose `Drop` looks up another extension on the same host.
 struct ReadsExtensionOnDrop {
     host: std::sync::Weak<GrainHost>,
