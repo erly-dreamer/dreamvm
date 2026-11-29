@@ -577,8 +577,9 @@ pub mod distribution {
     //! registered with and its [`EpmdOwnership`]. [`NamedVm::stop`] and
     //! [`VmCluster::stop`] close the listener and peer connections and release
     //! the name before the VM drains. [`VmCluster::partition`] and
-    //! [`VmCluster::heal`] split and rejoin a cluster's network so a test or
-    //! demo can watch the application ride out a partition.
+    //! [`VmCluster::heal`] stop and restore message delivery between groups
+    //! of members, so a test or demo can watch the application ride out
+    //! peers that stop answering.
     //!
     //! A start failure is a [`NamedNodeError`] carrying the VM's
     //! [`BootError`](crate::embed::BootError), an [`EpmdStartError`], or a

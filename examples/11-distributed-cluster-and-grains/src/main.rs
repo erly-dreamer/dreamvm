@@ -91,9 +91,10 @@ async fn run() -> Result<Report, Error> {
 
     // Step 3: Cut alpha off from beta and gamma. Once alpha's majority lease
     // runs out, alpha refuses wallet calls while beta and gamma keep serving,
-    // and both sides keep counting hits. The connections stay open but every
-    // message across the split is dropped, which is what a broken switch or a
-    // firewall rule looks like: peers stop answering, and nobody is told why.
+    // and both sides keep counting hits. The connections stay open, but each
+    // node drops the messages that arrive from the other side, which is what a
+    // broken switch or a firewall rule looks like: peers stop answering, and
+    // nobody is told why.
     cluster.partition(
         std::slice::from_ref(&nodes.alpha),
         &[nodes.beta.clone(), nodes.gamma.clone()],
@@ -116,8 +117,8 @@ async fn run() -> Result<Report, Error> {
     let majority_counter = hit(beta, &counter, "beta").await?;
     println!("Step 3: hits seen on alpha {minority_counter:?}, on beta {majority_counter:?}");
 
-    // Step 4: Reconnect alpha, fold its branch into the main copy on the
-    // owner node, and stop all three nodes.
+    // Step 4: Restore message delivery to alpha, fold its branch into the
+    // main copy on the owner node, and stop all three nodes.
     cluster.heal();
     wait_for_majority_lease(alpha, true).await?;
     let counter_key = beta.node().grain::<ApiHitCounter>(&counter).key().clone();

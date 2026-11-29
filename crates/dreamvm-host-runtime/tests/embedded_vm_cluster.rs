@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
+use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig, VmClusterError};
 use dreamvm_host_runtime::{Delivery, NodeDest, ProcessSpec, ShutdownOutcome, VmConfig};
 use dreamvm_nif::core_codec::OwnedTerm;
 use erly_symbols::{Atom, NodeName, Pid};
@@ -230,6 +230,17 @@ async fn partition_drops_messages_across_the_split_until_heal() {
             .is_err(),
         "a partition naming a non-member is rejected"
     );
+    // A member on both sides is rejected before anything is cut.
+    assert!(matches!(
+        cluster.partition(&[a.clone(), b.clone()], &[b.clone(), c.clone()]),
+        Err(VmClusterError::OverlappingSides(both)) if both == b
+    ));
+    send(&a, &c, 0).await;
+    let still_open = tokio::time::timeout(TIMEOUT, got_rx.recv())
+        .await
+        .expect("a still reaches c")
+        .expect("receivers alive");
+    assert_eq!(still_open, (c.clone(), 0));
 
     cluster
         .partition(std::slice::from_ref(&a), &[b.clone(), c.clone()])

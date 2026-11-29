@@ -8,7 +8,7 @@
 //! VMs in one process as a verified full mesh sharing one private EPMD.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "quic")]
@@ -577,6 +577,16 @@ pub enum VmClusterError {
     /// The operation named a node that is not a member of this cluster.
     #[error("{0} is not a member of this cluster")]
     UnknownMember(NodeName),
+    /// [`VmCluster::partition`] named a member on both sides.
+    #[error("{0} is on both sides of the partition")]
+    OverlappingSides(NodeName),
+    /// [`VmCluster::partition`] was called on a `hub_tier` cluster, whose
+    /// workers reach each other through core members, so cutting a pair of
+    /// members does not stop the messages between them.
+    #[error(
+        "a hub_tier cluster cannot be partitioned: its workers route messages through core members"
+    )]
+    HubTierPartition,
     /// The cluster's private EPMD could not start.
     #[error("{0}")]
     Epmd(#[from] EpmdStartError),
@@ -610,6 +620,9 @@ pub struct VmCluster {
     members: Vec<NamedVm>,
     hub_tier: Option<(Vec<NodeName>, usize)>,
     epmd: EpmdLease,
+    /// Serialises [`Self::partition`] and [`Self::heal`], so a heal never
+    /// lands between the two directions of a cut.
+    faults: Mutex<()>,
 }
 
 impl VmCluster {
@@ -628,6 +641,7 @@ impl VmCluster {
             members: Vec::new(),
             hub_tier: config.hub_tier.clone(),
             epmd,
+            faults: Mutex::new(()),
         };
         for (name, vm) in config.members {
             let mut node = NamedNodeConfig::new(name.clone(), config.cookie.clone())
@@ -742,14 +756,18 @@ impl VmCluster {
         self.members.iter().find(|member| member.name() == *name)
     }
 
-    /// Splits the network between `side_a` and `side_b` for a test or demo.
+    /// Stops message delivery between `side_a` and `side_b` for a test or demo.
     ///
-    /// From now until [`Self::heal`], every message sent from a member on one
-    /// side to a process on the other is silently dropped, in both directions.
-    /// The connections themselves stay up, so neither side sees `nodedown`:
-    /// peers just stop answering, the way they do behind a broken switch or a
-    /// firewall rule. Link, monitor, and exit signals still cross, so only
-    /// message traffic is cut. Members on the same side keep talking.
+    /// From now until [`Self::heal`], each member drops, on receipt, every
+    /// application message that arrives from a member on the other side, in
+    /// both directions. Members on the same side keep talking. To the
+    /// application this looks like a broken switch or a firewall rule: peers
+    /// stop answering, and nobody is told why.
+    ///
+    /// It is not a full network split. The connections stay up, so no
+    /// `nodedown` and no `noconnection` `DOWN` fires, and link, monitor, and
+    /// exit signals still cross. A message already on the wire when
+    /// [`Self::heal`] runs may still arrive afterwards.
     ///
     /// ```
     /// # use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
@@ -767,7 +785,7 @@ impl VmCluster {
     ///         .node(c.clone(), VmConfig::new()),
     /// )
     /// .await?;
-    /// cluster.partition(&[a], &[b, c])?; // `a` is cut off from `b` and `c`
+    /// cluster.partition(&[a], &[b, c])?; // `a` no longer hears from `b` or `c`
     /// cluster.heal();
     /// cluster.stop().await;
     /// # Ok(())
@@ -776,19 +794,31 @@ impl VmCluster {
     ///
     /// # Errors
     ///
-    /// Returns [`VmClusterError::UnknownMember`], before cutting anything, when
-    /// a name on either side is not a member.
+    /// Nothing is cut when this returns an error:
+    /// [`VmClusterError::UnknownMember`] when a name is not a member,
+    /// [`VmClusterError::OverlappingSides`] when a member is on both sides, and
+    /// [`VmClusterError::HubTierPartition`] for a `hub_tier` cluster.
     pub fn partition(
         &self,
         side_a: &[NodeName],
         side_b: &[NodeName],
     ) -> Result<(), VmClusterError> {
+        if self.hub_tier.is_some() {
+            return Err(VmClusterError::HubTierPartition);
+        }
         let lookup = |name: &NodeName| {
             self.member(name)
                 .ok_or_else(|| VmClusterError::UnknownMember(name.clone()))
         };
         let side_a = side_a.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
         let side_b = side_b.iter().map(lookup).collect::<Result<Vec<_>, _>>()?;
+        if let Some(both) = side_a
+            .iter()
+            .find(|a| side_b.iter().any(|b| b.name() == a.name()))
+        {
+            return Err(VmClusterError::OverlappingSides(both.name()));
+        }
+        let _faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
         for a in &side_a {
             for b in &side_b {
                 a.node.drop_messages(&b.name(), usize::MAX);
@@ -798,10 +828,10 @@ impl VmCluster {
         Ok(())
     }
 
-    /// Ends every [`Self::partition`]: messages flow between all members again.
-    ///
-    /// Messages sent while the split held stay dropped; nothing is replayed.
+    /// Ends every [`Self::partition`]: members accept each other's messages
+    /// again. Messages dropped while the partition held are not replayed.
     pub fn heal(&self) {
+        let _faults = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
         for receiver in &self.members {
             for sender in &self.members {
                 receiver.node.clear_link_fault(&sender.name());

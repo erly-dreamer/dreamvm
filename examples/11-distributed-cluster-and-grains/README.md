@@ -58,10 +58,10 @@ owner node and lets DREAM route requests to it, move it, and fence it.
    runs out, its wallet call fails with `LeaseExpired` while `gamma` keeps
    serving the wallet. The hit counter keeps counting on both sides: `alpha`
    records hits in its own branch, `beta` in the main copy.
-4. **Step 4 - Reconnect and reconcile:** `cluster.heal()` lets messages flow
-   again, `alpha` renews its lease, and `beta` (the counter's owner) runs
-   `reconcile_branches`. The merged counter holds every hit exactly once. All
-   three nodes then drain.
+4. **Step 4 - Restore message delivery and reconcile:** `cluster.heal()` lets
+   messages flow again, `alpha` renews its lease, and `beta` (the counter's
+   owner) runs `reconcile_branches`. The merged counter holds every hit exactly
+   once. All three nodes then drain.
 
 ## File Map
 
@@ -81,9 +81,10 @@ which link processes, Erlang distribution over TCP, and durable grains without
 the BEAM bytecode engine, so it needs only Cargo and `rustc`.
 
 The nodes share one in-memory grain store, standing in for the shared database
-or object store a real deployment uses. The cut in Step 3 drops messages on
-open connections, which looks to the nodes like a failed switch: peers simply
-stop answering.
+or object store a real deployment uses. The cut in Step 3 drops application
+messages on receipt while the connections stay open, which looks to the nodes
+like a failed switch: peers simply stop answering. No `nodedown` fires, and
+link and monitor signals still cross.
 
 ## Run and Test
 

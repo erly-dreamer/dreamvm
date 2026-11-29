@@ -508,6 +508,13 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     assert_eq!(vm_w1.connected_nodes().len(), 1);
     assert_eq!(vm_w3.connected_nodes().len(), 1);
 
+    // Worker traffic is relayed through the cores, so cutting a pair of members
+    // would not stop it: a hub-tier cluster refuses to partition.
+    assert!(matches!(
+        cluster.partition(std::slice::from_ref(&w1), std::slice::from_ref(&w3)),
+        Err(dreamvm_host_runtime::embedded::VmClusterError::HubTierPartition)
+    ));
+
     for (member, outcome) in cluster.stop().await {
         assert_eq!(
             outcome.expect("stop member"),
