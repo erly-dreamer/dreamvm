@@ -55,8 +55,8 @@ fn cluster_rpc_prints_the_reply_in_erlang_term_syntax() {
 
     let otp_root = support::otp_root().expect("pinned OTP peer");
     let epmd_port = dreamvm_test::toolchain::free_port();
-    let epmd = dreamvm_test::toolchain::SpawnedEpmd::start(&otp_root, epmd_port)
-        .expect("private EPMD");
+    let epmd =
+        dreamvm_test::toolchain::SpawnedEpmd::start(&otp_root, epmd_port).expect("private EPMD");
     let peer_name = format!("rpc_print_{}@127.0.0.1", std::process::id());
     let mut peer = Command::new(otp_root.join("bin/erl"))
         .env("ERL_EPMD_PORT", epmd_port.to_string())

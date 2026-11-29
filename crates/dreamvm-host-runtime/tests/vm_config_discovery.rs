@@ -411,8 +411,8 @@ fn vm_config_from_project_dir_applies_runtime_limits_schedulers_and_max_memory()
 
 #[test]
 fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
-    let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-        .expect("pinned OTP must be installed");
+    let otp =
+        dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP must be installed");
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("rust_outer");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -427,8 +427,11 @@ fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
     let mix_env = std::env::var("MIX_ENV").unwrap_or_else(|_| "dev".to_owned());
     let ebin = repo.join(format!("beam/_build/{mix_env}/lib/probe/ebin"));
     std::fs::create_dir_all(&ebin).unwrap();
-    std::fs::write(repo.join("probe.erl"), "-module(probe).\n-export([answer/0]).\nanswer() -> 42.\n")
-        .unwrap();
+    std::fs::write(
+        repo.join("probe.erl"),
+        "-module(probe).\n-export([answer/0]).\nanswer() -> 42.\n",
+    )
+    .unwrap();
     let status = std::process::Command::new(otp.executable("erlc").expect("erlc"))
         .arg("-o")
         .arg(&ebin)
@@ -442,7 +445,12 @@ fn vm_config_from_project_dir_finds_a_managed_mix_subprojects_compiled_beam() {
     let vm = Vm::start_blocking(cfg).expect("boot the project VM");
     let answer: i64 = vm
         .node()
-        .eval_blocking("probe", "answer", &[] as &[i64], scaled_deadline(Duration::from_secs(5)))
+        .eval_blocking(
+            "probe",
+            "answer",
+            &[] as &[i64],
+            scaled_deadline(Duration::from_secs(5)),
+        )
         .expect("the compiled Mix application is on the code path");
     assert_eq!(answer, 42);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

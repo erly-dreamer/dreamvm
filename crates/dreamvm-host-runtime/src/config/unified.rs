@@ -2235,10 +2235,9 @@ impl EffectiveDreamConfig {
                 let dir = spec.project_dir(project_dir);
                 match spec.kind {
                     BeamProjectKind::Mix => dir.join("_build").join(mix_env).join("lib"),
-                    BeamProjectKind::Rebar3 => dir
-                        .join("_build")
-                        .join(rebar3_profile(mix_env))
-                        .join("lib"),
+                    BeamProjectKind::Rebar3 => {
+                        dir.join("_build").join(rebar3_profile(mix_env)).join("lib")
+                    }
                     BeamProjectKind::Gleam => dir.join("build/dev/erlang"),
                 }
             })
