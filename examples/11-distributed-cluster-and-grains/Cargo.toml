@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "distributed-cluster-and-grains"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+# `actors` links processes and Tokio, `cluster` adds Erlang distribution over
+# TCP, and `grains` adds durable virtual actors. No BEAM bytecode engine.
+dreamvm = { path = "../../crates/dreamvm", default-features = false, features = ["actors", "cluster", "grains"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -1,0 +1,8 @@
+# A pure-Rust project: `dreamvm run` and `dreamvm test` build and run the
+# Cargo package below. Cargo.toml chooses the `dreamvm` features.
+[project]
+name = "distributed-cluster-and-grains"
+runtime = "none"
+
+[rust]
+manifest = "Cargo.toml"
