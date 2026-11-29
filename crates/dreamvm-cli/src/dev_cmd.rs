@@ -2970,6 +2970,11 @@ fn run_beam_outer(
     let prev_cwd = std::env::current_dir().ok();
     let _ = std::env::set_current_dir(root);
 
+    // The VM runs in this process, so `--port` reaches it as an `-env` flag.
+    let mut flags = Vec::new();
+    if let Some(port) = args.port {
+        flags.extend(["-env".to_owned(), "PORT".to_owned(), port.to_string()]);
+    }
     let exit = match tool {
         BeamBuildTool::Mix { is_phoenix } => {
             let mut mix_args = if !args.runner_args.is_empty() {
@@ -2979,7 +2984,6 @@ fn run_beam_outer(
             } else {
                 vec!["-S".to_owned(), "mix".to_owned()]
             };
-            let mut flags = Vec::new();
             if let Some(ref c_ebin) = companion_ebin {
                 flags.extend(crate::project::companion_erl_flags(c_ebin));
             }
@@ -2990,7 +2994,7 @@ fn run_beam_outer(
             dreamvm_runner::run_as_erl_tool_with_bundle("iex", flags, bundle, false)
         }
         BeamBuildTool::Gleam => {
-            let mut flags = collect_pa_flags_for_ebins(root, companion_ebin.as_deref());
+            flags.extend(collect_pa_flags_for_ebins(root, companion_ebin.as_deref()));
             if !args.runner_args.is_empty() {
                 flags.extend(args.runner_args.clone());
             } else if let Some(pkg) = parse_gleam_package_name(root) {
@@ -3000,7 +3004,7 @@ fn run_beam_outer(
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::Rebar3 => {
-            let mut flags = collect_pa_flags_for_ebins(root, companion_ebin.as_deref());
+            flags.extend(collect_pa_flags_for_ebins(root, companion_ebin.as_deref()));
             if !args.runner_args.is_empty() {
                 flags.extend(args.runner_args.clone());
             } else {
@@ -3012,7 +3016,7 @@ fn run_beam_outer(
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
         BeamBuildTool::DreamManifest => {
-            let mut flags = collect_pa_flags_for_ebins(root, companion_ebin.as_deref());
+            flags.extend(collect_pa_flags_for_ebins(root, companion_ebin.as_deref()));
             flags.extend(args.runner_args.clone());
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }

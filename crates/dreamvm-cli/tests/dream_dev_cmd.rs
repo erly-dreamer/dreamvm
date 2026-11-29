@@ -1440,3 +1440,32 @@ get_file(Path) ->
 
     assert_eq!(probe_vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn dev_port_reaches_a_beam_outer_project_as_port() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("mark repository root");
+    std::fs::write(
+        tmp.path().join("dreamvm.toml"),
+        "[project]\nname = \"port_probe\"\nruntime = \"otp\"\n",
+    )
+    .expect("write dreamvm.toml");
+    let mut dev = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    dev.args(["dev", "--no-overlay", "--port", "4123"])
+        .arg(tmp.path())
+        .args([
+            "-noshell",
+            "-eval",
+            "io:format(\"PORT=~s~n\", [os:getenv(\"PORT\", \"unset\")]), halt().",
+        ])
+        .env_remove("PORT")
+        .env_remove("DREAMVM_CONFIG")
+        .stdin(std::process::Stdio::null());
+    let output = output_bounded(&mut dev, Duration::from_secs(60));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("PORT=4123"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
