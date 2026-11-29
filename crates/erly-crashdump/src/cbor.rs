@@ -105,6 +105,10 @@ pub struct CrashDump {
     /// Per-scheduler snapshot.
     #[serde(default)]
     pub schedulers: Vec<SchedulerInfo>,
+    /// The number of live processes at dump time, when captured. `processes`
+    /// holds fewer entries when the capture bounded it.
+    #[serde(default)]
+    pub process_count: Option<u64>,
     /// Per-process snapshot.
     #[serde(default)]
     pub processes: Vec<ProcessInfo>,
@@ -204,6 +208,7 @@ impl CrashDump {
             atoms: Vec::new(),
             node: None,
             schedulers: Vec::new(),
+            process_count: None,
             processes: Vec::new(),
             modules: Vec::new(),
             ets_tables: Vec::new(),
@@ -257,6 +262,12 @@ pub struct SchedulerInfo {
     pub current_process: Option<String>,
     /// Number of processes in this scheduler's run queue (OTP "Run Queue").
     pub run_queue_len: Option<u64>,
+    /// Reductions completed on this scheduler, when captured.
+    #[serde(default)]
+    pub reductions: Option<u64>,
+    /// Process turns completed on this scheduler, when captured.
+    #[serde(default)]
+    pub turns: Option<u64>,
 }
 
 /// Per-process snapshot.

@@ -16,7 +16,9 @@ use std::time::Duration;
 use dreamvm_host_runtime::logging::crashdump::{
     CrashDump, MemoryStats, NativeActorEntry, ProcessInfo, SchedulerInfo, write_crashdump,
 };
+use dreamvm_host_runtime::{NoMessage, ShutdownOutcome, TypedGenServer, Vm, VmConfig, atom};
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use erly_symbols::Atom;
 use serde_json::Value;
 
 fn compile_erl_to_ebin(erl_path: &std::path::Path, ebin: &std::path::Path) {
@@ -220,6 +222,8 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
         id: 1,
         current_process: Some("<0.10.0>".to_owned()),
         run_queue_len: Some(2),
+        reductions: Some(12_000),
+        turns: Some(40),
     });
     dump.memory = Some(MemoryStats {
         total: Some(10_240),
@@ -297,9 +301,100 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
     let dj: Value = serde_json::from_slice(&dump_out.stdout).expect("valid dump top JSON");
     assert_eq!(dj["total_processes"], 3);
     assert_eq!(dj["native_processes"], 2);
+    assert_eq!(dj["total_reductions"], 12_000);
+    assert_eq!(dj["schedulers"][0]["turns"], 40);
     let procs = dj["processes"].as_array().unwrap();
     assert_eq!(procs.len(), 1);
     assert_eq!(procs[0]["pid"], "<0.30.0>");
     assert_eq!(procs[0]["is_native"], true);
     assert_eq!(procs[0]["rust_heap_bytes"], 65_536);
+}
+
+/// A process the VM runs natively in Rust.
+struct DumpVault;
+
+impl TypedGenServer for DumpVault {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+/// `dreamvm top --dump` reads a summary snapshot written by a running VM: the
+/// tier bounds the process rows, yet the header still counts every process,
+/// the native process, and the reductions the schedulers ran.
+#[test]
+fn dreamvm_top_dump_reads_a_live_summary_snapshot() {
+    let tmp = support::tempdir("stage5-top-live-dump");
+    let snapshot = tmp.join("live.dump.cbor");
+    let probe_erl = tmp.join("top_dump_probe.erl");
+    fs::write(
+        &probe_erl,
+        format!(
+            r#"-module(top_dump_probe).
+-export([snapshot/1]).
+
+snapshot(Vault) ->
+    Vault ! poke,
+    receive after 50 -> ok end,
+    Pids = [spawn(fun() -> receive stop -> ok end end) || _ <- lists:seq(1, 80)],
+    Written = dreamvm:snapshot(#{{tier => summary, path => <<"{}">>}}),
+    [Pid ! stop || Pid <- Pids],
+    Written.
+"#,
+            snapshot.display()
+        ),
+    )
+    .unwrap();
+    compile_erl_to_ebin(&probe_erl, &tmp);
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(fs::read(tmp.join("top_dump_probe.beam")).unwrap()),
+    )
+    .expect("VM boots");
+    let node = vm.node();
+    let vault = node
+        .spawn_service_once_blocking(DumpVault)
+        .expect("native service spawns");
+    let written: Atom = node
+        .eval_blocking(
+            "top_dump_probe",
+            "snapshot",
+            &[vault.pid()],
+            Duration::from_secs(10),
+        )
+        .expect("dreamvm:snapshot/1");
+    assert_eq!(written, atom("ok"));
+    assert!(vault.exit("shutdown"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+
+    let top = |extra: &[&str]| -> Value {
+        let mut cmd = Command::new(support::dream_bin());
+        cmd.args(["top", "--json", "--limit", "500"])
+            .args(extra)
+            .arg("--dump")
+            .arg(&snapshot);
+        let out = output_bounded(&mut cmd, Duration::from_secs(15));
+        assert!(
+            out.status.success(),
+            "dreamvm top --dump failed:\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid dump top JSON")
+    };
+    let all = top(&[]);
+    let rows = all["processes"].as_array().unwrap().len() as u64;
+    let total = all["total_processes"].as_u64().unwrap();
+    assert!(
+        total > 80 && rows < total,
+        "summary rows {rows} must be bounded below the {total} live processes"
+    );
+    assert_eq!(all["native_processes"], 1);
+    assert!(all["total_reductions"].as_u64().unwrap() > 0, "{all}");
+
+    let native = top(&["--native"]);
+    let native_rows = native["processes"].as_array().unwrap();
+    assert_eq!(native_rows.len(), 1, "{native}");
+    assert_eq!(native_rows[0]["is_native"], true);
 }

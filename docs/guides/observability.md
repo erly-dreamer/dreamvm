@@ -182,6 +182,11 @@ Capture a live unified CBOR snapshot without stopping the node using
 ok = dreamvm:snapshot(#{path => <<"live.dump.cbor">>, tier => summary}).
 ```
 
+A `summary` snapshot keeps at most 64 process rows, taking native Rust
+processes first. It still records the live process count and each
+scheduler's reductions, so `dreamvm top --dump live.dump.cbor` reports the
+whole VM.
+
 DREAM also writes a diagnostic crashdump on an uncaught panic or on `SIGUSR1`:
 
 ```console

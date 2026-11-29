@@ -220,7 +220,7 @@ fn render_human_table(report: &TopReport) -> String {
         report.total_processes,
         report.native_processes,
         report.run_queue,
-        report.memory_label(),
+        report.total_reductions,
     );
     let _ = writeln!(
         out,
@@ -291,12 +291,6 @@ fn render_human_table(report: &TopReport) -> String {
         }
     }
     out
-}
-
-impl TopReport {
-    fn memory_label(&self) -> u64 {
-        self.total_reductions
-    }
 }
 
 fn truncate(s: &str, max: usize) -> &str {
@@ -676,28 +670,25 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         )
     })?;
 
+    // `native_actors` lists every native process even when a snapshot tier
+    // bounds `processes`, so the native totals come from it.
     let mut native_by_pid = std::collections::HashMap::new();
     for na in &dump.native_actors {
         native_by_pid.insert(na.pid.as_str(), na);
     }
+    let total_rust_bytes: u64 = dump.native_actors.iter().map(|n| n.rust_heap_bytes).sum();
 
     let mut rows: Vec<TopProcess> = Vec::with_capacity(dump.processes.len());
-    let mut total_native_processes: u64 = 0;
     let mut total_vm_bytes: u64 = 0;
-    let mut total_rust_bytes: u64 = 0;
 
     for p in &dump.processes {
         let na = native_by_pid.get(p.pid.as_str()).copied();
         let is_native = na.is_some();
-        if is_native {
-            total_native_processes += 1;
-        }
         let vm_b = na
             .map(|n| n.vm_heap_bytes)
             .unwrap_or_else(|| p.stack_heap_words.unwrap_or(0).saturating_mul(8));
         let rust_b = na.map_or(0, |n| n.rust_heap_bytes);
         total_vm_bytes = total_vm_bytes.saturating_add(vm_b);
-        total_rust_bytes = total_rust_bytes.saturating_add(rust_b);
 
         if args.native && !is_native {
             continue;
@@ -743,26 +734,23 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         .map(|s| TopScheduler {
             id: u64::from(s.id),
             run_queue_len: s.run_queue_len.unwrap_or(0),
-            reductions: 0,
-            turns: 0,
+            reductions: s.reductions.unwrap_or(0),
+            turns: s.turns.unwrap_or(0),
         })
         .collect();
     let run_queue: u64 = schedulers.iter().map(|s| s.run_queue_len).sum();
-    let total_reductions: u64 = dump
-        .processes
-        .iter()
-        .map(|p| p.reductions.unwrap_or(0))
-        .sum();
-    let code_bytes: u64 = dump
-        .modules
-        .iter()
-        .map(|m| {
-            m.current_size_bytes
-                .unwrap_or(0)
-                .saturating_add(m.old_size_bytes.unwrap_or(0))
-        })
-        .sum();
+    let total_reductions: u64 = schedulers.iter().map(|s| s.reductions).sum();
     let mem_stats = dump.memory.as_ref();
+    let code_bytes = mem_stats.and_then(|m| m.code).unwrap_or_else(|| {
+        dump.modules
+            .iter()
+            .map(|m| {
+                m.current_size_bytes
+                    .unwrap_or(0)
+                    .saturating_add(m.old_size_bytes.unwrap_or(0))
+            })
+            .sum()
+    });
     let processes_bytes = mem_stats
         .and_then(|m| m.processes)
         .unwrap_or(total_vm_bytes);
@@ -774,14 +762,14 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
 
     Ok(TopReport {
         source: format!("dump:{}", path.display()),
-        total_processes: dump.processes.len() as u64,
-        native_processes: total_native_processes,
+        total_processes: dump.process_count.unwrap_or(dump.processes.len() as u64),
+        native_processes: dump.native_actors.len() as u64,
         total_reductions,
         run_queue,
         memory: TopMemory {
             processes_bytes,
             native_rust_bytes: total_rust_bytes,
-            code_bytes: mem_stats.and_then(|m| m.code).unwrap_or(code_bytes),
+            code_bytes,
             total_vm_bytes: total_all,
             origin_alloc_stripes: Vec::new(),
         },

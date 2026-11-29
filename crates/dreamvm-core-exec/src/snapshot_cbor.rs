@@ -140,13 +140,19 @@ pub fn capture_live_crashdump(
                 id: (idx + 1) as u32,
                 current_process: None,
                 run_queue_len: Some(shard.stats.run_queue_length()),
+                reductions: Some(shard.stats.reductions()),
+                turns: Some(shard.stats.turns()),
             });
         }
     }
 
-    // Processes + Wait Profiles + Memory sum.
-    let all_pids = dir.all_live_pids();
+    // Processes + Wait Profiles + Memory sum. A capped capture takes native
+    // processes first, so their `native_actors` entries keep a process row.
+    let natives = dir.native_processes();
+    let mut all_pids = dir.all_live_pids();
+    all_pids.sort_by_key(|pid| !natives.iter().any(|np| np.pid == *pid));
     let total_live = all_pids.len();
+    dump.process_count = Some(total_live as u64);
     let proc_cap = match opts.tier {
         SnapshotTier::Summary => opts.max_procs.min(64),
         SnapshotTier::Section | SnapshotTier::Full => opts.max_procs,
@@ -161,10 +167,7 @@ pub fn capture_live_crashdump(
             let heap_words = slot
                 .total_heap_words
                 .load(std::sync::atomic::Ordering::Acquire);
-            let rust_bytes = slot.native_rust_heap_bytes() as u64;
-            total_proc_bytes = total_proc_bytes
-                .saturating_add(heap_words.saturating_mul(8))
-                .saturating_add(rust_bytes);
+            total_proc_bytes = total_proc_bytes.saturating_add(heap_words.saturating_mul(8));
 
             if idx >= proc_cap {
                 continue;
@@ -230,7 +233,7 @@ pub fn capture_live_crashdump(
 
     // Native Rust actors.
     if wants("native_actors") {
-        for np in dir.native_processes() {
+        for np in natives {
             let pid_str = format_pid_for_dump(np.pid);
             let type_name = np
                 .type_name

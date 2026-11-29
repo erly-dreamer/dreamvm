@@ -1737,6 +1737,8 @@ impl VmIsolate {
                     id: u32::from(shard.sched_id) + 1,
                     current_process: None,
                     run_queue_len: Some(shard.run_queue.len() as u64),
+                    reductions: None,
+                    turns: None,
                 });
                 let mut active = shard.active_slot_indices.clone();
                 active.sort_unstable();

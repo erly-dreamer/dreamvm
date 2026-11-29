@@ -644,6 +644,8 @@ mod tests {
             id: 1,
             current_process: Some("<0.42.0>".to_string()),
             run_queue_len: Some(0),
+            reductions: Some(1_200),
+            turns: Some(7),
         }];
         dump.processes = vec![
             ProcessInfo {
