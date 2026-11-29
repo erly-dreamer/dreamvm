@@ -171,7 +171,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_sim:reset_link/2` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm_sim:set_link_delay/3` | `experimental` | `dreamvm-core-exec` |
 
-## The Rust SDK surface: `dreamvm` (367 items, 15 modules)
+## The Rust SDK surface: `dreamvm` (369 items, 15 modules)
 
 `dreamvm` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
@@ -230,7 +230,7 @@ The named modules below remain the complete facade.
 - `calls`
 - `mfa`
 
-### `dreamvm::grain` (tier `experimental`, 78 items)
+### `dreamvm::grain` (tier `experimental`, 80 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -252,6 +252,8 @@ The named modules below remain the complete facade.
 | `DedupEntry` | `dreamvm-host-runtime` |
 | `DueReminder` | `dreamvm-host-runtime` |
 | `DurabilityMode` | `dreamvm-host-runtime` |
+| `FaultAction` | `dreamvm-host-runtime` |
+| `FaultOp` | `dreamvm-host-runtime` |
 | `ForwarderReply` | `dreamvm-host-runtime` |
 | `ForwardingBuffer` | `dreamvm-host-runtime` |
 | `FsWalConfig` | `dreamvm-host-runtime` |
