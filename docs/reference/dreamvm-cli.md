@@ -653,7 +653,10 @@ $ dreamvm top --native --sort mailbox --json --dump erl_crash.dump.cbor
 ```
 
 `dreamvm top` renders scheduler run queues, combined VM and tracked native heap
-memory totals, and process rows sorted by `reductions`, `memory`, or `mailbox`.
+memory totals, and process rows sorted by `executing`, `memory`, or `mailbox`.
+The header's `reductions` total sums every scheduler. Per-process reductions
+are not sampled, so each row reports `executing_us`, the microseconds the
+process has spent executing on a scheduler, instead.
 Pass `--native` for native Rust processes only, `--grains` on a live local or
 `--node` VM for virtual-actor residency, forwarders, activations/passivations,
 snapshot/ETF restore counts, durable reminders, and fencing kills, `--node` for

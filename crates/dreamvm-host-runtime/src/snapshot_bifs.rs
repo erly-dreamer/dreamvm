@@ -579,7 +579,7 @@ fn impl_dreamvm_incident_info_1<'call>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopSort {
-    Reductions,
+    Executing,
     Memory,
     Mailbox,
 }
@@ -596,7 +596,7 @@ impl Default for TopOptions {
     fn default() -> Self {
         Self {
             limit: 25,
-            sort: TopSort::Reductions,
+            sort: TopSort::Executing,
             native_only: false,
             grains: false,
         }
@@ -637,7 +637,7 @@ fn parse_top_options(env: &mut CoreBifEnv<'_, '_, '_>, arg: RawWord) -> Result<T
                 _ => return Err(BifErr::BadArg),
             },
             "sort" => match env.atom_str(v).as_deref() {
-                Some("reductions") => opts.sort = TopSort::Reductions,
+                Some("executing") => opts.sort = TopSort::Executing,
                 Some("memory") => opts.sort = TopSort::Memory,
                 Some("mailbox") => opts.sort = TopSort::Mailbox,
                 _ => return Err(BifErr::BadArg),
@@ -714,7 +714,7 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
         pid_str: String,
         reg_name: Option<String>,
         status: &'static str,
-        reductions: u64,
+        executing_us: u64,
         vm_heap_bytes: u64,
         rust_heap_bytes: u64,
         memory_bytes: u64,
@@ -765,9 +765,9 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
                 .load(Ordering::Acquire)
                 .saturating_add(slot.pending_signal_len()),
         );
-        let wp = slot.wait_profile_snapshot(0);
-        // `executing_ns` approximates actor work when per-process reductions are not published.
-        let reductions = wp.executing_ns / 1_000;
+        // A process's reductions live on its scheduler; the published wait
+        // profile gives the time it has spent executing.
+        let executing_us = slot.wait_profile_snapshot(0).executing_ns / 1_000;
         let bits = slot.proc_flags_bits.load(Ordering::Acquire);
         let status = if (bits & dreamvm_core_actor::PROC_FLAG_SUSPENDED) != 0 {
             "suspended"
@@ -799,7 +799,7 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
             pid_str: format_pid_for_dump(pid),
             reg_name,
             status,
-            reductions,
+            executing_us,
             vm_heap_bytes,
             rust_heap_bytes,
             memory_bytes,
@@ -812,15 +812,15 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
     }
 
     rows.sort_by(|a, b| match opts.sort {
-        TopSort::Reductions => b
-            .reductions
-            .cmp(&a.reductions)
+        TopSort::Executing => b
+            .executing_us
+            .cmp(&a.executing_us)
             .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
             .then_with(|| a.pid.0.cmp(&b.pid.0)),
         TopSort::Memory => b
             .memory_bytes
             .cmp(&a.memory_bytes)
-            .then_with(|| b.reductions.cmp(&a.reductions))
+            .then_with(|| b.executing_us.cmp(&a.executing_us))
             .then_with(|| a.pid.0.cmp(&b.pid.0)),
         TopSort::Mailbox => b
             .mailbox_len
@@ -961,8 +961,8 @@ fn run_dreamvm_top<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, opts: TopOptions)
                 (env.intern_atom("registered_name")?, reg_w),
                 (env.intern_atom("status")?, env.intern_atom(row.status)?),
                 (
-                    env.intern_atom("reductions")?,
-                    env.alloc_i64(i64::try_from(row.reductions).unwrap_or(i64::MAX)),
+                    env.intern_atom("executing_us")?,
+                    env.alloc_i64(i64::try_from(row.executing_us).unwrap_or(i64::MAX)),
                 ),
                 (
                     env.intern_atom("memory_bytes")?,

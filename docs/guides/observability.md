@@ -163,6 +163,11 @@ from BEAM code or the command line:
 Top = dreamvm:top(#{sort => memory, limit => 25, native_only => false}).
 ```
 
+`sort` takes `executing` (the default), `memory`, or `mailbox`. Each process
+row reports `executing_us`, the microseconds it has spent executing on a
+scheduler; `total_reductions` and each scheduler's `reductions` count the
+reductions the schedulers ran.
+
 From the shell, query a live distributed node, inspect a local VM, or read an
 offline CBOR crashdump:
 

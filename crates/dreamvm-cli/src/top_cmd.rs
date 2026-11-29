@@ -22,9 +22,9 @@ use crate::{EXIT_EXCEPTION, EXIT_SUCCESS, EXIT_USAGE};
 /// Sort field for `dreamvm top`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum TopSortField {
-    /// Sort descending by process reductions.
+    /// Sort descending by time the process has spent executing.
     #[default]
-    Reductions,
+    Executing,
     /// Sort descending by combined VM + attributed Rust heap memory.
     Memory,
     /// Sort descending by unread mailbox queue length.
@@ -34,7 +34,7 @@ pub enum TopSortField {
 impl TopSortField {
     fn as_atom_str(self) -> &'static str {
         match self {
-            Self::Reductions => "reductions",
+            Self::Executing => "executing",
             Self::Memory => "memory",
             Self::Mailbox => "mailbox",
         }
@@ -50,8 +50,8 @@ pub struct TopArgs {
     /// Include live virtual-actor (`dreamvm_grain`) residency, forwarder, reminder, and hot-grain telemetry.
     #[arg(long = "grains")]
     pub grains: bool,
-    /// Sort rows descending by `reductions`, `memory`, or `mailbox`.
-    #[arg(long = "sort", value_enum, default_value_t = TopSortField::Reductions)]
+    /// Sort rows descending by `executing` time, `memory`, or `mailbox`.
+    #[arg(long = "sort", value_enum, default_value_t = TopSortField::Executing)]
     pub sort: TopSortField,
     /// Maximum number of process rows to display.
     #[arg(long = "limit", value_name = "N", default_value_t = 50)]
@@ -156,7 +156,7 @@ struct TopProcess {
     pid: String,
     registered_name: Option<String>,
     status: String,
-    reductions: u64,
+    executing_us: u64,
     memory_bytes: u64,
     vm_heap_bytes: u64,
     rust_heap_bytes: u64,
@@ -233,7 +233,7 @@ fn render_human_table(report: &TopReport) -> String {
     let _ = writeln!(
         out,
         "{:<14} {:<16} {:<8} {:<10} {:>10} {:>10} {:>10} {:>6} CURRENT",
-        "PID", "NAME", "STATUS", "HOME", "REDS", "VM_B", "RUST_B", "MBOX"
+        "PID", "NAME", "STATUS", "HOME", "EXEC_US", "VM_B", "RUST_B", "MBOX"
     );
     for p in &report.processes {
         let name = p.registered_name.as_deref().unwrap_or("-");
@@ -250,7 +250,7 @@ fn render_human_table(report: &TopReport) -> String {
             truncate(name, 16),
             truncate(&p.status, 8),
             truncate(home, 10),
-            p.reductions,
+            p.executing_us,
             p.vm_heap_bytes,
             p.rust_heap_bytes,
             p.mailbox_len,
@@ -490,7 +490,7 @@ fn decode_top_owned_term(source: &str, term: &OwnedTerm) -> Result<TopReport, St
                 pid,
                 registered_name: popt_atom("registered_name"),
                 status: patom("status").unwrap_or_else(|| "unknown".to_owned()),
-                reductions: pu("reductions").unwrap_or(0),
+                executing_us: pu("executing_us").unwrap_or(0),
                 memory_bytes: pu("memory_bytes").unwrap_or(0),
                 vm_heap_bytes: pu("vm_heap_bytes").unwrap_or(0),
                 rust_heap_bytes: pu("rust_heap_bytes").unwrap_or(0),
@@ -677,6 +677,11 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
         native_by_pid.insert(na.pid.as_str(), na);
     }
     let total_rust_bytes: u64 = dump.native_actors.iter().map(|n| n.rust_heap_bytes).sum();
+    let executing_ns_by_pid: std::collections::HashMap<&str, u64> = dump
+        .wait_profiles
+        .iter()
+        .map(|w| (w.pid.as_str(), w.executing_ns))
+        .collect();
 
     let mut rows: Vec<TopProcess> = Vec::with_capacity(dump.processes.len());
     let mut total_vm_bytes: u64 = 0;
@@ -697,7 +702,9 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
             pid: p.pid.clone(),
             registered_name: p.registered_name.clone(),
             status: p.state.clone(),
-            reductions: p.reductions.unwrap_or(0),
+            executing_us: executing_ns_by_pid
+                .get(p.pid.as_str())
+                .map_or(0, |ns| ns / 1_000),
             memory_bytes: vm_b.saturating_add(rust_b),
             vm_heap_bytes: vm_b,
             rust_heap_bytes: rust_b,
@@ -710,15 +717,15 @@ fn report_from_dump(path: &std::path::Path, args: &TopArgs) -> Result<TopReport,
     }
 
     rows.sort_by(|a, b| match args.sort {
-        TopSortField::Reductions => b
-            .reductions
-            .cmp(&a.reductions)
+        TopSortField::Executing => b
+            .executing_us
+            .cmp(&a.executing_us)
             .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
             .then_with(|| a.pid.cmp(&b.pid)),
         TopSortField::Memory => b
             .memory_bytes
             .cmp(&a.memory_bytes)
-            .then_with(|| b.reductions.cmp(&a.reductions))
+            .then_with(|| b.executing_us.cmp(&a.executing_us))
             .then_with(|| a.pid.cmp(&b.pid)),
         TopSortField::Mailbox => b
             .mailbox_len
@@ -914,7 +921,7 @@ fn decode_process(term: &Term) -> Option<TopProcess> {
         pid,
         registered_name,
         status,
-        reductions: map_get_u64(m, "reductions").unwrap_or(0),
+        executing_us: map_get_u64(m, "executing_us").unwrap_or(0),
         memory_bytes: map_get_u64(m, "memory_bytes").unwrap_or(0),
         vm_heap_bytes: map_get_u64(m, "vm_heap_bytes").unwrap_or(0),
         rust_heap_bytes: map_get_u64(m, "rust_heap_bytes").unwrap_or(0),

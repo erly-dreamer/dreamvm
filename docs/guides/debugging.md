@@ -145,7 +145,7 @@ $ dreamvm check --lint
 ```
 
 Use `dreamvm top` (or `dreamvm:top/0,1` inside the VM) to rank live processes
-by reductions, combined VM plus Rust heap bytes, or mailbox depth.
+by time spent executing, combined VM plus Rust heap bytes, or mailbox depth.
 
 ## Related guides
 

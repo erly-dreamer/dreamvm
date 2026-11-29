@@ -197,7 +197,7 @@ limit.
 
 For combined BEAM scheduler, process mailbox, and tracked native heap
 sampling without configuring trace sessions, run `dreamvm:top/0,1` inside
-the VM or `dreamvm top [--native] [--sort memory|reductions|mailbox]` from the
+the VM or `dreamvm top [--native] [--sort executing|memory|mailbox]` from the
 CLI.
 
 Bulk selectors configure processes and ports across all scheduler homes:

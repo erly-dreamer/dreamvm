@@ -14,7 +14,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_host_runtime::logging::crashdump::{
-    CrashDump, MemoryStats, NativeActorEntry, ProcessInfo, SchedulerInfo, write_crashdump,
+    CrashDump, MemoryStats, NativeActorEntry, ProcessInfo, SchedulerInfo, WaitProfileEntry,
+    write_crashdump,
 };
 use dreamvm_host_runtime::{NoMessage, ShutdownOutcome, TypedGenServer, Vm, VmConfig, atom};
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
@@ -91,6 +92,10 @@ run_all() ->
     true = length(maps:get(processes, TopLim)) =< 2,
     TopNat = dreamvm:top([{native_only, true}, {sort, mailbox}]),
     true = is_list(maps:get(processes, TopNat)),
+    %% Process rows rank by time spent executing; per-process reductions are not sampled.
+    [Busiest] = maps:get(processes, dreamvm:top(#{sort => executing, limit => 1})),
+    true = is_integer(maps:get(executing_us, Busiest)),
+    false = maps:is_key(reductions, Busiest),
     ok = dreamvm_grain:register_type(obs_sample_grain, #{durability => snapshot}),
     17 = dreamvm_grain:call({obs_sample_grain, <<"g1">>}, {add, 7}),
     TopGrains = dreamvm:top(#{grains => true, limit => 5}),
@@ -283,6 +288,13 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
         inspected_state: None,
         panic_backtrace: None,
     });
+    dump.wait_profiles.push(WaitProfileEntry {
+        pid: "<0.30.0>".to_owned(),
+        executing_ns: 7_000,
+        run_queue_wait_ns: 0,
+        receive_wait_ns: 0,
+        trap_offload_wait_ns: 0,
+    });
     let file = fs::File::create(&dump_path).unwrap();
     write_crashdump(&dump, file).expect("write crashdump");
 
@@ -308,6 +320,7 @@ fn dreamvm_top_cli_supports_local_vm_and_offline_dump_with_native_filter_and_sor
     assert_eq!(procs[0]["pid"], "<0.30.0>");
     assert_eq!(procs[0]["is_native"], true);
     assert_eq!(procs[0]["rust_heap_bytes"], 65_536);
+    assert_eq!(procs[0]["executing_us"], 7);
 }
 
 /// A process the VM runs natively in Rust.
