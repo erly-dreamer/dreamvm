@@ -18,6 +18,7 @@ use dreamvm_host_runtime::config::unified::{
     SubcommandKind, TreeShakeMode, UnifiedCliOverrides, UnifiedConfigError, UnifiedDreamToml,
     UnifiedEnvOverrides, UnifiedResolveInputs, resolve_unified,
 };
+use dreamvm_host_runtime::dev_reload::missing_rlib_crate_type;
 use sha2::{Digest, Sha256};
 
 use crate::{EXIT_SUCCESS, EXIT_USAGE};
@@ -726,6 +727,17 @@ pub(crate) fn discover_rust_crates(
         };
 
         if selected {
+            if let Some(line) = std::fs::read_to_string(pkg_toml)
+                .ok()
+                .and_then(|text| missing_rlib_crate_type(&text))
+            {
+                return Err(BuildError::BadEntry(format!(
+                    "{}:{line}: `{pkg_name}` builds no Rust library for DREAM to link into the \
+                     executable; add \"rlib\" to its [lib] crate-type, for example \
+                     `crate-type = [\"cdylib\", \"rlib\"]`",
+                    pkg_toml.display()
+                )));
+            }
             let rel_path = pkg_dir
                 .strip_prefix(manifest_dir)
                 .map(Path::to_path_buf)
@@ -5070,6 +5082,32 @@ mod tests {
         assert!(main.contains(
             "dreamvm_runner::NativeCrate { name: \"ported-nif-rustler\".to_string(), source: \"path:native/rustler\".to_string(), rustler_shim: true }"
         ));
+    }
+
+    #[test]
+    fn a_cdylib_only_crate_is_refused_with_the_crate_type_fix() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join("native/legacy/src")).unwrap();
+        std::fs::write(
+            root.join("native/legacy/Cargo.toml"),
+            "[workspace]\n[package]\nname = \"legacy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nrustler = \"=0.37.4\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("native/legacy/src/lib.rs"), "").unwrap();
+        let mut manifest = BuildManifest::parse(
+            "[project]\nruntime = \"elixir\"\n[rust]\nmanifest = \"native/legacy/Cargo.toml\"\n",
+        )
+        .unwrap();
+        let error = discover_rust_crates(&mut manifest, root)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("native/legacy/Cargo.toml:7:"), "{error}");
+        assert!(
+            error.contains("crate-type = [\"cdylib\", \"rlib\"]"),
+            "{error}"
+        );
     }
 
     #[test]

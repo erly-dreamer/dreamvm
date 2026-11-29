@@ -26,6 +26,33 @@ pub struct DiscoveredLeafCrate {
     pub uses_rustler: bool,
     /// Whether the crate depends on `dreamvm` or `dreamvm-liveview`.
     pub uses_dream_sdk: bool,
+    /// The 1-based `Cargo.toml` line of a `[lib] crate-type` that lists no
+    /// `rlib`; see [`missing_rlib_crate_type`].
+    pub crate_type_without_rlib: Option<usize>,
+}
+
+/// The 1-based line of a `[lib] crate-type` in `manifest_text` that lists no
+/// linkable Rust library (`rlib` or `lib`), such as Rustler's default
+/// `["cdylib"]`.
+///
+/// DREAM links a native crate into the VM as a Rust library, so such a crate
+/// needs `crate-type = ["cdylib", "rlib"]`; the `cdylib` keeps it loadable by
+/// stock Erlang/OTP.
+#[must_use]
+pub fn missing_rlib_crate_type(manifest_text: &str) -> Option<usize> {
+    let doc: toml::Table = toml::from_str(manifest_text).ok()?;
+    let types = doc.get("lib")?.get("crate-type")?.as_array()?;
+    if types
+        .iter()
+        .any(|kind| matches!(kind.as_str(), Some("rlib" | "lib")))
+    {
+        return None;
+    }
+    let line = manifest_text
+        .lines()
+        .position(|line| line.trim_start().starts_with("crate-type"))
+        .map_or(1, |index| index + 1);
+    Some(line)
 }
 
 /// Deduplicated compiler diagnostic extracted from `cargo --message-format=json`.
@@ -113,6 +140,7 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Option<DiscoveredLeafCrate> 
         crate_dir,
         uses_rustler,
         uses_dream_sdk,
+        crate_type_without_rlib: missing_rlib_crate_type(&raw),
     })
 }
 
@@ -327,6 +355,19 @@ pub fn build_dev_leaf_cdylib(
     work_dir: &Path,
     cargo_target_dir: &Path,
 ) -> Result<PathBuf, Vec<DevCompileDiagnostic>> {
+    if let Some(line) = leaf.crate_type_without_rlib {
+        return Err(vec![DevCompileDiagnostic {
+            file: leaf.manifest_path.display().to_string(),
+            line,
+            column: 1,
+            message: format!(
+                "`{}` builds no Rust library for DREAM to link into the VM; add \"rlib\" to its \
+                 [lib] crate-type, for example `crate-type = [\"cdylib\", \"rlib\"]`",
+                leaf.package_name
+            ),
+            rendered: String::new(),
+        }]);
+    }
     let wrapper_pkg = wrapper_package_name(leaf);
     let wrapper_ident = wrapper_pkg.replace('-', "_");
     let wrapper_dir = work_dir.join(&wrapper_pkg);
@@ -738,6 +779,7 @@ mod tests {
             crate_dir: PathBuf::from(dir),
             uses_rustler: false,
             uses_dream_sdk: true,
+            crate_type_without_rlib: None,
         };
         let first = wrapper_package_name(&leaf("/projects/a/native/native_math"));
         let second = wrapper_package_name(&leaf("/projects/b/native/native_math"));
@@ -749,6 +791,42 @@ mod tests {
         assert_eq!(
             first,
             wrapper_package_name(&leaf("/projects/a/native/native_math"))
+        );
+    }
+
+    #[test]
+    fn a_cdylib_only_leaf_reports_the_crate_type_fix_without_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n\n\
+             [dependencies]\nrustler = \"0.37\"\n",
+        )
+        .unwrap();
+        let leaf = parse_leaf_manifest(&manifest).expect("a library crate");
+        assert_eq!(leaf.crate_type_without_rlib, Some(6));
+        let diagnostics =
+            build_dev_leaf_cdylib(&leaf, dir.path(), dir.path(), dir.path()).unwrap_err();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].line, 6);
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("crate-type = [\"cdylib\", \"rlib\"]"),
+            "{}",
+            diagnostics[0].message
+        );
+
+        for linkable in ["[\"cdylib\", \"rlib\"]", "[\"lib\"]"] {
+            assert_eq!(
+                missing_rlib_crate_type(&format!("[lib]\ncrate-type = {linkable}\n")),
+                None
+            );
+        }
+        assert_eq!(
+            missing_rlib_crate_type("[package]\nname = \"plain\"\n"),
+            None
         );
     }
 
