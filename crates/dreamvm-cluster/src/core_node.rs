@@ -384,7 +384,10 @@ impl NodeQuicConfig {
     }
 }
 
-/// Errors returned when configuring, listening, connecting, or sending on a distributed node (`NamedVm`).
+/// An error from connecting this VM to other Erlang nodes over the network.
+///
+/// It is returned while setting up the node's name and listener, accepting or
+/// opening connections to other nodes, and sending messages to them.
 #[derive(Debug, thiserror::Error)]
 pub enum DistNodeError {
     /// Invalid node name or configuration parameter.
