@@ -601,7 +601,11 @@ fn run_core_node_inner(
     };
 
     let (init_flags, plain_args) = init_flag_groups(&boot_args);
+    let runs_elixir = init_flags.iter().any(|(flag, _)| flag == "elixir_root");
     vm.set_init_args(init_flags, plain_args);
+    if runs_elixir {
+        load_missing_elixir_support_modules(&mut vm, &code_path)?;
+    }
     if let Some(sel) = cached_boot {
         let raw_flags_etf = boot_cache::raw_flags_to_etf(&sel.parsed.raw_flags);
         let plain_bins_etf = boot_cache::plain_args_to_etf(&sel.parsed.plain_args);
@@ -798,6 +802,23 @@ fn kernel_tick_options(env_tuples: &[EnvTuple]) -> (Duration, u32) {
     let per = u64::from(intensity);
     let ticktime_ms = ticktime_ms.div_ceil(per).saturating_mul(per);
     (Duration::from_millis(ticktime_ms), intensity)
+}
+
+/// Load the public `DreamVM` Elixir modules into a VM that runs an Elixir whose
+/// libraries lack them: an on-disk Elixir root in a build without the embedded
+/// Elixir, which carries them. Erlang-only VMs never get them.
+fn load_missing_elixir_support_modules(
+    vm: &mut VmIsolate,
+    code_path: &CodePath,
+) -> Result<(), DaemonError> {
+    for &(module, bytes) in dreamvm_host_runtime::ELIXIR_SUPPORT_MODULES {
+        if !matches!(code_path.resolve_module_name_cow(module), Ok(Some(_))) {
+            vm.load_bytes(bytes, module).map_err(|e| {
+                DaemonError::load(format!("failed to load the {module} support module: {e}"))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn build_core_daemon_code_path(

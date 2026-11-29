@@ -209,3 +209,28 @@ fn dream_erl_reads_a_piped_term_like_otp() {
         "piped io:read/1 must match the pinned OTP runtime"
     );
 }
+
+#[test]
+fn an_on_disk_elixir_root_still_has_the_dreamvm_elixir_modules() {
+    let (Some(otp_root), Some(elixir_root)) = (otp_root(), elixir_root()) else {
+        return;
+    };
+    let mut dream = Command::new(support::dream_bin());
+    dream
+        .args(["elixir", "-e"])
+        .arg(
+            "IO.inspect(Enum.map([DreamVM, DreamVM.Native, DreamVM.Sim, DreamVM.Debug], \
+             &Code.ensure_loaded?/1))",
+        )
+        .env("DREAMVM_OTP_ROOT", &otp_root)
+        .env("DREAMVM_ELIXIR_ROOT", &elixir_root)
+        .env("RUST_LOG", "off")
+        .stdin(Stdio::null());
+    let out = support::output_bounded(&mut dream, Duration::from_secs(40));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[true, true, true, true]\n",
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

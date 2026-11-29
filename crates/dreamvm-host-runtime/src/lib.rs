@@ -200,10 +200,10 @@ pub use sdk::{
 pub use snapshot::{
     PrevalidatedBootImage, SNAPSHOT_FORMAT_VERSION, SnapshotCaptureError, SnapshotDecodeError,
 };
-#[cfg(feature = "beam-core")]
-pub use support_modules::RUNNER_SUPPORT_MODULES;
 #[cfg(feature = "runtime-base")]
 pub use support_modules::{
     DREAMVM_DEBUG_MODULE_BEAM, DREAMVM_GRAIN_MODULE_BEAM, DREAMVM_MODULE_BEAM,
     DREAMVM_NATIVE_MODULE_BEAM, DREAMVM_SIM_MODULE_BEAM, ELIXIR_DREAMVM_GRAIN_BEAM,
 };
+#[cfg(feature = "beam-core")]
+pub use support_modules::{ELIXIR_SUPPORT_MODULES, RUNNER_SUPPORT_MODULES};
