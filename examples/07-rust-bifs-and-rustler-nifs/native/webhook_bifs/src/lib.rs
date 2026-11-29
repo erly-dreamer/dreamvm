@@ -82,3 +82,34 @@ fn parse_header(header: &str) -> Option<(&str, i64, &str)> {
     let digest = digest.strip_prefix("v1=").filter(|hex| hex.len() == 64)?;
     Some((signed_timestamp, value, digest))
 }
+
+// A `#[bif]` function is still an ordinary Rust function, so plain unit tests
+// call it directly without starting a VM.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_for(secret: &[u8], timestamp: &str, payload: &[u8]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        mac.update(format!("{timestamp}.").as_bytes());
+        mac.update(payload);
+        format!("t={timestamp},v1={}", hex::encode(mac.finalize().into_bytes()))
+    }
+
+    #[test]
+    fn verify_signature_accepts_the_signed_payload_only() {
+        let header = header_for(b"secret", "1700000000", b"{\"id\":1}");
+        assert_eq!(
+            verify_signature(b"secret", &header, b"{\"id\":1}"),
+            Ok(1_700_000_000)
+        );
+        assert_eq!(
+            verify_signature(b"secret", &header, b"{\"id\":2}"),
+            Err(SignatureError::BadSignature)
+        );
+        assert_eq!(
+            verify_signature(b"secret", "t=1,v1=00", b""),
+            Err(SignatureError::MalformedHeader)
+        );
+    }
+}

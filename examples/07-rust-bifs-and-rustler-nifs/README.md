@@ -78,7 +78,7 @@ Read the files in this order:
 
 | File | Role | What It Does |
 | :--- | :--- | :--- |
-| `native/webhook_bifs/src/lib.rs` | **DREAM (Rust)** | `verify_signature` (normal scheduler) and `digest_batch` (`schedule = "dirty_cpu"`) |
+| `native/webhook_bifs/src/lib.rs` | **DREAM (Rust)** | `verify_signature` (normal scheduler), `digest_batch` (`schedule = "dirty_cpu"`), and a plain Rust unit test that calls `verify_signature` directly |
 | `native/legacy_rustler/src/lib.rs` | **DREAM (Rustler)** | An unchanged Rustler crate: `normalize_headers` and the `ResourceArc<RollingWindow>` functions |
 | `lib/webhook_hmac/legacy_nif.ex` | **DREAM (Elixir)** | The standard `@on_load` wrapper for the Rustler crate |
 | `lib/webhook_hmac/verifier.ex` | **DREAM (Elixir)** | Combines `:webhook_fast_bif` and `WebhookHmac.LegacyNif` to accept webhook batches |
@@ -102,7 +102,7 @@ dreamvm test
 ```
 
 `dreamvm test` runs the ExUnit suite with both crates loaded, then `cargo test`
-on the Rust workspace. The deliberate panic in Step 3 and in the tests also
+on the Rust workspace, where a `#[bif]` function is an ordinary Rust function. The deliberate panic in Step 3 and in the tests also
 prints Rust's usual `panicked at ...` message on stderr.
 
 Expected output from `dreamvm run`:

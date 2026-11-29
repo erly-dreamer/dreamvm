@@ -433,6 +433,17 @@ fn compile_erl(otp: &dreamvm_test::toolchain::OtpInstallation, name: &str, src: 
     std::fs::read(tmp.path().join(format!("{name}.beam"))).expect("read .beam")
 }
 
+#[test]
+fn typed_bif_functions_stay_callable_by_their_own_names() {
+    assert_eq!(service_fee(200, FeeTier::Gold), Ok(10));
+    assert_eq!(
+        service_fee(200, FeeTier::Bronze),
+        Err(RuleError::UnsupportedTier)
+    );
+    assert_eq!(slice_prefix_len("abc"), 3);
+    assert_eq!(const_answer(), 42);
+}
+
 #[tokio::test]
 async fn cohort_encode_decode_failure_and_caller_honest_imports_work() {
     let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");

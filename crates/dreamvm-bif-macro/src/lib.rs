@@ -632,19 +632,19 @@ fn expand_bif(
         .name
         .clone()
         .unwrap_or_else(|| user_fn.sig.ident.to_string());
+    // The authored function keeps its name and signature, so Rust code and
+    // unit tests call it directly; the shim beside it adapts BEAM calls.
     let orig_name = &user_fn.sig.ident;
-    let inner_name = format_ident!("{}_inner", orig_name);
     let shim_name = format_ident!("{}_shim", orig_name);
-    let inner_fn = build_inner_fn(&user_fn, &inner_name);
     let shim_fn = match shape {
         CallbackShape::V2Stateless => {
-            build_v2_stateless_shim_fn(&shim_name, &inner_name, arity, paths)
+            build_v2_stateless_shim_fn(&shim_name, orig_name, arity, paths)
         }
-        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, &inner_name, arity, paths),
+        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, orig_name, arity, paths),
         CallbackShape::Typed { leading_ctx, .. } => build_typed_shim_fn(
             &user_fn,
             &shim_name,
-            &inner_name,
+            orig_name,
             arity,
             leading_ctx,
             args.schedule,
@@ -727,7 +727,7 @@ fn expand_bif(
     };
 
     Ok(quote! {
-        #inner_fn
+        #user_fn
         #shim_fn
         #metadata
         #declaration_submit
@@ -736,26 +736,9 @@ fn expand_bif(
     })
 }
 
-fn build_inner_fn(user_fn: &ItemFn, inner_name: &Ident) -> TokenStream2 {
-    let mut sig = user_fn.sig.clone();
-    sig.ident = inner_name.clone();
-    let vis = &user_fn.vis;
-    let attrs = &user_fn.attrs;
-    let block = &user_fn.block;
-
-    // Printing the whole `syn::Signature` keeps every authored qualifier
-    // (constness, ABI, asyncness, where clause) intact across the rename.
-    quote! {
-        #(#attrs)*
-        #[doc(hidden)]
-        #vis #sig
-        #block
-    }
-}
-
 fn build_v2_stateless_shim_fn(
     shim_name: &Ident,
-    inner_name: &Ident,
+    user_fn_name: &Ident,
     arity: u32,
     paths: &RuntimePaths,
 ) -> TokenStream2 {
@@ -773,14 +756,14 @@ fn build_v2_stateless_shim_fn(
                 "v2 BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
-            #inner_name(env.ctx, args)
+            #user_fn_name(env.ctx, args)
         }
     }
 }
 
 fn build_v2_env_shim_fn(
     shim_name: &Ident,
-    inner_name: &Ident,
+    user_fn_name: &Ident,
     arity: u32,
     paths: &RuntimePaths,
 ) -> TokenStream2 {
@@ -798,7 +781,7 @@ fn build_v2_env_shim_fn(
                 "v2 env BIF {} called with wrong argument count",
                 stringify!(#shim_name),
             );
-            #inner_name(env, args)
+            #user_fn_name(env, args)
         }
     }
 }
@@ -908,7 +891,7 @@ fn is_str_or_u8_slice(ty: &Type) -> bool {
 fn build_typed_shim_fn(
     user_fn: &ItemFn,
     shim_name: &Ident,
-    inner_name: &Ident,
+    user_fn_name: &Ident,
     arity: u32,
     leading_ctx: Option<TypedLeadingCtx>,
     schedule: TypedSchedule,
@@ -971,7 +954,7 @@ fn build_typed_shim_fn(
                                 TypedDirtyEncodeReturn as _, TypedDirtySpecialReturn as _,
                             };
                             #(#decodes)*
-                            let __out = #inner_name(#(#call_args),*);
+                            let __out = #user_fn_name(#(#call_args),*);
                             let __wrap = #nif :: typed_bif::TypedBifOut::new(__out);
                             (&__wrap).lower_dirty_outcome(__atoms, __resources)
                         },
@@ -1003,7 +986,7 @@ fn build_typed_shim_fn(
         None => {
             if beam_params.is_empty() {
                 quote! {
-                    let __out = #inner_name();
+                    let __out = #user_fn_name();
                 }
             } else {
                 quote! {
@@ -1019,7 +1002,7 @@ fn build_typed_shim_fn(
                             &__node_ctx,
                         );
                         #(#decodes)*
-                        #inner_name(#(#call_args),*)
+                        #user_fn_name(#(#call_args),*)
                     };
                 }
             }
@@ -1031,7 +1014,7 @@ fn build_typed_shim_fn(
             };
             if beam_params.is_empty() {
                 quote! {
-                    let __out = #inner_name(#ctx_arg);
+                    let __out = #user_fn_name(#ctx_arg);
                 }
             } else {
                 quote! {
@@ -1049,7 +1032,7 @@ fn build_typed_shim_fn(
                         #(#decodes)*
                         (#(#call_args,)*)
                     };
-                    let __out = #inner_name(#ctx_arg, #(#call_args),*);
+                    let __out = #user_fn_name(#ctx_arg, #(#call_args),*);
                 }
             }
         }
@@ -1271,7 +1254,7 @@ mod tests {
         );
         assert!(!output.contains("__private"), "got: {output}");
         assert!(
-            output.contains("probe_inner (env . ctx , args)"),
+            output.contains("probe (env . ctx , args)"),
             "the shim still calls the authored inner fn: {output}"
         );
     }
@@ -1307,7 +1290,7 @@ mod tests {
             },
         );
         assert!(
-            expanded.contains("const extern \"C\" fn probe_inner"),
+            expanded.contains("const extern \"C\" fn probe <"),
             "got: {expanded}"
         );
         assert!(expanded.contains("where"), "got: {expanded}");
@@ -1424,7 +1407,7 @@ mod tests {
             },
         );
         assert!(stateless.contains(":: r#type :: CoreBifRegistration"));
-        assert!(stateless.contains("v2_hd_inner (env . ctx , args)"));
+        assert!(stateless.contains("v2_hd (env . ctx , args)"));
 
         let env_aware = expand(
             quote! { module = "erlang", name = "self", arity = 0, wants_process = true },
@@ -1439,7 +1422,7 @@ mod tests {
         );
         assert!(env_aware.contains(":: r#type :: CoreBifRegistration"));
         assert!(env_aware.contains("wants_process : true"));
-        assert!(env_aware.contains("v2_self_inner (env , args)"));
+        assert!(env_aware.contains("v2_self (env , args)"));
     }
 
     #[test]
@@ -1571,7 +1554,7 @@ mod tests {
             },
         );
         assert!(ctx_typed.contains("MAKE_ADDER_ARITY : u32 = 1u32"));
-        assert!(ctx_typed.contains("make_adder_inner (& mut * __env . ctx , __arg_0)"));
+        assert!(ctx_typed.contains("make_adder (& mut * __env . ctx , __arg_0)"));
 
         let dirty_typed = expand(
             quote! { module = "order_rules", typed, schedule = "dirty_cpu" },

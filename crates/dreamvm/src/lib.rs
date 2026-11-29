@@ -383,6 +383,9 @@ pub mod bif {
     //! }
     //! ```
     //!
+    //! The function keeps its name and signature, so Rust code and plain unit
+    //! tests call `apply_discount(1000, 10)` directly, without a VM.
+    //!
     //! For low-level term inspection or custom arity dispatch, omit `typed` and
     //! declare `arity` explicitly: the callback takes a [`BifCtx`] (stateless)
     //! or [`BifEnv`] (when accessing VM tables such as atoms, ETS, or
