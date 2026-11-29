@@ -1913,20 +1913,20 @@ impl CoreBifRegistry {
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
         clear_bif_call_meta();
-        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
-            if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
-                let entry_opt = {
-                    let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
-                    table
-                        .dynamic_entries
-                        .get(slot - DEV_DYNAMIC_BIF_BASE)
-                        .copied()
-                };
-                let Some(dev_entry) = entry_opt else {
-                    return BifRet::err(BifErr::BadArg);
-                };
-                return call_isolated(env, |env| (dev_entry.func)(env, args));
-            }
+        if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
+            && (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot)
+        {
+            let entry_opt = {
+                let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                table
+                    .dynamic_entries
+                    .get(slot - DEV_DYNAMIC_BIF_BASE)
+                    .copied()
+            };
+            let Some(dev_entry) = entry_opt else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            return call_isolated(env, |env| (dev_entry.func)(env, args));
         }
         if slot >= EXT_PROVIDER_BASE {
             let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
