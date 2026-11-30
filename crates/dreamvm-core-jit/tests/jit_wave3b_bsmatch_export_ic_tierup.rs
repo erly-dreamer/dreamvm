@@ -788,7 +788,7 @@ hot_loop(N, Acc) ->
 #[test]
 fn cranelift_jit_fused_bsmatch_ipv4_unaligned_and_rollback_otp29_parity() {
     let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor() + dreamvm_ets::core_bif_link_anchor();
     let scratch = std::env::temp_dir().join(format!("dreamvm_n4_fused_bs_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
 

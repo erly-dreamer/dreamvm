@@ -32,6 +32,7 @@ use dreamvm_core_word::{ATOM_TRUE, AtomTable, RawWord};
 fn retain_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor()
+        + dreamvm_ets::core_bif_link_anchor()
 }
 
 struct ScratchDir {

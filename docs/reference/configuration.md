@@ -370,7 +370,7 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
 | --- | --- | --- |
 | `actors` | Pure-Rust local supervised actors, typed mailboxes, links, monitors, timers, and Tokio/thread homes. | Not linked |
 | `actors` + `cluster` | Pure-Rust actors plus multi-node Erlang distribution over TCP (add `tls` or `quic` for encrypted transport). | Not linked |
-| `beam-core` | Synchronous `.beam` loader, bytecode interpreter, `ScriptSandbox`, and core `erlang`/`lists`/`maps` BIFs in safe Rust. | Not linked |
+| `beam-core` | Synchronous `.beam` loader, bytecode interpreter, `ScriptSandbox`, and core `erlang`/`lists`/`maps` BIFs in safe Rust. ETS needs the `ets` feature; without it, `ets:*` calls raise `undef`. | Not linked |
 | `aot` | `beam-core` plus build-time static `.text` AOT object binding. | Not linked (`cranelift-*` and `memmap2` omitted) |
 | `jit` | `aot` plus dynamic Cranelift runtime compilation. | Links Cranelift and `memmap2` |
 | `beam-std` | `beam-core` + `ets` + `fs` + `net` + `crypto` + `asn1` + `json` + `logging`. | Not linked |

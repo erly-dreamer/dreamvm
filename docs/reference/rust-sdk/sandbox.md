@@ -116,8 +116,8 @@ process the script spawned, makes a call that ends in `system_limit` or
    process dictionary, timers, introspection, and all host I/O.
 2. `SupervisedActors`: adds isolate-local processes, links, monitors, timers,
    mailboxes, and process dictionaries.
-3. `StatefulIsolate`: adds isolate-private ETS tables, `persistent_term`,
-   `counters`, and `atomics`.
+3. `StatefulIsolate`: adds isolate-private ETS tables (with the `ets` Cargo
+   feature), `persistent_term`, `counters`, and `atomics`.
 4. `VirtualNode`: adds virtualized filesystem (`VfsProvider`), socket
    (`SocketProvider`), port (`PortCapability`), and logging realms.
 5. `TrustedNode`: unrestricted OTP node surface.

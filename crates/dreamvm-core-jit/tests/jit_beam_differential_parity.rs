@@ -409,7 +409,9 @@ cross_loop(K, Seed, Acc) ->
     assert_eq!(oracle.len(), 4);
 
     {
-        let _ = std::hint::black_box(dreamvm_bif_stdlib::core_bif_link_anchor());
+        let _ = std::hint::black_box(
+            dreamvm_bif_stdlib::core_bif_link_anchor() + dreamvm_ets::core_bif_link_anchor(),
+        );
         let atoms = AtomTable::with_bootstrap();
         let mut server = CodeServer::new();
         for beam_name in ["c10_worker.beam", "c10_jit_suite.beam"] {

@@ -135,7 +135,8 @@ fn sandbox_surface_enforces_all_5_seams_and_monotonic_rings_on_real_beam() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _ = dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
-        + dreamvm_bif_stdlib::core_bif_link_anchor();
+        + dreamvm_bif_stdlib::core_bif_link_anchor()
+        + dreamvm_ets::core_bif_link_anchor();
     let scratch = std::env::temp_dir().join(format!("dreamvm_s4a_5seams_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
 

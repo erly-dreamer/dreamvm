@@ -42,8 +42,8 @@ fn scratch() -> &'static Path {
 
 /// Runs `MODULE:check()` on DREAM and returns what it returned.
 fn run_on_dream(check: &str) -> (SimCluster, Option<DetachedTerm>) {
-    // Links the standard BIFs (`integer_to_list/1`, `list_to_atom/1`, ...).
-    let _ = dreamvm_bif_stdlib::core_bif_link_anchor();
+    // Links the standard BIFs (`integer_to_list/1`, `list_to_atom/1`, ...) and `ets:*`.
+    let _ = dreamvm_bif_stdlib::core_bif_link_anchor() + dreamvm_ets::core_bif_link_anchor();
     let bytes = std::fs::read(scratch().join(format!("{MODULE}.beam"))).unwrap();
     let mut sim = SimCluster::new(2, 42);
     let module = load_beam_module(&bytes, &sim.atoms).unwrap();

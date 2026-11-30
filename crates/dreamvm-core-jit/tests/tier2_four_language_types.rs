@@ -36,6 +36,7 @@ fn retain_core_bifs() -> usize {
         + dreamvm_bif_io::core_bif_link_anchor()
         + dreamvm_bif_crypto::core_bif_link_anchor()
         + dreamvm_bif_stdlib::core_bif_link_anchor()
+        + dreamvm_ets::core_bif_link_anchor()
 }
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());

@@ -56,6 +56,7 @@ fn compile_erl_to_bytes(scratch_dir: &std::path::Path, subdir_tag: &str, src: &s
 
 #[test]
 fn two_generation_code_server_on_load_isolation_check_process_code_and_purge_match_otp29() {
+    let _ = dreamvm_ets::core_bif_link_anchor();
     let _guard = SERIAL_CODE_TEST.lock().unwrap();
     let scratch_dir =
         std::env::temp_dir().join(format!("dreamvm_micro_core_c13_{}", std::process::id()));

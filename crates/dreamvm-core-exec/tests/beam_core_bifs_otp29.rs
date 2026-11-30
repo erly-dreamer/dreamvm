@@ -18,6 +18,7 @@ fn unwrap_ok(res: Option<BeamExecResult>) -> (dreamvm_core_actor::Actor, RawWord
 
 #[test]
 fn core_bif_registry_all_modules_and_ets_match_otp29() {
+    let _ = dreamvm_ets::core_bif_link_anchor();
     let baseline_ets_bytes = Ets::live_bytes();
 
     let scratch_dir =

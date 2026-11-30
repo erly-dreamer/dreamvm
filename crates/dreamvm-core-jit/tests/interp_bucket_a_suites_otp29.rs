@@ -1671,6 +1671,7 @@ fn suite_11_bs_match_fail_restore_and_suite_12_bs_u64_fastpath() {
 
 #[test]
 fn suite_13_to_19_closures_cover_and_ets_foldl() {
+    let _ = dreamvm_ets::core_bif_link_anchor();
     let mut h = MicroCoreHarness::new();
     h.load_shared_fixture("foldl_closure_env_test");
     h.load_local_fixture("call_fun_last_stacktrace");

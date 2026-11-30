@@ -856,11 +856,11 @@ mod tests {
             );
         }
 
-        // `ets:new/2` excluded in PureScript/SupervisedActors, enabled in StatefulIsolate.
-        let ets_slot = CoreBifRegistry::resolve_by_names("ets", "new", 2).expect("ets:new/2");
-        assert!(!m0.is_slot_allowed(ets_slot));
-        assert!(!m1.is_slot_allowed(ets_slot));
-        assert!(m2.is_slot_allowed(ets_slot));
+        // `ets:*` (registered by `dreamvm-ets`, not linked here) needs StatefulIsolate.
+        assert_eq!(
+            required_surface_for_mfa("ets", "new", 2),
+            SandboxSurface::StatefulIsolate
+        );
         // Scope: this assertion covers only the static slots this crate
         // links, and none of them classify in the VirtualNode band, so the
         // StatefulIsolate and VirtualNode masks are identical here. The
