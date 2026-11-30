@@ -83,6 +83,11 @@ impl From<LogEvent> for LogEntry {
 /// mandatory `=memory` / `=loaded_modules` / `=atoms` frames, and the `=end`
 /// terminator.
 ///
+/// Values the model does not know are omitted rather than written as zero.
+/// A process's `Spawned as:` or `Current call:` line is also omitted when its
+/// module or function name contains `:`, because the captured
+/// `module:function/arity` text cannot then be split reliably.
+///
 /// # Errors
 ///
 /// Any I/O failure is returned as a `String`, keeping the fatal-fault path
@@ -150,12 +155,10 @@ fn render_otp_text(dump: &CrashDump) -> String {
         slogan: dump.slogan.clone(),
         system_version: dump.system_version.clone(),
         // The header carries a u32 count; DREAM's optional u64 saturates.
-        // Without a captured count, the emitted atom rows are the best
-        // known count; with neither, the `Atoms:` line is omitted, which
-        // `crashdump_viewer` reads as an unknown count.
+        // An unknown count omits the `Atoms:` line, which `crashdump_viewer`
+        // reads as unknown; captured atom rows are written either way.
         atom_count: dump
             .atom_count
-            .or_else(|| (!dump.atoms.is_empty()).then_some(dump.atoms.len() as u64))
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         // OTP writes the scheduler number when capture begins on a scheduler
         // and the host thread name otherwise. Preserve the observed value;
@@ -558,31 +561,92 @@ pub fn query_crashdump_value(
         });
     }
 
-    let serde_json::Value::Object(mut full) =
-        serde_json::to_value(dump).unwrap_or(serde_json::Value::Null)
-    else {
-        return serde_json::Value::Null;
-    };
     let mut truncations: Vec<TruncationMarker> = dump.truncations.clone();
-    let mut bound = |map: &mut serde_json::Map<String, serde_json::Value>, key: &str| {
-        if let Some(serde_json::Value::Array(items)) = map.get_mut(key)
-            && items.len() > limit
-        {
+    let mut map = serde_json::Map::new();
+    let mut bounded = |map: &mut serde_json::Map<String, serde_json::Value>,
+                       key: &str,
+                       items: serde_json::Value,
+                       total: usize| {
+        if total > limit {
             truncations.push(TruncationMarker {
                 reason: format!("section_{key}_max_items"),
-                omitted_bytes: (items.len() - limit) as u64,
+                omitted_bytes: (total - limit) as u64,
             });
-            items.truncate(limit);
         }
+        map.insert(key.into(), items);
     };
+    // Each list is cut to `limit` before it is serialized.
+    macro_rules! bounded_list {
+        ($key:literal, $items:expr) => {
+            bounded(
+                &mut map,
+                $key,
+                serde_json::json!(&$items[..$items.len().min(limit)]),
+                $items.len(),
+            )
+        };
+    }
 
-    let mut map = if tier == SnapshotTier::Full && sections.is_empty() {
-        for key in BOUNDED_SECTIONS {
-            bound(&mut full, key);
+    if tier == SnapshotTier::Full && sections.is_empty() {
+        // Name every field so a new one cannot silently skip the bound.
+        let CrashDump {
+            magic,
+            version,
+            slogan,
+            created,
+            system_version,
+            triggering_thread,
+            atom_count,
+            atoms,
+            node,
+            schedulers,
+            process_count,
+            processes,
+            modules,
+            ets_tables,
+            ports,
+            memory,
+            recent_log,
+            build_info,
+            preface,
+            flight_ring,
+            wait_profiles,
+            incidents,
+            native_actors,
+            shadow_stacks,
+            truncations: _,
+            isolate_forensics,
+        } = dump;
+        for (key, value) in [
+            ("magic", serde_json::json!(magic)),
+            ("version", serde_json::json!(version)),
+            ("slogan", serde_json::json!(slogan)),
+            ("created", serde_json::json!(created)),
+            ("system_version", serde_json::json!(system_version)),
+            ("triggering_thread", serde_json::json!(triggering_thread)),
+            ("atom_count", serde_json::json!(atom_count)),
+            ("node", serde_json::json!(node)),
+            ("process_count", serde_json::json!(process_count)),
+            ("memory", serde_json::json!(memory)),
+            ("build_info", serde_json::json!(build_info)),
+            ("preface", serde_json::json!(preface)),
+            ("isolate_forensics", serde_json::json!(isolate_forensics)),
+        ] {
+            map.insert(key.into(), value);
         }
-        full
+        bounded_list!("atoms", atoms);
+        bounded_list!("schedulers", schedulers);
+        bounded_list!("processes", processes);
+        bounded_list!("modules", modules);
+        bounded_list!("ets_tables", ets_tables);
+        bounded_list!("ports", ports);
+        bounded_list!("recent_log", recent_log);
+        bounded_list!("flight_ring", flight_ring);
+        bounded_list!("wait_profiles", wait_profiles);
+        bounded_list!("incidents", incidents);
+        bounded_list!("native_actors", native_actors);
+        bounded_list!("shadow_stacks", shadow_stacks);
     } else {
-        let mut map = serde_json::Map::new();
         map.insert("magic".into(), serde_json::json!(dump.magic));
         map.insert("version".into(), serde_json::json!(dump.version));
         map.insert("tier".into(), serde_json::json!(tier.as_str()));
@@ -595,14 +659,24 @@ pub fn query_crashdump_value(
             );
             map.insert("preface".into(), serde_json::json!(dump.preface));
         }
-        for key in BOUNDED_SECTIONS {
-            if wants(key) {
-                // Empty sections are skipped by serde; project them as `[]`.
-                let items = full.remove(key).unwrap_or_else(|| serde_json::json!([]));
-                map.insert(key.into(), items);
-                bound(&mut map, key);
-            }
+        macro_rules! wanted_list {
+            ($key:literal, $items:expr) => {
+                if wants($key) {
+                    bounded_list!($key, $items);
+                }
+            };
         }
+        wanted_list!("schedulers", dump.schedulers);
+        wanted_list!("processes", dump.processes);
+        wanted_list!("modules", dump.modules);
+        wanted_list!("ets_tables", dump.ets_tables);
+        wanted_list!("ports", dump.ports);
+        wanted_list!("recent_log", dump.recent_log);
+        wanted_list!("flight_ring", dump.flight_ring);
+        wanted_list!("wait_profiles", dump.wait_profiles);
+        wanted_list!("incidents", dump.incidents);
+        wanted_list!("native_actors", dump.native_actors);
+        wanted_list!("shadow_stacks", dump.shadow_stacks);
         if wants("memory") {
             map.insert("memory".into(), serde_json::json!(dump.memory));
         }
@@ -612,28 +686,12 @@ pub fn query_crashdump_value(
         if wants("build_info") {
             map.insert("build_info".into(), serde_json::json!(dump.build_info));
         }
-        map
-    };
+    }
     if !truncations.is_empty() {
         map.insert("truncations".into(), serde_json::json!(truncations));
     }
     serde_json::Value::Object(map)
 }
-
-/// List sections that `--max-items` bounds, by their JSON key.
-const BOUNDED_SECTIONS: [&str; 11] = [
-    "schedulers",
-    "processes",
-    "modules",
-    "ets_tables",
-    "ports",
-    "recent_log",
-    "flight_ring",
-    "wait_profiles",
-    "incidents",
-    "native_actors",
-    "shadow_stacks",
-];
 
 #[cfg(test)]
 mod tests {
@@ -1344,6 +1402,13 @@ mod tests {
                 cd.header.slogan
             );
             assert!(!text.contains("\nAtoms:"), "{text}");
+
+            // Captured atom rows still render without a known total.
+            let mut with_rows = dump.clone();
+            with_rows.atoms = vec!["only_row".to_string()];
+            let rows_text = crashdump_to_text(&with_rows);
+            assert!(!rows_text.contains("\nAtoms:"), "{rows_text}");
+            assert!(rows_text.contains("=atoms\nonly_row\n"), "{rows_text}");
             assert_eq!(
                 cd.header.atom_count, None,
                 "an unknown atom count must not be written as Atoms: 0"
@@ -1751,7 +1816,15 @@ mod tests {
         assert_eq!(value["system_version"], "DREAM test");
 
         let unbounded = query_crashdump_value(&dump, SnapshotTier::Full, &[], None);
-        assert_eq!(unbounded, serde_json::to_value(&dump).unwrap());
+        assert_eq!(unbounded["ets_tables"].as_array().map(Vec::len), Some(3));
+        assert!(unbounded.get("truncations").is_none());
+
+        // Atoms count toward the full-tier bound too.
+        let mut dump = dump_with_tables(0);
+        dump.atoms = vec!["a".to_string(), "b".to_string()];
+        let value = query_crashdump_value(&dump, SnapshotTier::Full, &[], Some(1));
+        assert_eq!(value["atoms"], serde_json::json!(["a"]));
+        assert_eq!(truncation_reasons(&value), ["section_atoms_max_items"]);
     }
 
     #[test]
