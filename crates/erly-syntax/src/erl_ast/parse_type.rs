@@ -214,28 +214,28 @@ fn parse_type_char(term: &Term) -> Result<TypeExpr, ParseError> {
 ///
 /// Two arity shapes:
 ///
-/// - **Unary** (`{op, ANNO, Op, Operand}`, arity 4): only `'-'` is
-///   supported. Folds `{op, _, '-', <integer>}` to the negated integer
-///   literal (`TypeExpr::Integer` when it fits `i64`, else
-///   `TypeExpr::BigInteger`). The operand may itself be a nested `op`
-///   expression that recursively folds.
+/// OTP accepts any operator expression in a type that `erl_eval:partial_eval`
+/// reduces to an integer, so both shapes fold to an integer literal
+/// (`TypeExpr::Integer` when it fits `i64`, else `TypeExpr::BigInteger`).
+/// Operands are integer or character literals, or nested `op` expressions
+/// that fold in turn.
 ///
-/// - **Binary** (`{op, ANNO, Op, Left, Right}`, arity 5): folds when
-///   both operands recursively parse to integer literals (Integer or
-///   BigInteger). Supported operators: `+`, `-`, `*`, `div`, `rem`,
-///   `band`, `bor`, `bxor`, `bsl`, `bsr`. The result is
-///   `TypeExpr::Integer` when the value fits `i64`, or
-///   `TypeExpr::BigInteger` when it does not. If either operand is
-///   not an integer literal, or the operator is not in the supported
-///   set, returns `ParseError::UnknownTypeTag { tag: op }`.
+/// - **Unary** (`{op, ANNO, Op, Operand}`, arity 4): `+`, `-`, and `bnot`.
+///
+/// - **Binary** (`{op, ANNO, Op, Left, Right}`, arity 5): `+`, `-`, `*`,
+///   `div`, `rem`, `band`, `bor`, `bxor`, `bsl`, `bsr`.
+///
+/// Any other operator, or an operand that is not an integer, returns
+/// `ParseError::UnknownTypeTag { tag: op }`.
 ///
 /// Arithmetic semantics match Erlang exactly: `div` truncates toward
 /// zero (not floor); `rem` carries the sign of the dividend; `bsl` /
 /// `bsr` are arithmetic (sign-preserving); a negative right-hand shift
 /// count reverses direction (`A bsl -N == A bsr N`).
 ///
-/// Division or remainder by zero surfaces as
-/// `ParseError::IntegerOverflow` (the fold produces malformed input).
+/// Division or remainder by zero, and a result larger than the BEAM's
+/// largest integer, surface as `ParseError::IntegerOverflow`: OTP's linter
+/// rejects both, so no compiled module carries them.
 fn parse_type_op(term: &Term) -> Result<TypeExpr, ParseError> {
     let elems = match term {
         Term::Tuple(elems) => elems,
@@ -250,20 +250,17 @@ fn parse_type_op(term: &Term) -> Result<TypeExpr, ParseError> {
         let e = untagged(term, 4, "op")?;
         let anno = decode_anno(e[0].clone())?;
         let op_atom = expect_atom(e[1].clone())?;
-        let operand_term = &e[2];
-        if op_atom.as_str() == "-" {
-            // Fold {op, _, '-', <integer-expr>} -> negated integer literal.
-            // The operand may be a bare integer term or a nested `op`
-            // expression that recursively folds; either way we extract its
-            // value as a big integer, negate, and narrow back. Arbitrary
-            // precision means a negated 2^200 stays exact.
-            let operand_expr = parse_type_expr(operand_term)?;
-            return match type_expr_as_bigint(&operand_expr) {
-                Some(value) => Ok(type_expr_from_bigint(-value, anno)),
-                None => Err(ParseError::UnknownTypeTag { tag: op_atom }),
-            };
-        }
-        return Err(ParseError::UnknownTypeTag { tag: op_atom });
+        let fold: fn(NumBig) -> NumBig = match op_atom.as_str() {
+            "+" => |value| value,
+            "-" => |value| -value,
+            "bnot" => |value| !value,
+            _ => return Err(ParseError::UnknownTypeTag { tag: op_atom }),
+        };
+        let operand_expr = parse_type_expr(&e[2])?;
+        return match type_expr_as_bigint(&operand_expr) {
+            Some(value) => Ok(type_expr_from_bigint(fold(value), anno)),
+            None => Err(ParseError::UnknownTypeTag { tag: op_atom }),
+        };
     }
     // Binary op: {op, ANNO, Op, Left, Right} -- arity 5.
     // Folds to an integer literal when both operands reduce to integers.
@@ -324,14 +321,16 @@ fn parse_type_op(term: &Term) -> Result<TypeExpr, ParseError> {
 // and bitwise ops use two's-complement semantics on negatives, matching the
 // BEAM. All four were verified against Erlang before adoption.
 
-/// Extract the integer value of a `TypeExpr::Integer` or
-/// `TypeExpr::BigInteger` as a [`NumBig`]. Returns `None` for any other
-/// variant (so a type variable or call operand makes the fold bail out
-/// cleanly rather than fabricate a value).
+/// Extract the integer value of a `TypeExpr::Integer`,
+/// `TypeExpr::BigInteger`, or `TypeExpr::Char` (a character is its
+/// codepoint, as in `erl_eval`) as a [`NumBig`]. Returns `None` for any
+/// other variant, so a type variable or call operand makes the fold bail
+/// out cleanly rather than fabricate a value.
 fn type_expr_as_bigint(expr: &TypeExpr) -> Option<NumBig> {
     match expr {
         TypeExpr::Integer { value, .. } => Some(NumBig::from(*value)),
         TypeExpr::BigInteger { value, .. } => Some(etf_to_num(value)),
+        TypeExpr::Char { value, .. } => Some(NumBig::from(*value)),
         _ => None,
     }
 }
@@ -386,12 +385,11 @@ fn type_expr_from_bigint(value: NumBig, anno: Anno) -> TypeExpr {
 /// Semantics match Erlang exactly: `div` truncates toward zero; `rem` sign
 /// follows the dividend; `bsl` / `bsr` are arithmetic (sign-preserving);
 /// a negative shift count reverses direction (`A bsl -N == A bsr N`).
-/// Division or remainder by zero surfaces as `ParseError::IntegerOverflow`
-/// (a malformed compile-time expression). There is no value-overflow path:
-/// `NumBig` is arbitrary precision.
+/// Division or remainder by zero, and a result wider than
+/// [`MAX_INTEGER_BITS`], surface as `ParseError::IntegerOverflow`.
 fn fold_integer_op(op: &str, lv: NumBig, rv: NumBig) -> Result<NumBig, ParseError> {
     use num_bigint::Sign;
-    match op {
+    let result = match op {
         "+" => Ok(lv + rv),
         "-" => Ok(lv - rv),
         "*" => Ok(lv * rv),
@@ -416,33 +414,46 @@ fn fold_integer_op(op: &str, lv: NumBig, rv: NumBig) -> Result<NumBig, ParseErro
         "band" => Ok(lv & rv),
         "bor" => Ok(lv | rv),
         "bxor" => Ok(lv ^ rv),
-        "bsl" => Ok(shift_left(lv, rv)),
-        "bsr" => Ok(shift_left(lv, -rv)),
+        "bsl" => shift_left(lv, rv),
+        "bsr" => shift_left(lv, -rv),
         // Unreachable: is_integer_op guards the call site.
         _ => unreachable!("fold_integer_op called with non-integer op: {op}"),
+    }?;
+    if result.bits() > MAX_INTEGER_BITS {
+        return Err(ParseError::IntegerOverflow {
+            context: "type_op_system_limit",
+        });
     }
+    Ok(result)
 }
+
+/// Bit length of the BEAM's largest integer magnitude: `1 bsl 4194239`
+/// evaluates and `1 bsl 4194240` raises `system_limit`, so OTP's linter
+/// rejects a type constant past it.
+const MAX_INTEGER_BITS: u64 = 4_194_240;
 
 /// Arithmetic left shift by an arbitrary-precision count. A negative count
 /// shifts right instead (`A bsl -N == A bsr N`, and symmetrically for the
 /// `bsr` caller, which passes `-rv`). num-bigint's `>>` is an arithmetic
 /// (sign-preserving) right shift, matching Erlang `bsr`.
-fn shift_left(value: NumBig, count: NumBig) -> NumBig {
+///
+/// A left shift of a nonzero value whose result would be wider than
+/// [`MAX_INTEGER_BITS`] is rejected before any work is done.
+fn shift_left(value: NumBig, count: NumBig) -> Result<NumBig, ParseError> {
     use num_bigint::Sign;
-    // A shift count never legitimately exceeds u128 in real type
-    // annotations; if it somehow does, saturate the magnitude. The result
-    // for a left shift is astronomically large but still exact-by-intent,
-    // and for a right shift collapses to 0 / -1 as the arithmetic demands.
-    let magnitude: u128 = count
-        .iter_u64_digits()
-        .take(2)
-        .enumerate()
-        .fold(0u128, |acc, (i, d)| acc | (u128::from(d) << (i * 64)));
-    let shift = usize::try_from(magnitude).unwrap_or(usize::MAX);
+    // A count too large for `u64` saturates: shifting right by it leaves
+    // 0 or -1, and shifting a nonzero value left by it is past the limit.
+    let shift = u64::try_from(count.magnitude()).unwrap_or(u64::MAX);
     match count.sign() {
-        Sign::NoSign => value,
-        Sign::Plus => value << shift,
-        Sign::Minus => value >> shift,
+        Sign::NoSign => Ok(value),
+        Sign::Plus if value.sign() == Sign::NoSign => Ok(value),
+        Sign::Plus => match value.bits().checked_add(shift) {
+            Some(bits) if bits <= MAX_INTEGER_BITS => Ok(value << shift),
+            _ => Err(ParseError::IntegerOverflow {
+                context: "type_op_system_limit",
+            }),
+        },
+        Sign::Minus => Ok(value >> shift),
     }
 }
 

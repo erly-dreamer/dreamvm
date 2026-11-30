@@ -1677,3 +1677,79 @@ fn type_op_bsl_negative_count_reverses() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------
+// Constant folding the way erl_eval:partial_eval/1 does
+// ---------------------------------------------------------------------------
+//
+// Expected values are `erl_eval:partial_eval/1` results on the pinned OTP:
+//   bnot 7 -> -8, + 7 -> 7, + $a -> 97, bnot $a -> -98, $a + 1 -> 98,
+//   -5 bsr (1 bsl 130) -> -1, 1 bsl 4194240 -> unevaluated (system_limit).
+
+fn char_type(value: u32) -> Term {
+    tuple(vec![
+        term_atom("char"),
+        small_int(1),
+        Term::Integer(i32::try_from(value).unwrap()),
+    ])
+}
+
+fn unary(op: &str, operand: Term) -> Term {
+    tuple(vec![term_atom("op"), small_int(1), term_atom(op), operand])
+}
+
+fn binary(op: &str, left: Term, right: Term) -> Term {
+    tuple(vec![
+        term_atom("op"),
+        small_int(1),
+        term_atom(op),
+        left,
+        right,
+    ])
+}
+
+fn folded(term: &Term) -> i64 {
+    match parse_type_expr(term).unwrap() {
+        TypeExpr::Integer { value, .. } => value,
+        other => panic!("expected a folded integer, got {other:?}"),
+    }
+}
+
+#[test]
+fn unary_plus_and_bnot_fold_like_partial_eval() {
+    assert_eq!(folded(&unary("bnot", integer_type(1, 7))), -8);
+    assert_eq!(folded(&unary("+", integer_type(1, 7))), 7);
+    let err = parse_type_expr(&unary("not", integer_type(1, 7))).unwrap_err();
+    assert!(matches!(err, ParseError::UnknownTypeTag { .. }), "{err:?}");
+}
+
+#[test]
+fn character_operands_fold_as_their_codepoints() {
+    assert_eq!(folded(&unary("+", char_type(97))), 97);
+    assert_eq!(folded(&unary("bnot", char_type(97))), -98);
+    assert_eq!(folded(&binary("+", char_type(97), integer_type(1, 1))), 98);
+}
+
+#[test]
+fn a_shift_count_past_u128_still_saturates() {
+    // (1 bsl 130) is 2^130, whose low 128 bits are zero.
+    let count = binary("bsl", integer_type(1, 1), integer_type(1, 130));
+    assert_eq!(folded(&binary("bsr", integer_type(1, -5), count)), -1);
+}
+
+#[test]
+fn a_left_shift_past_the_largest_beam_integer_is_rejected() {
+    let at_limit = binary("bsl", integer_type(1, 1), integer_type(1, 4_194_239));
+    assert!(matches!(
+        parse_type_expr(&at_limit).unwrap(),
+        TypeExpr::BigInteger { .. }
+    ));
+    let past_limit = binary("bsl", integer_type(1, 1), integer_type(1, 4_194_240));
+    let err = parse_type_expr(&past_limit).unwrap_err();
+    assert!(matches!(err, ParseError::IntegerOverflow { .. }), "{err:?}");
+
+    // A count far past any allocation is rejected without attempting it.
+    let huge = binary("bsl", integer_type(1, 1), integer_type(1, i32::MAX));
+    let err = parse_type_expr(&huge).unwrap_err();
+    assert!(matches!(err, ParseError::IntegerOverflow { .. }), "{err:?}");
+}

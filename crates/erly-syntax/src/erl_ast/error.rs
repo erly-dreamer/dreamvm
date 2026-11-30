@@ -92,8 +92,9 @@ pub enum ParseError {
         /// Where the conversion was attempted.
         context: &'static str,
     },
-    /// Negation of an integer literal overflowed (e.g. negating
-    /// `i64::MIN`).
+    /// A constant integer expression in a type has no integer value:
+    /// it divides by zero or exceeds the BEAM's largest integer. OTP's
+    /// linter rejects both.
     IntegerOverflow {
         /// Where the overflow was detected.
         context: &'static str,
