@@ -118,7 +118,8 @@ pub enum ScriptEvalError {
     /// Evaluation exceeded the sandbox's dynamic atom delta limit.
     #[error("script evaluation exceeded atom delta limit")]
     AtomLimitExceeded,
-    /// The called BEAM function terminated with an uncaught exception (`error`, `exit`, or `throw`).
+    /// The called BEAM function terminated with an uncaught exception (`error`, `exit`, or `throw`),
+    /// or another process's exit signal ended it (`exit`, with the signal's reason).
     ///
     /// Displays as `script raised Class:Reason` with the reason in Erlang term
     /// syntax, for example `script raised error:{badmatch,3}`, cut to 1 KiB by

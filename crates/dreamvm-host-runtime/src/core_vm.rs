@@ -37,9 +37,9 @@ use dreamvm_core_word::erly_bridge::{
 };
 use dreamvm_core_word::{
     AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
-    HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HeaderWord, RawWord, SMALL_MAX, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as EtfPid};
@@ -500,11 +500,13 @@ pub enum ExecOutcome {
     Value(EtfTerm),
     /// The VM halted explicitly via `erlang:halt` or `init:stop` with `status`.
     Halted(i32),
-    /// The entry process exited with an uncaught BEAM exception.
+    /// The entry process ended without returning: it raised an uncaught
+    /// exception, or another process's exit signal ended it.
     Exception {
-        /// Exception class (`"error"`, `"exit"`, or `"throw"`).
+        /// Exception class (`"error"`, `"exit"`, or `"throw"`); `"exit"` for
+        /// an exit signal.
         class: String,
-        /// Raised reason term.
+        /// The raised reason, or the exit signal's reason.
         reason: EtfTerm,
     },
 }
@@ -3742,6 +3744,17 @@ pub(crate) fn raw_word_to_etf_with_code(
                     if let Ok(term) = term {
                         return term;
                     }
+                }
+            }
+            // A magic reference (atomics, counters, a compiled match spec, a
+            // NIF resource) is a local reference with the numbers its external
+            // form carries.
+            HDR_COLD_HANDLE => {
+                let (node, creation) = local_node_atom(atoms);
+                let numbers =
+                    dreamvm_core_heap::etf_wire::local_ref_wire_numbers(hdr.0, s[idx + 1].0);
+                if let Ok(r) = erly_symbols::Ref::new(node, creation, &numbers) {
+                    return EtfTerm::Reference(r);
                 }
             }
             HDR_CLOSURE => {

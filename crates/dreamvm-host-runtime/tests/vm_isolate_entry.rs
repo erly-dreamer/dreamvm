@@ -297,7 +297,7 @@ fn a_call_whose_drive_fails_never_runs_later() {
 
 const HOST_VALUE_ERL: &str = r"
 -module(host_value_probe).
--export([id/1, middle/1, die/0]).
+-export([id/1, middle/1, die/0, magic_ref/0]).
 
 id(X) -> X.
 
@@ -305,6 +305,12 @@ id(X) -> X.
 middle(B) ->
     <<_:4, M:(byte_size(B) - 1)/binary, _:4>> = B,
     M.
+
+%% A magic reference, with its external term format. This is the call
+%% `atomics:new(1, [])` makes; the bare isolate has no `atomics` module.
+magic_ref() ->
+    R = erts_internal:atomics_new(1, 1),
+    {R, term_to_binary(R)}.
 
 %% Another process's exit signal ends the call; it raises nothing itself.
 die() ->
@@ -356,6 +362,23 @@ fn a_native_record_round_trips_with_its_fields() {
             .expect("call"),
         ExecOutcome::Value(record)
     );
+}
+
+#[test]
+fn a_magic_reference_returns_as_the_reference_its_external_form_names() {
+    let mut vm = host_value_vm();
+    let outcome = vm
+        .run_scheduled_etf("host_value_probe", "magic_ref", &[])
+        .expect("call");
+    let ExecOutcome::Value(Term::Tuple(pair)) = &outcome else {
+        panic!("expected {{Ref, Binary}}, got {outcome:?}");
+    };
+    let [returned, Term::Binary(encoded)] = pair.as_slice() else {
+        panic!("expected {{Ref, Binary}}, got {pair:?}");
+    };
+    let decoded = erly_etf::decode_with_prefix(encoded).expect("term_to_binary output decodes");
+    assert!(matches!(returned, Term::Reference(_)), "{returned:?}");
+    assert_eq!(returned, &decoded);
 }
 
 #[test]
