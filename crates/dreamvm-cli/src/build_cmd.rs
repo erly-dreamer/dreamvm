@@ -778,20 +778,26 @@ pub(crate) fn discover_rust_crates(
 /// `cargo_toml`, in `workspace_dir`. Cargo itself reports them, so member
 /// globs, `exclude`, and implicit path members are read as Cargo reads them.
 /// A member under `workspace_dir` is spelled under it, as `cargo_toml` is.
+///
+/// Cargo runs in `workspace_dir`, so the workspace's own `.cargo/config.toml`
+/// (a private registry, for example) applies wherever `dreamvm` was started.
 fn cargo_workspace_members(
     cargo_toml: &Path,
     workspace_dir: &Path,
 ) -> Result<Vec<PathBuf>, BuildError> {
+    let error = |e: &dyn std::fmt::Display| {
+        BuildError::BadEntry(format!(
+            "cannot read the Cargo workspace at {}: {e}",
+            cargo_toml.display()
+        ))
+    };
+    let manifest = std::path::absolute(cargo_toml).map_err(|e| error(&e))?;
     let metadata = cargo_metadata::MetadataCommand::new()
-        .manifest_path(cargo_toml)
+        .manifest_path(&manifest)
+        .current_dir(manifest.parent().unwrap_or(workspace_dir))
         .no_deps()
         .exec()
-        .map_err(|e| {
-            BuildError::BadEntry(format!(
-                "cannot read the Cargo workspace at {}: {e}",
-                cargo_toml.display()
-            ))
-        })?;
+        .map_err(|e| error(&e))?;
     let canonical_dir = workspace_dir.canonicalize().ok();
     Ok(metadata
         .workspace_packages()
@@ -4980,6 +4986,49 @@ mod tests {
                 ("shared", "path:native/shared".to_owned()),
             ]
         );
+    }
+
+    /// Discovery runs Cargo in the workspace, so its own `.cargo/config.toml`
+    /// applies when `dreamvm build --manifest` starts outside the project: a
+    /// member depending on a registry only that config defines is found.
+    #[test]
+    fn a_registry_defined_in_the_workspace_config_is_read_from_outside() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let root = scratch.path();
+        let native = root.join("native");
+        std::fs::create_dir_all(native.join("nif/src")).unwrap();
+        std::fs::create_dir_all(native.join(".cargo")).unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"nif\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            native.join(".cargo/config.toml"),
+            "[registries.private]\nindex = \"sparse+https://registry.invalid/index/\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            native.join("nif/Cargo.toml"),
+            "[package]\nname = \"nif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+             [dependencies]\ndreamvm = \"=0.1.0-dev\"\n\
+             helper = { version = \"1\", registry = \"private\" }\n",
+        )
+        .unwrap();
+        std::fs::write(native.join("nif/src/lib.rs"), "").unwrap();
+        assert!(!std::env::current_dir().unwrap().starts_with(root));
+
+        let mut manifest =
+            BuildManifest::parse("[project]\nruntime = \"minimal\"\n[build]\nsnapshot = false\n")
+                .unwrap();
+        discover_rust_crates(&mut manifest, root).unwrap();
+        let names: Vec<&str> = manifest
+            .native
+            .crates
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["nif"]);
     }
 
     #[test]

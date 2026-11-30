@@ -285,11 +285,15 @@ fn write_patch_entries(
 /// workspace at `cargo_dir` depends on from the registry, or `dreamvm` alone when no member
 /// depends on an SDK crate yet. A crate taken by `path` or `git` needs none. Cargo itself reports
 /// the members and their dependencies, so globs, implicit path members and every dependency
-/// spelling are read as Cargo reads them.
+/// spelling are read as Cargo reads them. Cargo runs in `cargo_dir`, so the workspace's own
+/// `.cargo/config.toml` (a private registry, for example) applies.
 fn sdk_patches_needed(cargo_dir: &Path) -> Result<Vec<(&'static str, &'static str)>, String> {
+    let cargo_dir = std::path::absolute(cargo_dir)
+        .map_err(|e| format!("cannot resolve {}: {e}", cargo_dir.display()))?;
     let manifest = cargo_dir.join("Cargo.toml");
     let metadata = cargo_metadata::MetadataCommand::new()
         .manifest_path(&manifest)
+        .current_dir(&cargo_dir)
         .no_deps()
         .exec()
         .map_err(|e| {
@@ -523,6 +527,25 @@ mod tests {
              [dependencies]\nsdk = { package = \"dreamvm\", version = \"=0.1.0-dev\" }\n",
         ));
         assert_eq!(wanted, ["dreamvm", "dreamvm-test"]);
+    }
+
+    /// Cargo reads the workspace's own `.cargo/config.toml`, wherever `dreamvm`
+    /// runs, so a dependency from a registry only it defines resolves.
+    #[test]
+    fn a_registry_defined_in_the_workspace_config_is_read() {
+        let (_dir, native, _lock) = project(&package(
+            "[dependencies]\ndreamvm = \"=0.1.0-dev\"\n\
+             helper = { version = \"1\", registry = \"private\" }\n",
+        ));
+        std::fs::create_dir_all(native.join(".cargo")).unwrap();
+        std::fs::write(
+            native.join(".cargo/config.toml"),
+            "[registries.private]\nindex = \"sparse+https://registry.invalid/index/\"\n",
+        )
+        .unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), native);
+        let wanted = sdk_patches_needed(&native).unwrap();
+        assert_eq!(wanted, [SDK_CRATES[0]]);
     }
 
     #[test]

@@ -47,8 +47,11 @@ How `dreamvm build` resolves a `dreamvm.toml` project:
 2. **`[rust]`** auto-discovers `native/Cargo.toml`, `native/service/Cargo.toml`,
    or root `Cargo.toml` (unless `manifest` is set explicitly) and links
    workspace library crates that depend on `dreamvm`, `dreamvm-liveview`, or
-   `rustler`. When a crate depends on `rustler`, DREAM automatically patches in
-   its safe-Rust Rustler compatibility shim; the BEAM wrapper's `load_nif/2`
+   `rustler`. Workspace members are the ones Cargo reports (`members` globs,
+   `exclude`, and path dependencies inside the workspace), read with that
+   workspace's own `.cargo/config.toml`, wherever `dreamvm build` runs from.
+   When a crate depends on `rustler`, DREAM automatically patches in its
+   safe-Rust Rustler compatibility shim; the BEAM wrapper's `load_nif/2`
    call activates those linked callbacks for its exact loaded module version.
    List pure-Rust `#[bif]` module names under `[rust] companion_modules` to
    synthesize discoverable `.beam` stubs.
