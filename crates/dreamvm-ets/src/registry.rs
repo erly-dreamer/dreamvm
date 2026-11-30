@@ -6567,6 +6567,7 @@ pub fn bind_core_ets_registry(
     heap_ets: &dreamvm_core_heap::ets::EtsRegistry,
     core_ets: Arc<CoreEtsRegistry>,
 ) -> CoreEtsBindingGuard {
+    register_heap_hooks();
     let key = heap_ets.instance_id();
     let binding_id = NEXT_BINDING_ID.fetch_add(1, AtomicOrdering::Relaxed);
     BOUND_CORE_ETS
@@ -6606,6 +6607,32 @@ fn resolve_core_ets_for_env(
     resolve_core_ets_for_env_slow(key)
 }
 
+/// Registers the heap registry's drop and table-count callbacks once.
+fn register_heap_hooks() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        dreamvm_core_heap::ets::register_ets_registry_drop_hook(evict_fallback_core_ets_on_drop);
+        dreamvm_core_heap::ets::register_ets_table_count_hook(core_ets_table_count);
+    });
+}
+
+/// The table count of the registry that re-hosts heap registry `key`, if any.
+fn core_ets_table_count(key: u64) -> Option<usize> {
+    let bound = BOUND_CORE_ETS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .and_then(|(_, weak)| weak.upgrade());
+    let registry = bound.or_else(|| {
+        FALLBACK_CORE_ETS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+    })?;
+    Some(registry.table_count())
+}
+
 fn evict_fallback_core_ets_on_drop(key: u64) {
     BOUND_CORE_ETS
         .write()
@@ -6624,10 +6651,7 @@ fn evict_fallback_core_ets_on_drop(key: u64) {
 #[cold]
 #[inline(never)]
 fn resolve_core_ets_for_env_slow(key: u64) -> Arc<CoreEtsRegistry> {
-    static REGISTER_DROP_HOOK: std::sync::Once = std::sync::Once::new();
-    REGISTER_DROP_HOOK.call_once(|| {
-        dreamvm_core_heap::ets::register_ets_registry_drop_hook(evict_fallback_core_ets_on_drop);
-    });
+    register_heap_hooks();
     let epoch = BOUND_ETS_EPOCH.load(AtomicOrdering::Acquire);
     let arc = if let Some(arc) = BOUND_CORE_ETS
         .read()

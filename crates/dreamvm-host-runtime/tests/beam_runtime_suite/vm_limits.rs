@@ -93,3 +93,41 @@ fn limits_take_erl_ranges_and_rounding() {
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+const ETS_COUNT_PROBE: &str = r#"-module(hosted_ets_count).
+-export([delta/0]).
+
+delta() ->
+    Before = erlang:system_info(ets_count),
+    Table = ets:new(hosted_count, []),
+    During = erlang:system_info(ets_count),
+    true = ets:delete(Table),
+    After = erlang:system_info(ets_count),
+    {During - Before, After - Before}.
+"#;
+
+/// `system_info(ets_count)` counts the tables of the VM's own ETS registry,
+/// as pinned OTP's `{1, 0}` for one create and delete.
+#[test]
+fn ets_count_follows_table_create_and_delete() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let dir = tempfile::tempdir().expect("scratch code directory");
+    let source = dir.path().join("hosted_ets_count.erl");
+    std::fs::write(&source, ETS_COUNT_PROBE).expect("write the probe");
+    let status = std::process::Command::new(otp.executable("erlc").expect("pinned erlc"))
+        .arg("-o")
+        .arg(dir.path())
+        .arg(&source)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("run erlc");
+    assert!(status.success(), "erlc failed");
+    let beam = std::fs::read(dir.path().join("hosted_ets_count.beam")).expect("read beam");
+    let vm = Vm::start_blocking(VmConfig::new().with_beam_bytes(beam)).expect("VM boots");
+    let delta: (i64, i64) = vm
+        .node()
+        .eval_blocking("hosted_ets_count", "delta", &[] as &[i64], TIMEOUT)
+        .expect("delta/0");
+    assert_eq!(delta, (1, 0));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

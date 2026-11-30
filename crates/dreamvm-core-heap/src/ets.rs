@@ -35,6 +35,15 @@ struct EtsRegistryInner {
 
 static NEXT_ETS_REGISTRY_ID: AtomicU64 = AtomicU64::new(1);
 static ETS_REGISTRY_DROP_HOOKS: RwLock<Vec<fn(u64)>> = RwLock::new(Vec::new());
+static ETS_TABLE_COUNT_HOOK: std::sync::OnceLock<fn(u64) -> Option<usize>> =
+    std::sync::OnceLock::new();
+
+/// Registers the callback [`EtsRegistry::table_count`] asks first, with
+/// [`EtsRegistry::instance_id`]: an upper-tier registry re-hosting this one's
+/// tables answers its own count, and `None` leaves the count to this registry.
+pub fn register_ets_table_count_hook(hook: fn(u64) -> Option<usize>) {
+    let _ = ETS_TABLE_COUNT_HOOK.set(hook);
+}
 
 /// Registers a callback invoked with [`EtsRegistry::instance_id`] whenever an [`EtsRegistry`]
 /// drops, allowing upper-tier re-hosted registries to release fallback state without upward deps.
@@ -96,6 +105,25 @@ impl EtsRegistry {
     #[must_use]
     pub const fn instance_id(&self) -> u64 {
         self.instance_id
+    }
+
+    /// The live tables of this VM (`erlang:system_info(ets_count)`): those of
+    /// the registry that re-hosts this one, else this registry's own.
+    #[must_use]
+    pub fn table_count(&self) -> usize {
+        if let Some(count) = ETS_TABLE_COUNT_HOOK
+            .get()
+            .and_then(|hook| hook(self.instance_id))
+        {
+            return count;
+        }
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tables
+            .iter()
+            .filter(|t| t.is_some())
+            .count()
     }
 
     /// Creates a new `EtsTable(Set, keypos_1based)` with default metadata.

@@ -11635,10 +11635,7 @@ fn eval_system_info(
                 .unwrap_or_else(default_port_limit) as i64,
         ),
         "ets_limit" => RawWord::small(kctx.map_or(65_536, |k| k.dir.ets_limit()) as i64),
-        "ets_count" => RawWord::small(
-            env.code_server
-                .map_or(0, |cs| cs.ets.all_table_identifiers().len() as i64),
-        ),
+        "ets_count" => RawWord::small(env.code_server.map_or(0, |cs| cs.ets.table_count() as i64)),
         "process_count" => RawWord::small(kctx.map_or(1, |k| k.dir.process_count().max(1) as i64)),
         "process_limit" => RawWord::small(i64::from(
             kctx.map_or(dreamvm_core_actor::ProcessLimit::DEFAULT.reported(), |k| {
