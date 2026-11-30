@@ -25,8 +25,9 @@ use erly_dist::blocking::waker::{WakeupPipe, drain_wakeup};
 ///
 /// A thread sleeps briefly then calls `waker.wake()`. The test thread parks
 /// in `poll(2)` with a 30-second timeout (far beyond the test budget). The
-/// test asserts that the wait returns within 1 second -- well inside the
-/// thread's 50 ms sleep -- proving that `wake()` actually interrupts it.
+/// test asserts that the wait is still pending when the wake is sent and then
+/// returns far inside the timeout, proving that `wake()` actually interrupts
+/// it.
 #[test]
 fn wake_interrupts_blocked_readiness_wait() {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -36,8 +37,16 @@ fn wake_interrupts_blocked_readiness_wait() {
     let waker = PipeWaker::from_tx(std::sync::Arc::clone(&pipe.tx));
 
     let waker_thread = waker.clone();
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let returned_seen = std::sync::Arc::clone(&returned);
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
+        // The wait must still be pending when the wake is sent; otherwise an
+        // immediate return would pass for the wrong reason.
+        assert!(
+            !returned_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "the readiness wait returned before the wake was sent"
+        );
         waker_thread.wake();
     });
 
@@ -55,6 +64,7 @@ fn wake_interrupts_blocked_readiness_wait() {
             .is_some_and(|r| r.contains(PollFlags::POLLIN))
     };
 
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
     let elapsed = start.elapsed();
 
     // The wait returned: drain the wakeup fd.
@@ -78,14 +88,14 @@ fn wake_interrupts_blocked_readiness_wait() {
 
 /// Verify that `PipeWaker::wake()` after the read end of the wakeup pipe has
 /// been dropped does not panic and does not raise SIGPIPE. This covers the
-/// pipe primitive only; adapter teardown is exercised by the poll tests.
+/// pipe primitive only; it does not exercise an adapter's teardown.
 ///
 /// The test process must survive this call; if SIGPIPE were raised (the
 /// default handler terminates the process), the test binary would exit and
 /// the test framework would report a failure. If `wake()` panicked, the
 /// `#[test]` harness would catch it and report a failure.
 #[test]
-fn wake_after_adapter_drop_no_panic_no_sigpipe() {
+fn wake_after_wakeup_pipe_drop_no_panic_no_sigpipe() {
     let pipe = WakeupPipe::new().expect("wakeup pipe allocation");
     let waker = PipeWaker::from_tx(std::sync::Arc::clone(&pipe.tx));
     let waker_clone = waker.clone();
@@ -172,9 +182,9 @@ fn build_status(status: &[u8]) -> Vec<u8> {
 /// MD5(Latin-1(cookie) ++ challenge_decimal_string).
 ///
 /// Matches production `internal::compute_digest`. See
-/// `blocking_unit::compute_digest_uses_latin1_not_utf8` for the rationale
-/// (OTP feeds one byte per codepoint, not UTF-8 bytes; the two disagree for
-/// codepoints 0x80..=0xFF).
+/// `blocking_unit::allow_simultaneous_latin1_cookie_handshake_succeeds` for
+/// the rationale (OTP feeds one byte per codepoint, not UTF-8 bytes; the two
+/// disagree for codepoints 0x80..=0xFF).
 fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
@@ -289,9 +299,16 @@ fn wake_interrupts_dist_connection_poll() {
 
     let waker = conn.waker();
 
-    // Spawn a thread that wakes the connection after 50 ms.
+    // Spawn a thread that wakes the connection after 50 ms, provided the poll
+    // is still pending then; an immediate empty success must not pass.
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let returned_seen = std::sync::Arc::clone(&returned);
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !returned_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "poll returned before the wake was sent"
+        );
         waker.wake();
     });
 
@@ -300,6 +317,7 @@ fn wake_interrupts_dist_connection_poll() {
     // Poll with a 30-second timeout. The waker fires after ~50 ms; the poll
     // must return long before the 30 s deadline.
     let result = conn.poll(Duration::from_secs(30));
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
     let elapsed = start.elapsed();
 
     t.join().expect("waker thread panicked");

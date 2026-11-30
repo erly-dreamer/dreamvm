@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use erly_dist::blocking::connect_at;
 use erly_dist::blocking::{
-    AcceptDecision, AcceptOptions, AddressFamily, AliveResolution, AuthStage, ConnectOptions,
-    DistBlockingError, DistConnectionEvent, DistMessage, TickConfig, TimeoutStage,
+    AcceptDecision, AcceptOptions, AddressFamily, AliveResolution, AuthStage, CloseReason,
+    ConnectOptions, DistBlockingError, DistConnectionEvent, DistMessage, TickConfig, TimeoutStage,
     bind_without_epmd, connect,
 };
 use erly_dist::{DFlag, DFlags, DistEvent, HandshakeIdentity, HandshakeRole, NodeDownReason};
@@ -2034,7 +2034,7 @@ fn allow_simultaneous_rejects_legacy_n_packet() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 3: AllowSimultaneous applies expand_mandatory_25_flag before intersect
+// AllowSimultaneous applies expand_mandatory_25_flag before intersection
 // ---------------------------------------------------------------------------
 
 /// A peer that sends only `DFLAG_MANDATORY_25_DIGEST` (without individual
@@ -2164,8 +2164,8 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
     );
     assert_eq!(
         neg.bits(),
-        erly_dist::expand_mandatory_25_flag(raw_peer_flags) & DFlags::default().bits(),
-        "negotiated mask must be local & expanded peer flags"
+        (erly_dist::DFLAG_DIST_MANDATORY | raw_peer_flags) & DFlags::default().bits(),
+        "negotiated mask must be local & (mandatory set | raw peer flags)"
     );
 }
 
@@ -4743,14 +4743,29 @@ fn health_check_preserves_application_messages_during_probe_window() {
             .accept_with_timeout(Duration::from_secs(5))
             .expect("accept");
 
+        // Wait for the client's rex probe, so the application message is
+        // sent strictly inside the probe window. Do NOT reply to the probe.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_probe = false;
+        while !saw_probe {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rex probe never arrived"
+            );
+            saw_probe = server_conn
+                .poll(Duration::from_millis(10))
+                .expect("server poll")
+                .iter()
+                .any(|e| matches!(e, DistEvent::Message(_)));
+        }
         server_conn
             .send(sent_msg)
             .expect("send application message");
 
         // Hold the connection open while the client's health_check is in
-        // flight (200 ms probe + some slack).  Do NOT reply to the rex probe;
-        // the client's health_check should time out.
-        thread::sleep(Duration::from_millis(800));
+        // flight (500 ms probe + some slack).  The client's health_check
+        // should time out.
+        thread::sleep(Duration::from_millis(1500));
     });
 
     let client_opts = ConnectOptions {
@@ -4775,7 +4790,7 @@ fn health_check_preserves_application_messages_during_probe_window() {
     // never replies, so it times out.  The RegSend (whether it arrives before
     // or during the probe window) must be buffered and re-injected, NOT
     // discarded.
-    let hc_result = client_conn.health_check(Duration::from_millis(200));
+    let hc_result = client_conn.health_check(Duration::from_millis(500));
     assert!(
         matches!(
             hc_result,
@@ -4784,6 +4799,15 @@ fn health_check_preserves_application_messages_during_probe_window() {
             })
         ),
         "expected HealthCheck timeout; got: {hc_result:?}"
+    );
+
+    // health_check itself read the RegSend inside the probe window; counting
+    // it here, before any further poll, shows it was buffered rather than
+    // first read by the next poll.
+    assert_eq!(
+        client_conn.stats().messages_received,
+        1,
+        "the RegSend must have been read during health_check"
     );
 
     // The RegSend must surface from the next poll.
@@ -4999,10 +5023,18 @@ fn malformed_send_name_does_not_produce_synthetic_peer() {
     // The listener routes the malformed name through the state machine,
     // which reports it as a closed handshake; no synthetic `unknown@unknown`
     // peer escapes the boundary.
-    assert!(
-        matches!(err, DistBlockingError::ClosedDuringHandshake { .. }),
-        "unexpected error shape for malformed send_name: {err:?}"
-    );
+    match &err {
+        DistBlockingError::ClosedDuringHandshake {
+            reason: CloseReason::ProtocolError(source),
+        } => assert!(
+            matches!(
+                **source,
+                erly_dist::DistError::Truncated { needed: 14, got: 3 }
+            ),
+            "expected the truncated send_name error; got {source:?}"
+        ),
+        other => panic!("unexpected error shape for malformed send_name: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

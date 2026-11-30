@@ -2178,9 +2178,9 @@ fn mandatory_failure_events(missing: DFlags, peer_offered: DFlags) -> Vec<Handsh
 /// Mirrors `dist_util.erl:expand_mandatory_25_flag/1`.  When the peer sets
 /// `DFLAG_MANDATORY_25_DIGEST` (bit 0x4000000) it is asserting that all of
 /// the flags in `?MANDATORY_DFLAGS_25` are also set, even if those individual
-/// bits are absent.  Both sides of the negotiation are expanded before the
-/// `local & peer` intersection so both representations produce the same
-/// outcome.
+/// bits are absent.  OTP applies this to the peer's offer before the
+/// `local & peer` intersection (`dist_util.erl:210` and `:457` at OTP-29.1.2);
+/// the local flags are not expanded (`:212-213`).
 ///
 /// Expansion set sourced from `dist.hrl:MANDATORY_DFLAGS_25` and verified
 /// against `erts/emulator/beam/dist.h:DFLAG_DIST_MANDATORY_25`.

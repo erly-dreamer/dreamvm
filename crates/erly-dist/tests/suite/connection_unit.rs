@@ -753,9 +753,15 @@ fn send_unused_nil_rejected() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         DistEvent::BadFrame {
-            source: erly_dist::DistError::SendUnusedNotEmpty { op, .. },
+            source: erly_dist::DistError::SendUnusedNotEmpty { op, got },
         } => {
             assert_eq!(*op, 2u8);
+            assert_eq!(
+                *got,
+                erly_etf::describe_term(&Term::Nil),
+                "the diagnostic must describe the offending sentinel term"
+            );
+            assert!(matches!(got, erly_etf::TermDescription::List { length: 0 }));
         }
         other => panic!("expected BadFrame(SendUnusedNotEmpty), got {other:?}"),
     }

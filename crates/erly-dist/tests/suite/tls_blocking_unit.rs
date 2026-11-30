@@ -1791,23 +1791,22 @@ fn send_blocking_timeout_when_peer_never_reads() {
 // graceful close / close_notify drain
 // ---------------------------------------------------------------------------
 
-/// `close()` on both sides drains the peer's `close_notify` and completes
-/// cleanly.
+/// Both ends of a clean in-process pair `close()` concurrently and both
+/// closes succeed within one shared deadline.
 ///
-/// This test exercises the drain loop in `shutdown_write`: both connections
-/// call `close()` concurrently and both must return `Ok`. If the drain loop
-/// were missing or blocked, a close would not complete and the bounded wait
-/// would fail the test.
+/// A close that blocks (for example in the `close_notify` drain) fails the
+/// bounded wait instead of hanging the test. The deadline is a few seconds, a
+/// hang detector rather than a latency budget, because the host may be loaded.
 #[test]
-fn graceful_close_drains_peer_close_notify_and_completes() {
+fn concurrent_close_succeeds_on_both_sides_within_deadline() {
     let certs = generate_test_certs();
     let (client_conn, server_conn) =
         connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
 
     // Both sides close concurrently (each drains the other's close_notify), so
     // each close runs on its own thread. Results come back over a channel and
-    // are awaited with a generous bound: a hung drain fails the test instead
-    // of blocking a join forever, and no tight wall-clock budget is asserted.
+    // are awaited against one shared deadline: a hung close fails the test
+    // instead of blocking a join forever.
     let (tx, rx) = std::sync::mpsc::channel();
     let tx_server = tx.clone();
     thread::spawn(move || {
@@ -1817,10 +1816,11 @@ fn graceful_close_drains_peer_close_notify_and_completes() {
         let _ = tx.send(("client", client_conn.close()));
     });
 
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     for _ in 0..2 {
         let (side, result) = rx
-            .recv_timeout(Duration::from_secs(20))
-            .expect("both closes must complete; the close_notify drain appears to hang");
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("both closes must complete before the shared deadline");
         assert!(
             result.is_ok(),
             "{side} close on a clean in-process pair must succeed: {result:?}"
@@ -1835,15 +1835,11 @@ fn graceful_close_drains_peer_close_notify_and_completes() {
 /// When `check_ip = true` and the connecting peer is on the same subnet as
 /// the listener (loopback to loopback), the accept succeeds.
 ///
-/// The subnet-membership logic is tested exhaustively in the unit tests inside
-/// `src/handshake.rs`. This integration test confirms the option wires through
-/// the `accept` path correctly.
+/// This pins same-subnet acceptance with the option enabled on both ends. It
+/// does not show that the filter was consulted: a rejected peer would need a
+/// non-loopback address that this in-process harness cannot provide.
 #[test]
 fn check_ip_true_allows_same_subnet_loopback_peer() {
-    // Scope: with the filter enabled, a same-subnet (loopback) peer is
-    // accepted on both ends. This positive case does not show the filter was
-    // consulted; subnet matching itself is tested next to the helper in
-    // `check_ip.rs`.
     let certs = generate_test_certs();
     let port = free_port();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -1950,11 +1946,16 @@ fn accept_with_timeout_times_out_when_no_peer_connects() {
         other => panic!("expected Timeout(AcceptHandshakeRead), got: {other:?}"),
     }
     // The accept wait never returns before its deadline (a guaranteed lower
-    // bound; no upper bound is asserted because the host may be loaded).
+    // bound), and it honours the 50 ms request rather than the configured
+    // 10 s accept timeout; the 5 s upper bound leaves load headroom.
+    let elapsed = start.elapsed();
     assert!(
-        start.elapsed() >= wait,
-        "accept returned after {:?}, before the {wait:?} deadline",
-        start.elapsed()
+        elapsed >= wait,
+        "accept returned after {elapsed:?}, before the {wait:?} deadline"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "accept_with_timeout({wait:?}) took {elapsed:?}; it must not wait for the configured accept timeout"
     );
 }
 
@@ -2288,9 +2289,7 @@ fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
     let opts = accept_opts(server_tls);
     let acceptor_id = acceptor_identity("server@127.0.0.1");
     let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
-    let _server_handle = thread::spawn(move || {
-        let _ = listener.accept();
-    });
+    let server_handle = thread::spawn(move || listener.accept_with_timeout(Duration::from_secs(5)));
 
     let (local_id, _) = local_identity("client@127.0.0.1");
     let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
@@ -2330,6 +2329,14 @@ fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
         }
         other => panic!("expected TlsHandshakeIo carrying the OCSP rejection; got: {other:?}"),
     }
+
+    // The server worker must finish without panicking, and since the client
+    // aborted the handshake its accept cannot have succeeded.
+    let server_result = server_handle.join().expect("server worker must not panic");
+    assert!(
+        server_result.is_err(),
+        "the server's accept cannot succeed after the client rejected its certificate"
+    );
 }
 
 // ---------------------------------------------------------------------------
