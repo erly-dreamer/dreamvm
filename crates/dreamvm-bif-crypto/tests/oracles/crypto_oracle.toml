@@ -336,9 +336,9 @@ expected_hex = "1ab21d8355cfa17f8e61194831e81a8f22bec8c728fefb747ed035eb5082aa2b
 # ---------------------------------------------------------------------------
 # crypto:hash(blake3, <<"abc">>) -- unknown algorithm.
 #
-# OTP 29.0.5 raises error:{badarg,{"hash.c",111},"Bad digest type"}.
+# The pinned OTP raises error:{badarg,{"hash.c",111},"Bad digest type"}.
 # DREAM now raises the bare atom error:badarg (matching OTP's reason atom,
-# not the full 3-tuple). Probed live against OTP 29.0.5.
+# not the full 3-tuple). Probed live against the pinned OTP.
 # OTP source: lib/crypto/c_src/hash.c:111, get_digest_type() fail.
 # ---------------------------------------------------------------------------
 

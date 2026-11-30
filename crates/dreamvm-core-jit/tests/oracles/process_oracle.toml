@@ -36,7 +36,7 @@ xtask_command = "cargo xtask gen-process-oracle"
 # ---------------------------------------------------------------------------
 # spawn -- process exists in table after spawn
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   Pid = spawn(fun() -> ok end),
 #   is_process_alive(Pid).
 #   -> true
@@ -57,7 +57,7 @@ otp_expr = "is_process_alive(spawn(fun() -> receive after infinity -> ok end end
 # ---------------------------------------------------------------------------
 # linked exit propagates exit signal
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   A links B. A exits with reason `boom`. B (trap_exit=false) dies.
 #
 # BEAM: erl_proc_sig_queue.c handle_exit_signal: abnormal reason +
@@ -81,7 +81,7 @@ otp_expr = "(fun() -> {B, Ref} = spawn_monitor(fun() -> spawn_link(fun() -> exit
 # ---------------------------------------------------------------------------
 # trap_exit converts exit signal to message
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   A sets trap_exit=true. B sends exit signal with reason `boom` to A.
 #   A receives {'EXIT', BPid, boom}.
 #
@@ -105,7 +105,7 @@ otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> process_flag(trap_exit, true
 # ---------------------------------------------------------------------------
 # normal exit silently consumed (trap_exit=false)
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   A links B (trap_exit=false). A exits normally. B is unaffected.
 #
 # BEAM: handle_exit_signal (line 4741): normal reason + non-trapping ->
@@ -127,7 +127,7 @@ otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> {P, R} = spawn_opt(fun() -> 
 # ---------------------------------------------------------------------------
 # monitor receives DOWN on target exit
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   O = self(), Ref = monitor(process, T).
 #   T exits. O's mailbox contains {'DOWN', Ref, process, TPid, normal}.
 #
@@ -149,7 +149,7 @@ otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> T = spawn(fun() -> ok end), 
 # ---------------------------------------------------------------------------
 # demonitor with flush removes pending DOWN
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   Ref = monitor(process, T). T exits (DOWN queued).
 #   demonitor(Ref, [flush]).
 #   Mailbox is empty (DOWN was flushed).
@@ -172,7 +172,7 @@ otp_expr = "(fun() -> Ctrl = self(), spawn(fun() -> T = spawn(fun() -> ok end), 
 # ---------------------------------------------------------------------------
 # kill signal bypasses trap_exit (direct exit/2 kill)
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   process_flag(trap_exit, true). exit(self(), kill) (or exit(Pid, kill)
 #   from another process) terminates the target unconditionally; the EXIT
 #   message is NOT delivered. The recorded exit reason is `killed`.
@@ -199,7 +199,7 @@ otp_expr = "(fun() -> Ctrl = self(), {V, Ref} = spawn_monitor(fun() -> process_f
 # ---------------------------------------------------------------------------
 # normal exit with trap_exit=true delivers an EXIT message
 #
-# Verified against OTP 29.0.5:
+# Verified against the pinned OTP:
 #   process_flag(trap_exit, true). A linked process exits normally.
 #   The trapping process receives {'EXIT', From, normal} and stays alive.
 #

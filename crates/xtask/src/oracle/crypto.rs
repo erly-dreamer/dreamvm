@@ -329,9 +329,9 @@ fn scenarios() -> Vec<Scenario> {
             doc: &[
                 "crypto:hash(blake3, <<\"abc\">>) -- unknown algorithm.",
                 "",
-                "OTP 29.0.5 raises error:{badarg,{\"hash.c\",111},\"Bad digest type\"}.",
+                "The pinned OTP raises error:{badarg,{\"hash.c\",111},\"Bad digest type\"}.",
                 "DREAM now raises the bare atom error:badarg (matching OTP's reason atom,",
-                "not the full 3-tuple). Probed live against OTP 29.0.5.",
+                "not the full 3-tuple). Probed live against the pinned OTP.",
                 "OTP source: lib/crypto/c_src/hash.c:111, get_digest_type() fail.",
             ],
             curated: Some(CuratedEntry {
