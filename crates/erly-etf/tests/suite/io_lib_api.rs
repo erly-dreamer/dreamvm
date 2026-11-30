@@ -1,4 +1,6 @@
-use erly_etf::io_lib::{format, format_chardata, format_with_node_channels, write};
+use erly_etf::io_lib::{
+    format, format_chardata, format_with_node_channels, write, write_limited, write_unicode,
+};
 use erly_etf::{BitBinary, EtfFloat, Term};
 
 fn f(v: f64) -> Term {
@@ -1584,4 +1586,24 @@ fn native_record_fields_count_down_the_depth() {
         assert_eq!(format("~W", &args).unwrap(), write, "~W depth {depth}");
         assert_eq!(format("~P", &args).unwrap(), print, "~P depth {depth}");
     }
+}
+
+#[test]
+fn the_most_negative_depth_writes_binaries_unlimited() {
+    // `io_lib:write/2` with depth -2147483648 on the pinned OTP.
+    let bits = Term::BitBinary(BitBinary::new(vec![1, 0b0010_0000], 3).unwrap());
+    assert_eq!(write_limited(&bin(&[1]), i32::MIN), "<<1>>");
+    assert_eq!(write_limited(&bin(&[1, 2, 3]), i32::MIN), "<<1,2,3>>");
+    assert_eq!(write_limited(&bits, i32::MIN), "<<1,1:3>>");
+}
+
+#[test]
+fn write_unicode_is_the_tw_form() {
+    // `io_lib:write(T, [{encoding, unicode}])` on the pinned OTP.
+    let h_bar_a = atom("\u{127}a");
+    assert_eq!(write_unicode(&h_bar_a), "'\u{127}a'");
+    assert_eq!(
+        write_unicode(&Term::Tuple(vec![h_bar_a.clone(), bin(b"\xc3\xa9")])),
+        "{'\u{127}a',<<195,169>>}"
+    );
 }

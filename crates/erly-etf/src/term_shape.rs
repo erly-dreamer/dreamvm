@@ -339,9 +339,9 @@ pub fn expect_nonneg_integer(t: &Term) -> Result<u64, TermDescription> {
 /// elements.
 ///
 /// Both `Term::Nil` (empty list) and `Term::List` with a `Nil` tail are
-/// accepted. An improper list (non-`Nil` tail) is a shape mismatch and
-/// fails loud: BIF replies that carry an improper list where a proper one
-/// is expected are malformed data, not silently decodable.
+/// accepted. An improper list is a shape mismatch and fails loud: BIF
+/// replies that carry an improper list where a proper one is expected are
+/// malformed data, not silently decodable.
 ///
 /// A returned slice must hold every element, so a proper list built in Rust
 /// whose tail is another `Term::List` is rejected too. Decoded lists never

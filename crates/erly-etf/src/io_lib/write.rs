@@ -120,6 +120,13 @@ pub fn write(term: &Term) -> String {
     write_limited(term, -1)
 }
 
+/// Render a term like [`write`], but in the unicode output encoding:
+/// `io_lib:write(Term, [{encoding, unicode}])`, the `~tw` form. An atom
+/// character above `ÿ` prints as itself, so `'ħ'` renders as `'ħ'`.
+pub fn write_unicode(term: &Term) -> String {
+    write_mode(term, -1, true, false)
+}
+
 /// Render a term in `io_lib:write/1` form with runtime identity channels.
 ///
 /// `node_channel` receives each pid, port, or reference's canonical node name

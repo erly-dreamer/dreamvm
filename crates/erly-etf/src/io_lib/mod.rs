@@ -69,6 +69,9 @@
 //! - [`write`](fn@write): `io_lib:write/1`. Canonical non-pretty term
 //!   rendering (lists always render as `[..]`, with no printable-string
 //!   detection). Unlimited compound traversal is stack-safe.
+//! - [`write_unicode`](fn@write_unicode): `write` in the unicode output
+//!   encoding (`~tw`), so atoms outside Latin-1 print as themselves rather
+//!   than as `\x{...}` escapes.
 //! - [`write_with_node_channels`](fn@write_with_node_channels): the runtime-
 //!   aware `write` form with the same exact identity-channel contract.
 //! - [`write_limited`](fn@write_limited): `io_lib:write/2`. Depth-limited
@@ -113,4 +116,4 @@ pub use format::{
     format, format_chardata, format_chardata_with_printable_range, format_with_node_channels,
     format_with_printable_range,
 };
-pub use write::{PrintableRange, write, write_limited, write_with_node_channels};
+pub use write::{PrintableRange, write, write_limited, write_unicode, write_with_node_channels};
