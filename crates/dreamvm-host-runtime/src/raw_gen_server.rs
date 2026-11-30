@@ -1706,9 +1706,13 @@ fn import_target_callable(inner: &CoreNodeInner, registration: &BeamImportRegist
     ) else {
         return false;
     };
-    inner
+    #[cfg(feature = "beam-core")]
+    let exported = inner
         .current_code_server()
-        .is_some_and(|cs| cs.export_entry_active(module, function, arity))
+        .is_some_and(|cs| cs.export_entry_active(module, function, arity));
+    #[cfg(not(feature = "beam-core"))]
+    let exported = false;
+    exported
         || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
             &inner.atoms,
             module,
