@@ -129,8 +129,14 @@ pub fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
     let mut lines = header_str.split("\r\n");
     let status_line = lines.next().ok_or_else(|| "empty response".to_string())?;
     let mut parts = status_line.splitn(3, ' ');
-    let _version = parts.next().ok_or_else(|| "no HTTP version".to_string())?;
+    let version = parts.next().ok_or_else(|| "no HTTP version".to_string())?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(format!("unsupported protocol token {version:?}"));
+    }
     let status_str = parts.next().ok_or_else(|| "no status code".to_string())?;
+    if status_str.len() != 3 || !status_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("status is not three digits: {status_str:?}"));
+    }
     let status: u16 = status_str
         .parse()
         .map_err(|e| format!("bad status {status_str}: {e}"))?;
@@ -294,6 +300,21 @@ mod tests {
                 .unwrap_err()
                 .contains("truncated body")
         );
+    }
+
+    #[test]
+    fn the_status_line_needs_a_known_protocol_and_a_three_digit_status() {
+        for bad in [
+            "HTTP/1.1 0200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n",
+            "ICY 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(parse_http_response(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        let ok = "HTTP/1.0 204\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(parse_http_response(ok.as_bytes()).unwrap().status, 204);
     }
 
     #[test]

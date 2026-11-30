@@ -264,7 +264,7 @@ impl WsFrame {
     }
 }
 
-/// Wall-clock allowance for one frame search ([`WsClient::read_until`] and
+/// Wall-clock allowance for one frame search ([`WsClient::read_phx_until`] and
 /// friends), shared by every read in the search.
 pub const SEARCH_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -523,41 +523,6 @@ impl WsClient {
             }
         }
         Ok(WsFrame { opcode, payload })
-    }
-
-    /// Read text frames until `pred` returns true (other frames are skipped). The whole search, not each read,
-    /// shares one [`SEARCH_DEADLINE`]; it also stops after `budget` frames.
-    ///
-    /// # Errors
-    ///
-    /// Returns the failing I/O step, or a message naming the exhausted frame
-    /// budget or deadline.
-    pub async fn read_until(
-        &mut self,
-        budget: usize,
-        label: &str,
-        pred: impl Fn(&str) -> bool,
-    ) -> Result<String, String> {
-        let deadline = Instant::now() + SEARCH_DEADLINE;
-        for _ in 0..budget {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let frame = self
-                .read_frame(remaining)
-                .await
-                .map_err(|e| format!("{label}: {e}"))?;
-            // Only a text data frame with strictly valid UTF-8 can match.
-            if frame.opcode != WsOpcode::Text {
-                continue;
-            }
-            if let Ok(text) = std::str::from_utf8(&frame.payload)
-                && pred(text)
-            {
-                return Ok(text.to_owned());
-            }
-        }
-        Err(format!(
-            "{label}: no matching frame within {budget}-frame budget"
-        ))
     }
 
     /// Read Phoenix frames until one decodes to a message `pred` accepts.
