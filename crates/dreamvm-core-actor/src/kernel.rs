@@ -24,13 +24,13 @@ use dreamvm_core_heap::literal_release::{
     CopyTarget, LiteralSource, copy_literal_term, literal_copy_words,
 };
 use dreamvm_core_heap::quota::{IsolateQuotaAccount, with_current_isolate_quota};
-use dreamvm_core_heap::region::for_each_cold_carrier;
+use dreamvm_core_heap::region::{OffHeapBinTable, TurnRead, for_each_cold_carrier};
 use dreamvm_core_heap::{
     OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PORT, ATOM_PROCESS, AtomTable,
-    HDR_COLD_HANDLE, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED,
+    BrandWord, HDR_COLD_HANDLE, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_DETACHED,
     SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
 };
 
@@ -357,13 +357,15 @@ impl DetachedTerm {
             .expect("an unbounded copy is never too large")
     }
 
-    /// [`Self::from_owner`], giving up once the copy passes `max_words` words.
-    /// The copy stops inside its single walk, so a term made of many references
-    /// to one subterm costs at most about `max_words` words to refuse.
+    /// [`Self::from_owner`], giving up before the copy passes `max_words` words.
+    /// The budget covers the slab and the binary prefixes the copy makes, in
+    /// words rounded up. The copy admits each object before allocating it, inside
+    /// its single walk, so a term made of many references to one subterm costs at
+    /// most `max_words` words to refuse.
     ///
     /// # Errors
     ///
-    /// [`TermTooLarge`] when the copied term needs more than `max_words` words.
+    /// [`TermTooLarge`] when the copy needs more than `max_words` words.
     ///
     /// # Panics
     ///
@@ -441,6 +443,7 @@ impl DetachedTerm {
             shares_literal: false,
             keeps_active_area: false,
             max_words,
+            bin_words: 0,
             stop: None,
         };
         let root = copy_owner_to_slab(src, word, &mut out);
@@ -456,6 +459,30 @@ impl DetachedTerm {
             custody: out.custody,
             root,
         }))
+    }
+
+    /// Runs `f` on a read view of `self` in place, without copying the term onto
+    /// a heap: a slab's words are read as they are and its binaries through a
+    /// table of shared handles.
+    pub fn with_read<R>(
+        &self,
+        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
+    ) -> R {
+        let mut bins = OffHeapBinTable::new();
+        let (literals, detached, root): (&[RawWord], &[RawWord], RawWord) = match self {
+            Self::Immediate(word) => (&[], &[], *word),
+            Self::InlineWords { root, len, words } => {
+                (&[], &words[..(*len as usize).min(4)], *root)
+            }
+            Self::Slab(slab) => {
+                for bin in &slab.shared_bins {
+                    bins.alloc_shared_arc(Arc::clone(bin));
+                }
+                (slab.custody.literal_words(), &slab.words, slab.root)
+            }
+        };
+        let read = TurnRead::new([&[], &[], literals, detached], &bins);
+        f(&read, BrandWord::from_raw_unchecked_brand(root))
     }
 
     /// Materializes `self` onto `dst.young`, returning the relocated `RawWord` on `dst`.
@@ -742,7 +769,7 @@ enum DetachStop {
     /// A word did not name a valid object in `src`: an invalid header or an
     /// unknown off-heap binary.
     Malformed,
-    /// The slab grew past [`SlabBuilder::max_words`].
+    /// The copy needed more than [`SlabBuilder::max_words`].
     TooLarge,
 }
 
@@ -757,35 +784,36 @@ struct SlabBuilder {
     shares_literal: bool,
     /// The slab took the carriers of the area being released, sharing a literal in it.
     keeps_active_area: bool,
-    /// The most words the slab may hold.
+    /// The most words the copy may take: its slab words, plus the binary
+    /// prefixes it copies, rounded up to words.
     max_words: usize,
+    /// Words of `max_words` taken by binary prefix copies.
+    bin_words: usize,
     /// Set when the copy stops early; the slab is then incomplete.
     stop: Option<DetachStop>,
 }
 
 impl SlabBuilder {
-    /// Stops the copy with [`DetachStop::TooLarge`] once the slab has passed its
-    /// budget, returning whether it did.
+    /// Admits `words` more slab words and a binary prefix copy of `bin_words`
+    /// words before either is allocated, making room for the slab words. The
+    /// slab doubles as `Vec` does but never past the budget. Past the budget the
+    /// copy stops with [`DetachStop::TooLarge`] and this returns `false`.
     #[inline(always)]
-    fn over_budget(&mut self) -> bool {
-        if self.words.len() > self.max_words {
-            self.stop = Some(DetachStop::TooLarge);
-            return true;
-        }
-        false
-    }
-
-    /// Makes room for `extra` more words, doubling the slab as `Vec` does but
-    /// never past the budget, so a refused copy holds at most its budget and the
-    /// object that passed it.
-    #[inline(always)]
-    fn make_room(&mut self, extra: usize) {
+    fn admit(&mut self, words: usize, bin_words: usize) -> bool {
         let len = self.words.len();
-        let need = len + extra;
+        if len + self.bin_words + words + bin_words > self.max_words {
+            self.stop = Some(DetachStop::TooLarge);
+            return false;
+        }
+        self.bin_words += bin_words;
+        let need = len + words;
         if need > self.words.capacity() {
-            let target = (self.words.capacity() * 2).min(self.max_words).max(need);
+            let target = (self.words.capacity() * 2)
+                .min(self.max_words - self.bin_words)
+                .max(need);
             self.words.reserve_exact(target - len);
         }
+        true
     }
 
     #[inline]
@@ -854,14 +882,13 @@ impl<T: Copy, const N: usize> SmallWorklist<T, N> {
 /// Iteratively copies `word` into `out` with zero `staged` `Vec`s, zero `heads`
 /// `Vec`s, and zero native call-stack recursion. Expands non-literal sharing
 /// (`copy_struct_litopt`) and shares literals when `out.share_literals` is set.
-/// Stops at the first malformed word or once the slab passes `out.max_words`.
+/// Stops at the first malformed word or before the copy passes `out.max_words`.
 fn copy_owner_to_slab(src: &mut RegionOwner, root_word: RawWord, out: &mut SlabBuilder) -> RawWord {
     let mut work: SmallWorklist<(usize, RawWord), 16> =
         SmallWorklist::new((0usize, RawWord::nil()));
 
     let root = copy_owner_node_to_slab(src, root_word, out, &mut work);
     while out.stop.is_none()
-        && !out.over_budget()
         && let Some((patch_idx, child_word)) = work.pop()
     {
         let copied = copy_owner_node_to_slab(src, child_word, out, &mut work);
@@ -888,17 +915,16 @@ fn copy_owner_node_to_slab(
         let mut cur = word;
         let mut prev_tail_slot: Option<usize> = None;
         while heap_ref_tag(cur) == Some(TAG_CONS) && !out.shares(cur) {
-            if out.over_budget() {
-                return RawWord::nil();
-            }
             let Some(&[h, t]) = owner_ref_slice(src, cur).and_then(|s| s.first_chunk::<2>()) else {
                 return out.malformed();
             };
+            if !out.admit(2, 0) {
+                return RawWord::nil();
+            }
             let dst = out.words.len();
             if let Some(tail_slot) = prev_tail_slot {
                 out.words[tail_slot] = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst);
             }
-            out.make_room(2);
             out.words.push(h);
             out.words.push(t);
             if is_heap_ref(h) {
@@ -938,13 +964,19 @@ fn copy_owner_node_to_slab(
             return out.malformed();
         };
         let src_bin_id = bin_w.0 as u32;
+        let copy_words = src
+            .bins
+            .freeze_copy_bytes(src_bin_id, byte_len)
+            .div_ceil(size_of::<RawWord>());
+        if !out.admit(2, copy_words) {
+            return RawWord::nil();
+        }
         let Some(arc) = src.bins.freeze_to_shared(src_bin_id, byte_len) else {
             return out.malformed();
         };
         let slab_bin_id = out.shared_bins.len() as u32;
         out.shared_bins.push(arc);
         let dst_idx = out.words.len();
-        out.make_room(2);
         out.words.push(RawWord::refc_bin_header(byte_len));
         out.words.push(RawWord(slab_bin_id as u64));
         return RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
@@ -953,6 +985,9 @@ fn copy_owner_node_to_slab(
     let Some(obj_slice) = tail.get(..layout.total_words) else {
         return out.malformed();
     };
+    if !out.admit(obj_slice.len(), 0) {
+        return RawWord::nil();
+    }
     if layout.total_words == 2
         && let Some((slot, generation)) = cold_handle_key(&[obj_slice[0], obj_slice[1]])
     {
@@ -961,7 +996,6 @@ fn copy_owner_node_to_slab(
         });
     }
     let dst_idx = out.words.len();
-    out.make_room(obj_slice.len());
     out.words.extend_from_slice(obj_slice);
     for off in layout.traced_start..layout.traced_end {
         let field = out.words[dst_idx + off];
@@ -7127,6 +7161,32 @@ mod kernel_tests {
             DetachedTerm::from_owner_within(&mut owner, sixty, 4096).map(|_| ()),
             Err(TermTooLarge)
         );
+    }
+
+    #[test]
+    fn budgeted_detach_counts_the_binary_prefixes_it_copies() {
+        // Ten references to a 100-byte prefix of a 256-byte writable binary: each
+        // copies the prefix, 13 words, on top of the 11-word tuple and the ten
+        // 2-word binary headers.
+        let mut owner = RegionOwner::with_capacity(32, 0);
+        let bytes = [7u8; 256];
+        let bin_id = owner
+            .bins
+            .alloc_writable(dreamvm_core_heap::region::alloc_tracked_bin_vec(&bytes, 0));
+        let idx = owner.alloc_young(13);
+        let binary = RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx);
+        owner.young[idx] = RawWord::refc_bin_header(100);
+        owner.young[idx + 1] = RawWord(u64::from(bin_id));
+        owner.young[idx + 2] = RawWord::tuple_header(10);
+        owner.young[idx + 3..idx + 13].fill(binary);
+        let tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx + 2);
+        let needed = 11 + 10 * 2 + 10 * 13;
+        assert_eq!(
+            DetachedTerm::from_owner_within(&mut owner, tuple, needed - 1).map(|_| ()),
+            Err(TermTooLarge)
+        );
+        let fits = DetachedTerm::from_owner_within(&mut owner, tuple, needed).expect("fits");
+        assert_eq!(fits.heap_words(), 31);
     }
 
     #[test]

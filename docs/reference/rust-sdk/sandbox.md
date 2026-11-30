@@ -101,6 +101,10 @@ assert_eq!(fact_5, 120);
 | `Decode(DecodeError)` | BEAM return term did not match `Out` |
 | `InvalidInput(String)` | Empty or oversized module/function name or arity over `255` |
 
+A memory refusal anywhere in the sandbox during a call, including in a
+process the script spawned, makes a call that ends in `system_limit` or
+`killed` report `MemoryQuotaExceeded` instead of an exception.
+
 ## Capability rings (`SandboxSurface`)
 
 1. `PureScript`: pure compute, pattern matching, arithmetic, lists, maps,

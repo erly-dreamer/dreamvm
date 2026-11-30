@@ -571,7 +571,7 @@ mod tests {
             for gen_id in 0..8_u16 {
                 let pid = RawWord::pid(slot, gen_id);
                 assert!(
-                    sim.sim.cluster.completed_record(pid).is_none(),
+                    !sim.sim.cluster.has_completed_record(pid),
                     "SimVm retained a completed record for pid slot={slot} gen={gen_id}"
                 );
             }

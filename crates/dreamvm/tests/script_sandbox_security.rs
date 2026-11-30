@@ -946,7 +946,7 @@ fn results_handed_to_the_host_release_their_quota() {
 
 #[test]
 fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
-    const QUOTA: usize = 4 * 1024 * 1024;
+    const QUOTA: usize = 8 * 1024 * 1024;
     let build = |on_exhaustion| {
         ScriptSandbox::builder()
             .with_surface(SandboxSurface::SupervisedActors)
@@ -971,7 +971,22 @@ fn a_raised_reason_larger_than_the_memory_quota_is_refused() {
     assert_eq!(class, "error");
     assert_eq!(reason.display_limited(1024), "{{leaf,leaf},{leaf,leaf}}");
 
-    // 2^40 references to `leaf` cannot be copied out within 4 MiB: the copy
+    // 2^17 references to `leaf` fit: the copies out of the process stay within
+    // the quota on the way to the host.
+    let near = sandbox
+        .eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (17_i64,), 100_000)
+        .expect_err("raise_shared raises");
+    assert!(
+        matches!(near, ScriptEvalError::Exception { .. }),
+        "expected an exception, got {near}"
+    );
+    let peak = sandbox.memory_snapshot().processes_peak_bytes;
+    assert!(
+        peak <= QUOTA,
+        "a fitting reason peaked at {peak} process bytes"
+    );
+
+    // 2^40 references to `leaf` cannot be copied out within 8 MiB: the copy
     // stops at the quota instead of expanding the term.
     let refused =
         sandbox.eval_call::<_, OwnedTerm>("sec_probe", "raise_shared", (40_i64,), 100_000);

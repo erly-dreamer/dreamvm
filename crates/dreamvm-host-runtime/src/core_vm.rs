@@ -2529,7 +2529,7 @@ impl VmIsolate {
                     if let Some(status) = sim2.halt_status() {
                         return Ok(ExecOutcome::Halted(status));
                     }
-                    if turns >= self.config.max_turns && sim2.completed_record(root_pid).is_none() {
+                    if turns >= self.config.max_turns && !sim2.has_completed_record(root_pid) {
                         return Err(IsolateBootError::TurnLimitExceeded {
                             mfa: format!("{module}:{function}/{}", args.len()),
                             max_turns: self.config.max_turns,
@@ -2637,7 +2637,7 @@ impl VmIsolate {
                                 }
                                 let code_progressed = sim.service_code_traps();
                                 if sim.halt_status().is_some()
-                                    || sim.completed_record(root_pid).is_some()
+                                    || sim.has_completed_record(root_pid)
                                 {
                                     return Ok(());
                                 }
@@ -2763,12 +2763,11 @@ impl VmIsolate {
                 let spawned_at = std::time::Instant::now();
                 let res = loop {
                     let (done, halt_opt) = match &self.cluster {
-                        CoreClusterBackend::Multi(pool) => (
-                            pool.completed_record(root_pid).is_some(),
-                            pool.halt_status(),
-                        ),
+                        CoreClusterBackend::Multi(pool) => {
+                            (pool.has_completed_record(root_pid), pool.halt_status())
+                        }
                         CoreClusterBackend::Single(sim) => {
-                            (sim.completed_record(root_pid).is_some(), sim.halt_status())
+                            (sim.has_completed_record(root_pid), sim.halt_status())
                         }
                     };
                     if let Some(status) = halt_opt {

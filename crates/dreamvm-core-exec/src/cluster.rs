@@ -10868,15 +10868,17 @@ impl SchedulerShard {
                     // allocation past the quota, and the process is killed. Without a
                     // quota the copy is unbounded, as in OTP.
                     let quota = dreamvm_core_heap::quota::with_current_isolate_quota(Arc::clone);
-                    let max_words = quota.as_ref().map_or(usize::MAX, |acct| {
-                        acct.remaining_total_bytes() / size_of::<RawWord>()
-                    });
-                    match detach_fault_reasons(actor, &self.atoms, code, max_words) {
+                    let budget = || {
+                        quota.as_ref().map_or(usize::MAX, |acct| {
+                            acct.remaining_total_bytes() / size_of::<RawWord>()
+                        })
+                    };
+                    match detach_fault_reasons(actor, &self.atoms, code, budget) {
                         Ok(reasons) => reasons,
                         Err(TermTooLarge) => {
-                            if let Some(acct) = quota {
+                            if let Some(acct) = &quota {
                                 acct.record_total_bytes_refusal(
-                                    max_words.saturating_add(1) * size_of::<RawWord>(),
+                                    acct.remaining_total_bytes() + size_of::<RawWord>(),
                                     acct.total_live_bytes(),
                                 );
                             }
@@ -12429,24 +12431,20 @@ impl SchedulerShard {
             } else {
                 match reason.as_atom().and_then(|a| self.atoms.resolve(a)) {
                     Some(name) => name,
-                    None => {
-                        let mut tmp = dreamvm_core_heap::RegionOwner::with_capacity(16, 2);
-                        let rw = reason.materialize_into(&mut tmp);
-                        tmp.with_turn_read(rw, |read, _| {
+                    None => reason
+                        .with_read(|read, root| {
                             dreamvm_core_heap::term_printer::render_term(
                                 read,
                                 &self.atoms,
                                 None,
-                                rw,
+                                root.raw(),
                                 64,
                                 Some(256),
                             )
                             .ok()
                             .map(|b| String::from_utf8_lossy(&b).into_owned())
                         })
-                        .flatten()
-                        .unwrap_or_else(|| format!("{reason:?}"))
-                    }
+                        .unwrap_or_else(|| format!("{reason:?}")),
                 }
             };
             let inspected_state = match &actor.exec.home {
@@ -12677,18 +12675,6 @@ impl SchedulerShard {
             core::mem::replace(&mut cold.outbound_monitors, Vec::new_in(OriginAlloc::new()))
         });
 
-        if let Some(rec) = &self.results {
-            rec.lock().unwrap().record(
-                pid,
-                CompletedActorRecord {
-                    normal_return,
-                    uncaught_exception,
-                    exit_reason: reason.clone(),
-                    total_reds,
-                },
-            );
-        }
-
         if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0
             && let Some(cold) = actor.exec.cold_suspended.as_ref()
         {
@@ -12844,6 +12830,19 @@ impl SchedulerShard {
             let reason_atom = reason.as_atom().unwrap_or(ATOM_NORMAL);
             subs.on_actor_exit(pid, reason_atom, &reason, seq_token.as_ref());
         }
+        // Hosts poll for the record rather than inferring it from liveness, so it
+        // can come last and take the reason instead of a copy.
+        if let Some(rec) = &self.results {
+            rec.lock().unwrap().record(
+                pid,
+                CompletedActorRecord {
+                    normal_return,
+                    uncaught_exception,
+                    exit_reason: reason,
+                    total_reds,
+                },
+            );
+        }
     }
 
     pub fn advance_timers_to(&mut self, target_ms: u64) {
@@ -12938,38 +12937,33 @@ fn is_normal_like_exit(reason: &DetachedTerm, atoms: &AtomTable) -> bool {
     if let Some(a) = reason.as_atom() {
         return a == ATOM_NORMAL || atoms.eq_str(a, "shutdown");
     }
-    let mut tmp = RegionOwner::with_capacity(16, 2);
-    let root = reason.materialize_into(&mut tmp);
-    tmp.with_turn_read(root, |read, root| {
+    reason.with_read(|read, root| {
         read.tuple_arity(root) == Some(2)
             && read
                 .tuple_element_1based(root, 1)
                 .and_then(BrandWord::as_atom)
                 .is_some_and(|a| atoms.eq_str(a, "shutdown"))
     })
-    .unwrap_or(false)
 }
 
 /// The uncaught exception and the exit reason of an actor that faulted with
-/// `code`, copied out of its heap in at most `max_words` words together.
+/// `code`, copied out of its heap. Each copy takes at most `budget()` words,
+/// asked for again before the second copy so that it sees what the first used.
 fn detach_fault_reasons(
     actor: &mut Actor,
     atoms: &AtomTable,
     code: u32,
-    max_words: usize,
+    budget: impl Fn() -> usize,
 ) -> Result<(Option<(u32, DetachedTerm)>, DetachedTerm), TermTooLarge> {
     let uncaught = if code == FAULT_UNCAUGHT_EXCEPTION {
         let class = actor.reg(0).as_atom().unwrap_or(ATOM_ERROR);
         let reason = actor.reg(1);
-        let reason = DetachedTerm::from_owner_within(&mut actor.exec.heap, reason, max_words)?;
+        let reason = DetachedTerm::from_owner_within(&mut actor.exec.heap, reason, budget())?;
         Some((class, reason))
     } else {
         None
     };
-    let used = uncaught
-        .as_ref()
-        .map_or(0, |(_, reason)| reason.heap_words());
-    let exit_reason = extract_actor_fault_reason(actor, atoms, code, max_words - used)?;
+    let exit_reason = extract_actor_fault_reason(actor, atoms, code, budget())?;
     Ok((uncaught, exit_reason))
 }
 
@@ -13382,7 +13376,7 @@ impl SimCluster {
                 }
                 if self
                     .target_actor
-                    .is_some_and(|pid| self.completed_record(pid).is_some())
+                    .is_some_and(|pid| self.has_completed_record(pid))
                 {
                     return ClusterFuelStep::TargetCompleted {
                         consumed_reds: consumed,
@@ -13420,7 +13414,7 @@ impl SimCluster {
                 if self.dir.is_real_time_clock() {
                     let waiting_target = self
                         .target_actor
-                        .is_some_and(|pid| self.completed_record(pid).is_none());
+                        .is_some_and(|pid| !self.has_completed_record(pid));
                     if !waiting_target && earliest.is_none() && self.active_on_loads.is_empty() {
                         return ClusterFuelStep::Quiescent {
                             consumed_reds: consumed,
@@ -13520,7 +13514,7 @@ impl SimCluster {
             }
             if self
                 .target_actor
-                .is_some_and(|pid| self.completed_record(pid).is_some())
+                .is_some_and(|pid| self.has_completed_record(pid))
             {
                 return ClusterFuelStep::TargetCompleted {
                     consumed_reds: consumed,
@@ -14117,6 +14111,12 @@ impl SimCluster {
         self.results.lock().unwrap().get(pid).cloned()
     }
 
+    /// Whether a host-spawned process has exited and left its record.
+    #[must_use]
+    pub fn has_completed_record(&self, pid: RawWord) -> bool {
+        self.results.lock().unwrap().get(pid).is_some()
+    }
+
     /// Removes and returns the exit record of a host-spawned process.
     pub fn take_completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.results.lock().unwrap().take(pid)
@@ -14189,7 +14189,7 @@ impl SimCluster {
         let mut idx = 0usize;
         while idx < self.active_on_loads.len() {
             let active = self.active_on_loads[idx];
-            if self.completed_record(active.owner).is_some() {
+            if self.has_completed_record(active.owner) {
                 self.active_on_loads.swap_remove(idx);
                 let loaded = self
                     .finish_staged_on_load(active.module, active.owner)
@@ -14441,7 +14441,7 @@ impl SimCluster {
                 }
                 if self
                     .target_actor
-                    .is_some_and(|pid| self.completed_record(pid).is_some())
+                    .is_some_and(|pid| self.has_completed_record(pid))
                 {
                     return turns;
                 }
@@ -14477,7 +14477,7 @@ impl SimCluster {
                 if self.dir.is_real_time_clock() {
                     let waiting_target = self
                         .target_actor
-                        .is_some_and(|pid| self.completed_record(pid).is_none());
+                        .is_some_and(|pid| !self.has_completed_record(pid));
                     if !waiting_target && earliest.is_none() && self.active_on_loads.is_empty() {
                         break;
                     }
@@ -14916,7 +14916,7 @@ impl SimCluster {
             ));
         };
         let mut steps = 0usize;
-        while steps < max_turns && self.completed_record(owner_pid).is_none() {
+        while steps < max_turns && !self.has_completed_record(owner_pid) {
             let traps = self.service_code_traps();
             if !self.step_one_cluster_turn(reduction_budget) && !traps {
                 break;
@@ -15468,7 +15468,7 @@ impl MultiSchedulerPool {
         self.target_actor.store(pid.0, Ordering::Release);
         let mut guard = self.done_pair.0.lock().unwrap_or_else(|e| e.into_inner());
         let done = loop {
-            if self.halt_status().is_some() || self.completed_record(pid).is_some() {
+            if self.halt_status().is_some() || self.has_completed_record(pid) {
                 break true;
             }
             let now = Instant::now();
@@ -15924,6 +15924,12 @@ impl MultiSchedulerPool {
     /// The exit record of a host-spawned process, once it has exited.
     pub fn completed_record(&self, pid: RawWord) -> Option<CompletedActorRecord> {
         self.results.lock().unwrap().get(pid).cloned()
+    }
+
+    /// Whether a host-spawned process has exited and left its record.
+    #[must_use]
+    pub fn has_completed_record(&self, pid: RawWord) -> bool {
+        self.results.lock().unwrap().get(pid).is_some()
     }
 
     /// Removes and returns the exit record of a host-spawned process.

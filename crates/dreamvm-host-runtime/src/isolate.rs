@@ -1646,7 +1646,7 @@ impl VmIsolate {
                 if let Some(pid) = target_pid
                     && self
                         .sim_cluster_ref()
-                        .is_some_and(|s| s.completed_record(pid).is_some())
+                        .is_some_and(|s| s.has_completed_record(pid))
                 {
                     clear_pending();
                     if let Some(sim) = self.sim_cluster_mut() {

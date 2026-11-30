@@ -334,6 +334,16 @@ impl OffHeapBinTable {
 
     /// Freezes a `Writable` buffer into `Shared(Arc<TrackedBinBox>)` when sent across actors,
     /// returning a cloned `Arc` handle with zero subsequent copies.
+    /// The bytes [`Self::freeze_to_shared`] copies for `id` at `byte_len`: none
+    /// when the slot already holds a shared buffer of exactly that length.
+    #[must_use]
+    pub fn freeze_copy_bytes(&self, id: u32, byte_len: usize) -> usize {
+        match self.slots.get(id as usize).and_then(|s| s.backing.as_ref()) {
+            Some(BinBacking::Shared(arc)) if arc.len() == byte_len => 0,
+            _ => byte_len,
+        }
+    }
+
     pub fn freeze_to_shared(&mut self, id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
         let slot = self.slots.get_mut(id as usize)?;
         match slot.backing.as_ref()? {

@@ -2405,7 +2405,7 @@ impl MultiNodeSimCluster {
 
             if targets
                 .iter()
-                .all(|&(n_idx, pid)| self.nodes[n_idx].completed_record(pid).is_some())
+                .all(|&(n_idx, pid)| self.nodes[n_idx].has_completed_record(pid))
             {
                 break;
             }
@@ -2497,7 +2497,7 @@ impl MultiNodeSimCluster {
                 self.nodes[node_idx].shards[sched_idx].drain_spawns_and_signals();
                 if targets
                     .iter()
-                    .all(|&(n_idx, pid)| self.nodes[n_idx].completed_record(pid).is_some())
+                    .all(|&(n_idx, pid)| self.nodes[n_idx].has_completed_record(pid))
                 {
                     break;
                 }
@@ -3141,12 +3141,12 @@ impl SimFailureKind {
     #[must_use]
     pub fn invariant(ret: &DetachedTerm, atoms: &AtomTable) -> Self {
         Self::InvariantFailed {
-            tag: with_detached_read(ret, |read, root| {
-                read.tuple_element_1based(root, 2)
-                    .map(|reason| term_tag(read, reason, atoms))
-            })
-            .flatten()
-            .unwrap_or_default(),
+            tag: ret
+                .with_read(|read, root| {
+                    read.tuple_element_1based(root, 2)
+                        .map(|reason| term_tag(read, reason, atoms))
+                })
+                .unwrap_or_default(),
         }
     }
 
@@ -3161,43 +3161,30 @@ impl SimFailureKind {
     ) -> Self {
         Self::UncaughtException {
             class: atoms.resolve(class).unwrap_or_default(),
-            tag: with_detached_read(reason, |read, root| term_tag(read, root, atoms))
+            tag: reason.with_read(|read, root| term_tag(read, root, atoms)),
+            location: exit_reason
+                .with_read(|read, root| {
+                    let (frame, _) = read.as_cons(read.tuple_element_1based(root, 2)?)?;
+                    let name = |i| {
+                        read.tuple_element_1based(frame, i)?
+                            .as_atom()
+                            .and_then(|a| atoms.resolve(a))
+                    };
+                    let arity = read.tuple_element_1based(frame, 3)?;
+                    let arity = arity.as_small().or_else(|| {
+                        let mut count = 0;
+                        let mut cell = arity;
+                        while let Some((_, tail)) = read.as_cons(cell) {
+                            count += 1;
+                            cell = tail;
+                        }
+                        Some(count)
+                    })?;
+                    Some(format!("{}:{}/{arity}", name(1)?, name(2)?))
+                })
                 .unwrap_or_default(),
-            location: with_detached_read(exit_reason, |read, root| {
-                let (frame, _) = read.as_cons(read.tuple_element_1based(root, 2)?)?;
-                let name = |i| {
-                    read.tuple_element_1based(frame, i)?
-                        .as_atom()
-                        .and_then(|a| atoms.resolve(a))
-                };
-                let arity = read.tuple_element_1based(frame, 3)?;
-                let arity = arity.as_small().or_else(|| {
-                    let mut count = 0;
-                    let mut cell = arity;
-                    while let Some((_, tail)) = read.as_cons(cell) {
-                        count += 1;
-                        cell = tail;
-                    }
-                    Some(count)
-                })?;
-                Some(format!("{}:{}/{arity}", name(1)?, name(2)?))
-            })
-            .flatten()
-            .unwrap_or_default(),
         }
     }
-}
-
-fn with_detached_read<R>(
-    term: &DetachedTerm,
-    f: impl for<'turn> FnOnce(
-        &dreamvm_core_heap::region::TurnRead<'_, 'turn>,
-        dreamvm_core_word::BrandWord<'turn>,
-    ) -> R,
-) -> Option<R> {
-    let mut scratch = RegionOwner::with_capacity(64, 8);
-    let root = term.materialize_into(&mut scratch);
-    scratch.with_turn_read(root, f)
 }
 
 /// An atom's name, or the name of a tuple's leading atom, else empty.
