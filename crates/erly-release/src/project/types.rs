@@ -45,8 +45,11 @@ pub struct Dep {
     /// Gleam: the requirement in `foo = ">= 1.0.0 and < 2.0.0"` (or the
     /// `version = "..."` field of an inline-table dep).
     ///
-    /// `None` for path deps, git/hg deps that pin via ref rather than a
-    /// version requirement, and bare-atom rebar3 deps (`{deps, [cowboy]}`).
+    /// `None` when the declaration carries no requirement: bare-atom deps
+    /// (`:ranch`, `{deps, [cowboy]}`) and path or VCS deps declared without
+    /// one. A Mix git or path dep keeps its requirement
+    /// (`{:dep, "~> 1.0", git: "..."}`), which Mix checks against the
+    /// fetched version.
     pub requirement: Option<String>,
     /// Where the dependency comes from (registry, git, local path, ...).
     pub source: DepSource,
@@ -64,8 +67,8 @@ pub struct Dep {
 /// Where a declared dependency comes from.
 ///
 /// Mirrors the source-kind vocabulary used by the sibling
-/// `erly-project-probe` (`SourceTag`) and `erly-project-lock`
-/// (`PackageSource`) crates, narrowed to what a static scan of the manifest
+/// `project_probe` (`SourceTag`) and `project_lock` (`PackageSource`)
+/// modules, narrowed to what a static scan of the manifest
 /// can determine without resolving. The `Unknown` variant catches source
 /// kinds this crate does not model in detail, so a source a build tool adds
 /// in a future release surfaces here rather than causing a detection error.
@@ -100,7 +103,8 @@ pub enum DepSource {
     Path(PathBuf),
     /// A source kind whose declaration shape is recognised but not modelled
     /// in detail. The string is the source-kind tag as it appeared in the
-    /// manifest (e.g. an unrecognised Mix dep option key).
+    /// manifest: an unrecognised rebar3 or Gleam source tag, or a Mix source
+    /// option (`git`, `github`, `path`) whose value is not a string literal.
     Unknown(String),
 }
 
@@ -155,7 +159,7 @@ pub struct Project {
     /// Apps within the project.
     pub apps: Vec<App>,
     /// Direct dependencies declared in the build config. Extracted from
-    /// the `deps/0` function in `mix.exs`, the `{deps, [...]}` term in
+    /// the `deps:` project keyword in `mix.exs`, the `{deps, [...]}` term in
     /// `rebar.config`, and the `[dependencies]` / `[dev-dependencies]`
     /// tables in `gleam.toml`. Empty when the project declares no
     /// dependencies.

@@ -1,31 +1,18 @@
 //! Mix project detection (`mix.exs`).
 //!
 //! Recognises single-app and umbrella Mix projects. Does not invoke Mix or
-//! Elixir; all discovery is filesystem + heuristic string scan of `mix.exs`.
-//!
-//! ## App name heuristic
-//!
-//! We scan `mix.exs` for a line containing `app: :<name>`. Mix project
-//! names are Elixir atoms; the canonical form is `app: :my_app`.  After
-//! the colon we grab the contiguous alphanumeric/underscore token. If not
-//! found we fall back to the directory name.
-//!
-//! ## Umbrella detection heuristic
-//!
-//! Either `apps_path:` appearing on a non-comment line in `mix.exs` OR an
-//! `apps/` subdirectory existing at the project root is sufficient.
+//! Elixir; discovery is the filesystem plus a static scan of `mix.exs`.
 //!
 //! ## Source and BEAM dirs
 //!
 //! Single-app:
-//!   source roots = `["lib"]`
+//!   source roots = `["lib"]` (plus `src` when present)
 //!   beam dirs    = `["_build/dev/lib/<app>/ebin"]`
 //!
 //! Umbrella:
-//!   source roots = one `SourceRoot` per subdirectory of `apps/`
-//!   beam dirs    = one `BeamDir` per subdirectory of `apps/`, named
-//!                  `_build/dev/lib/<dir_name>/ebin` (Mix uses the
-//!                  filesystem directory name in the build tree).
+//!   source roots = one `SourceRoot` per child app
+//!   beam dirs    = one `BeamDir` per child app, named
+//!                  `_build/dev/lib/<app>/ebin`.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +24,30 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 /// Returns `Ok(Some(project))` when `mix.exs` is present.
 /// Returns `Ok(None)` when `mix.exs` is absent (not a Mix project).
 /// Returns `Err(_)` when `mix.exs` is present but cannot be read.
+///
+/// # What the scan reads
+///
+/// Mix evaluates `mix.exs` and calls its `project/0` function. The scan
+/// drops comments and reads the literal keyword list that a zero-arity
+/// `def project` returns, taking these keys from it:
+///
+/// - `app:` - an atom literal (`:my_app` or `:"my-app"`) names the project.
+///   Without one, the directory name does.
+/// - `apps_path:` - any value other than `nil` makes the project an
+///   umbrella, as Mix's `umbrella?/1` does. A string literal names the
+///   directory holding the child apps; any other value falls back to `apps`.
+/// - `apps:` - a literal list of atoms selects the umbrella's child apps.
+///   Without one, every subdirectory of the apps directory that contains a
+///   `mix.exs` is a child app, as in Mix.
+/// - `deps:` - a literal list, or a call to a zero-arity function defined in
+///   the same file (`deps: deps()`), whose body contributes the list
+///   literal it starts with.
+///
+/// A value the scan cannot read statically (a module attribute, a function
+/// call with arguments, string interpolation, a sigil, list concatenation)
+/// counts as absent. When `mix.exs` has no literal `project/0` keyword list
+/// at all, an `apps/` directory marks an umbrella and a zero-arity `deps`
+/// function supplies the dependency list.
 pub fn detect_mix(root: &Path) -> Result<Option<Project>, ProjectError> {
     let mix_exs = root.join("mix.exs");
     if !mix_exs.is_file() {
@@ -44,157 +55,93 @@ pub fn detect_mix(root: &Path) -> Result<Option<Project>, ProjectError> {
     }
 
     let content = std::fs::read_to_string(&mix_exs).map_err(|e| io_err(mix_exs.clone(), e))?;
+    let code = strip_comments(&content);
+    let keywords = project_keywords(&code);
 
-    let is_umbrella = sniff_umbrella(root, &content);
-
-    let project = if is_umbrella {
-        load_umbrella(root)?
-    } else {
-        load_single_app(root, &content)?
+    let project = match umbrella(root, keywords.as_deref()) {
+        Some(umbrella) => load_umbrella(root, &code, keywords.as_deref(), &umbrella)?,
+        None => load_single_app(root, &code, keywords.as_deref())?,
     };
 
     Ok(Some(project))
 }
 
-// -- internal helpers ---------------------------------------------------------
+// -- project configuration ----------------------------------------------------
 
-/// Umbrella if `apps_path:` with a non-`nil` value appears on a non-comment
-/// line in `mix.exs` OR an `apps/` subdirectory exists at the project root.
+/// One `key: value` entry of a literal keyword list, both sides trimmed.
+type Keyword<'a> = (&'a str, &'a str);
+
+/// The value of the first `key` entry, as Elixir's `Keyword.get/2` reads it.
+fn keyword<'a>(keywords: &[Keyword<'a>], key: &str) -> Option<&'a str> {
+    keywords.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// The keyword list a zero-arity `project` function returns, in source
+/// order, or `None` when `code` has no such function with a literal list.
+fn project_keywords(code: &str) -> Option<Vec<Keyword<'_>>> {
+    let list = def_list(code, "project")?;
+    Some(
+        split_top_level(list)
+            .into_iter()
+            .filter_map(|entry| split_keyword(entry.trim()))
+            .collect(),
+    )
+}
+
+/// Where an umbrella keeps its child apps.
+struct Umbrella {
+    apps_dir: PathBuf,
+    /// The literal `apps:` selection, when the project declares one.
+    apps: Option<Vec<String>>,
+}
+
+/// The umbrella layout of the project at `root`, or `None` for a single app.
 ///
-/// Mix's `umbrella?/1` tests `config[:apps_path] != nil`; an explicit
-/// `apps_path: nil` is therefore NOT an umbrella project.
-///
-/// Lines whose first non-whitespace character is `#` (Elixir line comments)
-/// are excluded so a commented-out `# apps_path: "custom_apps"` in a
-/// single-app project does not trigger a false umbrella detection.
-fn sniff_umbrella(root: &Path, content: &str) -> bool {
-    // A non-nil `apps_path:` value is a non-whitespace token that is not
-    // the bare atom `nil`.  We accept anything that is not `nil` (or absent).
-    let has_apps_path_key = content
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .any(|l| {
-            if let Some(idx) = l.find("apps_path:") {
-                let after = l[idx + "apps_path:".len()..].trim_start();
-                // Reject the bare `nil` atom as the value.  Accept everything
-                // else (a string path, another atom, etc.).
-                !after.is_empty() && !after.starts_with("nil")
-            } else {
-                false
-            }
+/// Mix's `umbrella?/1` tests `config[:apps_path] != nil`, so a declared
+/// `apps_path` decides. Only when `mix.exs` has no literal project keyword
+/// list does an `apps/` directory stand in for it.
+fn umbrella(root: &Path, keywords: Option<&[Keyword<'_>]>) -> Option<Umbrella> {
+    let Some(keywords) = keywords else {
+        let apps_dir = root.join("apps");
+        return apps_dir.is_dir().then_some(Umbrella {
+            apps_dir,
+            apps: None,
         });
-    has_apps_path_key || root.join("apps").is_dir()
-}
-
-/// Extract the app atom literal from `mix.exs` content.
-///
-/// Scans each line for the substring `app: :`. After the colon we accept:
-///
-/// - The contiguous alphanumeric/underscore token (`app: :my_app,`,
-///   `app: :my_app]`), the conventional shape.
-/// - A double-quoted atom (`app: :"my-app",`), the non-standard but
-///   syntactically valid hyphenated form.
-///
-/// Two structural guards are applied to reduce common false matches:
-///
-/// 1. **Line-comment stripping.** Each line is truncated at the first `#`
-///    character.  Elixir treats `#` as a comment delimiter outside strings;
-///    this removes `app: :old` from inline comment tails.  Residual gap:
-///    `"string with # app: :x"`. String boundaries are not tracked; this is
-///    an acceptable heuristic limit for a substring scanner.
-///
-/// 2. **Curly-brace depth.** A running count of `{` / `}` depth is maintained
-///    as we scan the line.  An `app: :` found inside curly braces (depth > 0)
-///    is nested in a tuple, the shape a dependency option takes, e.g.
-///    `{:dep, "~> 1.0", app: :other}`.  The project-level `app:` key is part
-///    of the keyword list returned by `project/0`, which uses `[...]` not
-///    `{...}`, so it appears at curly-brace depth 0.
-///    Square-bracket depth is intentionally NOT tracked; `[app: :my_app]`
-///    (the project keyword-list form) must be accepted at `[` depth 1.
-///    The depth counter does NOT cross line boundaries; a multi-line dep block
-///    opening on a prior line is a residual gap.
-///
-/// Lines whose first non-whitespace character is `#` (Elixir line comments)
-/// are skipped entirely.
-///
-/// Returns `None` when the pattern is absent (caller falls back to dir name).
-fn sniff_app_name(content: &str) -> Option<String> {
-    for line in content.lines() {
-        if line.trim_start().starts_with('#') {
-            continue;
-        }
-
-        // Strip inline comment: everything from the first `#` onward.
-        let effective = match line.find('#') {
-            Some(pos) => &line[..pos],
-            None => line,
-        };
-
-        // Scan the effective portion, tracking curly-brace depth.
-        let mut brace_depth: usize = 0;
-        let mut remaining = effective;
-        while let Some(idx) = remaining.find("app: :") {
-            // Update brace depth from the characters before this match.
-            for ch in remaining[..idx].chars() {
-                match ch {
-                    '{' => brace_depth = brace_depth.saturating_add(1),
-                    '}' => brace_depth = brace_depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-
-            // Only accept `app: :` outside curly-brace context (depth == 0).
-            // This rejects `{:dep, "~> 1.0", app: :other}` patterns.
-            if brace_depth == 0 {
-                let after_colon = &remaining[idx + "app: :".len()..];
-                if let Some(rest) = after_colon.strip_prefix('"') {
-                    if let Some(end) = rest.find('"') {
-                        let name = &rest[..end];
-                        if !name.is_empty() {
-                            return Some(name.to_string());
-                        }
-                    }
-                    // Malformed or empty quoted atom -- keep scanning.
-                    remaining = &remaining[idx + "app: :".len()..];
-                    continue;
-                }
-                let name: String = after_colon
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() {
-                    return Some(name);
-                }
-            }
-
-            // Advance past this occurrence and continue scanning the line.
-            remaining = &remaining[idx + "app: :".len()..];
-        }
-    }
-    None
-}
-
-/// Resolve the project name from `mix.exs` content or the directory name.
-///
-/// Returns `Err(MixAppNameUnknown)` only when both heuristics fail (i.e.
-/// no `app:` atom literal found AND the directory name is non-UTF-8).
-fn resolve_name(root: &Path, content: &str) -> Result<String, ProjectError> {
-    if let Some(name) = sniff_app_name(content) {
-        return Ok(name);
-    }
-    dir_name_str(root).ok_or_else(|| ProjectError::MixAppNameUnknown {
-        root: root.to_path_buf(),
+    };
+    let apps_path = keyword(keywords, "apps_path").filter(|value| *value != "nil")?;
+    Some(Umbrella {
+        apps_dir: root.join(string_literal(apps_path).unwrap_or_else(|| "apps".to_string())),
+        apps: keyword(keywords, "apps").and_then(atom_list),
     })
 }
 
-/// Return the last component of `path` as a `String`, or `None` if it is
-/// not valid UTF-8.
+/// Resolve the project name from the `app:` keyword or the directory name.
+///
+/// Returns `Err(MixAppNameUnknown)` only when there is no `app:` atom
+/// literal and `root` has no usable final component (none at all, or one
+/// that is not UTF-8).
+fn project_name(root: &Path, keywords: Option<&[Keyword<'_>]>) -> Result<String, ProjectError> {
+    keywords
+        .and_then(|k| keyword(k, "app"))
+        .and_then(atom_literal)
+        .or_else(|| dir_name_str(root))
+        .ok_or_else(|| ProjectError::MixAppNameUnknown {
+            root: root.to_path_buf(),
+        })
+}
+
+/// Return the last component of `path` as a `String`, or `None` if it has
+/// none or it is not valid UTF-8.
 fn dir_name_str(path: &Path) -> Option<String> {
     path.file_name()?.to_str().map(str::to_string)
 }
 
-fn load_single_app(root: &Path, content: &str) -> Result<Project, ProjectError> {
-    let name = resolve_name(root, content)?;
+fn load_single_app(
+    root: &Path,
+    code: &str,
+    keywords: Option<&[Keyword<'_>]>,
+) -> Result<Project, ProjectError> {
+    let name = project_name(root, keywords)?;
 
     // Mix's default `erlc_paths` is `["src"]`, so Mix projects with Erlang
     // sources in `src/` (NIFs, performance-critical code, etc.) are common.
@@ -218,7 +165,7 @@ fn load_single_app(root: &Path, content: &str) -> Result<Project, ProjectError> 
             name: name.clone(),
             root: root.to_path_buf(),
         }],
-        deps: parse_deps(content),
+        deps: declared_deps(code, keywords),
         source_roots,
         beam_dirs: vec![BeamDir {
             path: root
@@ -233,105 +180,93 @@ fn load_single_app(root: &Path, content: &str) -> Result<Project, ProjectError> 
     })
 }
 
-fn load_umbrella(root: &Path) -> Result<Project, ProjectError> {
-    let apps_dir = root.join("apps");
-
-    // Attempt to read the root mix.exs for the umbrella project name and its
-    // shared deps. Fallback to dir name; errors on non-UTF-8 directory name.
-    let mix_exs = root.join("mix.exs");
-    let root_content: Option<String> = if mix_exs.is_file() {
-        Some(std::fs::read_to_string(&mix_exs).map_err(|e| io_err(mix_exs.clone(), e))?)
-    } else {
-        None
-    };
-    let umbrella_name: String = match &root_content {
-        // Umbrella mix.exs rarely declares `app:` (it's not an OTP app), so
-        // fall back to directory name.
-        Some(content) => sniff_app_name(content)
-            .or_else(|| dir_name_str(root))
-            .ok_or_else(|| ProjectError::MixAppNameUnknown {
-                root: root.to_path_buf(),
-            })?,
-        None => dir_name_str(root).ok_or_else(|| ProjectError::MixAppNameUnknown {
-            root: root.to_path_buf(),
-        })?,
-    };
+fn load_umbrella(
+    root: &Path,
+    code: &str,
+    keywords: Option<&[Keyword<'_>]>,
+    umbrella: &Umbrella,
+) -> Result<Project, ProjectError> {
+    let umbrella_name = project_name(root, keywords)?;
     // Umbrella deps are the shared deps declared in the umbrella root
-    // mix.exs. Per-app deps live in each `apps/<app>/mix.exs` and are an
+    // mix.exs. Per-app deps live in each child's mix.exs and are an
     // engineering-bounded deferral (see scope doc): Mix merges them per app,
     // and modelling that merge statically is the same shape as the rebar3
     // per-app deferral.
-    let umbrella_deps = root_content.as_deref().map(parse_deps).unwrap_or_default();
+    let umbrella_deps = declared_deps(code, keywords);
+
+    // Mix lists the apps directory unless `apps:` names the children, and
+    // a missing directory (a fresh checkout) yields no children.
+    let dir_names = match &umbrella.apps {
+        Some(apps) => apps.clone(),
+        None if umbrella.apps_dir.is_dir() => {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&umbrella.apps_dir)
+                .map_err(|e| io_err(umbrella.apps_dir.clone(), e))?
+            {
+                let entry = entry.map_err(|e| io_err(umbrella.apps_dir.clone(), e))?;
+                // Non-UTF-8 directory names cannot be Mix app atoms.
+                if let Some(name) = entry.file_name().to_str() {
+                    names.push(name.to_string());
+                }
+            }
+            names.sort();
+            names
+        }
+        None => Vec::new(),
+    };
 
     let mut apps = Vec::new();
     let mut source_roots = Vec::new();
     let mut beam_dirs = Vec::new();
 
-    // If the `apps/` directory does not exist yet (e.g. fresh checkout before
-    // first build), return a valid umbrella with no child apps.
-    if apps_dir.is_dir() {
-        let mut entries = std::fs::read_dir(&apps_dir)
-            .map_err(|e| io_err(apps_dir.clone(), e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io_err(apps_dir.clone(), e))?;
-        entries.sort_by_key(|e| e.file_name());
+    for dir_name in dir_names {
+        let app_root = umbrella.apps_dir.join(&dir_name);
+        // Mix skips a child directory without a regular `mix.exs`
+        // (`Mix.Project.apps_paths/1`).
+        let app_mix_exs = app_root.join("mix.exs");
+        if !app_mix_exs.is_file() {
+            continue;
+        }
 
-        for entry in entries {
-            let entry_path = entry.path();
-            if !entry_path.is_dir() {
-                continue;
-            }
-            let dir_str = match dir_name_str(&entry_path) {
-                Some(s) => s,
-                None => continue, // skip non-UTF-8 dir names in umbrella apps
-            };
-            if dir_str.starts_with('.') {
-                continue;
-            }
+        // Read the child's `app:` keyword; fall back to the directory name.
+        // A child mix.exs that cannot be read also falls back.
+        let child_name = std::fs::read_to_string(&app_mix_exs)
+            .ok()
+            .and_then(|content| {
+                let child_code = strip_comments(&content);
+                let child_keywords = project_keywords(&child_code)?;
+                keyword(&child_keywords, "app").and_then(atom_literal)
+            })
+            .unwrap_or_else(|| dir_name.clone());
 
-            // Try to sniff the app name from the child mix.exs; fall back to
-            // directory name. We do not propagate child-read errors: if the
-            // child mix.exs is unreadable, we fall back to the directory name.
-            let app_mix_exs = entry_path.join("mix.exs");
-            let child_name: String = app_mix_exs
-                .is_file()
-                .then(|| {
-                    std::fs::read_to_string(&app_mix_exs)
-                        .ok()
-                        .and_then(|c| sniff_app_name(&c))
-                })
-                .flatten()
-                .unwrap_or_else(|| dir_str.clone());
+        apps.push(App {
+            name: child_name.clone(),
+            root: app_root.clone(),
+        });
 
-            apps.push(App {
-                name: child_name.clone(),
-                root: entry_path.clone(),
-            });
-
+        source_roots.push(SourceRoot {
+            path: app_root.join("lib"),
+            app: Some(child_name.clone()),
+        });
+        // Mix's default `erlc_paths` includes `src/`; emit it when present.
+        if app_root.join("src").is_dir() {
             source_roots.push(SourceRoot {
-                path: entry_path.join("lib"),
+                path: app_root.join("src"),
                 app: Some(child_name.clone()),
             });
-            // Mix's default `erlc_paths` includes `src/`; emit it when present.
-            if entry_path.join("src").is_dir() {
-                source_roots.push(SourceRoot {
-                    path: entry_path.join("src"),
-                    app: Some(child_name.clone()),
-                });
-            }
-
-            // Mix uses the filesystem directory name under `apps/` for the
-            // build tree, not the atom name from `mix.exs`.
-            beam_dirs.push(BeamDir {
-                path: root
-                    .join("_build")
-                    .join("dev")
-                    .join("lib")
-                    .join(&dir_str)
-                    .join("ebin"),
-                app: child_name,
-            });
         }
+
+        // Mix names the build directory after the child's `app:`
+        // (`Mix.Project.app_path/1`).
+        beam_dirs.push(BeamDir {
+            path: root
+                .join("_build")
+                .join("dev")
+                .join("lib")
+                .join(&child_name)
+                .join("ebin"),
+            app: child_name,
+        });
     }
 
     Ok(Project {
@@ -348,123 +283,83 @@ fn load_umbrella(root: &Path) -> Result<Project, ProjectError> {
 
 // -- dependency extraction ----------------------------------------------------
 
-/// Parse the dependency list returned by the `deps/0` function in `mix.exs`.
+/// The dependencies the project declares.
 ///
-/// Mix convention places dependencies in a private (or public) zero-arity
-/// `deps` function returning a list of dep tuples, referenced from
-/// `project/0` as `deps: deps()`. We locate the `def deps` / `defp deps`
-/// function body (keyword-balanced `do ... end`), extract its outer list, and
-/// interpret each entry.
+/// The `deps:` project keyword is either a literal list or a call to a
+/// zero-arity function whose body is a literal list (`deps: deps()`). A
+/// `mix.exs` without a literal project keyword list falls back to the
+/// conventional zero-arity `deps` function.
 ///
-/// Returns an empty vec when no `deps` function is found, when its list is
-/// empty, or when an entry cannot be interpreted (individual malformed entries
-/// are skipped, not fatal; detection never errors on odd `mix.exs` content).
-///
-/// This is a structural string scan, not full Elixir evaluation. A `deps`
-/// list built dynamically (comprehensions, conditionals, `++`) is the
-/// documented limitation; the literal-list form covers the auto-generated and
-/// hand-edited common case.
-fn parse_deps(content: &str) -> Vec<Dep> {
-    let Some(body) = deps_function_body(content) else {
-        return Vec::new();
-    };
-    let Some(list) = outer_bracket_list(body) else {
-        return Vec::new();
-    };
-    split_top_level(list, b'[', b']')
-        .iter()
-        .filter_map(|entry| dep_from_entry(entry.trim()))
-        .collect()
-}
-
-/// Extract the body of the `def deps` / `defp deps` function: the text between
-/// its `do` and the matching `end`, using keyword-balanced depth tracking so a
-/// nested `do ... end` (unusual in a deps function but possible) is handled.
-///
-/// Matches `deps` followed by `do` (block form). The `deps(), do: [...]`
-/// inline-keyword form is also handled by falling back to the first `[...]`
-/// after a `deps` token when no `do`-block is found.
-fn deps_function_body(content: &str) -> Option<&str> {
-    // Find a `def deps` or `defp deps` definition. The function name is the
-    // contiguous token `deps` directly preceded by `def ` or `defp `.
-    let def_idx = find_deps_def(content)?;
-    let after = &content[def_idx..];
-
-    // Block form: `... do <body> end`. Find the `do` that opens the block.
-    if let Some(do_off) = find_block_do(after) {
-        let body_start = do_off + 2; // past "do"
-        let body = &after[body_start..];
-        let end = matching_end(body)?;
-        return Some(&body[..end]);
-    }
-
-    // Inline-keyword form: `defp deps, do: [ ... ]`. Take the rest of the
-    // definition line region; the bracket extractor handles the list.
-    Some(after)
-}
-
-/// Find the byte offset of the `deps` function-name token in a `def`/`defp`
-/// definition. Returns the offset of the `d` in `deps`.
-fn find_deps_def(content: &str) -> Option<usize> {
-    let bytes = content.as_bytes();
-    let mut search_from = 0;
-    while let Some(rel) = content[search_from..].find("deps") {
-        let idx = search_from + rel;
-        // `deps` must be a standalone token: the preceding non-space run is
-        // `def` or `defp`, and the following char is not an identifier char.
-        let next_ok = content[idx + 4..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if next_ok && preceded_by_def(bytes, idx) {
-            return Some(idx);
-        }
-        search_from = idx + 4;
-    }
-    None
-}
-
-/// True when the token at `idx` is immediately preceded (modulo spaces) by the
-/// `def` or `defp` keyword.
-fn preceded_by_def(bytes: &[u8], idx: usize) -> bool {
-    let mut j = idx;
-    // Skip spaces / tabs back to the previous token.
-    while j > 0 && (bytes[j - 1] == b' ' || bytes[j - 1] == b'\t') {
-        j -= 1;
-    }
-    // j now sits just past the previous token. Check for `defp` then `def`.
-    let prefix = &bytes[..j];
-    prefix.ends_with(b"defp") || (prefix.ends_with(b"def") && !prefix.ends_with(b"defp"))
-}
-
-/// Find the offset of the block-opening `do` keyword in `s` (a standalone
-/// `do` token), or `None` if the definition uses the inline `do:` keyword
-/// form or no `do` is present before the first list bracket.
-fn find_block_do(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i + 2 <= bytes.len() {
-        if bytes[i] == b'd' && bytes[i + 1] == b'o' {
-            let before_ok = i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t';
-            let after = bytes.get(i + 2).copied();
-            // Standalone `do` (block form): followed by whitespace / newline.
-            // `do:` (inline keyword) is followed by `:` -- not a block opener.
-            let after_block = matches!(after, None | Some(b' ' | b'\t' | b'\n' | b'\r'));
-            if before_ok && after_block {
-                return Some(i);
+/// Returns an empty vec when the list cannot be read statically. Individual
+/// entries that cannot be interpreted are skipped, not fatal: detection
+/// never errors on odd `mix.exs` content.
+fn declared_deps(code: &str, keywords: Option<&[Keyword<'_>]>) -> Vec<Dep> {
+    let list = match keywords {
+        Some(keywords) => keyword(keywords, "deps").and_then(|value| {
+            if value.starts_with('[') {
+                return list_literal(value);
             }
+            let name = value.strip_suffix("()").unwrap_or(value);
+            let is_name = !name.is_empty() && name.bytes().all(is_ident_byte);
+            if is_name { def_list(code, name) } else { None }
+        }),
+        None => def_list(code, "deps"),
+    };
+    list.map(|list| {
+        split_top_level(list)
+            .into_iter()
+            .filter_map(dep_from_entry)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The inner text of the literal list a zero-arity function `name`
+/// returns: `def name do [...] end`, `def name, do: [...]`, or the same with
+/// `defp` or `name()`. `None` when there is no such definition or its body
+/// does not start with a list literal.
+fn def_list<'a>(code: &'a str, name: &str) -> Option<&'a str> {
+    let mut previous = "";
+    for (start, word) in WordScan::new(code) {
+        let is_def = matches!(previous, "def" | "defp") && word == name;
+        previous = word;
+        if !is_def {
+            continue;
         }
-        i += 1;
+        let rest = &code[start + name.len()..];
+        let rest = rest.strip_prefix("()").unwrap_or(rest).trim_start();
+        let body = if let Some(block) = rest
+            .strip_prefix("do")
+            .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            &block[..matching_end(block)?]
+        } else if let Some(inline) = rest
+            .strip_prefix(',')
+            .and_then(|r| r.trim_start().strip_prefix("do:"))
+        {
+            inline
+        } else {
+            // Another arity or clause; keep looking.
+            continue;
+        };
+        return leading_list(body);
     }
     None
 }
 
 /// Given text starting just after a block-opening `do`, return the byte length
 /// up to the matching `end`, tracking nested `do`/`fn ... end` blocks.
+///
+/// A `do:` keyword and an atom such as `:end` open or close nothing.
 fn matching_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut depth: usize = 0;
-    let words = WordScan::new(s);
-    for (start, word) in words {
+    for (start, word) in WordScan::new(s) {
+        let is_atom = start > 0 && bytes[start - 1] == b':';
+        let is_keyword = bytes.get(start + word.len()) == Some(&b':');
+        if is_atom || is_keyword {
+            continue;
+        }
         match word {
             "do" | "fn" => depth += 1,
             "end" if depth == 0 => return Some(start),
@@ -475,54 +370,52 @@ fn matching_end(s: &str) -> Option<usize> {
     None
 }
 
-/// Extract the first top-level `[ ... ]` list from `s`, returning its inner
-/// content (without the surrounding brackets). String contents are respected
-/// so a `[` inside a string does not open a spurious list.
-fn outer_bracket_list(s: &str) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => i = skip_string(bytes, i + 1),
-            b'[' => {
-                let inner_start = i + 1;
-                let end = matching_bracket(bytes, inner_start)?;
-                return Some(&s[inner_start..end]);
-            }
-            _ => i += 1,
-        }
-    }
-    None
+/// The inner text of the list literal `s` starts with (after whitespace).
+fn leading_list(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    s.strip_prefix('[')?;
+    let end = matching_bracket(s.as_bytes(), 1)?;
+    Some(&s[1..end])
+}
+
+/// The inner text of `s` when all of `s` is one list literal.
+fn list_literal(s: &str) -> Option<&str> {
+    let s = s.trim();
+    let inner = leading_list(s)?;
+    (inner.len() + 2 == s.len()).then_some(inner)
 }
 
 /// Find the index of the `]` matching the `[` whose inner content starts at
-/// `start`, honouring nested brackets / braces and string literals.
+/// `start`, honouring nested brackets, braces, parentheses, and literals.
 fn matching_bracket(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth: usize = 0;
     let mut i = start;
     while i < bytes.len() {
-        match bytes[i] {
-            b'"' => i = skip_string(bytes, i + 1),
-            b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b']' if depth == 0 => return Some(i),
-            b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            _ => i += 1,
+        if let Some(end) = literal_end(bytes, i) {
+            i = end;
+            continue;
         }
+        match bytes[i] {
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' if depth == 0 => return Some(i),
+            b']' | b'}' | b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
     }
     None
 }
 
 /// Interpret one entry of the Mix deps list as a [`Dep`].
+///
+/// Mix picks the first SCM that accepts the options: Git (`github:` or
+/// `git:`), then Path (`path:` or `in_umbrella: true`), then Hex for
+/// anything else. A source option whose value is not a literal yields
+/// [`DepSource::Unknown`] carrying the option key.
 fn dep_from_entry(entry: &str) -> Option<Dep> {
+    let entry = entry.trim();
     // Bare atom: `:ranch`.
-    if let Some(rest) = entry.strip_prefix(':') {
-        let name = take_atom(rest)?;
+    if let Some(name) = atom_literal(entry) {
         return Some(Dep {
             name,
             requirement: None,
@@ -533,79 +426,54 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
 
     // Tuple: `{:name, ...}`.
     let inner = entry.strip_prefix('{')?.strip_suffix('}')?;
-    let parts = split_top_level(inner, b'{', b'}');
-    let first = parts.first()?.trim();
-    let name = take_atom(first.strip_prefix(':')?)?;
+    let parts = split_top_level(inner);
+    let (first, rest) = parts.split_first()?;
+    let name = atom_literal(first.trim())?;
 
     let mut requirement = None;
-    let mut source = DepSource::Registry;
-    let mut git_url: Option<String> = None;
-    let mut git_ref: Option<String> = None;
-    let mut hg_url: Option<String> = None;
-    let mut hg_ref: Option<String> = None;
-
-    for part in &parts[1..] {
+    let mut options: Vec<Keyword<'_>> = Vec::new();
+    for part in rest {
         let part = part.trim();
-        // A bare quoted string is the version requirement.
-        if let Some(req) = string_literal(part) {
-            requirement = Some(req);
-            continue;
-        }
-        // Keyword option `key: value`.
-        if let Some((key, value)) = split_keyword(part) {
-            match key {
-                "path" => {
-                    if let Some(p) = string_literal(value) {
-                        source = DepSource::Path(PathBuf::from(p));
-                    }
-                }
-                "github" => {
-                    if let Some(slug) = string_literal(value) {
-                        git_url = Some(slug);
-                    }
-                }
-                "git" => {
-                    if let Some(url) = string_literal(value) {
-                        git_url = Some(url);
-                    }
-                }
-                "hg" => {
-                    if let Some(url) = string_literal(value) {
-                        hg_url = Some(url);
-                    }
-                }
-                "tag" | "branch" | "ref" => {
-                    if let Some(r) = string_literal(value) {
-                        // The ref attaches to whichever vcs source is present;
-                        // record it and resolve after the loop.
-                        git_ref = git_ref.or_else(|| Some(r.clone()));
-                        hg_ref = hg_ref.or(Some(r));
-                    }
-                }
-                // `only:`, `runtime:`, `optional:`, `override:`, etc. -- not
-                // part of declared source/requirement shape.
-                _ => {}
-            }
+        if part.starts_with('"') {
+            // The version requirement.
+            requirement = string_literal(part);
+        } else if let Some(list) = list_literal(part) {
+            // `{:dep, "~> 1.0", [only: :dev]}` spells the options list out.
+            options.extend(
+                split_top_level(list)
+                    .into_iter()
+                    .filter_map(|option| split_keyword(option.trim())),
+            );
+        } else if let Some(option) = split_keyword(part) {
+            options.push(option);
         }
     }
 
-    // Resolve vcs sources (git takes precedence over hg if both somehow
-    // appear; they never co-occur in valid Mix deps).
-    if let Some(url) = git_url {
-        source = DepSource::Git {
-            url,
-            reference: git_ref,
-        };
-        requirement = None;
-    } else if let Some(url) = hg_url {
-        source = DepSource::Hg {
-            url,
-            reference: hg_ref,
-        };
-        requirement = None;
-    } else if matches!(source, DepSource::Path(_)) {
-        requirement = None;
-    }
+    let option = |key| keyword(&options, key);
+    let reference = ["ref", "tag", "branch"]
+        .into_iter()
+        .find_map(option)
+        .and_then(string_literal);
+    let git = [("github", option("github")), ("git", option("git"))]
+        .into_iter()
+        .find_map(|(key, value)| Some((key, value?)));
+
+    let source = if let Some((key, value)) = git {
+        match string_literal(value) {
+            Some(url) => DepSource::Git { url, reference },
+            None => DepSource::Unknown(key.to_string()),
+        }
+    } else if let Some(value) = option("path") {
+        match string_literal(value) {
+            Some(path) => DepSource::Path(PathBuf::from(path)),
+            None => DepSource::Unknown("path".to_string()),
+        }
+    } else if option("in_umbrella") == Some("true") {
+        // `Mix.SCM.Path` resolves an in-umbrella dep to its sibling directory.
+        DepSource::Path(PathBuf::from(format!("../{name}")))
+    } else {
+        DepSource::Registry
+    };
 
     Some(Dep {
         name,
@@ -615,91 +483,179 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
     })
 }
 
-/// Take the leading atom-name characters (`[A-Za-z0-9_]`, plus trailing `?`/`!`
-/// and `@` for node-style atoms) from `s`.
-fn take_atom(s: &str) -> Option<String> {
-    // Quoted atom: `:"my-dep"`.
-    if let Some(rest) = s.strip_prefix('"') {
-        let end = rest.find('"')?;
-        let name = &rest[..end];
-        return (!name.is_empty()).then(|| name.to_string());
-    }
-    let name: String = s
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '@')
-        .collect();
-    (!name.is_empty()).then_some(name)
-}
+// -- literals -----------------------------------------------------------------
 
 /// Parse a `key: value` keyword pair, returning `(key, value)` trimmed.
 /// Only matches the Elixir `key: value` form (atom key without a leading `:`).
-fn split_keyword(part: &str) -> Option<(&str, &str)> {
-    let colon = part.find(':')?;
-    let key = part[..colon].trim();
-    let value = part[colon + 1..].trim();
-    let key_ok = !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_');
-    (key_ok).then_some((key, value))
+fn split_keyword(part: &str) -> Option<Keyword<'_>> {
+    let (key, value) = part.split_once(": ")?;
+    let key = key.trim();
+    let key_ok = !key.is_empty() && key.bytes().all(is_ident_byte);
+    key_ok.then(|| (key, value.trim()))
 }
 
-/// Extract the content of a leading double-quoted string literal in `s`,
-/// returning `None` if `s` does not begin with a `"`.
+/// The atom named by `s` when all of `s` is an atom literal: `:name` (with
+/// an optional trailing `?` or `!`) or `:"quoted name"`.
+fn atom_literal(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(':')?;
+    if rest.starts_with('"') {
+        return string_literal(rest).filter(|name| !name.is_empty());
+    }
+    let ident = rest.strip_suffix(['?', '!']).unwrap_or(rest);
+    let ok = !ident.is_empty() && ident.bytes().all(|b| is_ident_byte(b) || b == b'@');
+    ok.then(|| rest.to_string())
+}
+
+/// The atoms of `s` when all of `s` is a list of atom literals.
+fn atom_list(s: &str) -> Option<Vec<String>> {
+    split_top_level(list_literal(s)?)
+        .into_iter()
+        .map(|entry| atom_literal(entry.trim()))
+        .collect()
+}
+
+/// The text of `s` when all of `s` is one double-quoted string literal.
+///
+/// `\"` and `\\` are decoded. Any other escape, an interpolation, or a
+/// heredoc is not statically readable here and returns `None`.
 fn string_literal(s: &str) -> Option<String> {
-    let rest = s.trim().strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') || s.starts_with("\"\"\"") {
+        return None;
+    }
+    if quoted_end(bytes, 1, b'"')? != bytes.len() {
+        return None;
+    }
+    let body = &s[1..s.len() - 1];
+    if body.contains("#{") {
+        return None;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next()? {
+                escaped @ ('"' | '\\') => out.push(escaped),
+                _ => return None,
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
 }
 
-/// Split `s` on top-level commas, ignoring commas nested inside `[]` / `{}`
-/// pairs and string literals. `open` / `close` are the bracket pair the caller
-/// is already inside (so a nested same-kind pair increments depth correctly).
-fn split_top_level(s: &str, open: u8, close: u8) -> Vec<&str> {
+/// Split `s` on top-level commas, ignoring commas nested inside brackets,
+/// braces, or parentheses and inside literals. Blank pieces are dropped.
+fn split_top_level(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut parts = Vec::new();
     let mut depth: usize = 0;
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' {
-            i = skip_string(bytes, i + 1);
+        if let Some(end) = literal_end(bytes, i) {
+            i = end;
             continue;
         }
-        if c == open || c == b'[' || c == b'{' {
-            depth += 1;
-        } else if c == close || c == b']' || c == b'}' {
-            depth = depth.saturating_sub(1);
-        } else if c == b',' && depth == 0 {
-            parts.push(&s[start..i]);
-            start = i + 1;
+        match bytes[i] {
+            b'[' | b'{' | b'(' => depth += 1,
+            b']' | b'}' | b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
         }
         i += 1;
     }
-    if start <= s.len() {
-        let tail = s[start..].trim();
-        if !tail.is_empty() {
-            parts.push(&s[start..]);
-        }
-    }
+    parts.push(&s[start..]);
+    parts.retain(|part| !part.trim().is_empty());
     parts
 }
 
-/// Return the index just past the closing `"` of a string whose content starts
-/// at `i`, honouring `\"` escapes.
-fn skip_string(bytes: &[u8], mut i: usize) -> usize {
+// -- lexical scan -------------------------------------------------------------
+//
+// The scan understands only what it needs to find keyword lists and
+// `do ... end` blocks: comments, string and charlist literals (including
+// heredocs), and character literals. Sigils are not recognised.
+
+/// Return `content` with every comment removed. A `#` outside a literal
+/// starts a comment that runs to the end of its line.
+fn strip_comments(content: &str) -> String {
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut kept = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = literal_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            out.push_str(&content[kept..i]);
+            i = bytes[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |offset| i + offset);
+            kept = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&content[kept..]);
+    out
+}
+
+/// When `bytes[i]` opens a literal, the index just past its end (the input
+/// length when it is unterminated). Recognises double-quoted strings and
+/// single-quoted charlists, their triple-quoted heredoc forms, and
+/// character literals such as `?#` outside identifiers like `valid?`.
+fn literal_end(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        quote @ (b'"' | b'\'') => {
+            let triple = [quote; 3];
+            if bytes[i..].starts_with(&triple) {
+                let body = i + 3;
+                let close = bytes[body..].windows(3).position(|w| w == triple);
+                return Some(close.map_or(bytes.len(), |offset| body + offset + 3));
+            }
+            Some(quoted_end(bytes, i + 1, quote).unwrap_or(bytes.len()))
+        }
+        b'?' if i == 0 || !is_ident_byte(bytes[i - 1]) => {
+            let width = if bytes.get(i + 1) == Some(&b'\\') {
+                3
+            } else {
+                2
+            };
+            Some((i + width).min(bytes.len()))
+        }
+        _ => None,
+    }
+}
+
+/// The index just past the closing `quote` of a literal whose content
+/// starts at `i`, honouring backslash escapes, or `None` when unterminated.
+fn quoted_end(bytes: &[u8], mut i: usize, quote: u8) -> Option<usize> {
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => i += 2,
-            b'"' => return i + 1,
+            b'\\' => i += 2,
+            b if b == quote => return Some(i + 1),
             _ => i += 1,
         }
     }
-    i
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Iterator over identifier words in a string with their start offsets, used
 /// for keyword-balanced `do`/`end` scanning. Words are maximal runs of
-/// `[A-Za-z0-9_]`; everything else (including string contents) is skipped, but
-/// string literals are stepped over so an `end` inside a string is not counted.
+/// `[A-Za-z0-9_]`; literals are stepped over so an `end` inside a string is
+/// not counted.
 struct WordScan<'a> {
     bytes: &'a [u8],
     src: &'a str,
@@ -721,16 +677,13 @@ impl<'a> Iterator for WordScan<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while self.i < self.bytes.len() {
-            let c = self.bytes[self.i];
-            if c == b'"' {
-                self.i = skip_string(self.bytes, self.i + 1);
+            if let Some(end) = literal_end(self.bytes, self.i) {
+                self.i = end;
                 continue;
             }
-            if c.is_ascii_alphanumeric() || c == b'_' {
+            if is_ident_byte(self.bytes[self.i]) {
                 let start = self.i;
-                while self.i < self.bytes.len()
-                    && (self.bytes[self.i].is_ascii_alphanumeric() || self.bytes[self.i] == b'_')
-                {
+                while self.i < self.bytes.len() && is_ident_byte(self.bytes[self.i]) {
                     self.i += 1;
                 }
                 return Some((start, &self.src[start..self.i]));
@@ -748,137 +701,133 @@ impl<'a> Iterator for WordScan<'a> {
 mod tests {
     use super::*;
 
-    // sniff_app_name -----------------------------------------------------------
+    /// The `app:` atom literal of `src`'s project keyword list.
+    fn app_name(src: &str) -> Option<String> {
+        let code = strip_comments(src);
+        let keywords = project_keywords(&code)?;
+        keyword(&keywords, "app").and_then(atom_literal)
+    }
+
+    /// Wrap keyword-list text in a block-form `def project`.
+    fn project_src(items: &str) -> String {
+        format!(
+            "defmodule X.MixProject do\n  def project do\n    [\n      {items}\n    ]\n  end\nend\n"
+        )
+    }
+
+    fn is_umbrella(root: &Path, src: &str) -> bool {
+        let code = strip_comments(src);
+        umbrella(root, project_keywords(&code).as_deref()).is_some()
+    }
+
+    /// Dependencies declared in `src`, as `detect_mix` reads them.
+    fn parse_deps(src: &str) -> Vec<Dep> {
+        let code = strip_comments(src);
+        declared_deps(&code, project_keywords(&code).as_deref())
+    }
+
+    // app name -----------------------------------------------------------------
 
     #[test]
-    fn sniff_app_name_basic() {
-        let src = "defmodule MyApp.MixProject do\n  def project do\n    [\n      app: :my_app,\n      version: \"0.1.0\",\n    ]\n  end\nend\n";
-        assert_eq!(sniff_app_name(src), Some("my_app".to_string()));
+    fn app_name_basic() {
+        let src = project_src("app: :my_app,\n      version: \"0.1.0\",");
+        assert_eq!(app_name(&src), Some("my_app".to_string()));
     }
 
     #[test]
-    fn sniff_app_name_no_trailing_comma() {
-        let src = "    app: :hello_world\n";
-        assert_eq!(sniff_app_name(src), Some("hello_world".to_string()));
+    fn app_name_inline_project() {
+        let src = "def project, do: [app: :inline_app, version: \"0.1.0\"]\n";
+        assert_eq!(app_name(src), Some("inline_app".to_string()));
     }
 
     #[test]
-    fn sniff_app_name_missing() {
-        let src = "defmodule X do\nend\n";
-        assert_eq!(sniff_app_name(src), None);
+    fn app_name_missing() {
+        assert_eq!(app_name("defmodule X do\nend\n"), None);
+        assert_eq!(app_name(&project_src("version: \"0.1.0\"")), None);
     }
 
     #[test]
-    fn sniff_app_name_inline_bracket() {
-        // `[app: :my_app, version: ...]` form.
-        let src = "    [app: :inline_app, version: \"0.1.0\"]\n";
-        assert_eq!(sniff_app_name(src), Some("inline_app".to_string()));
-    }
-
-    #[test]
-    fn sniff_app_name_quoted_hyphenated() {
+    fn app_name_quoted_hyphenated() {
         // Non-standard but syntactically valid: `:"my-app"` admits
         // characters bare-atom syntax does not (hyphen, dot, etc.).
-        let src = "      app: :\"my-app\",\n";
-        assert_eq!(sniff_app_name(src), Some("my-app".to_string()));
+        let src = project_src("app: :\"my-app\",");
+        assert_eq!(app_name(&src), Some("my-app".to_string()));
     }
 
     #[test]
-    fn sniff_app_name_quoted_empty_falls_through() {
-        let src = "      app: :\"\",\n";
-        assert_eq!(sniff_app_name(src), None);
+    fn app_name_quoted_empty_is_absent() {
+        assert_eq!(app_name(&project_src("app: :\"\",")), None);
     }
 
     #[test]
-    fn sniff_app_name_comment_before_real_declaration() {
-        // A commented-out `# app: :deprecated_app` must not shadow the real
-        // `app: :real_app` below it.
-        let src = "# app: :deprecated_app\ndefmodule MyApp.MixProject do\n  def project do\n    [app: :real_app, version: \"0.1.0\"]\n  end\nend\n";
-        assert_eq!(sniff_app_name(src), Some("real_app".to_string()));
+    fn app_name_attribute_is_not_static() {
+        assert_eq!(app_name(&project_src("app: @app,")), None);
     }
 
     #[test]
-    fn sniff_app_name_only_comment_returns_none() {
-        // Only a comment line -- no live declaration -- must return None.
-        let src = "# app: :ghost_app\ndefmodule X do\nend\n";
-        assert_eq!(sniff_app_name(src), None);
+    fn app_name_ignores_comments() {
+        let src = "# app: :deprecated_app\ndefmodule X.MixProject do\n  def project do\n    [app: :real_app, version: \"0.1.0\"] # app: :old_name\n  end\nend\n";
+        assert_eq!(app_name(src), Some("real_app".to_string()));
+        let commented = project_src("# app: :ghost_app\n      version: \"0.1.0\"");
+        assert_eq!(app_name(&commented), None);
     }
 
-    // sniff_umbrella -----------------------------------------------------------
+    #[test]
+    fn app_name_skips_app_key_inside_dep_tuple() {
+        let src = project_src("deps: [{:foo, \"~> 1.0\", app: :wrong_dep}],\n      app: :real_app");
+        assert_eq!(app_name(&src), Some("real_app".to_string()));
+    }
 
     #[test]
-    fn sniff_umbrella_via_apps_path() {
+    fn app_name_skips_app_text_inside_a_string() {
+        let src = project_src("description: \"app: :fake\",\n      app: :live_app");
+        assert_eq!(app_name(&src), Some("live_app".to_string()));
+    }
+
+    // umbrella -----------------------------------------------------------------
+
+    #[test]
+    fn umbrella_via_apps_path() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(sniff_umbrella(dir.path(), "apps_path: \"apps\""));
+        assert!(is_umbrella(dir.path(), &project_src("apps_path: \"apps\"")));
     }
 
     #[test]
-    fn sniff_umbrella_apps_path_commented_out_not_umbrella() {
-        // A commented-out `# apps_path: "custom_apps"` must not trigger
-        // umbrella detection on a plain single-app project.
+    fn umbrella_apps_path_commented_out_is_single_app() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!sniff_umbrella(
-            dir.path(),
-            "# apps_path: \"custom_apps\"  # planning to move to umbrella\ndefmodule MyApp.MixProject do\n  def project do\n    [app: :my_app, version: \"0.1.0\"]\n  end\nend\n"
-        ));
+        let src = project_src("# apps_path: \"custom_apps\",\n      app: :my_app");
+        assert!(!is_umbrella(dir.path(), &src));
     }
 
     #[test]
-    fn sniff_umbrella_via_apps_dir() {
+    fn umbrella_via_apps_dir_without_project_keywords() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("apps")).unwrap();
-        assert!(sniff_umbrella(dir.path(), ""));
+        assert!(is_umbrella(dir.path(), ""));
     }
 
     #[test]
-    fn sniff_not_umbrella() {
+    fn not_umbrella() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!sniff_umbrella(dir.path(), "[app: :my_app]"));
+        assert!(!is_umbrella(dir.path(), &project_src("app: :my_app")));
     }
 
     #[test]
-    fn sniff_umbrella_apps_path_nil_is_not_umbrella() {
+    fn umbrella_apps_path_nil_is_single_app() {
         // Mix's umbrella?/1 checks config[:apps_path] != nil.
-        // `apps_path: nil` must NOT trigger umbrella detection.
         let dir = tempfile::tempdir().unwrap();
-        assert!(!sniff_umbrella(dir.path(), "apps_path: nil"));
+        assert!(!is_umbrella(dir.path(), &project_src("apps_path: nil")));
     }
 
-    // sniff_app_name: inline comment guard ----------------------------------
+    // lexical scan -------------------------------------------------------------
 
     #[test]
-    fn sniff_app_name_inline_comment_ignored() {
-        // The `# app: :old_name` after the `#` is a comment in Elixir.
-        // Only the part before `#` is live code; no app: key is present.
-        let src = "[version: \"0.1.0\"] # app: :old_name\n";
-        assert_eq!(sniff_app_name(src), None);
-    }
-
-    #[test]
-    fn sniff_app_name_real_key_before_inline_comment() {
-        // The real key appears before the `#`; the text after is a comment.
-        let src = "  app: :real_app,  # was :old_app\n";
-        assert_eq!(sniff_app_name(src), Some("real_app".to_string()));
-    }
-
-    // sniff_app_name: brace-depth guard (F-0001 / F-0004) -------------------
-
-    #[test]
-    fn sniff_app_name_skips_app_key_inside_dep_tuple() {
-        // `app: :wrong_dep` is nested inside a `{...}` dep tuple.
-        // The real `app: :real_app` is at the top level (depth 0).
-        let src = "  deps: [{:foo, \"~> 1.0\", app: :wrong_dep}]\n  app: :real_app\n";
-        assert_eq!(sniff_app_name(src), Some("real_app".to_string()));
-    }
-
-    #[test]
-    fn sniff_app_name_skips_app_in_string_via_brace_depth() {
-        // An `app: :x` that happens to appear at depth 0 but inside a string
-        // literal is a residual gap (string-boundary awareness is out of scope
-        // for this heuristic).  This test documents the inline-comment guard
-        // only: `# app: :old` is stripped and the live key is found.
-        let src = "  app: :live_app  # doc: app: :old\n";
-        assert_eq!(sniff_app_name(src), Some("live_app".to_string()));
+    fn strip_comments_keeps_hashes_inside_literals() {
+        let src = "a = \"x # y\" # gone\nb = ?# # gone\nc = '#' \"\"\"\n# kept\n\"\"\"\n";
+        assert_eq!(
+            strip_comments(src),
+            "a = \"x # y\" \nb = ?# \nc = '#' \"\"\"\n# kept\n\"\"\"\n"
+        );
     }
 
     // detect_mix ---------------------------------------------------------------
@@ -1150,5 +1099,198 @@ mod tests {
         // `:"my-dep"` hyphenated quoted atom.
         let deps = parse_deps(&deps_src("[{:\"my-dep\", \"~> 1.0\"}]"));
         assert_eq!(deps[0].name, "my-dep");
+    }
+
+    #[test]
+    fn parse_deps_inline_form_does_not_read_a_later_block() {
+        let src = "defmodule X.MixProject do\n  use Mix.Project\n  def project, do: [app: :x, deps: deps()]\n  defp deps, do: [{:jason, \"~> 1.4\"}]\n  defp aliases do\n    [setup: [\"deps.get\"]]\n  end\nend\n";
+        let deps = parse_deps(src);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "jason");
+    }
+
+    #[test]
+    fn parse_deps_follows_the_project_deps_keyword() {
+        let src = "defmodule X.MixProject do\n  def project, do: [app: :x, deps: project_deps()]\n  defp project_deps, do: [{:a, \"~> 1.0\"}]\nend\n";
+        let deps = parse_deps(src);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "a");
+    }
+
+    #[test]
+    fn parse_deps_reads_an_inline_project_deps_list() {
+        let src = "def project, do: [app: :x, deps: [{:a, \"~> 1.0\"}, :b]]\n";
+        let names: Vec<String> = parse_deps(src).into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn parse_deps_ignores_keywords_in_comments() {
+        let src = "defp deps do\n    # deps end up in mix.lock; do not edit by hand\n    [{:jason, \"~> 1.4\"}]\n  end\n";
+        let deps = parse_deps(src);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "jason");
+    }
+
+    #[test]
+    fn parse_deps_keeps_entries_after_comment_lines() {
+        // The `mix new` template comments, with real deps added after them.
+        let list = "[\n      # {:dep_from_hexpm, \"~> 0.3.0\"},\n      \
+                    # {:dep_from_git, git: \"https://github.com/elixir-lang/my_dep.git\", tag: \"0.1.0\"}\n      \
+                    {:jason, \"~> 1.4\"}, # json\n      \
+                    {:plug, \"~> 1.16\"}\n    ]";
+        let names: Vec<String> = parse_deps(&deps_src(list))
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(names, ["jason", "plug"]);
+    }
+
+    #[test]
+    fn parse_deps_reads_a_bracketed_options_list() {
+        let deps = parse_deps(&deps_src(
+            "[{:c, \"~> 1.0\", [only: :dev, path: \"../c\"]}]",
+        ));
+        assert_eq!(deps[0].source, DepSource::Path(PathBuf::from("../c")));
+        assert_eq!(deps[0].requirement.as_deref(), Some("~> 1.0"));
+    }
+
+    #[test]
+    fn parse_deps_keeps_the_requirement_of_scm_deps() {
+        // Mix checks the requirement against a git or path dep's version.
+        let deps = parse_deps(&deps_src(
+            "[{:g, \"~> 2.0\", git: \"https://x/g.git\"}, {:p, \"~> 1.0\", path: \"../p\"}]",
+        ));
+        assert_eq!(dep(&deps, "g").requirement.as_deref(), Some("~> 2.0"));
+        assert_eq!(dep(&deps, "p").requirement.as_deref(), Some("~> 1.0"));
+    }
+
+    #[test]
+    fn parse_deps_in_umbrella_is_a_sibling_path() {
+        let deps = parse_deps(&deps_src("[{:sibling, in_umbrella: true}]"));
+        assert_eq!(deps[0].source, DepSource::Path(PathBuf::from("../sibling")));
+    }
+
+    #[test]
+    fn parse_deps_hg_option_is_not_a_mix_scm() {
+        // Mix has no hg SCM; such a dep falls through to Hex.
+        let deps = parse_deps(&deps_src("[{:h, \"~> 1.0\", hg: \"https://x/h\"}]"));
+        assert_eq!(deps[0].source, DepSource::Registry);
+    }
+
+    #[test]
+    fn parse_deps_decodes_escaped_quotes() {
+        let deps = parse_deps(&deps_src("[{:p, path: \"odd\\\"dir\"}]"));
+        assert_eq!(deps[0].source, DepSource::Path(PathBuf::from("odd\"dir")));
+    }
+
+    // project keywords -------------------------------------------------------
+
+    fn write(dir: &Path, rel: &str, content: &str) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn child_mix_exs(app: &str) -> String {
+        format!(
+            "defmodule C.MixProject do\n  def project, do: [app: :{app}, version: \"0.1.0\"]\nend\n"
+        )
+    }
+
+    fn app_names(project: &Project) -> Vec<&str> {
+        project.apps.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn detect_mix_umbrella_uses_the_configured_apps_path() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "defmodule U.MixProject do\n  def project, do: [apps_path: \"components\"]\nend\n",
+        );
+        write(
+            dir.path(),
+            "components/alpha/mix.exs",
+            &child_mix_exs("alpha"),
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["alpha"]);
+        assert_eq!(project.apps[0].root, dir.path().join("components/alpha"));
+    }
+
+    #[test]
+    fn detect_mix_apps_path_text_in_a_string_is_not_an_umbrella() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "defmodule X.MixProject do\n  def project do\n    [app: :x, description: \"no apps_path: \\\"apps\\\" here\"]\n  end\nend\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["x"]);
+    }
+
+    #[test]
+    fn detect_mix_reads_the_project_app_not_a_dep_option() {
+        // The formatter splits a long dep tuple, leaving `app:` on its own line.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "defmodule X.MixProject do\n  defp deps do\n    [\n      {:dep, \"~> 1.0\",\n       app: :other}\n    ]\n  end\n  def project, do: [app: :real, deps: deps()]\nend\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(project.name, "real");
+    }
+
+    #[test]
+    fn detect_mix_quoted_app_name_may_contain_a_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project, do: [app: :\"my#app\"]\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(project.name, "my#app");
+    }
+
+    #[test]
+    fn detect_mix_umbrella_skips_child_dirs_without_mix_exs() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project, do: [apps_path: \"apps\"]\n",
+        );
+        write(dir.path(), "apps/alpha/mix.exs", &child_mix_exs("alpha"));
+        write(dir.path(), "apps/notes/README.md", "not an app\n");
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["alpha"]);
+    }
+
+    #[test]
+    fn detect_mix_umbrella_honours_an_apps_list() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project, do: [apps_path: \"apps\", apps: [:bravo]]\n",
+        );
+        write(dir.path(), "apps/alpha/mix.exs", &child_mix_exs("alpha"));
+        write(dir.path(), "apps/bravo/mix.exs", &child_mix_exs("bravo"));
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["bravo"]);
+    }
+
+    #[test]
+    fn detect_mix_apps_dir_without_apps_path_is_a_single_app() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "mix.exs", "def project, do: [app: :solo]\n");
+        write(dir.path(), "apps/alpha/mix.exs", &child_mix_exs("alpha"));
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["solo"]);
     }
 }

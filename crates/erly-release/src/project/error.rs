@@ -24,8 +24,9 @@ pub enum ProjectError {
     #[error("failed to parse gleam.toml: {detail}")]
     GleamConfigParse { detail: String },
 
-    /// `mix.exs` heuristic scan could not find an `app:` key AND the
-    /// directory name was non-UTF-8 (so the directory-name fallback failed).
+    /// The `mix.exs` scan found no `app:` atom literal AND the root path has
+    /// no UTF-8 final component (none at all, or a non-UTF-8 one), so the
+    /// directory-name fallback failed.
     #[error("could not determine Mix app name at `{root}`")]
     MixAppNameUnknown { root: PathBuf },
 

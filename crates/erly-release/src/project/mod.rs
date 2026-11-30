@@ -46,25 +46,26 @@
 //! `Ok(Some(project))` on success, and `Err(_)` when a marker is present
 //! but cannot be read or parsed.
 //!
-//! # Related crates
+//! # Related modules
 //!
-//! - `erly-project-probe` - resolves dependencies by invoking the build
-//!   tool, for cases this crate's heuristic scan cannot handle (macros,
+//! - [`crate::project_probe`] - resolves dependencies by invoking the build
+//!   tool, for cases this module's heuristic scan cannot handle (macros,
 //!   dynamic config).
-//! - `erly-project-lock` - reads resolved dependency trees from lock
+//! - [`crate::project_lock`] - reads locked dependency sets from lock
 //!   files.
 //!
 //! # Runtime stance and limitations
 //!
 //! Filesystem reads only; no subprocess invocation, no async, no logging.
-//! The crate works on machines without `mix`, `rebar3`, or `gleam`
+//! Detection works on machines without `mix`, `rebar3`, or `gleam`
 //! installed.
 //!
 //! Detection is heuristic: build configuration files are read as text and
 //! scanned for known shapes. Config that computes values dynamically (a
-//! `mix.exs` that calls functions to build its `deps/0` list, a
-//! `rebar.config` that uses macros) is not evaluated. Callers that need
-//! exact resolution of such configs should use `erly-project-probe`.
+//! `mix.exs` whose `project/0` or `deps` list is built by function calls,
+//! a `rebar.config` that uses macros) is not evaluated; [`detect_mix`]
+//! documents exactly which `mix.exs` forms it reads. Callers that need
+//! exact resolution of such configs should use [`crate::project_probe`].
 
 mod detect;
 mod error;

@@ -42,7 +42,11 @@ fn mix_fallback_to_dir_name() {
 #[test]
 fn mix_umbrella_detection_via_apps_path_key() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("mix.exs"), "[apps_path: \"apps\"]\n").unwrap();
+    std::fs::write(
+        dir.path().join("mix.exs"),
+        "defmodule U.MixProject do\n  def project, do: [apps_path: \"apps\"]\nend\n",
+    )
+    .unwrap();
     // No apps/ dir yet.
     let project = detect_mix(dir.path()).unwrap().unwrap();
     assert_eq!(project.build_tool, BuildTool::Mix);
@@ -52,7 +56,8 @@ fn mix_umbrella_detection_via_apps_path_key() {
 #[test]
 fn mix_umbrella_detection_via_apps_dir() {
     let dir = tempfile::tempdir().unwrap();
-    // mix.exs does NOT mention apps_path, but apps/ dir exists.
+    // mix.exs has no literal `project/0` keyword list to read `apps_path`
+    // from, so the apps/ dir is the umbrella signal.
     std::fs::write(dir.path().join("mix.exs"), "[version: \"0.1.0\"]\n").unwrap();
     std::fs::create_dir(dir.path().join("apps")).unwrap();
 
