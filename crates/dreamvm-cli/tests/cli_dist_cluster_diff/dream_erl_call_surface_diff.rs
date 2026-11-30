@@ -5,7 +5,7 @@
 //! `erl_call` is the shell's way into a running node: it joins the cluster as a
 //! hidden node, runs one `rpc:call`, prints the reply, and exits. Scripts read
 //! all three of its channels, so all three are compared here against the pinned
-//! `erl_interface` binary -- stdout, stderr, and the exit status -- for every
+//! `erl_interface` binary (stdout, stderr, and the exit status) for every
 //! command form. OTP is the oracle (ADR 0008).
 //!
 //! Both engines are driven against the **same running node**, so a difference
@@ -28,7 +28,7 @@
 //! Exactly one substitution is applied before comparing: `erl_call` interpolates
 //! `argv[0]` into every usage line, and the two binaries necessarily live at
 //! different paths, so each program's own path becomes `PROG`. Nothing else is
-//! rewritten -- the diagnostics, the rendered terms, and the statuses are
+//! rewritten: the diagnostics, the rendered terms, and the statuses are
 //! compared as text. Output is decoded as lossy UTF-8 first, so this lane does
 //! not distinguish byte sequences that decode to the same replacement text.
 //!
@@ -77,6 +77,9 @@ fn probe_wall() -> Duration {
         .saturating_sub(started.elapsed())
         .min(PROBE_TIMEOUT)
 }
+
+/// What cleanup may spend quitting one node, independent of the test budget.
+const CLEANUP_WALL: Duration = Duration::from_secs(10);
 
 /// How long to wait for a freshly started node to register with EPMD.
 const NODE_SETTLE: Duration = Duration::from_secs(30);
@@ -478,9 +481,10 @@ fn probe_lifecycle(
     drop(node);
 
     // `-s` starts a node that is not running, then the call succeeds on it.
-    seen.insert(
-        "start/creates-node".into(),
-        run(&[
+    // `erl_call -s` starts `erl` in its own process group, so that group is kept
+    // (not killed at client exit) until this probe ends.
+    let (start_result, _started_group) = Probe::new(erl_call, otp_root, home)
+        .args(&[
             "-sname",
             &started,
             "-c",
@@ -488,17 +492,21 @@ fn probe_lifecycle(
             "-s",
             "-a",
             "erlang node []",
-        ]),
-    );
+        ])
+        .run_owning_group();
+    assert_started("-s", &start_result);
+    seen.insert("start/creates-node".into(), start_result);
+    let registered = node_registered(otp_root, &started);
+    assert!(registered, "-s left no registered node {started}");
     seen.insert(
         "start/node-is-registered".into(),
-        format!("registered={}", node_registered(otp_root, &started)).into(),
+        format!("registered={registered}").into(),
     );
     // `-q` overrides `-s`: with both, the node is halted, never started.
-    seen.insert(
-        "start/halt-overrides-start".into(),
-        run(&["-sname", &started, "-c", COOKIE, "-s", "-q"]),
-    );
+    let halted = run(&["-sname", &started, "-c", COOKIE, "-s", "-q"]);
+    assert_started("-s -q", &halted);
+    seen.insert("start/halt-overrides-start".into(), halted);
+    wait_deregistered(otp_root, &started);
     seen.insert(
         "start/gone-after-halt".into(),
         format!("registered={}", node_registered(otp_root, &started)).into(),
@@ -520,19 +528,24 @@ fn probe_lifecycle(
     )
     .expect("write the -x wrapper");
     make_executable(&script);
-    seen.insert(
-        "script/starts-through-x".into(),
-        run(&[
+    let (via_start, _script_group) = Probe::new(erl_call, otp_root, home)
+        .args(&[
             "-sname",
             &via_script,
             "-c",
             COOKIE,
             "-s",
             "-x",
-            script.to_str().expect("utf-8 path"),
+            &sh_quote(&script),
             "-a",
             "erlang node []",
-        ]),
+        ])
+        .run_owning_group();
+    assert_started("-x", &via_start);
+    seen.insert("script/starts-through-x".into(), via_start);
+    assert!(
+        node_registered(otp_root, &via_script),
+        "-s -x left no registered node {via_script}"
     );
     // The wrapper's arguments are normalised: the reply address and the nonce
     // differ per run by construction, and the node name carries the engine tag.
@@ -550,6 +563,7 @@ fn probe_lifecycle(
         "script/halt".into(),
         run(&["-sname", &via_script, "-c", COOKIE, "-q"]),
     );
+    wait_deregistered(otp_root, &via_script);
     seen.insert(
         "script/gone-after-halt".into(),
         format!("registered={}", node_registered(otp_root, &via_script)).into(),
@@ -602,7 +616,7 @@ impl Drop for QuitOnDrop<'_> {
     fn drop(&mut self) {
         let _ = Probe::new(self.erl_call, self.otp_root, self.home)
             .args(&["-sname", self.name, "-c", COOKIE, "-q"])
-            .run();
+            .run_within(CLEANUP_WALL);
         if !std::thread::panicking() {
             assert!(
                 !node_registered(self.otp_root, self.name),
@@ -644,7 +658,7 @@ fn normalise_wrapper(logged: &str, node: &str, tag: &str) -> String {
 
 /// Fail on any probe that had to be killed.
 ///
-/// Two hangs compare equal -- so the equality assertion alone would pass while
+/// Two hangs compare equal, so the equality assertion alone would pass while
 /// both engines were wedged. This is the check that keeps that from reading as
 /// agreement.
 fn assert_no_hangs(label: &str, observations: &BTreeMap<String, Observed>) {
@@ -689,14 +703,11 @@ impl<'a> Probe<'a> {
         self
     }
 
-    /// Run it under the bounded child helper and render stdout, stderr, and the
-    /// exit status as one comparable string with the program's own path replaced
-    /// by `PROG`. Stdin comes from a file, so no write can block ahead of the
-    /// deadline, and a hang kills the child's whole process group.
-    fn run(self) -> Observed {
-        // The bounded helper owns the child's stdin and sets it to null, so
-        // input reaches `erl_call` through a file the shell redirects in
-        // before `exec`, which leaves argv[0] as the program path.
+    /// The child command, with stdin from a file when the probe has input. The
+    /// bounded helper owns stdin and sets it to null, so input reaches `erl_call`
+    /// through a file the shell redirects in before `exec`, which leaves argv[0]
+    /// as the program path.
+    fn command(&self) -> (Command, Option<tempfile::NamedTempFile>) {
         let stdin_file = self.stdin.as_ref().map(|text| {
             let mut file =
                 tempfile::NamedTempFile::new_in(self.home).expect("create probe stdin file");
@@ -717,28 +728,116 @@ impl<'a> Probe<'a> {
             .env("HOME", self.home)
             // `-s` finds `erl` through PATH, so the pinned installation leads.
             .env("PATH", support::toolchain_path(self.otp_root));
+        (command, stdin_file)
+    }
 
-        let run = support::run_bounded(command, probe_wall());
-        if run.timed_out {
-            return Observed::TimedOut;
-        }
-
+    /// Render stdout, stderr, and the exit status as one comparable string with
+    /// the program's own path replaced by `PROG`.
+    fn render(&self, status: std::process::ExitStatus, stdout: &str, stderr: &str) -> Observed {
         let program = self.erl_call.display().to_string();
         let clean = |text: &str| text.replace(&program, "PROG");
-        let status = match run.status.code() {
+        let status = match status.code() {
             Some(code) => format!("exit={code}"),
             // `-timeout` kills the process with SIGALRM; the signal number is
             // the observable, and there is no exit code at all.
             None => {
                 use std::os::unix::process::ExitStatusExt;
-                format!("signal={}", run.status.signal().unwrap_or(0))
+                format!("signal={}", status.signal().unwrap_or(0))
             }
         };
         Observed::Done(format!(
             "{status}\n--- stdout ---\n{}\n--- stderr ---\n{}",
-            clean(&run.stdout),
-            clean(&run.stderr)
+            clean(stdout),
+            clean(stderr)
         ))
+    }
+
+    /// Run it under the bounded child helper. A hang kills the child's whole
+    /// process group; so does a normal exit, which suits every probe except one
+    /// that starts a node (see [`Probe::run_owning_group`]).
+    fn run(self) -> Observed {
+        self.run_within(probe_wall())
+    }
+
+    fn run_within(self, wall: Duration) -> Observed {
+        let (command, _stdin_file) = self.command();
+        let run = support::run_bounded(command, wall);
+        if run.timed_out {
+            return Observed::TimedOut;
+        }
+        self.render(run.status, &run.stdout, &run.stderr)
+    }
+
+    /// Run a probe that starts a node. `erl_call -s` starts `erl` in the client's
+    /// process group, so the group must outlive the client: output goes to files
+    /// rather than pipes the node would hold open, nothing is killed on exit, and
+    /// the returned guard kills the group at teardown. A hang kills it at once.
+    fn run_owning_group(self) -> (Observed, OwnedGroup) {
+        use std::os::unix::process::CommandExt;
+        let (mut command, _stdin_file) = self.command();
+        let out = tempfile::NamedTempFile::new_in(self.home).expect("probe stdout file");
+        let err = tempfile::NamedTempFile::new_in(self.home).expect("probe stderr file");
+        command
+            .process_group(0)
+            .stdout(Stdio::from(out.reopen().expect("reopen probe stdout")))
+            .stderr(Stdio::from(err.reopen().expect("reopen probe stderr")));
+        let mut child = command.spawn().expect("spawn erl_call");
+        let group = OwnedGroup(child.id());
+        let deadline = Instant::now() + probe_wall();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll erl_call") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                group.kill();
+                let _ = child.wait();
+                return (Observed::TimedOut, group);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let read = |file: &tempfile::NamedTempFile| {
+            String::from_utf8_lossy(&std::fs::read(file.path()).expect("read probe output"))
+                .into_owned()
+        };
+        let observed = self.render(status, &read(&out), &read(&err));
+        (observed, group)
+    }
+}
+
+/// The process group a node-starting probe leaves behind; killed on drop.
+struct OwnedGroup(u32);
+
+impl OwnedGroup {
+    fn kill(&self) {
+        if let Some(pid) = rustix::process::Pid::from_raw(self.0 as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl Drop for OwnedGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// A node-starting probe must have succeeded for its lifecycle to mean anything.
+fn assert_started(what: &str, observed: &Observed) {
+    match observed {
+        Observed::Done(text) if text.starts_with("exit=0\n") => {}
+        other => panic!("erl_call {what} did not succeed: {other:?}"),
+    }
+}
+
+/// Wait for EPMD to drop `name`, after a halt that returns before the node is gone.
+fn wait_deregistered(otp_root: &Path, name: &str) {
+    let deadline = Instant::now() + NODE_SETTLE;
+    while node_registered(otp_root, name) {
+        assert!(
+            Instant::now() < deadline,
+            "node {name} is still registered after a halt"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -771,7 +870,7 @@ impl Node {
 
         let deadline = Instant::now() + NODE_SETTLE;
         while Instant::now() < deadline {
-            if node_registered(otp_root, name) {
+            if epmd_names_if_up(otp_root).is_ok_and(|names| names_list_node(&names, name)) {
                 return Self {
                     name: name.to_owned(),
                     child,
@@ -806,20 +905,38 @@ impl Drop for Node {
     }
 }
 
-/// Whether EPMD currently lists `name`.
+/// Whether EPMD currently lists `name`. An EPMD that cannot be queried is a
+/// harness failure, not an absent node.
 fn node_registered(otp_root: &Path, name: &str) -> bool {
-    epmd_names(otp_root)
+    names_list_node(&epmd_names(otp_root), name)
+}
+
+fn names_list_node(names: &str, name: &str) -> bool {
+    names
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
-/// `epmd -names`, or an empty string when EPMD is not answering.
+/// `epmd -names`; panics when EPMD cannot be asked.
 fn epmd_names(otp_root: &Path) -> String {
-    Command::new(support::tool_bin(otp_root, "epmd"))
+    epmd_names_if_up(otp_root).unwrap_or_else(|e| panic!("cannot query EPMD: {e}"))
+}
+
+/// `epmd -names`, or why it could not be read (EPMD not started yet, for one).
+fn epmd_names_if_up(otp_root: &Path) -> Result<String, String> {
+    let out = Command::new(support::tool_bin(otp_root, "epmd"))
         .arg("-names")
         .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
+        .map_err(|e| format!("spawn epmd: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "epmd -names {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
 }
 
 /// The pinned OTP's own `erl_call`, which lives under `erl_interface`'s
