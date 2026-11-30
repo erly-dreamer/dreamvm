@@ -253,7 +253,14 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
         stub_beam.display()
     );
     let bytes = fs::read(&stub_beam).unwrap();
-    assert!(is_spec_verified(&bytes).unwrap());
+    assert!(
+        !is_spec_verified(&bytes).unwrap(),
+        "a stub derived from source text must not claim spec verification"
+    );
+    assert!(
+        bytes.windows(3).any(|w| w == b"sum"),
+        "the stub must export the discovered `sum` function"
+    );
 }
 
 #[test]

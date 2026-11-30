@@ -1,9 +1,11 @@
 //! Source scanner for discovering `#[bif]` exports to synthesize companion `.beam` stubs.
 //!
 //! The scan is syntactic. It reads every `.rs` file below the given roots (skipping `target` and
-//! hidden directories) and does not follow `mod` edges, Cargo targets, or `cfg` attributes, so a
-//! `#[bif]` in an unused file or behind a disabled `cfg` still gets a stub export. A `#[bif]`
-//! module must be a string literal, or come from the crate's `bif_module!("name")` default.
+//! hidden directories) and does not follow `mod` edges or Cargo targets, and it evaluates no `cfg`
+//! except that items under `#[cfg(test)]` are skipped. A `#[bif]` in an unused file or behind any
+//! other disabled `cfg` still gets a stub export. A `#[bif]` module must be a string literal, or
+//! come from the crate's `bif_module!("name")` default, which is read from `src/lib.rs` (or
+//! `src/main.rs` when there is no library).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -50,6 +52,7 @@ pub(crate) fn discover_companion_modules(
     #[derive(Default)]
     struct CrateScan {
         default_module: Option<String>,
+        main_default_module: Option<String>,
         exports: Vec<DiscoveredBifExport>,
     }
     let mut crates: BTreeMap<Option<PathBuf>, CrateScan> = BTreeMap::new();
@@ -68,16 +71,22 @@ pub(crate) fn discover_companion_modules(
                 path.display()
             ));
         }
-        let scan = crates.entry(owning_crate_dir(path)).or_default();
-        if scan.default_module.is_none() {
-            scan.default_module = collector.stmt_module;
+        let crate_dir = owning_crate_dir(path);
+        let scan = crates.entry(crate_dir.clone()).or_default();
+        if let Some(dir) = crate_dir {
+            if path == &dir.join("src/lib.rs") {
+                scan.default_module = collector.stmt_module;
+            } else if path == &dir.join("src/main.rs") {
+                scan.main_default_module = collector.stmt_module;
+            }
         }
         scan.exports.extend(collector.exports);
     }
     let mut by_module: BTreeMap<String, BTreeSet<(String, u32)>> = BTreeMap::new();
     for scan in crates.into_values() {
+        let default_module = scan.default_module.or(scan.main_default_module);
         for exp in scan.exports {
-            if let Some(mod_name) = exp.module.or_else(|| scan.default_module.clone()) {
+            if let Some(mod_name) = exp.module.or_else(|| default_module.clone()) {
                 by_module
                     .entry(mod_name)
                     .or_default()
@@ -109,9 +118,9 @@ pub(crate) fn discover_companion_modules(
         out.push(CompanionModuleInput {
             module: mod_name.clone(),
             exports,
-            // Stubs carry no specs, so there is nothing for a spec check to reject; the flag
-            // only records that no unchecked spec ships in the stub.
-            spec_verified: true,
+            // Exports come from source text, not from a semantic check, so no verification is
+            // claimed.
+            spec_verified: false,
             rust_crate: None,
         });
     }
@@ -181,9 +190,33 @@ impl<'ast> Visit<'ast> for BifExportCollector {
     }
 
     fn visit_item_fn(&mut self, i: &'ast ItemFn) {
+        if is_cfg_test(&i.attrs) {
+            return;
+        }
         self.record_fn_attrs(&i.attrs, i);
         visit::visit_item_fn(self, i);
     }
+
+    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        if !is_cfg_test(&i.attrs) {
+            visit::visit_item_mod(self, i);
+        }
+    }
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        if !is_cfg_test(&i.attrs) {
+            visit::visit_item_impl(self, i);
+        }
+    }
+}
+
+/// Whether an item is gated by exactly `#[cfg(test)]`.
+fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg")
+            && a.parse_args::<syn::Ident>()
+                .is_ok_and(|ident| ident == "test")
+    })
 }
 
 impl BifExportCollector {
@@ -267,6 +300,7 @@ fn parse_bif_attr(
     let mut arity: Option<u32> = None;
     let mut typed = false;
     let mut private_nif = false;
+    let mut unresolved_module: Option<String> = None;
 
     for meta in &metas {
         match meta {
@@ -274,7 +308,7 @@ fn parse_bif_attr(
             Meta::NameValue(MetaNameValue {
                 path, value: expr, ..
             }) if path.is_ident("module") && !matches!(expr, Expr::Lit(_)) => {
-                return Some(Err(quote_expr(expr)));
+                unresolved_module = Some(quote_expr(expr));
             }
             Meta::NameValue(MetaNameValue {
                 path,
@@ -319,6 +353,9 @@ fn parse_bif_attr(
 
     if private_nif {
         return None;
+    }
+    if let Some(expr) = unresolved_module {
+        return Some(Err(expr));
     }
 
     let arity = arity.or_else(|| {
@@ -429,8 +466,10 @@ mod tests {
     #[test]
     fn accepts_trailing_comma_equals_header_and_extra_header_fields() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
         std::fs::write(
-            dir.path().join("lib.rs"),
+            dir.path().join("src/lib.rs"),
             r#"
             bif_module!("stmt_mod",);
 
@@ -457,17 +496,47 @@ mod tests {
     }
 
     #[test]
-    fn crate_default_applies_regardless_of_file_order() {
+    fn crate_default_comes_from_the_library_root_not_file_order() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"c\"\n").unwrap();
-        // `a.rs` sorts before `lib.rs`, which declares the crate default.
+        std::fs::create_dir_all(dir.path().join("src/bin")).unwrap();
+        // `a.rs` and `bin/a.rs` sort before `lib.rs`; only `lib.rs` declares the crate default.
         std::fs::write(
-            dir.path().join("a.rs"),
+            dir.path().join("src/a.rs"),
             "#[bif(arity = 2)]\nfn early(_c: u8, _a: u8) {}\n",
         )
         .unwrap();
-        std::fs::write(dir.path().join("lib.rs"), "bif_module!(\"dflt\");\n").unwrap();
+        std::fs::write(dir.path().join("src/bin/a.rs"), "bif_module!(\"other\");\n").unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "bif_module!(\"dflt\");\n").unwrap();
         assert_eq!(discover(dir.path(), "dflt").unwrap(), [("early".into(), 2)]);
+        assert!(discover(dir.path(), "other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_only_items_and_private_nifs_are_not_exported_or_diagnosed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            r#"
+            #[bif(module = "m", arity = 1)]
+            fn real(_c: u8, _a: u8) {}
+
+            #[cfg(test)]
+            #[bif(module = "m", arity = 2)]
+            fn only_in_tests(_c: u8, _a: u8) {}
+
+            #[cfg(test)]
+            mod tests {
+                #[bif(module = "m", arity = 3)]
+                fn in_test_mod(_c: u8, _a: u8) {}
+            }
+
+            #[bif(module = crate::inventory::MOD, visibility = "private_nif", arity = 4)]
+            fn hidden(_c: u8, _a: u8) {}
+            "#,
+        )
+        .unwrap();
+        assert_eq!(discover(dir.path(), "m").unwrap(), [("real".into(), 1)]);
     }
 
     #[test]

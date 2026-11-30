@@ -348,11 +348,14 @@ DREAM's pinned content-addressed build cache (`DREAMVM_BUILD_TOOL_CACHE`).
 Release builds enable ThinLTO (`lto = "thin"`) by default. When
 `[rust] companion_modules` is set, `dreamvm build` synthesizes matching
 companion `.beam` discovery stubs for linked `#[bif]` exports.
-The scan reads the `.rs` files of the linked crates as text: it does not
-evaluate `cfg` attributes or follow `mod` declarations, so a `#[bif]` behind a
-disabled `cfg` still gets a stub export. Write each `#[bif(module = ...)]` as a
-string literal (or rely on the crate's `bif_module!("name")` default); a module
-given as a constant path stops the build with an error naming the file.
+The scan reads the `.rs` files of the linked crates as text: it skips items
+under `#[cfg(test)]` but evaluates no other `cfg` and does not follow `mod`
+declarations, so a `#[bif]` behind another disabled `cfg` still gets a stub
+export. Write each `#[bif(module = ...)]` as a string literal, or rely on the
+crate's `bif_module!("name")` default, which is read from `src/lib.rs` (or
+`src/main.rs` when there is no library); a module given as a constant path
+stops the build with an error naming the file. Stubs list exports found in
+source and are not stamped as spec verified.
 
 See [Application assembly](../guides/assembly.md) and the
 [unified configuration reference](configuration.md) for the full manifest
@@ -649,7 +652,10 @@ leaves both the file and the session unchanged. `dreamvm_debug_freeze` rejects
 a `scope` other than `process`, `tree`, or `node`, and `dreamvm_sim_check`
 rejects integer arguments outside the small-integer range and reports
 `turn_limit_reached` when a run stops at its turn bound. Requests that are not
-valid JSON-RPC 2.0 envelopes receive error `-32600`.
+valid JSON-RPC 2.0 envelopes receive error `-32600`, including a `params` that is
+not an object. `dreamvm_debug_arm_shadow` only plans: it returns the call to
+evaluate on a live node, and the session summary's `planned_shadow_count`
+counts those plans, not armed actors.
 
 A spec may name types from modules outside the checked set, such as
 `String.t()` or `Inspect.Opts.t()`. Those resolve against the installed OTP and
