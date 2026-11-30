@@ -11970,7 +11970,7 @@ mod effect_record_tests {
             current_epoch: u64::MAX,
         };
         let storage = [
-            StorageError::StaleEpoch(stale.clone()),
+            StorageError::StaleEpoch(stale),
             StorageError::NonMonotonicJournal {
                 last_seq: 9,
                 last_step: 2,
