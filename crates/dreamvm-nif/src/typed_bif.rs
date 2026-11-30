@@ -1015,10 +1015,15 @@ fn submit_slot_work(
 ///
 /// The caller parks while the job runs, so other processes, signals, and
 /// exits proceed. A caller that exits meanwhile drops the job or its output,
-/// so what the job owns (such as duplicated descriptors) is released. Without
-/// a VM to park in (a bare native-function environment), the job runs inline.
-/// A full worker queue raises `system_limit`, and a panicking job raises
-/// `error:rust_panic` in the caller.
+/// so what the job owns (such as duplicated descriptors) is released.
+///
+/// Only a VM that schedules in real time registers the waker a parked caller
+/// needs. Without one the job runs inline: in a bare native-function
+/// environment, and in a VM that steps a deterministic simulation (a seeded
+/// cluster, as `dreamvm test --sim` runs, or a single-scheduler stepped VM),
+/// whose schedule a job finishing on wall-clock time would make
+/// nondeterministic. A full worker queue raises `system_limit`, and a
+/// panicking job raises `error:rust_panic` in the caller.
 #[doc(hidden)]
 pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,

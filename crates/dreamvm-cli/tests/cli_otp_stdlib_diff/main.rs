@@ -99,6 +99,8 @@ mod dream_records_diff;
 mod dream_reduction_model_diff;
 mod dream_remote_call_code_change_diff;
 mod dream_run_code_path_diff;
+#[cfg(unix)]
+mod dream_run_dirty_file_io;
 mod dream_run_stdlib_ebin_diff;
 mod dream_s5c_remote_spawn_and_proc_info_diff;
 mod dream_sftp_differential;
