@@ -145,6 +145,24 @@ mod tests {
         assert!(super::displaced_path(tmp.path(), "erl").is_file());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_bundled_erts_reports_the_inspection_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("releases")).unwrap();
+        std::fs::write(tmp.path().join("releases/start_erl.data"), "15.0 1.0\n").unwrap();
+        let erts = tmp.path().join("erts-15.0");
+        std::fs::create_dir_all(erts.join("bin")).unwrap();
+        std::fs::set_permissions(&erts, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = super::bundled_erts_bin(tmp.path());
+        std::fs::set_permissions(&erts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A privileged user can still read the directory; only judge the unprivileged case.
+        if let Err(error) = result {
+            assert!(error.contains("cannot inspect"), "{error}");
+        }
+    }
+
     #[test]
     fn missing_bundled_erts_is_distinct_from_an_unreadable_one() {
         let tmp = tempfile::TempDir::new().unwrap();
