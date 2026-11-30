@@ -124,6 +124,11 @@ fn system_logger_reads_back_an_exited_process() {
 }
 
 #[test]
+fn trace_modifier_flags_keep_the_tracer() {
+    assert_holds("trace_modifiers_keep_tracer");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");

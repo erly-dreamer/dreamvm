@@ -3,7 +3,8 @@
 %% on. Each check returns `true`; the Rust driver runs every check on DREAM and
 %% on the pinned OTP.
 -export([error_args/0, backtrace_depth_cap/0, ets_count/0, system_version/0,
-         system_architecture/0, system_logger_readback/0]).
+         system_architecture/0, system_logger_readback/0,
+         trace_modifiers_keep_tracer/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -82,3 +83,23 @@ system_logger_readback() ->
     Dead = erlang:system_info(system_logger),
     Dead = erlang:system_flag(system_logger, Old),
     true.
+
+%% A process keeps its tracer while a modifier flag is left after its last
+%% event flag is turned off.
+trace_modifiers_keep_tracer() ->
+    Tracer = spawn(fun sink/0),
+    [{[M], true} = keep_after_send_off(Tracer, M)
+     || M <- [silent, timestamp, set_on_spawn, arity, return_to, scheduler_id,
+              monotonic_timestamp]],
+    {[], false} = keep_after_send_off(Tracer, none),
+    true.
+
+keep_after_send_off(Tracer, Modifier) ->
+    P = spawn(fun sink/0),
+    Extra = [M || M <- [Modifier], M =/= none],
+    1 = erlang:trace(P, true, [send, {tracer, Tracer} | Extra]),
+    1 = erlang:trace(P, false, [send]),
+    {flags, Flags} = erlang:trace_info(P, flags),
+    {Flags, erlang:trace_info(P, tracer) =:= {tracer, Tracer}}.
+
+sink() -> receive _ -> sink() end.

@@ -1770,8 +1770,8 @@ pub mod actor_trace_flags {
     /// `running_procs`: `in` and `out` events, as `running`.
     pub const TF_RUNNING_PROCS: u32 = 1 << 16;
     /// `silent`: a process's trace messages are suppressed (`F_TRACE_SILENT`); a
-    /// match spec still runs and may clear it. It is not an active flag, so it alone
-    /// does not keep a process traced.
+    /// match spec still runs and may clear it. It produces no events, though like
+    /// every other flag it keeps the process's tracer while set.
     pub const TF_SILENT: u32 = 1 << 17;
     /// `scheduler_id`: each trace message carries the scheduler that made it.
     pub const TF_SCHED_NO: u32 = 1 << 18;
@@ -1781,6 +1781,7 @@ pub mod actor_trace_flags {
     pub const TF_INHERIT_MASK: u32 =
         TF_SET_ON_SPAWN | TF_SET_ON_FIRST_SPAWN | TF_SET_ON_LINK | TF_SET_ON_FIRST_LINK;
     pub const TF_TS_MASK: u32 = TF_TS_NOW | TF_TS_MONO | TF_TS_STRICT;
+    /// The flags that produce trace events.
     pub const TF_ACTIVE_MASK: u32 = TF_CALL
         | TF_PROCS
         | TF_SEND
@@ -2039,9 +2040,10 @@ fn update_trace_entry(
             *tracer = Some(default_tracer);
         }
     } else {
+        // A process keeps its tracer while any flag is left, modifiers such as
+        // `timestamp` or `silent` included (`TRACEE_FLAGS`, erl_bif_trace.c).
         *flags &= !mask;
-        if (*flags & actor_trace_flags::TF_ACTIVE_MASK) == 0 {
-            *flags = 0;
+        if *flags == 0 {
             *tracer = None;
         }
     }

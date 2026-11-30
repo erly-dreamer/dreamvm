@@ -927,7 +927,9 @@ fn session_destroy(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let destroyed = registry.destroy_session(name_atom, weak_id);
-    kctx.dir.monitor_flags.publish(&registry);
+    if destroyed {
+        kctx.dir.monitor_flags.publish(&registry);
+    }
     drop(registry);
     if destroyed {
         clear_session_on_all_processes(env, kctx, weak_id);

@@ -181,8 +181,10 @@ pub struct TraceRegistry {
     /// in process trace flag bits.
     pub new_procs: Vec<crate::InheritedTracer>,
     /// Every `{TracerModule, TracerState}` tracer in use, which a trace
-    /// association names by its handle ([`module_tracer_handle`]).
-    pub module_tracers: Vec<ModuleTracer>,
+    /// association names by its handle ([`module_tracer_handle`]). A destroyed
+    /// session's entries are emptied, freeing their state while every other
+    /// handle keeps its index.
+    pub module_tracers: Vec<Option<ModuleTracer>>,
     /// Each session's tracer of each process, as `trace/3` callers set it, for
     /// the conflict check of a later call (`start_trace`, erl_bif_trace.c).
     pub tracees: Vec<TraceeTracer>,
@@ -232,7 +234,7 @@ impl TraceRegistry {
     /// The tracer module `handle` names.
     pub fn module_tracer(&self, handle: RawWord) -> Option<&ModuleTracer> {
         let index = usize::try_from(handle.as_small()?).ok()?;
-        self.module_tracers.get(index)
+        self.module_tracers.get(index)?.as_ref()
     }
 
     /// The handle of `tracer`, the one already in use when `same_state` says an
@@ -244,13 +246,15 @@ impl TraceRegistry {
         same_state: impl Fn(&DetachedTerm) -> bool,
     ) -> RawWord {
         let found = self.module_tracers.iter().position(|t| {
-            t.session == tracer.session
-                && t.meta == tracer.meta
-                && t.module == tracer.module
-                && same_state(&t.state)
+            t.as_ref().is_some_and(|t| {
+                t.session == tracer.session
+                    && t.meta == tracer.meta
+                    && t.module == tracer.module
+                    && same_state(&t.state)
+            })
         });
         let index = found.unwrap_or_else(|| {
-            self.module_tracers.push(tracer);
+            self.module_tracers.push(Some(tracer));
             self.module_tracers.len() - 1
         });
         module_tracer_handle(index)
@@ -423,14 +427,26 @@ impl TraceRegistry {
             .find(|s| s.name_atom == name_atom && s.weak_id == weak_id)
     }
 
-    /// Removes a session; returns whether it was alive (`trace_session_destroy`).
+    /// Removes a session with its new-process and new-port defaults and its
+    /// tracer modules; returns whether it was alive (`trace_session_destroy`).
+    /// A name and id that do not name a live session change nothing.
     pub fn destroy_session(&mut self, name_atom: u32, weak_id: i64) -> bool {
-        let before = self.sessions.len();
-        self.sessions
-            .retain(|s| !(s.name_atom == name_atom && s.weak_id == weak_id));
+        let Some(at) = self
+            .sessions
+            .iter()
+            .position(|s| s.name_atom == name_atom && s.weak_id == weak_id)
+        else {
+            return false;
+        };
+        self.sessions.remove(at);
         self.new_ports.retain(|t| t.session != Some(weak_id));
         self.new_procs.retain(|t| t.session != Some(weak_id));
-        self.sessions.len() != before
+        for slot in &mut self.module_tracers {
+            if slot.as_ref().is_some_and(|t| t.session == Some(weak_id)) {
+                *slot = None;
+            }
+        }
+        true
     }
 
     /// `trace(new_ports, How, Flags)` for one session (`erts_change_new_ports_tracing`):
@@ -737,4 +753,48 @@ pub enum ShardControl {
     TraceDelivered(Arc<TraceDeliveredBarrier>),
     /// The new `system_profile/2` settings (`None` when cleared).
     Profile(Option<SystemProfileSpec>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module_tracer(session: Option<i64>, state: i64) -> ModuleTracer {
+        ModuleTracer {
+            session,
+            meta: false,
+            module: 7,
+            state: DetachedTerm::immediate(RawWord::small(state)),
+        }
+    }
+
+    #[test]
+    fn destroying_a_session_frees_only_its_own_state() {
+        let mut registry = TraceRegistry::default();
+        let tracer = RawWord::local_pid(0, 0, 1);
+        let kept = registry.create_session(11, 1, SessionTracer::Local(tracer));
+        let gone = registry.create_session(12, 2, SessionTracer::Local(tracer));
+        for session in [kept, gone] {
+            registry.change_new_procs(Some(session), true, 1, Some(tracer));
+        }
+        let same = |_: &DetachedTerm| false;
+        let kept_handle = registry.intern_module_tracer(module_tracer(Some(kept), 1), same);
+        let gone_handle = registry.intern_module_tracer(module_tracer(Some(gone), 2), same);
+
+        // A name that does not match the live session changes nothing.
+        assert!(!registry.destroy_session(11, gone));
+        assert_eq!(registry.new_procs.len(), 2);
+        assert!(registry.module_tracer(gone_handle).is_some());
+
+        assert!(registry.destroy_session(12, gone));
+        assert!(registry.new_procs.iter().all(|t| t.session == Some(kept)));
+        assert!(registry.module_tracer(gone_handle).is_none());
+        assert_eq!(
+            registry.module_tracer(kept_handle).map(|t| t.session),
+            Some(Some(kept))
+        );
+        // A later tracer does not take the freed handle.
+        let next = registry.intern_module_tracer(module_tracer(Some(kept), 3), same);
+        assert_ne!(next, gone_handle);
+    }
 }
