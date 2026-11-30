@@ -249,14 +249,13 @@ static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 ///
 /// # Panics
 ///
-/// When called from inside a [`with_current_or_fallback`] or
-/// [`with_current_services`] callback on the same thread, which still
-/// borrows the installed context.
+/// When called from inside a [`with_current_services`] callback on the same
+/// thread, which still borrows the installed context.
 pub fn install(context: Option<Arc<VmContext>>) -> Option<Arc<VmContext>> {
     CURRENT.with(|slot| {
         let mut slot = slot
             .try_borrow_mut()
-            .expect("a VM context cannot be installed while a settings callback borrows it");
+            .expect("a VM context cannot be installed while a services callback borrows it");
         core::mem::replace(&mut *slot, context)
     })
 }
@@ -300,22 +299,17 @@ pub fn current_context() -> Option<Arc<VmContext>> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
-/// Borrow the current VM's scalar settings without cloning its `Arc`.
+/// Run `f` against the current VM's scalar settings.
 ///
 /// This is the synchronous BIF read path; [`install`] sets the context. Only
 /// scalar settings use the process-wide fallback; it exists for direct
-/// standalone tests.
-///
-/// The context stays borrowed while `f` runs, so `f` must not call
-/// [`install`] or [`enter`]; that call panics.
+/// standalone tests. `f` runs after the installed context is released, so it
+/// may enter another VM or drop a context guard.
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
-    CURRENT.with(|slot| {
-        let current = slot.borrow();
-        match current.as_ref() {
-            Some(current) => f(&current.settings),
-            None => f(fallback_ref()),
-        }
-    })
+    match current() {
+        Some(settings) => f(&settings),
+        None => f(fallback_ref()),
+    }
 }
 
 /// Borrow the service set installed for the current VM.
@@ -454,14 +448,34 @@ mod tests {
         assert!(current_context().is_some_and(|current| Arc::ptr_eq(&current, &first)));
     }
 
+    /// A settings callback that retires the caller's guard restores the
+    /// context the guard replaced.
     #[test]
-    #[should_panic(
-        expected = "a VM context cannot be installed while a settings callback borrows it"
-    )]
-    fn entering_from_a_settings_callback_is_refused() {
-        let _entered = enter(context());
-        with_current_or_fallback(|_| {
-            let _nested = enter(context());
+    fn a_settings_callback_can_drop_a_context_guard() {
+        let guard = enter(context());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_current_or_fallback(move |_| drop(guard));
+        }));
+        assert!(outcome.is_ok(), "dropping the guard must not panic");
+        assert!(
+            current_context().is_none(),
+            "the guard restored the empty slot"
+        );
+    }
+
+    /// A settings callback that enters another VM and then panics leaves the
+    /// original context installed once the panic is caught.
+    #[test]
+    fn a_panicking_settings_callback_restores_the_entered_context() {
+        let first = context();
+        let _entered = enter(Arc::clone(&first));
+        let caught = std::panic::catch_unwind(|| {
+            with_current_or_fallback(|_| {
+                let _nested = enter(context());
+                panic!("callback failed");
+            })
         });
+        assert!(caught.is_err());
+        assert!(current_context().is_some_and(|current| Arc::ptr_eq(&current, &first)));
     }
 }
