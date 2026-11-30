@@ -4,12 +4,18 @@
 //! Two rendering modes share one term walk:
 //!
 //! - **write mode** (`~w`/`~W`, the `write`/`write_limited` API): matches
-//!   `io_lib.erl::write1/4` with `latin1` encoding. Lists always render
-//!   as `[..]` (no printable-string detection); binaries as `<<..>>`.
+//!   `io_lib.erl::write1/4`. Lists always render as `[..]` (no
+//!   printable-string detection); binaries as `<<..>>`.
 //! - **print mode** (`~p`/`~P`): matches `io_lib_pretty.erl`'s
 //!   *single-line* form. Printable lists render as `"..."` strings,
 //!   printable binaries as `<<"...">>`, atoms quoted identically. The
 //!   multi-line column-breaking layout is not rendered.
+//!
+//! Both modes take OTP's output encoding from the `t` modifier. Without it
+//! (`latin1`, also the `write`/`write_limited` API, as `io_lib:write/1`), an
+//! atom character above `ÿ` prints as `\x{...}`. With it (`unicode`) the
+//! character prints as itself, and `~tp` renders a printable UTF-8 binary as
+//! `<<"..."/utf8>>`.
 //!
 //! `depth` mirrors OTP's `D`: `< 0` is unlimited and uses explicit
 //! continuation frames; a non-negative caller-selected depth retains OTP's
@@ -49,20 +55,24 @@ pub(crate) type NodeChannelResolver<'a> = &'a dyn Fn(&str) -> Option<u32>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode<'a> {
-    /// `~w` / `io_lib:write`: no string detection. `sort_map_keys` is the
-    /// `k` modifier (`maps_order => ordered`).
+    /// `~w` / `io_lib:write`: no string detection. `unicode` is the `t`
+    /// modifier; `sort_map_keys` is the `k` modifier (`maps_order =>
+    /// ordered`).
     Write {
+        unicode: bool,
         sort_map_keys: bool,
         node_channel: Option<NodeChannelResolver<'a>>,
     },
     /// `~p`: printable lists/binaries render as strings; `strings`
     /// controls whether detection is enabled (the `l` modifier disables it);
-    /// `list_range` is the *effective* range for printable-list detection
-    /// (already combined with the `t` modifier -- see [`print_single_line`]);
-    /// `sort_map_keys` is the `k` modifier (`maps_order => ordered`).
+    /// `unicode` is the `t` modifier and `range` the host printable range,
+    /// which only the `t`-modified controls consult (see
+    /// [`print_single_line`]); `sort_map_keys` is the `k` modifier
+    /// (`maps_order => ordered`).
     Print {
         strings: bool,
-        list_range: PrintableRange,
+        unicode: bool,
+        range: PrintableRange,
         sort_map_keys: bool,
         node_channel: Option<NodeChannelResolver<'a>>,
     },
@@ -74,6 +84,13 @@ impl Mode<'_> {
         match self {
             Mode::Write { sort_map_keys, .. } => sort_map_keys,
             Mode::Print { sort_map_keys, .. } => sort_map_keys,
+        }
+    }
+
+    /// Whether the output encoding is `unicode` (the `t` modifier).
+    fn unicode(self) -> bool {
+        match self {
+            Mode::Write { unicode, .. } | Mode::Print { unicode, .. } => unicode,
         }
     }
 
@@ -91,6 +108,9 @@ impl Mode<'_> {
 }
 
 /// Render a term with no depth limit in write mode (`io_lib:write/1`).
+///
+/// As in `io_lib:write/1`, the output encoding is latin1: an atom character
+/// above `ÿ` prints as an escape, so the atom `'ħ'` renders as `'\x{127}'`.
 pub fn write(term: &Term) -> String {
     write_limited(term, -1)
 }
@@ -109,7 +129,7 @@ pub fn write_with_node_channels(
     term: &Term,
     node_channel: impl Fn(&str) -> Option<u32>,
 ) -> Result<String, super::IoLibError> {
-    write_mode_with_node_channels(term, -1, false, Some(&node_channel))
+    write_mode_with_node_channels(term, -1, false, false, Some(&node_channel))
 }
 
 /// Render a term with a depth limit in write mode (`io_lib:write/2`).
@@ -117,23 +137,24 @@ pub fn write_with_node_channels(
 /// `depth < 0` is unlimited; `depth == 0` renders `"..."` (matching OTP's
 /// `write(Term, 0, ...)` short-circuit).
 pub fn write_limited(term: &Term, depth: i32) -> String {
-    write_mode(term, depth, false)
+    write_mode(term, depth, false, false)
 }
 
-/// `io_lib:write/2` with the `k` modifier (`maps_order => ordered`) exposed.
+/// `io_lib:write/2` with the `t` and `k` modifiers exposed.
 ///
-/// Backs the `~w`/`~W` directives: `sort_map_keys` renders map entries
-/// sorted by exact Erlang key order. The public [`write_limited`] wraps
-/// this with `sort_map_keys = false` (the OTP default, `Term::Map`
-/// iteration order).
-pub(crate) fn write_mode(term: &Term, depth: i32, sort_map_keys: bool) -> String {
-    write_mode_with_node_channels(term, depth, sort_map_keys, None)
+/// Backs the `~w`/`~W` directives: `unicode` selects the `unicode` output
+/// encoding (`~tw`), and `sort_map_keys` renders map entries sorted by
+/// exact Erlang key order (`maps_order => ordered`). The public
+/// [`write_limited`] wraps this with both off, as `io_lib:write/2`.
+pub(crate) fn write_mode(term: &Term, depth: i32, unicode: bool, sort_map_keys: bool) -> String {
+    write_mode_with_node_channels(term, depth, unicode, sort_map_keys, None)
         .expect("context-free rendering cannot reject an identity node")
 }
 
 pub(crate) fn write_mode_with_node_channels(
     term: &Term,
     depth: i32,
+    unicode: bool,
     sort_map_keys: bool,
     node_channel: Option<NodeChannelResolver<'_>>,
 ) -> Result<String, super::IoLibError> {
@@ -147,6 +168,7 @@ pub(crate) fn write_mode_with_node_channels(
         term,
         depth,
         Mode::Write {
+            unicode,
             sort_map_keys,
             node_channel,
         },
@@ -189,18 +211,14 @@ pub(crate) fn print_single_line_with_node_channels(
         out.push_str("...");
         return Ok(out);
     }
-    let list_range = if unicode && matches!(range, PrintableRange::Unicode) {
-        PrintableRange::Unicode
-    } else {
-        PrintableRange::Latin1
-    };
     write_term(
         &mut out,
         term,
         depth,
         Mode::Print {
             strings,
-            list_range,
+            unicode,
+            range,
             sort_map_keys,
             node_channel,
         },
@@ -219,7 +237,7 @@ fn write_leaf(
         Term::Integer(v) => push_i64(out, i64::from(*v)),
         Term::BigInt(b) => write_bigint(out, b),
         Term::Float(f) => out.push_str(&fwrite_g_shortest(f.value())),
-        Term::Atom(a) => erly_symbols::push_atom_name(out, a.as_str()),
+        Term::Atom(a) => push_atom(out, a.as_str(), mode.unicode()),
         Term::Nil => out.push_str("[]"),
         Term::Binary(bytes) => write_binary(out, bytes, depth, mode),
         Term::BitBinary(bb) => write_bit_binary(out, bb, depth),
@@ -359,6 +377,7 @@ enum RenderFrame<'a> {
         fields: &'a [(erly_symbols::Atom, Term)],
         next: usize,
         child_depth: i32,
+        unicode: bool,
     },
 }
 
@@ -482,12 +501,13 @@ impl<'a> RenderFrame<'a> {
                 fields,
                 next,
                 child_depth,
+                unicode,
             } => {
                 if let Some((field, value)) = fields.get(*next) {
                     if *next != 0 {
                         out.push(',');
                     }
-                    erly_symbols::push_atom_name(out, field.as_str());
+                    push_atom(out, field.as_str(), *unicode);
                     out.push_str(" = ");
                     *next += 1;
                     Some((value, *child_depth))
@@ -561,11 +581,12 @@ fn begin_compound<'a>(
             }
             if let Mode::Print {
                 strings: true,
-                list_range,
+                unicode,
+                range,
                 ..
             } = mode
                 && matches!(tail.as_ref(), Term::Nil)
-                && elements_are_printable(elements, list_range)
+                && elements_are_printable(elements, list_range(unicode, range))
             {
                 write_quoted_terms(out, elements);
                 return None;
@@ -599,9 +620,9 @@ fn begin_compound<'a>(
         }
         Term::NativeRecord(record) => {
             out.push('#');
-            erly_symbols::push_atom_name(out, record.module.as_str());
+            push_atom(out, record.module.as_str(), mode.unicode());
             out.push(':');
-            erly_symbols::push_atom_name(out, record.name.as_str());
+            push_atom(out, record.name.as_str(), mode.unicode());
             out.push('{');
             if depth == 1 {
                 out.push_str("...}");
@@ -611,6 +632,7 @@ fn begin_compound<'a>(
                 fields: &record.fields,
                 next: 0,
                 child_depth: child_depth(depth),
+                unicode: mode.unicode(),
             })
         }
         _ => unreachable!("leaf terms are rendered before compound traversal"),
@@ -629,22 +651,51 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode<'_>) {
         return;
     }
 
-    if let Mode::Print { strings: true, .. } = mode {
-        // io_lib_pretty: a binary whose bytes are a printable latin1 string
-        // renders as <<"...">>. Under the default `printable_range` (latin1)
-        // each byte is a latin1 codepoint
-        // (`io_lib_pretty::printable_bin/5` -> `printable_latin1_bin`).
-        if let Some(printable_len) = printable_binary_prefix(bytes, depth) {
-            write_quoted_codepoints(
-                out,
-                bytes[..printable_len].iter().map(|byte| u32::from(*byte)),
-            );
-            if printable_len == bytes.len() {
-                out.push_str(">>");
-            } else {
-                out.push_str("...>>");
+    if let Mode::Print {
+        strings: true,
+        unicode,
+        range,
+        ..
+    } = mode
+    {
+        // io_lib_pretty `printable_bin/5`: `~tp` first reads the binary as
+        // UTF-8 text under the host range and falls back to the latin1 reading
+        // only when the bytes are not UTF-8. `~p` reads latin1 bytes.
+        let text = if unicode {
+            printable_utf8_binary(bytes, depth, range)
+        } else {
+            Utf8Text::NotUtf8
+        };
+        match text {
+            Utf8Text::Printable { len, ascii } => {
+                let text = std::str::from_utf8(&bytes[..len])
+                    .expect("the printable prefix is valid UTF-8");
+                write_quoted_codepoints(out, text.chars().map(u32::from));
+                if !ascii {
+                    out.push_str("/utf8");
+                }
+                if len == bytes.len() {
+                    out.push_str(">>");
+                } else {
+                    out.push_str("...>>");
+                }
+                return;
             }
-            return;
+            Utf8Text::NotPrintable => {}
+            Utf8Text::NotUtf8 => {
+                if let Some(printable_len) = printable_binary_prefix(bytes, depth) {
+                    write_quoted_codepoints(
+                        out,
+                        bytes[..printable_len].iter().map(|byte| u32::from(*byte)),
+                    );
+                    if printable_len == bytes.len() {
+                        out.push_str(">>");
+                    } else {
+                        out.push_str("...>>");
+                    }
+                    return;
+                }
+            }
         }
     }
     let mut d = depth;
@@ -824,6 +875,105 @@ fn printable_binary_prefix(bytes: &[u8], depth: i32) -> Option<usize> {
         Some(printable_len)
     } else {
         None
+    }
+}
+
+/// The `~tp` reading of a binary as UTF-8 text
+/// (`io_lib_pretty:printable_bin/5` with a unicode encoding).
+enum Utf8Text {
+    /// The first `len` bytes render as quoted text; `ascii` when each of
+    /// those characters is one byte, which omits the `/utf8` suffix.
+    Printable { len: usize, ascii: bool },
+    /// UTF-8 text that is not printable within the inspected window, so the
+    /// binary renders numerically.
+    NotPrintable,
+    /// A malformed UTF-8 sequence inside the inspected window: OTP falls back
+    /// to the latin1 reading.
+    NotUtf8,
+}
+
+/// Read `bytes` as printable UTF-8 text the way
+/// `io_lib_pretty:printable_unicode_bin/3` does.
+///
+/// The window is the whole binary when unlimited, else `4 * (depth - 1)`
+/// characters, counted against the byte length. Text that stops short of
+/// the end, at a non-printable character or the window's end, still prints
+/// as a prefix when it holds at least `depth - 1` characters; unlimited
+/// printing has no prefix form.
+fn printable_utf8_binary(bytes: &[u8], depth: i32, range: PrintableRange) -> Utf8Text {
+    if bytes.is_empty() || depth == 0 || depth == 1 {
+        return Utf8Text::NotPrintable;
+    }
+    let window = if depth < 0 {
+        bytes.len()
+    } else {
+        usize::try_from(depth - 1)
+            .expect("depth above one has a positive remainder")
+            .saturating_mul(PRINTABLE_BINARY_BYTES_PER_DEPTH)
+            .min(bytes.len())
+    };
+    let printable = match range {
+        PrintableRange::Latin1 => is_printable_latin1,
+        PrintableRange::Unicode => is_printable_unicode,
+    };
+    let valid = bytes.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+
+    let mut chars = 0;
+    let mut len = 0;
+    for c in valid.chars() {
+        if chars == window || !printable(u32::from(c)) {
+            break;
+        }
+        chars += 1;
+        len += c.len_utf8();
+    }
+    if len == bytes.len() {
+        return Utf8Text::Printable {
+            len,
+            ascii: chars == len,
+        };
+    }
+    if len == valid.len() {
+        // The scan reached a byte that does not start a UTF-8 character.
+        return Utf8Text::NotUtf8;
+    }
+    if depth > 1 && chars >= (depth - 1) as usize {
+        Utf8Text::Printable {
+            len,
+            ascii: chars == len,
+        }
+    } else {
+        Utf8Text::NotPrintable
+    }
+}
+
+/// The printable-list range for a `~p` control: the host range for `~tp`,
+/// always latin1 for `~p` (`io_lib_pretty:printable_list/4`).
+fn list_range(unicode: bool, range: PrintableRange) -> PrintableRange {
+    if unicode {
+        range
+    } else {
+        PrintableRange::Latin1
+    }
+}
+
+/// Write an atom in the output encoding. The `latin1` encoding escapes a
+/// character above `ÿ` as `\x{HEX}` (`io_lib:write_atom_as_latin1/1`).
+/// Only a quoted atom can hold such a character, and the quoted form keeps
+/// it unescaped, so rewriting it after quoting is exact.
+fn push_atom(out: &mut String, name: &str, unicode: bool) {
+    if unicode || name.chars().all(|c| u32::from(c) <= 0xFF) {
+        erly_symbols::push_atom_name(out, name);
+        return;
+    }
+    let mut quoted = String::new();
+    erly_symbols::push_atom_name(&mut quoted, name);
+    for c in quoted.chars() {
+        if u32::from(c) > 0xFF {
+            let _ = write!(out, "\\x{{{:X}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
     }
 }
 

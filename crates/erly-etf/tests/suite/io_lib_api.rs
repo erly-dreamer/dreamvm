@@ -359,7 +359,18 @@ fn field_width_and_precision_count_unicode_codepoints() {
 
     let delta_atom =
         Term::Atom(erly_symbols::Atom::from_utf8("Δ".as_bytes()).expect("valid Unicode atom"));
-    assert_eq!(format("~6w", &[delta_atom]).unwrap(), "   'Δ'");
+    // Plain `~w` writes the atom as latin1 text, `'\x{394}'`, which is too
+    // wide for six columns; `~tw` writes the character itself. Expected
+    // strings are `io_lib:format/2` results on the pinned OTP.
+    assert_eq!(
+        format("~6w", std::slice::from_ref(&delta_atom)).unwrap(),
+        "******"
+    );
+    assert_eq!(
+        format("~12w", std::slice::from_ref(&delta_atom)).unwrap(),
+        "   '\\x{394}'"
+    );
+    assert_eq!(format("~6tw", &[delta_atom]).unwrap(), "   'Δ'");
 }
 
 #[test]
@@ -886,13 +897,14 @@ fn printable_binary() {
 }
 
 #[test]
-fn p_binary_and_tp_binary_use_default_latin1_printable_range() {
+fn p_binary_reads_latin1_bytes_and_tp_binary_reads_utf8() {
+    // `io_lib:format/2` on the pinned OTP, default latin1 printable range.
     let utf8 = Term::Binary(vec![195, 169]);
     assert_eq!(
         format("~p", std::slice::from_ref(&utf8)).unwrap(),
         "<<\"Ã©\">>"
     );
-    assert_eq!(format("~tp", &[utf8]).unwrap(), "<<\"Ã©\">>");
+    assert_eq!(format("~tp", &[utf8]).unwrap(), "<<\"é\"/utf8>>");
 }
 
 #[test]
@@ -1380,4 +1392,125 @@ fn float_precision_charges_retained_output_and_keeps_small_field_markers() {
     ));
     let padded = format("~.360e", &[f(-1.25)]).unwrap();
     assert_eq!(padded, format!("-1.25{}e+0", "0".repeat(357)));
+}
+
+// ---------------------------------------------------------------------------
+// Output encoding: the `t` modifier. Each expected string is what
+// `io_lib:format/2` returned for the same term on the pinned OTP.
+// ---------------------------------------------------------------------------
+
+fn bin(bytes: &[u8]) -> Term {
+    Term::Binary(bytes.to_vec())
+}
+
+#[test]
+fn latin1_output_escapes_atom_characters_above_latin1() {
+    let h_bar_a = atom("\u{127}a");
+    assert_eq!(write(&h_bar_a), "'\\x{127}a'");
+    for (control, expected) in [
+        ("~w", "'\\x{127}a'"),
+        ("~p", "'\\x{127}a'"),
+        ("~tw", "'\u{127}a'"),
+        ("~tp", "'\u{127}a'"),
+    ] {
+        assert_eq!(
+            format(control, std::slice::from_ref(&h_bar_a)).unwrap(),
+            expected,
+            "{control}"
+        );
+    }
+    assert_eq!(format("~w", &[atom("\u{e9}")]).unwrap(), "\u{e9}");
+    assert_eq!(format("~w", &[atom("\u{4e2d}")]).unwrap(), "'\\x{4E2D}'");
+
+    let h_bar = atom("\u{127}");
+    let map = Term::Map(vec![(
+        h_bar.clone(),
+        Term::List {
+            elements: vec![h_bar.clone()],
+            tail: Box::new(Term::Nil),
+        },
+    )]);
+    assert_eq!(
+        format("~w", &[map]).unwrap(),
+        "#{'\\x{127}' => ['\\x{127}']}"
+    );
+    assert_eq!(
+        format("~tw", &[Term::Tuple(vec![h_bar])]).unwrap(),
+        "{'\u{127}'}"
+    );
+}
+
+#[test]
+fn tp_renders_printable_utf8_binaries_as_utf8_text() {
+    let hello = bin(b"h\xc3\xa9llo");
+    assert_eq!(
+        format("~p", std::slice::from_ref(&hello)).unwrap(),
+        "<<\"h\u{c3}\u{a9}llo\">>"
+    );
+    assert_eq!(
+        format("~tp", std::slice::from_ref(&hello)).unwrap(),
+        "<<\"h\u{e9}llo\"/utf8>>"
+    );
+    for (term, expected) in [
+        (bin(b"abc"), "<<\"abc\">>"),
+        // Under the default latin1 range CJK text is not printable.
+        (bin(b"\xe4\xb8\xad"), "<<228,184,173>>"),
+        (bin(b"a\xe4\xb8\xad"), "<<97,228,184,173>>"),
+        // Not UTF-8: OTP reads the bytes as latin1.
+        (bin(b"\xff\xfe"), "<<\"\u{ff}\u{fe}\">>"),
+        (bin(b"ab\xc3"), "<<\"ab\u{c3}\">>"),
+        (bin(b"ab\xc3\x01"), "<<97,98,195,1>>"),
+        // UTF-8 with a non-printable character.
+        (bin(b"\xc3\xa9\x01"), "<<195,169,1>>"),
+        (bin(b"\xc3\xa9\x00"), "<<195,169,0>>"),
+    ] {
+        assert_eq!(
+            format("~tp", std::slice::from_ref(&term)).unwrap(),
+            expected,
+            "{term:?}"
+        );
+    }
+
+    for (depth, expected) in [
+        (1, "<<...>>"),
+        (2, "<<\"h\u{e9}ll\"/utf8...>>"),
+        (3, "<<\"h\u{e9}llo\"/utf8>>"),
+        (4, "<<\"h\u{e9}llo\"/utf8>>"),
+    ] {
+        assert_eq!(
+            format("~tP", &[hello.clone(), Term::Integer(depth)]).unwrap(),
+            expected,
+            "depth {depth}"
+        );
+    }
+    let latin1 = bin(b"\xe9abcdefghij");
+    for (depth, expected) in [(2, "<<\"\u{e9}abc\"...>>"), (3, "<<\"\u{e9}abcdefg\"...>>")] {
+        assert_eq!(
+            format("~tP", &[latin1.clone(), Term::Integer(depth)]).unwrap(),
+            expected,
+            "depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn tp_under_the_unicode_range_renders_cjk_binary_text() {
+    // `erl +pc unicode` on the pinned OTP.
+    use erly_etf::io_lib::{PrintableRange, format_with_printable_range};
+    for (term, expected) in [
+        (bin(b"\xe4\xb8\xad"), "<<\"\u{4e2d}\"/utf8>>"),
+        (bin(b"a\xe4\xb8\xad"), "<<\"a\u{4e2d}\"/utf8>>"),
+        (bin(b"ab\xc3\x01"), "<<97,98,195,1>>"),
+    ] {
+        assert_eq!(
+            format_with_printable_range(
+                "~tp",
+                std::slice::from_ref(&term),
+                PrintableRange::Unicode
+            )
+            .unwrap(),
+            expected,
+            "{term:?}"
+        );
+    }
 }

@@ -870,10 +870,14 @@ fn render_control(
         'w' => {
             let arg = take_arg(args, arg_idx, 'w')?;
             let s = match node_channel {
-                None => write::write_mode(arg, -1, spec.map_sort),
-                Some(resolve) => {
-                    write::write_mode_with_node_channels(arg, -1, spec.map_sort, Some(resolve))?
-                }
+                None => write::write_mode(arg, -1, spec.unicode, spec.map_sort),
+                Some(resolve) => write::write_mode_with_node_channels(
+                    arg,
+                    -1,
+                    spec.unicode,
+                    spec.map_sort,
+                    Some(resolve),
+                )?,
             };
             push_term_field(out, &s, spec)?;
         }
@@ -886,10 +890,14 @@ fn render_control(
                 value: dv,
             })?;
             let s = match node_channel {
-                None => write::write_mode(arg, depth, spec.map_sort),
-                Some(resolve) => {
-                    write::write_mode_with_node_channels(arg, depth, spec.map_sort, Some(resolve))?
-                }
+                None => write::write_mode(arg, depth, spec.unicode, spec.map_sort),
+                Some(resolve) => write::write_mode_with_node_channels(
+                    arg,
+                    depth,
+                    spec.unicode,
+                    spec.map_sort,
+                    Some(resolve),
+                )?,
             };
             push_term_field(out, &s, spec)?;
         }
