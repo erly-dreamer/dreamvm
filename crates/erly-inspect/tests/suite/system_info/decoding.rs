@@ -990,6 +990,88 @@ fn memory_proplist_ignores_unknown_keys() {
 }
 
 #[test]
+fn memory_proplist_ignores_unknown_key_with_non_integer_value() {
+    let reply = Term::List {
+        elements: vec![
+            Term::Tuple(vec![atom_term("total"), uint(42)]),
+            Term::Tuple(vec![atom_term("future_key"), atom_term("not_a_number")]),
+        ],
+        tail: Box::new(Term::Nil),
+    };
+    let snap = parse_memory_reply(reply, MEMORY).unwrap();
+    assert_eq!(snap.total, Some(42));
+}
+
+#[test]
+fn memory_proplist_rejects_known_key_with_non_integer_value() {
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![atom_term("total"), atom_term("lots")])],
+        tail: Box::new(Term::Nil),
+    };
+    let err = parse_memory_reply(reply, MEMORY).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn statistics_context_switches_requires_zero_reserved_slot() {
+    let ok = Term::Tuple(vec![uint(1523), uint(0)]);
+    let val = parse_statistics_reply(ok, StatisticsKey::ContextSwitches, STATISTICS).unwrap();
+    assert!(matches!(
+        val,
+        erly_inspect::system_info::StatisticsValue::Pair(1523, 0)
+    ));
+    let bad = Term::Tuple(vec![uint(1523), uint(7)]);
+    let err = parse_statistics_reply(bad, StatisticsKey::ContextSwitches, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn statistics_gc_rejects_nonzero_reserved_field() {
+    let bad = Term::Tuple(vec![uint(50), uint(1_000), uint(3)]);
+    let err = parse_statistics_reply(bad, StatisticsKey::GarbageCollection, STATISTICS)
+        .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn statistics_io_rejects_wrong_labels() {
+    let swapped = Term::Tuple(vec![
+        Term::Tuple(vec![atom_term("output"), uint(1)]),
+        Term::Tuple(vec![atom_term("input"), uint(2)]),
+    ]);
+    let err = parse_statistics_reply(swapped, StatisticsKey::Io, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+    let unlabeled = Term::Tuple(vec![
+        Term::Tuple(vec![uint(0), uint(1)]),
+        Term::Tuple(vec![atom_term("output"), uint(2)]),
+    ]);
+    let err = parse_statistics_reply(unlabeled, StatisticsKey::Io, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn statistics_scheduler_wall_time_rejects_zero_scheduler_id() {
+    let reply = Term::List {
+        elements: vec![Term::Tuple(vec![uint(0), uint(5), uint(10)])],
+        tail: Box::new(Term::Nil),
+    };
+    let err =
+        parse_statistics_reply(reply, StatisticsKey::SchedulerWallTime, STATISTICS).unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
+fn statistics_microstate_accounting_rejects_non_list() {
+    let err = parse_statistics_reply(
+        atom_term("enabled"),
+        StatisticsKey::MicrostateAccounting,
+        STATISTICS,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
+}
+
+#[test]
 fn memory_proplist_bad_key_unexpected_reply_carries_full_entry() {
     // Regression: when a proplist entry's key position is not an atom,
     // UnexpectedReply.term should carry the full {Key, Value} entry, not

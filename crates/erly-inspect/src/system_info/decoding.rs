@@ -947,6 +947,12 @@ pub fn apply_system_info_value(info: &mut SystemInfo, key: &SystemInfoKey, val: 
 // ---------------------------------------------------------------------------
 
 /// Parse the reply term from `erlang:statistics(Key)`.
+///
+/// Shapes OTP documents are checked, not just counted: the reserved zero in
+/// `context_switches` and `garbage_collection`, the `input` and `output`
+/// labels of `io`, one-based scheduler ids in `scheduler_wall_time`, and the
+/// list result of `microstate_accounting` are rejected with a decode error
+/// when they differ.
 pub fn parse_statistics_reply(
     mut term: Term,
     key: StatisticsKey,
@@ -969,9 +975,16 @@ pub fn parse_statistics_reply(
             Ok(StatisticsValue::Integer(n))
         }
 
+        // context_switches: {ContextSwitches, 0}
+        StatisticsKey::ContextSwitches => {
+            let elems = expect_tuple_ref(&term, 2, ErrorKey::Statistics(key), call)?;
+            let a = expect_nonneg_integer(&elems[0], ErrorKey::Statistics(key), call)?;
+            expect_reserved_zero(&elems[1], ErrorKey::Statistics(key), call)?;
+            Ok(StatisticsValue::Pair(a, 0))
+        }
+
         // 2-tuple pair
-        StatisticsKey::ContextSwitches
-        | StatisticsKey::ExactReductions
+        StatisticsKey::ExactReductions
         | StatisticsKey::Reductions
         | StatisticsKey::Runtime
         | StatisticsKey::WallClock => {
@@ -986,6 +999,7 @@ pub fn parse_statistics_reply(
             let elems = expect_tuple_ref(&term, 3, ErrorKey::Statistics(key), call)?;
             let ngcs = expect_nonneg_integer(&elems[0], ErrorKey::Statistics(key), call)?;
             let words = expect_nonneg_integer(&elems[1], ErrorKey::Statistics(key), call)?;
+            expect_reserved_zero(&elems[2], ErrorKey::Statistics(key), call)?;
             Ok(StatisticsValue::GarbageCollection {
                 number_gcs: ngcs,
                 words_reclaimed: words,
@@ -997,6 +1011,8 @@ pub fn parse_statistics_reply(
             let elems = expect_tuple_ref(&term, 2, ErrorKey::Statistics(key), call)?;
             let in_tup = expect_tuple_ref(&elems[0], 2, ErrorKey::Statistics(key), call)?;
             let out_tup = expect_tuple_ref(&elems[1], 2, ErrorKey::Statistics(key), call)?;
+            expect_label(&in_tup[0], "input", ErrorKey::Statistics(key), call)?;
+            expect_label(&out_tup[0], "output", ErrorKey::Statistics(key), call)?;
             let input = expect_nonneg_integer(&in_tup[1], ErrorKey::Statistics(key), call)?;
             let output = expect_nonneg_integer(&out_tup[1], ErrorKey::Statistics(key), call)?;
             Ok(StatisticsValue::Io { input, output })
@@ -1026,6 +1042,13 @@ pub fn parse_statistics_reply(
                 for e in elems {
                     let tup = expect_tuple_ref(e, 3, ErrorKey::Statistics(key), call)?;
                     let id = expect_nonneg_integer(&tup[0], ErrorKey::Statistics(key), call)?;
+                    if id == 0 {
+                        return Err(SystemInfoError::DecodeKey {
+                            call,
+                            key: ErrorKey::Statistics(key),
+                            got: TermDescription::Integer(0),
+                        });
+                    }
                     let active = expect_nonneg_integer(&tup[1], ErrorKey::Statistics(key), call)?;
                     let total = expect_nonneg_integer(&tup[2], ErrorKey::Statistics(key), call)?;
                     v.push(SchedulerWallTime {
@@ -1043,7 +1066,10 @@ pub fn parse_statistics_reply(
             Term::Atom(a) if a.as_str() == "undefined" => {
                 Ok(StatisticsValue::MicrostateAccounting(None))
             }
-            _ => Ok(StatisticsValue::MicrostateAccounting(Some(term))),
+            _ => {
+                expect_list_ref(&term, ErrorKey::Statistics(key), call)?;
+                Ok(StatisticsValue::MicrostateAccounting(Some(term)))
+            }
         },
     }
 }
@@ -1090,19 +1116,24 @@ pub fn parse_memory_reply(
                 });
             }
         };
-        let val = expect_nonneg_integer(&tup[1], ErrorKey::Memory(MemoryType::Total), call)?;
-        match key_atom {
-            "total" => snap.total = Some(val),
-            "processes" => snap.processes = Some(val),
-            "processes_used" => snap.processes_used = Some(val),
-            "system" => snap.system = Some(val),
-            "atom" => snap.atom = Some(val),
-            "atom_used" => snap.atom_used = Some(val),
-            "binary" => snap.binary = Some(val),
-            "code" => snap.code = Some(val),
-            "ets" => snap.ets = Some(val),
-            _ => {} // Unknown keys silently ignored for forward-compat.
-        }
+        let slot = match key_atom {
+            "total" => &mut snap.total,
+            "processes" => &mut snap.processes,
+            "processes_used" => &mut snap.processes_used,
+            "system" => &mut snap.system,
+            "atom" => &mut snap.atom,
+            "atom_used" => &mut snap.atom_used,
+            "binary" => &mut snap.binary,
+            "code" => &mut snap.code,
+            "ets" => &mut snap.ets,
+            // Unknown keys from newer OTP releases are ignored unvalidated.
+            _ => continue,
+        };
+        *slot = Some(expect_nonneg_integer(
+            &tup[1],
+            ErrorKey::Memory(MemoryType::Total),
+            call,
+        )?);
     }
     Ok(snap)
 }
@@ -1464,6 +1495,40 @@ fn expect_system_info_atom_str<'a>(
             key: ErrorKey::SystemInfo(key.clone()),
             got: describe_term(other),
         }),
+    }
+}
+
+/// Require a reserved tuple slot that OTP always fills with the integer zero.
+fn expect_reserved_zero(
+    t: &Term,
+    key: ErrorKey,
+    call: &'static str,
+) -> Result<(), SystemInfoError> {
+    match expect_nonneg_integer(t, key.clone(), call)? {
+        0 => Ok(()),
+        other => Err(SystemInfoError::DecodeKey {
+            call,
+            key,
+            got: TermDescription::Integer(i64::try_from(other).unwrap_or(i64::MAX)),
+        }),
+    }
+}
+
+/// Require the atom label OTP places at the head of a tagged tuple.
+fn expect_label(
+    t: &Term,
+    label: &str,
+    key: ErrorKey,
+    call: &'static str,
+) -> Result<(), SystemInfoError> {
+    if expect_atom_str(t, key.clone(), call)? == label {
+        Ok(())
+    } else {
+        Err(SystemInfoError::DecodeKey {
+            call,
+            key,
+            got: describe_term(t),
+        })
     }
 }
 
