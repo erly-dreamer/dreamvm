@@ -299,12 +299,12 @@ fn drain_actor_mailbox_etf(cluster: &mut SimCluster, target_pid: RawWord) -> Vec
     msgs
 }
 
-fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
+fn replay_matchspec_dual(fixture: &str, ms_term: Term) -> Vec<String> {
     let mut harness = MicroCoreHarness::new();
     harness.load_shared_fixture("waiting_suspend");
-    harness.load_shared_fixture("trace_matchspec");
+    harness.load_shared_fixture(fixture);
 
-    let m_atom = harness.atoms.intern("trace_matchspec");
+    let m_atom = harness.atoms.intern(fixture);
     let f_atom = harness.atoms.intern("classify");
     let spec = compile_ms_term(&harness, &ms_term);
     let matched = harness.code_server.set_breakpoints(
@@ -326,7 +326,7 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
         // Park tracer at `receive` first.
         let _ = cluster.run_until_quiescent(1_000, 100);
 
-        let tracee = cluster.spawn_beam_mfa("trace_matchspec", "run_classify", &[]);
+        let tracee = cluster.spawn_beam_mfa(fixture, "run_classify", &[]);
         assert!(cluster.dir.send_signal(
             tracee,
             SignalEnvelope::SetTrace {
@@ -338,7 +338,7 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
                 acknowledge: false,
             },
         ));
-        step_cluster_until_exit(&mut cluster, jit_opt, tracee, "trace_matchspec");
+        step_cluster_until_exit(&mut cluster, jit_opt, tracee, fixture);
         drain_actor_mailbox_etf(&mut cluster, tracer)
             .iter()
             .map(render)
@@ -371,10 +371,10 @@ fn replay_matchspec_dual(ms_term: Term) -> Vec<String> {
 
 const PROCS_TAGS: &[&str] = &["register", "unregister", "link", "unlink", "exit"];
 
-fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
+fn replay_procs_dual(fixture: &str, extra_ts_flags: u32) -> Vec<String> {
     let mut harness = MicroCoreHarness::new();
     harness.load_shared_fixture("waiting_suspend");
-    harness.load_shared_fixture("trace_o2_events");
+    harness.load_shared_fixture(fixture);
 
     let run_one = |jit_opt: Option<&mut JitEngine>| -> Vec<String> {
         let mut cluster = SimCluster::with_code_and_atoms(
@@ -387,8 +387,7 @@ fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
         let other = cluster.spawn_beam_mfa("waiting_suspend", "watched", &[]);
         let _ = cluster.run_until_quiescent(1_000, 100);
 
-        let tracee =
-            cluster.spawn_beam_mfa("trace_o2_events", "run", &[DetachedTerm::immediate(other)]);
+        let tracee = cluster.spawn_beam_mfa(fixture, "run", &[DetachedTerm::immediate(other)]);
         assert!(cluster.dir.send_signal(
             tracee,
             SignalEnvelope::SetTrace {
@@ -400,7 +399,7 @@ fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
                 acknowledge: false,
             },
         ));
-        step_cluster_until_exit(&mut cluster, jit_opt, tracee, "trace_o2_events");
+        step_cluster_until_exit(&mut cluster, jit_opt, tracee, fixture);
         drain_actor_mailbox_etf(&mut cluster, tracer)
             .iter()
             .filter(|t| {
@@ -420,7 +419,7 @@ fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
     let jit_events = run_one(Some(&mut harness.jit));
     let o2_id = harness
         .code_server
-        .active_id_of(harness.atoms.intern("trace_o2_events"))
+        .active_id_of(harness.atoms.intern(fixture))
         .unwrap();
     assert!(
         harness.jit.compiled_module(o2_id).is_some(),
@@ -433,10 +432,10 @@ fn replay_procs_dual(extra_ts_flags: u32) -> Vec<String> {
     interp_events
 }
 
-fn replay_dbg_smoke_dual() -> Vec<String> {
+fn replay_dbg_smoke_dual(fixture: &str) -> Vec<String> {
     let mut harness = MicroCoreHarness::new();
-    harness.load_shared_fixture("dbg_trace_smoke");
-    match harness.call_dual("dbg_trace_smoke", "run", &[], true) {
+    harness.load_shared_fixture(fixture);
+    match harness.call_dual(fixture, "run", &[], true) {
         DualExecOutcome::Value(val) => list_elems(&val).iter().map(render).collect(),
         other => panic!("dbg_trace_smoke:run/0 unexpected outcome: {other:?}"),
     }
@@ -451,10 +450,10 @@ fn replay_fixture_result_dual(fixture: &str, entry_fn: &str) -> Vec<String> {
     }
 }
 
-fn replay_seq_trace_dual(entry_fn: &str) -> Vec<String> {
+fn replay_seq_trace_dual(fixture: &str, entry_fn: &str) -> Vec<String> {
     let mut harness = MicroCoreHarness::new();
     harness.load_shared_fixture("waiting_suspend");
-    harness.load_shared_fixture("seq_trace_events");
+    harness.load_shared_fixture(fixture);
 
     let run_one = |jit_opt: Option<&mut JitEngine>| -> Vec<String> {
         let mut cluster = SimCluster::with_code_and_atoms(
@@ -467,7 +466,7 @@ fn replay_seq_trace_dual(entry_fn: &str) -> Vec<String> {
         let _ = cluster.run_until_quiescent(1_000, 100);
         cluster.dir.set_system_seq_tracer(Some(tracer));
 
-        let tracee = cluster.spawn_beam_mfa("seq_trace_events", entry_fn, &[]);
+        let tracee = cluster.spawn_beam_mfa(fixture, entry_fn, &[]);
         step_cluster_until_exit(&mut cluster, jit_opt, tracee, entry_fn);
         cluster.dir.set_system_seq_tracer(None);
         drain_actor_mailbox_etf(&mut cluster, tracer)
@@ -480,7 +479,7 @@ fn replay_seq_trace_dual(entry_fn: &str) -> Vec<String> {
     let jit_events = run_one(Some(&mut harness.jit));
     let seq_id = harness
         .code_server
-        .active_id_of(harness.atoms.intern("seq_trace_events"))
+        .active_id_of(harness.atoms.intern(fixture))
         .unwrap();
     assert!(
         harness.jit.compiled_module(seq_id).is_some(),
@@ -493,40 +492,23 @@ fn replay_seq_trace_dual(entry_fn: &str) -> Vec<String> {
     interp_events
 }
 
-/// Replays scenario `name`, returning the fixture module it drives and the normalized result.
-fn replay_scenario_dual(name: &str) -> (&'static str, Vec<String>) {
-    match name {
-        "call_guard_gate" => ("trace_matchspec", replay_matchspec_dual(ms_guard_gate())),
-        "call_return_trace" => ("trace_matchspec", replay_matchspec_dual(ms_return_trace())),
-        "call_message" => ("trace_matchspec", replay_matchspec_dual(ms_message())),
-        "procs" => ("trace_o2_events", replay_procs_dual(0)),
-        "procs_timestamp" => (
-            "trace_o2_events",
-            replay_procs_dual(actor_trace_flags::TF_TS_NOW),
-        ),
-        "procs_monotonic_ts" => (
-            "trace_o2_events",
-            replay_procs_dual(actor_trace_flags::TF_TS_MONO),
-        ),
-        "procs_strict_monotonic_ts" => (
-            "trace_o2_events",
-            replay_procs_dual(actor_trace_flags::TF_TS_STRICT),
-        ),
-        "dbg_smoke" => ("dbg_trace_smoke", replay_dbg_smoke_dual()),
-        "self_gc_delivery" => (
-            "trace_self_gc",
-            replay_fixture_result_dual("trace_self_gc", "run"),
-        ),
-        "seq_trace_send_recv" => ("seq_trace_events", replay_seq_trace_dual("run")),
-        "seq_trace_term_label" => ("seq_trace_events", replay_seq_trace_dual("run_term_label")),
-        "seq_trace_spawn" => (
-            "seq_trace_events",
-            replay_seq_trace_dual("run_spawn_events"),
-        ),
-        "seq_trace_serial_state" => (
-            "seq_trace_events",
-            replay_fixture_result_dual("seq_trace_events", "run_serial_state"),
-        ),
+/// Replays `scenario` against the fixture module its `fixture` field names.
+fn replay_scenario_dual(scenario: &TraceScenario) -> Vec<String> {
+    let fixture = scenario.fixture.as_str();
+    match scenario.name.as_str() {
+        "call_guard_gate" => replay_matchspec_dual(fixture, ms_guard_gate()),
+        "call_return_trace" => replay_matchspec_dual(fixture, ms_return_trace()),
+        "call_message" => replay_matchspec_dual(fixture, ms_message()),
+        "procs" => replay_procs_dual(fixture, 0),
+        "procs_timestamp" => replay_procs_dual(fixture, actor_trace_flags::TF_TS_NOW),
+        "procs_monotonic_ts" => replay_procs_dual(fixture, actor_trace_flags::TF_TS_MONO),
+        "procs_strict_monotonic_ts" => replay_procs_dual(fixture, actor_trace_flags::TF_TS_STRICT),
+        "dbg_smoke" => replay_dbg_smoke_dual(fixture),
+        "self_gc_delivery" => replay_fixture_result_dual(fixture, "run"),
+        "seq_trace_send_recv" => replay_seq_trace_dual(fixture, "run"),
+        "seq_trace_term_label" => replay_seq_trace_dual(fixture, "run_term_label"),
+        "seq_trace_spawn" => replay_seq_trace_dual(fixture, "run_spawn_events"),
+        "seq_trace_serial_state" => replay_fixture_result_dual(fixture, "run_serial_state"),
         other => panic!("unknown scenario `{other}` in trace_oracle.toml"),
     }
 }
@@ -548,12 +530,7 @@ fn all_13_trace_oracle_scenarios_match_otp29_across_interp_and_cranelift_jit() {
 
     let mut mismatches = Vec::new();
     for scenario in &oracle {
-        let (fixture, got) = replay_scenario_dual(&scenario.name);
-        assert_eq!(
-            fixture, scenario.fixture,
-            "scenario `{}` replays a different fixture than trace_oracle.toml names",
-            scenario.name
-        );
+        let got = replay_scenario_dual(scenario);
         if got != scenario.events {
             mismatches.push(format!(
                 "scenario `{}`:\n    expected (pinned OTP): {:?}\n    got (DREAM):           {:?}",

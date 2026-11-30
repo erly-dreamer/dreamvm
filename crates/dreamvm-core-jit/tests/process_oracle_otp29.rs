@@ -7,16 +7,10 @@ mod micro_oracle_harness;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_core_actor::{DetachedTerm, SignalEnvelope};
-use dreamvm_core_exec::SimCluster;
-use dreamvm_core_word::{ATOM_NORMAL, RawWord};
 use dreamvm_test::toolchain::output_bounded;
-use micro_oracle_harness::{
-    DualExecOutcome, MicroCoreHarness, detached_to_etf, parse_term_notation,
-};
+use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness, parse_term_notation};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +60,7 @@ fn all_8_process_oracle_entries_match_otp29_across_interp_and_cranelift_jit() {
     monitor_down_count/0,
     demonitor_flush_down_count/0,
     trapping_park_victim/1,
+    kill_trapping_victim/0,
     normal_exit_trapping_mailbox_len/0,
     count_downs/1
 ]).
@@ -122,6 +117,13 @@ trapping_park_victim(Ctrl) ->
     receive
         {'EXIT', _, _} -> exit(delivered_exit_msg_illegally)
     end.
+
+kill_trapping_victim() ->
+    Ctrl = self(),
+    {V, Ref} = spawn_monitor(fun() -> trapping_park_victim(Ctrl) end),
+    receive {armed, V} -> ok end,
+    exit(V, kill),
+    receive {'DOWN', Ref, process, V, Reason} -> Reason end.
 
 normal_exit_trapping_mailbox_len() ->
     process_flag(trap_exit, true),
@@ -224,76 +226,11 @@ normal_exit_trapping_mailbox_len() ->
             "kill_signal_bypasses_trap_exit" => {
                 assert_eq!(entry.expected_kind, "exit_reason");
                 let expected = parse_term_notation(&entry.expected_value).unwrap();
-                // On both Interp and Cranelift JIT, a direct `exit(Victim, kill)` terminates a
-                // `trap_exit=true` victim with OTP's reason. A victim that handled an
-                // `{'EXIT', ...}` message would exit with `delivered_exit_msg_illegally` instead.
-                for use_jit in [false, true] {
-                    let mut cluster = SimCluster::with_code_and_atoms(
-                        2,
-                        0x7711_2905,
-                        Arc::clone(&harness.code_server),
-                        Arc::clone(&harness.atoms),
-                    );
-                    let dummy_ctrl = RawWord::pid(9999, 1);
-                    let victim = cluster.spawn_beam_mfa(
-                        "proc_oracle_suite",
-                        "trapping_park_victim",
-                        &[DetachedTerm::immediate(dummy_ctrl)],
-                    );
-                    if use_jit {
-                        harness
-                            .jit
-                            .run_sim_cluster_until_quiescent(&mut cluster, 200, 10)
-                            .unwrap();
-                    } else {
-                        for _ in 0..10 {
-                            let mut any = false;
-                            for s in &mut cluster.shards {
-                                any |= s.step_one_turn(200);
-                            }
-                            if !any {
-                                break;
-                            }
-                        }
-                    }
-                    assert!(
-                        cluster.dir.is_alive(victim),
-                        "victim must be parked alive with trap_exit=true before direct kill (jit={use_jit})"
-                    );
-                    let _ = cluster.dir.send_signal(
-                        victim,
-                        SignalEnvelope::Exit {
-                            from: dummy_ctrl,
-                            reason: DetachedTerm::immediate(RawWord::atom(cluster.dir.atom_kill)),
-                            linked: false,
-                            direct_kill: true,
-                            seq_token: None,
-                        },
-                    );
-                    if use_jit {
-                        harness
-                            .jit
-                            .run_sim_cluster_until_quiescent(&mut cluster, 200, 100)
-                            .unwrap();
-                    } else {
-                        cluster.run_until_quiescent(200, 100);
-                    }
-                    assert!(!cluster.dir.is_alive(victim));
-                    let rec = cluster
-                        .completed_record(victim)
-                        .expect("victim must have completed record");
-                    assert!(
-                        rec.normal_return.is_none(),
-                        "direct kill must terminate without normal return"
-                    );
-                    assert_ne!(rec.exit_reason.as_atom(), Some(ATOM_NORMAL));
-                    let exit_etf = detached_to_etf(
-                        &rec.exit_reason,
-                        &harness.atoms,
-                        &harness.code_server.global_literals(),
-                    );
-                    assert_eq!(exit_etf, expected, "{} (jit={use_jit})", entry.name);
-                }
+                // `exit(Victim, kill)` from BEAM code terminates a `trap_exit=true` victim. A
+                // victim that handled an `{'EXIT', ...}` message would exit with
+                // `delivered_exit_msg_illegally` instead.
+                let out = harness.call_dual("proc_oracle_suite", "kill_trapping_victim", &[], true);
+                assert_eq!(out, DualExecOutcome::Value(expected), "{}", entry.name);
                 verified += 1;
             }
             "normal_exit_with_trap_exit_delivers_message" => {
