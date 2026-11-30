@@ -4,18 +4,21 @@
 //! Stage 2 (`S2-B`) verification suite covering:
 //! 1. `SlicePreemptionPolicy` (`Preemptive(NonZeroU32)` & `Cooperative`) + live `SliceBudgetHandle`
 //!    (`set_reductions`, including `NonZeroU32::MAX` > `i32::MAX` unsigned reduction arithmetic,
-//!    cross-module `ExportIC` calls, `erlang:phash2/2`, `erlang:yield/0`, and `receive` waits).
+//!    cross-module calls, `erlang:phash2/2`, `erlang:yield/0`, and `receive` waits), checked by
+//!    turn counts and OTP-matched results.
 //! 2. Full `aarch64` (`CallConv::AppleAarch64` on Darwin, `CallConv::SystemV` on Linux) runtime JIT
-//!    and `.o` AOT parity: software `div`/`rem` by `0` & `SMALL_MIN div -1` guards, intra-module
-//!    `Reloc::Arm64Call` (`BL imm26`) linking, Tier-2 floats, and `BsMatch` non-power-of-two tail units.
+//!    and `.o` AOT emission (`sdiv` and intra-module `bl` in the disassembly), plus host
+//!    interpreter, JIT and OTP results for `div`/`rem` by `0`, `SMALL_MIN div -1`, an intra-module
+//!    call chain, a float accumulator loop, and `BsMatch` non-power-of-two tail units.
 //! 3. `#![forbid(unsafe_code)]` Cranelift + Safe-SIMD `MatchSpec` JIT (`SAFE_SIG_MATCH_SPEC`)
 //!    3-way differential parity (`MatchSpec JIT == MatchSpec Interp == Live OTP 29.1.2`).
 
 use core::num::NonZeroU32;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cranelift_codegen::isa::CallConv;
 use dreamvm_core_actor::{
@@ -42,7 +45,7 @@ use dreamvm_core_jit::{
 use dreamvm_core_word::{
     ATOM_BADARITH, ATOM_ERROR, AtomTable, FrozenAtomBase, RawWord, SMALL_MIN, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 
 fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
@@ -52,13 +55,15 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(Stdio::null())
-        .status()
-        .expect("erlc must execute");
-    assert!(status.success(), "erlc failed on {mod_name}.erl");
+    let mut cmd = Command::new(erlc);
+    cmd.args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+        .env("ERL_CRASH_DUMP", "/dev/null");
+    let out = output_bounded(&mut cmd, Duration::from_secs(20));
+    assert!(
+        out.status.success(),
+        "erlc failed on {mod_name}.erl: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
 
@@ -73,12 +78,9 @@ fn eval_otp29_oracle(code_paths: &[&Path], expr: &str) -> String {
         cmd.arg("-pa").arg(p.to_str().unwrap());
     }
     let full_eval = format!("io:format(\"~s\", [erts_internal:term_to_string({expr})]), halt(0).");
-    let out = cmd
-        .args(["-eval", &full_eval])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(Stdio::null())
-        .output()
-        .expect("OTP 29 erl oracle must execute");
+    cmd.args(["-eval", &full_eval])
+        .env("ERL_CRASH_DUMP", "/dev/null");
+    let out = output_bounded(&mut cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "OTP 29 oracle failed on `{expr}`: {}",
@@ -94,6 +96,22 @@ fn register_beam(server: &mut CodeServer, atoms: &AtomTable, beam_bytes: &[u8]) 
     server
         .active_id_of(name_atom)
         .expect("registered module active_id")
+}
+
+/// The small-integer return value of the completed host-spawned process `pid`.
+fn completed_small(cluster: &SimCluster, pid: RawWord, ctx: &str) -> i64 {
+    let rec = cluster
+        .completed_record(pid)
+        .unwrap_or_else(|| panic!("{ctx}: process did not complete"));
+    match rec.normal_return {
+        Some(DetachedTerm::Immediate(w)) => w
+            .as_small()
+            .unwrap_or_else(|| panic!("{ctx}: expected a small integer, got {w:?}")),
+        other => panic!(
+            "{ctx}: expected a normal small-integer return, got {other:?} (exit {:?})",
+            rec.exit_reason
+        ),
+    }
 }
 
 #[test]
@@ -136,13 +154,18 @@ recv_waiter() ->
     let peer_beam = compile_erl_to_beam(tmp.path(), "s2b_coop_peer", peer_erl);
     let main_beam = compile_erl_to_beam(tmp.path(), "s2b_coop_main", main_erl);
 
-    let otp_tight: i64 = eval_otp29_oracle(&[tmp.path()], "s2b_coop_main:tight_loop(250000, 0)")
-        .parse()
-        .expect("OTP integer");
-    let otp_phash: i64 =
-        eval_otp29_oracle(&[tmp.path()], "s2b_coop_main:cross_mod_phash_loop(2000, 0)")
-            .parse()
-            .expect("OTP integer");
+    let otp_results: Vec<i64> = eval_otp29_oracle(
+        &[tmp.path()],
+        "{s2b_coop_main:tight_loop(250000, 0), s2b_coop_main:cross_mod_phash_loop(2000, 0), \
+          s2b_coop_main:tight_loop(100000, 0), s2b_coop_main:tight_loop(5000, 0)}",
+    )
+    .trim_matches(|c| c == '{' || c == '}')
+    .split(',')
+    .map(|n| n.parse().expect("OTP integer"))
+    .collect();
+    let [otp_tight, otp_phash, otp_tight_100k, otp_tight_5k] = otp_results[..] else {
+        panic!("expected four OTP results, got {otp_results:?}");
+    };
 
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let mut cs = CodeServer::new();
@@ -254,12 +277,15 @@ recv_waiter() ->
             .unwrap()
             .0;
         let detached_msg = DetachedTerm::from_owner(&mut tmp_owner, msg_word);
-        let _ = cluster.dir.send_signal(
-            waiter,
-            SignalEnvelope::Message {
-                from: RawWord::pid(999, 1),
-                payload: detached_msg,
-            },
+        assert!(
+            cluster.dir.send_signal(
+                waiter,
+                SignalEnvelope::Message {
+                    from: RawWord::pid(999, 1),
+                    payload: detached_msg,
+                },
+            ),
+            "the parked waiter must accept the message"
         );
         let turns_after_msg = shared_coop
             .run_sim_cluster_tiered_with_handle(&mut cluster, &coop_handle, 10)
@@ -269,6 +295,10 @@ recv_waiter() ->
             "resumed Cooperative waiter must run 100,000 loop steps to completion in 1 turn"
         );
         assert!(!cluster.dir.is_alive(waiter));
+        assert_eq!(
+            completed_small(&cluster, waiter, "recv_waiter"),
+            otp_tight_100k
+        );
     }
 
     // 2. Dynamic `SliceBudgetHandle::set_reductions` on a live Preemptive `SharedJitEngine`:
@@ -297,7 +327,7 @@ recv_waiter() ->
     // With budget = 50 reductions, `tight_loop(5000, 0)` takes ~100 turns.
     let mut cluster_50 =
         SimCluster::with_code_and_atoms(1, 0x52B0_0050, Arc::clone(&cs_pre), Arc::clone(&atoms));
-    let _ = cluster_50.spawn_beam_mfa(
+    let pid_50 = cluster_50.spawn_beam_mfa(
         "s2b_coop_main",
         "tight_loop",
         &[
@@ -312,6 +342,10 @@ recv_waiter() ->
         turns_50 >= 80,
         "expected >= 80 turns for 5,000 iterations at 50 reductions/turn, got {turns_50}"
     );
+    assert_eq!(
+        completed_small(&cluster_50, pid_50, "tight_loop at budget 50"),
+        otp_tight_5k
+    );
 
     // Dynamically update SAME handle to 2,500 reductions -> takes 2-4 turns!
     dyn_budget
@@ -319,7 +353,7 @@ recv_waiter() ->
         .expect("set_reductions(2500)");
     let mut cluster_2500 =
         SimCluster::with_code_and_atoms(1, 0x52B0_2500, Arc::clone(&cs_pre), Arc::clone(&atoms));
-    let _ = cluster_2500.spawn_beam_mfa(
+    let pid_2500 = cluster_2500.spawn_beam_mfa(
         "s2b_coop_main",
         "tight_loop",
         &[
@@ -334,6 +368,10 @@ recv_waiter() ->
         (2..=4).contains(&turns_2500),
         "expected 2..=4 turns for 5,000 iterations at 2,500 reductions/turn, got {turns_2500}"
     );
+    assert_eq!(
+        completed_small(&cluster_2500, pid_2500, "tight_loop at budget 2500"),
+        otp_tight_5k
+    );
 
     // Dynamically update SAME handle to `NonZeroU32::MAX` (`u32::MAX > i32::MAX`!) -> MUST run
     // `cross_mod_phash_loop(2000, 0)` in 1 turn without signed-i32 negative wraparound yields!
@@ -342,7 +380,7 @@ recv_waiter() ->
         .expect("set_reductions(u32::MAX)");
     let mut cluster_max =
         SimCluster::with_code_and_atoms(1, 0x52B0_FFFF, Arc::clone(&cs_pre), Arc::clone(&atoms));
-    let _ = cluster_max.spawn_beam_mfa(
+    let pid_max = cluster_max.spawn_beam_mfa(
         "s2b_coop_main",
         "cross_mod_phash_loop",
         &[
@@ -356,6 +394,14 @@ recv_waiter() ->
     assert_eq!(
         turns_max, 1,
         "Preemptive(NonZeroU32::MAX) must use unsigned u32 reduction checks and complete in 1 turn, got {turns_max}"
+    );
+    assert_eq!(
+        completed_small(
+            &cluster_max,
+            pid_max,
+            "cross_mod_phash_loop at budget u32::MAX"
+        ),
+        otp_phash
     );
 }
 
@@ -384,7 +430,15 @@ fn aarch64_apple_and_linux_callconv_div_guards_bl_relocs_and_bsmatch_parity() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let erl_src = r#"-module(s2b_arm64_mod).
--export([intra_call_chain/1, div_rem_probe/2, float_accum/3, bs_unit3_tail/1]).
+-export([intra_call_chain/1, div_rem_probe/2, float_accum/3, bs_unit3_tail/1, probes/0]).
+-compile({no_inline, [id/1]}).
+
+id(X) -> X.
+
+%% The float sum is returned as its IEEE-754 bits so the comparison is exact.
+probes() ->
+    <<Bits:64>> = <<(float_accum(id(1000), id(0.0), id(0.1))):64/float>>,
+    {Bits, bs_unit3_tail(id(<<42, 5:3>>)), bs_unit3_tail(id(<<42, 5:4>>))}.
 
 intra_call_chain(X) when is_integer(X), X > 0 ->
     A = helper_step(X, 0),
@@ -544,23 +598,48 @@ bs_unit3_tail(_) ->
     for (label, res) in [("interp", interp_min_div), ("jit", jit_min_div.unwrap())] {
         match res {
             BeamExecResult::Ok { mut actor, value } => {
-                actor.exec.heap.with_heap_mut(|h| {
-                    let tail = h.object_tail(value, TAG_TUPLE).expect("2-tuple");
-                    let q = to_i128_in_heap(h, tail[1]).expect("BigInt quotient");
-                    let r = tail[2].as_small().expect("Small remainder");
-                    assert_eq!(q, -(SMALL_MIN as i128), "{label}: SMALL_MIN div -1");
-                    assert_eq!(r, 0, "{label}: SMALL_MIN rem -1");
-                });
+                actor
+                    .exec
+                    .heap
+                    .with_heap_mut(|h| {
+                        let tail = h.object_tail(value, TAG_TUPLE).expect("2-tuple");
+                        let q = to_i128_in_heap(h, tail[1]).expect("BigInt quotient");
+                        let r = tail[2].as_small().expect("Small remainder");
+                        assert_eq!(q, -(SMALL_MIN as i128), "{label}: SMALL_MIN div -1");
+                        assert_eq!(r, 0, "{label}: SMALL_MIN rem -1");
+                    })
+                    .expect("result heap scope");
             }
             other => panic!("{label}: expected Ok tuple, got {other:?}"),
         }
     }
 
-    // (d) `bs_unit3_tail`: `<<42, 5:3>>` (`11` bits -> tail `3` bits, divisible by 3) vs `<<42, 5:4>>` (`12` bits -> tail `4` bits)
-    let otp_bs_ok = eval_otp29_oracle(&[tmp.path()], "s2b_arm64_mod:bs_unit3_tail(<<42, 5:3>>)");
-    let otp_bs_bad = eval_otp29_oracle(&[tmp.path()], "s2b_arm64_mod:bs_unit3_tail(<<42, 5:4>>)");
-    assert_eq!(otp_bs_ok, "{ok,42,3}");
-    assert_eq!(otp_bs_bad, "mismatch");
+    // (d) `probes/0`: the bits of a 1,000-step float accumulator sum, and `bs_unit3_tail` on `<<42, 5:3>>`
+    // (`11` bits -> tail `3` bits, divisible by 3) vs `<<42, 5:4>>` (`12` bits -> tail `4` bits).
+    let otp_probes = eval_otp29_oracle(&[tmp.path()], "s2b_arm64_mod:probes()");
+    assert!(
+        otp_probes.ends_with(",{ok,42,3},mismatch}"),
+        "unexpected OTP probes result {otp_probes}"
+    );
+    let interp_probes = execute_beam_mfa(&cs, &atoms, "s2b_arm64_mod", "probes", &[], 2048, 512)
+        .expect("interp probes/0");
+    let (jit_probes, _) = host_jit
+        .execute_tiered_mfa(&cs, &atoms, "s2b_arm64_mod", "probes", &[], 2048, 512)
+        .unwrap();
+    for (label, res) in [("interp", interp_probes), ("jit", jit_probes.unwrap())] {
+        match res {
+            BeamExecResult::Ok { mut actor, value } => {
+                let rendered = actor
+                    .exec
+                    .heap
+                    .with_heap_mut(|h| format_term_for_diff(h, &atoms, value))
+                    .expect("result heap scope")
+                    .0;
+                assert_eq!(rendered, otp_probes, "{label}: probes/0 differs from OTP");
+            }
+            other => panic!("{label}: expected Ok probes tuple, got {other:?}"),
+        }
+    }
 }
 
 fn format_term_for_diff(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> String {
@@ -585,80 +664,82 @@ fn match_spec_jit_three_way_otp29_differential() {
     let mut row_snapshots: Vec<DetachedRow> = Vec::new();
     let mut erl_row_exprs: Vec<String> = Vec::new();
 
-    build_owner.with_heap_mut(|h| {
-        for i in 1..=90_i64 {
-            let k = RawWord::small(i);
-            let tag = match i % 5 {
-                0 => RawWord::atom(atoms.intern("alpha")),
-                1 => RawWord::atom(atoms.intern("beta")),
-                2 => RawWord::atom(atoms.intern("true")),
-                3 => RawWord::atom(atoms.intern("false")),
-                _ => RawWord::small(i * 10),
-            };
-            let erl_tag = match i % 5 {
-                0 => "alpha".to_owned(),
-                1 => "beta".to_owned(),
-                2 => "true".to_owned(),
-                3 => "false".to_owned(),
-                _ => (i * 10).to_string(),
-            };
-            let (metric, erl_metric) = match i {
-                1 => (h.alloc_float(0.0), "0.0".to_owned()),
-                2 => (h.alloc_float(-0.0), "-0.0".to_owned()),
-                3 => (RawWord::small(2), "2".to_owned()),
-                4 => (h.alloc_float(2.0), "2.0".to_owned()),
-                5 => (h.alloc_float(3.5), "3.5".to_owned()),
-                6 => (h.alloc_float(-1.25), "-1.25".to_owned()),
-                7 => (from_i128(h, 1_i128 << 61), "(1 bsl 61)".to_owned()),
-                8 => (alloc_binary_raw(h, &[1, 2, 3]), "<<1,2,3>>".to_owned()),
-                9 => {
-                    let base = alloc_binary_raw(h, &[0b1010_0000]);
-                    let sub = alloc_sub_bin_raw(h, 3, 0, base, 0, 0).unwrap();
-                    (sub, "<<5:3>>".to_owned())
-                }
-                10 => {
-                    let m = alloc_flatmap_pairs_raw(
-                        h,
-                        &[(RawWord::atom(atoms.intern("a")), RawWord::small(1))],
-                    )
-                    .unwrap();
-                    (m, "#{a => 1}".to_owned())
-                }
-                11 => {
-                    let c = h.alloc_cons(RawWord::small(9), RawWord::nil());
-                    (c, "[9]".to_owned())
-                }
-                12 => (RawWord::EMPTY_TUPLE, "{}".to_owned()),
-                _ => (RawWord::small(i - 30), (i - 30).to_string()),
-            };
-            let nested = h.alloc_tuple2(RawWord::small(i), tag);
-            let row_tup = h.alloc_tuple(&[k, tag, metric, nested]);
-            table.insert_in_heap(h, row_tup).unwrap();
-            row_snapshots.push(DetachedRow::from_heap_mut(h, row_tup).unwrap());
-            erl_row_exprs.push(format!("{{{i},{erl_tag},{erl_metric},{{{i},{erl_tag}}}}}"));
-        }
-
-        for i in 91..=110_i64 {
-            let k = RawWord::small(i);
-            if i % 2 == 0 {
-                let v = RawWord::small(i % 7);
-                let w = if i % 4 == 0 { v } else { RawWord::small(99) };
-                let row_tup = h.alloc_tuple(&[k, v, w]);
+    build_owner
+        .with_heap_mut(|h| {
+            for i in 1..=90_i64 {
+                let k = RawWord::small(i);
+                let tag = match i % 5 {
+                    0 => RawWord::atom(atoms.intern("alpha")),
+                    1 => RawWord::atom(atoms.intern("beta")),
+                    2 => RawWord::atom(atoms.intern("true")),
+                    3 => RawWord::atom(atoms.intern("false")),
+                    _ => RawWord::small(i * 10),
+                };
+                let erl_tag = match i % 5 {
+                    0 => "alpha".to_owned(),
+                    1 => "beta".to_owned(),
+                    2 => "true".to_owned(),
+                    3 => "false".to_owned(),
+                    _ => (i * 10).to_string(),
+                };
+                let (metric, erl_metric) = match i {
+                    1 => (h.alloc_float(0.0), "0.0".to_owned()),
+                    2 => (h.alloc_float(-0.0), "-0.0".to_owned()),
+                    3 => (RawWord::small(2), "2".to_owned()),
+                    4 => (h.alloc_float(2.0), "2.0".to_owned()),
+                    5 => (h.alloc_float(3.5), "3.5".to_owned()),
+                    6 => (h.alloc_float(-1.25), "-1.25".to_owned()),
+                    7 => (from_i128(h, 1_i128 << 61), "(1 bsl 61)".to_owned()),
+                    8 => (alloc_binary_raw(h, &[1, 2, 3]), "<<1,2,3>>".to_owned()),
+                    9 => {
+                        let base = alloc_binary_raw(h, &[0b1010_0000]);
+                        let sub = alloc_sub_bin_raw(h, 3, 0, base, 0, 0).unwrap();
+                        (sub, "<<5:3>>".to_owned())
+                    }
+                    10 => {
+                        let m = alloc_flatmap_pairs_raw(
+                            h,
+                            &[(RawWord::atom(atoms.intern("a")), RawWord::small(1))],
+                        )
+                        .unwrap();
+                        (m, "#{a => 1}".to_owned())
+                    }
+                    11 => {
+                        let c = h.alloc_cons(RawWord::small(9), RawWord::nil());
+                        (c, "[9]".to_owned())
+                    }
+                    12 => (RawWord::EMPTY_TUPLE, "{}".to_owned()),
+                    _ => (RawWord::small(i - 30), (i - 30).to_string()),
+                };
+                let nested = h.alloc_tuple2(RawWord::small(i), tag);
+                let row_tup = h.alloc_tuple(&[k, tag, metric, nested]);
                 table.insert_in_heap(h, row_tup).unwrap();
                 row_snapshots.push(DetachedRow::from_heap_mut(h, row_tup).unwrap());
-                erl_row_exprs.push(format!(
-                    "{{{i},{},{}}}",
-                    i % 7,
-                    if i % 4 == 0 { i % 7 } else { 99 }
-                ));
-            } else {
-                let row_tup = h.alloc_tuple2(k, RawWord::atom(atoms.intern("pair_only")));
-                table.insert_in_heap(h, row_tup).unwrap();
-                row_snapshots.push(DetachedRow::from_heap_mut(h, row_tup).unwrap());
-                erl_row_exprs.push(format!("{{{i},pair_only}}"));
+                erl_row_exprs.push(format!("{{{i},{erl_tag},{erl_metric},{{{i},{erl_tag}}}}}"));
             }
-        }
-    });
+
+            for i in 91..=110_i64 {
+                let k = RawWord::small(i);
+                if i % 2 == 0 {
+                    let v = RawWord::small(i % 7);
+                    let w = if i % 4 == 0 { v } else { RawWord::small(99) };
+                    let row_tup = h.alloc_tuple(&[k, v, w]);
+                    table.insert_in_heap(h, row_tup).unwrap();
+                    row_snapshots.push(DetachedRow::from_heap_mut(h, row_tup).unwrap());
+                    erl_row_exprs.push(format!(
+                        "{{{i},{},{}}}",
+                        i % 7,
+                        if i % 4 == 0 { i % 7 } else { 99 }
+                    ));
+                } else {
+                    let row_tup = h.alloc_tuple2(k, RawWord::atom(atoms.intern("pair_only")));
+                    table.insert_in_heap(h, row_tup).unwrap();
+                    row_snapshots.push(DetachedRow::from_heap_mut(h, row_tup).unwrap());
+                    erl_row_exprs.push(format!("{{{i},pair_only}}"));
+                }
+            }
+        })
+        .expect("row build heap scope");
     assert!(row_snapshots.len() as u64 > MATCH_SPEC_JIT_HOT_THRESHOLD);
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -765,110 +846,123 @@ run_all_otp() ->
     };
 
     for arm_triple in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
-        spec_actor.exec.heap.with_heap_mut(|h| {
-            let first_pair = h.object_tail(specs_list_word, TAG_CONS).unwrap()[0];
-            let spec_term = h.object_tail(first_pair, TAG_TUPLE).unwrap()[2];
-            let cms = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_term).unwrap();
-            let ir = cms.export_jit_ir().expect("exportable IR");
-            let (arm_code, arm_dis) = MatchSpecJitCompiler::compile_ir_for_triple(
-                AotTargetTriple::from_str(arm_triple).unwrap(),
-                true,
-                &ir,
-            )
-            .unwrap();
-            assert!(!arm_code.is_empty(), "{arm_triple}: empty MatchSpec code");
-            assert!(
-                arm_dis.as_deref().unwrap_or("").contains("ret"),
-                "{arm_triple}: expected ARM64 ret in MatchSpec disasm"
-            );
-        });
+        spec_actor
+            .exec
+            .heap
+            .with_heap_mut(|h| {
+                let first_pair = h.object_tail(specs_list_word, TAG_CONS).unwrap()[0];
+                let spec_term = h.object_tail(first_pair, TAG_TUPLE).unwrap()[2];
+                let cms = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_term).unwrap();
+                let ir = cms.export_jit_ir().expect("exportable IR");
+                let (arm_code, arm_dis) = MatchSpecJitCompiler::compile_ir_for_triple(
+                    AotTargetTriple::from_str(arm_triple).unwrap(),
+                    true,
+                    &ir,
+                )
+                .unwrap();
+                assert!(!arm_code.is_empty(), "{arm_triple}: empty MatchSpec code");
+                assert!(
+                    arm_dis.as_deref().unwrap_or("").contains("ret"),
+                    "{arm_triple}: expected ARM64 ret in MatchSpec disasm"
+                );
+            })
+            .expect("spec heap scope");
     }
 
     let mut dream_all_entries = Vec::new();
-    spec_actor.exec.heap.with_heap_mut(|h| {
-        let mut cur = specs_list_word;
-        let mut idx = 0usize;
-        while cur.tag() == TAG_CONS {
-            let cell = h.object_tail(cur, TAG_CONS).unwrap().to_vec();
-            cur = cell[1];
-            let tup = h.object_tail(cell[0], TAG_TUPLE).unwrap().to_vec();
-            let name_w = tup[1];
-            let spec_w = tup[2];
-            let name_str = format_term_for_diff(h, &atoms, name_w);
+    spec_actor
+        .exec
+        .heap
+        .with_heap_mut(|h| {
+            let mut cur = specs_list_word;
+            let mut idx = 0usize;
+            while cur.tag() == TAG_CONS {
+                let cell = h.object_tail(cur, TAG_CONS).unwrap().to_vec();
+                cur = cell[1];
+                let tup = h.object_tail(cell[0], TAG_TUPLE).unwrap().to_vec();
+                let name_w = tup[1];
+                let spec_w = tup[2];
+                let name_str = format_term_for_diff(h, &atoms, name_w);
 
-            if idx == 2 {
-                let cms_lazy = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_w).unwrap();
-                assert!(!cms_lazy.has_jit_accel());
-                let _ = table.select_in_heap(h, &cms_lazy, &host);
+                if idx == 2 {
+                    let cms_lazy = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_w).unwrap();
+                    assert!(!cms_lazy.has_jit_accel());
+                    let _ = table.select_in_heap(h, &cms_lazy, &host);
+                    assert!(
+                        cms_lazy.has_jit_accel(),
+                        "ad-hoc MatchSpec scanning 90 >= 64 candidate rows must lazily JIT-compile"
+                    );
+                }
+                idx += 1;
+
+                let cms_jit = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_w).unwrap();
                 assert!(
-                    cms_lazy.has_jit_accel(),
-                    "ad-hoc MatchSpec scanning 90 >= 64 candidate rows must lazily JIT-compile"
+                    cms_jit.ensure_jit_compiled(),
+                    "{name_str}: expected eager MatchSpec JIT compilation"
                 );
-            }
-            idx += 1;
+                assert!(cms_jit.has_jit_accel());
 
-            let cms_jit = CompiledMatchSpec::compile_from_heap(h, &atoms, spec_w).unwrap();
-            assert!(
-                cms_jit.ensure_jit_compiled(),
-                "{name_str}: expected eager MatchSpec JIT compilation"
-            );
-            assert!(cms_jit.has_jit_accel());
+                let sel_jit_w = table.select_in_heap(h, &cms_jit, &host);
+                let cnt_jit = table.select_count(&cms_jit, &host);
 
-            let sel_jit_w = table.select_in_heap(h, &cms_jit, &host);
-            let cnt_jit = table.select_count(&cms_jit, &host);
-
-            let mut scan_jit = ScanState::new();
-            let mut run_jit_items = Vec::new();
-            for row in &row_snapshots {
-                if let Some(v) =
-                    cms_jit.eval_row_to_heap(row, &mut scan_jit, Some(&atoms), &host, h)
-                {
-                    run_jit_items.push(v);
+                let mut scan_jit = ScanState::new();
+                let mut run_jit_items = Vec::new();
+                for row in &row_snapshots {
+                    if let Some(v) =
+                        cms_jit.eval_row_to_heap(row, &mut scan_jit, Some(&atoms), &host, h)
+                    {
+                        run_jit_items.push(v);
+                    }
                 }
-            }
-            let mut run_jit_w = RawWord::nil();
-            for &it in run_jit_items.iter().rev() {
-                run_jit_w = h.alloc_cons(it, run_jit_w);
-            }
-
-            let mut scan_interp = ScanState::new();
-            let mut run_interp_items = Vec::new();
-            let mut cnt_interp = 0usize;
-            for row in &row_snapshots {
-                if let Some(v) =
-                    cms_jit.eval_to_heap_interp_only(row, &mut scan_interp, Some(&atoms), &host, h)
-                {
-                    run_interp_items.push(v);
+                let mut run_jit_w = RawWord::nil();
+                for &it in run_jit_items.iter().rev() {
+                    run_jit_w = h.alloc_cons(it, run_jit_w);
                 }
-                if cms_jit.matches_true_interp_only(row, &mut scan_interp, Some(&atoms), &host) {
-                    cnt_interp += 1;
+
+                let mut scan_interp = ScanState::new();
+                let mut run_interp_items = Vec::new();
+                let mut cnt_interp = 0usize;
+                for row in &row_snapshots {
+                    if let Some(v) = cms_jit.eval_to_heap_interp_only(
+                        row,
+                        &mut scan_interp,
+                        Some(&atoms),
+                        &host,
+                        h,
+                    ) {
+                        run_interp_items.push(v);
+                    }
+                    if cms_jit.matches_true_interp_only(row, &mut scan_interp, Some(&atoms), &host)
+                    {
+                        cnt_interp += 1;
+                    }
                 }
+                let mut run_interp_w = RawWord::nil();
+                for &it in run_interp_items.iter().rev() {
+                    run_interp_w = h.alloc_cons(it, run_interp_w);
+                }
+
+                let sel_jit_s = format_term_for_diff(h, &atoms, sel_jit_w);
+                let run_jit_s = format_term_for_diff(h, &atoms, run_jit_w);
+                let run_interp_s = format_term_for_diff(h, &atoms, run_interp_w);
+
+                assert_eq!(
+                    cnt_jit, cnt_interp,
+                    "{name_str}: MatchSpec JIT select_count != Interp select_count"
+                );
+                assert_eq!(
+                    sel_jit_s, run_interp_s,
+                    "{name_str}: MatchSpec JIT select != Interp"
+                );
+                assert_eq!(
+                    run_jit_s, run_interp_s,
+                    "{name_str}: MatchSpec JIT match_spec_run != Interp"
+                );
+
+                dream_all_entries.push(format!("{{{name_str},{sel_jit_s},{cnt_jit},{run_jit_s}}}"));
             }
-            let mut run_interp_w = RawWord::nil();
-            for &it in run_interp_items.iter().rev() {
-                run_interp_w = h.alloc_cons(it, run_interp_w);
-            }
-
-            let sel_jit_s = format_term_for_diff(h, &atoms, sel_jit_w);
-            let run_jit_s = format_term_for_diff(h, &atoms, run_jit_w);
-            let run_interp_s = format_term_for_diff(h, &atoms, run_interp_w);
-
-            assert_eq!(
-                cnt_jit, cnt_interp,
-                "{name_str}: MatchSpec JIT select_count != Interp select_count"
-            );
-            assert_eq!(
-                sel_jit_s, run_interp_s,
-                "{name_str}: MatchSpec JIT select != Interp"
-            );
-            assert_eq!(
-                run_jit_s, run_interp_s,
-                "{name_str}: MatchSpec JIT match_spec_run != Interp"
-            );
-
-            dream_all_entries.push(format!("{{{name_str},{sel_jit_s},{cnt_jit},{run_jit_s}}}"));
-        }
-    });
+        })
+        .expect("spec heap scope");
 
     let dream_formatted = format!("[{}]", dream_all_entries.join(","));
     assert_eq!(
