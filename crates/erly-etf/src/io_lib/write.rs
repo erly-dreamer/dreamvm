@@ -944,7 +944,13 @@ fn printable_utf8_binary(bytes: &[u8], depth: i32, range: PrintableRange) -> Utf
         PrintableRange::Latin1 => is_printable_latin1,
         PrintableRange::Unicode => is_printable_unicode,
     };
-    let valid = bytes.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+    // Validate only what the scan can reach: the window's characters plus one
+    // character of lookahead, each at most four bytes.
+    let reach = window.saturating_add(1).saturating_mul(4).min(bytes.len());
+    let valid = bytes[..reach]
+        .utf8_chunks()
+        .next()
+        .map_or("", |chunk| chunk.valid());
 
     let mut chars = 0;
     let mut len = 0;

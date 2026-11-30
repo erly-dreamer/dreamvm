@@ -1485,6 +1485,20 @@ fn tp_renders_printable_utf8_binaries_as_utf8_text() {
             "depth {depth}"
         );
     }
+    // One character past the window decides between the UTF-8 and latin1
+    // readings; bytes beyond it are never inspected.
+    for (term, expected) in [
+        (bin(b"\xc3\xa9abc\xff"), "<<\"\u{c3}\u{a9}ab\"...>>"),
+        (bin(b"\xc3\xa9abcd"), "<<\"\u{e9}abc\"/utf8...>>"),
+        (bin(b"abcdefgh\xff"), "<<\"abcd\"...>>"),
+        (bin(b"\xc3\xa9abcdefgh\xff"), "<<\"\u{e9}abc\"/utf8...>>"),
+    ] {
+        assert_eq!(
+            format("~tP", &[term.clone(), Term::Integer(2)]).unwrap(),
+            expected,
+            "{term:?}"
+        );
+    }
     let latin1 = bin(b"\xe9abcdefghij");
     for (depth, expected) in [(2, "<<\"\u{e9}abc\"...>>"), (3, "<<\"\u{e9}abcdefg\"...>>")] {
         assert_eq!(
