@@ -178,11 +178,14 @@ impl<T> Drop for OneshotReceiver<T> {
         if self.done {
             return;
         }
-        let on_cancel = {
+        // The task that polled this receiver is gone: release its waker too,
+        // so the sender neither keeps it alive nor wakes it.
+        let (on_cancel, waker) = {
             let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.receiver_dropped = true;
-            guard.on_cancel.take()
+            (guard.on_cancel.take(), guard.waker.take())
         };
+        drop(waker);
         if let Some(cb) = on_cancel {
             cb();
         }
@@ -255,4 +258,55 @@ pub(crate) async fn spawn_blocking_cancellable<R: Send + 'static>(
         })
         .map_err(SpawnBlockingError::SpawnFailed)?;
     rx.await.map_err(|_| SpawnBlockingError::Panicked)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_dropped_receiver_releases_its_waker() {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let (tx, rx) = super::channel::<u8>();
+        {
+            let mut rx = pin!(rx);
+            let mut cx = Context::from_waker(&waker);
+            assert!(rx.as_mut().poll(&mut cx).is_pending());
+        }
+        // Only the test's own waker and the counter remain.
+        assert_eq!(Arc::strong_count(&counter), 2);
+        drop(tx);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "no wake for a gone receiver"
+        );
+    }
+
+    #[test]
+    fn a_send_wakes_a_pending_receiver() {
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let (tx, rx) = super::channel::<u8>();
+        let mut rx = pin!(rx);
+        let mut cx = Context::from_waker(&waker);
+        assert!(rx.as_mut().poll(&mut cx).is_pending());
+        tx.send(7).expect("receiver is alive");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(rx.as_mut().poll(&mut cx), Poll::Ready(Ok(7)));
+    }
 }

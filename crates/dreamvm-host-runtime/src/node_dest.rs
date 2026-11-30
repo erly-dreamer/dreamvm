@@ -282,6 +282,8 @@ impl IntoNodeDest for Atom {
 /// # Panics
 ///
 /// Panics when the name is longer than an atom allows, like [`Atom::known`].
+/// For a name read at run time, build the [`Atom`] with [`Atom::from_utf8`]
+/// and pass that, so an overlong name is an error you handle.
 impl IntoNodeDest for &str {
     fn into_node_dest(self) -> NodeDest {
         NodeDest::local_name(Atom::known(self))
