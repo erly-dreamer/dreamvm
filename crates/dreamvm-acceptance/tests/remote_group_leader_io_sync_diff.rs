@@ -46,13 +46,11 @@
 mod harness;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use dreamvm_acceptance::prerequisite::unavailable;
-use harness::cluster_lab::{ClusterLab, NodeSpec};
-use harness::{decode_charlist, otp_executable, require_otp};
+use harness::cluster_lab::{ClusterLab, NodeSpec, compile_fixture};
+use harness::{decode_charlist, otp_executable, parse_battery, require_otp, run_oracle_battery};
 
 const DRIVER_MODULE: &str = "rgl_io_drv";
 
@@ -112,32 +110,6 @@ b(false) -> "false".
 // Throwaway temp dir (driver source + compiled ebin + oracle escript).
 // ---------------------------------------------------------------------------
 
-fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
-    let src = dir.join(format!("{DRIVER_MODULE}.erl"));
-    std::fs::write(&src, DRIVER_SOURCE).expect("write driver .erl");
-    let ebin = dir.join("ebin");
-    std::fs::create_dir_all(&ebin).expect("create driver ebin");
-
-    let out = Command::new(erlc)
-        .arg("-o")
-        .arg(&ebin)
-        .arg(&src)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        unavailable(format!(
-            "remote_group_leader_io_sync_diff: erlc failed to compile the driver: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-        return None;
-    }
-    if !ebin.join(format!("{DRIVER_MODULE}.beam")).is_file() {
-        unavailable("remote_group_leader_io_sync_diff: erlc produced no .beam");
-        return None;
-    }
-    Some(ebin)
-}
-
 /// OTP oracle: the escript node is the CALLER; it spawns n1 + n2 `peer` nodes,
 /// connects them, then `rpc:call(N1, run, [N2])`. Returns the parsed `key ->
 /// bool-string` map, or `None` if the OTP oracle peers could not boot (the caller self-skips
@@ -168,29 +140,12 @@ main(_) ->
     );
     std::fs::write(&escript, body).expect("write oracle escript");
 
-    let out = Command::new(escript_bin).arg(&escript).output().ok()?;
-    if !out.status.success() {
-        unavailable(format!(
-            "remote_group_leader_io_sync_diff: OTP oracle failed (no peer node?): {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-        .unwrap_or("");
-    let oracle = parse_battery(line);
-    (oracle.len() == 2).then_some(oracle)
-}
-
-fn parse_battery(s: &str) -> BTreeMap<String, String> {
-    s.split('|')
-        .filter_map(|kv| kv.split_once('='))
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
+    run_oracle_battery(
+        "remote_group_leader_io_sync_diff",
+        escript_bin,
+        &escript,
+        &["err", "order"],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -203,11 +158,12 @@ fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
     let Some(otp) = require_otp("remote_group_leader_io_sync_diff") else {
         return;
     };
-    let erlc = otp_executable(&otp, "erlc");
     let escript = otp_executable(&otp, "escript");
 
     let dir = tempfile::tempdir().expect("create temp dir");
-    let Some(driver_ebin) = build_driver_ebin(dir.path(), &erlc) else {
+    let src = dir.path().join(format!("{DRIVER_MODULE}.erl"));
+    std::fs::write(&src, DRIVER_SOURCE).expect("write driver .erl");
+    let Some(driver_ebin) = compile_fixture(&src, &dir.path().join("ebin")) else {
         return;
     };
 
@@ -270,7 +226,8 @@ fn remote_group_leader_io_format_is_synchronous_like_c_beam() {
         .expect("rgl_io_drv:run/1 on n1 must round-trip over the cluster rpc control plane");
     let dream_str = decode_charlist(&rendered)
         .unwrap_or_else(|| panic!("DREAM run/1 reply was not a decodable charlist: {rendered}"));
-    let dream = parse_battery(&dream_str);
+    let dream = parse_battery(&dream_str)
+        .unwrap_or_else(|e| panic!("DREAM run/1 battery undecodable: {e}"));
 
     // 4. Every probe must match C BEAM (all `true`).
     let mut mismatches: Vec<String> = Vec::new();

@@ -525,6 +525,8 @@ _acceptance-suite:
     sweep_step "profiler trace differential" 'cargo test -p dreamvm-cli --test dream_profiler_trace_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "logger surface differential" 'cargo test -p dreamvm-cli --test dream_logger_surface_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "logger internals differential" 'cargo test -p dreamvm-cli --test dream_logger_internals_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
+    sweep_step "remote group-leader input differential" 'cargo test -p dreamvm-acceptance --test remote_group_leader_input_sync_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
+    sweep_step "remote group-leader output differential" 'cargo test -p dreamvm-acceptance --test remote_group_leader_io_sync_diff --no-fail-fast -- --ignored --show-output --test-threads=1'
     sweep_step "mnesia dist" 'cargo test -p dreamvm-acceptance --test mnesia_dist --no-fail-fast -- --ignored --show-output --test-threads=1'
     # Cross-node {alias, demonitor} differential vs a real C BEAM peer, both legs:
     # the outbound DOP_ALIAS_SEND leg AND the full 4-direction differential
