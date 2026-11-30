@@ -741,3 +741,52 @@ fn native_record_refuses_mismatched_field_and_value_counts() {
         })
         .unwrap();
 }
+
+#[test]
+fn map_pairs_refuse_exactly_equal_keys_in_flat_and_large_maps() {
+    let atoms = AtomTable::with_bootstrap();
+    let mut region = RegionOwner::with_capacity(4096, 0);
+    region
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            for len in [3_i64, 40] {
+                let mut pairs: Vec<(RawWord, RawWord)> = (0..len)
+                    .map(|i| (RawWord::small(i), RawWord::small(i * 10)))
+                    .collect();
+                assert!(sink.write_map_pairs(&pairs).is_ok(), "{len} distinct keys");
+                // `1` and `1.0` compare equal but not exactly equal, so both may be keys.
+                let float_one = sink.write_f64(1.0).unwrap();
+                pairs.push((float_one, RawWord::small(0)));
+                assert!(sink.write_map_pairs(&pairs).is_ok(), "{len} keys plus 1.0");
+                pairs.push((RawWord::small(len - 1), RawWord::small(0)));
+                assert_eq!(
+                    sink.write_map_pairs(&pairs),
+                    Err(CoreEncodeError::MapDuplicateKey),
+                    "{len} keys plus a duplicate"
+                );
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn byte_scratch_keeps_every_pin_distinct_and_borrowed_across_page_growth() {
+    let scratch = TurnByteScratch::new();
+    // Thousands of pins cross many page boundaries in both the inline (<= 64 B)
+    // and the large chain; each pin must get its own slot and keep its bytes.
+    let inputs: Vec<Vec<u8>> = (0..5000_u32)
+        .map(|i| {
+            let len = if i % 3 == 0 {
+                65 + (i as usize % 40)
+            } else {
+                1 + (i as usize % 64)
+            };
+            let tag = i.to_le_bytes();
+            (0..len).map(|j| tag[j % 4] ^ (j as u8)).collect()
+        })
+        .collect();
+    let pinned: Vec<&[u8]> = inputs.iter().map(|b| scratch.pin_inline(b)).collect();
+    for (input, pin) in inputs.iter().zip(&pinned) {
+        assert_eq!(*pin, input.as_slice());
+    }
+}

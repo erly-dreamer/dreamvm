@@ -48,7 +48,7 @@ use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
     alloc_flatmap_pairs_with_atoms_raw, find_atom_key_fast,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_head_size, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
@@ -86,8 +86,8 @@ fn default_local_node_atom() -> &'static Atom {
     NONODE.get_or_init(|| Atom::known("nonode@nohost"))
 }
 
-const SCRATCH_SMALL_SLOTS: usize = 32;
-const SCRATCH_LARGE_SLOTS: usize = 16;
+const SCRATCH_SMALL_FIRST_SLOTS: usize = 32;
+const SCRATCH_LARGE_FIRST_SLOTS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -461,37 +461,45 @@ impl FlatMapFieldCache {
 // TurnByteScratch & TurnDecoder<'turn>
 // ---------------------------------------------------------------------------
 
-struct ScratchSmallPage {
-    slots: [OnceLock<[u8; ON_HEAP_BIN_LIMIT]>; SCRATCH_SMALL_SLOTS],
-    next: OnceLock<Box<ScratchSmallPage, OriginAlloc<Binary>>>,
+/// One page of a [`TurnByteScratch`] chain. Page `k` holds `first_slots << k`
+/// slots, so `n` pins span `O(log n)` pages, and a filled slot never moves while
+/// the chain grows.
+struct ScratchPage<T> {
+    slots: Box<[OnceLock<T>], OriginAlloc<Binary>>,
+    next: OnceLock<ScratchPageBox<T>>,
 }
 
-impl ScratchSmallPage {
-    fn new_boxed() -> Box<Self, OriginAlloc<Binary>> {
+type ScratchPageBox<T> = Box<ScratchPage<T>, OriginAlloc<Binary>>;
+
+impl<T> ScratchPage<T> {
+    fn new_boxed(slots: usize) -> ScratchPageBox<T> {
+        let mut vec = Vec::with_capacity_in(slots, OriginAlloc::new());
+        vec.resize_with(slots, OnceLock::new);
         Box::new_in(
             Self {
-                slots: core::array::from_fn(|_| OnceLock::new()),
+                slots: vec.into_boxed_slice(),
                 next: OnceLock::new(),
             },
             OriginAlloc::new(),
         )
     }
-}
 
-struct ScratchLargePage {
-    slots: [OnceLock<Box<[u8], OriginAlloc<Binary>>>; SCRATCH_LARGE_SLOTS],
-    next: OnceLock<Box<ScratchLargePage, OriginAlloc<Binary>>>,
-}
-
-impl ScratchLargePage {
-    fn new_boxed() -> Box<Self, OriginAlloc<Binary>> {
-        Box::new_in(
-            Self {
-                slots: core::array::from_fn(|_| OnceLock::new()),
-                next: OnceLock::new(),
-            },
-            OriginAlloc::new(),
-        )
+    /// The slot for the `idx`-th pin of a chain whose first page holds
+    /// `first_slots` slots, allocating pages on the way as needed.
+    fn slot(
+        head: &OnceLock<ScratchPageBox<T>>,
+        first_slots: usize,
+        idx: usize,
+    ) -> Option<&OnceLock<T>> {
+        // Pages before page `k` hold `first_slots * (2^k - 1)` slots in total.
+        let k = (idx / first_slots + 1).ilog2();
+        let mut slots = first_slots;
+        let mut page = head.get_or_init(|| Self::new_boxed(slots)).as_ref();
+        for _ in 0..k {
+            slots *= 2;
+            page = page.next.get_or_init(|| Self::new_boxed(slots)).as_ref();
+        }
+        page.slots.get(idx - first_slots * ((1 << k) - 1))
     }
 }
 
@@ -640,9 +648,9 @@ impl std::error::Error for DecodeFailure {
 /// Off-heap `RefcBin` values (`> 64` bytes) bypass this arena completely and
 /// borrow directly from [`TurnRead::bins`] with zero copies and zero allocations.
 pub struct TurnByteScratch {
-    small_head: OnceLock<Box<ScratchSmallPage, OriginAlloc<Binary>>>,
+    small_head: OnceLock<ScratchPageBox<[u8; ON_HEAP_BIN_LIMIT]>>,
     small_count: Cell<usize>,
-    large_head: OnceLock<Box<ScratchLargePage, OriginAlloc<Binary>>>,
+    large_head: OnceLock<ScratchPageBox<Box<[u8], OriginAlloc<Binary>>>>,
     large_count: Cell<usize>,
     err_path: RefCell<Vec<DecodePathSeg>>,
     err_truncated: Cell<bool>,
@@ -692,21 +700,11 @@ impl TurnByteScratch {
         let len = bytes.len();
         let idx = self.small_count.get();
         self.small_count.set(idx + 1);
-        let page_idx = idx / SCRATCH_SMALL_SLOTS;
-        let slot_idx = idx % SCRATCH_SMALL_SLOTS;
-
-        let mut page = self
-            .small_head
-            .get_or_init(ScratchSmallPage::new_boxed)
-            .as_ref();
-        for _ in 0..page_idx {
-            page = page.next.get_or_init(ScratchSmallPage::new_boxed).as_ref();
-        }
         let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
         if let Some(dst) = buf.get_mut(..len) {
             dst.copy_from_slice(bytes);
         }
-        let Some(slot) = page.slots.get(slot_idx) else {
+        let Some(slot) = ScratchPage::slot(&self.small_head, SCRATCH_SMALL_FIRST_SLOTS, idx) else {
             return &[];
         };
         let stored = slot.get_or_init(|| buf);
@@ -716,21 +714,11 @@ impl TurnByteScratch {
     fn pin_large(&self, bytes: &[u8]) -> &[u8] {
         let idx = self.large_count.get();
         self.large_count.set(idx + 1);
-        let page_idx = idx / SCRATCH_LARGE_SLOTS;
-        let slot_idx = idx % SCRATCH_LARGE_SLOTS;
-
-        let mut page = self
-            .large_head
-            .get_or_init(ScratchLargePage::new_boxed)
-            .as_ref();
-        for _ in 0..page_idx {
-            page = page.next.get_or_init(ScratchLargePage::new_boxed).as_ref();
-        }
         let mut vec: Vec<u8, OriginAlloc<Binary>> =
             Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
         vec.extend_from_slice(bytes);
         let boxed = vec.into_boxed_slice();
-        let Some(slot) = page.slots.get(slot_idx) else {
+        let Some(slot) = ScratchPage::slot(&self.large_head, SCRATCH_LARGE_FIRST_SLOTS, idx) else {
             return &[];
         };
         slot.get_or_init(|| boxed).as_ref()
@@ -1495,19 +1483,28 @@ fn write_map_pairs_in_heap(
     heap: &mut HeapMut<'_>,
     pairs: &[(RawWord, RawWord)],
 ) -> Result<RawWord, CoreEncodeError> {
-    for (i, (ki, _)) in pairs.iter().enumerate() {
-        for (kj, _) in pairs.iter().skip(i + 1) {
-            if beam_eq_exact_in_heap(heap, *ki, *kj) {
-                return Err(CoreEncodeError::MapDuplicateKey);
+    if pairs.len() <= MAX_FLATMAP_ARITY {
+        // At most 496 comparisons; the flatmap builder itself does not detect duplicates.
+        for (i, (ki, _)) in pairs.iter().enumerate() {
+            for (kj, _) in pairs.iter().skip(i + 1) {
+                if beam_eq_exact_in_heap(heap, *ki, *kj) {
+                    return Err(CoreEncodeError::MapDuplicateKey);
+                }
             }
         }
-    }
-    if pairs.len() <= MAX_FLATMAP_ARITY {
         return alloc_flatmap_pairs_raw(heap, pairs).map_err(|_| CoreEncodeError::SystemLimit);
     }
     let mut map = alloc_empty_hamt_raw(heap);
     for &(k, v) in pairs {
         map = hamt_insert_raw(heap, map, k, v).map_err(|_| CoreEncodeError::SystemLimit)?;
+    }
+    // An insert of an equal key replaces its entry, so a duplicate leaves the map smaller.
+    let size = heap
+        .object_tail(map, TAG_BOXED)
+        .and_then(hamt_head_size)
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    if size != pairs.len() {
+        return Err(CoreEncodeError::MapDuplicateKey);
     }
     Ok(map)
 }
