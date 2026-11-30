@@ -11,15 +11,9 @@
 //      OTP's ordering.
 //
 // The oracle was generated against OTP by the retired xtask selector
-// `gen-etf-term-order-oracle`; see ADR 0008 for the oracle discipline. DO NOT hand-edit
-// the oracle file.
-//
-// Fixture-absent guard: the committed fixture is produced by the
-// orchestrator's single serial `gen-*-oracle` BEAM run. The fixture is
-// read at runtime (not `include_str!`) so a missing file is a clean
-// skip rather than a compile error: if it is absent the test prints a
-// skip notice and returns, mirroring how the other oracle tests degrade
-// when their fixture has not yet been generated.
+// `gen-etf-term-order-oracle`; see ADR 0008 for the oracle discipline. DO
+// NOT hand-edit the oracle file. A missing fixture fails the test, since a
+// skip would read as coverage.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -468,18 +462,12 @@ fn build(source: &str) -> Term {
 #[test]
 fn term_order_matches_oracle() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_REL);
-    let text = match std::fs::read_to_string(&fixture) {
-        Ok(t) => t,
-        Err(_) => {
-            eprintln!(
-                "SKIP term_order_matches_oracle: fixture {} absent. \
-                 It is committed with the crate; restore it from repository \
-                 history.",
-                fixture.display()
-            );
-            return;
-        }
-    };
+    let text = std::fs::read_to_string(&fixture).unwrap_or_else(|e| {
+        panic!(
+            "cannot read the committed oracle {}: {e}; restore it from repository history",
+            fixture.display()
+        )
+    });
 
     let entries = parse_oracle(&text);
     assert!(

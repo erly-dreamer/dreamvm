@@ -1,13 +1,12 @@
 //! Differential oracle test for erly-crashdump.
 //!
 //! Loads the committed oracle file (generated against OTP by the retired
-//! `gen-crashdump-oracle` xtask selector) and asserts that our parser's output matches the OTP-extracted fields for
-//! each fixture.
+//! `gen-crashdump-oracle` xtask selector) and asserts that our parser's
+//! output matches the OTP-extracted fields for each fixture.
 //!
 //! Per ADR 0008: the oracle is committed and tests run against it; OTP is
-//! only needed to regenerate the oracle. If the oracle file is absent (i.e.
-//! `gen-crashdump-oracle` has not been run), the test is skipped with a
-//! diagnostic message.
+//! only needed to regenerate the oracle. A missing oracle file fails the
+//! test, since a skip would read as coverage.
 
 use serde::Deserialize;
 use std::path::Path;
@@ -130,18 +129,12 @@ fn fixtures_dir() -> std::path::PathBuf {
 #[test]
 fn oracle_matches_parser() {
     let oracle_path = fixtures_dir().join("crashdump_oracle.toml");
-    if !oracle_path.exists() {
-        eprintln!(
-            "oracle file not found at {}; it is committed with the crate",
+    let oracle_text = std::fs::read_to_string(&oracle_path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read the committed oracle {}: {e}; restore it from repository history",
             oracle_path.display()
-        );
-        // Skip rather than fail -- the oracle is not present in fresh checkouts
-        // until explicitly generated.
-        return;
-    }
-
-    let oracle_text = std::fs::read_to_string(&oracle_path)
-        .unwrap_or_else(|e| panic!("failed to read oracle: {e}"));
+        )
+    });
     let oracle: OracleFile =
         toml::from_str(&oracle_text).unwrap_or_else(|e| panic!("failed to parse oracle: {e}"));
 
