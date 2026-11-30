@@ -42,15 +42,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
-name = "crc32fast"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9481c1c90cbf2ac953f07c8d4a58aa3945c425b7185c9154d67a65e4230da511"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -71,30 +62,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-distribution-fuzz"
+name = "dreamvm-cluster-fuzz"
 version = "0.0.0"
 dependencies = [
- "erly-erldist",
+ "erly-dist",
  "libfuzzer-sys",
 ]
 
 [[package]]
-name = "erly-erldist"
-version = "0.1.0"
+name = "erly-dist"
+version = "0.1.0-dev"
 dependencies = [
  "erly-etf",
  "erly-symbols",
  "md-5",
  "rand",
+ "thiserror",
  "trait-variant",
 ]
 
 [[package]]
 name = "erly-etf"
-version = "0.1.0"
+version = "0.1.0-dev"
 dependencies = [
  "erly-symbols",
- "erly-term-hash",
  "flate2",
  "smallvec",
  "thiserror",
@@ -102,11 +93,10 @@ dependencies = [
 
 [[package]]
 name = "erly-symbols"
-version = "0.1.0"
-
-[[package]]
-name = "erly-term-hash"
-version = "0.1.0"
+version = "0.1.0-dev"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -120,8 +110,8 @@ version = "1.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
- "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -255,6 +245,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+dependencies = [
+ "serde_core",
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_core"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+dependencies = [
+ "serde_derive",
+]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -366,3 +386,9 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
