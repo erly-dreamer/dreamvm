@@ -223,3 +223,67 @@ fn a_raw_gen_server_never_receives_a_down_in_flight_at_demonitor() {
     assert_eq!(downs, 0, "no DOWN follows a demonitor");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Continues forever: each continuation returns another one.
+struct Spinner;
+
+impl GenServer for Spinner {
+    type State = u64;
+
+    fn init(_args: EtfTerm) -> Result<u64, EtfTerm> {
+        Ok(0)
+    }
+
+    fn init_continue(_state: &u64) -> Option<EtfTerm> {
+        Some(EtfTerm::Atom(Atom::known("spin")))
+    }
+
+    fn handle_continue(
+        spins: u64,
+        continue_term: EtfTerm,
+        _context: &mut Context<'_>,
+    ) -> Action<u64> {
+        Action::ContinueWith {
+            state: spins + 1,
+            continue_term,
+        }
+    }
+
+    fn handle_call(spins: u64, call: Call, _context: &mut Context<'_>) -> CallReply<u64> {
+        call.reply(EtfTerm::Nil, spins)
+    }
+
+    fn handle_cast(spins: u64, _message: EtfTerm, _context: &mut Context<'_>) -> Action<u64> {
+        Action::Continue { state: spins }
+    }
+
+    fn handle_info(spins: u64, _message: EtfTerm, _context: &mut Context<'_>) -> Action<u64> {
+        Action::Continue { state: spins }
+    }
+}
+
+/// Each continuation runs in a scheduler step of its own, so a server that
+/// keeps continuing leaves its scheduler free for other processes.
+#[test]
+fn a_continuing_raw_server_yields_its_scheduler_between_continuations() {
+    let vm = Vm::start_blocking(VmConfig::new().native_only().schedulers(1))
+        .expect("Rust-only VM boots");
+    let node = vm.node();
+    let spinner = node
+        .spawn_service_blocking(ServiceSpec::gen_server::<Spinner>(EtfTerm::Nil))
+        .expect("spinner starts");
+    let probe = node
+        .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Napper>(
+            EtfTerm::Nil,
+            HibernateAfter::Never,
+        ))
+        .expect("probe starts");
+    assert_eq!(
+        probe
+            .call_blocking(Ask("ping"), TIMEOUT)
+            .expect("the probe answers"),
+        atom("pong")
+    );
+    assert!(spinner.exit("kill"));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

@@ -440,10 +440,9 @@ pub enum Action<S> {
     },
     /// `{noreply, State, {continue, Continue}}`.
     ///
-    /// [`GenServer::handle_continue`] runs before the next message, in the same
-    /// scheduler step as the callback that returned this; so does each further
-    /// continuation it returns. A callback that keeps returning continuations
-    /// holds its scheduler until one returns another action.
+    /// [`GenServer::handle_continue`] runs before the next message, in a
+    /// scheduler step of its own, as does each further continuation, so a
+    /// server that keeps continuing still shares its scheduler.
     ContinueWith {
         /// Next state.
         state: S,
@@ -929,11 +928,73 @@ impl<G: Hibernate> HibernationMode<G::State> for WithHibernation<G> {
 const HIBERNATE_TICK: &str = "$dreamvm_gen_hibernate";
 /// Internal `{Tag, Generation}` receive-timeout message.
 const TIMEOUT_TICK: &str = "$dreamvm_gen_timeout";
-/// Internal message that runs `init_continue` before the first real message.
-const CONTINUE_TICK: &str = "$dreamvm_gen_continue";
-/// The marker a resumed service sends itself while mail it deferred during
-/// `sys:suspend` remains, so it handles one deferred message per step.
-pub(crate) const RESUME_TICK: &str = "$dreamvm_gen_resume";
+/// Tag of a service's private wake-up, `{Tag, Id}`.
+const WAKE_TAG: &str = "$dreamvm_gen_wake";
+
+/// The wake-up a service sends itself while it has work that must run before
+/// its next ordinary message: a continuation, or mail it deferred while
+/// suspended. The message is `{'$dreamvm_gen_wake', Id}` with an id only this
+/// service knows, so ordinary mail never matches it.
+pub(crate) struct WakeMarker {
+    id: i64,
+    in_flight: bool,
+}
+
+impl WakeMarker {
+    pub(crate) fn new() -> Self {
+        Self {
+            // Kept within a small integer, so the marker stays an immediate.
+            id: (alloc_kernel_ref_id() & 0x0FFF_FFFF_FFFF_FFFF) as i64,
+            in_flight: false,
+        }
+    }
+
+    /// Whether `msg` is this service's wake-up, which is then no longer in flight.
+    pub(crate) fn take(
+        &mut self,
+        heap: &RegionOwner,
+        atoms: &dreamvm_core_word::AtomTable,
+        msg: RawWord,
+    ) -> bool {
+        if msg.tag() != TAG_TUPLE {
+            return false;
+        }
+        let id = self.id;
+        let is_wake = heap
+            .with_turn_read(msg, |read, _| {
+                let tag = atoms.lookup(WAKE_TAG)?;
+                let s = read.space_slice(msg.0);
+                let idx = msg.ptr_index();
+                let header = s.get(idx)?.0;
+                let (first, second) = (*s.get(idx + 1)?, *s.get(idx + 2)?);
+                Some(
+                    RawWord::header_payload(header) == 2
+                        && first.as_atom() == Some(tag)
+                        && second == RawWord::small(id),
+                )
+            })
+            .flatten()
+            .unwrap_or(false);
+        if is_wake {
+            self.in_flight = false;
+        }
+        is_wake
+    }
+
+    /// Sends the wake-up to `pid` unless one is already on its way.
+    pub(crate) fn send(&mut self, inner: &CoreNodeInner, pid: RawWord) {
+        if self.in_flight {
+            return;
+        }
+        let wake = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known(WAKE_TAG)),
+            integer_term(self.id as u64),
+        ]);
+        if let Ok(payload) = term_to_detached(inner, &wake) {
+            self.in_flight = inner.send_detached(pid, payload).is_ok();
+        }
+    }
+}
 
 enum Slot<S, D> {
     Active(S),
@@ -972,7 +1033,8 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     pending_apply: Option<PendingApply<G::State>>,
     /// Arguments of the apply the last step requested.
     apply_arguments: ImportArgPack,
-    init_continue: Option<EtfTerm>,
+    /// A continuation to run before the next message, one per step.
+    pending_continue: Option<EtfTerm>,
     /// Generation of the armed receive timeout; 0 when none is armed.
     timeout_generation: u64,
     /// The receive timeout to re-arm after a system message.
@@ -984,8 +1046,8 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     /// Mail that arrived while suspended, then mail that arrived before it was
     /// all handled after the resume, in arrival order.
     deferred: VecDeque<DetachedTerm>,
-    /// Whether a [`RESUME_TICK`] is on its way to this process.
-    resume_tick_sent: bool,
+    /// Wakes this server for a pending continuation or deferred mail.
+    wake: WakeMarker,
     /// What [`GenServer::trap_exit`] answered once at start.
     trap_exit: bool,
     /// Replies this step sent, which the scheduler delivers as this process's sends.
@@ -1006,7 +1068,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             reason: owned_term(&node.core.inner, &reason),
         })?;
         let init_timeout = G::init_timeout(&state);
-        let init_continue = G::init_continue(&state);
+        let pending_continue = G::init_continue(&state);
         let mut home = Self {
             owner: seat.owner,
             _owner_down: seat.owner_down,
@@ -1020,20 +1082,20 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             flushed_monitors: Vec::new(),
             pending_apply: None,
             apply_arguments: ImportArgPack::empty(),
-            init_continue,
+            pending_continue,
             timeout_generation: 0,
             timeout_ms: None,
             timeout_timer: None,
             suspended: false,
             deferred: VecDeque::new(),
-            resume_tick_sent: false,
+            wake: WakeMarker::new(),
             trap_exit: G::trap_exit(),
             sent: TurnSends::default(),
             _marker: PhantomData,
         };
-        if home.init_continue.is_some() {
+        if home.pending_continue.is_some() {
             // OTP runs the continue before any message; wake the process for it.
-            home.send_internal(&EtfTerm::Atom(Atom::known(CONTINUE_TICK)));
+            home.wake_for_pending();
         } else if let Timeout::After { after_ms } = init_timeout
             && let Err(msg) = home.arm_timeout(after_ms)
         {
@@ -1048,12 +1110,6 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
 
     fn inner(&self) -> &CoreNodeInner {
         &self.node.core.inner
-    }
-
-    fn send_internal(&self, message: &EtfTerm) {
-        if let Ok(payload) = term_to_detached(self.inner(), message) {
-            let _ = self.inner().send_detached(self.raw_pid, payload);
-        }
     }
 
     fn timer_worker_spawn_reason(msg: &str) -> EtfTerm {
@@ -1263,42 +1319,39 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 
     fn apply_action(&mut self, action: Action<G::State>) -> ServiceTurnStep {
-        let mut action = action;
-        loop {
-            return match action {
-                Action::Continue { state } => self.after_callback(state, None),
-                Action::ContinueTimeout { state, after_ms } => {
-                    self.after_callback(state, Some(after_ms))
-                }
-                Action::Hibernate { state } => {
-                    self.cancel_timeout();
-                    self.hibernate(state);
-                    ServiceTurnStep::YieldMore
-                }
-                Action::ContinueWith {
+        match action {
+            Action::Continue { state } => self.after_callback(state, None),
+            Action::ContinueTimeout { state, after_ms } => {
+                self.after_callback(state, Some(after_ms))
+            }
+            Action::Hibernate { state } => {
+                self.cancel_timeout();
+                self.hibernate(state);
+                ServiceTurnStep::YieldMore
+            }
+            // The continuation runs before the next message, in a step of its own.
+            Action::ContinueWith {
+                state,
+                continue_term,
+            } => {
+                self.last_activity = Instant::now();
+                self.slot = Slot::Active(state);
+                self.pending_continue = Some(continue_term);
+                ServiceTurnStep::YieldMore
+            }
+            Action::Stop { reason, state } => self.stop(&reason, state),
+            Action::Import(apply) => {
+                let Apply {
                     state,
-                    continue_term,
-                } => match self.callback(|ctx| G::handle_continue(state, continue_term, ctx)) {
-                    Ok(next) => {
-                        action = next;
-                        continue;
-                    }
-                    Err(panicked) => panicked,
-                },
-                Action::Stop { reason, state } => self.stop(&reason, state),
-                Action::Import(apply) => {
-                    let Apply {
-                        state,
-                        registration,
-                        arguments,
-                        resume,
-                    } = apply;
-                    self.slot = Slot::Active(state);
-                    self.pending_apply = Some(PendingApply::Action(resume, registration));
-                    self.apply_arguments = arguments;
-                    apply_step(registration)
-                }
-            };
+                    registration,
+                    arguments,
+                    resume,
+                } = apply;
+                self.slot = Slot::Active(state);
+                self.pending_apply = Some(PendingApply::Action(resume, registration));
+                self.apply_arguments = arguments;
+                apply_step(registration)
+            }
         }
     }
 
@@ -1462,7 +1515,6 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                 }
                 return None;
             }
-            EtfTerm::Atom(a) if a.as_str() == CONTINUE_TICK => return None,
             EtfTerm::Tuple(elems)
                 if elems.len() == 2
                     && matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == TIMEOUT_TICK) =>
@@ -1504,18 +1556,19 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         Some(Message::Info(term))
     }
 
-    fn run_init_continue(&mut self) -> Option<ServiceTurnStep> {
-        let continue_term = self.init_continue.take()?;
+    /// Runs the pending continuation, if any: one `handle_continue` per step.
+    fn run_pending_continue(&mut self) -> Option<ServiceTurnStep> {
+        let continue_term = self.pending_continue.take()?;
         let state = match self.take_state() {
             Ok(state) => state,
             Err(reason) => return Some(self.exit_step(&reason)),
         };
-        let action = Action::ContinueWith {
-            state,
-            continue_term,
-        };
-        let step = self.apply_action(action);
-        Some(step)
+        Some(
+            match self.callback(|ctx| G::handle_continue(state, continue_term, ctx)) {
+                Ok(next) => self.apply_action(next),
+                Err(panicked) => panicked,
+            },
+        )
     }
 
     /// Places a requested apply's arguments on the process heap.
@@ -1542,27 +1595,33 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         }
     }
 
-    /// Handles deferred messages after `sys:resume`, in arrival order.
-    /// Handles `msg`, or, while deferred mail remains after a resume, queues
-    /// `msg` behind it and handles the oldest deferred message instead.
+    /// Runs one unit of work for this step. A pending continuation runs
+    /// before any mail, which waits behind it; once resumed, mail deferred
+    /// while suspended runs before newer mail, one message per step.
     fn handle_next(
         &mut self,
         heap: &mut RegionOwner,
         msg: RawWord,
         gen_call: u32,
     ) -> ServiceTurnStep {
-        let resume_tick = msg.as_atom() == Some(self.inner().atoms.intern(RESUME_TICK));
-        if resume_tick {
-            self.resume_tick_sent = false;
+        let inner = Arc::clone(&self.node.core.inner);
+        let wake = self.wake.take(heap, &inner.atoms, msg);
+        if self.pending_continue.is_some() {
+            if !wake {
+                self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
+            }
+            return self
+                .run_pending_continue()
+                .expect("a continuation is pending");
         }
         if self.suspended || self.deferred.is_empty() {
-            return if resume_tick {
+            return if wake {
                 ServiceTurnStep::YieldMore
             } else {
                 self.handle(heap, msg, gen_call)
             };
         }
-        if !resume_tick {
+        if !wake {
             self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
         }
         let oldest = self
@@ -1573,12 +1632,12 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         self.handle(heap, oldest, gen_call)
     }
 
-    /// Once resumed with deferred mail left, wakes this process for the next
-    /// deferred message (`sys.erl` leaves it in the mailbox in order).
-    fn wake_for_deferred(&mut self) {
-        if !self.suspended && !self.deferred.is_empty() && !self.resume_tick_sent {
-            self.resume_tick_sent = true;
-            self.send_internal(&EtfTerm::Atom(Atom::known(RESUME_TICK)));
+    /// Wakes this process while a continuation or, once resumed, deferred
+    /// mail is waiting (`sys.erl` leaves such mail in the mailbox in order).
+    fn wake_for_pending(&mut self) {
+        if self.pending_continue.is_some() || (!self.suspended && !self.deferred.is_empty()) {
+            let inner = Arc::clone(&self.node.core.inner);
+            self.wake.send(&inner, self.raw_pid);
         }
     }
 
@@ -1619,22 +1678,8 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         outbound: &mut Vec<(RawWord, DetachedTerm)>,
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
-        let step = if let Some(step) = self.run_init_continue() {
-            if matches!(step, ServiceTurnStep::YieldMore) {
-                self.handle_next(heap, msg, atom_gen_call)
-            } else {
-                // Mail can precede the continue tick; it waits for the apply.
-                let continue_tick = msg.as_atom() == Some(self.inner().atoms.intern(CONTINUE_TICK));
-                if !continue_tick {
-                    self.deferred
-                        .push_front(DetachedTerm::from_owner(heap, msg));
-                }
-                step
-            }
-        } else {
-            self.handle_next(heap, msg, atom_gen_call)
-        };
-        self.wake_for_deferred();
+        let step = self.handle_next(heap, msg, atom_gen_call);
+        self.wake_for_pending();
         let step = self.finish_step(heap, step);
         self.sent.flush(outbound, alias_outbound);
         step
@@ -1675,7 +1720,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
                 }
             }
         };
-        self.wake_for_deferred();
+        self.wake_for_pending();
         let step = self.finish_step(heap, step);
         self.sent.flush(outbound, alias_outbound);
         step

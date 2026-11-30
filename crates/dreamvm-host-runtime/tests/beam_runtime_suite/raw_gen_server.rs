@@ -600,3 +600,41 @@ fn a_raw_import_tells_a_missing_target_from_an_undef_inside_it() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Atoms and tuples that look like the server's own internal messages are
+/// ordinary mail when another process sends them.
+#[test]
+fn internal_looking_mail_reaches_a_raw_server() {
+    let vm = boot();
+    let node = vm.node();
+    let recorder = node
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<Recorder>(EtfTerm::Nil).named("lookalike"),
+        )
+        .expect("raw service starts");
+    for name in [
+        "$dreamvm_gen_resume",
+        "$dreamvm_gen_wake",
+        "$dreamvm_gen_continue",
+    ] {
+        recorder.send_blocking(atom(name)).expect("send");
+    }
+    let log: Vec<Atom> = node
+        .eval_blocking(
+            "gen_server",
+            "call",
+            &[atom("lookalike"), atom("log")],
+            Duration::from_secs(5),
+        )
+        .expect("the server answers");
+    assert_eq!(
+        log,
+        [
+            atom("$dreamvm_gen_resume"),
+            atom("$dreamvm_gen_wake"),
+            atom("$dreamvm_gen_continue")
+        ]
+    );
+    drop(recorder);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

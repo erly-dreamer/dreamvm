@@ -3036,8 +3036,8 @@ struct TypedGenServerHome<S: TypedGenServer> {
     /// Mail that arrived while suspended, then mail that arrived before it was
     /// all handled after the resume, in arrival order.
     deferred: VecDeque<DetachedTerm>,
-    /// Whether a resume marker is on its way to this process.
-    resume_tick_sent: bool,
+    /// Wakes this service for mail it deferred while suspended.
+    wake: crate::raw_gen_server::WakeMarker,
     /// The callback continuation waiting on a same-pid import.
     pending_import: Option<PendingTypedImport<S>>,
     /// The message that callback handles, for a stop's report.
@@ -3257,11 +3257,8 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
     /// Once resumed with deferred mail left, wakes this process for the next
     /// deferred message (`sys.erl` leaves it in the mailbox in order).
     fn wake_for_deferred(&mut self) {
-        if !self.suspended && !self.deferred.is_empty() && !self.resume_tick_sent {
-            self.resume_tick_sent = true;
-            let inner = &self.node.core.inner;
-            let tick = RawWord::atom(inner.atoms.intern(crate::raw_gen_server::RESUME_TICK));
-            let _ = inner.send_detached(self.raw_pid, DetachedTerm::immediate(tick));
+        if !self.suspended && !self.deferred.is_empty() {
+            self.wake.send(&self.node.core.inner, self.raw_pid);
         }
     }
 
@@ -4070,27 +4067,17 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     ) -> ServiceTurnStep {
         let owner = self.owner.clone();
         dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
-            let resume_tick = msg.as_atom()
-                == Some(
-                    self.node
-                        .core
-                        .inner
-                        .atoms
-                        .intern(crate::raw_gen_server::RESUME_TICK),
-                );
-            if resume_tick {
-                self.resume_tick_sent = false;
-            }
+            let wake = self.wake.take(heap, &self.node.core.inner.atoms, msg);
             // After `sys:resume`, mail deferred while suspended runs first, one
             // message per step, ahead of mail that arrived since.
             let step = if self.suspended || self.deferred.is_empty() {
-                if resume_tick {
+                if wake {
                     ServiceTurnStep::YieldMore
                 } else {
                     self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap)
                 }
             } else {
-                if !resume_tick {
+                if !wake {
                     self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
                 }
                 let oldest = self
@@ -4671,7 +4658,7 @@ where
             suspended: false,
             trap_exit: S::trap_exit(),
             deferred: VecDeque::new(),
-            resume_tick_sent: false,
+            wake: crate::raw_gen_server::WakeMarker::new(),
             sent: crate::raw_gen_server::TurnSends::default(),
             sensitive_hint: false,
             inspect_fn,

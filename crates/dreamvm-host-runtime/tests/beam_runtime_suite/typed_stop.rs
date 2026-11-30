@@ -1004,3 +1004,26 @@ fn a_panicking_serialized_terminate_is_the_sys_terminate_exit_reason() {
     drop(service);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Atoms that look like the service's own internal messages are ordinary
+/// mail when another process sends them.
+#[test]
+fn internal_looking_mail_reaches_a_typed_service() {
+    let vm = boot();
+    let node = vm.node();
+    let recorder = node
+        .spawn_service_blocking(ServiceSpec::typed(|| TypedRecorder(Vec::new())))
+        .expect("typed service starts");
+    for name in ["$dreamvm_gen_resume", "$dreamvm_gen_wake"] {
+        recorder.send_blocking(atom(name)).expect("send");
+    }
+    let log = recorder
+        .call_blocking(Log, Duration::from_secs(5))
+        .expect("log");
+    assert_eq!(
+        log,
+        [atom("$dreamvm_gen_resume"), atom("$dreamvm_gen_wake")]
+    );
+    drop(recorder);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
