@@ -3225,3 +3225,62 @@ fn beam_oversized_error_reply_is_replaced_by_one_that_fits() {
         "the retry gets the stored reply"
     );
 }
+
+const JOURNAL_FAIL_PROBE_ERL: &str = r#"
+-module(journal_fail_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+-export([register/0, ping/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(ping, _From, S) -> {reply, S + 1, S + 1}.
+
+register() -> dreamvm_grain:register_type(journal_fail_probe, #{durability => journal}).
+
+ping() -> dreamvm_grain:call({journal_fail_probe, <<"j">>}, ping, 3000).
+"#;
+
+/// A turn whose `TurnStart` cannot be written fails its caller with the storage error at
+/// once, rather than leaving it waiting for its call timeout, and the next call runs on a
+/// fresh activation.
+#[test]
+fn beam_failed_turn_start_answers_its_caller() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[("journal_fail_probe", JOURNAL_FAIL_PROBE_ERL)],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    assert_eval_ok(&mut vm, "journal_fail_probe", "register");
+
+    store.faults().inject(
+        Some(FaultOp::AppendJournal),
+        Some(GrainKey::from_static("journal_fail_probe", "j")),
+        1,
+        FaultAction::FailIo("turn start lost".into()),
+    );
+    let started = std::time::Instant::now();
+    let failed = vm
+        .run_scheduled_etf("journal_fail_probe", "ping", &[])
+        .expect("ping");
+    let ExecOutcome::Value(Term::Tuple(items)) = &failed else {
+        panic!("expected an error tuple, got {failed:?}");
+    };
+    assert_eq!(items[0], Term::Atom(Atom::known("error")), "{failed:?}");
+    assert!(
+        matches!(&items[1], Term::Tuple(reason) if reason[0] == Term::Atom(Atom::known("storage_error"))),
+        "the caller gets the storage error: {failed:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the caller waited for its timeout"
+    );
+    assert_eq!(eval_int(&mut vm, "journal_fail_probe", "ping"), 1);
+}

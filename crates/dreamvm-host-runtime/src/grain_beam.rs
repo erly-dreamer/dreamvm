@@ -2050,14 +2050,10 @@ fn abort_beam_actor_as_zombie(
         if let Some(caller) = frame.caller {
             caller.resolve_bytes(host, atoms, dir, nodes, Err(err.clone()));
         }
+        fail_reminder_ack(frame.reminder_ack, err);
     }
-    for env in drained_envs {
-        if let BeamInboundKind::Call {
-            caller: Some(c), ..
-        } = env
-        {
-            c.resolve_bytes(host, atoms, dir, nodes, Err(err.clone()));
-        }
+    for inbound in drained_envs {
+        fail_inbound(host, atoms, dir, nodes, inbound, err.clone());
     }
     for (_, waiters) in inf_waiters {
         for w in waiters {
@@ -2065,8 +2061,12 @@ fn abort_beam_actor_as_zombie(
         }
     }
     for fenv in drained_forwarding {
-        if let GrainEnvelope::Call { reply, .. } = fenv {
-            reply.resolve(Err(err.clone()));
+        match fenv {
+            GrainEnvelope::Call { reply, .. } => reply.resolve(Err(err.clone())),
+            GrainEnvelope::Reminder {
+                ack_tx: Some(ack), ..
+            } => ack.resolve(Err(err.clone())),
+            _ => {}
         }
     }
 
@@ -4584,13 +4584,8 @@ fn abort_beam_actor_on_boot_error(
         cell.boot_abort_err = Some(err.clone());
         cell.envelopes.drain().map(|(_, v)| v).collect()
     };
-    for env in drained_envs {
-        if let BeamInboundKind::Call {
-            caller: Some(c), ..
-        } = env
-        {
-            c.resolve_bytes(host, atoms, dir, nodes, Err(err.clone()));
-        }
+    for inbound in drained_envs {
+        fail_inbound(host, atoms, dir, nodes, inbound, err.clone());
     }
 }
 
@@ -5254,12 +5249,7 @@ fn impl_actor_begin_turn<'call>(
         {
             Ok(m) => m,
             Err(err) => {
-                if let BeamInboundKind::Call {
-                    caller: Some(c), ..
-                } = inbound
-                {
-                    c.resolve_bytes(&host, &atoms, &dir, &nodes, Err(err.clone()));
-                }
+                fail_inbound(&host, &atoms, &dir, &nodes, inbound, err.clone());
                 if matches!(err, GrainError::LeaseExpired | GrainError::StaleEpoch(_)) {
                     abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
                     return env.ret_atom_str("stop_zombie");
@@ -5417,23 +5407,23 @@ fn impl_actor_begin_turn<'call>(
             ack,
         } => {
             let occurrence = reminder_occurrence_id(&delivery);
-            {
-                let mut ring = actor
-                    .dedup_ring
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if ring.lookup(occurrence).is_some() {
-                    let _ = host.ack_reminder_pub(
-                        actor.store.as_ref(),
-                        &actor.key,
-                        actor.epoch,
-                        delivery.reminder_id,
-                    );
-                    if let Some(a) = ack {
-                        a.resolve(Ok(Vec::new()));
-                    }
-                    return env.ret_atom_str("skip");
+            let already_ran = actor
+                .dedup_ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lookup(occurrence)
+                .is_some();
+            if already_ran {
+                let acked = host.ack_reminder_pub(
+                    actor.store.as_ref(),
+                    &actor.key,
+                    actor.epoch,
+                    delivery.reminder_id,
+                );
+                if let Some(a) = ack {
+                    a.resolve(acked.map(|()| Vec::new()));
                 }
+                return env.ret_atom_str("skip");
             }
             let rem_id = delivery.reminder_id;
             let rem_name = delivery.name;
@@ -5459,6 +5449,22 @@ fn impl_actor_begin_turn<'call>(
             turn_kind,
         );
 
+    // An envelope whose turn cannot start gets the error, so no caller, coalesced waiter
+    // or reminder acknowledgement is left waiting on it.
+    let fail_unstarted = |caller: Option<PendingCaller>, err: GrainError| {
+        fail_reminder_ack(rem_ack.clone(), &err);
+        resolve_completed_callers(
+            &host,
+            &actor,
+            &atoms,
+            &dir,
+            &nodes,
+            dedup_req_id,
+            caller,
+            Err(err),
+        );
+    };
+
     let journal_payload = match (&rem_ack, &rem_meta) {
         (Some((rem_id, _)), Some((name, due))) if should_journal => match (JournaledReminder {
             reminder_id: rem_id.as_u128(),
@@ -5469,94 +5475,51 @@ fn impl_actor_begin_turn<'call>(
         .encode()
         {
             Ok(bytes) => bytes,
-            Err(_) => return BifRet::err(BifErr::BadArg),
+            Err(err) => {
+                fail_unstarted(caller_opt, err);
+                return env.ret_atom_str("skip");
+            }
         },
         _ => payload_etf.clone(),
     };
 
-    let journal_mode = match turn_mode {
-        LocalTurnMode::MinorityBranch(branch_id) => BeamTurnJournalMode::MinorityBranch {
-            branch_id,
-            payload_etf: should_journal.then(|| journal_payload.clone()),
-            effects: Vec::new(),
-        },
-        LocalTurnMode::Primary => {
-            if !should_journal {
-                BeamTurnJournalMode::None
-            } else if actor.options.reentrancy == ReentrancyPolicy::None {
-                let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let turn_seq = cur.begin_live_turn(true);
-                if let Err(se) = actor.store.append_journal(
-                    &actor.key,
-                    actor.epoch.as_u64(),
-                    &[JournalRecord::TurnStart {
-                        turn_seq,
-                        schema: actor.options.schema,
-                        request_id: journal_req_id,
-                        kind: turn_kind,
-                        payload: journal_payload,
-                    }],
-                ) {
-                    let gerr = GrainError::from(se);
-                    abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &gerr);
-                    return env.ret_atom_str("stop_zombie");
-                }
-                BeamTurnJournalMode::Cursor
-            } else {
-                BeamTurnJournalMode::ConcurrentLive {
-                    payload_etf: journal_payload,
-                    effects: Vec::new(),
-                }
-            }
-        }
-    };
-
-    let (state_slab, chain_keys) = {
-        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        let cur_rev = cell.state_rev;
-        let undo_state = cell.state.clone();
-        cell.turn_stack.push(BeamTurnFrame {
-            env_id,
-            chain_id,
-            kind: turn_kind,
-            should_journal,
-            journal_req_id,
-            dedup_req_id,
-            caller: caller_opt,
-            reminder_ack: rem_ack.clone(),
-            journal_mode,
-            observed_rev: cur_rev,
-            snapshot_on_commit: false,
-            replay: TurnReplay::Live,
-            undo_state,
-            undo_rev: cur_rev,
-            own_writes: 0,
+    // Everything that can fail runs before the turn is journaled or its frame published.
+    let (state_slab, mut chain_keys) = {
+        let cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = cell.state.clone().ok_or_else(|| {
+            cell.boot_abort_err
+                .clone()
+                .unwrap_or(GrainError::GrainNotFound)
         });
         let keys: Vec<i64> = cell
             .turn_stack
             .iter()
             .map(|f| chain_guard_key(f.chain_id))
             .collect();
-        (cell.state.clone(), keys)
+        (state, keys)
     };
-
-    let Some(slab) = state_slab else {
-        return env.ret_atom_str("skip");
+    let slab = match state_slab {
+        Ok(slab) => slab,
+        Err(err) => {
+            fail_unstarted(caller_opt, err);
+            return env.ret_atom_str("skip");
+        }
     };
-
-    let res = (|| -> Result<RawWord, BifErr> {
+    chain_keys.push(chain_guard_key(chain_id));
+    let projected = (|| -> Result<RawWord, BifErr> {
         let payload_w = match turn_kind {
             JournalTurnKind::Reminder => {
                 let inner_p = decode_etf_into_bif(env, &nodes, &node_name, creation, &payload_etf)
                     .map_err(|_| BifErr::BadArg)?;
-                let rid = rem_ack.map_or(0u128, |(r, _)| r.as_u128());
+                let rid = rem_ack.as_ref().map_or(0u128, |(r, _)| r.as_u128());
                 let rid_w = alloc_u128_on_bif(env, rid)?;
                 let (rname, rdue) = rem_meta.as_ref().map_or(("", 0), |(n, d)| (n.as_str(), *d));
                 let rname_w = env.alloc_bytes(rname.as_bytes())?;
+                let rdue_w = alloc_u128_on_bif(env, u128::from(rdue))?;
                 let pairs = [
                     (env.intern_atom("id")?, rid_w),
                     (env.intern_atom("name")?, rname_w),
-                    (env.intern_atom("due_epoch_ms")?, env.alloc_i64(rdue as i64)),
+                    (env.intern_atom("due_epoch_ms")?, rdue_w),
                     (env.intern_atom("payload")?, inner_p),
                 ];
                 env.alloc_map_from_pairs(&pairs)?
@@ -5581,10 +5544,79 @@ fn impl_actor_begin_turn<'call>(
         })?;
         env.alloc_tuple(&[run_a, kind_a, payload_w, from_w, state_w, chains_map])
     })();
-    match res {
-        Ok(w) => env.ret_raw(w),
-        Err(e) => BifRet::err(e),
+    let run_tuple = match projected {
+        Ok(w) => w,
+        Err(e) => {
+            fail_unstarted(
+                caller_opt,
+                GrainError::HandoffFailed(format!("grain turn could not start: {e:?}")),
+            );
+            return env.ret_atom_str("skip");
+        }
+    };
+
+    let journal_mode = match turn_mode {
+        LocalTurnMode::MinorityBranch(branch_id) => BeamTurnJournalMode::MinorityBranch {
+            branch_id,
+            payload_etf: should_journal.then_some(journal_payload),
+            effects: Vec::new(),
+        },
+        LocalTurnMode::Primary => {
+            if !should_journal {
+                BeamTurnJournalMode::None
+            } else if actor.options.reentrancy == ReentrancyPolicy::None {
+                let mut cur = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+                let turn_seq = cur.begin_live_turn(true);
+                if let Err(se) = actor.store.append_journal(
+                    &actor.key,
+                    actor.epoch.as_u64(),
+                    &[JournalRecord::TurnStart {
+                        turn_seq,
+                        schema: actor.options.schema,
+                        request_id: journal_req_id,
+                        kind: turn_kind,
+                        payload: journal_payload,
+                    }],
+                ) {
+                    drop(cur);
+                    let gerr = GrainError::from(se);
+                    fail_unstarted(caller_opt, gerr.clone());
+                    abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &gerr);
+                    return env.ret_atom_str("stop_zombie");
+                }
+                BeamTurnJournalMode::Cursor
+            } else {
+                BeamTurnJournalMode::ConcurrentLive {
+                    payload_etf: journal_payload,
+                    effects: Vec::new(),
+                }
+            }
+        }
+    };
+
+    {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur_rev = cell.state_rev;
+        let undo_state = cell.state.clone();
+        cell.turn_stack.push(BeamTurnFrame {
+            env_id,
+            chain_id,
+            kind: turn_kind,
+            should_journal,
+            journal_req_id,
+            dedup_req_id,
+            caller: caller_opt,
+            reminder_ack: rem_ack,
+            journal_mode,
+            observed_rev: cur_rev,
+            snapshot_on_commit: false,
+            replay: TurnReplay::Live,
+            undo_state,
+            undo_rev: cur_rev,
+            own_writes: 0,
+        });
     }
+    env.ret_raw(run_tuple)
 }
 
 /// Ask the actor to restore branch `branch_id` before it runs envelope `env_id`:
@@ -5674,6 +5706,13 @@ fn fail_inbound(
         } => c.resolve_bytes(host, atoms, dir, nodes, Err(err)),
         BeamInboundKind::Reminder { ack: Some(a), .. } => a.resolve(Err(err)),
         _ => {}
+    }
+}
+
+/// Fail a turn's reminder acknowledgement, if it has one, with `err`.
+fn fail_reminder_ack(reminder_ack: Option<(ReminderId, Option<ReplyResponder>)>, err: &GrainError) {
+    if let Some((_, Some(ack))) = reminder_ack {
+        ack.resolve(Err(err.clone()));
     }
 }
 
@@ -5859,6 +5898,7 @@ fn impl_actor_commit_turn<'call>(
                 env, &host, &actor, &atoms, &dir, &nodes, frame, err,
             );
         }
+        fail_reminder_ack(frame.reminder_ack, &conflict);
         resolve_completed_callers(
             &host,
             &actor,
@@ -5904,6 +5944,11 @@ fn impl_actor_commit_turn<'call>(
                 env, &host, &actor, &atoms, &dir, &nodes, frame, err,
             );
         }
+        // The occurrence stays unacknowledged, so the reminder delivers it again.
+        fail_reminder_ack(
+            frame.reminder_ack,
+            &GrainError::HandoffFailed("reminder callback failed".into()),
+        );
         resolve_completed_callers(
             &host,
             &actor,
@@ -6141,6 +6186,7 @@ fn impl_actor_commit_turn<'call>(
                     .unwrap_or_else(PoisonError::into_inner)
                     .active_turn_seq()
                     .is_some();
+        fail_reminder_ack(frame.reminder_ack, &err);
         if unterminated || matches!(err, GrainError::StaleEpoch(_)) {
             resolve_completed_callers(
                 &host,
@@ -6174,9 +6220,9 @@ fn impl_actor_commit_turn<'call>(
         .store(current_monotonic_ms(), Ordering::Release);
 
     if let Some((rem_id, ack_opt)) = frame.reminder_ack {
-        let _ = host.ack_reminder_pub(actor.store.as_ref(), &actor.key, actor.epoch, rem_id);
+        let acked = host.ack_reminder_pub(actor.store.as_ref(), &actor.key, actor.epoch, rem_id);
         if let Some(a) = ack_opt {
-            a.resolve(Ok(Vec::new()));
+            a.resolve(acked.map(|()| Vec::new()));
         }
     }
 
@@ -6295,6 +6341,7 @@ fn stop_on_failed_journal_write<'call>(
     frame: BeamTurnFrame,
     err: GrainError,
 ) -> BifRet<'call> {
+    fail_reminder_ack(frame.reminder_ack, &err);
     resolve_completed_callers(
         host,
         actor,
