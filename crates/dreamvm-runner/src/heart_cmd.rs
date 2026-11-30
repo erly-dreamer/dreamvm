@@ -42,8 +42,10 @@ const GET_CMD: u8 = 6;
 const HEART_CMD: u8 = 7;
 const PREPARING_CRASH: u8 = 8;
 
-/// heart.c's `MSG_BODY_SIZE`: the largest command it will hold.
-const MAX_BODY: usize = 2048;
+/// heart.c's `MSG_BODY_SIZE`: the largest frame it accepts, operation byte
+/// included. A longer frame is consumed and ignored; a command (which needs a
+/// terminating byte of its own) must be shorter than this.
+const MAX_FRAME: usize = 2048;
 
 /// heart.c's `SELECT_TIMEOUT`: how often the loop re-checks the deadline even
 /// with no traffic.
@@ -66,6 +68,15 @@ enum Reason {
     ShutDown,
     /// The VM is writing a crash dump; wait for it, then reboot.
     Crashing,
+}
+
+/// One frame read from the VM.
+enum Frame {
+    /// The VM closed its end.
+    Eof,
+    /// A frame heart.c discards: no operation byte, or longer than `MAX_FRAME`.
+    Ignored,
+    Message(u8, Vec<u8>),
 }
 
 /// Run the `heart` compatibility entry.
@@ -188,11 +199,12 @@ impl State {
             }
 
             match self.read_message() {
-                Ok(None) => {
+                Ok(Frame::Eof) => {
                     print_error("Erlang has closed.");
                     return Reason::Closed;
                 }
-                Ok(Some((operation, body))) => {
+                Ok(Frame::Ignored) => {}
+                Ok(Frame::Message(operation, body)) => {
                     if let Some(reason) = self.apply(operation, &body) {
                         return reason;
                     }
@@ -223,6 +235,11 @@ impl State {
             }
             GET_CMD => {
                 let reply = self.reboot_command().unwrap_or_default();
+                if reply.len() >= MAX_FRAME {
+                    // heart.c refuses to send a command it could not have
+                    // received, and does not treat the refusal as an error.
+                    return None;
+                }
                 match self.write_message(HEART_CMD, reply.as_bytes()) {
                     Ok(()) => None,
                     Err(error) => {
@@ -293,7 +310,7 @@ impl State {
             .arg("-c")
             .arg(&command)
             .status()
-            .map_or(-1, |status| status.code().unwrap_or(-1));
+            .map_or(-1, std::os::unix::process::ExitStatusExt::into_raw);
         print_error(&format!("Executed \"{command}\" -> {status}. Terminating."));
     }
 
@@ -317,7 +334,9 @@ impl State {
         if reason == Reason::Closed {
             print_error("Wait 5 seconds for Erlang to terminate nicely");
             for _ in 0..5 {
-                if test_kill_process(pid).is_err() {
+                // Only a confirmed absence ends the wait: any other error
+                // (EPERM, say) means the VM may still be there.
+                if test_kill_process(pid) == Err(rustix::io::Errno::SRCH) {
                     return;
                 }
                 std::thread::sleep(Duration::from_secs(1));
@@ -344,28 +363,40 @@ impl State {
         }
     }
 
-    /// Read one framed message. `Ok(None)` is end-of-file.
+    /// Read one framed message, consuming a whole frame even when it is
+    /// ignored so the stream never desynchronises.
     ///
-    /// A body longer than heart.c's buffer is read and truncated rather than
-    /// desynchronising the stream, which is what `read_skip` does there.
-    fn read_message(&mut self) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    /// heart.c accepts frames of 1..=`MAX_FRAME` bytes. An empty frame or a
+    /// longer one is junk: its operation is not dispatched, and a long frame
+    /// is drained through a small scratch buffer rather than held in memory
+    /// (`read_skip` there).
+    fn read_message(&mut self) -> std::io::Result<Frame> {
         let mut header = [0_u8; 2];
         if !read_exact_or_eof(&mut header)? {
-            return Ok(None);
+            return Ok(Frame::Eof);
         }
         let length = usize::from(u16::from_be_bytes(header));
         if length == 0 {
-            // A header with no operation. heart.c treats it as junk.
-            return Ok(Some((0, Vec::new())));
+            return Ok(Frame::Ignored);
+        }
+        if length > MAX_FRAME {
+            let mut scratch = [0_u8; 512];
+            let mut remaining = length;
+            while remaining > 0 {
+                let chunk = remaining.min(scratch.len());
+                if !read_exact_or_eof(&mut scratch[..chunk])? {
+                    return Ok(Frame::Eof);
+                }
+                remaining -= chunk;
+            }
+            return Ok(Frame::Ignored);
         }
         let mut payload = vec![0_u8; length];
         if !read_exact_or_eof(&mut payload)? {
-            return Ok(None);
+            return Ok(Frame::Eof);
         }
-        let operation = payload[0];
-        let mut body = payload.split_off(1);
-        body.truncate(MAX_BODY);
-        Ok(Some((operation, body)))
+        let body = payload.split_off(1);
+        Ok(Frame::Message(payload[0], body))
     }
 
     fn write_message(&mut self, operation: u8, body: &[u8]) -> std::io::Result<()> {
@@ -407,7 +438,7 @@ fn wait_for_input(timeout: Duration) -> Result<bool, rustix::io::Errno> {
     )];
     let deadline = Timespec {
         tv_sec: timeout.as_secs().try_into().unwrap_or(i64::MAX),
-        tv_nsec: 0,
+        tv_nsec: timeout.subsec_nanos().into(),
     };
     match poll(&mut fds, Some(&deadline)) {
         Ok(0) => Ok(false),

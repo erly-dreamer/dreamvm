@@ -435,3 +435,154 @@ fn command_round_trip(erl: &Path) -> (Vec<String>, Duration) {
         .collect();
     (lines, elapsed)
 }
+
+/// Wall bound on one scripted watchdog session.
+const WIRE_WALL: Duration = Duration::from_secs(20);
+
+/// Speak the port protocol to the watchdog program directly and report what
+/// it answers: an oversize frame must be consumed and ignored, a frame of
+/// exactly the accepted size must be honoured, a command too long to send back
+/// must go unanswered, and the diagnostic after a reboot command must carry
+/// the raw `system()` wait status.
+fn wire_session(heart: &Path) -> Vec<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+
+    const ACK: u8 = 1;
+    const SET_CMD: u8 = 4;
+    const CLEAR_CMD: u8 = 5;
+    const GET_CMD: u8 = 6;
+
+    fn frame(op: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = u16::try_from(1 + body.len())
+            .expect("frame fits the wire")
+            .to_be_bytes()
+            .to_vec();
+        out.push(op);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn spawn(heart: &Path, command: &str) -> Child {
+        let child = Command::new(heart)
+            .process_group(0)
+            .env("HEART_COMMAND", command)
+            .env("RUST_LOG", "off")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|error| panic!("start {}: {error}", heart.display()));
+        // Bound the session: a watchdog that stops answering must fail here.
+        let pid =
+            rustix::process::Pid::from_raw(i32::try_from(child.id()).expect("pid")).expect("pid");
+        std::thread::spawn(move || {
+            std::thread::sleep(WIRE_WALL);
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        });
+        child
+    }
+
+    fn read_frame(out: &mut impl Read) -> (u8, Vec<u8>) {
+        let mut header = [0_u8; 2];
+        out.read_exact(&mut header).expect("watchdog reply header");
+        let mut payload = vec![0_u8; usize::from(u16::from_be_bytes(header))];
+        out.read_exact(&mut payload).expect("watchdog reply body");
+        (payload[0], payload.split_off(1))
+    }
+
+    let mut transcript = Vec::new();
+
+    let mut child = spawn(heart, "env-cmd");
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = child.stdout.take().expect("stdout");
+    assert_eq!(read_frame(&mut output).0, ACK, "initial acknowledgement");
+
+    // A frame over the limit sets nothing, whatever its operation says.
+    input.write_all(&frame(SET_CMD, &vec![b'x'; 2999])).unwrap();
+    input.write_all(&frame(GET_CMD, &[])).unwrap();
+    let (op, body) = read_frame(&mut output);
+    transcript.push(format!(
+        "oversize-set -> op {op} {}",
+        String::from_utf8_lossy(&body)
+    ));
+
+    // The largest accepted frame is the operation byte plus 2047 bytes.
+    input.write_all(&frame(SET_CMD, &vec![b'y'; 2047])).unwrap();
+    let (op, _) = read_frame(&mut output);
+    transcript.push(format!("max-set -> op {op}"));
+    input.write_all(&frame(GET_CMD, &[])).unwrap();
+    let (op, body) = read_frame(&mut output);
+    transcript.push(format!("max-get -> op {op} len {}", body.len()));
+    drop(input);
+    child.wait().expect("watchdog exit");
+
+    // A command of 2048 bytes cannot be sent back, so the next frame the VM
+    // sees is the acknowledgement of the clear that follows.
+    let mut child = spawn(heart, &"z".repeat(2048));
+    let mut input = child.stdin.take().expect("stdin");
+    let mut output = child.stdout.take().expect("stdout");
+    read_frame(&mut output);
+    input.write_all(&frame(GET_CMD, &[])).unwrap();
+    input.write_all(&frame(CLEAR_CMD, &[])).unwrap();
+    let (op, body) = read_frame(&mut output);
+    transcript.push(format!("long-command -> op {op} len {}", body.len()));
+    drop(input);
+    child.wait().expect("watchdog exit");
+
+    // The reboot diagnostic reports system()'s raw wait status: exit 3 is 768.
+    let mut child = spawn(heart, "exit 3");
+    let input = child.stdin.take().expect("stdin");
+    drop(input);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("watchdog diagnostics");
+    child.wait().expect("watchdog exit");
+    let executed = stderr
+        .lines()
+        .find(|line| line.contains("Executed"))
+        .unwrap_or("no Executed line");
+    transcript.push(format!(
+        "reboot -> {}",
+        executed
+            .split_once(": Executed")
+            .map_or(executed, |(_, rest)| rest.trim_start())
+    ));
+    transcript
+}
+
+#[test]
+fn heart_wire_protocol_matches_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        return;
+    };
+    let otp_heart = std::fs::read_dir(&otp_root)
+        .expect("read OTP root")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("bin").join("heart"))
+        .find(|path| path.is_file())
+        .expect("the pinned OTP ships a heart program");
+
+    let work = support::tempdir("heart-wire");
+    let dream_heart = work.join("heart");
+    std::os::unix::fs::symlink(support::dream_bin(), &dream_heart)
+        .expect("create DREAM heart entry");
+
+    let otp = wire_session(&otp_heart);
+    assert_eq!(
+        otp,
+        vec![
+            "oversize-set -> op 7 env-cmd".to_owned(),
+            "max-set -> op 1".to_owned(),
+            format!("max-get -> op 7 len {}", 2047),
+            "long-command -> op 1 len 0".to_owned(),
+            "reboot -> \"exit 3\" -> 768. Terminating.".to_owned(),
+        ],
+        "the OTP oracle's wire behaviour changed shape"
+    );
+    assert_eq!(wire_session(&dream_heart), otp);
+}
