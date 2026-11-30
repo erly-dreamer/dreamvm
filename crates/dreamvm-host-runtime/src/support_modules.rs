@@ -139,19 +139,23 @@ pub(crate) const DIRTY_TYPED_PARK_BEAM: &[u8] =
 
 /// Loads [`DIRTY_TYPED_PARK_BEAM`] unless the code server (restored from a
 /// boot snapshot, say) already has it.
+///
+/// Its atoms are VM-owned, so a VM with a guest atom quota stages them into
+/// its frozen base first. Without that, a table with no room for them refuses
+/// the module with the loader's error.
 #[cfg(feature = "beam-core")]
 pub(crate) fn register_dirty_typed_park(
     cs: &mut dreamvm_core_code::CodeServer,
     atoms: &dreamvm_core_word::AtomTable,
-) {
+) -> Result<(), dreamvm_core_code::beam_loader::BeamLoadError> {
     let mod_atom = atoms.intern(dreamvm_nif::typed_bif::DIRTY_TYPED_PARK_MOD);
     if cs.active_id_of(mod_atom).is_none() {
         let module = dreamvm_core_code::beam_loader::load_beam_module_with(
             DIRTY_TYPED_PARK_BEAM,
             atoms,
             cs.load_options(),
-        )
-        .expect("the committed dirty park module loads");
+        )?;
         let _ = cs.register_module(module);
     }
+    Ok(())
 }

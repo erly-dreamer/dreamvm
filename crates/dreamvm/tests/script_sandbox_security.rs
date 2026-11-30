@@ -554,6 +554,45 @@ fn memory_atom_fuel_and_safe_binary_to_term_bombs_are_contained() {
     assert_eq!(atom_sandbox.remaining_atom_delta(), 0);
 }
 
+/// A sandbox that may create no atoms of its own still builds: the modules
+/// every VM loads at startup take nothing from the guest's atom budget.
+#[test]
+fn a_zero_atom_budget_sandbox_builds_on_every_surface() {
+    for surface in [
+        SandboxSurface::PureScript,
+        SandboxSurface::SupervisedActors,
+        SandboxSurface::StatefulIsolate,
+        SandboxSurface::VirtualNode,
+        SandboxSurface::TrustedNode,
+    ] {
+        let mut sandbox = ScriptSandbox::builder()
+            .with_surface(surface)
+            .with_atom_delta_limit(0)
+            .build()
+            .unwrap_or_else(|e| panic!("{surface:?} sandbox with no atom budget: {e}"));
+        assert_eq!(sandbox.remaining_atom_delta(), 0, "{surface:?}");
+        if surface == SandboxSurface::TrustedNode {
+            // The module off-scheduler native jobs park in is loaded too.
+            let loaded = sandbox.eval_call_raw(
+                "erlang",
+                "module_loaded",
+                &[
+                    OwnedTerm::encode(&Atom::known("__dreamvm_dirty_typed_park"))
+                        .expect("encode atom"),
+                ],
+                50_000,
+            );
+            assert_eq!(
+                loaded
+                    .expect("module_loaded")
+                    .as_atom()
+                    .map(|a| a.as_str().to_owned()),
+                Some("true".to_owned())
+            );
+        }
+    }
+}
+
 #[test]
 fn app_zip_bytes_and_shared_boot_image_work_across_instances() {
     // Valid app ZIP loads all modules inside it.

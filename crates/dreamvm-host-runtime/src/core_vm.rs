@@ -1364,7 +1364,9 @@ impl VmIsolate {
         atoms.attach_fun_table(Arc::clone(&cs.fun_identities));
         install_code_path_hooks(&mut cs, &code_path);
         seed_core_boot_persistent_terms(&cs, &atoms);
-        crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
+        // Every quota'd VM stages the park's atoms into its frozen base, so only
+        // a table already full refuses it; its dirty calls then raise `undef`.
+        let _ = crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
         let pooled = config.multi_threaded && config.schedulers > 1;
 
         let shared_resources = cs.resources.clone();

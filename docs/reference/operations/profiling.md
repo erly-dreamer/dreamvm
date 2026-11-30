@@ -20,6 +20,10 @@ see [Operator observability](observability.md) and the
 | `dbg` with a process tracer | Supported | Session setup, patterns, and trace delivery are covered end to end. |
 | `recon_trace` and `redbug` | Runtime support available | Their process-tracer path works; the community packages are not bundled with DREAM. |
 
+Whole-VM profilers (`eprof`, `cprof`, `tprof`) walk every loaded module,
+including DREAM's runtime support modules, which answer `module_info/0,1` like
+any compiled module.
+
 The corresponding Mix tasks use these OTP modules. Invoke them through the
 DREAM executable unless you installed the optional tool links:
 

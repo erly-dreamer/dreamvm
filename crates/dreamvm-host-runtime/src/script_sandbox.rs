@@ -53,8 +53,13 @@ static BASE_FROZEN_ATOMS: OnceLock<Result<Arc<FrozenAtomBase>, String>> = OnceLo
 fn cached_base_frozen_atoms() -> Result<Arc<FrozenAtomBase>, ScriptSandboxError> {
     let res = BASE_FROZEN_ATOMS.get_or_init(|| {
         let _ = retain_core_bif_registrations();
-        let boot_atoms = AtomTable::with_limit(AtomLimit::DEFAULT);
-        boot_atoms.seal_to_frozen_base().map_err(|e| e.to_string())
+        // The VM's own startup and boot-support modules intern their atoms
+        // into the frozen base, so they take nothing from a guest's atom budget.
+        let base = AtomTable::with_limit(AtomLimit::DEFAULT)
+            .seal_to_frozen_base()
+            .map_err(|e| e.to_string())?;
+        VmIsolate::preintern_support_and_host_beams(base, AtomLimit::DEFAULT, true, &[])
+            .map_err(|e| e.to_string())
     });
     match res {
         Ok(base) => Ok(Arc::clone(base)),

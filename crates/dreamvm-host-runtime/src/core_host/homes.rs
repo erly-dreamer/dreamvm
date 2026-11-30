@@ -8519,7 +8519,8 @@ impl CoreVm {
                     let _ = cs.register_module(m);
                 }
             }
-            crate::support_modules::register_dirty_typed_park(&mut cs, &atoms);
+            crate::support_modules::register_dirty_typed_park(&mut cs, &atoms)
+                .map_err(CoreBootError::BeamLoad)?;
             // OTP's preloaded modules are resident before any BEAM code runs, as with
             // the emulator's `erts/preloaded/ebin`; lazy loading would park each first
             // caller on an autoload trap and reorder scheduling. Without an OTP code
