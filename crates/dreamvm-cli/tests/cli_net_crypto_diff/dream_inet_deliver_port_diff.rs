@@ -2,7 +2,8 @@
 //!
 //! OTP routes active data through the ordinary port protocol when this option
 //! is selected. TCP data becomes `{Socket, {data, Payload}}`; close and passive
-//! notifications keep their normal inet tags. UDP exposes the inet driver's
+//! notifications keep their normal inet tags. A passive receive pending when
+//! the data arrives stays pending, and its timeout no longer fires. UDP exposes the inet driver's
 //! raw address prefix before the datagram payload, shaped by `mode` and
 //! `header`. The option is live and can switch back to term delivery.
 
@@ -11,6 +12,7 @@ use crate::support;
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use support::{TempFile, dream_bin, executable_tempfile, otp_root, tool_bin};
 
@@ -20,6 +22,7 @@ const PROBE: &str = r#"#!/usr/bin/env escript
 main(_) ->
     open_time(),
     tcp(),
+    passive(),
     udp(),
     halt(0).
 
@@ -77,6 +80,24 @@ tcp_data({S,{data,"GET / HTTP/1.1\r\n"}}, S) -> port_http;
 tcp_data({S,{data,Data}}, S) -> {port_data,Data};
 tcp_data({tcp,S,Data}, S) -> {tcp,Data};
 tcp_data(Other, _) -> Other.
+
+%% A passive receive armed before the data arrives: the data goes to the
+%% owner as port data, the receive stays pending, and its timer stops, so
+%% nothing answers it after the original deadline. Closing the socket ends it.
+passive() ->
+    {ok,L} = gen_tcp:listen(0, [binary,{active,false},{reuseaddr,true}]),
+    {ok,P} = inet:port(L),
+    {ok,C} = gen_tcp:connect({127,0,0,1}, P, [binary,{active,false}], 3000),
+    {ok,S} = gen_tcp:accept(L, 3000),
+    ok = inet:setopts(S, [{deliver,port}]),
+    {ok,Ref} = prim_inet:async_recv(S, 0, 2000),
+    ok = gen_tcp:send(C, <<"x">>),
+    Data = receive {S,{data,D}} -> {port_data,D} after 3000 -> timeout end,
+    Late = receive {inet_async,S,Ref,R} -> R after 2500 -> none end,
+    gen_tcp:close(S),
+    Closed = receive {inet_async,S,Ref,R2} -> R2 after 3000 -> none end,
+    io:format("passive=~w/~w/~w~n", [Data,Late,Closed]),
+    gen_tcp:close(C), gen_tcp:close(L).
 
 udp() ->
     {ok,U} = gen_udp:open(0, [list,{active,false}]),
@@ -141,17 +162,18 @@ open_time() ->
 "#;
 
 fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
-    let otp = Command::new(tool_bin(otp_root, "escript"))
-        .arg(script)
-        .output()
-        .expect("run OTP deliver-port probe");
-    let dream = Command::new(dream_bin())
-        .arg("escript")
-        .arg(script)
-        .env("DREAMVM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("run DREAM deliver-port probe");
+    let otp = support::output_bounded(
+        Command::new(tool_bin(otp_root, "escript")).arg(script),
+        Duration::from_secs(30),
+    );
+    let dream = support::output_bounded(
+        Command::new(dream_bin())
+            .arg("escript")
+            .arg(script)
+            .env("DREAMVM_OTP_ROOT", otp_root)
+            .env("RUST_LOG", "off"),
+        Duration::from_secs(60),
+    );
     assert!(otp.status.success(), "OTP probe failed: {otp:?}");
     assert!(dream.status.success(), "DREAM probe failed: {dream:?}");
     (
@@ -177,6 +199,7 @@ fn classic_inet_deliver_port_matches_otp() {
         [
             "open=tcp/{port_data,binary,true}",
             "tcp=term/{port_data,[97,98,99]}/{tcp,[100,101,102]}/{port_data,[103,104,105]}/tcp_passive/port_http/tcp_closed",
+            "passive={port_data,[120]}/none/{error,closed}",
             "udp={port_data,list,true}/{port_data,binary,true}/{port_data,header,true}/udp",
         ],
         "pinned OTP deliver-port baseline changed"

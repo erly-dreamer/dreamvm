@@ -910,6 +910,11 @@ impl Desc {
             self.reply_data(cx, packet.body, parsed);
             count += 1;
             if !self.opts.is_active() {
+                // The receive timer stops with reading, also for a receive that
+                // `{deliver, port}` leaves pending.
+                if let Some(op) = &mut self.op {
+                    op.deadline = None;
+                }
                 self.sock_select(SEL_READ, false);
                 break;
             }
