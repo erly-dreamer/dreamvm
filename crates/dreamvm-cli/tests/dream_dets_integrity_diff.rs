@@ -72,7 +72,7 @@ fn run(bin: &Path, prefix: &[&str], script: &Path, args: &[&str], otp_root: &Pat
         .args(args)
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    let out = dreamvm_test::toolchain::run_bounded(cmd, support::scaled(Duration::from_secs(6)));
+    let out = dreamvm_test::toolchain::run_bounded(cmd, support::scaled(Duration::from_secs(3)));
     assert!(
         !out.timed_out && out.status.success(),
         "dets integrity driver {} did not exit 0 (timed_out={}, status={:?}):\nstdout:\n{}\nstderr:\n{}",
