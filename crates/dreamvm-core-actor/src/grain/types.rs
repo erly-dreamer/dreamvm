@@ -188,15 +188,23 @@ impl BranchId {
         self.0
     }
 
-    /// A branch ID unique to one node incarnation: a hash of the node's name, its
-    /// `creation`, and the node's full 64-bit branch counter `seq`.
+    /// The branch ID that node `node_name`, in incarnation `creation`, allocates with its
+    /// branch counter `seq`: a stable 128-bit hash of the whole tuple, so IDs from
+    /// different nodes or incarnations collide only by chance.
     #[must_use]
     pub fn mint(node_name: &str, creation: u32, seq: u64) -> Self {
-        // FNV-1a: a stable, dependency-free 32-bit hash of the node name.
-        let node = node_name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
-            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
-        });
-        Self((u128::from(node) << 96) | (u128::from(creation) << 64) | u128::from(seq))
+        // FNV-1a over 128 bits, dependency-free and stable across builds. `0xff` never
+        // occurs in UTF-8, so it ends the name and the fixed-width fields cannot shift.
+        const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+        const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+        let bytes = node_name
+            .bytes()
+            .chain([0xff])
+            .chain(creation.to_be_bytes())
+            .chain(seq.to_be_bytes());
+        Self(bytes.fold(OFFSET, |hash, byte| {
+            (hash ^ u128::from(byte)).wrapping_mul(PRIME)
+        }))
     }
 }
 

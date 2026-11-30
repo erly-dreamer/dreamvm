@@ -2456,3 +2456,16 @@ fn fs_wal_journal_replace_larger_than_one_frame_survives_reopen() {
     );
     assert_eq!(loaded.journal, [turn(&half_frame)]);
 }
+
+/// Branch IDs from different nodes differ even where the node names' short hashes agree:
+/// these two names once minted the same ID at creation 1, sequence 1, so their branches of
+/// one key shared a store slot.
+#[test]
+fn branch_ids_from_different_nodes_differ() {
+    let a = BranchId::mint("grainc3b4ee77103d@localhost", 1, 1);
+    let b = BranchId::mint("grain6a19c1ab93c3@localhost", 1, 1);
+    assert_ne!(a, b);
+    assert_ne!(a, BranchId::mint("grainc3b4ee77103d@localhost", 2, 1));
+    assert_ne!(a, BranchId::mint("grainc3b4ee77103d@localhost", 1, 2));
+    assert_eq!(a, BranchId::mint("grainc3b4ee77103d@localhost", 1, 1));
+}
