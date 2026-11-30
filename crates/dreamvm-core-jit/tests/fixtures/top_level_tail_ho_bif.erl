@@ -17,10 +17,8 @@
 %% return target below the sentinel, the `len=2` branch the ETS GAP-14 test
 %% already covers): it always worked and guards the fix from over-reach.
 %%
-%% This fixture is committed pre-compiled against the mise.toml-pinned OTP
-%% (29.0.1) and lives inside the interp test crate -- it is NOT a shared
-%% `dreamvm-test-support` fixture, so it carries no `.provenance.toml` row and
-%% is untouched by `cargo xtask gen-fixtures`.
+%% `cargo xtask gen-fixtures` compiles this fixture with the mise.toml-pinned
+%% OTP into the `.beam` beside it.
 %%
 %% OTP 29.0.1 oracle (verified live):
 %%   whole_body(5)  -> 150   (10+20+30+40+50)

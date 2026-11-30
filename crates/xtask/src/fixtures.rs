@@ -105,6 +105,11 @@ fn fixture_locations(workspace_root: &Path) -> Vec<FixtureLocation> {
                 .join("fixtures"),
         },
         FixtureLocation {
+            label: "dreamvm-core-jit",
+            sources_dir: workspace_root.join("crates/dreamvm-core-jit/tests/fixtures"),
+            fixtures_dir: workspace_root.join("crates/dreamvm-core-jit/tests/fixtures"),
+        },
+        FixtureLocation {
             label: "standalone-erly-inspector",
             sources_dir: workspace_root.join("examples/14-standalone-erly-inspector/fixtures"),
             fixtures_dir: workspace_root.join("examples/14-standalone-erly-inspector/fixtures"),

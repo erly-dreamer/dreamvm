@@ -10,8 +10,8 @@
 %% from `capture/0` (reached via the tail fun-call) leaked a `drive/2` frame.
 %% OTP 29.0.1 yields no such frame.
 %%
-%% Compiled against the mise.toml-pinned OTP (29.0.1); committed pre-built,
-%% NOT a shared dreamvm-test-support fixture, untouched by `gen-fixtures`.
+%% `cargo xtask gen-fixtures` compiles this fixture with the mise.toml-pinned
+%% OTP into the `.beam` beside it.
 %%
 %% OTP 29.0.1 oracle (verified live): result() -> clean
 -module(call_fun_last_stacktrace).

@@ -1,5 +1,5 @@
 # Committed test fixtures: the root *.beam ignore would otherwise drop these.
-# These .beam files are compiled against the mise.toml-pinned OTP and checked
-# in alongside their .erl source (crate-local; NOT shared
-# dreamvm-test-support fixtures, so no .provenance.toml row / gen-fixtures pass).
+# `cargo xtask gen-fixtures` compiles each .erl here with the mise.toml-pinned
+# OTP and records it in .provenance.toml; the .beam files are checked in beside
+# their source.
 !*.beam
