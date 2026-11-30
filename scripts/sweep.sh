@@ -20,7 +20,8 @@
 #         sweep_report "recipe"
 #
 # Each step is one shell command STRING, run in its own `bash -c` exactly as
-# `just` would have run that recipe line, so per-step `VAR=value cmd` prefixes,
+# `just` would have run that recipe line (with `pipefail`, so a failing stage
+# of a pipeline fails the step), so per-step `VAR=value cmd` prefixes,
 # pipes, and `cd x && y` keep working and still do not leak into the next step.
 #
 # `sweep_report` EXITS: it is the last line of the recipe, and it exits non-zero
@@ -48,7 +49,7 @@ sweep_step() {
     printf '\n===> [%d] %s\n%s\n' "$sweep_total" "$label" "$command"
 
     local status=0
-    bash -c "$command" || status=$?
+    bash -c "set -o pipefail; $command" || status=$?
 
     if [[ $status -ne 0 ]]; then
         # Announce it here as well as in the summary. In a long sweep the

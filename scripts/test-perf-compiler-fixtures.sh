@@ -10,8 +10,10 @@ fail() {
   exit 1
 }
 
+# Each probe is bounded; stderr is kept so a failure shows the child's words.
+PROBE_TIMEOUT="${PERF_COMPILER_PROBE_TIMEOUT:-300}"
 run_probe() {
-  (cd "$ROOT" && mise exec -- elixir scripts/perf-elixir-compiler.exs "$1")
+  (cd "$ROOT" && timeout "$PROBE_TIMEOUT" mise exec -- elixir scripts/perf-elixir-compiler.exs "$1")
 }
 
 bash -n "$ROOT/scripts/perf-macro.sh"
@@ -34,8 +36,10 @@ three="$(run_probe 3)"
   fail "scaled probe rendered unexpected content"
 [[ "$three" =~ compiled_us=[0-9]+$ ]] || fail "scaled probe did not report an integer compile duration"
 
-if run_probe -1 >/dev/null 2>&1; then
+if negative="$(run_probe -1 2>&1)"; then
   fail "negative expression count unexpectedly succeeded"
 fi
+[[ "$negative" == *"EXPRESSION_COUNT must be a non-negative integer"* ]] ||
+  fail "negative expression count failed for another reason: $negative"
 
 echo "test-perf-compiler-fixtures: ok"

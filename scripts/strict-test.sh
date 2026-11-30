@@ -15,18 +15,29 @@ trap 'rm -f "$output"' EXIT
 
 set +e
 "$@" 2>&1 | tee "$output"
-status=${PIPESTATUS[0]}
+statuses=("${PIPESTATUS[@]}")
+status=${statuses[0]}
+tee_status=${statuses[1]}
 set -e
 
 if [[ $status -ne 0 ]]; then
     exit "$status"
 fi
+if [[ $tee_status -ne 0 ]]; then
+    echo "error: strict test output capture failed (tee exit $tee_status)" >&2
+    exit 1
+fi
 
 # Test binaries use both `SKIP: reason` and `skip: reason`; a few older
 # acceptance probes use `PENDING -- reason`. Match markers at word boundaries
 # so identifiers such as `pending_entries` do not turn a successful run red.
-if grep -Eiq '(^|[[:space:]])(skip(ped)?|pending)(:|[[:space:]-])' "$output"; then
+marker_status=0
+grep -Eiq '(^|[[:space:]])(skip(ped)?|pending)(:|[[:space:]-])' "$output" || marker_status=$?
+if [[ $marker_status -eq 0 ]]; then
     echo "error: strict test command reported incomplete coverage" >&2
+    exit 1
+elif [[ $marker_status -ne 1 ]]; then
+    echo "error: strict test could not scan its output capture (grep exit $marker_status)" >&2
     exit 1
 fi
 

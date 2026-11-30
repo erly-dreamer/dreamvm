@@ -64,6 +64,8 @@ def throughput_class(name, ratio, cbeam=1000.0, errors=0, weight=None):
 
 
 def approx(a, b, tol=1e-6):
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return False
     return abs(a - b) <= tol * max(1.0, abs(a), abs(b))
 
 
@@ -72,6 +74,9 @@ def approx(a, b, tol=1e-6):
 # ---------------------------------------------------------------------------
 def test_primitives():
     print("primitives:")
+    # approx never treats a non-finite operand as close to a finite one.
+    check("approx(inf, finite) is False", approx(float("inf"), 5.0) is False)
+    check("approx(finite, nan) is False", approx(5.0, float("nan")) is False)
     # latency: r = DREAM/CBEAM.
     check("latency ratio 2x", approx(class_ratio("latency", 200.0, 100.0), 2.0))
     # throughput: r = CBEAM/DREAM (slower DREAM -> r>1).

@@ -4,8 +4,8 @@
 
 set -euo pipefail
 
-# Scenarios set TMPDIR explicitly where it matters.
-unset TMPDIR
+# Scenarios set TMPDIR and target overrides explicitly where they matter.
+unset TMPDIR CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 guard="${script_dir}/check-worktree-cargo-target.sh"
@@ -103,6 +103,19 @@ expect_fail "wrong external target" "resolves to ${wrong}" env HOME="$home" "$gu
 write_config "$expected"
 expect_fail "environment override" "CARGO_TARGET_DIR resolves to ${wrong}" \
     env HOME="$home" CARGO_TARGET_DIR="$wrong" "$guard" "$slot"
+
+write_config "$expected"
+expect_fail "CARGO_BUILD_TARGET_DIR override" "CARGO_BUILD_TARGET_DIR resolves to ${wrong}" \
+    env HOME="$home" CARGO_BUILD_TARGET_DIR="$wrong" "$guard" "$slot"
+
+# The temporary directory prerequisites hold independently of target selection.
+write_config "$expected"
+rmdir "$expected/tmp"
+expect_fail "missing TMPDIR directory" "${expected}/tmp" env HOME="$home" "$guard" "$slot"
+mkdir -p "$expected/tmp"
+printf '[alias]\nxtask = "x"\n\n[build]\ntarget-dir = "%s"\n' "$expected" >"$slot/.cargo/config.toml"
+expect_fail "missing TMPDIR setting" "no [env] TMPDIR" env HOME="$home" "$guard" "$slot"
+write_config "$expected"
 
 # Inject a fake stat command so the tmpfs case is deterministic on hosts whose
 # /tmp is not RAM-backed.
