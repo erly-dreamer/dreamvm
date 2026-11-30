@@ -17,7 +17,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::CodeServer;
@@ -29,7 +29,7 @@ use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa, read_exact_f
 use dreamvm_core_exec::cluster::SimCluster;
 use dreamvm_core_jit::{JitEngine, SharedJitEngine};
 use dreamvm_core_word::{AtomTable, RawWord, SMALL_MIN};
-use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
+use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
 
 fn retain_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
@@ -47,15 +47,16 @@ fn compile_erl(dir: &Path, mod_name: &str, src: &str, extra: &[&str]) -> Vec<u8>
     let otp = OtpInstallation::discover().expect("pinned OTP");
     otp.require_canonical_beam().expect("canonical C BEAM");
     let erlc = otp.executable("erlc").expect("erlc");
-    let status = Command::new(erlc)
-        .args(extra)
-        .arg("-o")
-        .arg(dir)
-        .arg(&erl_path)
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc");
+    let status = output_bounded(
+        Command::new(erlc)
+            .args(extra)
+            .arg("-o")
+            .arg(dir)
+            .arg(&erl_path)
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc failed on {mod_name}");
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
@@ -66,15 +67,15 @@ fn compile_elixir(dir: &Path, stem: &str, mod_name: &str, src: &str) -> Vec<u8> 
     std::fs::write(&ex_path, src).unwrap();
     let ex = ElixirInstallation::discover().expect("pinned Elixir");
     let elixirc = ex.executable("elixirc").expect("elixirc executable");
-    let out = Command::new(elixirc)
-        .arg("--ignore-module-conflict")
-        .arg("-o")
-        .arg(dir)
-        .arg(&ex_path)
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("elixirc");
+    let out = output_bounded(
+        Command::new(elixirc)
+            .arg("--ignore-module-conflict")
+            .arg("-o")
+            .arg(dir)
+            .arg(&ex_path)
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(60),
+    );
     assert!(
         out.status.success(),
         "elixirc failed on {stem}: {}",
@@ -98,16 +99,16 @@ fn compile_gleam(dir: &Path, pkg: &str, code: &str) -> (Vec<u8>, Vec<u8>, std::p
     .unwrap();
     std::fs::write(src_dir.join(format!("{pkg}.gleam")), code).unwrap();
     let gleam = dreamvm_test::toolchain::gleam_executable().expect("gleam executable");
-    let out = Command::new(gleam)
-        .args(["compile-package", "--target", "erlang", "--package"])
-        .arg(&pkg_dir)
-        .arg("--out")
-        .arg(&out_dir)
-        .arg("--lib")
-        .arg(&lib_dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("gleam compile-package");
+    let out = output_bounded(
+        Command::new(gleam)
+            .args(["compile-package", "--target", "erlang", "--package"])
+            .arg(&pkg_dir)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--lib")
+            .arg(&lib_dir),
+        Duration::from_secs(60),
+    );
     assert!(
         out.status.success(),
         "gleam failed: {}",
@@ -137,12 +138,11 @@ fn eval_otp_oracle(code_paths: &[&Path], expr: &str) -> String {
     let full = format!(
         "Res = try {{ok, {expr}}} catch C:R -> {{exc, C, R}} end, io:format(\"~p\", [Res]), halt(0)."
     );
-    let out = cmd
-        .args(["-eval", &full])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("erl oracle");
+    let out = output_bounded(
+        cmd.args(["-eval", &full])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    );
     assert!(
         out.status.success(),
         "erl oracle failed on `{expr}`: {}",

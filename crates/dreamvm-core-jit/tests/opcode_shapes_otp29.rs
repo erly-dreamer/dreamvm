@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use dreamvm_test::toolchain::output_bounded;
 use erly_etf::Term;
 use erly_symbols::Atom;
 use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness, parse_term_notation};
@@ -87,12 +88,13 @@ fn otp() -> dreamvm_test::toolchain::OtpInstallation {
 /// Compile `source` (an `.erl` or `.S` file) into `out_dir` with the pinned `erlc`.
 fn erlc(source: &Path, out_dir: &Path) -> Vec<u8> {
     let otp = otp();
-    let output = Command::new(otp.executable("erlc").expect("erlc executable"))
-        .arg("-o")
-        .arg(out_dir)
-        .arg(source)
-        .output()
-        .expect("run pinned erlc");
+    let output = output_bounded(
+        Command::new(otp.executable("erlc").expect("erlc executable"))
+            .arg("-o")
+            .arg(out_dir)
+            .arg(source),
+        Duration::from_secs(20),
+    );
     assert!(
         output.status.success(),
         "erlc {} failed: {}{}",
@@ -134,7 +136,7 @@ fn otp_outcomes(module: &str, code_dir: &Path, cases: &[(String, String)]) -> Ve
     ]);
     cmd.arg(code_dir);
     cmd.args(["-eval", &eval]);
-    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(60));
+    let out = output_bounded(&mut cmd, Duration::from_secs(60));
     assert!(
         out.status.success(),
         "pinned OTP probe failed: stdout={} stderr={}",

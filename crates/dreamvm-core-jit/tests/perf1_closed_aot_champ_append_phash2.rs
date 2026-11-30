@@ -17,6 +17,7 @@ use std::ffi::CString;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -27,6 +28,7 @@ use dreamvm_core_jit::{
     JitModuleEntryFn, SharedJitEngine, StaticNativeArtifact, compile_closed_world_aot_modules,
 };
 use dreamvm_core_word::{AtomTable, FrozenAtomBase, RawWord, scan_beam_iff_atoms};
+use dreamvm_test::toolchain::output_bounded;
 
 fn retain_core_bifs() -> usize {
     dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
@@ -50,12 +52,12 @@ fn compile_erl_with_flags(dir: &Path, mod_name: &str, erl_src: &str, flags: &[&s
     for f in flags {
         cmd.arg(f);
     }
-    let status = cmd
-        .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc must execute");
+    let status = output_bounded(
+        cmd.args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc failed on {mod_name}.erl");
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
@@ -74,12 +76,11 @@ fn eval_otp_string(code_paths: &[&Path], expr: &str) -> String {
     let full_eval = format!(
         "Res = try {{ok, {expr}}} catch C:R -> {{exc, C, R}} end, io:format(\"~w\", [Res]), halt(0)."
     );
-    let out = cmd
-        .args(["-eval", &full_eval])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("OTP erl oracle must execute");
+    let out = output_bounded(
+        cmd.args(["-eval", &full_eval])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    );
     assert!(
         out.status.success(),
         "OTP oracle failed on `{expr}`: {}",
@@ -145,7 +146,7 @@ fn link_and_load_aot_artifacts(
     for p in &obj_paths {
         cc.arg(p);
     }
-    let out = cc.output().expect("host `cc` linker required on Unix");
+    let out = output_bounded(&mut cc, Duration::from_secs(30));
     assert!(
         out.status.success(),
         "linking closed-world AOT .o files failed:\n{}",

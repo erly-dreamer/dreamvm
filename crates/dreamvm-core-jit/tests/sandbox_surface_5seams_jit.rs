@@ -3,6 +3,7 @@
 
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -10,6 +11,7 @@ use dreamvm_core_exec::{AllowedModules, SandboxPolicy, SandboxSurface, SimCluste
 use dreamvm_core_jit::helpers::{RawOutcomePair, tagged_export_rx_for_pc};
 use dreamvm_core_jit::{JitEngine, SharedJitEngine, StaticNativeArtifact};
 use dreamvm_core_word::{ATOM_OK, AtomTable, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 
 static SERIAL_JIT_SANDBOX: Mutex<()> = Mutex::new(());
 
@@ -22,15 +24,17 @@ fn compile_erl_to_bytes(scratch_dir: &std::path::Path, mod_name: &str, src: &str
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args([
-            "-o",
-            scratch_dir.to_str().unwrap(),
-            erl_path.to_str().unwrap(),
-        ])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .status()
-        .expect("erlc must execute");
+    let status = output_bounded(
+        Command::new(erlc)
+            .args([
+                "-o",
+                scratch_dir.to_str().unwrap(),
+                erl_path.to_str().unwrap(),
+            ])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc failed on {mod_name}.erl");
     std::fs::read(scratch_dir.join(format!("{mod_name}.beam"))).unwrap()
 }

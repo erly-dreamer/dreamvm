@@ -14,6 +14,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use dreamvm_core_actor::ActorHot;
 use dreamvm_core_code::CodeServer;
@@ -25,6 +26,7 @@ use dreamvm_core_jit::{
     bind_static_aot_module,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 
 fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
@@ -35,12 +37,13 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc must execute");
+    let status = output_bounded(
+        Command::new(erlc)
+            .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc failed on {mod_name}.erl");
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
@@ -238,9 +241,8 @@ compute(X) -> X * 10 + 1.
 
 fn run_cargo_tree(features: &str) -> String {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let out = Command::new(env!("CARGO"))
-        .current_dir(manifest_dir)
-        .args([
+    let out = output_bounded(
+        Command::new(env!("CARGO")).current_dir(manifest_dir).args([
             "tree",
             "-p",
             "dreamvm-core-jit",
@@ -249,9 +251,9 @@ fn run_cargo_tree(features: &str) -> String {
             features,
             "-e",
             "normal",
-        ])
-        .output()
-        .expect("cargo tree must execute");
+        ]),
+        Duration::from_secs(60),
+    );
     assert!(
         out.status.success(),
         "`cargo tree --features {features}` failed:\n{}",

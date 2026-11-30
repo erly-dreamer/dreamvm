@@ -15,6 +15,7 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
@@ -24,6 +25,7 @@ use dreamvm_core_jit::{
     parse_jitdump_bytes,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -36,12 +38,13 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc must execute");
+    let status = output_bounded(
+        Command::new(erlc)
+            .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc failed on {mod_name}.erl");
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
@@ -60,12 +63,11 @@ fn eval_otp_oracle(code_paths: &[&Path], expr: &str) -> String {
     let full_eval = format!(
         "Res = try {{ok, {expr}}} catch C:R -> {{exc, C, R}} end, io:format(\"~p\", [Res]), halt(0)."
     );
-    let out = cmd
-        .args(["-eval", &full_eval])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("OTP erl oracle must execute");
+    let out = output_bounded(
+        cmd.args(["-eval", &full_eval])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    );
     assert!(
         out.status.success(),
         "OTP oracle failed on `{expr}`: {}",

@@ -5,12 +5,14 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_code::{CodeServer, JIT_STATE_READY, JIT_WARMUP_THRESHOLD};
 use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa};
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{AtomTable, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -23,11 +25,13 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .status()
-        .expect("erlc must execute");
+    let status = output_bounded(
+        Command::new(erlc)
+            .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc failed on {mod_name}.erl");
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
@@ -44,12 +48,11 @@ fn eval_otp29_oracle(code_paths: &[&Path], expr: &str) -> String {
         cmd.arg("-pa").arg(p.to_str().unwrap());
     }
     let full_eval = format!("io:format(\"~p\", [{expr}]), halt(0).");
-    let out = cmd
-        .args(["-eval", &full_eval])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("OTP 29 erl oracle must execute");
+    let out = output_bounded(
+        cmd.args(["-eval", &full_eval])
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(20),
+    );
     assert!(
         out.status.success(),
         "OTP 29 oracle failed on `{expr}`: {}",
