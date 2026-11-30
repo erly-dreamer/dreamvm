@@ -407,9 +407,10 @@ pub(super) fn extract_erlexec_frontend_flags(
             break;
         }
         if tokens[i] == "-env" {
-            let (Some(name), Some(value)) =
-                (erlexec_operand(&tokens, i + 1), erlexec_operand(&tokens, i + 2))
-            else {
+            let (Some(name), Some(value)) = (
+                erlexec_operand(&tokens, i + 1),
+                erlexec_operand(&tokens, i + 2),
+            ) else {
                 return Err(DaemonError::usage("-env requires NAME and VALUE"));
             };
             if name.is_empty() || name.contains('=') || name.contains('\0') {
@@ -723,9 +724,10 @@ pub(super) fn erlexec_man_environment(
     let mut i = 0;
     while i < man_index {
         if tokens[i] == "-env" {
-            let (Some(name), Some(value)) =
-                (erlexec_operand(tokens, i + 1), erlexec_operand(tokens, i + 2))
-            else {
+            let (Some(name), Some(value)) = (
+                erlexec_operand(tokens, i + 1),
+                erlexec_operand(tokens, i + 2),
+            ) else {
                 return Err(DaemonError::usage("-env requires NAME and VALUE"));
             };
             if name.is_empty() || name.contains('=') || name.contains('\0') {
