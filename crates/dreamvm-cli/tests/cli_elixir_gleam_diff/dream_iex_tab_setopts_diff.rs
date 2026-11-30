@@ -23,7 +23,7 @@
 //! 2. **`erlang:loaded/0` was unimplemented** (`nif_error(undefined)`). Once the
 //!    expand_fun reaches the group, `IEx.Autocomplete.match_modules/2` calls
 //!    `:erlang.loaded()` to enumerate modules; the missing BIF crashed the
-//!    expander. `erlang_loaded_lists_all_loaded_modules` pins its shape.
+//!    expander. `erlang_loaded_reports_shape_and_membership` pins its shape and membership.
 //!
 //! Both drivers are plain escripts (NO interactive PTY -- a missing timeout on a
 //! PTY repro is what wedged the prior lane), run on `dreamvm escript` and OTP's
@@ -92,7 +92,7 @@ fn assert_escript_matches(tag: &str, driver: &str, sanity_marker: &str) {
 
 /// The freeze root cause. A child process whose group leader is a custom
 /// io_server calls `io:setopts([{expand_fun, F}])`; the io_server must receive
-/// the `{setopts, [{expand_fun, _}]}` io_request (OTP forwards it to
+/// the `{setopts, [{expand_fun, F}]}` io_request (OTP forwards it to
 /// `group_leader()`). Pre-fix, DREAM swallowed it in per-process storage and the
 /// io_server saw nothing -- the exact reason the interactive group keeps the
 /// default `edlin_expand` expander and deadlocks `shell:get_state()` on TAB.
@@ -114,8 +114,19 @@ main(_) ->
     Ret = receive {setopts_ret, R0} -> R0 after 5000 -> timeout end,
     Srv ! {report, Self},
     Captured = receive {captured, C} -> C after 5000 -> timeout end,
+    case {Ret, Captured} of
+        {timeout, _} -> io:format("TIMEOUT setopts_ret~n"), halt(1);
+        {_, timeout} -> io:format("TIMEOUT captured~n"), halt(1);
+        _ -> ok
+    end,
+    %% The server must receive the very callback the child installed: a
+    %% function of arity 2 that answers like `F` does.
     SawExpandFun = lists:any(
-        fun({setopts, Opts}) -> proplists:is_defined(expand_fun, Opts);
+        fun({setopts, Opts}) ->
+                case proplists:get_value(expand_fun, Opts) of
+                    G when is_function(G, 2) -> G("x", []) =:= {no, [], []};
+                    _ -> false
+                end;
            (_) -> false
         end, Captured),
     io:format("setopts_ret=~p~n", [Ret]),
@@ -143,7 +154,7 @@ io_server(Acc) ->
 /// table) and ordinary stdlib modules. Pre-fix it raised
 /// `nif_error(undefined)`, crashing the iex expander after the setopts fix.
 #[test]
-fn erlang_loaded_lists_all_loaded_modules() {
+fn erlang_loaded_reports_shape_and_membership() {
     let driver = r#"#!/usr/bin/env escript
 %%! -escript
 main(_) ->
@@ -155,6 +166,16 @@ main(_) ->
     io:format("has_lists=~p~n", [lists:member(lists, L)]),
     io:format("has_init=~p~n", [lists:member(init, L)]),
     io:format("no_dups=~p~n", [length(L) =:= length(lists:usort(L))]),
+    %% Loading a module that was absent adds exactly that module.
+    Probe = loaded_probe_module,
+    io:format("probe_before=~p~n", [lists:member(Probe, L)]),
+    {ok, Probe, Bin} = compile:forms(
+        [{attribute, 1, module, Probe}, {attribute, 1, export, []}, {eof, 2}],
+        [binary]),
+    {module, Probe} = code:load_binary(Probe, "loaded_probe_module.beam", Bin),
+    After = erlang:loaded(),
+    io:format("probe_after=~p~n", [lists:member(Probe, After)]),
+    io:format("added=~p~n", [lists:sort(After -- L)]),
     io:format("DONEMARK~n"),
     halt(0).
 "#;
