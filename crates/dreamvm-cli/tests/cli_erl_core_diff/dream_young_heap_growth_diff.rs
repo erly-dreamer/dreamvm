@@ -7,6 +7,8 @@ use crate::support;
 
 use support::{otp_root, result_lines, run_dream_escript, run_otp_escript};
 
+/// `gcs` and `switches` are VM-wide statistics deltas around the loop; `heap`
+/// is the largest heap size sampled every 50 iterations, not an exact peak.
 const DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main([]) ->

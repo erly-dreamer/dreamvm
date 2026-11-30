@@ -300,13 +300,21 @@ fn extract_rows(out: &str) -> Vec<String> {
 }
 
 fn run(cmd: &mut Command, who: &str) -> Vec<String> {
-    let out = cmd.output().unwrap_or_else(|e| panic!("spawn {who}: {e}"));
-    let combined = format!(
-        "{}{}",
+    let out = support::output_bounded(cmd, std::time::Duration::from_secs(120));
+    let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out.stderr),
     );
-    extract_rows(&combined)
+    assert!(
+        out.status.success(),
+        "{who} failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    // Select rows from each stream on its own so a record cut off at the end
+    // of stdout never fuses with the start of stderr.
+    let mut rows = extract_rows(&stdout);
+    rows.extend(extract_rows(&stderr));
+    rows
 }
 
 /// Check for a specific row in the output.

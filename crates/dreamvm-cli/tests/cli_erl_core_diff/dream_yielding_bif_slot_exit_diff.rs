@@ -16,7 +16,7 @@ const ITERATIONS: i64 = 1000;
 const SLOT_EXIT_NOISE: i64 = 5;
 const SLOT_BUDGET: i64 = 4000;
 const RETRY_EXITS: i64 = ITERATIONS / 8;
-const LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(75);
+const LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 /// The loops the corpus declares; each engine must report exactly these.
 const LOOP_NAMES: [&str; 4] = ["compare_ge", "compare_lt", "from_list_3", "next_3"];
 

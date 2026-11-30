@@ -5,11 +5,13 @@
 //!
 //! DREAM runs OTP's own `logger.beam` / `error_logger.beam` /
 //! `logger_formatter.beam` / `sasl` bytecode and installs itself only as an
-//! *additive* handler (`dream_ring_buffer`, the option-(a) refactor -- see
-//! `dreamvm_host_runtime::logging`). So the formatting, filtering, level comparison and
-//! report shaping are byte-faithful *by construction*: they ARE the OTP modules
-//! executing on DREAM. This battery is the standing differential proof of that,
-//! run once per probe through one escript on each VM:
+//! *additive* handler (`dream_ring_buffer`, registered by
+//! `dreamvm_host_runtime::logging`). The formatting, filtering, level
+//! comparison and report shaping are therefore OTP's own modules executing on
+//! DREAM. Sharing those modules does not by itself prove the output, which
+//! still depends on DREAM's process, I/O and timer primitives: this battery
+//! diffs the keyed rows of one escript run on each VM and pins selected rows
+//! to their exact OTP strings. Probes run once each:
 //!
 //! 1. `logger:compare_levels/2` over the eight levels (+ the `badarg` clause).
 //! 2. `logger_formatter:format/2` template output -- the default `time level
@@ -359,7 +361,7 @@ fn collapse_escript_modules(out: &str) -> String {
         // walk back to the token start (alnum / underscore run before MARK)
         let start = rest[..idx]
             .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map(|p| p + 1)
+            .map(|p| p + rest[p..].chars().next().map_or(1, char::len_utf8))
             .unwrap_or(0);
         // walk forward past the trailing digits/underscores of the suffix
         let tail = &rest[idx + MARK.len()..];
@@ -417,13 +419,19 @@ const RENDERED_LINES: &[&str] = &[
 ];
 
 fn run(cmd: &mut Command, who: &str) -> String {
-    let out = cmd.output().unwrap_or_else(|e| panic!("spawn {who}: {e}"));
-    let combined = format!(
-        "{}{}",
+    let out = support::output_bounded(cmd, std::time::Duration::from_secs(120));
+    let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out.stderr),
     );
-    normalise(&combined)
+    assert!(
+        out.status.success(),
+        "{who} failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    // Normalise each stream alone and keep a line break between them so a
+    // record cut off at the end of stdout never fuses with stderr.
+    format!("{}\n{}", normalise(&stdout), normalise(&stderr))
 }
 
 #[test]
@@ -531,7 +539,7 @@ fn dream_logger_surface_matches_otp() {
 
 /// The `(key, expected-OTP-value)` baselines for the edges probe. Each row is
 /// deterministic across runs and host TZ, so it is pinned to its exact OTP
-/// 29.0.5 string -- this both proves DREAM matches OTP *and* guards against a
+/// 29.1.2 string -- this both proves DREAM matches OTP *and* guards against a
 /// broken reference passing a vacuous `dream == otp`.
 const EDGE_BASELINES: &[(&str, &str)] = &[
     // truncation
@@ -638,5 +646,13 @@ fn dream_logger_formatter_edges_match_otp() {
     assert!(
         dream.lines().any(|l| l == MD_LINE),
         "DREAM metadata-precedence merge diverges (expected `{MD_LINE}`):\n--- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
+    );
+}
+
+#[test]
+fn module_scrubber_handles_non_ascii_text_before_the_token() {
+    assert_eq!(
+        collapse_escript_modules("\u{2192}foo_escript__escript__12 x"),
+        "\u{2192}MOD x"
     );
 }
