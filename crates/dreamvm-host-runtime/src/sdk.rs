@@ -3021,6 +3021,8 @@ struct TypedGenServerHome<S: TypedGenServer> {
     parent: Option<RawWord>,
     /// Suspended by `sys:suspend/1`: only `sys` requests are handled.
     suspended: bool,
+    /// What [`TypedGenServer::trap_exit`] answered once at start.
+    trap_exit: bool,
     /// Messages that arrived while suspended, in arrival order.
     deferred: VecDeque<DetachedTerm>,
     /// The callback continuation waiting on a same-pid import.
@@ -3616,7 +3618,8 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         }
         // gen_server stops on its parent's `EXIT` once it traps exits
         // (`decode_msg/6` in gen_server.erl), suspended or not.
-        let parent_exit = S::trap_exit()
+        let parent_exit = self
+            .trap_exit
             .then_some(self.parent)
             .flatten()
             .filter(|&parent| parent != self_pid)
@@ -3987,7 +3990,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 
 impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     fn trap_exit(&self) -> bool {
-        S::trap_exit()
+        self.trap_exit
     }
 
     fn set_sensitive_hint(&mut self, sensitive: bool) {
@@ -4560,6 +4563,7 @@ where
             timeout_after: None,
             parent,
             suspended: false,
+            trap_exit: S::trap_exit(),
             deferred: VecDeque::new(),
             sent: crate::raw_gen_server::TurnSends::default(),
             sensitive_hint: false,

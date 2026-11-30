@@ -1,5 +1,6 @@
 //! Typed services stop with full OTP reason terms, observed from stock OTP calls.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
@@ -319,9 +320,38 @@ fn a_parent_shutdown_runs_terminate_only_when_the_service_traps_exits_like_otp()
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
-/// How often the serialized service's `trap_exit` hook was consulted.
-static SERIALIZED_TRAP_EXIT_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+/// How often each suspended-parent probe's `trap_exit` hook was consulted.
+static TYPED_TRAP_EXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static SERIALIZED_TRAP_EXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+static RAW_TRAP_EXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Traps exits on the first call only, so a start that consults the hook
+/// again sees a different answer.
+fn traps_on_first_call(calls: &AtomicUsize) -> bool {
+    calls.fetch_add(1, Ordering::SeqCst) == 0
+}
+
+/// [`ParentLinked`] with a first-call-only `trap_exit` hook, on the
+/// synchronous typed home.
+struct TypedParentLinked {
+    observer: Pid,
+}
+
+impl TypedGenServer for TypedParentLinked {
+    type Calls = NoMessage;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn trap_exit() -> bool {
+        traps_on_first_call(&TYPED_TRAP_EXIT_CALLS)
+    }
+
+    fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
+        dreamvm_host_runtime::internal_seams::node_core(context.node())
+            .send(self.observer, &atom("terminated"))
+            .expect("observer is alive");
+    }
+}
 
 /// [`ParentLinked`] with an asynchronous call handler, so it runs on the
 /// serialized service loop.
@@ -334,10 +364,8 @@ impl TypedGenServer for SerializedParentLinked {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    /// Traps exits on the first call only, so a start that consults the hook
-    /// again sees a different answer.
     fn trap_exit() -> bool {
-        SERIALIZED_TRAP_EXIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+        traps_on_first_call(&SERIALIZED_TRAP_EXIT_CALLS)
     }
 
     fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
@@ -395,7 +423,7 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawParentLinked {
     }
 
     fn trap_exit() -> bool {
-        true
+        traps_on_first_call(&RAW_TRAP_EXIT_CALLS)
     }
 
     fn terminate(
@@ -417,7 +445,13 @@ inventory::submit! {
         name: "suspended_parent_exit_typed",
         prepare: |arguments, atoms, resources, nodes, local_node, creation| {
             prepare_registered_service(
-                arguments, atoms, resources, nodes, local_node, creation, parent_linked::<true>,
+                arguments, atoms, resources, nodes, local_node, creation,
+                |observer: &Pid| {
+                    let observer = observer.clone();
+                    ServiceSpec::typed(move || TypedParentLinked {
+                        observer: observer.clone(),
+                    })
+                },
             )
         },
     }
@@ -491,11 +525,17 @@ fn a_suspended_service_still_terminates_on_its_parent_exit_like_otp() {
             "{service}"
         );
     }
-    assert_eq!(
-        SERIALIZED_TRAP_EXIT_CALLS.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "a start reads the trap_exit hook once"
-    );
+    for (home, calls) in [
+        ("typed", &TYPED_TRAP_EXIT_CALLS),
+        ("serialized", &SERIALIZED_TRAP_EXIT_CALLS),
+        ("raw", &RAW_TRAP_EXIT_CALLS),
+    ] {
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a {home} start reads the trap_exit hook once"
+        );
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

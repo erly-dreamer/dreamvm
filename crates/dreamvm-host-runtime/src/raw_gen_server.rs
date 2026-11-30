@@ -971,6 +971,8 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     timeout_ms: Option<u64>,
     suspended: bool,
     deferred: VecDeque<DetachedTerm>,
+    /// What [`GenServer::trap_exit`] answered once at start.
+    trap_exit: bool,
     /// Replies this step sent, which the scheduler delivers as this process's sends.
     sent: TurnSends,
     _marker: PhantomData<G>,
@@ -1008,6 +1010,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             timeout_ms: None,
             suspended: false,
             deferred: VecDeque::new(),
+            trap_exit: G::trap_exit(),
             sent: TurnSends::default(),
             _marker: PhantomData,
         };
@@ -1438,7 +1441,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                     return Some(Message::Cast(cast.clone()));
                 }
                 [EtfTerm::Atom(tag), EtfTerm::Pid(from), reason]
-                    if G::trap_exit() && tag.as_str() == "EXIT" =>
+                    if self.trap_exit && tag.as_str() == "EXIT" =>
                 {
                     return Some(Message::Exit {
                         from: from.clone(),
@@ -1603,7 +1606,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
     }
 
     fn trap_exit(&self) -> bool {
-        G::trap_exit()
+        self.trap_exit
     }
 }
 
