@@ -2632,11 +2632,6 @@ pub struct ColdSuspendedState {
     /// `monitor/3`'s `{tag, Tag}` per local monitor reference: the term that
     /// replaces `'DOWN'` in its down message. OTP keeps it on the monitor's origin.
     pub monitor_tags: Vec<(u64, DetachedTerm), OriginAlloc<Processes>>,
-    /// The slots OTP's linear-hash process dictionary would use after the same
-    /// calls (`usedSlots`, erl_process_dict.c; `0` while it has no table). The
-    /// rest of its geometry follows from it, and with the keys it fixes the heap
-    /// words each dictionary operation allocates.
-    pub pdict_used_slots: u32,
     pub max_heap: kernel::MaxHeapSize,
     /// `process_flag(message_queue_data, off_heap)`.
     pub off_heap_message_queue: bool,
@@ -2783,7 +2778,6 @@ impl ColdSuspendedState {
                 active_aliases: Vec::new_in(OriginAlloc::new()),
                 monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
                 monitor_tags: Vec::new_in(OriginAlloc::new()),
-                pdict_used_slots: 0,
                 max_heap: kernel::MaxHeapSize::DEFAULT,
                 off_heap_message_queue: false,
                 min_heap_size: 233,
@@ -2887,7 +2881,6 @@ impl ColdSuspendedState {
                 active_aliases: clone_proc_vec(&self.active_aliases),
                 monitor_reply_demonitor: clone_proc_vec(&self.monitor_reply_demonitor),
                 monitor_tags: clone_proc_vec(&self.monitor_tags),
-                pdict_used_slots: self.pdict_used_slots,
                 max_heap: self.max_heap,
                 off_heap_message_queue: self.off_heap_message_queue,
                 min_heap_size: self.min_heap_size,
