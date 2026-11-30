@@ -1095,10 +1095,18 @@ impl Drop for RunningJob {
 /// Only a VM that schedules in real time registers the waker a parked caller
 /// needs. Without one the job runs inline: in a bare native-function
 /// environment, and in a VM that steps a deterministic simulation (a seeded
-/// cluster, as `dreamvm test --sim` runs, or a single-scheduler stepped VM),
-/// whose schedule a job finishing on wall-clock time would make
+/// cluster, as `dreamvm test --sim` runs, or a VM whose clock is not yet real
+/// time), whose schedule a job finishing on wall-clock time would make
 /// nondeterministic. A full worker queue raises `system_limit`, and a
 /// panicking job raises `error:rust_panic` in the caller.
+///
+/// Starting a job changes state before the trap to the park, so the native
+/// function that calls this must be marked
+/// [`dreamvm_core_bif::CoreBifParksCaller`] to keep it out of the JIT's
+/// fast probe, which may discard a trap and run the function again. Whatever
+/// `job` owns is dropped without `finish` when the caller exits first or the
+/// pool refuses the job, so a job that holds shared state releases it in its
+/// own `Drop`.
 #[doc(hidden)]
 pub fn run_dirty_job<'ctx, 'call, 'vm, T: Send + 'static>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,

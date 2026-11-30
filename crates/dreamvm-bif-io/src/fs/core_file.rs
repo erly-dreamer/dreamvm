@@ -6124,7 +6124,7 @@ mod tests {
 
         // Use up every descriptor below a lowered limit.
         let limit = getrlimit(Resource::Nofile);
-        let mut lowered = limit.clone();
+        let mut lowered = limit;
         lowered.current = Some(256);
         setrlimit(Resource::Nofile, lowered).unwrap();
         let mut spare = Vec::new();

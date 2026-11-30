@@ -75,11 +75,11 @@ fn charlist_term(path: &str) -> String {
     format!("[{}]", chars.join(","))
 }
 
-#[test]
-fn a_waiting_file_read_under_dreamvm_run_leaves_the_scheduler_to_other_processes() {
-    let Some(otp) = support::canonical_otp() else {
-        return;
-    };
+/// Runs the probe under `dreamvm run`, with `DREAMVM_SCHEDULERS` set to
+/// `schedulers` when given, and answers the longest gap another process saw
+/// while the read waited.
+fn probe_gap(schedulers: Option<&str>) -> Option<u64> {
+    let otp = support::canonical_otp()?;
     let dir = tempfile::tempdir().expect("temp dir");
     support::erlc(
         &otp.executable("erlc").expect("erlc"),
@@ -95,31 +95,53 @@ fn a_waiting_file_read_under_dreamvm_run_leaves_the_scheduler_to_other_processes
     .expect("mkfifo");
     let writer = delayed_writer(fifo.clone(), Duration::from_secs(20));
 
-    let out = output_bounded(
-        Command::new(support::dream_bin())
-            .current_dir(dir.path())
-            .args(["run", "--pa"])
-            .arg(dir.path())
-            .arg("slow_read_probe:main/1")
-            .arg(charlist_term(fifo.to_str().expect("UTF-8 path")))
-            .env("RUST_LOG", "off"),
-        Duration::from_secs(60),
-    );
+    let mut command = Command::new(support::dream_bin());
+    command
+        .current_dir(dir.path())
+        .args(["run", "--pa"])
+        .arg(dir.path())
+        .arg("slow_read_probe:main/1")
+        .arg(charlist_term(fifo.to_str().expect("UTF-8 path")))
+        .env("RUST_LOG", "off");
+    if let Some(schedulers) = schedulers {
+        command.env("DREAMVM_SCHEDULERS", schedulers);
+    }
+    let out = output_bounded(&mut command, Duration::from_secs(60));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         writer.join().expect("writer thread"),
         "the probe never opened the FIFO: {stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let line = stdout.trim();
-    let gap: u64 = line
+    let gap = stdout
+        .trim()
         .strip_prefix("{<<\"hello\">>,")
         .and_then(|rest| rest.strip_suffix('}'))
         .and_then(|gap| gap.parse().ok())
         .unwrap_or_else(|| panic!("unexpected probe result: {stdout}"));
+    Some(gap)
+}
+
+#[test]
+fn a_waiting_file_read_under_dreamvm_run_leaves_the_scheduler_to_other_processes() {
+    let Some(gap) = probe_gap(None) else {
+        return;
+    };
     // Inline, the read holds the reader's scheduler for the whole delay.
     assert!(
         gap < 500,
         "a process waited {gap} ms while a file read waited under `dreamvm run`"
+    );
+}
+
+#[test]
+fn a_waiting_file_read_on_one_scheduler_leaves_it_to_other_processes() {
+    let Some(gap) = probe_gap(Some("1")) else {
+        return;
+    };
+    assert!(
+        gap < 500,
+        "a process waited {gap} ms while a file read waited under `dreamvm run` \
+         with one scheduler"
     );
 }

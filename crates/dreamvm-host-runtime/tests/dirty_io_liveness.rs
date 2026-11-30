@@ -226,6 +226,7 @@ fn delayed_writer(path: PathBuf, delay: Duration) -> std::thread::JoinHandle<boo
 /// After `delay`, opens the FIFO for writing once a reader has it open,
 /// which lets every waiting reader's open return, and closes it. Answers
 /// whether it opened.
+#[cfg(feature = "net")]
 fn late_writer(path: PathBuf, delay: Duration) -> std::thread::JoinHandle<bool> {
     std::thread::spawn(move || {
         std::thread::sleep(delay);
