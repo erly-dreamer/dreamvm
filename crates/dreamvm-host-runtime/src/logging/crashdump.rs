@@ -7,7 +7,6 @@
 //! from live snapshots owned by the scheduler, process table, code server,
 //! ETS, ports, distribution, memory counters, and logging backend.
 
-use std::io::Write;
 use std::str::FromStr;
 
 pub use erly_crashdump::cbor::{
@@ -72,40 +71,6 @@ impl From<LogEvent> for LogEntry {
     }
 }
 
-/// Emit a [`CrashDump`] in the OTP text format understood by
-/// `crashdump_viewer:start/1` and `:recon` dump tools.
-///
-/// [`erly_crashdump::encode::encode`] is the OTP `erl_crash.dump` text-format
-/// encoder. This function maps DREAM's owned [`CrashDump`] model into the
-/// encoder's input via the producer builder
-/// ([`erly_crashdump::CrashDump::builder`]) and hands it to `encode`, so the
-/// format lives in exactly one place. The encoder owns section ordering, the
-/// mandatory `=memory` / `=loaded_modules` / `=atoms` frames, and the `=end`
-/// terminator.
-///
-/// Values the model does not know are omitted rather than written as zero.
-/// A process's `Spawned as:` or `Current call:` line is also omitted when its
-/// module or function name contains `:`, because the captured
-/// `module:function/arity` text cannot then be split reliably.
-///
-/// # Errors
-///
-/// Any I/O failure is returned as a `String`, keeping the fatal-fault path
-/// allocation-light and panic-free.
-pub fn emit_text<W: Write>(dump: &CrashDump, w: &mut W) -> Result<(), String> {
-    let text = render_otp_text(dump);
-    w.write_all(text.as_bytes())
-        .map_err(|e| format!("crashdump text write failed: {e}"))
-}
-
-/// Convenience: render the OTP text crashdump to an owned `String`.
-///
-/// Useful for tests and for callers that need the text in memory before
-/// writing to disk (e.g. to check the budget before flushing).
-pub fn crashdump_to_text(dump: &CrashDump) -> String {
-    render_otp_text(dump)
-}
-
 /// Render the memory and allocator portion of a runtime diagnostic.
 ///
 /// Unknown memory values are omitted, as in the crashdump schema. DREAM uses
@@ -141,12 +106,27 @@ pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u6
     output
 }
 
-/// Map DREAM's owned [`CrashDump`] into the erly producer builder and encode
-/// it to the OTP text format.
+/// Render a [`CrashDump`] in the OTP `erl_crash.dump` text format that
+/// `crashdump_viewer` reads.
 ///
-/// Table types and port driver names borrow the input dump through the
-/// synchronous encode call.
-fn render_otp_text(dump: &CrashDump) -> String {
+/// [`erly_crashdump::encode::encode`] is the OTP text-format encoder. This
+/// function maps DREAM's owned [`CrashDump`] model into the encoder's input
+/// via the producer builder ([`erly_crashdump::CrashDump::builder`]) and
+/// hands it to `encode`, so the format lives in exactly one place. The
+/// encoder owns section ordering, the mandatory `=memory` /
+/// `=loaded_modules` / `=atoms` frames, and the `=end` terminator. Writers
+/// that cap the file size, as `ERL_CRASH_DUMP_BYTES` does, cut this text.
+///
+/// Values the model does not know are omitted rather than written as zero.
+/// A process's `Spawned as:` or `Current call:` line is also omitted when its
+/// module or function name contains `:`, because the captured
+/// `module:function/arity` text cannot then be split reliably.
+///
+/// # Panics
+///
+/// Only if the constant `nonode@nohost` atom fails to build, which a valid
+/// atom literal cannot.
+pub fn crashdump_to_text(dump: &CrashDump) -> String {
     let header = CrashDumpHeader {
         // OTP's current crash-dump format version; `crashdump_viewer`
         // accepts up to 0.5 (erl_crash_dump.c:566).
@@ -1250,10 +1230,10 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // erly-crashdump round-trip: emit_text output must parse without error
+    // erly-crashdump round-trip: crashdump_to_text output must parse without error
     // -------------------------------------------------------------------------
 
-    /// `emit_text` produces OTP text format that `erly_crashdump::from_bytes`
+    /// `crashdump_to_text` produces OTP text format that `erly_crashdump::from_bytes`
     /// accepts without errors.
     ///
     /// This is the end-to-end round-trip: DREAM emits a text crash dump in the
@@ -1272,7 +1252,7 @@ mod tests {
     /// - `Atoms: N` -- atom table size; must be a valid u32.
     /// - `Calling Thread:` -- the scheduler/thread that triggered the dump.
     ///
-    /// `emit_text` always supplies both fields, including an `Atoms: 0`
+    /// `crashdump_to_text` always supplies both fields, including an `Atoms: 0`
     /// fallback when the live atom count is unavailable.
     #[cfg(test)]
     mod erly_roundtrip {
@@ -1311,7 +1291,7 @@ mod tests {
         /// from `Atoms:` down to 1, so the last-admitted atom is the first
         /// line. An empty body left the viewer's atom page blank.
         #[test]
-        fn emit_text_writes_the_atom_table_in_otp_order() {
+        fn crashdump_to_text_writes_the_atom_table_in_otp_order() {
             let mut dump = dump_with_atom_count();
             dump.atom_count = Some(3);
             dump.atoms = vec!["first".into(), "second".into(), "third".into()];
@@ -1333,19 +1313,19 @@ mod tests {
             assert_eq!(parsed, vec!["third", "second", "first"]);
         }
 
-        /// The full round-trip: `emit_text` -> `erly_crashdump::from_bytes`.
+        /// The full round-trip: `crashdump_to_text` -> `erly_crashdump::from_bytes`.
         ///
         /// Verifies that erly-crashdump accepts DREAM's output without
         /// returning a hard error (`MissingHeaderField`, `SectionShape`,
         /// etc.), and that the fields that DREAM emits round-trip correctly.
         #[test]
-        fn emit_text_round_trips_through_erly_crashdump() {
+        fn crashdump_to_text_round_trips_through_erly_crashdump() {
             let dump = dump_with_atom_count();
             let text = crashdump_to_text(&dump);
 
             let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
                 panic!(
-                    "erly-crashdump rejected DREAM emit_text output: {e}\n\
+                    "erly-crashdump rejected DREAM crashdump_to_text output: {e}\n\
                      ---\n{text}\n---"
                 )
             });
@@ -1370,7 +1350,7 @@ mod tests {
             // The dump must parse as complete (=end marker is present).
             assert!(
                 !cd.is_truncated(),
-                "DREAM emit_text must produce a complete (non-truncated) dump"
+                "DREAM crashdump_to_text must produce a complete (non-truncated) dump"
             );
         }
 
@@ -1380,7 +1360,7 @@ mod tests {
         /// When `atom_count` is `None` and no atoms were captured, the
         /// `Atoms:` line is omitted, which readers treat as an unknown count.
         #[test]
-        fn emit_text_minimal_round_trips_through_erly_crashdump() {
+        fn crashdump_to_text_minimal_round_trips_through_erly_crashdump() {
             // Minimal: no atom_count set -> no Atoms: line.
             let dump = CrashDump::new(
                 "minimal crash",
@@ -1391,7 +1371,7 @@ mod tests {
 
             let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
                 panic!(
-                    "erly-crashdump rejected minimal DREAM emit_text output: {e}\n\
+                    "erly-crashdump rejected minimal DREAM crashdump_to_text output: {e}\n\
                      ---\n{text}\n---"
                 )
             });
@@ -1420,12 +1400,12 @@ mod tests {
         /// process and recovers the fields DREAM emits (state, registered name,
         /// reductions, heap size, message-queue length).
         #[test]
-        fn emit_text_proc_section_round_trips() {
+        fn crashdump_to_text_proc_section_round_trips() {
             let dump = dump_with_atom_count();
             let text = crashdump_to_text(&dump);
 
             let cd = erly_crashdump::from_bytes(text.as_bytes())
-                .expect("emit_text must produce erly-parseable output");
+                .expect("crashdump_to_text must produce erly-parseable output");
 
             assert_eq!(
                 cd.processes.processes.len(),
@@ -1455,12 +1435,12 @@ mod tests {
 
         /// The `=mod:<name>` section round-trips through erly-crashdump.
         #[test]
-        fn emit_text_mod_section_round_trips() {
+        fn crashdump_to_text_mod_section_round_trips() {
             let dump = dump_with_atom_count();
             let text = crashdump_to_text(&dump);
 
             let cd = erly_crashdump::from_bytes(text.as_bytes())
-                .expect("emit_text must produce erly-parseable output");
+                .expect("crashdump_to_text must produce erly-parseable output");
 
             assert_eq!(
                 cd.loaded_modules.modules.len(),
@@ -1491,7 +1471,7 @@ mod tests {
     /// the reader recovers carries the value DREAM put into the model.
     ///
     /// This is the regression fence that replaces the old emitter-vs-encoder
-    /// comparison. `emit_text` *is* the encoder now (it builds an
+    /// comparison. `crashdump_to_text` *is* the encoder now (it builds an
     /// `erly_crashdump::CrashDump` via the producer builder and hands it to
     /// `encode`), so the meaningful proof is no longer "two emitters agree" but
     /// "the encoded text the producer emits parses back to the producer's own
@@ -1500,15 +1480,16 @@ mod tests {
     mod fence {
         use super::*;
 
-        /// `emit_text` output parses cleanly and recovers DREAM's source field
+        /// `crashdump_to_text` output parses cleanly and recovers DREAM's source field
         /// values across the header, processes, modules, ETS, and distribution
         /// sections the producer mapped.
         #[test]
         fn producer_round_trips_through_reader() {
             let dump = representative_dump();
             let text = crashdump_to_text(&dump);
-            let cd = erly_crashdump::from_bytes(text.as_bytes())
-                .unwrap_or_else(|e| panic!("emit_text output must parse: {e}\n---\n{text}\n---"));
+            let cd = erly_crashdump::from_bytes(text.as_bytes()).unwrap_or_else(|e| {
+                panic!("crashdump_to_text output must parse: {e}\n---\n{text}\n---")
+            });
 
             // Header: the values DREAM supplied survive the round-trip.
             assert_eq!(cd.header.dump_version, "0.5");
@@ -1720,8 +1701,8 @@ mod tests {
                 },
             ];
             let text = crashdump_to_text(&dump);
-            let cd =
-                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("crashdump_to_text output must parse");
             assert_eq!(
                 cd.ports.ports.len(),
                 1,
@@ -1740,8 +1721,8 @@ mod tests {
             let dump = CrashDump::new("boot crash", "now", "DREAM test");
             assert!(dump.node.is_none());
             let text = crashdump_to_text(&dump);
-            let cd =
-                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("crashdump_to_text output must parse");
             assert!(cd.distribution.no_distribution);
         }
 
@@ -1771,8 +1752,8 @@ mod tests {
                 message_queue_len: None,
             }];
             let text = crashdump_to_text(&dump);
-            let cd =
-                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            let cd = erly_crashdump::from_bytes(text.as_bytes())
+                .expect("crashdump_to_text output must parse");
             assert!(
                 cd.processes.processes.is_empty(),
                 "a process with an unparseable pid must not be emitted"

@@ -563,7 +563,7 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
     assert_eq!(ok_atom, atom("ok"));
     let decoded = read_crashdump(cbor_bytes.as_slice()).expect("valid DREAM CBOR snapshot");
     let preface = decoded.preface.as_ref().expect("epistemic preface present");
-    assert_eq!(preface.collection_mode, "live_two_pass");
+    assert_eq!(preface.collection_mode, "live");
     assert_eq!(preface.tier, "full");
     assert!(!decoded.processes.is_empty());
     assert!(!decoded.wait_profiles.is_empty());

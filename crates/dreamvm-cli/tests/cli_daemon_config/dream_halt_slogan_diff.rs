@@ -6,7 +6,9 @@
 //! followed by `Crash dump is being written to: <ERL_CRASH_DUMP>...done`
 //! (`erl_crash_dump.c`, lines ending CR LF), and the runtime exits with status 1.
 //! A flush given `{flush_timeout, 0}` exits 255.
-//! `ERL_CRASH_DUMP_SECONDS=0` suppresses the dump but not the slogan.
+//! `ERL_CRASH_DUMP_SECONDS=0` suppresses the dump but not the slogan, and
+//! `ERL_CRASH_DUMP_BYTES` cuts it at a size limit. Pinned OTP's
+//! `crashdump_viewer` reads each runtime's dump.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -35,7 +37,10 @@ fn run(dream: bool, otp: &Path, cwd: &Path, expr: &str, envs: &[(&str, &str)]) -
     for (k, v) in envs {
         command.env(k, v);
     }
-    command.output().expect("run halt probe")
+    support::output_bounded(
+        command.stdin(std::process::Stdio::null()),
+        support::scaled(std::time::Duration::from_secs(5)),
+    )
 }
 
 /// Both runtimes, each in a fresh directory so a dump written by one cannot be
@@ -69,9 +74,71 @@ fn halt_slogan_prints_writes_crash_dump_and_exits_1_like_otp() {
             dump.lines().any(|l| l == "Slogan: dream halt slogan"),
             "{label}: {dump}"
         );
+        assert_eq!(
+            crashdump_viewer_report(&otp, &dir.join("halt.dump")),
+            "\"dream halt slogan\"\n[]\n",
+            "{label}: crashdump_viewer reads the whole dump without warnings"
+        );
         assert!(!dir.join("erl_crash.dump").exists(), "{label} default dump");
     }
     assert_eq!(dream.stdout, stock.stdout);
+}
+
+/// What pinned OTP's `crashdump_viewer` reports for `dump`: its slogan and the
+/// warnings it raised while reading.
+fn crashdump_viewer_report(otp: &Path, dump: &Path) -> String {
+    let script = format!(
+        "{{ok, _}} = crashdump_viewer:start_link(), \
+         ok = crashdump_viewer:read_file(\"{}\"), \
+         {{ok, Info, Warnings}} = crashdump_viewer:general_info(), \
+         io:format(\"~0p~n~0p~n\", [element(3, Info), Warnings]), halt().",
+        dump.display()
+    );
+    let out = support::output_bounded(
+        Command::new(otp.join("bin/erl"))
+            .args(["-noshell", "-eval", &script])
+            .env("ERL_CRASH_DUMP_SECONDS", "0")
+            .stdin(std::process::Stdio::null()),
+        std::time::Duration::from_secs(10),
+    );
+    assert!(out.status.success(), "crashdump_viewer: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `ERL_CRASH_DUMP_BYTES` cuts the dump at that many bytes and ends it with
+/// OTP's size-limit `=abort:` line, and the progress line then has no `done`.
+/// `crashdump_viewer` reads both dumps and reports the size-limit truncation.
+#[test]
+fn halt_dump_is_cut_at_the_byte_limit_like_otp() {
+    const ABORT: &[u8] = b"\n=abort:CRASH DUMP SIZE LIMIT REACHED\n";
+    let Some(otp) = otp_root() else { return };
+    let [(stock, stock_dir), (dream, dream_dir)] = both(
+        &otp,
+        "halt(\"cut short\").",
+        &[
+            ("ERL_CRASH_DUMP", "cut.dump"),
+            ("ERL_CRASH_DUMP_BYTES", "100"),
+        ],
+    );
+    for (label, out, dir) in [("OTP", &stock, &stock_dir), ("DREAM", &dream, &dream_dir)] {
+        assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "cut short\r\n\r\nCrash dump is being written to: cut.dump...",
+            "{label} stderr"
+        );
+        let path = dir.join("cut.dump");
+        let dump = std::fs::read(&path).unwrap_or_else(|e| panic!("{label} crash dump: {e}"));
+        assert_eq!(dump.len(), 100 + ABORT.len(), "{label}");
+        assert!(dump.starts_with(b"=erl_crash_dump:0.5\n"), "{label}");
+        assert!(dump.ends_with(ABORT), "{label}");
+        let report = crashdump_viewer_report(&otp, &path);
+        assert!(report.starts_with("\"cut short\"\n"), "{label}: {report}");
+        assert!(
+            report.contains("truncated (CRASH DUMP SIZE LIMIT REACHED)"),
+            "{label}: {report}"
+        );
+    }
 }
 
 #[test]

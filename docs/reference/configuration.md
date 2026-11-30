@@ -332,6 +332,13 @@ Crashdump output filenames by `format`:
 | `"text"` | `erl_crash.dump` in the same directory (OTP-compatible text syntax). |
 | `"both"` | Both files side-by-side in the same directory: `<path>` for CBOR and `<dir>/erl_crash.dump` for OTP text. When `<path>` is `erl_crash.dump`, the CBOR file is named `erl_crash.dump.cbor` so the two outputs never overwrite each other. |
 
+As in `erl`, the `ERL_CRASH_DUMP_BYTES` environment variable caps the OTP text
+dump: a dump that would be larger is cut at that many bytes and ends with the
+line `=abort:CRASH DUMP SIZE LIMIT REACHED`, which `crashdump_viewer` reports
+as a size-limit truncation. `ERL_CRASH_DUMP_BYTES=0` writes no crashdump at
+all. The CBOR dump has no byte limit; its process and event counts are capped
+instead.
+
 See [Operator observability](operations/observability.md#crashdumps) for `jq`
 query examples and format details.
 
@@ -392,7 +399,7 @@ Elixir, and Rust variables keep their upstream names verbatim.
 | Logging and observability | `DREAMVM_LOG`, `DREAMVM_LOG_LEVEL`, `DREAMVM_LOG_FORMAT`, `DREAMVM_LOG_FILE`, `DREAMVM_HEALTH_BIND`, `DREAMVM_COMPAT_REPORT` |
 | Runtime roots and caches | `DREAMVM_RELEASE_ROOT`, `DREAMVM_OTP_ROOT`, `DREAMVM_ELIXIR_ROOT`, `DREAMVM_BEAM_LIB_DIRS`, `DREAMVM_BOOT_CACHE_DIR`, `DREAMVM_NO_BOOT_CACHE`, `DREAMVM_NO_EVAL_CACHE` |
 | Build, dev, and profiling | `DREAMVM_BIN`, `DREAMVM_BUILD_SCRATCH_DIR`, `DREAMVM_BUILD_PACKAGE_CACHE`, `DREAMVM_BUILD_TOOL_CACHE`, `DREAMVM_BUILD_VERBOSE`, `DREAMVM_EMBED_OTP_ARCHIVE`, `DREAMVM_EMBED_OTP_ROOT`, `DREAMVM_EMBED_OTP_ZIP_POLICY`, `DREAMVM_EMBED_ELIXIR_ARCHIVE`, `DREAMVM_EMBED_ELIXIR_ROOT`, `DREAMVM_EMBED_ELIXIR_ZIP_POLICY`, `DREAMVM_DEV`, `DREAMVM_DEV_CRATES_DIR`, `DREAMVM_DEV_GENERATION`, `DREAMVM_JITDUMP`, `DREAMVM_PERF_MAP`, `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, `DREAMVM_BISECT_WORKTREE` |
-| Upstream OTP / Elixir / Rust (preserved verbatim) | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_DIST_PORT`, `ERL_LIBS`, `ERL_COOKIE`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
+| Upstream OTP / Elixir / Rust (preserved verbatim) | `ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_EPMD_ADDRESS`, `ERL_EPMD_PORT`, `ERL_DIST_PORT`, `ERL_LIBS`, `ERL_COOKIE`, `ERL_CRASH_DUMP`, `ERL_CRASH_DUMP_SECONDS`, `ERL_CRASH_DUMP_BYTES`, `ERL_INET_ETC_DIR`, `ERL_ROOTDIR`, `ROOTDIR`, `ERL_THREAD_POOL_SIZE`, `ELIXIR_ERL_OPTIONS`, `RELEASE_ROOT`, `RELEASE_VSN`, `RELEASE_NODE`, `RELEASE_COOKIE`, `RELEASE_DISTRIBUTION`, `RELEASE_SYS_CONFIG`, `RELEASE_VM_ARGS`, `RELEASE_BOOT_SCRIPT`, `RELEASE_TMP`, `RELEASE_PROG`, `MIX_ENV`, `HEX_HOME`, `HEART_COMMAND`, `HEART_NO_KILL`, `HEART_KILL_SIGNAL`, `RUN_ERL_DISABLE_FLOWCNTRL`, `RUN_ERL_LOG_GENERATIONS`, `RUN_ERL_LOG_MAXSIZE`, `RUST_LOG`, `RUST_MIN_STACK`, `CARGO_*` |
 
 Empty environment values are ignored unless an empty string is semantically
 valid: `DREAMVM_COOKIE=""` is preserved as an explicit empty cookie atom (`''`),

@@ -106,7 +106,7 @@ pub use boot_preamble::make_logger_preamble;
 #[doc(hidden)]
 pub use core_bifs::*;
 pub use crashdump::{
-    CrashDump, CrashDumpError, crashdump_to_json, crashdump_to_text, emit_text, read_crashdump,
+    CrashDump, CrashDumpError, crashdump_to_json, crashdump_to_text, read_crashdump,
     write_crashdump,
 };
 pub use dreamvm_resources::vm_settings::WarningMapMode;

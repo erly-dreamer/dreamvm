@@ -129,7 +129,7 @@ pub struct CrashDump {
     /// The native build manifest.
     #[serde(default)]
     pub build_info: Option<BuildInfoSection>,
-    /// Epistemic trust preface (`live_two_pass | crash_frozen_atomic | sim_deterministic`),
+    /// Collection preface: how the snapshot was collected (`live | sim_deterministic`),
     /// tier (`summary | section | full`), `FlightRing` coverage bounds, and truncation totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preface: Option<SnapshotPreface>,
@@ -519,7 +519,9 @@ impl SnapshotTier {
 /// handles (see [`CrashDump::new`]) carries no preface at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotPreface {
-    /// `"live_two_pass" | "crash_frozen_atomic" | "sim_deterministic"`.
+    /// `"live"` for a VM sampled on real time while it runs, so sections
+    /// taken moments apart may disagree, or `"sim_deterministic"` for a VM
+    /// on simulated time.
     pub collection_mode: String,
     /// `"summary" | "section" | "full"`.
     pub tier: String,

@@ -20,11 +20,16 @@ pub struct SnapshotOptions {
     pub slogan: String,
     pub created: String,
     pub system_version: String,
+    /// How the snapshot was collected: `"live"` samples a VM on real time
+    /// while it runs, so sections taken moments apart may disagree;
+    /// `"sim_deterministic"` samples a VM on simulated time.
     pub collection_mode: String,
     pub tier: SnapshotTier,
     pub sections: Vec<String>,
     pub max_procs: usize,
     pub max_flight_events: usize,
+    /// Encoded-size budget enforced by [`encode_live_snapshot_cbor`];
+    /// [`capture_live_crashdump`] does not read it.
     pub max_bytes: usize,
     pub now_ns: u64,
     pub incident_id: Option<u64>,
@@ -36,7 +41,7 @@ impl Default for SnapshotOptions {
             slogan: "live_snapshot".to_string(),
             created: "0".to_string(),
             system_version: format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
-            collection_mode: "live_two_pass".to_string(),
+            collection_mode: "live".to_string(),
             tier: SnapshotTier::Full,
             sections: Vec::new(),
             max_procs: 4_096,
@@ -90,7 +95,10 @@ fn unpack_cur_mfa_string(packed: u64, atoms: &AtomTable) -> Option<String> {
     }
 }
 
-/// Captures a coherent live [`CrashDump`] from the runtime directory, code server, and atom table.
+/// Captures a live [`CrashDump`] from the runtime directory, code server, and atom table.
+///
+/// Capture does not pause the VM: each section is sampled in turn, so
+/// sections can disagree about state that changed in between.
 #[must_use]
 pub fn capture_live_crashdump(
     dir: &PidSlotDirectory,

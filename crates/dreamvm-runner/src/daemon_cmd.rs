@@ -50,7 +50,7 @@ use init_args::{
 };
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
 use signals::{
-    BootSigterm, UnreceivedSigterm, daemon_crash_reason, install_oom_hook, set_boot_sigterm,
+    BootSigterm, UnreceivedSigterm, daemon_crash_reason, set_boot_sigterm,
     set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,
 };
 pub(crate) use signals::{
@@ -739,12 +739,6 @@ fn run_inner(
 
     install_fatal_panic_hook(&config.crashdump);
 
-    install_oom_hook(
-        config.crashdump.path.as_deref(),
-        config.crashdump.dump_seconds,
-        config.crashdump.format,
-    );
-
     print_banner(&config);
 
     if let Some(layout) = &release_layout {
@@ -837,7 +831,11 @@ mod tests {
     const CRASHDUMP_HOOK_CHILD_CASE_ENV: &str = "DREAMVM_RUNNER_TEST_CRASHDUMP_HOOK_CASE";
     const CRASHDUMP_HOOK_CHILD_TOML_ENV: &str = "DREAMVM_RUNNER_TEST_CRASHDUMP_HOOK_TOML";
 
-    fn run_crashdump_hook_probe_subprocess(case: &str, cfg_path: &std::path::Path) {
+    fn run_crashdump_hook_probe_subprocess(
+        case: &str,
+        cfg_path: &std::path::Path,
+        envs: &[(&str, &str)],
+    ) -> String {
         let output = std::process::Command::new(std::env::current_exe().expect("current test exe"))
             .args([
                 "--exact",
@@ -845,6 +843,9 @@ mod tests {
                 "--nocapture",
             ])
             .env_remove("ERL_CRASH_DUMP")
+            .env_remove("ERL_CRASH_DUMP_SECONDS")
+            .env_remove("ERL_CRASH_DUMP_BYTES")
+            .envs(envs.iter().copied())
             .env(CRASHDUMP_HOOK_CHILD_CASE_ENV, case)
             .env(CRASHDUMP_HOOK_CHILD_TOML_ENV, cfg_path)
             .output()
@@ -856,6 +857,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
     #[test]
@@ -894,7 +896,7 @@ mod tests {
             ),
         )
         .expect("write disabled dreamvm.toml");
-        run_crashdump_hook_probe_subprocess("disabled", &disabled_cfg);
+        run_crashdump_hook_probe_subprocess("disabled", &disabled_cfg, &[]);
         assert!(
             !disabled_dump.exists(),
             "installed fatal panic hook must not create crashdump when crashdump.enabled = false"
@@ -910,7 +912,7 @@ mod tests {
             ),
         )
         .expect("write enabled dreamvm.toml");
-        run_crashdump_hook_probe_subprocess("enabled", &enabled_cfg);
+        run_crashdump_hook_probe_subprocess("enabled", &enabled_cfg, &[]);
         assert!(
             enabled_dump.exists(),
             "installed fatal panic hook must create crashdump when crashdump.enabled = true"
@@ -926,10 +928,39 @@ mod tests {
             ),
         )
         .expect("write zero-timeout dreamvm.toml");
-        run_crashdump_hook_probe_subprocess("zero-timeout", &zero_cfg);
+        run_crashdump_hook_probe_subprocess("zero-timeout", &zero_cfg, &[]);
         assert!(
             !zero_dump.exists(),
             "installed fatal panic hook must not create crashdump when crashdump.timeout = 0"
+        );
+
+        // OTP's `ERL_CRASH_DUMP_BYTES` cuts the text dump at the limit and ends
+        // it with the size-limit `=abort:` line.
+        let limited_dir = dir.path().join("limited");
+        std::fs::create_dir(&limited_dir).expect("create limited dump dir");
+        let limited_cfg = dir.path().join("limited.toml");
+        std::fs::write(
+            &limited_cfg,
+            format!(
+                "[observability.crashdump]\nformat = \"text\"\npath = {:?}\n",
+                limited_dir.join("erl_crash.dump")
+            ),
+        )
+        .expect("write byte-limited dreamvm.toml");
+        let stderr = run_crashdump_hook_probe_subprocess(
+            "byte-limit",
+            &limited_cfg,
+            &[("ERL_CRASH_DUMP_BYTES", "40")],
+        );
+        let limited = std::fs::read(limited_dir.join("erl_crash.dump")).expect("limited dump");
+        assert_eq!(
+            String::from_utf8_lossy(&limited[40..]),
+            "\n=abort:CRASH DUMP SIZE LIMIT REACHED\n"
+        );
+        assert!(limited.starts_with(b"=erl_crash_dump:0.5\n"));
+        assert!(
+            stderr.contains("cut at the ERL_CRASH_DUMP_BYTES limit of 40 bytes"),
+            "{stderr}"
         );
     }
 
@@ -948,7 +979,7 @@ mod tests {
         let chunk = [b'x'; 2048];
         while filler.send_to(&chunk, &sock_path).is_ok() {}
 
-        signals::sd_notify_send(&sock_path.to_string_lossy(), b"READY=1\n", "READY=1");
+        signals::sd_notify_send(sock_path.as_os_str(), b"READY=1\n", "READY=1");
         drop(receiver);
     }
 }
