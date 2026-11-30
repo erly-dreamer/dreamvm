@@ -144,13 +144,13 @@ or `{shutdown, _}`), DREAM assigns a monotonic `IncidentId` and records the
 crashed pid, exit reason, causal context, and recent senders. A helper that
 exits with its result, as the Erlang and Elixir compilers do with
 `exit({ok, Result})`, also records an incident.
-`dreamvm:incident_info/1` returns that record (pass `latest`, `all`, or an
-id); the stitched stacktrace is in the exception's crash report and exit
-reason, not in this map. It returns the map directly (`undefined` when no
-incident is retained under that id):
+`dreamvm:incident_info/1` returns `{ok, Incident}` for `latest` or an id,
+`{ok, [Incident]}` for `all`, and `{error, not_found}` when no such incident
+is retained. The stitched stacktrace is in the exception's crash report and
+exit reason, not in this map:
 
 ```erlang
-IncidentMap = dreamvm:incident_info(1).
+{ok, IncidentMap} = dreamvm:incident_info(1).
 ```
 
 Export an incident bundle from the CLI with `dreamvm debug export` to share or

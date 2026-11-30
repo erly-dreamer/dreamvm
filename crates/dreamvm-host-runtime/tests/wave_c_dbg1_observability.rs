@@ -243,7 +243,8 @@ take_snapshot(Opts) ->
     dreamvm:snapshot(Opts).
 
 latest_incident() ->
-    dreamvm:incident_info(latest).
+    {ok, #{reason := Reason} = Incident} = dreamvm:incident_info(latest),
+    Incident#{reason := unicode:characters_to_binary(Reason)}.
 
 resource_leaked_count(Label) ->
     dreamvm_native:resource_info(Label).
@@ -598,10 +599,10 @@ fn dbg1_end_to_end_flight_ring_origin_alloc_inspect_resources_and_snapshot() {
     let sens_map: std::collections::BTreeMap<Atom, OwnedTerm> =
         sens_inc.decode().expect("sens incident map");
     let sens_reason: Bytes = sens_map
-        .get(&atom("exit_reason"))
-        .expect("exit_reason")
+        .get(&atom("reason"))
+        .expect("reason")
         .decode()
-        .expect("exit_reason bytes");
+        .expect("reason bytes");
     let sens_reason_str = std::str::from_utf8(sens_reason.as_slice()).unwrap();
     assert_eq!(
         sens_reason_str, "$redacted",

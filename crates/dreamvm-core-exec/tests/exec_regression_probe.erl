@@ -5,7 +5,8 @@
          other_fault/0, task_id_on_refusal/1, module_switch/0,
          load_after_refusal/1, dead_send_context/1, unknown_lineage_sender/0,
          inspect_foreign_telemetry/1, wait/0, fault_with_pid/0,
-         port_command_force_live_pid/0, exits/0]).
+         port_command_force_live_pid/0, exits/0,
+         context_round_trip/0, arm_context_options/0, incident_lookup/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -132,3 +133,33 @@ port_command_force_live_pid() ->
         error:Reason -> Reason
     end,
     {Raw, Bif} =:= {badarg, badarg}.
+
+%% A context ID `dreamvm:context/1` returns reads back through `context_info/1`.
+context_round_trip() ->
+    {ok, Id} = dreamvm:context(<<"round-trip">>),
+    {ok, #{context_id := Id, ingress_route := "round-trip"}} = dreamvm:context_info(Id),
+    true.
+
+%% Present but invalid arming options are rejected instead of defaulted.
+arm_context_options() ->
+    Mfa = {?MODULE, id, 1},
+    ok = dreamvm_debug:arm_context(Mfa, #{route => <<"ok">>, ttl_ms => 1000}),
+    ok = dreamvm_debug:arm_context(Mfa, #{}),
+    true = badarg_frame(dreamvm_debug, arm_context, [Mfa, #{route => {bad}}]),
+    true = badarg_frame(dreamvm_debug, arm_context, [Mfa, #{ttl_ms => 0}]),
+    true = badarg_frame(dreamvm_debug, arm_context, [Mfa, #{ttl_ms => soon}]),
+    true = badarg_frame(dreamvm_debug, arm_context, [Mfa, {bad}]),
+    true = badarg_frame(dreamvm, context, [#{route => {bad}}]),
+    {ok, _} = dreamvm:context(#{}),
+    true.
+
+%% `incident_info/1` finds the latest incident and one by id, and answers
+%% `{error, not_found}` for an id it does not hold.
+incident_lookup() ->
+    {Pid, Ref} = spawn_monitor(fun() -> exit(lookup_probe) end),
+    receive {'DOWN', Ref, process, Pid, lookup_probe} -> ok end,
+    {ok, #{incident_id := Id, crashed_pid := Pid}} = dreamvm:incident_info(latest),
+    {ok, #{incident_id := Id}} = dreamvm:incident_info(Id),
+    {error, not_found} = dreamvm:incident_info(Id + 1000),
+    {ok, [_ | _]} = dreamvm:incident_info(all),
+    true.

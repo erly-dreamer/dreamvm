@@ -71,8 +71,12 @@ fn every_registered_dreamvm_function_has_an_exported_stub() {
         .into_iter()
         .map(|(name, arity)| (name.to_owned(), arity))
         .collect();
-    // Kernel-dispatched causal context BIFs (`dream_debug.rs::try_eval_dreamvm_bif`):
-    for (name, arity) in [("context", 1_u8), ("context_info", 1_u8)] {
+    // Kernel-dispatched diagnostic BIFs (`dream_debug.rs::try_eval_dreamvm_bif`):
+    for (name, arity) in [
+        ("context", 1_u8),
+        ("context_info", 1_u8),
+        ("incident_info", 1_u8),
+    ] {
         if !expected.iter().any(|(n, a)| n == name && *a == arity) {
             expected.push((name.to_owned(), arity));
         }

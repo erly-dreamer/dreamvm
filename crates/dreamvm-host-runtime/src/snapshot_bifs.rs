@@ -2,14 +2,13 @@
 
 //! Observability & native introspection BIFs:
 //! - `dreamvm:snapshot/1`: live bounded CBOR VM snapshot sharing the `erly_crashdump::cbor::CrashDump` schema.
-//! - `dreamvm:incident_info/1`: retrieve a crash-frozen [`dreamvm_core_actor::IncidentRecord`] by `IncidentId`.
 //! - `dreamvm_native:info/0,1`: rich native process introspection (`OriginAlloc` `rust_heap_bytes`,
 //!   `vm_heap_bytes`, `suspend_point`, `held_resources`, and grouped cohort summaries).
 //! - `dreamvm_native:resource_info/0,1`: live counts and `leaked_destructors` per resource label.
 
 use std::collections::BTreeMap;
 
-use dreamvm_core_actor::{IncidentId, NativeKind, NativePending, NativeProcess};
+use dreamvm_core_actor::{NativeKind, NativePending, NativeProcess};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_exec::snapshot_cbor::{
@@ -447,133 +446,6 @@ fn impl_dreamvm_snapshot_1<'call>(
             Ok(bin) => env.ret_error_tuple(bin),
             Err(e) => BifRet::err(e),
         },
-    }
-}
-
-fn build_incident_map(
-    env: &mut CoreBifEnv<'_, '_, '_>,
-    rec: &dreamvm_core_actor::IncidentRecord,
-) -> Result<RawWord, BifErr> {
-    let mut senders = RawWord::nil();
-    for spid in rec.recent_senders.iter().rev() {
-        let s = format_pid_for_dump(*spid);
-        let sb = env.alloc_bytes(s.as_bytes())?;
-        senders = env.alloc_cons(sb, senders);
-    }
-    let mut events = RawWord::nil();
-    for ev in rec.actor_events.iter().rev() {
-        let ev_pairs = [
-            (env.intern_atom("seq")?, env.alloc_i64(ev.seq as i64)),
-            (
-                env.intern_atom("sched_id")?,
-                env.alloc_i64(i64::from(ev.sched_id)),
-            ),
-            (env.intern_atom("kind")?, env.intern_atom(ev.kind.as_str())?),
-            (
-                env.intern_atom("deschedule_reason")?,
-                env.intern_atom(ev.deschedule_reason().as_str())?,
-            ),
-            (
-                env.intern_atom("actor_pid")?,
-                env.alloc_bytes(format_pid_for_dump(ev.actor_pid).as_bytes())?,
-            ),
-            (
-                env.intern_atom("reductions")?,
-                env.alloc_i64(i64::from(ev.reductions)),
-            ),
-        ];
-        let emap = env.alloc_map_from_pairs(&ev_pairs)?;
-        events = env.alloc_cons(emap, events);
-    }
-    let wp_pairs = [
-        (
-            env.intern_atom("executing_ns")?,
-            env.alloc_i64(rec.wait_profile.executing_ns as i64),
-        ),
-        (
-            env.intern_atom("run_queue_wait_ns")?,
-            env.alloc_i64(rec.wait_profile.run_queue_wait_ns as i64),
-        ),
-        (
-            env.intern_atom("receive_wait_ns")?,
-            env.alloc_i64(rec.wait_profile.receive_wait_ns as i64),
-        ),
-        (
-            env.intern_atom("trap_offload_wait_ns")?,
-            env.alloc_i64(rec.wait_profile.trap_offload_wait_ns as i64),
-        ),
-    ];
-    let wp_map = env.alloc_map_from_pairs(&wp_pairs)?;
-    let pairs = [
-        (
-            env.intern_atom("incident_id")?,
-            env.alloc_i64(rec.id.0 as i64),
-        ),
-        (
-            env.intern_atom("timestamp_ns")?,
-            env.alloc_i64(rec.timestamp_ns as i64),
-        ),
-        (
-            env.intern_atom("crashed_pid")?,
-            env.alloc_bytes(format_pid_for_dump(rec.crashed_pid).as_bytes())?,
-        ),
-        (
-            env.intern_atom("sched_id")?,
-            env.alloc_i64(i64::from(rec.sched_id)),
-        ),
-        (
-            env.intern_atom("exit_reason")?,
-            env.alloc_bytes(rec.exit_reason.as_bytes())?,
-        ),
-        (env.intern_atom("recent_senders")?, senders),
-        (env.intern_atom("events")?, events),
-        (env.intern_atom("wait_profile")?, wp_map),
-    ];
-    env.alloc_map_from_pairs(&pairs)
-}
-
-/// `dreamvm:incident_info/1`: look up a crash-frozen [`IncidentId`] (`pos_integer()`) or `latest`.
-///
-/// stability: experimental
-fn impl_dreamvm_incident_info_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let Some(arg) = args.first().map(|v| v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some(host) = NativeChildHost::for_vm(env.atoms) else {
-        return dreamvm_core_bif::yielding::decline_call();
-    };
-    let incidents = &host.node.core().inner.dir.incidents;
-    let rec = if env.is_atom_str(arg, "latest") {
-        incidents.recent().pop()
-    } else if env.is_atom_str(arg, "all") {
-        let all = incidents.recent();
-        let res = (|| -> Result<RawWord, BifErr> {
-            let mut items = Vec::with_capacity(all.len());
-            for r in &all {
-                items.push(build_incident_map(env, r)?);
-            }
-            env.alloc_proper_list(&items)
-        })();
-        return match res {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        };
-    } else if let Some(id) = env.as_i64(arg)
-        && id > 0
-    {
-        incidents.get(IncidentId(id as u64))
-    } else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    match rec {
-        Some(r) => match build_incident_map(env, &r) {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        },
-        None => env.ret_atom_str("undefined"),
     }
 }
 
@@ -1068,13 +940,6 @@ register_bif!(
     "snapshot",
     1
 );
-register_bif!(
-    cbif_dreamvm_incident_info_1,
-    impl_dreamvm_incident_info_1,
-    "dreamvm",
-    "incident_info",
-    1
-);
 register_bif!(cbif_dreamvm_top_0, impl_dreamvm_top_0, "dreamvm", "top", 0);
 register_bif!(cbif_dreamvm_top_1, impl_dreamvm_top_1, "dreamvm", "top", 1);
 register_bif!(
@@ -1109,7 +974,6 @@ register_bif!(
 pub(crate) fn link_anchor() -> usize {
     core::hint::black_box([
         cbif_dreamvm_snapshot_1 as *const (),
-        cbif_dreamvm_incident_info_1 as *const (),
         cbif_dreamvm_top_0 as *const (),
         cbif_dreamvm_top_1 as *const (),
         cbif_dreamvm_native_info_0 as *const (),

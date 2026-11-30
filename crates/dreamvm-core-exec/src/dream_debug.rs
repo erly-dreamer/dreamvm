@@ -8,7 +8,7 @@ use dreamvm_core_actor::{
     SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, ShadowRing, SignalEnvelope, SuspendSignal, TurnOutcome,
     gate_bits,
 };
-use dreamvm_core_word::{ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord, TAG_TUPLE};
+use dreamvm_core_word::{ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
 
 use crate::beam_ops::{
     alloc_cons_gc, alloc_flatmap_gc, alloc_tuple_gc, alloc_utf8_charlist_gc, eval_type_test,
@@ -729,14 +729,19 @@ fn list_guardrails(env: &mut InterpTurnEnv<'_, '_>, kctx: &KernelTurnCtx<'_>) ->
     Ok(list)
 }
 
-#[allow(dead_code)]
-fn _is_tuple(w: RawWord) -> bool {
-    w.tag() == TAG_TUPLE
+/// A diagnostic integer as a BEAM small integer: its low 60 bits. Context IDs
+/// (below [`dreamvm_core_actor::CONTEXT_ID_LIMIT`]), hop serials and
+/// timestamps fit whole; the 64-bit message and state digests appear as
+/// 60-bit fingerprints.
+fn diag_small(value: u64) -> RawWord {
+    RawWord::small((value & 0x0FFF_FFFF_FFFF_FFFF) as i64)
 }
 
 /// Builds `#{armed => Bool, entries => [...]}` for `dreamvm_debug:lineage/1`.
-/// A sender is taken from a delivered trace token or inferred from recent flight
-/// records with a single candidate. Ambiguous or absent evidence yields `unknown`.
+/// `msg_hash`, `pre_digest` and `post_digest` are 60-bit fingerprints of the
+/// recorded 64-bit digests. A sender is taken from a delivered trace token or
+/// inferred from recent flight records with a single candidate. Ambiguous or
+/// absent evidence yields `unknown`.
 pub(crate) fn build_lineage_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate: bool) -> RawWord {
     let Some(atoms) = env.atoms else {
         return RawWord::nil();
@@ -767,21 +772,18 @@ pub(crate) fn build_lineage_map(env: &mut InterpTurnEnv<'_, '_>, armed_gate: boo
             &[
                 (
                     RawWord::atom(atoms.intern("msg_hash")),
-                    RawWord::small((e.msg_summary_hash & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                    diag_small(e.msg_summary_hash),
                 ),
                 (
                     RawWord::atom(atoms.intern("post_digest")),
-                    RawWord::small((e.post_state_digest & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                    diag_small(e.post_state_digest),
                 ),
                 (
                     RawWord::atom(atoms.intern("pre_digest")),
-                    RawWord::small((e.pre_state_digest & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                    diag_small(e.pre_state_digest),
                 ),
                 (RawWord::atom(atoms.intern("sender")), sender_w),
-                (
-                    RawWord::atom(atoms.intern("ts_ns")),
-                    RawWord::small((e.ts_ns & 0x0FFF_FFFF_FFFF_FFFF) as i64),
-                ),
+                (RawWord::atom(atoms.intern("ts_ns")), diag_small(e.ts_ns)),
             ],
         );
         env.saved_words.push(m);
@@ -966,9 +968,13 @@ fn arm_context_current(
                     .flatten()
             })
             .flatten();
-        route_w
-            .and_then(|rw| read_text_or_atom(env, rw))
-            .unwrap_or_else(|| "context".to_string())
+        match route_w {
+            None => "context".to_string(),
+            Some(rw) => match read_text_or_atom(env, rw) {
+                Some(s) => s,
+                None => return badarg_at(env, pc, reds, invocation, 1),
+            },
+        }
     } else if let Some(s) = read_text_or_atom(env, arg) {
         s
     } else {
@@ -986,10 +992,7 @@ fn arm_context_current(
     );
     Ok(alloc_tuple_gc(
         env,
-        &[
-            RawWord::atom(ATOM_OK),
-            RawWord::small((tok.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
-        ],
+        &[RawWord::atom(ATOM_OK), diag_small(tok.context_id)],
     ))
 }
 
@@ -1039,18 +1042,23 @@ fn arm_context_rule_or_pid(
                     (r, t)
                 })
                 .unwrap_or((None, None));
-            if let Some(r_word) = rw
-                && let Some(s) = read_text_or_atom(env, r_word)
-            {
+            // An absent option keeps its default; a present one must be valid.
+            if let Some(r_word) = rw {
+                let Some(s) = read_text_or_atom(env, r_word) else {
+                    return badarg(env, pc, reds, "arm_context", 2);
+                };
                 route_label = s;
             }
-            if let Some(t_word) = tw
-                && let Some(ms) = t_word.as_small().filter(|&m| m > 0)
-            {
+            if let Some(t_word) = tw {
+                let Some(ms) = t_word.as_small().filter(|&m| m > 0) else {
+                    return badarg(env, pc, reds, "arm_context", 2);
+                };
                 ttl_ms = ms as u64;
             }
         } else if let Some(s) = read_text_or_atom(env, opts_w) {
             route_label = s;
+        } else {
+            return badarg(env, pc, reds, "arm_context", 2);
         }
         let now_ns = env.timer_wheel.current_ms.saturating_mul(1_000_000);
         let expires_ns = now_ns.saturating_add(ttl_ms.saturating_mul(1_000_000));
@@ -1120,10 +1128,7 @@ fn arm_context_rule_or_pid(
     }
     Ok(alloc_tuple_gc(
         env,
-        &[
-            RawWord::atom(ATOM_OK),
-            RawWord::small((tok.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
-        ],
+        &[RawWord::atom(ATOM_OK), diag_small(tok.context_id)],
     ))
 }
 
@@ -1142,7 +1147,7 @@ fn build_context_record_map(
                 (RawWord::atom(atoms.intern("note")), note_w),
                 (
                     RawWord::atom(atoms.intern("serial")),
-                    RawWord::small((hop.serial & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                    diag_small(hop.serial),
                 ),
                 (RawWord::atom(atoms.intern("to")), hop.to_pid),
             ],
@@ -1166,7 +1171,7 @@ fn build_context_record_map(
         &[
             (
                 RawWord::atom(atoms.intern("context_id")),
-                RawWord::small((rec.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+                diag_small(rec.context_id),
             ),
             (RawWord::atom(atoms.intern("hops")), hl),
             (RawWord::atom(atoms.intern("ingress_route")), route_w),
@@ -1199,10 +1204,7 @@ pub(crate) fn build_process_context_info_reply(
                     RawWord::atom(atoms.intern("context")),
                     env.saved_words[env.saved_words.len() - 1],
                 ),
-                (
-                    serial_k,
-                    RawWord::small((tok.serial & 0x0FFF_FFFF_FFFF_FFFF) as i64),
-                ),
+                (serial_k, diag_small(tok.serial)),
                 (RawWord::atom(atoms.intern("parent_pid")), tok.parent_pid),
             ],
         );
@@ -1310,7 +1312,7 @@ fn build_incident_map(
     let lineage_count = inc.state_lineage.len() as i64;
     let hops_count = inc.causal_hops.len() as i64;
     let ctx_id_w = match inc.causal_token {
-        Some(ct) => RawWord::small((ct.context_id & 0x0FFF_FFFF_FFFF_FFFF) as i64),
+        Some(ct) => diag_small(ct.context_id),
         None => RawWord::atom(atoms.intern("undefined")),
     };
     let ing = env.saved_words.pop().unwrap_or(RawWord::nil());
@@ -1353,21 +1355,17 @@ fn get_incident_info(
     let Some(atoms) = env.atoms else {
         return badarg_at(env, pc, reds, invocation, 1);
     };
-    let all = kctx.dir.incidents.recent();
-    if spec == RawWord::atom(atoms.intern("latest")) {
-        let Some(last) = all.last() else {
-            return Ok(alloc_tuple_gc(
-                env,
-                &[
-                    RawWord::atom(ATOM_ERROR),
-                    RawWord::atom(atoms.intern("not_found")),
-                ],
-            ));
-        };
-        let m = build_incident_map(env, last);
-        return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), m]));
-    }
+    let not_found = |env: &mut InterpTurnEnv<'_, '_>| {
+        alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(ATOM_ERROR),
+                RawWord::atom(atoms.intern("not_found")),
+            ],
+        )
+    };
     if spec == RawWord::atom(atoms.intern("all")) {
+        let all = kctx.dir.incidents.recent();
         let base = env.saved_words.len();
         for inc in &all {
             let m = build_incident_map(env, inc);
@@ -1384,18 +1382,20 @@ fn get_incident_info(
         env.saved_words.truncate(base);
         return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), list]));
     }
-    if let Some(id) = spec.as_small().filter(|&n| n > 0) {
-        if let Some(found) = all.iter().find(|i| i.id.0 == id as u64) {
-            let m = build_incident_map(env, found);
-            return Ok(alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), m]));
+    let found = if spec == RawWord::atom(atoms.intern("latest")) {
+        kctx.dir.incidents.latest()
+    } else if let Some(id) = spec.as_small().filter(|&n| n > 0) {
+        kctx.dir
+            .incidents
+            .get(dreamvm_core_actor::IncidentId(id as u64))
+    } else {
+        return badarg_at(env, pc, reds, invocation, 1);
+    };
+    Ok(match found {
+        Some(inc) => {
+            let m = build_incident_map(env, &inc);
+            alloc_tuple_gc(env, &[RawWord::atom(ATOM_OK), m])
         }
-        return Ok(alloc_tuple_gc(
-            env,
-            &[
-                RawWord::atom(ATOM_ERROR),
-                RawWord::atom(atoms.intern("not_found")),
-            ],
-        ));
-    }
-    badarg_at(env, pc, reds, invocation, 1)
+        None => not_found(env),
+    })
 }

@@ -117,6 +117,30 @@ fn debugger_errors_name_the_called_mfa() {
 }
 
 #[test]
+fn context_ids_round_trip_through_context_info() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "context_round_trip", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn invalid_arming_options_are_rejected() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "arm_context_options", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
+fn incident_info_selects_latest_and_by_id() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "incident_lookup", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
 fn debugger_text_limit_matches_for_binary_and_charlist() {
     let mut sim = sim();
     let pid = sim.spawn_beam_mfa(MODULE, "debug_labels", &[]);

@@ -327,13 +327,14 @@ pub use kernel::{
 };
 pub use observability::{
     ActorWaitProfile, BoundaryKind, BoundaryMarker, CAUSAL_FLAG_CRASH_REPORT,
-    CAUSAL_FLAG_SAMPLE_OTEL, CausalContextRecord, CausalContextRegistry, CausalHopSnapshot,
-    CausalIngressRule, CausalToken, DEFAULT_FREEZE_LEASE_MS, DEFAULT_SCHED_FLIGHT_RING_SLOTS,
-    DebugFreezeTable, DebugGuardrailEvent, DescheduleReason, FlightEvent, FlightKind, FlightRing,
-    FreezeLease, FreezeScope, IncidentAnnotation, IncidentId, IncidentProvenanceExtras,
-    IncidentRecord, IncidentRegistry, IncidentSnapshot, RecentCrashKey, RecentSendersStatus,
-    SHADOW_HEAD_CAP, SHADOW_TAIL_CAP, STATE_LINEAGE_CAP, ShadowFrame, ShadowFrameSnapshot,
-    ShadowRing, StateLineageEntry, StateLineageRing, WaitBucket, gate_bits,
+    CAUSAL_FLAG_SAMPLE_OTEL, CONTEXT_ID_LIMIT, CausalContextRecord, CausalContextRegistry,
+    CausalHopSnapshot, CausalIngressRule, CausalToken, DEFAULT_FREEZE_LEASE_MS,
+    DEFAULT_SCHED_FLIGHT_RING_SLOTS, DebugFreezeTable, DebugGuardrailEvent, DescheduleReason,
+    FIRST_CONTEXT_ID, FlightEvent, FlightKind, FlightRing, FreezeLease, FreezeScope,
+    IncidentAnnotation, IncidentId, IncidentProvenanceExtras, IncidentRecord, IncidentRegistry,
+    IncidentSnapshot, RecentCrashKey, RecentSendersStatus, SHADOW_HEAD_CAP, SHADOW_TAIL_CAP,
+    STATE_LINEAGE_CAP, ShadowFrame, ShadowFrameSnapshot, ShadowRing, StateLineageEntry,
+    StateLineageRing, WaitBucket, gate_bits,
 };
 
 // ============================================================================

@@ -103,7 +103,7 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm:compat_report/0` | `experimental` | `dreamvm-host-runtime` |
 | `dreamvm:context/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm:context_info/1` | `experimental` | `dreamvm-core-exec` |
-| `dreamvm:incident_info/1` | `experimental` | `dreamvm-host-runtime` |
+| `dreamvm:incident_info/1` | `experimental` | `dreamvm-core-exec` |
 | `dreamvm:resource_info/0` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:resource_info/1` | `candidate` | `dreamvm-bif-stdlib` |
 | `dreamvm:snapshot/1` | `experimental` | `dreamvm-host-runtime` |

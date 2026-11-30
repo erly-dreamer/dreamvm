@@ -298,6 +298,14 @@ pub struct CausalToken {
     pub parent_pid: RawWord,
 }
 
+/// Minted context IDs stay below this bound, the positive small-integer range,
+/// so `dreamvm:context/1` returns each one as a BEAM integer that
+/// `dreamvm:context_info/1` accepts back unchanged.
+pub const CONTEXT_ID_LIMIT: u64 = 1 << 60;
+
+/// The first context ID a [`CausalContextRegistry`] mints.
+pub const FIRST_CONTEXT_ID: u64 = 0x0F3A_0000_0000_0001;
+
 pub const CAUSAL_FLAG_CRASH_REPORT: u16 = 1 << 0;
 pub const CAUSAL_FLAG_SAMPLE_OTEL: u16 = 1 << 1;
 
@@ -411,7 +419,7 @@ impl CausalContextRegistry {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            next_context_id: AtomicU64::new(0x9F3A_0000_0000_0001),
+            next_context_id: AtomicU64::new(FIRST_CONTEXT_ID),
             context_id_stride: AtomicU64::new(1),
             has_rules: std::sync::atomic::AtomicBool::new(false),
             rules: Mutex::new(Vec::new()),
@@ -427,7 +435,12 @@ impl CausalContextRegistry {
     }
 
     /// Configures a deterministic `(start_id, stride)` stream for minted context IDs.
+    /// `next_id` must be below [`CONTEXT_ID_LIMIT`].
     pub fn set_context_id_stream(&self, next_id: u64, stride: u64) {
+        debug_assert!(
+            next_id < CONTEXT_ID_LIMIT,
+            "context IDs are BEAM small integers"
+        );
         self.context_id_stride
             .store(stride.max(1), Ordering::Relaxed);
         self.next_context_id.store(next_id, Ordering::Relaxed);
@@ -977,6 +990,16 @@ impl IncidentRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.iter().find(|r| r.id == id).cloned()
+    }
+
+    /// The most recently recorded incident.
+    #[must_use]
+    pub fn latest(&self) -> Option<IncidentRecord> {
+        let guard = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.last().cloned()
     }
 
     #[must_use]
@@ -1864,7 +1887,7 @@ mod tests {
         assert_eq!(tok_a.context_id, tok_b.context_id);
 
         // Multi-node namespaces set deterministically never collide.
-        reg_b.set_next_context_id(0x9F3A_0000_0010_0001);
+        reg_b.set_next_context_id(0x0F3A_0000_0010_0001);
         let tok_b2 = reg_b.mint_context("node_b_2", 2, 0, pid_b, 201);
         assert_ne!(tok_a.context_id, tok_b2.context_id);
 
