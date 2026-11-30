@@ -9,6 +9,9 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use dreamvm_test::toolchain::output_bounded;
 
 const DREAMVM_BIN: &str = env!("CARGO_BIN_EXE_dreamvm");
 
@@ -605,4 +608,53 @@ fn boot_cache_never_hides_a_local_boot_script_or_a_later_boot_flag() {
         ],
     );
     assert_eq!(repeated.status.code(), Some(3), "{repeated:?}");
+}
+
+/// A warm boot restores processes that already hold unique integers: `code_server`
+/// keys each cached code path with one. Mix appends every archive under
+/// `MIX_ARCHIVES` as a cached path, so a unique integer issued again after the
+/// restore pointed the archive at another directory's listing and hid its
+/// modules (Hex among them, failing every `mix compile` with Hex dependencies).
+#[test]
+fn warm_boot_cache_keeps_mix_archives_loadable() {
+    let cache_home = tempfile::tempdir().expect("temp cache");
+    let archives = tempfile::tempdir().expect("temp archives");
+    let ebin = archives
+        .path()
+        .join("probe_archive-0.1.0/probe_archive-0.1.0/ebin");
+    fs::create_dir_all(&ebin).expect("archive ebin");
+    let elixir = |expression: &str| {
+        let mut command = Command::new(DREAMVM_BIN);
+        command
+            .args(["elixir", "-e", expression])
+            .env("XDG_CACHE_HOME", cache_home.path())
+            .env("MIX_ARCHIVES", archives.path())
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .env_remove("DREAMVM_NO_BOOT_CACHE")
+            .env_remove("DREAMVM_NO_EVAL_CACHE")
+            .stdin(Stdio::null());
+        // Each run takes about a second; the bound catches a hung boot.
+        let output = output_bounded(&mut command, Duration::from_secs(60));
+        assert!(output.status.success(), "{expression}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    // The cold run saves the boot image and compiles the archive's one module.
+    let beam = ebin.join("Elixir.ArchiveProbe.beam");
+    elixir(&format!(
+        "{{:module, _, beam, _}} = defmodule ArchiveProbe, do: def(ok, do: :ok)\n\
+         File.write!({:?}, beam)",
+        beam.to_str().expect("UTF-8 temp path")
+    ));
+    assert!(beam.is_file(), "the cold run must write the archive module");
+    let snaps = find_files_with_ext(&cache_home.path().join("dreamvm/boot-cache"), "snap");
+    assert_eq!(snaps.len(), 1, "expected 1 boot snapshot: {snaps:?}");
+
+    // The warm run restores that image. Starting Mix appends the archive.
+    let warm = elixir("Mix.start()\nIO.inspect(Code.ensure_loaded?(ArchiveProbe))");
+    assert_eq!(
+        warm.trim(),
+        "true",
+        "the archive module must load on a warm boot"
+    );
 }

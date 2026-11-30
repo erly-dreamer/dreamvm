@@ -925,10 +925,10 @@ park_loop(State) ->
             };
 
             // Payload layout at `48..`:
-            // `[min_next_ref_id: 8][kernel_io_ready: 1][unicode_stdio: 1][epoch: 8][max_mod_id: 4][atom_len: 4]`
+            // `[min_next_ref_id: 8][min_next_unique: 8][kernel_io_ready: 1][unicode_stdio: 1][epoch: 8][max_mod_id: 4][atom_len: 4]`
             {
                 let mut bad_max_mod = good_bytes.clone();
-                bad_max_mod[48 + 18..48 + 22].copy_from_slice(&u32::MAX.to_le_bytes());
+                bad_max_mod[48 + 26..48 + 30].copy_from_slice(&u32::MAX.to_le_bytes());
                 let bad_max_mod = reseal_sha256(bad_max_mod);
                 assert!(
                     matches!(
@@ -940,7 +940,7 @@ park_loop(State) ->
             }
             {
                 let mut bad_atom_len = good_bytes.clone();
-                bad_atom_len[48 + 22..48 + 26].copy_from_slice(&u32::MAX.to_le_bytes());
+                bad_atom_len[48 + 30..48 + 34].copy_from_slice(&u32::MAX.to_le_bytes());
                 let bad_atom_len = reseal_sha256(bad_atom_len);
                 assert!(
                     matches!(

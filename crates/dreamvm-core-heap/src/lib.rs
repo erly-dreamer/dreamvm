@@ -359,9 +359,21 @@ pub mod clock {
     }
 
     /// The next value of the VM's strictly increasing unique-integer sequence, shared by
-    /// `erlang:unique_integer([monotonic | _])` and the NIF `enif_make_unique_integer`.
+    /// every `erlang:unique_integer/0,1` form and the NIF `enif_make_unique_integer`.
     pub fn next_monotonic_unique() -> i64 {
         NEXT_MONOTONIC_UNIQUE.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The value [`next_monotonic_unique`] issues next; every value it issued is below it.
+    #[must_use]
+    pub fn unique_watermark() -> i64 {
+        NEXT_MONOTONIC_UNIQUE.load(Ordering::SeqCst)
+    }
+
+    /// Moves the unique-integer sequence to at least `min_next`, so a restored snapshot,
+    /// whose processes may hold values issued before its capture, never sees them again.
+    pub fn advance_unique_past(min_next: i64) {
+        NEXT_MONOTONIC_UNIQUE.fetch_max(min_next, Ordering::SeqCst);
     }
 
     /// `erlang:now/0`'s microseconds since the epoch: the system time, made strictly

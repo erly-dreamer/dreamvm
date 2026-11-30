@@ -5,8 +5,8 @@
 //! Captures a booted single-scheduler [`VmIsolate`] at the pre-I/O readiness barrier (`before_listen`),
 //! compacting every resident BEAM actor into `SPACE_OLD` (`0` `HDR_MATCH_CTX` words), sealing the
 //! shared [`dreamvm_core_word::FrozenAtomBase`], deduplicating off-heap binaries (`BootBinTable`), serializing
-//! typed cold resources (`BootColdDescriptor`), and recording the reference watermark
-//! (`min_next_ref_id`).
+//! typed cold resources (`BootColdDescriptor`), and recording the reference and unique-integer
+//! watermarks (`min_next_ref_id`, `min_next_unique`).
 //!
 //! Snapshots support both:
 //! - Static `64 B`-aligned `.rodata` embedding (`AlignedWords`, `AlignedInsns`, `AlignedBytes`)
@@ -52,7 +52,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -363,6 +363,7 @@ struct CachedBootTemplate {
 pub struct PrevalidatedBootImage {
     atoms: Vec<String>,
     min_next_ref_id: u64,
+    min_next_unique: u64,
     kernel_io_ready: bool,
     pub(crate) unicode_stdio: bool,
     epoch: u64,
@@ -407,6 +408,7 @@ impl core::fmt::Debug for PrevalidatedBootImage {
             .field("ets_table_count", &self.ets_tables.len())
             .field("boot_bin_count", &self.boot_bins.len())
             .field("min_next_ref_id", &self.min_next_ref_id)
+            .field("min_next_unique", &self.min_next_unique)
             .finish()
     }
 }
@@ -944,6 +946,7 @@ impl PrevalidatedBootImage {
 
     fn encode_envelope_into(&self, out: &mut Vec<u8>) {
         write_u64(out, self.min_next_ref_id);
+        write_u64(out, self.min_next_unique);
         write_bool(out, self.kernel_io_ready);
         write_bool(out, self.unicode_stdio);
         write_u64(out, self.epoch);
@@ -1107,6 +1110,12 @@ impl PrevalidatedBootImage {
         if !(1..=REF_ID_LIMIT / 2).contains(&min_next_ref_id) {
             return Err(SnapshotDecodeError::CorruptPayload(format!(
                 "invalid reference watermark {min_next_ref_id}"
+            )));
+        }
+        let min_next_unique = cur.read_u64()?;
+        if !(1..=i64::MAX as u64 / 2).contains(&min_next_unique) {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "invalid unique-integer watermark {min_next_unique}"
             )));
         }
         let kernel_io_ready = cur.read_bool()?;
@@ -1354,6 +1363,7 @@ impl PrevalidatedBootImage {
         Ok(Self {
             atoms,
             min_next_ref_id,
+            min_next_unique,
             kernel_io_ready,
             unicode_stdio,
             epoch,
@@ -1664,6 +1674,7 @@ impl VmIsolate {
         let image = PrevalidatedBootImage {
             atoms,
             min_next_ref_id,
+            min_next_unique: dreamvm_core_heap::clock::unique_watermark() as u64,
             kernel_io_ready: self.is_kernel_io_ready(),
             unicode_stdio: self.config().unicode_stdio,
             epoch: cs_snap.epoch,
@@ -1702,8 +1713,9 @@ impl VmIsolate {
     }
 
     /// Instantiates a fresh [`VmIsolate`] from a [`PrevalidatedBootImage`] in `< 200 us` with
-    /// default single-scheduler configuration, advancing `alloc_ref_id()` past `min_next_ref_id`,
-    /// reseeding fresh OS CSPRNG entropy, and starting with an empty guest environment.
+    /// default single-scheduler configuration, advancing `alloc_ref_id()` past `min_next_ref_id`
+    /// and `erlang:unique_integer/0,1` past `min_next_unique`, reseeding fresh OS CSPRNG
+    /// entropy, and starting with an empty guest environment.
     ///
     /// # Errors
     /// Returns [`SnapshotDecodeError`] if snapshot validation or subsystem rehydration fails.
@@ -2111,9 +2123,11 @@ impl VmIsolate {
                     cold_meta: a.cold_meta.clone(),
                 });
             }
-            // The image checked out. References minted from here on, by the restored
-            // processes or the setup below, must not collide with the image's.
+            // The image checked out. References and unique integers minted from here on,
+            // by the restored processes or the setup below, must not collide with the
+            // image's (`code_server` keys each cached code path with a unique integer).
             advance_ref_id_past(image.min_next_ref_id);
+            dreamvm_core_heap::clock::advance_unique_past(image.min_next_unique as i64);
             sim.restore_snapshot_actors(restored_actors, &image.registered_names);
 
             let mut vm = Self::assemble_from_restored_parts(
@@ -3112,6 +3126,7 @@ mod tests {
     fn envelope_with_fun_generation(watermark: u64, module_id: u32, fun_id: u32) -> Vec<u8> {
         let mut envelope = Vec::new();
         write_u64(&mut envelope, watermark);
+        write_u64(&mut envelope, 1); // Unique-integer watermark
         envelope.extend_from_slice(&[0, 0]); // I/O flags
         write_u64(&mut envelope, 0); // Code epoch
         write_u32(&mut envelope, 2); // Generation 1 may be a hole.
@@ -3174,6 +3189,45 @@ mod tests {
             assert!(
                 matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
                     if reason.contains("reference watermark")),
+                "watermark {watermark}: {result:?}",
+            );
+        }
+    }
+
+    /// Restored processes hold unique integers issued before the capture, so a
+    /// restored VM issues only integers past the image's watermark.
+    #[test]
+    fn snapshot_restore_moves_unique_integers_past_the_image() {
+        use dreamvm_core_heap::clock::{next_monotonic_unique, unique_watermark};
+        let valid = small_capture().to_bytes();
+        assert!(
+            PrevalidatedBootImage::from_bytes(&valid)
+                .unwrap()
+                .min_next_unique
+                >= 1
+        );
+        let decode_with_watermark = |watermark: u64| {
+            let mut bytes = valid.clone();
+            bytes[56..64].copy_from_slice(&watermark.to_le_bytes());
+            let digest = Sha256::digest(&bytes[48..]);
+            bytes[16..48].copy_from_slice(&digest);
+            PrevalidatedBootImage::from_bytes(&bytes)
+        };
+
+        let floor = unique_watermark() + 4096;
+        let raised = decode_with_watermark(floor as u64).unwrap();
+        assert_eq!(raised.min_next_unique, floor as u64);
+        assert!(VmIsolate::from_snapshot(&raised).is_ok());
+        let next = next_monotonic_unique();
+        assert!(
+            next >= floor,
+            "unique integer {next} is below the restored floor {floor}"
+        );
+        for watermark in [0, i64::MAX as u64 / 2 + 1, u64::MAX] {
+            let result = decode_with_watermark(watermark);
+            assert!(
+                matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                    if reason.contains("unique-integer watermark")),
                 "watermark {watermark}: {result:?}",
             );
         }

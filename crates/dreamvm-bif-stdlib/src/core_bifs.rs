@@ -52,8 +52,6 @@ use crate::zlib_mod::EosBehavior;
 // Shared Helpers
 // ============================================================================
 
-static NEXT_UNIQUE_INT: AtomicI64 = AtomicI64::new(1);
-
 fn raise_error_name<'call>(env: &CoreBifEnv<'_, 'call, '_>, name: &str) -> BifRet<'call> {
     raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern(name)))
 }
@@ -478,7 +476,7 @@ fn impl_erlang_unique_integer_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let v = NEXT_UNIQUE_INT.fetch_add(1, Ordering::Relaxed) - (1_i64 << 46);
+    let v = dreamvm_core_heap::clock::next_monotonic_unique() - (1_i64 << 46);
     let w = env.alloc_i64(v);
     env.ret_raw(w)
 }
@@ -490,8 +488,8 @@ fn impl_erlang_unique_integer_1<'call>(
     let [opts] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    // One strictly increasing sequence serves `monotonic` and plain unique integers alike.
     let mut positive = false;
-    let mut monotonic = false;
     let ok = env
         .try_fold_list(opts.raw(), (), |(), elem| {
             match env.atom_str(elem).as_deref() {
@@ -499,10 +497,7 @@ fn impl_erlang_unique_integer_1<'call>(
                     positive = true;
                     Ok(())
                 }
-                Some("monotonic") => {
-                    monotonic = true;
-                    Ok(())
-                }
+                Some("monotonic") => Ok(()),
                 _ => Err(()),
             }
         })
@@ -512,11 +507,7 @@ fn impl_erlang_unique_integer_1<'call>(
     if !ok {
         return BifRet::err(BifErr::BadArg);
     }
-    let seq = if monotonic {
-        dreamvm_core_heap::clock::next_monotonic_unique()
-    } else {
-        NEXT_UNIQUE_INT.fetch_add(1, Ordering::Relaxed)
-    };
+    let seq = dreamvm_core_heap::clock::next_monotonic_unique();
     let v = if positive { seq } else { seq - (1_i64 << 46) };
     let w = env.alloc_i64(v);
     env.ret_raw(w)
