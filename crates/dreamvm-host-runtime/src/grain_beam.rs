@@ -2004,6 +2004,15 @@ impl GrainHost {
         Ok(rx)
     }
 
+    /// Stop `actor` after its handoff freeze was abandoned, failing its pending work with
+    /// `err`.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn abandon_beam_handoff(&self, actor: &BeamGrainActor, err: &GrainError) {
+        if let Some((atoms, dir, _, nodes)) = self.beam.vm_handles() {
+            abort_beam_actor_as_zombie(self, actor, &atoms, &dir, &nodes, err);
+        }
+    }
+
     /// Start the BEAM actor for a grain teleported here. The caller publishes it as the
     /// grain's resident once the transferred envelopes are queued ahead of new calls.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -6881,7 +6890,34 @@ fn impl_actor_complete_handoff_freeze<'call>(
                     drained_envelopes: core::mem::take(&mut all_drained),
                 })
             })();
-            let _ = tx.send(res);
+            // Work drained from the actor goes with the frozen state, or fails with the
+            // reason the handoff cannot take it.
+            let unsent = match res {
+                Ok(frozen) => tx
+                    .send(Ok(frozen))
+                    .err()
+                    .and_then(Result::ok)
+                    .map(|frozen| {
+                        (
+                            frozen.drained_envelopes,
+                            GrainError::HandoffFailed("BEAM grain handoff abandoned".into()),
+                        )
+                    }),
+                Err(err) => {
+                    let _ = tx.send(Err(err.clone()));
+                    Some((core::mem::take(&mut all_drained), err))
+                }
+            };
+            if let Some((drained, err)) = unsent {
+                for env in drained {
+                    crate::grain_host::abort_envelope(env, &err);
+                }
+            }
+        } else {
+            let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
+            for env in all_drained {
+                crate::grain_host::abort_envelope(env, &err);
+            }
         }
         env.ret_atom_str("ok")
     }

@@ -4168,7 +4168,7 @@ fn abort_admitted_turn(turn: AdmittedTurn, err: &GrainError) {
 }
 
 #[cfg(feature = "tokio")]
-fn abort_envelope(env: GrainEnvelope, err: &GrainError) {
+pub(crate) fn abort_envelope(env: GrainEnvelope, err: &GrainError) {
     match env {
         GrainEnvelope::Call { reply, .. } => reply.resolve(Err(err.clone())),
         GrainEnvelope::Reminder {
@@ -11099,12 +11099,24 @@ impl GrainHost {
         target_member: &RingMember,
     ) -> Result<ClusterGrainResidence, GrainError> {
         let freeze_rx = self.start_beam_handoff_freeze(beam_actor)?;
-        let frozen = tokio::time::timeout(Duration::from_secs(5), freeze_rx)
-            .await
-            .map_err(|_| GrainError::HandoffFailed("BEAM grain handoff freeze timed out".into()))?
-            .map_err(|_| {
-                GrainError::HandoffFailed("BEAM grain handoff freeze cancelled".into())
-            })??;
+        let frozen = match tokio::time::timeout(Duration::from_secs(5), freeze_rx).await {
+            Ok(Ok(frozen)) => frozen?,
+            waited => {
+                let err = GrainError::HandoffFailed(
+                    if waited.is_err() {
+                        "BEAM grain handoff freeze timed out"
+                    } else {
+                        "BEAM grain handoff freeze cancelled"
+                    }
+                    .into(),
+                );
+                // The actor may still freeze later with no one to take its state, so it
+                // stops now: its pending work fails with `err` and the next call
+                // reactivates the grain from storage.
+                self.abandon_beam_handoff(beam_actor, &err);
+                return Err(err);
+            }
+        };
 
         let mut registered_forward_ids: Vec<u64> = Vec::new();
         let transfer_outcome: Result<ClusterGrainResidence, GrainError> = async {
