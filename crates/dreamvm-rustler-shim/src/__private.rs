@@ -472,9 +472,6 @@ static ATTACH_GENERATION: AtomicU64 = AtomicU64::new(1);
 static ATTACHED_VM_HOSTS: LazyLock<Mutex<HashMap<usize, Weak<AttachedCoreVmState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static STANDALONE_DOMAINS: LazyLock<Mutex<HashMap<usize, Arc<CoreResourceDomain>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// Per-thread callsite cache holding only a [`Weak`] reference to the last attached VM
 /// so dropped VMs release all `OriginAlloc` bytes immediately.
 struct NifCallCache {
@@ -506,7 +503,6 @@ std::thread_local! {
 enum CallVmAdmission {
     Admitted(Arc<AttachedCoreVmState>),
     NotLoaded,
-    Standalone,
 }
 
 #[inline]
@@ -559,7 +555,7 @@ fn lookup_attached_vm_for_call_slow(
         let map = ATTACHED_VM_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
         let snap = ATTACH_GENERATION.load(Ordering::Acquire);
         let Some(state) = map.get(&resources_key).and_then(Weak::upgrade) else {
-            return CallVmAdmission::Standalone;
+            return CallVmAdmission::NotLoaded;
         };
         drop(map);
         (state, snap, false)
@@ -641,23 +637,6 @@ pub(crate) fn vm_node_table(
 ) -> Option<Arc<dreamvm_core_word::NodeIdentityTable>> {
     lookup_attached_vm_state(domain.table.table_id())
         .map(|state| Arc::clone(&state.callbacks.nodes))
-}
-
-fn standalone_domain_for_env(env: &CoreBifEnv<'_, '_, '_>) -> Arc<CoreResourceDomain> {
-    let key = env.resources.table_id();
-    let mut map = STANDALONE_DOMAINS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(&key) {
-        return Arc::clone(existing);
-    }
-    let shared_atoms = Arc::new(dreamvm_core_word::AtomTable::with_bootstrap());
-    env.atoms.with_read_slice(|slice| {
-        for s in slice.iter().skip(1) {
-            let _ = shared_atoms.intern(s);
-        }
-    });
-    let dom = CoreResourceDomain::new(shared_atoms, Arc::new(env.resources.clone()));
-    map.insert(key, Arc::clone(&dom));
-    dom
 }
 
 struct VmProcessHost<'a> {
@@ -795,68 +774,47 @@ fn invoke_core_nif_on_env_local<'ctx, 'call, 'vm, F>(
 where
     F: for<'a> FnOnce(Env<'a>, &[Term<'a>]) -> NifResult<Term<'a>> + Send + 'static,
 {
-    let res_key = env.resources.table_id();
-    let vm_opt = match lookup_attached_vm_for_call(res_key, module) {
-        CallVmAdmission::Admitted(vm_state) => Some(vm_state),
+    // A VM that never attached a Rustler lease never ran this module's load,
+    // so its NIFs are not loaded, as in OTP.
+    let vm_state = match lookup_attached_vm_for_call(env.resources.table_id(), module) {
+        CallVmAdmission::Admitted(vm_state) => vm_state,
         CallVmAdmission::NotLoaded => {
             let not_loaded = RawWord::atom(env.atoms.intern("nif_not_loaded"));
             return raise_cold_raw(ExcClass::Error, not_loaded);
         }
-        CallVmAdmission::Standalone => None,
     };
-
-    let standalone_domain;
-    let domain: &Arc<CoreResourceDomain> = match &vm_opt {
-        Some(vm_state) => &vm_state.domain,
-        None => {
-            standalone_domain = standalone_domain_for_env(env);
-            &standalone_domain
-        }
-    };
+    let vm_state = &vm_state;
+    let domain = &vm_state.domain;
 
     let mut raised_out = None;
     let ret = match schedule {
-        SchedulerFlags::Normal => match &vm_opt {
-            Some(vm_state) => {
-                let host = VmProcessHost::new(vm_state, env.self_pid, env.reductions_remaining());
-                let call_ctx = NifCallCtx::new(
-                    env.ctx,
-                    &domain.atoms,
-                    &domain.table,
-                    Some(env.ets),
-                    host.caller_pid,
-                );
-                let ret = run_core_nif_on_ctx_with_host_ops(
-                    call_ctx,
-                    domain,
-                    Some(&host),
-                    args,
-                    &mut raised_out,
-                    nif_fn,
-                );
-                let charged = host.charged_reductions.get();
-                if charged > 0 {
-                    env.ctx.charge_work(charged);
-                }
-                ret
+        SchedulerFlags::Normal => {
+            let host = VmProcessHost::new(vm_state, env.self_pid, env.reductions_remaining());
+            let call_ctx = NifCallCtx::new(
+                env.ctx,
+                &domain.atoms,
+                &domain.table,
+                Some(env.ets),
+                host.caller_pid,
+            );
+            let ret = run_core_nif_on_ctx_with_host_ops(
+                call_ctx,
+                domain,
+                Some(&host),
+                args,
+                &mut raised_out,
+                nif_fn,
+            );
+            let charged = host.charged_reductions.get();
+            if charged > 0 {
+                env.ctx.charge_work(charged);
             }
-            None => {
-                let call_ctx =
-                    NifCallCtx::new(env.ctx, &domain.atoms, &domain.table, Some(env.ets), None);
-                run_core_nif_on_ctx_with_host_ops(
-                    call_ctx,
-                    domain,
-                    None,
-                    args,
-                    &mut raised_out,
-                    nif_fn,
-                )
-            }
-        },
-        SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match &vm_opt {
+            ret
+        }
+        SchedulerFlags::DirtyCpu | SchedulerFlags::DirtyIo => match env.self_pid.as_pid() {
             // The caller parks while its job runs off the scheduler, and the stub
             // re-runs on completion to take the result.
-            Some(vm_state) if env.self_pid.as_pid().is_some() => {
+            Some(_) => {
                 let caller = env.self_pid;
                 let finished = {
                     let mut calls = vm_state
@@ -901,13 +859,12 @@ where
                     }
                 }
             }
-            // A host without BEAM schedulers runs the job to completion here.
-            _ => {
-                let caller_pid = env.self_pid.as_pid().map(|_| env.self_pid);
+            // A call without a calling process runs the job to completion here.
+            None => {
                 let status = run_dirty_core_nif(
                     DirtyCallOpts {
                         flags: schedule,
-                        caller_pid,
+                        caller_pid: None,
                         caller_alive_on_resume: true,
                     },
                     env.ctx,
@@ -1535,6 +1492,23 @@ mod tests {
 
         drop(vm_state);
         drop(lease);
+    }
+
+    #[test]
+    fn nif_call_on_a_vm_without_a_lease_is_not_loaded() {
+        let atoms = AtomTable::with_bootstrap();
+        let resources = SharedColdResourceTable::new();
+        let mut owner = RegionOwner::with_capacity(256, 16);
+        let ret = run_nif_via_private(
+            &mut owner,
+            &atoms,
+            &resources,
+            "Elixir.NoLeaseProbe",
+            &[],
+            |env, _| Ok(1_i64.encode(env)),
+        );
+        assert!(ret.is_err());
+        assert_cold_exception_atom(&atoms, "nif_not_loaded");
     }
 
     #[test]

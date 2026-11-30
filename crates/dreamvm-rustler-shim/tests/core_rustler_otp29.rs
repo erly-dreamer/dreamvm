@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use dreamvm_core_actor::{DetachedTerm, SignalEnvelope};
+use dreamvm_core_bif::nif_rustler_bridge::{CoreVmRustlerCallbacks, attach_core_rustler_vm};
 use dreamvm_core_bif::{BifVal, CoreBifEnv, RegionOwnerBifExt};
 use dreamvm_core_exec::SimCluster;
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::ets::EtsRegistry;
-use dreamvm_core_word::RawWord;
+use dreamvm_core_word::{NodeIdentityTable, RawWord};
 use dreamvm_resources::in_caught_dispatch;
 use dreamvm_test::toolchain::OtpInstallation;
 
@@ -780,6 +781,33 @@ fn dual_v1_v2_rustler_macros_register_and_execute_directly_on_core_bif_env() {
         label: String,
     }
 
+    // NIF calls run through the VM's attached Rustler lease once the module loads.
+    let lease = attach_core_rustler_vm(
+        domain.table.table_id(),
+        CoreVmRustlerCallbacks {
+            atoms: Arc::clone(&domain.atoms),
+            nodes: Arc::new(NodeIdentityTable::new()),
+            resources: (*domain.table).clone(),
+            is_alive: Arc::new(|_| true),
+            whereis: Arc::new(|_| None),
+            send_slab: Arc::new(|_, _| true),
+            dirty_done: Arc::new(|_| true),
+            active_export: Arc::new(|_, _, _| false),
+            make_export_stub: Arc::new(|_, _, _| {}),
+            local_node: Arc::new(|| "nonode@nohost".to_owned()),
+            dev_reload_enabled: Arc::new(|| false),
+        },
+    )
+    .expect("the Rustler runtime adapter is linked");
+    let loaded = lease.on_module_load(
+        "Elixir.Wave4DualNif",
+        RawWord::pid(1, 0),
+        &mut owner,
+        RawWord::nil(),
+        false,
+    );
+    assert!(matches!(loaded, Some(Ok(()))));
+
     let ((normal_label, normal_total), _) = owner
         .with_bif_ctx(|ctx| {
             // Build `Elixir.Wave4DualNif.Order` struct + unit_price on `ctx` via `core_rustler`
@@ -795,8 +823,8 @@ fn dual_v1_v2_rustler_macros_register_and_execute_directly_on_core_bif_env() {
             let price_val = BifVal::small(25);
 
             // Invoke the unchanged `#[rustler::nif]` function via its `CoreBifRegistration`!
-            let mut core_env =
-                CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &domain.atoms, &ets);
+            // No calling process: the dirty NIF runs to completion inline.
+            let mut core_env = CoreBifEnv::with_defaults(ctx, RawWord::nil(), &domain.atoms, &ets);
             core_env.resources = &domain.table;
             let ret = (normal_reg.func)(&mut core_env, &[order_val, price_val]);
             let tup_val = ret.into_result().expect("dual normal NIF returned ok");
