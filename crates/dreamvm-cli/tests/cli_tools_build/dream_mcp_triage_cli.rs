@@ -378,3 +378,74 @@ process_discount(_Bad) ->
         "oversized Content-Length must fail fast"
     );
 }
+
+#[test]
+fn mcp_sim_check_reports_halt_turn_limit_and_duplicate_modules_on_real_beams() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("discover OTP");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("sim_halter.erl"),
+        "-module(sim_halter).\n-export([run/0]).\nrun() -> erlang:halt(7).\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("sim_spinner.erl"),
+        "-module(sim_spinner).\n-export([run/0]).\nrun() -> run().\n",
+    )
+    .unwrap();
+    let ebin_a = tmp.path().join("ebin_a");
+    let ebin_b = tmp.path().join("ebin_b");
+    std::fs::create_dir_all(&ebin_a).unwrap();
+    std::fs::create_dir_all(&ebin_b).unwrap();
+    for m in ["sim_halter", "sim_spinner"] {
+        let st = Command::new(otp.executable("erlc").expect("erlc"))
+            .arg("-o")
+            .arg(&ebin_a)
+            .arg(src.join(format!("{m}.erl")))
+            .stdin(Stdio::null())
+            .status()
+            .expect("erlc");
+        assert!(st.success());
+    }
+    std::fs::copy(
+        ebin_a.join("sim_halter.beam"),
+        ebin_b.join("sim_halter.beam"),
+    )
+    .unwrap();
+
+    let call = |id: u64, module: &str, pa: &[&std::path::Path]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+        cmd.args(["mcp", "--stdio"]);
+        for p in pa {
+            cmd.arg("--pa").arg(p);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp");
+        let req = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": "dreamvm_sim_check",
+                        "arguments": { "module": module, "function": "run" } }
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let line = String::from_utf8(out.stdout).unwrap();
+        let v: Value = serde_json::from_str(line.lines().next().expect("response")).unwrap();
+        v["result"]["structuredContent"].clone()
+    };
+
+    assert_eq!(call(1, "sim_halter", &[&ebin_a])["outcome"], "halted:7");
+    assert_eq!(
+        call(2, "sim_spinner", &[&ebin_a])["outcome"],
+        "turn_limit_reached"
+    );
+    let dup = call(3, "sim_halter", &[&ebin_a, &ebin_b]);
+    assert_eq!(dup["error"], "invalid_beam_path", "{dup}");
+}

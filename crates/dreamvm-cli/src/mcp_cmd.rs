@@ -150,7 +150,7 @@ const VERB_MANIFEST: &[VerbDescriptor] = &[
     },
     VerbDescriptor {
         name: "dreamvm_debug_arm_shadow",
-        description: "Arm per-actor ShadowRing tail-call recording on a target process.",
+        description: "Plan per-actor ShadowRing tail-call recording on a target process: returns the dreamvm_debug call to evaluate on a live node; nothing is armed by this server.",
         capability: VerbCapability::Mutating,
         runtime_cost: VerbRuntimeCost::O1,
         payload_class: VerbPayloadClass::Scalar,
@@ -180,7 +180,15 @@ pub(crate) struct McpSession {
 
 impl McpSession {
     pub(crate) fn new(args: &McpArgs) -> Result<Self, String> {
-        let dump = if let Some(ref p) = args.dump {
+        // Resolve a symlinked dump once so a saved annotation lands on the real file.
+        let dump_path = match args.dump {
+            Some(ref p) => Some(
+                std::fs::canonicalize(p)
+                    .map_err(|e| format!("cannot resolve {}: {e}", p.display()))?,
+            ),
+            None => None,
+        };
+        let dump = if let Some(ref p) = dump_path {
             let raw = std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
             Some(
                 read_crashdump(raw.as_slice())
@@ -194,7 +202,7 @@ impl McpSession {
             client_id: String::from("mcp-client"),
             allow_mutating: args.allow_mutating,
             dev_mode: args.dev_mode,
-            dump_path: args.dump.clone(),
+            dump_path,
             dump,
             beam_paths: args.beam_paths.clone(),
             sections_already_read: BTreeSet::new(),
@@ -283,9 +291,7 @@ impl McpSession {
                         "next_verbs": ["dreamvm_snapshot_query"]
                     }));
                 };
-                let inc_id = args
-                    .get("incident_id")
-                    .and_then(Value::as_u64)
+                let inc_id = optional_u64(args, "incident_id")?
                     .or_else(|| dump.incidents.first().map(|i| i.incident_id))
                     .unwrap_or(1);
                 let section = args
@@ -448,9 +454,7 @@ impl McpSession {
                         "next_verbs": ["dreamvm_snapshot_query"]
                     }));
                 };
-                let inc_id = args
-                    .get("incident_id")
-                    .and_then(Value::as_u64)
+                let inc_id = optional_u64(args, "incident_id")?
                     .or_else(|| dump.incidents.first().map(|i| i.incident_id))
                     .unwrap_or(1);
                 let known_incident_ids: Vec<u64> =
@@ -573,15 +577,16 @@ impl McpSession {
                     .get("target")
                     .and_then(Value::as_str)
                     .unwrap_or("<0.1.0>");
-                let scope = match args.get("scope").and_then(Value::as_str) {
-                    None | Some("process") => FreezeScope::Process,
-                    Some("tree") => FreezeScope::Tree,
-                    Some("node") => FreezeScope::Node,
+                let scope = match args.get("scope") {
+                    None => FreezeScope::Process,
+                    Some(Value::String(s)) if s == "process" => FreezeScope::Process,
+                    Some(Value::String(s)) if s == "tree" => FreezeScope::Tree,
+                    Some(Value::String(s)) if s == "node" => FreezeScope::Node,
                     Some(other) => {
                         return Err(json!({
                             "error": "invalid_scope",
                             "scope": other,
-                            "reason": "scope must be one of: process, tree, node",
+                            "reason": "scope must be one of the strings: process, tree, node",
                         }));
                     }
                 };
@@ -617,6 +622,17 @@ impl McpSession {
                 }
             }));
         };
+        let params_ok = req.get("params").is_none_or(Value::is_object);
+        if !params_ok || (method == "notifications/initialized" && id.is_some()) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32600,
+                    "message": "invalid request: \"params\" must be an object when present, and notifications/initialized takes no \"id\""
+                }
+            }));
+        }
         let params = req.get("params").unwrap_or(&Value::Null);
 
         if method == "notifications/initialized" || id.is_none() {
@@ -771,8 +787,9 @@ fn run_counterfactual_sim(
 ) -> Result<Value, Value> {
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let mut cs = CodeServer::new();
+    let mut loaded: BTreeMap<u32, PathBuf> = BTreeMap::new();
     for p in beam_paths {
-        preload_sim_beams(&atoms, &mut cs, p).map_err(|reason| {
+        preload_sim_beams(&atoms, &mut cs, p, &mut loaded).map_err(|reason| {
             json!({
                 "error": "invalid_beam_path",
                 "reason": reason,
@@ -797,11 +814,13 @@ fn run_counterfactual_sim(
             }
         })
         .unwrap_or_else(|| {
-            String::from(if turns >= SIM_TURN_LIMIT {
-                "turn_limit_reached"
+            if let Some(code) = sim.halt_status() {
+                format!("halted:{code}")
+            } else if turns >= SIM_TURN_LIMIT {
+                String::from("turn_limit_reached")
             } else {
-                "quiescent_waiting"
-            })
+                String::from("quiescent_waiting")
+            }
         });
     Ok(json!({
         "seed": seed,
@@ -818,8 +837,14 @@ fn run_counterfactual_sim(
 const SIM_TURN_LIMIT: usize = 20_000;
 
 /// Registers every `.beam` file under `path` (a file, or a directory read in
-/// name order) and names the first path that cannot be read or loaded.
-fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) -> Result<(), String> {
+/// name order) and names the first path that cannot be read or loaded. `loaded` spans every path
+/// of one request, so a module defined twice anywhere in it is rejected.
+fn preload_sim_beams(
+    atoms: &AtomTable,
+    cs: &mut CodeServer,
+    path: &Path,
+    loaded: &mut BTreeMap<u32, PathBuf>,
+) -> Result<(), String> {
     let mut files = Vec::new();
     if path.is_dir() {
         let entries = std::fs::read_dir(path)
@@ -841,7 +866,6 @@ fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) -> Res
             path.display()
         ));
     }
-    let mut loaded: BTreeMap<u32, PathBuf> = BTreeMap::new();
     for file in files {
         let bytes =
             std::fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
@@ -859,19 +883,35 @@ fn preload_sim_beams(atoms: &AtomTable, cs: &mut CodeServer, path: &Path) -> Res
     Ok(())
 }
 
-/// Replaces `path` with `bytes` through a sibling temporary file and a rename,
-/// so a failed write leaves the existing file untouched.
+/// Replaces `path` with `bytes` through a temporary file in the same directory and a rename, so
+/// a failed write leaves the existing file untouched. The replacement keeps the original's
+/// permissions.
 fn replace_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let permissions = std::fs::metadata(path)?.permissions();
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().set_permissions(permissions)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Reads an optional unsigned integer argument; a supplied value of any other type is an error.
+fn optional_u64(args: &Value, key: &str) -> Result<Option<u64>, Value> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            json!({
+                "error": "invalid_argument",
+                "argument": key,
+                "reason": format!("{key} must be a non-negative integer, got {v}"),
+            })
+        }),
     }
-    result
 }
 
 fn unix_time_ns() -> u64 {
@@ -1174,5 +1214,68 @@ mod tests {
             s.handle_rpc(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn persisted_annotation_keeps_permissions_and_follows_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, real) = session(tmp.path(), true);
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join("link.dump");
+        symlink(&real, &link).unwrap();
+        let args = McpArgs {
+            stdio: true,
+            listen: None,
+            allow_remote: false,
+            dump: Some(link.clone()),
+            beam_paths: Vec::new(),
+            allow_mutating: true,
+            dev_mode: false,
+            session_id: "s".to_owned(),
+        };
+        let mut s = McpSession::new(&args).unwrap();
+        assert_eq!(annotate(&mut s, 7).unwrap()["persisted"], true);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let disk = read_crashdump(std::fs::read(&real).unwrap().as_slice()).unwrap();
+        assert_eq!(disk.incidents[0].annotations.len(), 1);
+    }
+
+    #[test]
+    fn supplied_arguments_of_the_wrong_type_are_rejected_not_defaulted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), true);
+        let err = s
+            .call_tool("dreamvm_incident_annotate", &json!({ "incident_id": "99" }))
+            .unwrap_err();
+        assert_eq!(err["error"], "invalid_argument");
+        assert!(s.dump.as_ref().unwrap().incidents[0].annotations.is_empty());
+        let err = s
+            .call_tool("dreamvm_debug_freeze", &json!({ "scope": null }))
+            .unwrap_err();
+        assert_eq!(err["error"], "invalid_scope");
+    }
+
+    #[test]
+    fn params_must_be_an_object_and_initialized_takes_no_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(tmp.path(), false);
+        let r = s
+            .handle_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": 42 }))
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+        let r = s
+            .handle_rpc(
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "notifications/initialized" }),
+            )
+            .unwrap();
+        assert_eq!(r["error"]["code"], -32600);
     }
 }
