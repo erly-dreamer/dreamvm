@@ -430,79 +430,192 @@ fn anno_default_is_line_zero() {
 // sources.
 
 // ---------------------------------------------------------------------------
-// NestingTooDeep
+// NestingTooDeep and ListTooLong
 // ---------------------------------------------------------------------------
 
-/// `f() -> [1, 1, ..., 1].` with `elements` list elements: the body nests
-/// one `cons` per element plus the closing `nil`.
-fn function_returning_list(elements: usize) -> Term {
-    let one = || small_int(1);
-    let mut body = tuple(vec![term_atom("nil"), one()]);
-    for _ in 0..elements {
-        let head = tuple(vec![term_atom("integer"), one(), one()]);
-        body = tuple(vec![term_atom("cons"), one(), head, body]);
-    }
-    let clause = tuple(vec![
+fn one() -> Term {
+    small_int(1)
+}
+
+fn atom_expr(name: &str) -> Term {
+    tuple(vec![term_atom("atom"), one(), term_atom(name)])
+}
+
+fn clause(patterns: Vec<Term>, body: Term) -> Term {
+    tuple(vec![
         term_atom("clause"),
         one(),
-        Term::Nil,
+        if patterns.is_empty() {
+            Term::Nil
+        } else {
+            list(patterns)
+        },
         Term::Nil,
         list(vec![body]),
-    ]);
+    ])
+}
+
+fn function(body: Term) -> Term {
     tuple(vec![
         term_atom("function"),
         one(),
         term_atom("f"),
         small_int(0),
-        list(vec![clause]),
+        list(vec![clause(vec![], body)]),
     ])
 }
 
-/// `-type t() :: [[...[integer()]...]].` with `levels` list types.
-fn nested_list_type(levels: usize) -> Term {
-    let one = || small_int(1);
-    let mut ty = tuple(vec![
-        term_atom("type"),
-        one(),
-        term_atom("integer"),
-        Term::Nil,
-    ]);
-    for _ in 0..levels {
-        ty = tuple(vec![
+/// Wrap `inner` in one level of the shapes that need the most stack per
+/// level.
+fn wrap(shape: &str, inner: Term) -> Term {
+    match shape {
+        "fun" => tuple(vec![
+            term_atom("fun"),
+            one(),
+            tuple(vec![
+                term_atom("clauses"),
+                list(vec![clause(vec![], inner)]),
+            ]),
+        ]),
+        "map" => tuple(vec![
+            term_atom("map"),
+            one(),
+            list(vec![tuple(vec![
+                term_atom("map_field_assoc"),
+                one(),
+                atom_expr("k"),
+                inner,
+            ])]),
+        ]),
+        "case" => tuple(vec![
+            term_atom("case"),
+            one(),
+            atom_expr("x"),
+            list(vec![clause(
+                vec![tuple(vec![term_atom("var"), one(), term_atom("_")])],
+                inner,
+            )]),
+        ]),
+        "record" => tuple(vec![
+            term_atom("record"),
+            one(),
+            term_atom("r"),
+            list(vec![tuple(vec![
+                term_atom("record_field"),
+                one(),
+                atom_expr("f"),
+                inner,
+            ])]),
+        ]),
+        "bin" => tuple(vec![
+            term_atom("bin"),
+            one(),
+            list(vec![tuple(vec![
+                term_atom("bin_element"),
+                one(),
+                inner,
+                term_atom("default"),
+                term_atom("default"),
+            ])]),
+        ]),
+        "map_type" => tuple(vec![
             term_atom("type"),
             one(),
-            term_atom("list"),
-            list(vec![ty]),
-        ]);
+            term_atom("map"),
+            list(vec![tuple(vec![
+                term_atom("type"),
+                one(),
+                term_atom("map_field_assoc"),
+                list(vec![atom_expr("k"), inner]),
+            ])]),
+        ]),
+        other => panic!("unknown shape {other}"),
     }
-    attribute(one(), "type", tuple(vec![term_atom("t"), ty, Term::Nil]))
 }
 
-#[test]
-fn nesting_up_to_the_limit_parses_and_past_it_is_an_error() {
-    let limit = erly_syntax::MAX_NESTING_DEPTH;
-    // An unoptimized build needs several times the stack per level that an
-    // optimized one does, so give the reader room under any profile.
+/// A form nesting `levels` levels of `shape` around an innermost leaf.
+fn nested_form(shape: &str, levels: usize) -> Term {
+    if shape == "map_type" {
+        let mut ty = tuple(vec![
+            term_atom("type"),
+            one(),
+            term_atom("integer"),
+            Term::Nil,
+        ]);
+        for _ in 1..levels {
+            ty = wrap(shape, ty);
+        }
+        return attribute(one(), "type", tuple(vec![term_atom("t"), ty, Term::Nil]));
+    }
+    let mut expr = atom_expr("ok");
+    for _ in 1..levels {
+        expr = wrap(shape, expr);
+    }
+    function(expr)
+}
+
+/// `f() -> [{0}, {1}, ...].` with `elements` list elements.
+fn function_returning_list(elements: usize) -> Term {
+    let mut body = tuple(vec![term_atom("nil"), one()]);
+    for i in (0..elements).rev() {
+        let value = tuple(vec![term_atom("integer"), one(), Term::Integer(i as i32)]);
+        let head = tuple(vec![term_atom("tuple"), one(), list(vec![value])]);
+        body = tuple(vec![term_atom("cons"), one(), head, body]);
+    }
+    function(body)
+}
+
+/// Run `check` on a thread with the stack the readers document.
+fn on_reader_stack(check: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || {
-            let form = parse_form(function_returning_list(limit - 1)).unwrap();
-            assert!(print_form(&form).starts_with("f() ->"));
-
-            let err = parse_form(function_returning_list(limit)).unwrap_err();
-            assert!(
-                matches!(err, ParseError::NestingTooDeep { limit: l } if l == limit),
-                "{err:?}"
-            );
-
-            parse_form(nested_list_type(limit - 1)).unwrap();
-            let err = parse_form(nested_list_type(limit)).unwrap_err();
-            assert!(
-                matches!(err, ParseError::NestingTooDeep { limit: l } if l == limit),
-                "{err:?}"
-            );
-        })
+        .stack_size(erly_syntax::READER_STACK_SIZE)
+        .spawn(check)
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Parse, print, run a rewrite pass over, clone, and drop `form`: every
+/// walk a parsed tree gets.
+fn exercise(form: Term) -> Result<(), ParseError> {
+    use erly_syntax::erl_ast::Module;
+    use erly_syntax::erl_rewrite::{ConstantFold, run_passes};
+    let form = parse_form(form)?;
+    print_form(&form);
+    let name: Atom = "m".parse().unwrap();
+    let module = Module {
+        name: name.clone(),
+        forms: vec![form],
+    };
+    let folded = run_passes(module.clone(), &[&ConstantFold]).unwrap();
+    drop((module, folded));
+    Ok(())
+}
+
+#[test]
+fn the_heaviest_shapes_fit_the_reader_stack_at_the_nesting_limit() {
+    let limit = erly_syntax::MAX_NESTING_DEPTH;
+    on_reader_stack(move || {
+        for shape in ["fun", "map", "case", "record", "bin", "map_type"] {
+            exercise(nested_form(shape, limit)).unwrap_or_else(|e| panic!("{shape}: {e}"));
+            let err = exercise(nested_form(shape, limit + 1)).unwrap_err();
+            assert!(
+                matches!(err, ParseError::NestingTooDeep { limit: l } if l == limit),
+                "{shape}: {err:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn list_length_is_bounded_separately_from_nesting() {
+    let limit = erly_syntax::MAX_LIST_LENGTH;
+    on_reader_stack(move || {
+        exercise(function_returning_list(limit)).unwrap();
+        let err = exercise(function_returning_list(limit + 1)).unwrap_err();
+        assert!(
+            matches!(err, ParseError::ListTooLong { limit: l } if l == limit),
+            "{err:?}"
+        );
+    });
 }

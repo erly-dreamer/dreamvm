@@ -65,11 +65,14 @@
 //! ## Runtime stance and limitations
 //!
 //! Decoding and rendering run in memory and return [`CoreErlangError`]
-//! for unsupported shapes they encounter. Decoding recurses once per
-//! nested node and rejects input nested past
-//! [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH), so a decoded
-//! [`Module`] is safe to render and drop. A tree built by hand is not
-//! checked; keep it within the same depth.
+//! for unsupported shapes they encounter. Decoding, rendering, and
+//! dropping a [`Module`] all recurse once per nested cerl node. Decoding
+//! rejects nodes nested past [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH),
+//! and within that bound all three fit a
+//! [`READER_STACK_SIZE`](crate::READER_STACK_SIZE) thread. The term inside
+//! a `c_literal` is not counted and renders recursively too, so a very
+//! deeply nested literal still needs a deeper stack. A tree built by hand
+//! is not checked.
 //!
 //! The crate decodes the ETF representation of Core Erlang; it does
 //! not parse Core Erlang source text. [`render`]'s layout matches

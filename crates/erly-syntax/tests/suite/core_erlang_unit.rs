@@ -1271,12 +1271,48 @@ fn annotation_errors_name_the_enclosing_node() {
 // Nesting bound
 // ---------------------------------------------------------------------------
 
-/// A definition whose `fun` body is `cons_levels` nested `c_cons` nodes
-/// ending in a literal: `1 + cons_levels + 1` levels of cerl nodes.
-fn module_nesting(cons_levels: usize) -> Term {
+/// Wrap `inner` in one level of `shape`.
+fn core_wrap(shape: &str, inner: Term) -> Term {
+    match shape {
+        "c_cons" => Term::Tuple(vec![atom_term("c_cons"), nil(), c_literal_atom("x"), inner]),
+        "c_case" => Term::Tuple(vec![
+            atom_term("c_case"),
+            nil(),
+            c_literal_atom("x"),
+            proper_list(vec![c_clause(inner)]),
+        ]),
+        "c_fun" => c_fun_0(inner),
+        "c_let" => Term::Tuple(vec![
+            atom_term("c_let"),
+            nil(),
+            proper_list(vec![c_var_atom("X")]),
+            c_literal_atom("x"),
+            inner,
+        ]),
+        "c_try" => Term::Tuple(vec![
+            atom_term("c_try"),
+            nil(),
+            inner,
+            proper_list(vec![c_var_atom("X")]),
+            c_var_atom("X"),
+            proper_list(vec![c_var_atom("C"), c_var_atom("R"), c_var_atom("S")]),
+            c_literal_atom("error"),
+        ]),
+        other => panic!("unknown shape {other}"),
+    }
+}
+
+/// Cerl nodes one `core_wrap` level adds on the path to its innermost node.
+fn core_levels(shape: &str) -> usize {
+    if shape == "c_case" { 2 } else { 1 }
+}
+
+/// A definition whose `fun` body wraps a literal in `wraps` levels of
+/// `shape`: `2 + wraps * core_levels(shape)` cerl nodes deep.
+fn module_nesting(shape: &str, wraps: usize) -> Term {
     let mut node = c_literal_atom("end");
-    for _ in 0..cons_levels {
-        node = Term::Tuple(vec![atom_term("c_cons"), nil(), c_literal_atom("x"), node]);
+    for _ in 0..wraps {
+        node = core_wrap(shape, node);
     }
     module_with_body("m", "f", node)
 }
@@ -1284,19 +1320,21 @@ fn module_nesting(cons_levels: usize) -> Term {
 #[test]
 fn nesting_up_to_the_limit_decodes_and_past_it_is_an_error() {
     let limit = erly_syntax::MAX_NESTING_DEPTH;
-    let at_limit = module_nesting(limit - 2);
-    let past_limit = module_nesting(limit - 1);
-    // An unoptimized build needs several times the stack per level that an
-    // optimized one does, so give the reader room under any profile.
     std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
+        .stack_size(erly_syntax::READER_STACK_SIZE)
         .spawn(move || {
-            let module = from_term(&at_limit).unwrap();
-            render(&module).unwrap();
-            assert_eq!(
-                from_term(&past_limit),
-                Err(CoreErlangError::NestingTooDeep { limit })
-            );
+            for shape in ["c_cons", "c_case", "c_fun", "c_let", "c_try"] {
+                // As deep as fits within the limit, then one wrap more.
+                let wraps = (limit - 2) / core_levels(shape);
+                let module = from_term(&module_nesting(shape, wraps))
+                    .unwrap_or_else(|e| panic!("{shape}: {e}"));
+                render(&module).unwrap_or_else(|e| panic!("{shape}: {e}"));
+                assert_eq!(
+                    from_term(&module_nesting(shape, wraps + 1)),
+                    Err(CoreErlangError::NestingTooDeep { limit }),
+                    "{shape}"
+                );
+            }
         })
         .unwrap()
         .join()

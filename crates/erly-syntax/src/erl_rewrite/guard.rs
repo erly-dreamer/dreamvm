@@ -86,7 +86,16 @@ fn is_gexpr(expr: &Expr) -> bool {
         | Expr::Nil { .. } => true,
 
         // Containers.
-        Expr::Cons { head, tail, .. } => is_gexpr(head) && is_gexpr(tail),
+        Expr::Cons { .. } => {
+            let mut rest = expr;
+            while let Expr::Cons { head, tail, .. } = rest {
+                if !is_gexpr(head) {
+                    return false;
+                }
+                rest = tail;
+            }
+            is_gexpr(rest)
+        }
         Expr::Tuple { elements, .. } => is_gexpr_list(elements),
         Expr::Map { entries, .. } => is_map_fields(entries),
         Expr::MapUpdate { base, entries, .. } => is_gexpr(base) && is_map_fields(entries),

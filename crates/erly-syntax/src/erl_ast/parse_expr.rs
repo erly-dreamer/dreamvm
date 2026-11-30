@@ -23,7 +23,7 @@ use crate::erl_ast::expr::{
     BinElement, BinOpKind, BinTypeSpec, Clause, Expr, MapEntry, MapEntryKind, Qualifier,
     ReceiveAfter, RecordFieldInit, UnaryOpKind,
 };
-use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
+use crate::nesting::{MAX_LIST_LENGTH, MAX_NESTING_DEPTH, Nesting};
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -313,12 +313,36 @@ fn parse_tuple_expr(term: Term) -> Result<Expr, ParseError> {
 }
 
 fn parse_cons_expr(term: Term) -> Result<Expr, ParseError> {
-    // {cons, ANNO, Head, Tail}
-    let mut elems = untagged(term, 4, "cons")?;
-    let anno = decode_anno(elems.next_field())?;
-    let head = Box::new(parse_expr(elems.next_field())?);
-    let tail = Box::new(parse_expr(elems.next_field())?);
-    Ok(Expr::Cons { head, tail, anno })
+    // {cons, ANNO, Head, Tail}. A list literal is a chain of cons tails, so
+    // the tails are read in a loop: list length costs no nesting depth, and
+    // is bounded by MAX_LIST_LENGTH instead.
+    let mut cells = Vec::new();
+    let mut next = term;
+    let last_tail = loop {
+        let mut elems = untagged(next, 4, "cons")?;
+        let anno = decode_anno(elems.next_field())?;
+        let head = parse_expr(elems.next_field())?;
+        cells.push((anno, head));
+        if cells.len() > MAX_LIST_LENGTH {
+            return Err(ParseError::ListTooLong {
+                limit: MAX_LIST_LENGTH,
+            });
+        }
+        let tail = elems.next_field();
+        if tuple_tag(&tail).is_some_and(|tag| tag.as_str() == "cons") {
+            next = tail;
+        } else {
+            break parse_expr(tail)?;
+        }
+    };
+    Ok(cells
+        .into_iter()
+        .rev()
+        .fold(last_tail, |tail, (anno, head)| Expr::Cons {
+            head: Box::new(head),
+            tail: Box::new(tail),
+            anno,
+        }))
 }
 
 fn parse_map_expr(term: Term) -> Result<Expr, ParseError> {

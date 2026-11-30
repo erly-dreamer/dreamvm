@@ -50,9 +50,13 @@ use crate::erl_ast::parse_type::{parse_function_type, parse_type_expr};
 /// present. Any malformed form surfaces a typed [`ParseError`]
 /// variant; the parser never panics on user input. Expressions or types
 /// nested deeper than [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH)
-/// return [`ParseError::NestingTooDeep`], so a parsed [`Module`] is safe
-/// to print and drop.
+/// return [`ParseError::NestingTooDeep`], and a list longer than
+/// [`MAX_LIST_LENGTH`](crate::MAX_LIST_LENGTH) returns
+/// [`ParseError::ListTooLong`]. Parsing, and printing or dropping the
+/// result, recurse per nesting level and need a
+/// [`READER_STACK_SIZE`](crate::READER_STACK_SIZE) stack at those bounds.
 ///
+/// [`ParseError::ListTooLong`]: crate::erl_ast::ParseError::ListTooLong
 /// [`Module`]: crate::erl_ast::Module
 /// [`ParseError::NestingTooDeep`]: crate::erl_ast::ParseError::NestingTooDeep
 /// [`ParseError::ModuleAttributeMissing`]: crate::erl_ast::ParseError::ModuleAttributeMissing

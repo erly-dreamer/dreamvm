@@ -1223,26 +1223,35 @@ fn instrument_expr_every_line(
                 .collect::<Result<Vec<_>, RewriteError>>()?;
             Ok(Expr::Tuple { elements, anno })
         }
+        // A list's tails are instrumented in a loop, so its length costs
+        // no stack.
         Expr::Cons { head, tail, anno } => {
-            let head = Box::new(instrument_expr_every_line(
-                *head,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                site_counter,
-            )?);
-            let tail = Box::new(instrument_expr_every_line(
-                *tail,
-                bump,
-                module,
-                function,
-                arity,
-                clause_index,
-                site_counter,
-            )?);
-            Ok(Expr::Cons { head, tail, anno })
+            let mut instrument = |expr| {
+                instrument_expr_every_line(
+                    expr,
+                    bump,
+                    module,
+                    function,
+                    arity,
+                    clause_index,
+                    site_counter,
+                )
+            };
+            let mut cells = vec![(instrument(*head)?, anno)];
+            let mut rest = *tail;
+            while let Expr::Cons { head, tail, anno } = rest {
+                cells.push((instrument(*head)?, anno));
+                rest = *tail;
+            }
+            let last = instrument(rest)?;
+            Ok(cells
+                .into_iter()
+                .rev()
+                .fold(last, |tail, (head, anno)| Expr::Cons {
+                    head: Box::new(head),
+                    tail: Box::new(tail),
+                    anno,
+                }))
         }
         Expr::Map { entries, anno } => {
             let entries = instrument_map_entries_every_line(

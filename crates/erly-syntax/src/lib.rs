@@ -58,4 +58,4 @@ pub use dialect::Dialect;
 #[cfg(feature = "erlang")]
 pub use erl_ast::{Form, Module, parse_form, parse_forms, print_form, print_module};
 #[cfg(feature = "erlang")]
-pub use nesting::MAX_NESTING_DEPTH;
+pub use nesting::{MAX_LIST_LENGTH, MAX_NESTING_DEPTH, READER_STACK_SIZE};

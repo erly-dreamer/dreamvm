@@ -87,10 +87,15 @@
 //! accepted. Malformed input surfaces a typed [`ParseError`] rather
 //! than panicking; no value is fabricated to keep the decoder going.
 //!
-//! The parser recurses once per nested expression or type and rejects
-//! input nested past [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH), so
-//! a parsed AST is safe to print, rewrite, and drop. An AST built by
-//! hand is not checked; keep it within the same depth.
+//! The parser, the printer, the rewrite passes, `Clone`, and `Drop` all
+//! recurse once per nested expression or type. The parser rejects input
+//! nested past [`MAX_NESTING_DEPTH`](crate::MAX_NESTING_DEPTH) or with a
+//! list longer than [`MAX_LIST_LENGTH`](crate::MAX_LIST_LENGTH), and within
+//! those bounds all of them fit a
+//! [`READER_STACK_SIZE`](crate::READER_STACK_SIZE) thread. Attribute values
+//! are plain terms: they are not counted and print recursively, so a very
+//! deeply nested attribute value still needs a deeper stack. An AST built
+//! by hand is not checked.
 
 mod anno;
 mod decode_helpers;

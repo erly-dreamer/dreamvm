@@ -114,6 +114,12 @@ pub enum ParseError {
         /// The nesting limit that was exceeded.
         limit: usize,
     },
+    /// A list expression or pattern has more than
+    /// [`MAX_LIST_LENGTH`](crate::MAX_LIST_LENGTH) elements.
+    ListTooLong {
+        /// The element limit that was exceeded.
+        limit: usize,
+    },
     /// `-module/1` not present in the form list. Treated as fatal:
     /// every Erlang module is required to carry exactly one
     /// `-module/1` attribute.
@@ -277,6 +283,9 @@ impl fmt::Display for ParseError {
                     f,
                     "expressions or types nest deeper than the reader limit of {limit}"
                 )
+            }
+            ParseError::ListTooLong { limit } => {
+                write!(f, "list has more than the reader limit of {limit} elements")
             }
             ParseError::ModuleAttributeMissing => f.write_str("-module attribute missing"),
             ParseError::DuplicateModuleAttribute => f.write_str("duplicate -module attribute"),

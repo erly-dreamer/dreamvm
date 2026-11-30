@@ -204,11 +204,32 @@ fn walk_expr(
             elements: walk_exprs(elements, f, mode)?,
             anno,
         },
-        Expr::Cons { head, tail, anno } => Expr::Cons {
-            head: Box::new(walk_expr(*head, f, mode)?),
-            tail: Box::new(walk_expr(*tail, f, mode)?),
-            anno,
-        },
+        // A list walks its tails in a loop, so its length costs no stack.
+        // The order matches recursion: heads first to last, then the final
+        // tail, then `f` on each inner cell from the last to the first (the
+        // outermost cell reaches `f` below like any other node).
+        Expr::Cons { head, tail, anno } => {
+            let head = walk_expr(*head, f, mode)?;
+            let mut inner = Vec::new();
+            let mut rest = *tail;
+            while let Expr::Cons { head, tail, anno } = rest {
+                inner.push((walk_expr(*head, f, mode)?, anno));
+                rest = *tail;
+            }
+            let mut tail = walk_expr(rest, f, mode)?;
+            for (head, anno) in inner.into_iter().rev() {
+                tail = f(Expr::Cons {
+                    head: Box::new(head),
+                    tail: Box::new(tail),
+                    anno,
+                })?;
+            }
+            Expr::Cons {
+                head: Box::new(head),
+                tail: Box::new(tail),
+                anno,
+            }
+        }
         Expr::Map { entries, anno } => Expr::Map {
             entries: walk_map_entries(entries, f, mode)?,
             anno,

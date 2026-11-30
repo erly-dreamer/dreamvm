@@ -266,7 +266,12 @@ fn collect_vars_in_expr(expr: &Expr, vars: &mut HashSet<Atom>) {
         Expr::Tuple { elements, .. } => collect_vars_in_exprs(elements, vars),
         Expr::Cons { head, tail, .. } => {
             collect_vars_in_expr(head, vars);
-            collect_vars_in_expr(tail, vars);
+            let mut rest = tail.as_ref();
+            while let Expr::Cons { head, tail, .. } = rest {
+                collect_vars_in_expr(head, vars);
+                rest = tail;
+            }
+            collect_vars_in_expr(rest, vars);
         }
         Expr::Map { entries, .. } => {
             for e in entries {

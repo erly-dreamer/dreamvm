@@ -10,14 +10,14 @@
 // and compares it to the original Module under the equivalence relation
 // defined in `erly-syntax` and print.rs:1-9:
 //
-//   Anno-erased AST + literal canonicalisation + parenthesisation-ignored.
+//   Anno-erased AST + Char-as-Integer + parenthesisation-ignored.
 //
 // Specifically:
 //   - Every Anno is replaced with Anno::default() before comparison.
 //     The pretty-printer emits no line numbers; OTP assigns its own on
 //     recompile, so the line values will differ.
-//   - Cons chains of Integer codepoints terminated by Nil are normalised
-//     to Expr::String, so a string and the integer list it denotes unify.
+//   - Expr::Char is normalised to Expr::Integer; the printer writes a
+//     character as its integer value.
 //   - Form::File paths are normalised to basename only.  The probe's
 //     normalise_file_attrs does this on the ETF before sending it back;
 //     we do the same to the original Module so both sides carry just the
@@ -71,6 +71,9 @@ static RECORDS_AND_SPECS_BEAM: &[u8] = include_bytes!("../fixtures/records_and_s
 // escaped and non-ASCII strings in lists and binary segments, bitstring
 // attribute values, and folded type constants.
 static PRINTER_SYNTAX_BEAM: &[u8] = include_bytes!("../fixtures/printer_syntax.beam");
+// A 1,200-element list literal: longer than the nesting bound, which list
+// length does not count against.
+static LONG_LIST_BEAM: &[u8] = include_bytes!("../fixtures/long_list.beam");
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -119,6 +122,18 @@ fn records_and_specs_round_trips() {
 #[test]
 fn printer_syntax_round_trips() {
     assert_round_trips(PRINTER_SYNTAX_BEAM, "printer_syntax");
+}
+
+#[test]
+fn long_list_round_trips() {
+    // Comparing two 1,200-element lists recurses per element, so run on the
+    // stack the readers document rather than the test harness default.
+    std::thread::Builder::new()
+        .stack_size(erly_syntax::READER_STACK_SIZE)
+        .spawn(|| assert_round_trips(LONG_LIST_BEAM, "long_list"))
+        .expect("spawn round-trip thread")
+        .join()
+        .expect("long_list round trip");
 }
 
 /// Float literals the printer has to render so `erl_scan` reads them
