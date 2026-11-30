@@ -125,6 +125,8 @@ pub struct CorePortAtoms {
     pub disabled: u32,
     /// `"ebadf"`
     pub ebadf: u32,
+    /// `"enomem"`
+    pub enomem: u32,
     /// `"hide"`
     pub hide: u32,
     /// `"overlapped_io"`
@@ -173,6 +175,7 @@ impl CorePortAtoms {
             busy_limits_msgq: atoms.intern("busy_limits_msgq"),
             disabled: atoms.intern("disabled"),
             ebadf: atoms.intern("ebadf"),
+            enomem: atoms.intern("enomem"),
             hide: atoms.intern("hide"),
             overlapped_io: atoms.intern("overlapped_io"),
             parallelism: atoms.intern("parallelism"),
@@ -517,8 +520,19 @@ impl CorePortFramer {
         }
     }
 
-    fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<FramedInboundItem>, CorePortErr> {
+    /// Frames `chunk`. Records completed before a framing error are returned
+    /// with it, so the reader delivers them before it closes the port.
+    fn push_bytes(&mut self, chunk: &[u8]) -> (Vec<FramedInboundItem>, Result<(), CorePortErr>) {
         let mut out = Vec::new();
+        let status = self.frame_chunk(chunk, &mut out);
+        (out, status)
+    }
+
+    fn frame_chunk(
+        &mut self,
+        chunk: &[u8],
+        out: &mut Vec<FramedInboundItem>,
+    ) -> Result<(), CorePortErr> {
         match self.mode {
             CorePortFraming::Stream => {
                 if !chunk.is_empty() {
@@ -527,16 +541,6 @@ impl CorePortFramer {
             }
             CorePortFraming::Packet(width) => {
                 let hdr_len = usize::from(width);
-                if self
-                    .pending
-                    .len()
-                    .saturating_add(chunk.len())
-                    .saturating_sub(hdr_len)
-                    > self.max_packet_bytes
-                {
-                    self.pending = Vec::new();
-                    return Err(CorePortErr::SystemLimit);
-                }
                 self.pending.extend_from_slice(chunk);
                 let mut pos = 0usize;
                 while let Some(slice) = self.pending.get(pos..) {
@@ -590,7 +594,7 @@ impl CorePortFramer {
                             continue;
                         }
                         // Bare `\r` not followed by `\n` is ordinary line content in OTP!
-                        push_line_content_byte(&mut self.pending, cap, b'\r', &mut out);
+                        push_line_content_byte(&mut self.pending, cap, b'\r', out);
                     }
                     if b == b'\n' {
                         let bytes = core::mem::take(&mut self.pending);
@@ -598,12 +602,12 @@ impl CorePortFramer {
                     } else if b == b'\r' {
                         self.cr_held = true;
                     } else {
-                        push_line_content_byte(&mut self.pending, cap, b, &mut out);
+                        push_line_content_byte(&mut self.pending, cap, b, out);
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     fn flush_eof(&mut self) -> Vec<FramedInboundItem> {
@@ -2924,7 +2928,8 @@ fn run_os_port_reader_loop(
     if let Some(mut stdout) = stdout_opt {
         let mut framer = CorePortFramer::with_max_packet_bytes(meta.framing, max_packet_bytes);
         let mut buf = [0u8; 8192];
-        let mut framing_err = false;
+        // The port's close reason when reading fails; end of input is not one.
+        let mut read_failure: Option<u32> = None;
 
         loop {
             if driver.reader_cancelled.load(Ordering::Acquire)
@@ -2954,23 +2959,24 @@ fn run_os_port_reader_loop(
                     let Some(chunk) = buf.get(..n) else {
                         break;
                     };
-                    match framer.push_bytes(chunk) {
-                        Ok(items) => {
-                            for item in items {
-                                deliver_framed_item(
-                                    &table,
-                                    &trap_host,
-                                    port,
-                                    item,
-                                    meta.binary_mode,
-                                    &atoms,
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            framing_err = true;
-                            break;
-                        }
+                    let (items, status) = framer.push_bytes(chunk);
+                    for item in items {
+                        deliver_framed_item(
+                            &table,
+                            &trap_host,
+                            port,
+                            item,
+                            meta.binary_mode,
+                            &atoms,
+                        );
+                    }
+                    if let Err(error) = status {
+                        // OTP closes with `enomem` when it cannot buffer a packet.
+                        read_failure = Some(match error {
+                            CorePortErr::Io(error) => driver.io_error_atom(&error),
+                            _ => atoms.enomem,
+                        });
+                        break;
                     }
                 }
                 Err(e)
@@ -2978,15 +2984,19 @@ fn run_os_port_reader_loop(
                 {
                     continue;
                 }
-                Err(_) => break,
+                Err(e) => {
+                    read_failure = Some(driver.io_error_atom(&e));
+                    break;
+                }
             }
         }
         // Close our read end of stdout before closing the port or reaping an
         // outliving child so the child never stalls writing into an unread pipe.
         drop(stdout);
 
-        if framing_err {
-            let _ = table.close_port(port, atoms.ebadf, trap_host.as_ref());
+        if let Some(reason) = read_failure {
+            // `port_inp_failure` reports a failed read as the port's errno exit.
+            let _ = table.close_port(port, reason, trap_host.as_ref());
             retire_meta_in(&table, &metas, port);
         } else if driver.reader_cancelled.load(Ordering::Acquire)
             || driver.closed.load(Ordering::Acquire)
@@ -3383,8 +3393,11 @@ pub fn parse_core_open_port_args(
     port_atoms: &CorePortAtoms,
 ) -> Result<(CorePortOpenName, CorePortOpenOpts), CorePortErr> {
     let mut opts = CorePortOpenOpts::default();
-    let mut line_set = false;
-    let mut packet_set = false;
+    // As in `open_port/2`, line buffering and packet width are separate
+    // settings: `stream` clears the width only, and they conflict only if both
+    // are still set once every option has been read.
+    let mut line_bytes: Option<usize> = None;
+    let mut packet_bytes: u8 = 0;
     let mut saw_read = false;
     let mut saw_write = false;
     let mut saw_argv = false;
@@ -3407,10 +3420,9 @@ pub fn parse_core_open_port_args(
             } else if a == port_atoms.exit_status {
                 opts.exit_status = true;
             } else if a == port_atoms.line {
-                opts.framing = CorePortFraming::Line(512);
-                line_set = true;
+                line_bytes = Some(512);
             } else if a == port_atoms.stream {
-                opts.framing = CorePortFraming::Stream;
+                packet_bytes = 0;
             } else if a == port_atoms.in_atom {
                 saw_read = true;
             } else if a == port_atoms.out_atom {
@@ -3436,10 +3448,9 @@ pub fn parse_core_open_port_args(
                     return Err(CorePortErr::BadOpt);
                 };
                 match n {
-                    1 | 2 | 4 => opts.framing = CorePortFraming::Packet(n as u8),
+                    1 | 2 | 4 => packet_bytes = n as u8,
                     _ => return Err(CorePortErr::BadOpt),
                 }
-                packet_set = true;
             } else if key == port_atoms.line {
                 let Some(n) = val.as_small() else {
                     return Err(CorePortErr::BadOpt);
@@ -3448,8 +3459,7 @@ pub fn parse_core_open_port_args(
                     .ok()
                     .filter(|&v| v > 0)
                     .ok_or(CorePortErr::BadOpt)?;
-                opts.framing = CorePortFraming::Line(max);
-                line_set = true;
+                line_bytes = Some(max);
             } else if key == port_atoms.cd {
                 opts.cd = Some(read_raw_string(src, val).ok_or(CorePortErr::BadOpt)?);
             } else if key == port_atoms.arg0 {
@@ -3481,6 +3491,9 @@ pub fn parse_core_open_port_args(
                     return Err(CorePortErr::BadOpt);
                 }
             } else if key == port_atoms.busy_limits_msgq {
+                // Validated like OTP, then ignored: DREAM has no per-port message
+                // queue busy state, so the limits have no effect (see the
+                // parity gaps reference).
                 if val.as_atom() != Some(port_atoms.disabled) {
                     let Some(pair_lims) = read_tuple_elems(src, val) else {
                         return Err(CorePortErr::BadOpt);
@@ -3512,9 +3525,14 @@ pub fn parse_core_open_port_args(
     if cur != RawWord::NIL {
         return Err(CorePortErr::BadOpt);
     }
-    if (line_set && packet_set) || (opts.stderr_to_stdout && !opts.use_stdio) {
+    if (line_bytes.is_some() && packet_bytes != 0) || (opts.stderr_to_stdout && !opts.use_stdio) {
         return Err(CorePortErr::BadOpt);
     }
+    opts.framing = match (line_bytes, packet_bytes) {
+        (Some(max), _) => CorePortFraming::Line(max),
+        (None, 0) => CorePortFraming::Stream,
+        (None, width) => CorePortFraming::Packet(width),
+    };
     match (saw_read, saw_write) {
         (true, false) => {
             opts.read = true;
@@ -3632,33 +3650,26 @@ fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String>
             HDR_SUB_BIN => {
                 let sub = tail.first_chunk::<4>()?;
                 let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-                if bit_len_rem != 0 || bit_off_rem != 0 {
+                if bit_len_rem != 0 {
+                    // Not a whole number of bytes, so not a name.
                     return None;
                 }
                 let orig = sub[1];
                 let byte_off = sub[2].0 as usize;
                 let byte_len = sub[3].0 as usize;
-                let end = byte_off.checked_add(byte_len)?;
                 let orig_tail = src.read_tail(orig, TAG_BOXED)?;
                 let orig_hdr = orig_tail.first()?.0;
-                return match orig_hdr & HDR_SUBTAG_MASK {
-                    HDR_HEAP_BIN => {
-                        let total = RawWord::header_payload(orig_hdr);
-                        let bytes = unpack_heap_bin_bytes(orig_tail, total)?;
-                        core::str::from_utf8(bytes.get(byte_off..end)?)
-                            .ok()
-                            .map(str::to_owned)
-                    }
+                let total = RawWord::header_payload(orig_hdr);
+                let root: std::borrow::Cow<'_, [u8]> = match orig_hdr & HDR_SUBTAG_MASK {
+                    HDR_HEAP_BIN => unpack_heap_bin_bytes(orig_tail, total)?.into(),
                     HDR_REFC_BIN => {
-                        let total = RawWord::header_payload(orig_hdr);
                         let bin_id = orig_tail.get(1)?.0 as u32;
-                        let slice = src.read_bin_slice(bin_id, total)?;
-                        core::str::from_utf8(slice.get(byte_off..end)?)
-                            .ok()
-                            .map(str::to_owned)
+                        src.read_bin_slice(bin_id, total)?.into()
                     }
-                    _ => None,
+                    _ => return None,
                 };
+                let bytes = byte_window(&root, byte_off, byte_len, u32::from(bit_off_rem))?;
+                return String::from_utf8(bytes).ok();
             }
             _ => return None,
         }
@@ -3672,6 +3683,22 @@ fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String>
         cur = pair[1];
     }
     (cur == RawWord::NIL).then_some(out)
+}
+
+/// The `len` bytes of `root` that start `bit_off` bits (below eight) past byte
+/// `off`, as a sub-binary window may begin between byte boundaries.
+fn byte_window(root: &[u8], off: usize, len: usize, bit_off: u32) -> Option<Vec<u8>> {
+    let end = off.checked_add(len)?;
+    if bit_off == 0 {
+        return root.get(off..end).map(<[u8]>::to_vec);
+    }
+    let window = root.get(off..end.checked_add(1)?)?;
+    Some(
+        window
+            .windows(2)
+            .map(|pair| (pair[0] << bit_off) | (pair[1] >> (8 - bit_off)))
+            .collect(),
+    )
 }
 
 fn read_raw_string_list(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<String>> {
@@ -3729,6 +3756,50 @@ fn read_raw_usize(src: &impl RawWordSource, w: RawWord) -> Option<usize> {
 mod tests {
     use super::*;
     use dreamvm_core_actor::io_port_driver::PortDriver;
+
+    #[test]
+    fn byte_window_reads_a_sub_binary_that_starts_between_bytes() {
+        // `<<_:3, "abc"/binary, _:5>>`: "abc" begins three bits into the root.
+        let abc = b"abc";
+        let mut bits: Vec<u8> = vec![0; 4];
+        for (i, byte) in abc.iter().enumerate() {
+            bits[i] |= byte >> 3;
+            bits[i + 1] |= byte << 5;
+        }
+        assert_eq!(byte_window(&bits, 0, 3, 3).as_deref(), Some(&abc[..]));
+        assert_eq!(byte_window(&bits, 0, 4, 3), None, "window past the root");
+        assert_eq!(byte_window(b"xyz", 1, 2, 0).as_deref(), Some(&b"yz"[..]));
+    }
+
+    fn packet4(payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn packet_framer_accepts_coalesced_frames_each_within_the_cap() {
+        let mut framer = CorePortFramer::with_max_packet_bytes(CorePortFraming::Packet(4), 4096);
+        let chunk = [packet4(&[1; 3000]), packet4(&[2; 3000])].concat();
+        let (items, status) = framer.push_bytes(&chunk);
+        assert!(status.is_ok());
+        assert_eq!(
+            items,
+            vec![
+                FramedInboundItem::Data(vec![1; 3000]),
+                FramedInboundItem::Data(vec![2; 3000])
+            ]
+        );
+    }
+
+    #[test]
+    fn packet_framer_returns_completed_frames_with_a_later_limit_error() {
+        let mut framer = CorePortFramer::with_max_packet_bytes(CorePortFraming::Packet(4), 4096);
+        let chunk = [packet4(b"ok"), 0x1000_0000u32.to_be_bytes().to_vec()].concat();
+        let (items, status) = framer.push_bytes(&chunk);
+        assert_eq!(items, vec![FramedInboundItem::Data(b"ok".to_vec())]);
+        assert!(matches!(status, Err(CorePortErr::SystemLimit)));
+    }
 
     fn test_host(max_ports: usize) -> (CorePortHost, RawWord, Arc<PidSlotDirectory>) {
         let atoms = Arc::new(AtomTable::with_bootstrap());

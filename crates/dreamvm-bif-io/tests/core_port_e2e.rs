@@ -646,7 +646,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
     assert_eq!(msgs.len(), 3); // 2 data frames + {'EXIT', Port, normal}
 
     // 2. Malicious `{packet, 4}` header declaring `0x1000_0000` (`256 MiB` > `4096` cap)
-    // must immediately abort and close the port with `{'EXIT', Port, ebadf}`!
+    // must immediately abort and close the port with `{'EXIT', Port, enomem}`, as OTP does when it cannot buffer a packet.
     let bomb_port = host
         .open_port(
             0,
@@ -673,7 +673,7 @@ fn packet_4_split_coalesced_reads_and_oversize_packet_cap() {
             assert_eq!(read.tuple_element_1based(bw, 2).unwrap().raw(), bomb_port);
             assert_eq!(
                 read.tuple_element_1based(bw, 3).unwrap().raw().as_atom(),
-                Some(host.atoms.ebadf)
+                Some(host.atoms.enomem)
             );
         })
         .unwrap();
