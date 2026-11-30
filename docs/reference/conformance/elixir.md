@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8491 cases. **8491 actually compared**, of which 8396 agree with C BEAM. 153 suites are fully compared and fully agreeing.
+191 suites, 8492 cases. **8492 actually compared**, of which 8397 agree with C BEAM. 153 suites are fully compared and fully agreeing.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -136,7 +136,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `supervisor_test.exs` | `lib/elixir/test/elixir/supervisor_test.exs` | 16 | 16 | 16 | 0 | 0 |
 | `system_test.exs` | `lib/elixir/test/elixir/system_test.exs` | 36 | 36 | 35 | 1 | 0 |
 | `supervisor_test.exs` | `lib/elixir/test/elixir/task/supervisor_test.exs` | 44 | 44 | 44 | 0 | 0 |
-| `task_test.exs` | `lib/elixir/test/elixir/task_test.exs` | 160 | 160 | 160 | 0 | 0 |
+| `task_test.exs` | `lib/elixir/test/elixir/task_test.exs` | 161 | 161 | 161 | 0 | 0 |
 | `tuple_test.exs` | `lib/elixir/test/elixir/tuple_test.exs` | 16 | 16 | 16 | 0 | 0 |
 | `typespec_test.exs` | `lib/elixir/test/elixir/typespec_test.exs` | 79 | 79 | 73 | 6 | 0 |
 | `uri_test.exs` | `lib/elixir/test/elixir/uri_test.exs` | 100 | 100 | 100 | 0 | 0 |
