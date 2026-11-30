@@ -32,25 +32,47 @@ const HALTING_USER_IO_ERL: &str = r"
 ensure_kernel_io() -> erlang:halt(3).
 ";
 
+/// A stand-in for the kernel I/O helper whose setup succeeds.
+const READY_USER_IO_ERL: &str = r"
+-module(dreamvm_user_io).
+-export([ensure_kernel_io/0]).
+
+ensure_kernel_io() -> ok.
+";
+
+/// A stand-in for the file server whose start halts the VM.
+const HALTING_FILE_SERVER_ERL: &str = r"
+-module(file_server).
+-export([start/0]).
+
+start() -> erlang:halt(4).
+";
+
 #[test]
-fn kernel_io_setup_that_halts_reports_an_error_and_stays_unready() {
-    let mut vm = VmIsolate::with_config(VmIsolateConfig {
-        schedulers: 1,
-        multi_threaded: false,
-        ..VmIsolateConfig::default()
-    });
-    // A loaded `dreamvm_user_io` takes the place of the embedded one.
-    vm.load_bytes(&compile(HALTING_USER_IO_ERL), "dreamvm_user_io.beam")
-        .expect("load stand-in");
-    let err = vm
-        .ensure_kernel_io()
-        .expect_err("a halt during setup is not a ready kernel");
-    assert!(
-        matches!(&err, IsolateBootError::BeamLoad { detail, .. }
-            if detail.contains("halted with status 3")),
-        "{err:?}"
-    );
-    assert!(!vm.is_kernel_io_ready());
+fn kernel_io_startup_that_halts_reports_the_status_and_stays_unready() {
+    // Loaded modules take the place of the embedded helper and OTP's file server.
+    for (stand_ins, status) in [
+        (vec![HALTING_USER_IO_ERL], 3),
+        (vec![READY_USER_IO_ERL, HALTING_FILE_SERVER_ERL], 4),
+    ] {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        for source in stand_ins {
+            vm.load_bytes(&compile(source), "stand_in.beam")
+                .expect("load stand-in");
+        }
+        let err = vm
+            .ensure_kernel_io()
+            .expect_err("a halt during startup is not a ready kernel");
+        assert!(
+            matches!(err, IsolateBootError::Halted { status: s } if s == status),
+            "{err:?}"
+        );
+        assert!(!vm.is_kernel_io_ready());
+    }
 }
 
 const SPINNER_ERL: &str = r"

@@ -1088,6 +1088,7 @@ fn run_cmd_on_core_vm_inner(
         },
         None => match vm.ensure_kernel_io() {
             Ok(()) => vm.run_scheduled_etf(module, function, args),
+            Err(IsolateBootError::Halted { status }) => Ok(ExecOutcome::Halted(status)),
             Err(err) => {
                 eprintln!("error: kernel I/O initialization failed: {err}");
                 return ExitCode::from(EXIT_INTERNAL);

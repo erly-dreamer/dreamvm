@@ -553,6 +553,13 @@ pub enum IsolateBootError {
     /// Incompatible builder or isolate configuration options were combined.
     #[error("invalid isolate configuration: {0}")]
     InvalidConfig(String),
+    /// Guest code halted the VM, through `erlang:halt` or `init:stop`, before the
+    /// operation finished.
+    #[error("the VM halted with status {status}")]
+    Halted {
+        /// Exit status passed to `erlang:halt` or `init:stop`.
+        status: i32,
+    },
 }
 
 /// Builder for configuring and booting a [`VmIsolate`].
@@ -2452,8 +2459,8 @@ impl VmIsolate {
     ///
     /// # Errors
     ///
-    /// Returns [`IsolateBootError`] if loading or starting `dreamvm_user_io` fails,
-    /// including when the VM halts before it is ready.
+    /// Returns [`IsolateBootError`] if loading or starting `dreamvm_user_io` fails, or
+    /// [`IsolateBootError::Halted`] if a startup step halts the VM.
     pub fn ensure_kernel_io(&mut self) -> Result<(), IsolateBootError> {
         if self.kernel_io_ready {
             return Ok(());
@@ -2466,37 +2473,43 @@ impl VmIsolate {
         }
 
         match self.run_scheduled_etf("dreamvm_user_io", "ensure_kernel_io", &[])? {
-            ExecOutcome::Value(_) => {
-                let fs2 = self.atoms.intern("file_server_2");
-                if self.dir.whereis_name(fs2).is_none()
-                    && self.check_module_export("file_server", "start", 0).is_ok()
-                {
-                    let _ = self.run_scheduled_etf("file_server", "start", &[]);
-                }
-                // `kernel:start` initializes the shell os:cmd/1,2 runs before user
-                // code; this headless kernel does not start `kernel`, so run its
-                // real initializer rather than synthesizing the persistent term.
-                if self
-                    .check_module_export("os", "internal_init_cmd_shell", 0)
-                    .is_ok()
-                {
-                    let _ = self.run_scheduled_etf("os", "internal_init_cmd_shell", &[]);
-                }
-                if self.check_module_export("prim_socket", "init", 0).is_ok() {
-                    let _ = self.run_scheduled_etf("prim_socket", "init", &[]);
-                }
-                self.kernel_io_ready = true;
-                Ok(())
+            ExecOutcome::Value(_) => {}
+            ExecOutcome::Halted(status) => return Err(IsolateBootError::Halted { status }),
+            ExecOutcome::Exception { class, reason } => {
+                return Err(IsolateBootError::BeamLoad {
+                    label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
+                    detail: format!("{class}:{reason:?}"),
+                });
             }
-            ExecOutcome::Halted(status) => Err(IsolateBootError::BeamLoad {
-                label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
-                detail: format!("the VM halted with status {status} during startup"),
-            }),
-            ExecOutcome::Exception { class, reason } => Err(IsolateBootError::BeamLoad {
-                label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
-                detail: format!("{class}:{reason:?}"),
-            }),
         }
+        // The remaining initializers are best effort, but one that halts the VM
+        // ends startup with that status.
+        let run_initializer = |vm: &mut Self, module: &str, function: &str| match vm
+            .run_scheduled_etf(module, function, &[])
+        {
+            Ok(ExecOutcome::Halted(status)) => Err(IsolateBootError::Halted { status }),
+            _ => Ok(()),
+        };
+        let fs2 = self.atoms.intern("file_server_2");
+        if self.dir.whereis_name(fs2).is_none()
+            && self.check_module_export("file_server", "start", 0).is_ok()
+        {
+            run_initializer(self, "file_server", "start")?;
+        }
+        // `kernel:start` initializes the shell os:cmd/1,2 runs before user
+        // code; this headless kernel does not start `kernel`, so run its
+        // real initializer rather than synthesizing the persistent term.
+        if self
+            .check_module_export("os", "internal_init_cmd_shell", 0)
+            .is_ok()
+        {
+            run_initializer(self, "os", "internal_init_cmd_shell")?;
+        }
+        if self.check_module_export("prim_socket", "init", 0).is_ok() {
+            run_initializer(self, "prim_socket", "init")?;
+        }
+        self.kernel_io_ready = true;
+        Ok(())
     }
 
     /// Spawns `module:function(args...)` asynchronously onto the cluster without waiting for exit.
