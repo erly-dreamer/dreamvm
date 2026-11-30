@@ -631,6 +631,14 @@ Erlang or Elixir turn waits on an outbound call, a call that arrives meanwhile
 fails with `{error, minority_partition}` rather than running on the other side
 of the split.
 
+If saving a Rust grain's branch turn fails, the call fails with the storage
+error and its reply is not kept for a retry with the same request id. The
+turn's update is dropped: the next branch turn starts again from the stored
+branch. A branch activation also stops, so calls already queued behind the
+failed turn fail instead of building on it, while a retry sent after the
+failure, even at once, reaches a fresh activation that starts from the stored
+branch.
+
 After the heal, call `node.grain_host().reconcile_branches(&key)` (or
 `reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
 main copy. It folds each stored branch into the live main copy with `MERGE`,
