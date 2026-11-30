@@ -26,7 +26,7 @@ use dreamvm_core_actor::{
     ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner,
     flush_monitor_down_from_mailbox, fold_signal_into_actor, rust_panic_exit_reason,
 };
-use dreamvm_core_heap::{OriginAlloc, Processes};
+use dreamvm_core_heap::{OriginAlloc, Processes, TurnRead};
 use dreamvm_core_word::{
     ATOM_DOWN, ATOM_ERROR, ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, ATOM_UNDEF, AtomTable,
     HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
@@ -659,6 +659,11 @@ fn poll_native_home_turn(
             atoms,
             &*payload,
         ));
+        // Dropping the payload can panic too; keep that on this side of the
+        // containment, so the scheduler thread survives it.
+        if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+            core::mem::forget(nested);
+        }
         TurnOutcome::fault(FAULT_EXIT)
     })
 }
@@ -1120,16 +1125,7 @@ fn try_match_pending_call(
             }
             let arity = RawWord::header_payload(hdr);
             if arity == 2 {
-                let tag_w = *s.get(idx + 1)?;
-                if tag_w.tag() != TAG_BOXED {
-                    return None;
-                }
-                let rs = read.space_slice(tag_w.0);
-                let ri = tag_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return None;
-                }
-                let ref_id = rs.get(ri + 1)?.0;
+                let ref_id = local_ref_id(read, *s.get(idx + 1)?)?;
                 let pos = active_calls.iter().position(|c| c.alias_ref == ref_id)?;
                 return Some(CallMatch::Reply {
                     call_idx: pos,
@@ -1137,16 +1133,7 @@ fn try_match_pending_call(
                 });
             }
             if arity == 5 && s.get(idx + 1)?.as_atom() == Some(ATOM_DOWN) {
-                let ref_w = *s.get(idx + 2)?;
-                if ref_w.tag() != TAG_BOXED {
-                    return None;
-                }
-                let rs = read.space_slice(ref_w.0);
-                let ri = ref_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return None;
-                }
-                let ref_id = rs.get(ri + 1)?.0;
+                let ref_id = local_ref_id(read, *s.get(idx + 2)?)?;
                 let pos = active_calls.iter().position(|c| c.mon_ref == ref_id)?;
                 return Some(CallMatch::Down {
                     call_idx: pos,
@@ -1188,6 +1175,19 @@ fn try_match_pending_call(
     }
 }
 
+/// The id of the local reference `word` points at, or `None` for any other term.
+fn local_ref_id(read: &TurnRead<'_, '_>, word: RawWord) -> Option<u64> {
+    if word.tag() != TAG_BOXED {
+        return None;
+    }
+    let s = read.space_slice(word.0);
+    let idx = word.ptr_index();
+    if (s.get(idx)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+        return None;
+    }
+    Some(s.get(idx + 1)?.0)
+}
+
 fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {
     let start = actor.hot.msg_head as usize;
     for abs_idx in start..actor.exec.mailbox.entries.len() {
@@ -1205,16 +1205,7 @@ fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {
                 if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
                     return Some(false);
                 }
-                let tag_w = *s.get(idx + 1)?;
-                if tag_w.tag() != TAG_BOXED {
-                    return Some(false);
-                }
-                let rs = read.space_slice(tag_w.0);
-                let ri = tag_w.ptr_index();
-                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
-                    return Some(false);
-                }
-                Some(rs.get(ri + 1)?.0 == alias_ref)
+                Some(local_ref_id(read, *s.get(idx + 1)?) == Some(alias_ref))
             })
             .flatten()
             .unwrap_or(false);
@@ -1637,5 +1628,38 @@ mod tests {
             "stop waited for the thread home's receive to time out"
         );
         assert!(!dir.is_alive(pid), "a resident of a stopped pool is gone");
+    }
+
+    /// A panic whose payload panics again as it is dropped still ends only the
+    /// panicking process; the scheduler thread keeps running the others.
+    #[test]
+    fn a_panic_payload_that_panics_on_drop_stays_contained() {
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("payload dropped");
+            }
+        }
+
+        let vm =
+            Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("Rust-only VM");
+        let _doomed = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
+                ctx.ready();
+                std::panic::panic_any(PanicsOnDrop)
+            }))
+            .expect("panicking process");
+        let (tx, rx) = mpsc::channel();
+        let _after = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                let _ = tx.send(());
+                Ok(())
+            }))
+            .expect("second process");
+        rx.recv_timeout(TIMEOUT)
+            .expect("the scheduler still runs processes");
     }
 }
