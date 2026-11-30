@@ -39,7 +39,8 @@ const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
     call_scoped_f2/2,
     test_t2b_roundtrip/1,
     decode_and_call_caught/1,
-    pid_roundtrip/1
+    pid_roundtrip/1,
+    alloc_then_fail/1
 ]).
 
 map_with_fun(F, List) ->
@@ -158,6 +159,13 @@ test_t2b_roundtrip(F) ->
     FDecoded = erlang:binary_to_term(Bin),
     {FDecoded(10), Bin}.
 
+alloc_then_fail(F) ->
+    Held = {held, lists:seq(1, 20)},
+    ok = try F(1) catch error:system_limit -> ok end,
+    {held, Seq} = Held,
+    210 = lists:sum(Seq),
+    ok.
+
 pid_roundtrip(F) ->
     Self = self(),
     F(Self) =:= Self.
@@ -169,6 +177,35 @@ decode_and_call_caught(Bin) ->
     catch Class:Reason -> {caught, Class, Reason}
     end.
 "#;
+
+/// Writes a list onto the caller's heap, then fails.
+struct AllocThenFail;
+
+impl dreamvm_nif::BeamEncode for AllocThenFail {
+    fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<dreamvm_core_word::RawWord, dreamvm_nif::core_codec::CoreEncodeError> {
+        let _ = (1..=512_i64).collect::<Vec<_>>().encode_beam(sink)?;
+        Err(dreamvm_nif::core_codec::CoreEncodeError::SystemLimit)
+    }
+}
+
+/// A list of `len` integers that counts how often it is encoded.
+struct CountedList {
+    len: i64,
+    encodes: Arc<AtomicUsize>,
+}
+
+impl dreamvm_nif::BeamEncode for CountedList {
+    fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<dreamvm_core_word::RawWord, dreamvm_nif::core_codec::CoreEncodeError> {
+        self.encodes.fetch_add(1, Ordering::SeqCst);
+        (1..=self.len).collect::<Vec<_>>().encode_beam(sink)
+    }
+}
 
 struct DropCounter(Arc<AtomicUsize>);
 impl Drop for DropCounter {
@@ -601,6 +638,42 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         .await
         .expect("verify_young_roots_across_large_sync_return");
     assert_eq!(roots_ok.as_str(), "ok");
+
+    // A result that spills past the caller's young heap is encoded once.
+    let encodes = Arc::new(AtomicUsize::new(0));
+    let encodes_in_fun = Arc::clone(&encodes);
+    let counted_fun: Fun<(i64,), CountedList> = node
+        .fun(move |(len,): (i64,)| CountedList {
+            len,
+            encodes: Arc::clone(&encodes_in_fun),
+        })
+        .expect("counted fun");
+    let counted_ok: Atom = node
+        .eval(
+            "fun_probe",
+            "verify_young_roots_across_large_sync_return",
+            vec![counted_fun],
+            timeout,
+        )
+        .await
+        .expect("spilled result");
+    assert_eq!(counted_ok.as_str(), "ok");
+    assert_eq!(
+        encodes.load(Ordering::SeqCst),
+        1,
+        "the result is encoded once"
+    );
+
+    // An encoder that allocates on the caller's heap and then fails raises
+    // `system_limit` and leaves the caller's own terms intact.
+    let failing_fun: Fun<(i64,), AllocThenFail> = node
+        .fun(|(_n,): (i64,)| AllocThenFail)
+        .expect("failing fun");
+    let failed_ok: Atom = node
+        .eval("fun_probe", "alloc_then_fail", vec![failing_fun], timeout)
+        .await
+        .expect("alloc_then_fail");
+    assert_eq!(failed_ok.as_str(), "ok");
 
     // Regression [P1]: Nested `with_callback_scope` reentry (`f1 -> BEAM -> f2`) on a 1-scheduler VM (`vm2`)!
     let vm2_node = vm2.node().clone();
