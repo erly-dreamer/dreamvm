@@ -417,7 +417,11 @@ impl fmt::Debug for FunControl {
 
 impl FunControl {
     /// Atomically fences new admissions (`error:callback_closed` on future BEAM calls)
-    /// and drops idle captured state immediately while allowing in-flight calls to finish.
+    /// and drops idle captured state while allowing in-flight calls to finish.
+    ///
+    /// Captured state drops before `close` returns, except for a fun from
+    /// [`Node::with_callback_scope`]: its captures are released shortly after, on
+    /// another thread, and at the latest when the scope exits.
     pub fn close(&self) {
         self.callable.close();
     }
@@ -1358,91 +1362,110 @@ enum ScopeEvent {
 
 enum ScopeSlotCustody<'scope> {
     Idle(ScopedHandler<'scope>),
+    /// A worker was started for one call and will take the handler.
+    Dispatched(ScopedHandler<'scope>),
     Busy,
     Closed,
 }
 
 struct ScopeSlotTable<'scope> {
     slots: Mutex<Vec<ScopeSlotCustody<'scope>>>,
-    cv: Condvar,
 }
 
 impl<'scope> ScopeSlotTable<'scope> {
     fn new() -> Self {
         Self {
             slots: Mutex::new(Vec::new()),
-            cv: Condvar::new(),
         }
     }
 
-    fn clear_all(&self) {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-        self.cv.notify_all();
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ScopeSlotCustody<'scope>>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn close_slot(&self, slot_idx: usize) {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let released = guard
-            .get_mut(slot_idx)
-            .map(|slot| core::mem::replace(slot, ScopeSlotCustody::Closed));
-        self.cv.notify_all();
-        drop(guard);
-        // An idle handler and its captures drop here, outside the lock; a
-        // running call finds the slot closed and drops its handler on return.
+    fn clear_all(&self) {
+        let released = core::mem::take(&mut *self.lock());
         drop(released);
     }
 
     fn register(&self, slot_idx: usize, handler: ScopedHandler<'scope>) {
-        let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.lock();
         while guard.len() <= slot_idx {
             guard.push(ScopeSlotCustody::Closed);
         }
         guard[slot_idx] = ScopeSlotCustody::Idle(handler);
-        self.cv.notify_all();
     }
 
+    /// Claims the slot's handler for one call before a worker starts, or says
+    /// why the call cannot run: its previous call is still running, or it is closed.
+    fn dispatch(&self, slot_idx: usize) -> Result<(), ScopeReply> {
+        let mut guard = self.lock();
+        match guard.get_mut(slot_idx) {
+            Some(slot @ ScopeSlotCustody::Idle(_)) => {
+                let ScopeSlotCustody::Idle(h) = core::mem::replace(slot, ScopeSlotCustody::Busy)
+                else {
+                    unreachable!()
+                };
+                *slot = ScopeSlotCustody::Dispatched(h);
+                Ok(())
+            }
+            Some(ScopeSlotCustody::Dispatched(_) | ScopeSlotCustody::Busy) => Err(ScopeReply::Busy),
+            None | Some(ScopeSlotCustody::Closed) => Err(ScopeReply::Closed),
+        }
+    }
+
+    /// Returns a dispatched handler whose worker could not start.
+    fn undispatch(&self, slot_idx: usize) {
+        let mut guard = self.lock();
+        if let Some(slot @ ScopeSlotCustody::Dispatched(_)) = guard.get_mut(slot_idx) {
+            let ScopeSlotCustody::Dispatched(h) = core::mem::replace(slot, ScopeSlotCustody::Busy)
+            else {
+                unreachable!()
+            };
+            *slot = ScopeSlotCustody::Idle(h);
+        }
+    }
+
+    /// Runs the call `dispatch` admitted, on its worker thread.
     fn run_slot(&self, slot_idx: usize, arg_slabs: &[DetachedTermSlab]) -> ScopeReply {
         let handler = {
-            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            let mut waited = false;
-            loop {
-                match guard.get_mut(slot_idx) {
-                    None | Some(ScopeSlotCustody::Closed) => return ScopeReply::Closed,
-                    Some(slot @ ScopeSlotCustody::Idle(_)) => {
-                        let prev = core::mem::replace(slot, ScopeSlotCustody::Busy);
-                        let ScopeSlotCustody::Idle(h) = prev else {
-                            unreachable!()
-                        };
-                        break h;
-                    }
-                    Some(ScopeSlotCustody::Busy) => {
-                        if waited {
-                            return ScopeReply::Busy;
-                        }
-                        let (g, timeout) = self
-                            .cv
-                            .wait_timeout(guard, Duration::from_millis(5))
-                            .unwrap_or_else(|e| e.into_inner());
-                        guard = g;
-                        if timeout.timed_out() {
-                            waited = true;
-                        }
-                    }
+            let mut guard = self.lock();
+            match guard.get_mut(slot_idx) {
+                Some(slot @ ScopeSlotCustody::Dispatched(_)) => {
+                    let ScopeSlotCustody::Dispatched(h) =
+                        core::mem::replace(slot, ScopeSlotCustody::Busy)
+                    else {
+                        unreachable!()
+                    };
+                    h
                 }
+                // Closed after the call was admitted.
+                _ => return ScopeReply::Closed,
             }
         };
         let rep = handler(arg_slabs);
-        {
-            let mut guard = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = guard.get_mut(slot_idx)
-                && matches!(*slot, ScopeSlotCustody::Busy)
-            {
+        let mut guard = self.lock();
+        let released = match guard.get_mut(slot_idx) {
+            Some(slot @ ScopeSlotCustody::Busy) => {
                 *slot = ScopeSlotCustody::Idle(handler);
+                None
             }
-            self.cv.notify_all();
-        }
+            // Closed while the call ran: its captures go now.
+            _ => Some(handler),
+        };
+        drop(guard);
+        drop(released);
         rep
+    }
+
+    fn close_slot(&self, slot_idx: usize) {
+        let released = self
+            .lock()
+            .get_mut(slot_idx)
+            .map(|slot| core::mem::replace(slot, ScopeSlotCustody::Closed));
+        // An idle handler and its captures drop here, outside the lock; a
+        // running call finds the slot closed and drops its handler on return.
+        drop(released);
     }
 }
 
@@ -1963,6 +1986,9 @@ impl Node {
     /// for `'scope` (`100%` `#![forbid(unsafe_code)]`). On return or unwind, admission is
     /// fenced and active calls drain before borrowed locals go out of scope; escaped BEAM
     /// copies remain valid terms that raise `error:callback_closed` if called later.
+    ///
+    /// Each call runs on its own thread. A scoped fun runs one call at a time: a call
+    /// made while its previous call is still running raises `error:callback_busy`.
     pub fn with_callback_scope<'scope, T>(
         &self,
         body: impl FnOnce(&CallbackScope<'scope>) -> T,
@@ -1980,16 +2006,49 @@ impl Node {
 
         std::thread::scope(|s| {
             let table_ref = &*table;
+            // The coordinator only admits calls and starts threads, so it is
+            // always free for the next event; callbacks and capture
+            // destructors run on worker threads.
             let coordinator = s.spawn(move || {
                 while let Ok(ev) = event_rx.recv() {
                     match ev {
                         ScopeEvent::Invoke(req) => {
-                            s.spawn(move || {
-                                let rep = table_ref.run_slot(req.slot_idx, &req.arg_slabs);
-                                let _ = req.reply_tx.send(rep);
-                            });
+                            if let Err(reply) = table_ref.dispatch(req.slot_idx) {
+                                let _ = req.reply_tx.send(reply);
+                                continue;
+                            }
+                            let slot_idx = req.slot_idx;
+                            // Kept here as well, to answer the call if no thread starts.
+                            let pending = Arc::new(Mutex::new(Some(req)));
+                            let for_worker = Arc::clone(&pending);
+                            let started = std::thread::Builder::new()
+                                .name("dream-scoped-callback".to_owned())
+                                .spawn_scoped(s, move || {
+                                    let taken =
+                                        for_worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                    if let Some(req) = taken {
+                                        let rep = table_ref.run_slot(req.slot_idx, &req.arg_slabs);
+                                        let _ = req.reply_tx.send(rep);
+                                    }
+                                });
+                            if let Err(err) = started {
+                                table_ref.undispatch(slot_idx);
+                                let taken =
+                                    pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                if let Some(req) = taken {
+                                    let _ = req.reply_tx.send(ScopeReply::Err(
+                                        CallbackError::host("thread_spawn", err.to_string()),
+                                    ));
+                                }
+                            }
                         }
-                        ScopeEvent::Close(slot_idx) => table_ref.close_slot(slot_idx),
+                        ScopeEvent::Close(slot_idx) => {
+                            // If no thread can start, the closed fun still admits
+                            // no calls, and the scope releases its captures on exit.
+                            let _ = std::thread::Builder::new()
+                                .name("dream-scoped-callback".to_owned())
+                                .spawn_scoped(s, move || table_ref.close_slot(slot_idx));
+                        }
                         ScopeEvent::Shutdown => break,
                     }
                 }

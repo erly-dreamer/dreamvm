@@ -163,11 +163,15 @@ arities `0..=255`):
   `error:callback_consumed` on subsequent calls;
 - `node.with_callback_scope`: safe `'scope`-borrowing closures that fence
   admission and drain in-flight calls before scope exit, raising
-  `error:callback_closed` if escaped copies are called later.
+  `error:callback_closed` if escaped copies are called later. Each scoped
+  closure runs one call at a time and raises `error:callback_busy` when called
+  while its previous call runs.
 
 Use `node.encode_term(&fun)` when building heterogeneous `OwnedTerm` argument
 lists that carry live `Fun` or `Resource` handles, and `fun.control().close()`
-to revoke a closure early.
+to revoke a closure early. Closing drops the closure's captured state at once,
+except for a scoped closure, whose captures are released shortly after on
+another thread and at the latest when its scope exits.
 
 ## Inspectable state and resource owner-down hooks
 
