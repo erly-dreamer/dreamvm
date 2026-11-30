@@ -1132,7 +1132,8 @@ pub trait SyncGrainSpec: Send + Sync + 'static {
     /// `Self::options().partition == PartitionPolicy::Availability`.
     ///
     /// The main copy folds each stored branch into its state with it when it activates,
-    /// and when [`GrainHost::reconcile_sync_branches`] merges into a running main copy.
+    /// after a heal, and when [`GrainHost::reconcile_sync_branches`] or
+    /// [`GrainHost::reconcile_branches`] merges into a running main copy.
     ///
     /// Leaving this as `None` when `PartitionPolicy::Availability` is configured causes
     /// `register_sync_grain` to reject registration with [`GrainError::MissingMergeHandler`].
@@ -1663,7 +1664,8 @@ pub trait GrainSpec: Send + Sync + 'static {
     /// `Self::options().partition == PartitionPolicy::Availability`.
     ///
     /// The main copy folds each stored branch into its state with it when it activates,
-    /// and when [`GrainHost::reconcile_branches`] merges into a running main copy.
+    /// after a heal, and when [`GrainHost::reconcile_branches`] merges into a running main
+    /// copy.
     ///
     /// Leaving this as `None` when `PartitionPolicy::Availability` is configured causes
     /// `register_grain` to reject registration with [`GrainError::MissingMergeHandler`].
@@ -7468,22 +7470,25 @@ impl GrainHost {
     /// Merge the stored `PartitionPolicy::Availability` branches of `key` into its main copy
     /// now (`feature = "tokio"`).
     ///
-    /// A main copy folds the stored branches in by itself whenever it activates, so this is
-    /// only needed to merge into a main copy that is already running. Call it from any node:
-    /// like a call, the request goes to the main copy wherever it runs, activating it if it
-    /// is not running anywhere and returning once that activation has finished or failed.
-    /// Each stored branch is replayed to its final state and folded with [`GrainSpec::MERGE`]
-    /// (or [`SyncGrainSpec::MERGE`] for synchronous grains) into the main copy, so updates it
-    /// has not yet saved are kept. Durable grains then persist the
-    /// merged state as a fenced snapshot, and the merged branch records are deleted. Returns
-    /// the number of branches this request merged, which is `0` when activation merged them.
+    /// A main copy folds the stored branches in by itself whenever it activates, and with
+    /// cluster routing a node that wrote branches merges them into their running main copies
+    /// once it is back in the majority, so this is only needed to merge at a chosen moment.
+    /// Call it from any node: like a call, the request goes to the main copy wherever it
+    /// runs, activating it if it is not running anywhere and returning once that activation
+    /// has finished or failed. Each stored branch is replayed to its final state and folded
+    /// with [`GrainSpec::MERGE`] (or [`SyncGrainSpec::MERGE`] for synchronous grains, and
+    /// `merge/3` for Erlang and Elixir grains) into the main copy between its turns, so
+    /// updates it has not yet saved are kept. Durable grains then persist the merged state as
+    /// a fenced snapshot, and the merged branch records are deleted. A failed merge leaves the
+    /// main copy's state and the stored branches as they were. Returns the number of branches
+    /// this request merged, which is `0` when an activation or a heal merged them first.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
-    /// quorum is absent, the request cannot reach the main copy, or storage fails, and
-    /// [`GrainError::ReconcileRefused`] when called from inside one of the same grain's turns
-    /// or for an Erlang or Elixir grain whose main copy is running while branches are stored.
+    /// quorum is absent, the request cannot reach the main copy, the merge fails, or storage
+    /// fails, and [`GrainError::ReconcileRefused`] when called from inside one of the same
+    /// grain's turns.
     #[cfg(feature = "tokio")]
     pub async fn reconcile_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         refuse_reconcile_from_own_turn(key)?;

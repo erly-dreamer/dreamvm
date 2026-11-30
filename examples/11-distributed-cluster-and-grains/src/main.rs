@@ -8,6 +8,8 @@ mod cluster_topology;
 mod hit_counter_grain;
 mod wallet_grain;
 
+use std::time::{Duration, Instant};
+
 use cluster_topology::{Nodes, id_owned_by, start_cluster, wait_for_majority_lease};
 use dreamvm::distribution::{NamedVm, VmCluster};
 use dreamvm::grain::{GrainError, RequestId};
@@ -32,7 +34,6 @@ struct Report {
     majority_wallet: WalletReply,
     minority_counter: HitsByNode,
     majority_counter: HitsByNode,
-    branches_merged: usize,
     reconciled_counter: HitsByNode,
     wallet_after_heal: WalletReply,
     shutdown: Vec<ShutdownOutcome>,
@@ -115,27 +116,16 @@ async fn run() -> Result<Report, Error> {
     let majority_counter = hit(beta, &counter, "beta").await?;
     println!("Step 3: hits seen on alpha {minority_counter:?}, on beta {majority_counter:?}");
 
-    // Step 4: Restore message delivery to alpha and ask, from alpha, for its
-    // branch to be merged now. The request goes to the counter's main copy on
-    // beta, like a call. Read the merged totals from alpha, and stop all
-    // three nodes.
+    // Step 4: Restore message delivery to alpha. Back in the majority, alpha
+    // merges its branch into the counter's main copy, still running on beta,
+    // by itself. Read the merged totals from alpha, and stop all three nodes.
     cluster.heal();
     wait_for_majority_lease(alpha, true).await?;
-    let counter_key = alpha.node().grain::<ApiHitCounter>(&counter).key().clone();
-    let branches_merged = alpha
-        .node()
-        .grain_host()
-        .reconcile_branches(&counter_key)
-        .await?;
-    // Back in the majority, alpha's calls reach the main copy on beta again.
-    let reconciled_counter = alpha
-        .node()
-        .grain::<ApiHitCounter>(&counter)
-        .call(CounterCall::Totals)
-        .await?;
+    let every_hit = total(&minority_counter) + total(&majority_counter);
+    let reconciled_counter = wait_for_hits(alpha, &counter, every_hit).await?;
     let wallet_after_heal = wallet_from_alpha.call(WalletCall::Balance).await?;
     println!(
-        "Step 4: merged {branches_merged} branch; alpha reads {reconciled_counter:?}; wallet {wallet_after_heal:?}"
+        "Step 4: alpha's branch merged; alpha reads {reconciled_counter:?}; wallet {wallet_after_heal:?}"
     );
 
     let mut shutdown = Vec::new();
@@ -154,7 +144,6 @@ async fn run() -> Result<Report, Error> {
         majority_wallet,
         minority_counter,
         majority_counter,
-        branches_merged,
         reconciled_counter,
         wallet_after_heal,
         shutdown,
@@ -178,6 +167,31 @@ async fn hit(node: &NamedVm, counter: &str, ingress: &str) -> Result<HitsByNode,
         .grain::<ApiHitCounter>(counter)
         .call(CounterCall::Hit { ingress })
         .await
+}
+
+fn total(hits: &HitsByNode) -> u64 {
+    hits.values().sum()
+}
+
+/// Reads the counter from `node` until it holds `expected` hits in all: the
+/// healed node merges its branch into the main copy shortly after it is back
+/// in the majority.
+async fn wait_for_hits(node: &NamedVm, counter: &str, expected: u64) -> Result<HitsByNode, Error> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let hits = node
+            .node()
+            .grain::<ApiHitCounter>(counter)
+            .call(CounterCall::Totals)
+            .await?;
+        if total(&hits) == expected {
+            return Ok(hits);
+        }
+        if Instant::now() > deadline {
+            return Err(format!("the branch was never merged: {hits:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The node where a wallet grain is currently running.
@@ -231,7 +245,6 @@ mod tests {
         assert_eq!(report.majority_counter, hits(&[("alpha", 2), ("beta", 2)]));
 
         // Step 4: alpha reads 2 + 4 alpha hits and 2 beta hits, each counted once.
-        assert_eq!(report.branches_merged, 1);
         assert_eq!(
             report.reconciled_counter,
             hits(&[("alpha", 6), ("beta", 2)])

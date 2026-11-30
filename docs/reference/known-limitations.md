@@ -228,8 +228,9 @@ The default `PartitionPolicy::Consistency` is the recommended policy. With
 `Availability`, these cases can count an update twice or lose one:
 
 - A call or cast that a cut-off node accepted just before the network healed
-  runs on its branch. If it commits after the branch was already merged, it
-  fails with `StorageError::BranchSealed` instead of being merged.
+  runs on its branch. If it commits after the branch was already merged, which
+  the healed node starts doing as soon as it is back in the majority, it fails
+  with `StorageError::BranchSealed` instead of being merged.
 - A Rust `GrainSpec` main copy cut off from the majority with
   `ReentrancyPolicy::Interleave` can run a branch turn that suspends while
   another branch turn fails to save the branch. The suspended turn can then

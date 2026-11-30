@@ -38,9 +38,10 @@ owner node and lets DREAM route requests to it, move it, and fence it.
   of voters (2 of 3 here), so a cut-off node refuses wallet calls. An
   `Availability` grain keeps working on the cut-off node in a side copy (a
   branch). After the network heals, the branch is folded into the main copy
-  with the grain's `MERGE` function: the main copy does this by itself when it
-  next starts, and `reconcile_branches`, called from any node, does it now for
-  a main copy that is already running.
+  with the grain's `MERGE` function: the healed node sends the merge to a main
+  copy that is still running, a main copy that is not running does it by
+  itself when it next starts, and `reconcile_branches`, called from any node,
+  does it on demand.
 
 ## Step-by-Step Walkthrough
 
@@ -60,12 +61,12 @@ owner node and lets DREAM route requests to it, move it, and fence it.
    runs out, its wallet call fails with `LeaseExpired` while `gamma` keeps
    serving the wallet. The hit counter keeps counting on both sides: `alpha`
    records hits in its own branch, `beta` in the main copy.
-4. **Step 4 - Restore message delivery and reconcile:** `cluster.heal()` lets
-   messages flow again, `alpha` renews its lease and stops using its branch,
-   and `alpha` calls `reconcile_branches`. Like a call, the request goes to the
-   counter's main copy on `beta`, which folds the branch into its live state.
-   `alpha` then reads the merged counter, which holds every hit exactly once.
-   All three nodes then drain.
+4. **Step 4 - Restore message delivery and merge:** `cluster.heal()` lets
+   messages flow again, `alpha` renews its lease and stops using its branch.
+   Back in the majority, `alpha` sends the merge of its branch to the counter's
+   main copy, still running on `beta`, which folds the branch into its live
+   state without restarting. `alpha` reads the counter until it holds every
+   hit exactly once. All three nodes then drain.
 
 ## File Map
 
