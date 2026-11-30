@@ -5355,6 +5355,17 @@ fn impl_actor_finish_merge<'call>(
         cell.replay_effects.clear();
         cell.replay_idx = 0;
         let live = cell.live_merge.take();
+        // A live merge whose activation was fenced meanwhile commits nothing. The fence
+        // answered it already, unless it lands only now.
+        if cell.ready && (live.is_none() || actor.zombie_killed.load(Ordering::Acquire)) {
+            cell.merging.clear();
+            cell.replay_diverged = None;
+            drop(cell);
+            if let Some(merge) = live {
+                merge.done.resolve(Err(GrainError::GrainNotFound));
+            }
+            return env.ret_atom_str("stop_zombie");
+        }
         // A boot failure reports a diverged branch turn from the cell, so it stays there.
         let diverged = if live.is_some() {
             cell.replay_diverged.take()
