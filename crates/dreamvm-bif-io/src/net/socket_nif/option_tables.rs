@@ -46,10 +46,9 @@ pub(crate) enum OptAccess {
 /// One kernel socket option DREAM carries to and from `setsockopt(2)` without
 /// interpreting its value.
 ///
-/// The table is the implementation *and* the capability answer: `supports/1,2`
-/// and `is_supported/2` read it, so an option cannot be hosted without being
-/// advertised or advertised without being hosted. The per-option `match` arm
-/// this replaces let that pair drift.
+/// The table is the implementation *and* the capability answer: the
+/// `options` list of `prim_socket:nif_supports/1` reads it, so an option
+/// cannot be hosted without being listed or listed without being hosted.
 pub(crate) struct PlainOpt {
     pub(crate) name: &'static str,
     pub(crate) sys_level: libc::c_int,
@@ -60,10 +59,6 @@ pub(crate) struct PlainOpt {
     /// to both the lookup and the capability answer, which is how OTP's own
     /// `#ifdef`-guarded entries behave.
     pub(crate) hosted: bool,
-    /// Whether the capability queries name it. `prim_socket.erl` serves
-    /// `{socket, peek_off}` and reports it *unsupported* on every host, so
-    /// hosting and advertising are separate facts.
-    pub(crate) advertised: bool,
 }
 
 /// Build one `PlainOpt` row.
@@ -76,7 +71,6 @@ macro_rules! plain_opt {
             shape: $shape,
             access: OptAccess::ReadWrite,
             hosted: true,
-            advertised: true,
         }
     };
     ($name:literal, $level:expr, $opt:expr, $shape:expr, read_only) => {
@@ -87,7 +81,6 @@ macro_rules! plain_opt {
             shape: $shape,
             access: OptAccess::ReadOnly,
             hosted: true,
-            advertised: true,
         }
     };
     ($name:literal, $level:expr, $opt:expr, $shape:expr, write_only) => {
@@ -98,7 +91,6 @@ macro_rules! plain_opt {
             shape: $shape,
             access: OptAccess::WriteOnly,
             hosted: true,
-            advertised: true,
         }
     };
     ($name:literal, $level:expr, $opt:expr, $shape:expr, hosted = $hosted:expr) => {
@@ -109,18 +101,6 @@ macro_rules! plain_opt {
             shape: $shape,
             access: OptAccess::ReadWrite,
             hosted: $hosted,
-            advertised: true,
-        }
-    };
-    ($name:literal, $level:expr, $opt:expr, $shape:expr, unadvertised) => {
-        PlainOpt {
-            name: $name,
-            sys_level: $level,
-            sys_opt: $opt,
-            shape: $shape,
-            access: OptAccess::ReadWrite,
-            hosted: true,
-            advertised: false,
         }
     };
 }
@@ -185,15 +165,14 @@ pub(super) const PLAIN_SOCKET_OPTIONS: &[PlainOpt] = &[
         OptShape::Bool
     ),
     // Served, but reported unsupported: `prim_socket.erl`'s
-    // `is_supported_option({socket, peek_off}, _)` answers `false` on every
-    // host, because `recv` with the `peek` flag can loop forever while a peek
-    // offset is set. The option itself still reads and writes.
+    // `prim_socket.erl` itself reports `{socket, peek_off}` unsupported on
+    // every host, because `recv` with the `peek` flag can loop forever while
+    // a peek offset is set. The option still reads and writes.
     plain_opt!(
         "peek_off",
         libc::SOL_SOCKET,
         libc::SO_PEEK_OFF,
-        OptShape::Int,
-        unadvertised
+        OptShape::Int
     ),
     plain_opt!(
         "priority",
@@ -673,32 +652,6 @@ pub(crate) fn find_plain_option_by_numbers(
         .iter()
         .flat_map(|(_, options)| options.iter())
         .find(|option| option.hosted && option.sys_level == sys_level && option.sys_opt == sys_opt)
-}
-
-/// Every option name this host serves at `level`, in `socket:supports/2` order.
-pub(crate) fn supported_option_names(level: &str) -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = OPTION_LEVELS
-        .iter()
-        .find(|(candidate, _)| *candidate == level)
-        .map(|(_, options)| {
-            options
-                .iter()
-                .filter(|option| option.hosted && option.advertised)
-                .map(|option| option.name)
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some((_, structured)) = STRUCTURED_OPTIONS
-        .iter()
-        .find(|(candidate, _)| *candidate == level)
-    {
-        names.extend_from_slice(structured);
-    }
-    if level == "sctp" {
-        names.retain(|name| *name != "peer_addr_params");
-    }
-    names.sort_unstable();
-    names
 }
 
 /// OTP's `mtu_discover` names and their `IPV6_PMTUDISC_*` values.

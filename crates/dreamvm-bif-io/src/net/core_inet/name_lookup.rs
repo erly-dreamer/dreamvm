@@ -150,8 +150,8 @@ fn lookup_string(
     Ok(alloc_binary_raw(&mut env.ctx.heap, &bytes))
 }
 
-/// `prim_net:nif_getaddrinfo/3` & `prim_net:getaddrinfo/2`
-pub fn cbif_prim_net_getaddrinfo_common<'ctx, 'call, 'vm>(
+/// `prim_net:nif_getaddrinfo/3`
+fn getaddrinfo_common<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     host_w: RawWord,
     service_w: RawWord,
@@ -236,18 +236,7 @@ pub fn cbif_prim_net_nif_getaddrinfo_3<'ctx, 'call, 'vm>(
     let [host_v, serv_v, _hints_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    cbif_prim_net_getaddrinfo_common(env, host_v.raw(), serv_v.raw())
-}
-
-/// `prim_net:getaddrinfo/2`
-pub fn cbif_prim_net_getaddrinfo_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [host_v, serv_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    cbif_prim_net_getaddrinfo_common(env, host_v.raw(), serv_v.raw())
+    getaddrinfo_common(env, host_v.raw(), serv_v.raw())
 }
 
 /// OTP `decode_nameinfo_flags`: `undefined`, or a list of flag names, read
@@ -277,7 +266,7 @@ fn decode_nameinfo_flags(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32
     Some(flags)
 }
 
-/// `prim_net:nif_getnameinfo/2` & `prim_net:getnameinfo/2`: the host's
+/// `prim_net:nif_getnameinfo/2`: the host's
 /// resolver names an address and port, as OTP's `nif_getnameinfo` does.
 pub fn cbif_prim_net_getnameinfo_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,

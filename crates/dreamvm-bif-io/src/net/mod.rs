@@ -1,5 +1,6 @@
-//! Native host for DREAM's networking BIFs: `prim_socket`, `prim_net`, `inet`,
-//! `gen_tcp`, and `gen_udp` on `dreamvm-core-bif`.
+//! Native host for DREAM's networking BIFs on `dreamvm-core-bif`: the
+//! `prim_socket` and `prim_net` NIFs, and the controls of the classic `inet`
+//! drivers behind `gen_tcp` and `gen_udp`.
 
 pub mod core_inet;
 pub mod inet_drv_ctl;

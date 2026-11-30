@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_bif_io::core_inet::{
-    CoreInetBifRegistry, CoreIoInterest, CoreIoOp, CoreSocketNotification, CoreSocketRegistry,
-    build_socket_notification_on_owner, take_pending_trap_io, with_core_socket_registry,
+    CoreInetBifRegistry, CoreIoInterest, CoreSocketNotification, CoreSocketRegistry,
+    build_socket_notification_on_owner, with_core_socket_registry,
 };
 use dreamvm_core_actor::{
     Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, LocalTimerWheel,
@@ -167,12 +167,12 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
             "prim_socket",
             "nif_open",
             4,
-            |_| {
+            |ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("stream")),
-                    RawWord::atom(atoms.intern("tcp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_TCP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             },
         );
@@ -275,18 +275,19 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
             "prim_socket",
             "nif_open",
             4,
-            |_| {
+            |ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("stream")),
-                    RawWord::atom(atoms.intern("tcp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_TCP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             },
         );
         let c_sock = owner.young[c_open.ptr_index() + 2];
 
-        let (c_cold, _) = call_inet(
+        let select = RawWord::atom(atoms.intern("select"));
+        let (_, c_res) = call_inet(
             &mut owner,
             &atoms,
             &ets,
@@ -306,26 +307,24 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
                     (RawWord::atom(atoms.intern("port")), RawWord::small(port)),
                 ];
                 let m = alloc_flatmap_pairs_raw(&mut ctx.heap, &pairs).unwrap();
-                vec![c_sock, m, RawWord::atom(atoms.intern("nowait"))]
+                vec![c_sock, alloc_test_local_ref(ctx, 1), m]
             },
         );
-        if c_cold {
-            assert_eq!(take_pending_trap_io().unwrap().op, CoreIoOp::Connect);
-        }
+        assert!(c_res == RawWord::atom(ATOM_OK) || c_res == select);
 
+        // The accept keeps its turn while it waits, so it can call again.
         let mut acc_sock = RawWord::NIL;
         for _ in 0..50 {
-            let (cold_a, r) = call_inet(
+            let (_, r) = call_inet(
                 &mut owner,
                 &atoms,
                 &ets,
                 "prim_socket",
                 "nif_accept",
                 2,
-                |_| vec![l_sock, RawWord::atom(atoms.intern("nowait"))],
+                |ctx| vec![l_sock, alloc_test_local_ref(ctx, 2)],
             );
-            if cold_a {
-                let _ = take_pending_trap_io();
+            if r == select {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
@@ -334,71 +333,66 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
         }
         assert_ne!(acc_sock, RawWord::NIL);
 
-        // Recv WouldBlock -> TrapIo
-        let (cold_r, _) = call_inet(
+        // A receive with nothing to read waits.
+        let (_, r) = call_inet(
             &mut owner,
             &atoms,
             &ets,
             "prim_socket",
             "nif_recv",
             4,
-            |_| {
+            |ctx| {
                 vec![
                     acc_sock,
                     RawWord::small(16),
                     RawWord::small(0),
-                    RawWord::atom(atoms.intern("nowait")),
+                    alloc_test_local_ref(ctx, 3),
                 ]
             },
         );
-        assert!(cold_r);
-        let trap = take_pending_trap_io().unwrap();
-        assert_eq!(trap.op, CoreIoOp::Recv);
-        assert_eq!(trap.interest, CoreIoInterest::Read);
+        assert_eq!(r, select);
 
-        // Send small (HeapBin) + big (RefcBin) via gen_tcp:send fast path and read back
-        let (_, sr1) = call_inet(&mut owner, &atoms, &ets, "gen_tcp", "send", 2, |ctx| {
-            let d = alloc_binary_raw(&mut ctx.heap, b"hi");
-            vec![c_sock, d]
-        });
-        assert_eq!(sr1, RawWord::atom(ATOM_OK));
-        let mut r1 = RawWord::NIL;
-        for _ in 0..50 {
-            let (c, rr) = call_inet(&mut owner, &atoms, &ets, "gen_tcp", "recv", 2, |_| {
-                vec![acc_sock, RawWord::small(2)]
+        // Send small (HeapBin) + big (RefcBin) and read them back.
+        let send = |owner: &mut RegionOwner, bytes: &[u8], ref_id: u64| {
+            let (_, sr) = call_inet(owner, &atoms, &ets, "prim_socket", "nif_send", 4, |ctx| {
+                let d = alloc_binary_raw(&mut ctx.heap, bytes);
+                vec![
+                    c_sock,
+                    d,
+                    RawWord::small(0),
+                    alloc_test_local_ref(ctx, ref_id),
+                ]
             });
-            if c {
-                let _ = take_pending_trap_io();
-                std::thread::sleep(Duration::from_millis(2));
-                continue;
+            assert_eq!(sr, RawWord::atom(ATOM_OK));
+        };
+        let recv = |owner: &mut RegionOwner, len: i64| {
+            for _ in 0..50 {
+                let (_, rr) = call_inet(owner, &atoms, &ets, "prim_socket", "nif_recv", 4, |ctx| {
+                    vec![
+                        acc_sock,
+                        RawWord::small(len),
+                        RawWord::small(0),
+                        alloc_test_local_ref(ctx, 3),
+                    ]
+                });
+                if rr == select {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                return owner.young[rr.ptr_index() + 2];
             }
-            r1 = owner.young[rr.ptr_index() + 2];
-            break;
-        }
+            panic!("no data arrived");
+        };
+        send(&mut owner, b"hi", 4);
+        let r1 = recv(&mut owner, 2);
         assert_eq!(
             owner.young[r1.ptr_index()].0 & HDR_SUBTAG_MASK,
             HDR_HEAP_BIN
         );
 
         let big = vec![b'x'; 160];
-        let (_, sr2) = call_inet(&mut owner, &atoms, &ets, "gen_tcp", "send", 2, |ctx| {
-            let d = alloc_binary_raw(&mut ctx.heap, &big);
-            vec![c_sock, d]
-        });
-        assert_eq!(sr2, RawWord::atom(ATOM_OK));
-        let mut r2 = RawWord::NIL;
-        for _ in 0..50 {
-            let (c, rr) = call_inet(&mut owner, &atoms, &ets, "gen_tcp", "recv", 2, |_| {
-                vec![acc_sock, RawWord::small(160)]
-            });
-            if c {
-                let _ = take_pending_trap_io();
-                std::thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-            r2 = owner.young[rr.ptr_index() + 2];
-            break;
-        }
+        send(&mut owner, &big, 5);
+        let r2 = recv(&mut owner, 160);
         assert_eq!(
             owner.young[r2.ptr_index()].0 & HDR_SUBTAG_MASK,
             HDR_REFC_BIN
@@ -573,12 +567,12 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             &mut owner,
             pid_owner,
             ("prim_socket", "nif_open", 4),
-            &|_| {
+            &|ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("stream")),
-                    RawWord::atom(atoms.intern("tcp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_TCP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             },
         );
@@ -649,7 +643,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             assert_eq!(nproto, RawWord::small(i64::from(libc::IPPROTO_TCP)));
         }
 
-        // `nif_supports/0`, `nif_supports/1`, `supports/1`, `supports/2`, `prim_net:getifaddrs/1`
+        // `nif_supports/0`, `nif_supports/1`, `prim_net:getifaddrs/1`
         let (_, sup0) = call_with_pid(
             &mut owner,
             pid_owner,
@@ -676,18 +670,13 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         assert_eq!(owner.young[first_p.ptr_index() + 1].tag(), TAG_CONS);
         assert!(owner.young[first_p.ptr_index() + 2].as_small().is_some());
 
-        let (_, psup_opt) = call_with_pid(
+        let (_, nsup_opt) = call_with_pid(
             &mut owner,
             pid_owner,
-            ("prim_socket", "supports", 2),
-            &|_| {
-                vec![
-                    RawWord::atom(atoms.intern("options")),
-                    RawWord::atom(atoms.intern("tcp")),
-                ]
-            },
+            ("prim_socket", "nif_supports", 1),
+            &|_| vec![RawWord::atom(atoms.intern("options"))],
         );
-        assert_eq!(psup_opt.tag(), TAG_CONS);
+        assert_eq!(nsup_opt.tag(), TAG_CONS);
 
         // Bind + listen
         let (_, b_res) = call_with_pid(
@@ -742,7 +731,6 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             "SelectRef mode must return atom `select`, not 0x67D"
         );
         assert_eq!(acc_sel, RawWord::atom(atoms.intern("select")));
-        let _ = take_pending_trap_io();
 
         // Stand in for the reactor: `notify_select_ready` emits
         // `{'$socket', {'$socket', H}, select, AccRef}`. It runs before the client
@@ -755,12 +743,12 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             &mut owner,
             pid_client,
             ("prim_socket", "nif_open", 4),
-            &|_| {
+            &|ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("stream")),
-                    RawWord::atom(atoms.intern("tcp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_TCP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             },
         );
@@ -1020,12 +1008,12 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             &mut owner,
             pid_dying,
             ("prim_socket", "nif_open", 4),
-            &|_| {
+            &|ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("dgram")),
-                    RawWord::atom(atoms.intern("udp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_UDP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             },
         );
@@ -1148,12 +1136,12 @@ fn closed_socket_snapshots_retire_on_gc_across_1000_sockets() {
             .unwrap_or(0);
 
         for _ in 0..1_000 {
-            let (fault, opened) = call_pid(&mut owner, ("prim_socket", "nif_open", 4), &|_| {
+            let (fault, opened) = call_pid(&mut owner, ("prim_socket", "nif_open", 4), &|ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("dgram")),
-                    RawWord::atom(atoms.intern("udp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_UDP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             });
             assert!(!fault);
@@ -1198,12 +1186,7 @@ fn closed_socket_snapshots_retire_on_gc_across_1000_sockets() {
 
         let (send_fault, send_w) = call_pid(&mut owner, ("prim_socket", "nif_send", 4), &|ctx| {
             let bin = alloc_binary_raw(&mut ctx.heap, b"ping");
-            vec![
-                sample,
-                bin,
-                RawWord::small(0),
-                RawWord::atom(atoms.intern("nowait")),
-            ]
+            vec![sample, bin, RawWord::small(0), alloc_test_local_ref(ctx, 9)]
         });
         assert!(!send_fault);
         assert_eq!(
@@ -1306,12 +1289,12 @@ fn direct_young_charlist_and_single_recvmsg_scratch_fast_paths() {
             "prim_socket",
             "nif_open",
             4,
-            |_| {
+            |ctx| {
                 vec![
                     RawWord::atom(atoms.intern("inet")),
                     RawWord::atom(atoms.intern("dgram")),
-                    RawWord::atom(atoms.intern("udp")),
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_UDP)),
+                    alloc_flatmap_pairs_raw(&mut ctx.heap, &[]).unwrap(),
                 ]
             },
         );

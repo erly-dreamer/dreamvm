@@ -70,17 +70,6 @@ fn protocol_table(
     entries
 }
 
-/// Every protocol name the host database or the defaults provide.
-pub(crate) fn supported_protocols() -> Vec<String> {
-    let mut names: Vec<_> = host_protocols()
-        .iter()
-        .flat_map(|(names, _)| names.iter().cloned())
-        .collect();
-    names.sort_unstable();
-    names.dedup();
-    names
-}
-
 pub(crate) fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
     if let Some(option) = find_plain_option(level, name) {
         return Some(option.sys_opt);

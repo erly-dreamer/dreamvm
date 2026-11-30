@@ -187,8 +187,6 @@ pub(crate) fn collect_bif_modules(workspace_root: &Path) -> Result<HashSet<Strin
             modules.insert(reg.module.to_string());
         }
     }
-    // `gen_tcp`, `gen_udp` and the long-tail `prim_socket` entrypoints are table-only:
-    // dispatched from this table and never submitted to the inventory.
     for entry in dreamvm_bif_io::core_inet::CORE_INET_BIF_TABLE {
         if is_erlang_module_name(entry.module) {
             modules.insert(entry.module.to_string());
@@ -275,6 +273,15 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
         && core_vm.contains("ensure_kernel_io")
     {
         modules.insert("standard_error".to_string());
+    }
+    // `gen_tcp` and `gen_udp` run OTP's own modules over DREAM's native
+    // `tcp_inet` and `udp_inet` port drivers.
+    if workspace_root
+        .join("crates/dreamvm-bif-io/src/port/inet/mod.rs")
+        .is_file()
+    {
+        modules.insert("gen_tcp".to_string());
+        modules.insert("gen_udp".to_string());
     }
     // OTP's boot script starts kernel's own `inet_gethost_native` under `kernel_sup`.
     modules.insert("inet_gethost_native".to_string());
