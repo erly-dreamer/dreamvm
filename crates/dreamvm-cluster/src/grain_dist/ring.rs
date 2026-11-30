@@ -11,6 +11,8 @@
 use dreamvm_core_actor::grain::{GrainDirectory, GrainKey};
 use erly_symbols::NodeName;
 
+use crate::topology::splitmix64;
+
 /// Number of virtual nodes placed on the 64-bit hash ring per cluster member.
 pub const VNODES_PER_MEMBER: u16 = 128;
 
@@ -50,14 +52,6 @@ impl Ord for RingMember {
             .then_with(|| self.creation.cmp(&other.creation))
             .then_with(|| self.node_slot.cmp(&other.node_slot))
     }
-}
-
-#[inline]
-const fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 #[inline]
@@ -106,8 +100,7 @@ pub fn compute_membership_digest(sorted_members: &[RingMember]) -> u64 {
 /// Deterministic 32-bit view fingerprint derived from sorted `(NodeName, creation)` membership.
 #[must_use]
 pub fn deterministic_view_epoch(members: &[RingMember]) -> u32 {
-    let mut canonical = normalize_members(members.iter().cloned());
-    canonical.shrink_to_fit();
+    let canonical = normalize_members(members.iter().cloned());
     if canonical.is_empty() {
         return 0;
     }
@@ -204,9 +197,12 @@ impl ConsistentHashRing {
 
         if same_incarnations {
             return Some((
+                // The same incarnations in the same order keep their ring points.
                 Self {
                     members: sorted,
-                    ..self.clone()
+                    points: self.points.clone(),
+                    view_digest: self.view_digest,
+                    ring_view_epoch: self.ring_view_epoch,
                 },
                 departed,
             ));
