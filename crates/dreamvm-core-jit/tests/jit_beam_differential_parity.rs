@@ -4,16 +4,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
 
 static ORIGIN_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::beam_ops::{BeamExecResult, execute_beam_mfa};
-use dreamvm_core_heap::term_cmp::term_eq_exact;
+use dreamvm_core_heap::ets_full::term_eq_exact_cross_with_atoms;
 use dreamvm_core_heap::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, AtomTable, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 
 fn fixture_beam_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21,6 +23,12 @@ fn fixture_beam_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Runs `mod_name:fun_name(args)` on the interpreter and the JIT and asserts both produce the
+/// same outcome: `=:=`-equal results, or the same exception class with `=:=`-equal reasons,
+/// each compared across the two actor heaps.
+///
+/// Returns the JIT's result word (or exception class). The actors are dropped on return, so the
+/// word is only meaningful to callers when it is an immediate.
 #[allow(clippy::too_many_arguments)]
 fn assert_jit_interp_parity(
     jit: &mut JitEngine,
@@ -50,20 +58,10 @@ fn assert_jit_interp_parity(
                 value: jit_val,
             },
         ) => {
-            if !interp_val.is_direct_ptr() && !jit_val.is_direct_ptr() {
-                assert_eq!(
-                    jit_val, interp_val,
-                    "immediate mismatch on {mod_name}:{fun_name}"
-                );
-            } else {
-                // Verify deep structural `=:=` equivalence across independent actor heaps!
-                let interp_hash = eval_term_digest(&interp_actor, interp_val);
-                let jit_hash = eval_term_digest(&jit_actor, jit_val);
-                assert_eq!(
-                    jit_hash, interp_hash,
-                    "heap structure mismatch on {mod_name}:{fun_name}"
-                );
-            }
+            assert!(
+                terms_exact_eq(&interp_actor, interp_val, &jit_actor, jit_val, atoms),
+                "result mismatch on {mod_name}:{fun_name}"
+            );
             jit_val
         }
         (
@@ -79,9 +77,8 @@ fn assert_jit_interp_parity(
             },
         ) => {
             assert_eq!(jc, ic, "exception class mismatch on {mod_name}:{fun_name}");
-            assert_eq!(
-                eval_term_digest(&ja, jr),
-                eval_term_digest(&ia, ir),
+            assert!(
+                terms_exact_eq(&ia, ir, &ja, jr, atoms),
                 "exception reason mismatch on {mod_name}:{fun_name}"
             );
             jc
@@ -90,43 +87,27 @@ fn assert_jit_interp_parity(
     }
 }
 
-fn eval_term_digest(actor: &dreamvm_core_actor::Actor, word: RawWord) -> u64 {
-    actor
+/// `a =:= b`, where `a` lives on `actor_a`'s heap and `b` on `actor_b`'s.
+fn terms_exact_eq(
+    actor_a: &dreamvm_core_actor::Actor,
+    a: RawWord,
+    actor_b: &dreamvm_core_actor::Actor,
+    b: RawWord,
+    atoms: &AtomTable,
+) -> bool {
+    actor_a
         .exec
         .heap
-        .with_turn_read(word, |read, _| {
-            assert!(term_eq_exact(read, word, word));
-            digest_rec(read, word, 0)
+        .with_turn_read(a, |read_a, _| {
+            actor_b
+                .exec
+                .heap
+                .with_turn_read(b, |read_b, _| {
+                    term_eq_exact_cross_with_atoms(read_a, a, read_b, b, Some(atoms))
+                })
+                .expect("turn read of the JIT term")
         })
-        .unwrap_or(word.0)
-}
-
-fn digest_rec(read: &dreamvm_core_heap::TurnRead<'_, '_>, w: RawWord, depth: usize) -> u64 {
-    if depth > 64 || !w.is_direct_ptr() {
-        return w.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    if w.tag() == dreamvm_core_word::TAG_CONS
-        && let Some((h, t)) = read.as_cons(read.brand(w))
-    {
-        let dh = digest_rec(read, h.raw(), depth + 1);
-        let dt = digest_rec(read, t.raw(), depth + 1);
-        return dh.rotate_left(13) ^ dt.wrapping_add(0x517C_C1B7_2722_0A95);
-    }
-    let s = read.space_slice(w.0);
-    let idx = w.ptr_index();
-    let Some(&hdr) = s.get(idx) else {
-        return 0;
-    };
-    let arity = RawWord::header_payload(hdr.0);
-    let mut acc = hdr.0;
-    if w.tag() == dreamvm_core_word::TAG_TUPLE {
-        for off in 0..arity {
-            if let Some(&elem) = s.get(idx + 1 + off) {
-                acc = acc.rotate_left(7) ^ digest_rec(read, elem, depth + 1);
-            }
-        }
-    }
-    acc
+        .expect("turn read of the interpreter term")
 }
 
 #[test]
@@ -287,9 +268,8 @@ fn cranelift_jit_full_otp29_differential_gc_tail_loop_map_ic_floats_bifs_and_ets
     let baseline_ets = Ets::live_bytes();
     let baseline_code = Code::live_bytes();
 
-    let scratch_dir =
-        std::env::temp_dir().join(format!("dreamvm_micro_core_c10_{}", std::process::id()));
-    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let scratch_dir = scratch.path();
 
     let jit_worker_src = r#"-module(c10_worker).
 -export([step/2]).
@@ -385,15 +365,16 @@ cross_loop(K, Seed, Acc) ->
     let erlc = otp.executable("erlc").expect("erlc executable");
     let erl = otp.executable("erl").expect("erl executable");
 
-    let status = Command::new(erlc)
-        .args([
+    let status = output_bounded(
+        Command::new(erlc).args([
             "-o",
             scratch_dir.to_str().unwrap(),
             worker_path.to_str().unwrap(),
             suite_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc must compile c10 modules cleanly");
 
     let eval_expr = "\
@@ -403,8 +384,8 @@ cross_loop(K, Seed, Acc) ->
         R4 = c10_jit_suite:core_bifs_ets_and_cross_mod(9), \
         io:format(\"~w ~w ~w ~w~n\", [R1, R2, R3, R4]), \
         halt(0).";
-    let otp_out = Command::new(erl)
-        .args([
+    let otp_out = output_bounded(
+        Command::new(erl).args([
             "-noshell",
             "-pa",
             scratch_dir.to_str().unwrap(),
@@ -413,10 +394,9 @@ cross_loop(K, Seed, Acc) ->
             "-env",
             "ERL_CRASH_DUMP",
             "/dev/null",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    );
     assert!(
         otp_out.status.success(),
         "OTP 29 oracle failed: {otp_out:?}"
@@ -489,18 +469,13 @@ cross_loop(K, Seed, Acc) ->
     assert_eq!(Binary::live_bytes(), baseline_bin);
     assert_eq!(Ets::live_bytes(), baseline_ets);
     assert_eq!(Code::live_bytes(), baseline_code);
-
-    let _ = std::fs::remove_dir_all(&scratch_dir);
 }
 
 #[test]
 fn cranelift_jit_50k_tail_loop_and_61bit_overflow_badarith_vcode_verification() {
     let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap();
-    let scratch_dir = std::env::temp_dir().join(format!(
-        "dreamvm_micro_core_c10_loop_{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let scratch_dir = scratch.path();
 
     let loop_src = r#"-module(c10_loop).
 -export([sum_tail/2, overflow_guard_and_body/1]).
@@ -528,18 +503,19 @@ overflow_guard_and_body(MaxSmall) ->
     let erlc = otp.executable("erlc").expect("erlc executable");
     let erl = otp.executable("erl").expect("erl executable");
 
-    let status = Command::new(erlc)
-        .args([
+    let status = output_bounded(
+        Command::new(erlc).args([
             "-o",
             scratch_dir.to_str().unwrap(),
             erl_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success());
 
-    let otp_out = Command::new(erl)
-        .args([
+    let otp_out = output_bounded(
+        Command::new(erl).args([
             "-noshell",
             "-pa",
             scratch_dir.to_str().unwrap(),
@@ -548,10 +524,9 @@ overflow_guard_and_body(MaxSmall) ->
             "-env",
             "ERL_CRASH_DUMP",
             "/dev/null",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    );
     assert!(otp_out.status.success());
     let stdout_str = String::from_utf8(otp_out.stdout).unwrap();
     let mut parts = stdout_str.split_whitespace();
@@ -605,18 +580,13 @@ overflow_guard_and_body(MaxSmall) ->
         "expected ERR_SENTINEL_TAG (0x7D) check in Cranelift x86-64 vcode:\n{}",
         compiled.disasm
     );
-
-    let _ = std::fs::remove_dir_all(&scratch_dir);
 }
 
 #[test]
 fn ring2_native_calls_type_chunk_ssa_and_cross_node_pid_order_match_live_otp29() {
     let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap();
-    let scratch_dir = std::env::temp_dir().join(format!(
-        "dreamvm_ring2_native_type_pid_{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let scratch_dir = scratch.path();
 
     let callee_src = r#"-module(r2_callee).
 -export([transform/2, rev_tail/2]).
@@ -752,15 +722,16 @@ cross_node_pid_sort_tags() ->
     let erlc = otp.executable("erlc").expect("erlc executable");
     let erl = otp.executable("erl").expect("erl executable");
 
-    let status = Command::new(erlc)
-        .args([
+    let status = output_bounded(
+        Command::new(erlc).args([
             "-o",
             scratch_dir.to_str().unwrap(),
             callee_path.to_str().unwrap(),
             suite_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc must compile r2 modules cleanly");
 
     let eval_expr = "\
@@ -771,8 +742,8 @@ cross_node_pid_sort_tags() ->
         V5 = r2_suite:cross_node_pid_sort_tags(), \
         io:format(\"~w ~w ~w ~w ~w~n\", [V1, V2, V3, V4, V5]), \
         halt(0).";
-    let otp_out = Command::new(erl)
-        .args([
+    let otp_out = output_bounded(
+        Command::new(erl).args([
             "-noshell",
             "-pa",
             scratch_dir.to_str().unwrap(),
@@ -781,10 +752,9 @@ cross_node_pid_sort_tags() ->
             "-env",
             "ERL_CRASH_DUMP",
             "/dev/null",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    );
     assert!(
         otp_out.status.success(),
         "OTP 29 oracle failed: {otp_out:?}"
@@ -908,8 +878,6 @@ cross_node_pid_sort_tags() ->
         "expected direct native call instructions in r2_suite disassembly:\n{}",
         compiled.disasm
     );
-
-    let _ = std::fs::remove_dir_all(&scratch_dir);
 }
 
 /// Regression test for `KnownRegType` forward propagation across `BBifCall` (`hd/1`) and
@@ -918,15 +886,8 @@ cross_node_pid_sort_tags() ->
 fn guard_bif_and_float_fail_edge_type_ssa_parity() {
     let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let scratch_dir = std::env::temp_dir().join(format!(
-        "dreamvm_guard_fail_ssa_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let scratch_dir = scratch.path();
 
     let src = r#"-module(r2_guard_ssa).
 -export([run_all/0, compound_guard/2, float_guard/2, complex_y_clobber/1, id/1]).
@@ -985,18 +946,19 @@ run_all() ->
     let erlc = otp.executable("erlc").expect("erlc executable");
     let erl = otp.executable("erl").expect("erl executable");
 
-    let status = Command::new(erlc)
-        .args([
+    let status = output_bounded(
+        Command::new(erlc).args([
             "-o",
             scratch_dir.to_str().unwrap(),
             erl_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc must compile r2_guard_ssa cleanly");
 
-    let otp_out = Command::new(erl)
-        .args([
+    let otp_out = output_bounded(
+        Command::new(erl).args([
             "-noshell",
             "-pa",
             scratch_dir.to_str().unwrap(),
@@ -1005,10 +967,9 @@ run_all() ->
             "-env",
             "ERL_CRASH_DUMP",
             "/dev/null",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    );
     assert!(
         otp_out.status.success(),
         "OTP 29 oracle failed: {otp_out:?}"
@@ -1037,8 +998,6 @@ run_all() ->
         64,
     );
     assert_eq!(got.as_small(), Some(expected));
-
-    let _ = std::fs::remove_dir_all(&scratch_dir);
 }
 
 /// Regression test for per-function (`> 512`-insn) `BTry` unwind across 0-arity callees
@@ -1048,15 +1007,8 @@ run_all() ->
 fn large_module_per_func_try_catch_preserves_class_and_stacktrace() {
     let _guard = ORIGIN_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-    let scratch_dir = std::env::temp_dir().join(format!(
-        "dreamvm_large_try_unwind_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&scratch_dir).unwrap();
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let scratch_dir = scratch.path();
 
     // Generate > 512 instructions of table clauses so `uses_whole_module_jit()` is `false`
     // and each 0-arity function compiles as its own per-function JIT unit!
@@ -1132,18 +1084,19 @@ safe_all() ->
     let erlc = otp.executable("erlc").expect("erlc executable");
     let erl = otp.executable("erl").expect("erl executable");
 
-    let status = Command::new(erlc)
-        .args([
+    let status = output_bounded(
+        Command::new(erlc).args([
             "-o",
             scratch_dir.to_str().unwrap(),
             erl_path.to_str().unwrap(),
-        ])
-        .status()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    )
+    .status;
     assert!(status.success(), "erlc must compile r2_large_try cleanly");
 
-    let otp_out = Command::new(erl)
-        .args([
+    let otp_out = output_bounded(
+        Command::new(erl).args([
             "-noshell",
             "-pa",
             scratch_dir.to_str().unwrap(),
@@ -1152,10 +1105,9 @@ safe_all() ->
             "-env",
             "ERL_CRASH_DUMP",
             "/dev/null",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+        ]),
+        Duration::from_secs(20),
+    );
     assert!(
         otp_out.status.success(),
         "OTP 29 oracle failed: {otp_out:?}"
@@ -1204,6 +1156,4 @@ safe_all() ->
         64,
     );
     assert_eq!(got.as_small(), Some(expected));
-
-    let _ = std::fs::remove_dir_all(&scratch_dir);
 }
