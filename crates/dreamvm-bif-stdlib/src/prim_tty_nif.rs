@@ -11,7 +11,7 @@
 //! waits for terminal input; `read_nif/3` reads only bytes that are ready.
 
 use std::os::fd::BorrowedFd;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use dreamvm_core_bif::registry::CoreBifEnv;
@@ -474,6 +474,10 @@ pub(crate) fn impl_read_nif_3<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let limit = usize::try_from(limit).unwrap_or(0).min(1024);
+    let waiter = match input_waiter() {
+        Ok(waiter) => waiter,
+        Err(e) => return BifRet::err(e),
+    };
 
     let mut buf = vec![0u8; limit];
     let read = {
@@ -494,7 +498,7 @@ pub(crate) fn impl_read_nif_3<'call>(
         Err(None) => return env.ret_error_atom("closed"),
         Err(Some(errno)) => return errno_error(env, "read", errno),
     };
-    arm_select(TtySelect {
+    waiter.arm(TtySelect {
         target_pid,
         tty,
         select_ref,
@@ -516,11 +520,14 @@ pub(crate) fn impl_tty_select_2<'call>(
     let Some(select_ref) = args.get(1).and_then(|r| env.local_ref_id(r.raw())) else {
         return BifRet::err(BifErr::BadArg);
     };
-    arm_select(TtySelect {
-        target_pid,
-        tty,
-        select_ref,
-    });
+    match input_waiter() {
+        Ok(waiter) => waiter.arm(TtySelect {
+            target_pid,
+            tty,
+            select_ref,
+        }),
+        Err(e) => return BifRet::err(e),
+    }
     env.ret_atom_str("ok")
 }
 
@@ -714,23 +721,53 @@ pub(crate) fn impl_tigetstr_nif_1<'call>(
     }
 }
 
-/// Removes `$<delay>` padding: with no output speed set, `tputs` emits none.
+/// Removes `$<delay>` padding as ncurses `tputs` does with no output speed
+/// set. A delay starts at `$<` followed by a digit or `.` when a `>` follows
+/// somewhere later; it is digits, an optional `.` fraction, and any `*` or `/`
+/// flags, and is dropped together with the one byte after it (normally `>`).
+/// Any other `$` passes through with the byte after it.
 fn strip_padding(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if input[i] == b'$'
-            && input.get(i + 1) == Some(&b'<')
-            && let Some(end) = input[i + 2..].iter().position(|b| *b == b'>')
-        {
-            i += end + 3;
+        if input[i] != b'$' {
+            out.push(input[i]);
+            i += 1;
             continue;
         }
-        out.push(input[i]);
-        i += 1;
+        if input.get(i + 1) != Some(&b'<') {
+            out.extend_from_slice(&input[i..input.len().min(i + 2)]);
+            i += 2;
+            continue;
+        }
+        let mut j = i + 2;
+        let opens_delay = input
+            .get(j)
+            .is_some_and(|b| b.is_ascii_digit() || *b == b'.');
+        if !opens_delay || !input[j..].contains(&b'>') {
+            out.extend_from_slice(b"$<");
+            i = j;
+            continue;
+        }
+        while input.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+        if input.get(j) == Some(&b'.') {
+            j += 1;
+            while input.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+        }
+        while matches!(input.get(j), Some(b'*' | b'/')) {
+            j += 1;
+        }
+        i = j + 1;
     }
     out
 }
+
+/// The most `tparm` parameters `tputs_nif/2` takes.
+const TPARM_MAX_PARAMS: usize = 9;
 
 pub(crate) fn impl_tputs_nif_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
@@ -749,9 +786,11 @@ pub(crate) fn impl_tputs_nif_2<'call>(
     let mut params = Vec::new();
     let mut ok = true;
     if let Some(list) = args.get(1).map(|v| v.raw()) {
-        env.visit_list(list, 9, |item| {
+        // Visiting one parameter past the limit rejects a longer list. A
+        // parameter is a C `long` that ncurses narrows to `int`, so it wraps.
+        env.visit_list(list, TPARM_MAX_PARAMS + 1, |item| {
             let number = match item {
-                ListItem::Element(head) => env.as_isize(head).and_then(|n| i32::try_from(n).ok()),
+                ListItem::Element(head) => env.as_i64(head).map(|n| n as i32),
                 ListItem::ImproperTail(_) => None,
             };
             match number {
@@ -761,7 +800,7 @@ pub(crate) fn impl_tputs_nif_2<'call>(
             ok
         });
     }
-    if !ok {
+    if !ok || params.len() > TPARM_MAX_PARAMS {
         return BifRet::err(BifErr::BadArg);
     }
     let expanded = if params.is_empty() {
@@ -796,13 +835,16 @@ pub(crate) fn impl_tinfo_nif_0<'call>(
         env: &mut CoreBifEnv<'_, '_, '_>,
         caps: &[(&str, &str, &str)],
     ) -> Result<RawWord, BifErr> {
+        let name_key = env.intern_atom("name")?;
+        let code_key = env.intern_atom("code")?;
+        let full_key = env.intern_atom("full_name")?;
         // `tty_tinfo_make_map` conses in table order, so the list is reversed.
         let mut entries = Vec::with_capacity(caps.len());
         for &(name, code, full) in caps.iter().rev() {
             let pairs = [
-                (env.intern_atom("name")?, env.alloc_charlist(name)?),
-                (env.intern_atom("code")?, env.alloc_charlist(code)?),
-                (env.intern_atom("full_name")?, env.alloc_charlist(full)?),
+                (name_key, env.alloc_charlist(name)?),
+                (code_key, env.alloc_charlist(code)?),
+                (full_key, env.alloc_charlist(full)?),
             ];
             entries.push(env.alloc_map_from_pairs(&pairs)?);
         }
@@ -854,18 +896,49 @@ struct InputWaiter {
     wake: Condvar,
 }
 
-fn waiter() -> &'static InputWaiter {
-    static WAITER: OnceLock<&'static InputWaiter> = OnceLock::new();
-    WAITER.get_or_init(|| {
-        let waiter: &'static InputWaiter = Box::leak(Box::new(InputWaiter {
+impl InputWaiter {
+    const fn new() -> Self {
+        Self {
             armed: Mutex::new(None),
             wake: Condvar::new(),
-        }));
-        let _ = std::thread::Builder::new()
+        }
+    }
+
+    /// Arms a one-shot notification, replacing any earlier one.
+    fn arm(&self, request: TtySelect) {
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
+        self.wake.notify_one();
+    }
+
+    /// Hands the armed request to `sink`. Without a sink the request stays
+    /// armed for a later readiness, and nothing is delivered.
+    fn deliver(&self, sink: Option<&TtySelectSink>) -> bool {
+        let Some(sink) = sink else {
+            return false;
+        };
+        let request = self
+            .armed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        request.map(|request| sink(request)).is_some()
+    }
+}
+
+/// The input thread's waiter, starting the thread on first use. A thread the
+/// host cannot start is `system_limit`, and the next call tries again.
+fn input_waiter() -> Result<&'static InputWaiter, BifErr> {
+    static WAITER: InputWaiter = InputWaiter::new();
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*started {
+        std::thread::Builder::new()
             .name("dream-tty-input".to_owned())
-            .spawn(move || input_thread(waiter));
-        waiter
-    })
+            .spawn(|| input_thread(&WAITER))
+            .map_err(|_| BifErr::SystemLimit)?;
+        *started = true;
+    }
+    Ok(&WAITER)
 }
 
 fn stdin_ready(timeout: Duration) -> bool {
@@ -878,13 +951,6 @@ fn stdin_ready(timeout: Duration) -> bool {
     )];
     let timeout = rustix::event::Timespec::try_from(timeout).unwrap_or_default();
     matches!(rustix::event::poll(&mut fds, Some(&timeout)), Ok(n) if n > 0)
-}
-
-/// Arms a one-shot notification, replacing any earlier one.
-fn arm_select(request: TtySelect) {
-    let waiter = waiter();
-    *waiter.armed.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
-    waiter.wake.notify_one();
 }
 
 fn input_thread(waiter: &'static InputWaiter) {
@@ -906,17 +972,12 @@ fn input_thread(waiter: &'static InputWaiter) {
             }
             continue;
         }
-        let request = waiter
-            .armed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
         let sink = SELECT_SINK
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if let (Some(request), Some(sink)) = (request, sink) {
-            sink(request);
+        if !waiter.deliver(sink.as_ref()) {
+            std::thread::sleep(POLL);
         }
     }
 }
@@ -925,13 +986,68 @@ fn input_thread(waiter: &'static InputWaiter) {
 mod tests {
     use super::*;
 
+    /// Each pair is what pinned OTP's `prim_tty:tputs(Cap, [])` returns.
     #[test]
-    fn tputs_drops_padding() {
-        assert_eq!(
-            strip_padding(b"\x1b[?5h$<100/>\x1b[?5l"),
-            b"\x1b[?5h\x1b[?5l"
-        );
-        assert_eq!(strip_padding(b"$<"), b"$<");
+    fn tputs_drops_padding_as_ncurses_does() {
+        let cases: [(&[u8], &[u8]); 25] = [
+            (b"\x1b[?5h$<100/>\x1b[?5l", b"\x1b[?5h\x1b[?5l"),
+            (b"a$<5>b", b"ab"),
+            (b"a$<5x>b", b"a>b"),
+            (b"a$<.>b", b"ab"),
+            (b"a$<5.55>b", b"ab"),
+            (b"a$<5*/*>b", b"ab"),
+            (b"a$<*>b", b"a$<*>b"),
+            (b"a$<5>", b"a"),
+            (b"a$", b"a$"),
+            (b"a$x", b"a$x"),
+            (b"a$<5 >b", b"a>b"),
+            (b"a$<5>>b", b"a>b"),
+            (b"a$<5x", b"a$<5x"),
+            (b"a$<1>$<2>b", b"ab"),
+            (b"a$<x>b>", b"a$<x>b>"),
+            (b"a$<5.x>b", b"a>b"),
+            (b"a$$<5>b", b"a$$<5>b"),
+            (b"a$<5*x>b", b"a>b"),
+            (b"a$<5/>c", b"ac"),
+            (b"a$<", b"a$<"),
+            (b"a$<5", b"a$<5"),
+            (b"a$<.5>b", b"ab"),
+            (b"a$<5>$", b"a$"),
+            (b"a$<5yz>b", b"az>b"),
+            (b"a$<abc>b", b"a$<abc>b"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                strip_padding(input),
+                expected,
+                "{}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_without_a_sink_keeps_the_request_armed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let table = dreamvm_core_heap::cold_resources::SharedColdResourceTable::new();
+        let (tty, _arc) = table.alloc_resource_arc_sized(Arc::new(()), None, 0);
+        let waiter = InputWaiter::new();
+        waiter.arm(TtySelect {
+            target_pid: RawWord::nil(),
+            tty,
+            select_ref: 7,
+        });
+        assert!(!waiter.deliver(None));
+
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&delivered);
+        let sink: TtySelectSink = Arc::new(move |ready: TtySelect| {
+            seen.store(ready.select_ref as usize, Ordering::SeqCst);
+        });
+        assert!(waiter.deliver(Some(&sink)));
+        assert_eq!(delivered.load(Ordering::SeqCst), 7);
+        assert!(!waiter.deliver(Some(&sink)), "a request is delivered once");
     }
 
     #[test]
@@ -953,18 +1069,14 @@ mod tests {
 
     #[test]
     fn raw_mode_keeps_isig() {
-        let Ok(pty) =
+        let pty =
             rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)
-        else {
-            return;
-        };
-        let Ok(original) = termios::tcgetattr(&pty) else {
-            return;
-        };
+                .expect("open a pseudo-terminal");
+        let original = termios::tcgetattr(&pty).expect("read pseudo-terminal modes");
         let raw = raw_mode(&original);
         assert!(
             !raw.local_modes
-                .contains(LocalModes::ICANON | LocalModes::ECHO)
+                .intersects(LocalModes::ICANON | LocalModes::ECHO)
         );
         assert!(!raw.output_modes.contains(OutputModes::OPOST));
         assert_eq!(

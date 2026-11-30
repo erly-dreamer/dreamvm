@@ -65,18 +65,30 @@ fn prim_tty_wcswidth_matches_pinned_native_wchar_iolist() {
 // `~kw` emits the complete ncurses inventory with deterministic map-key
 // order and no pretty-printer wrapping. Comparing every row checks the C NIF's
 // forward-scan/prepend list order and each name/code/full_name charlist.
-// The padding probe has no tparm parameters, so it isolates tputs' `$<...>`
-// processing from capability expansion.
+// The padding probes have no tparm parameters, so they isolate tputs' `$<...>`
+// grammar from capability expansion. The parameter probes cover the C `long`
+// domain that ncurses narrows to `int`.
 const TERMCAP_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     io:format("tinfo|~kw~n", [prim_tty:tinfo()]),
-    io:format("padding|~w~n", [prim_tty:tputs(<<"a$<5>b">>, [])]),
+    [io:format("padding|~w~n", [prim_tty:tputs(Cap, [])])
+     || Cap <- [<<"a$<5>b">>, <<"a$<5x>b">>, <<"a$<.>b">>, <<"a$<5.55*/>b">>,
+                <<"a$<*>b">>, <<"a$<5>">>, <<"a$x$">>, <<"a$<5>>b">>, <<"a$<5x">>,
+                <<"a$$<5>b">>, <<"a$<abc>b>">>, <<"a$<5yz>b">>]],
+    [io:format("param|~w~n", [tputs(<<"%p1%d">>, Params)])
+     || Params <- [[5], [4294967301], [2147483648], [-2147483649],
+                   [9223372036854775807], [-9223372036854775808],
+                   [9223372036854775808], [1.0], [1|2], foo]],
+    io:format("nine|~w~n", [tputs(<<"%p1%d%p9%d">>, lists:seq(1, 9))]),
     halt(0).
+
+tputs(Cap, Params) ->
+    try prim_tty:tputs(Cap, Params) catch error:Reason -> {error, Reason} end.
 "#;
 
 #[test]
-fn prim_tty_termcap_inventory_and_padding_match_pinned_otp() {
+fn prim_tty_termcap_inventory_and_tputs_match_pinned_otp() {
     let Some(otp_root) = otp_root() else {
         return;
     };
@@ -84,20 +96,66 @@ fn prim_tty_termcap_inventory_and_padding_match_pinned_otp() {
     let otp = run_otp_escript(&otp_root, &script, &[]);
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let expected = result_lines(&otp);
-    assert_eq!(expected.len(), 2, "OTP termcap oracle changed: {otp}");
     assert!(
-        expected[0].starts_with("tinfo|#{bool => [#{"),
+        expected
+            .first()
+            .is_some_and(|l| l.starts_with("tinfo|#{bool => [#{")),
         "OTP capability inventory changed: {otp}"
     );
     assert_eq!(
-        expected[1], "padding|{ok,<<97,98>>}",
-        "OTP tputs padding oracle changed: {otp}"
+        expected[1..],
+        [
+            "padding|{ok,<<97,98>>}",
+            "padding|{ok,<<97,62,98>>}",
+            "padding|{ok,<<97,98>>}",
+            "padding|{ok,<<97,98>>}",
+            "padding|{ok,<<97,36,60,42,62,98>>}",
+            "padding|{ok,<<97>>}",
+            "padding|{ok,<<97,36,120,36>>}",
+            "padding|{ok,<<97,62,98>>}",
+            "padding|{ok,<<97,36,60,53,120>>}",
+            "padding|{ok,<<97,36,36,60,53,62,98>>}",
+            "padding|{ok,<<97,36,60,97,98,99,62,98,62>>}",
+            "padding|{ok,<<97,122,62,98>>}",
+            "param|{ok,<<53>>}",
+            "param|{ok,<<53>>}",
+            "param|{ok,<<45,50,49,52,55,52,56,51,54,52,56>>}",
+            "param|{ok,<<50,49,52,55,52,56,51,54,52,55>>}",
+            "param|{ok,<<45,49>>}",
+            "param|{ok,<<48>>}",
+            "param|{error,badarg}",
+            "param|{error,badarg}",
+            "param|{error,badarg}",
+            "param|{error,badarg}",
+            "nine|{ok,<<49,57>>}",
+        ],
+        "OTP tputs oracle changed: {otp}"
     );
     let actual = result_lines(&dream);
     assert_result_lines_match(
         &actual,
         &expected,
         &dream,
-        "prim_tty termcap inventory/padding",
+        "prim_tty termcap inventory/tputs",
     );
+}
+
+// OTP's NIF writes a tenth parameter past its nine-slot array and aborts the
+// emulator, so this limit has no oracle: DREAM refuses the list instead.
+const TPUTS_PARAM_LIMIT_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    R = try prim_tty:tputs(<<"%p1%d">>, lists:seq(1, 10)) catch error:Reason -> {error, Reason} end,
+    io:format("ten|~w~n", [R]),
+    halt(0).
+"#;
+
+#[test]
+fn prim_tty_tputs_refuses_more_than_nine_parameters() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("prim-tty-ten", ".escript", TPUTS_PARAM_LIMIT_DRIVER);
+    let dream = run_dream_escript(&otp_root, &script, &[]);
+    assert_eq!(result_lines(&dream), ["ten|{error,badarg}"], "{dream}");
 }
