@@ -3442,3 +3442,49 @@ fn beam_branch_activation_stops_after_a_failed_branch_write() {
         "the next turn starts from the stored branch"
     );
 }
+
+const REMINDER_COLLIDE_ERL: &str = r#"
+-module(reminder_collide).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2]).
+-export([register/0, arm/0, hits/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(arm, _From, S) ->
+    Due = erlang:system_time(millisecond),
+    {ok, Id} = dreamvm_grain:schedule_reminder(t, {one_shot, Due}, tick),
+    {reply, {Id, Due}, S};
+handle_call(hits, _From, S) -> {reply, S, S}.
+
+handle_reminder(_Reminder, S) -> {ok, S + 1}.
+
+register() -> dreamvm_grain:register_type(reminder_collide, #{durability => journal}).
+
+%% Calls whose request IDs are the reminder's own numbers.
+arm() ->
+    {Id, Due} = dreamvm_grain:call({reminder_collide, <<"r">>}, arm),
+    Rotated = ((Id bsl 64) bor (Id bsr 64)) band ((1 bsl 128) - 1),
+    0 = dreamvm_grain:call({reminder_collide, <<"r">>}, hits, #{request_id => Rotated bxor Due}),
+    0 = dreamvm_grain:call({reminder_collide, <<"r">>}, hits, #{request_id => Id}),
+    0 = dreamvm_grain:call({reminder_collide, <<"r">>}, hits, #{request_id => Due}),
+    ok.
+
+hits() -> dreamvm_grain:call({reminder_collide, <<"r">>}, hits).
+"#;
+
+/// A call whose request ID equals a reminder's own numbers does not stand in for the
+/// reminder's occurrence: the reminder still runs.
+#[test]
+fn beam_call_request_ids_do_not_suppress_a_reminder() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("reminder_collide", REMINDER_COLLIDE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    host.set_default_store(Arc::new(InMemoryGrainStore::new()));
+    assert_eval_ok(&mut vm, "reminder_collide", "register");
+    assert_eval_ok(&mut vm, "reminder_collide", "arm");
+    assert_eq!(host.tick_due_reminders(now_epoch_ms() + 100), 1);
+    assert_eq!(eval_int(&mut vm, "reminder_collide", "hits"), 1);
+}

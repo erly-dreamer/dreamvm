@@ -5216,9 +5216,18 @@ fn impl_actor_mark_ready<'call>(
 
 /// Deduplication key of one reminder occurrence. A repeating reminder keeps its ID across
 /// occurrences, so the key also carries the occurrence's due time: a redelivered occurrence
-/// whose turn already committed is skipped, and the next occurrence still runs.
+/// whose turn already committed is skipped, and the next occurrence still runs. Calls share
+/// the deduplication ring under request IDs their callers choose, so the key is a hash
+/// tagged with the reminder kind rather than the reminder's own numbers.
 fn reminder_occurrence_id(delivery: &ReminderDelivery) -> RequestId {
-    RequestId(delivery.reminder_id.as_u128().rotate_left(64) ^ u128::from(delivery.due_epoch_ms))
+    /// Kind tag that keeps reminder occurrence keys apart from call request IDs.
+    const REMINDER_KEY_TAG: u64 = u64::from_be_bytes(*b"reminder");
+    let id = delivery.reminder_id.as_u128();
+    RequestId(crate::grain_host::mint_128_token(
+        (id >> 64) as u64 ^ REMINDER_KEY_TAG,
+        id as u64,
+        delivery.due_epoch_ms,
+    ))
 }
 
 const BEAM_REMINDER_JOURNAL_MAGIC: &[u8] = b"BRM1";
