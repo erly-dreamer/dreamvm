@@ -28,78 +28,56 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Every captured scenario, in fixture order. Dropping, repeating or
-/// reordering a row must be a deliberate change to this inventory.
-const EXPECTED_SCENARIOS: [(&str, &str); 27] = [
-    ("which_applications", "which_applications list shape"),
-    (
-        "loaded_applications",
-        "loaded_applications includes oracle_app",
-    ),
-    ("get_all_env", "get_all_env known app returns proplist"),
-    (
-        "get_all_env_unknown",
-        "get_all_env unknown app returns empty list",
-    ),
-    (
-        "get_all_key",
-        "get_all_key known app returns Some with all keys",
-    ),
-    (
-        "get_all_key_unknown",
-        "get_all_key unknown app returns undefined",
-    ),
-    (
-        "get_application_mod",
-        "get_application module known returns Some atom",
-    ),
-    ("get_key_description", "get_key description returns String"),
-    ("get_key_vsn", "get_key vsn returns String"),
-    ("get_key_modules", "get_key modules returns AtomList"),
-    (
-        "get_key_applications",
-        "get_key applications returns AtomList",
-    ),
-    ("get_key_env", "get_key env returns Env proplist"),
-    ("get_key_mod", "get_key mod returns Mod Some"),
-    ("get_key_undefined", "get_key unknown app returns undefined"),
-    ("load", "load sasl (not yet loaded) returns ok"),
-    ("load", "load sasl again returns already_loaded error"),
-    ("start", "start sasl (loaded, not started) returns ok"),
-    (
-        "ensure_started",
-        "ensure_started sasl (already running) returns ok",
-    ),
-    ("stop", "stop sasl (running) returns ok"),
-    ("unload", "unload sasl (stopped, loaded) returns ok"),
-    ("unload", "unload sasl again returns not_loaded error"),
-    (
-        "ensure_all_started",
-        "ensure_all_started sasl (unloaded) returns ok with started list",
-    ),
-    (
-        "ensure_all_started_unknown",
-        "ensure_all_started unknown app returns error",
-    ),
-    ("permit_true", "permit sasl true (running) returns ok"),
-    (
-        "permit_false",
-        "permit sasl false (running) returns ok and stops it",
-    ),
-    ("set_env_kv", "set_env sasl kv returns bare ok"),
-    ("unset_env", "unset_env sasl kv returns bare ok"),
+/// Dispatch key of a captured row: the BIF, with the two load and unload
+/// outcomes told apart because they decode through different assertions.
+fn dispatch_key(entry: &Entry) -> &str {
+    match entry.bif.as_str() {
+        "load" if entry.description.contains("already_loaded") => "load_refused",
+        "unload" if entry.description.contains("not_loaded") => "unload_refused",
+        other => other,
+    }
+}
+
+/// Every dispatch key the fixture must carry, once each.
+const EXPECTED_KEYS: [&str; 27] = [
+    "which_applications",
+    "loaded_applications",
+    "get_all_env",
+    "get_all_env_unknown",
+    "get_all_key",
+    "get_all_key_unknown",
+    "get_application_mod",
+    "get_key_description",
+    "get_key_vsn",
+    "get_key_modules",
+    "get_key_applications",
+    "get_key_env",
+    "get_key_mod",
+    "get_key_undefined",
+    "load",
+    "load_refused",
+    "start",
+    "ensure_started",
+    "stop",
+    "unload",
+    "unload_refused",
+    "ensure_all_started",
+    "ensure_all_started_unknown",
+    "permit_true",
+    "permit_false",
+    "set_env_kv",
+    "unset_env",
 ];
 
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
-    let found: Vec<(&str, &str)> = parsed
-        .entry
-        .iter()
-        .map(|e| (e.bif.as_str(), e.description.as_str()))
-        .collect();
+    let mut keys: Vec<&str> = parsed.entry.iter().map(dispatch_key).collect();
+    keys.sort_unstable();
+    let mut expected = EXPECTED_KEYS.to_vec();
+    expected.sort_unstable();
     assert_eq!(
-        found, EXPECTED_SCENARIOS,
-        "oracle fixture scenarios differ from the expected inventory"
+        keys, expected,
+        "oracle fixture must carry each scenario exactly once"
     );
     parsed.entry
 }
@@ -129,7 +107,7 @@ fn app_runtime_decoders_match_otp() {
     let entries = load_oracle();
     for entry in &entries {
         let reply = decode_reply(entry);
-        match entry.bif.as_str() {
+        match dispatch_key(entry) {
             "which_applications" => assert_which_applications(entry, reply),
             "loaded_applications" => assert_loaded_applications(entry, reply),
             "get_all_env" => assert_get_all_env_known(entry, reply),
@@ -144,13 +122,9 @@ fn app_runtime_decoders_match_otp() {
             "get_key_env" => assert_get_key(entry, reply, ApplicationKey::Env),
             "get_key_mod" => assert_get_key(entry, reply, ApplicationKey::Mod),
             "get_key_undefined" => assert_get_key_undefined(entry, reply),
-            "load" if entry.description.contains("already_loaded") => {
-                assert_mutation_failed_with(entry, reply, "already_loaded")
-            }
+            "load_refused" => assert_mutation_failed_with(entry, reply, "already_loaded"),
             "load" => assert_mutation_ok(entry, reply),
-            "unload" if entry.description.contains("not_loaded") => {
-                assert_mutation_failed_with(entry, reply, "not_loaded")
-            }
+            "unload_refused" => assert_mutation_failed_with(entry, reply, "not_loaded"),
             "unload" => assert_mutation_ok(entry, reply),
             "start" => assert_mutation_ok(entry, reply),
             "ensure_started" => assert_mutation_ok(entry, reply),

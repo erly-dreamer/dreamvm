@@ -9,7 +9,11 @@
 # which were retired when the fixture moved into erly-inspect;
 # today's xtask dispatch has no such selector.
 # To refresh this table, restore those probes from repository
-# history and re-run them against the mise-pinned OTP.
+# history and re-run them against the mise-pinned OTP. The archived probe
+# inputs name the explicit-scope which_groups row `which_groups_default`;
+# rename its `bif` to `which_groups_custom_scope` (and its description to
+# "explicit custom scope") after regenerating, since the test dispatches on
+# the new tag.
 #
 # OTP (mise-pinned canonical): 29.1.2
 # Probe:   crates/xtask/oracles/pg/probe.erl

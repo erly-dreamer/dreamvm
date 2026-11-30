@@ -87,7 +87,7 @@ fn build_failing_live() -> AppRuntimeClient<MockAsyncAdapter> {
 async fn loaded_applications_entry_flows_through_drive_loop() {
     let entry = Term::Tuple(vec![
         atom_term("myapp"),
-        charlist("My Application"),
+        charlist("My Applicatiön"),
         charlist("0.1.0"),
     ]);
     let reply = proper_list(vec![entry]);
@@ -98,7 +98,7 @@ async fn loaded_applications_entry_flows_through_drive_loop() {
         .expect("loaded_applications");
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].name.as_str(), "myapp");
-    assert_eq!(result[0].description, "My Application");
+    assert_eq!(result[0].description, "My Applicatiön");
     assert_eq!(result[0].version, "0.1.0");
 }
 

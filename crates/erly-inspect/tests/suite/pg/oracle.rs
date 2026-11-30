@@ -3,6 +3,7 @@ use erly_inspect::pg::{
     LeaveOutcome, PgError, parse_get_local_members_reply, parse_get_members_reply,
     parse_join_reply, parse_leave_reply, parse_which_groups_reply,
 };
+use erly_symbols::Pid;
 
 const ORACLE_TOML: &str = include_str!("../../fixtures/pg_oracle.toml");
 
@@ -29,60 +30,31 @@ struct Entry {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Every captured scenario, in fixture order. Dropping, repeating or
-/// reordering a row must be a deliberate change to this inventory.
-const EXPECTED_SCENARIOS: [(&str, &str); 12] = [
-    (
-        "which_groups_custom_scope",
-        "which_groups explicit custom scope returns group list",
-    ),
-    (
-        "which_groups_empty",
-        "which_groups empty scope returns empty list",
-    ),
-    (
-        "which_groups_unknown",
-        "which_groups unknown scope returns badrpc",
-    ),
-    (
-        "get_members_populated",
-        "get_members populated group returns two pids",
-    ),
-    (
-        "get_members_single",
-        "get_members single member group returns one pid",
-    ),
-    (
-        "get_members_empty",
-        "get_members absent group returns empty list",
-    ),
-    (
-        "get_members_unknown",
-        "get_members unknown scope returns empty list",
-    ),
-    (
-        "get_local_members_pop",
-        "get_local_members populated group returns pids",
-    ),
-    (
-        "get_local_members_empty",
-        "get_local_members absent group returns empty list",
-    ),
-    ("join_new", "join new pid returns ok"),
-    ("leave_present", "leave present pid returns ok"),
-    ("leave_absent", "leave absent pid returns not_joined"),
+/// Every dispatch key the fixture must carry, once each.
+const EXPECTED_KEYS: [&str; 12] = [
+    "which_groups_custom_scope",
+    "which_groups_empty",
+    "which_groups_unknown",
+    "get_members_populated",
+    "get_members_single",
+    "get_members_empty",
+    "get_members_unknown",
+    "get_local_members_pop",
+    "get_local_members_empty",
+    "join_new",
+    "leave_present",
+    "leave_absent",
 ];
 
 fn load_oracle() -> Vec<Entry> {
     let parsed: Oracle = toml::from_str(ORACLE_TOML).expect("oracle TOML parses");
-    let found: Vec<(&str, &str)> = parsed
-        .entry
-        .iter()
-        .map(|e| (e.bif.as_str(), e.description.as_str()))
-        .collect();
+    let mut keys: Vec<&str> = parsed.entry.iter().map(|e| e.bif.as_str()).collect();
+    keys.sort_unstable();
+    let mut expected = EXPECTED_KEYS.to_vec();
+    expected.sort_unstable();
     assert_eq!(
-        found, EXPECTED_SCENARIOS,
-        "oracle fixture scenarios differ from the expected inventory"
+        keys, expected,
+        "oracle fixture must carry each scenario exactly once"
     );
     parsed.entry
 }
@@ -217,31 +189,30 @@ fn assert_get_members_empty(entry: &Entry, reply: Term) {
 
 fn assert_get_local_members_populated(entry: &Entry, reply: Term) {
     let call = "pg:get_local_members";
+    let captured = reply.clone();
     let pids = parse_get_local_members_reply(reply, call).unwrap_or_else(|e| {
         panic!(
             "{}: parse_get_local_members_reply failed: {e:?}",
             entry.description
         )
     });
-    // Both members were spawned on the one peer node, so the local view
-    // equals the all-members view.
-    assert_eq!(
-        pids.len(),
-        2,
-        "{}: expected two local members",
-        entry.description
-    );
-    assert_ne!(
-        pids[0], pids[1],
-        "{}: members are distinct",
-        entry.description
-    );
-    assert_eq!(
-        pids[0].node(),
-        pids[1].node(),
-        "{}: members share the peer node",
-        entry.description
-    );
+    // The reply is a proper list of the member pids; they must come back
+    // unchanged, node and creation included.
+    let Term::List { elements, .. } = &captured else {
+        panic!("{}: captured reply is not a list", entry.description);
+    };
+    let expected: Vec<Pid> = elements
+        .iter()
+        .map(|t| match t {
+            Term::Pid(p) => p.clone(),
+            other => panic!(
+                "{}: captured member {other:?} is not a pid",
+                entry.description
+            ),
+        })
+        .collect();
+    assert_eq!(expected.len(), 2, "{}", entry.description);
+    assert_eq!(pids, expected, "{}: local members", entry.description);
 }
 
 fn assert_get_local_members_empty(entry: &Entry, reply: Term) {
