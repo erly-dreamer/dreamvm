@@ -197,4 +197,4 @@ open(out, "w").write(header + "\n" + body + "\n" + footer)
 print(f"wrote {out} ({len(rows)} entries)", file=sys.stderr)
 PY
 
-echo "done. run: cargo fmt -p dreamvm-bif-erlang && cargo test -p dreamvm-bif-erlang" >&2
+echo "done. run: cargo fmt -p dreamvm-core-bif && cargo test -p dreamvm-core-bif" >&2

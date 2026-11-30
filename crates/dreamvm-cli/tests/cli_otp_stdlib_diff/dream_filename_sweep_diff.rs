@@ -3,7 +3,7 @@
 //! `filename` is pure OTP stdlib bytecode -- DREAM does not intercept it as a
 //! BIF. It runs `filename.beam` on DREAM and bottoms out in the lower-level
 //! string / binary / unicode / `os:getenv` BIF surface DREAM does own
-//! (`dreamvm-bif-erlang`, plus the erly string/unicode tables). This test
+//! (`dreamvm-bif-stdlib`, plus the erly string/unicode tables). This test
 //! exercises the whole stack end-to-end through `dreamvm escript` -- the real
 //! bytecode path -- and asserts every result matches the pinned OTP's `escript` on
 //! the same battery.

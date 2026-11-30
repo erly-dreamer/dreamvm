@@ -4,7 +4,7 @@
 //!
 //! DREAM runs OTP's REAL `user_drv` / `group` / `prim_tty` / `prim_tty_sighandler`
 //! modules unchanged atop DREAM's native `prim_tty` NIF surface
-//! (`dreamvm-bif-erlang/src/prim_tty.rs`) and its OS-signal plumbing
+//! (`dreamvm-bif-stdlib/src/prim_tty_nif.rs`) and its OS-signal plumbing
 //! (`os:set_signal/2` -> a tokio watcher -> `os_signal_inbox` -> the scheduler's
 //! signal drain -> `{notify, Sig}` to `erl_signal_server` -> the
 //! `prim_tty_sighandler` gen_event handler). The line editor was already proven

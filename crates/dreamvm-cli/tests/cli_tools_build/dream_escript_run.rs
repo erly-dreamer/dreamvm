@@ -582,14 +582,10 @@ fn dream_escript_interactive_boot_and_crypto_start_match_otp() {
 /// CURRENT export set (verified against the pinned OTP: the answer goes `false` on
 /// `code:delete`, before any `code:purge`).
 ///
-/// DREAM populates a per-Scheduler export registry at module-load time so
-/// `function_exported/3` can answer without reaching the dispatch table
-/// (`dreamvm-bif-erlang::ExportRegistry`). That registry had a registration path
-/// but NO removal path, so a deleted module's exports survived: DREAM reported
+/// An export set filled at module load with no removal path would let a
+/// deleted module's exports survive: DREAM would report
 /// `function_exported(M, F, A) = true` for code that `code:delete` had removed,
-/// where OTP reports `false`. `ModuleRegistry::remove` (the `code:delete`
-/// slot-end seam that already despliches the dispatch table) now unregisters the
-/// module's exports in lockstep.
+/// where OTP reports `false`.
 ///
 /// Three cases, one probe:
 ///   - `a_after_delete` flips `true -> false` on delete (the headline fix).

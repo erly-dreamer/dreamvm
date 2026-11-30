@@ -18,7 +18,7 @@
 //! BIFs (the raw, uncompressed device in `dreamvm-bif-file`) and the streaming
 //! `zlib:*` port API (`open/0`, `inflateInit/1,2,3`, `inflate/2,3`,
 //! `inflateReset/1`, `safeInflate/2`, `deflateInit/1,2,6`, `deflate/2,3`,
-//! `deflateEnd/1` in `dreamvm-bif-erlang::zlib_mod`). Before the streaming
+//! `deflateEnd/1` in `dreamvm-bif-stdlib::zlib_mod`). Before the streaming
 //! zlib surface landed, `file:open([compressed])` accepted-and-ignored the
 //! mode and `erl_tar:table(F, [compressed])` returned `{error, eio}`; these
 //! tests lock the transparent-gzip behaviour in against silent regression.

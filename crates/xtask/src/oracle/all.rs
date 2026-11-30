@@ -16,7 +16,7 @@
 //! # Crate coverage
 //!
 //! Oracles with xtask spot-check generators (OTP-backed):
-//!   dreamvm-bif-erlang     -- gen-zlib-oracle     (zlib_oracle.toml; FULL
+//!   dreamvm-bif-stdlib     -- gen-zlib-oracle     (zlib_oracle.toml; FULL
 //!                             regenerator -- drives zlib:compress/gzip/zip on
 //!                             each compression entry's input_hex and re-authors
 //!                             compressed_hex from OTP's binary output. Error
@@ -27,12 +27,12 @@
 //!                             byte-compare, no write -- so it never dirties the
 //!                             worktree. `gen-zlib-oracle` remains the real
 //!                             (writing) regenerator)
-//!   dreamvm-bif-erlang     -- gen-bif-oracle      (bif_oracle.toml; full
+//!   dreamvm-bif-stdlib     -- gen-bif-oracle      (bif_oracle.toml; full
 //!                             regenerator -- drives `apply(erlang,'F',[Args])` per
 //!                             entry. The aggregate sweep runs it in verify-only
 //!                             mode -- regenerate-in-memory + byte-compare, no
 //!                             write -- so it never dirties the worktree)
-//!   dreamvm-bif-erlang     -- gen-counters-oracle (counters_oracle.toml; PARTIAL
+//!   dreamvm-bif-stdlib     -- gen-counters-oracle (counters_oracle.toml; PARTIAL
 //!                             regenerator -- drives each entry's otp_expr (fresh
 //!                             counter ref + mutate + deterministic scalar
 //!                             projection: a cell value via get/2, or size /

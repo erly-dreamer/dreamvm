@@ -156,8 +156,7 @@ knob, not on a copy result.
 The knob is not missing by oversight. In C BEAM it lowers the trap threshold in
 the `binary` NIFs so `binary:copy/2` yields mid-copy and the suite can then kill
 a process inside one (`kill_copy_loop/1`). DREAM's `binary` BIFs are flat
-`cost = 1` straight-line Rust with no trap loop at all (there is not one
-`BifReturn::Trap` in `dreamvm-bif-erlang/src/binary_mod.rs`), so there is no
+`cost = 1` straight-line Rust with no trap loop at all, so there is no
 loop for a limit to bound. Accepting the key and ignoring it would turn the case
 green while testing nothing, which is the mock-that-passes-while-reality-is-
 broken anti-pattern; the honest `badarg` is what `erts_debug.rs` already gives
@@ -224,8 +223,7 @@ the body. `BifProcess::apply_fun` would suffice (at most one call per match),
 but reaching it means either the `NativeOutcome::ApplyFunCall` protocol, whose
 resume arm lives in `dreamvm-interp`'s dispatch loop, or a new macro form. OTP
 has it easier: its `replace/4` is pure Erlang over the `binary:matches` NIF, so
-the fun call happens in BEAM code. The same reasoning is recorded at the
-implementation in `dreamvm-bif-erlang/src/binary_mod.rs`.
+the fun call happens in BEAM code.
 """
 
 [[suite.divergence]]

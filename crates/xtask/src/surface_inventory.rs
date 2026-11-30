@@ -1546,17 +1546,17 @@ mod tests {
         }
 
         let mut matching = vec![
-            verb("experimental", "dreamvm-bif-erlang"),
-            verb("experimental", "dreamvm-bif-erlang"),
+            verb("experimental", "dreamvm-host-runtime"),
+            verb("experimental", "dreamvm-host-runtime"),
         ];
         deduplicate_beam_verbs(&mut matching).expect("matching profile metadata deduplicates");
-        assert_eq!(matching, vec![verb("experimental", "dreamvm-bif-erlang")]);
+        assert_eq!(matching, vec![verb("experimental", "dreamvm-host-runtime")]);
 
         for conflict in [
-            verb("candidate", "dreamvm-bif-erlang"),
+            verb("candidate", "dreamvm-host-runtime"),
             verb("experimental", "dreamvm-other"),
         ] {
-            let mut conflicting = vec![verb("experimental", "dreamvm-bif-erlang"), conflict];
+            let mut conflicting = vec![verb("experimental", "dreamvm-host-runtime"), conflict];
             let error = deduplicate_beam_verbs(&mut conflicting)
                 .expect_err("conflicting profile metadata remains visible");
             assert!(error.contains("dreamvm_native:get_state/1"));

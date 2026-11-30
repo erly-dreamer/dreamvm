@@ -1,8 +1,8 @@
 //! Byte-level differential for OTP's `edlin` line-editor keys, DREAM vs C BEAM.
 //!
 //! DREAM runs OTP's REAL `user_drv`/`group`/`edlin`/`shell` modules unchanged
-//! atop DREAM's native `prim_tty` NIF surface (`dreamvm-bif-erlang/src/
-//! prim_tty.rs`: terminfo `tigetstr`/`tputs`, `wcwidth`/`wcswidth`, the termios
+//! atop DREAM's native `prim_tty` NIF surface (`dreamvm-bif-stdlib/src/
+//! prim_tty_nif.rs`: terminfo `tigetstr`/`tputs`, `wcwidth`/`wcswidth`, the termios
 //! mask). The interactive REPL works, but the *editing keys themselves* -- the
 //! cursor/history/delete chords every shell user touches -- were unproven by a
 //! differential: nothing asserted that DREAM's redraw escape stream matches C

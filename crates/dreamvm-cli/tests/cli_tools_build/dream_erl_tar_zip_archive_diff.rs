@@ -6,7 +6,7 @@
 //! `erl_tar` and `zip` are pure OTP stdlib bytecode. DREAM auto-loads their
 //! `.beam` and serves them over its native `file:*` / `prim_file:*` handle
 //! BIFs (`dreamvm-bif-file`), the streaming + one-shot `zlib:*` surface
-//! (`dreamvm-bif-erlang::zlib_mod`), `erlang:crc32/*` (`checksum.rs`), and the
+//! (`dreamvm-bif-stdlib::zlib_mod`), `erlang:crc32/*` (`checksum.rs`), and the
 //! binary BIFs. The archive FORMAT is therefore a function of how faithfully
 //! those native surfaces reproduce C BEAM's behaviour:
 //!

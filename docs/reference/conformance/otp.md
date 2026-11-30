@@ -831,7 +831,7 @@ three specific things rather than a program:
    them in place; `process_info/2` needs an immutable read of the same
    categories and must not mutate the inspected process.
 2. Layering. `root_inventory` is a private module of `dreamvm-sched`, and
-   `dreamvm-sched` depends on `dreamvm-bif-erlang`, not the reverse, so the
+   `dreamvm-sched` depends on the BIF crate, not the reverse, so the
    BIF cannot reach the schema. It has to be handed the walk rather than call
    it.
 3. Timing. The schema is driven at a GC point on the running process;
@@ -846,10 +846,6 @@ doc records that the precursor "remains unreachable from `ProcessHeap` and
 exposes no production constructor" with "production binary-vheap accounting"
 still open. It would be the counting half once a root enumeration hands it
 roots; it is not the enumeration.
-
-The same `[]` answer is noted at its source in
-`dreamvm-bif-erlang/src/process.rs`, whose comment carries the older and now
-too-general claim.
 
 ### `bs_utf_SUITE.erl`
 
@@ -11922,8 +11918,7 @@ knob, not on a copy result.
 The knob is not missing by oversight. In C BEAM it lowers the trap threshold in
 the `binary` NIFs so `binary:copy/2` yields mid-copy and the suite can then kill
 a process inside one (`kill_copy_loop/1`). DREAM's `binary` BIFs are flat
-`cost = 1` straight-line Rust with no trap loop at all (there is not one
-`BifReturn::Trap` in `dreamvm-bif-erlang/src/binary_mod.rs`), so there is no
+`cost = 1` straight-line Rust with no trap loop at all, so there is no
 loop for a limit to bound. Accepting the key and ignoring it would turn the case
 green while testing nothing, which is the mock-that-passes-while-reality-is-
 broken anti-pattern; the honest `badarg` is what `erts_debug.rs` already gives
@@ -11962,8 +11957,7 @@ the body. `BifProcess::apply_fun` would suffice (at most one call per match),
 but reaching it means either the `NativeOutcome::ApplyFunCall` protocol, whose
 resume arm lives in `dreamvm-interp`'s dispatch loop, or a new macro form. OTP
 has it easier: its `replace/4` is pure Erlang over the `binary:matches` NIF, so
-the fun call happens in BEAM code. The same reasoning is recorded at the
-implementation in `dreamvm-bif-erlang/src/binary_mod.rs`.
+the fun call happens in BEAM code.
 - **`longest_common_trap`** - ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:279), on the case's second line. The case is a pure
 whitebox trap-forcing test (its own comment is "Whitebox test to force special

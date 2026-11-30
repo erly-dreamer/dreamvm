@@ -12,8 +12,8 @@
 %% OTP 29 erlc (the compiler's type system knows the tail is a bitstring), so
 %% we drive it on the byte-aligned input Bin via a {bif, is_bitstring, ...}
 %% opcode -- the opcode path that DREAM's guard dispatcher must handle. The BIF
-%% path (when called via `apply/3` or with a statically-unknown type) is covered
-%% by the type_tests unit tests in dreamvm-bif-erlang.
+%% path (when called via `apply/3` or with a statically-unknown type) is the
+%% `erlang:is_bitstring/1` BIF itself, which this fixture does not drive.
 %%
 %% OTP source citations:
 %%   bit_size_1:  erts/emulator/beam/erl_bif_guard.c:354

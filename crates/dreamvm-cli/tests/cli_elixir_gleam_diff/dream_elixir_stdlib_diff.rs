@@ -15,9 +15,8 @@
 //! time via `:re.compile(source, [:export | opts])` and re-materialises it with
 //! `:re.import/1`. DREAM's `re:compile/2` previously rejected the `:export`
 //! option as `{error, badopt}`, so EVERY `~r` sigil raised a `MatchError` in
-//! `Regex.__escape__/1` -- the entire Elixir `Regex` API was unusable. The
-//! `re.compile_export_*` unit tests in `dreamvm-bif-erlang::re` pin the BIF
-//! fix; this differential pins the end-to-end Elixir-level contract.
+//! `Regex.__escape__/1` -- the entire Elixir `Regex` API was unusable. This
+//! differential pins the end-to-end Elixir-level contract.
 //!
 //! ## Encoding discipline
 //!

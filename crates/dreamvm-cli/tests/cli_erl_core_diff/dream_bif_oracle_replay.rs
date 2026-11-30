@@ -1,4 +1,4 @@
-//! Replays the committed BIF oracles of `dreamvm-bif-erlang` on DREAM.
+//! Replays the committed BIF oracles of `dreamvm-bif-stdlib` on DREAM.
 //!
 //! `tests/oracles/bif_oracle.toml` and `counters_oracle.toml` hold values that
 //! `cargo xtask gen-bif-oracle` and `gen-counters-oracle` author from the pinned

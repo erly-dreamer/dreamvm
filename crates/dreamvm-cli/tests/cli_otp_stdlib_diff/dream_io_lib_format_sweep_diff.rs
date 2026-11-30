@@ -1,11 +1,9 @@
 //! Differential sweep of `io_lib:format/2,3` control sequences vs the pinned OTP.
 //!
-//! DREAM's `io`/`io_lib` BIF surface (`dreamvm-bif-erlang::io_format`) extracts
-//! the format string + args and delegates all control-sequence rendering to the
-//! erly-owned format engine (`erly_etf::io_lib::format`). This test exercises the
-//! whole stack end-to-end through `dreamvm escript` -- the real bytecode path that
-//! runs OTP's own `io_lib.beam` / the erly format engine -- and asserts the
-//! rendered bytes match the pinned OTP's `escript` on the same battery.
+//! DREAM registers no `io` or `io_lib` BIFs: `io_lib:format/2,3` runs OTP's own
+//! `io_lib.beam`. This test exercises the whole stack end-to-end through
+//! `dreamvm escript` -- the real bytecode path -- and asserts the rendered bytes
+//! match the pinned OTP's `escript` on the same battery.
 //!
 //! ## Surface covered
 //!

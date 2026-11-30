@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-bif-erlang.
+# Differential oracle for dreamvm-bif-stdlib.
 #
 # GENERATED FILE -- do not hand-edit the values. Produced by
 #   cargo xtask gen-bif-oracle

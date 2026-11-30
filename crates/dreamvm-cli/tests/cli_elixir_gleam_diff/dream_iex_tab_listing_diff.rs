@@ -18,7 +18,7 @@
 //!    `prim_tty:window_size/1` fall back to its 80x24 defaults. With `{0, 0}`,
 //!    the fallback is skipped and `edlin_expand:format_matches/2` is handed
 //!    `Width = 0`, collapsing the column listing to an empty `"\n"`.
-//!    (`crates/dreamvm-bif-erlang/src/prim_tty.rs::bif_prim_tty_tty_window_size`,
+//!    (`crates/dreamvm-bif-stdlib/src/prim_tty_nif.rs::impl_tty_window_size_1`,
 //!    mirroring `erts/.../prim_tty_nif.c::tty_window_size_nif`.)
 //!
 //! 2. **`unicode:characters_to_binary/1` returned an `{error, ..}` tuple on a
@@ -28,7 +28,7 @@
 //!    `{ansi, _}` SGR markers; a returned error tuple slipped through and
 //!    crashed `iolist_to_iovec` in the driver once the listing (with its
 //!    coloured `rows N to M of K` status line) actually rendered.
-//!    (`crates/dreamvm-bif-erlang/src/unicode.rs`, the chardata walk now
+//!    (`crates/dreamvm-bif-stdlib/src/oracle_bifs.rs`, the chardata walk now
 //!    distinguishes a type error -> `badarg` from a value error -> `{error}`.)
 //!
 //! This is a BYTE-LEVEL differential over a real PTY (created with no window

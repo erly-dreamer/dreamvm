@@ -1,10 +1,8 @@
 //! End-to-end `.beam` differential for `erlang:list_to_existing_atom/1` and
 //! `erlang:binary_to_existing_atom/1,2` vs the pinned OTP.
 //!
-//! The `badarg`-on-absent path has constructed-input unit coverage in
-//! `dreamvm-bif-erlang`, but there was no faithful end-to-end `.beam`
-//! differential pinning the *membership* semantics through the full dispatch
-//! path: a compiled module that references an atom as a literal (so it lives in
+//! It pins the *membership* semantics through the full dispatch path: a
+//! compiled module that references an atom as a literal (so it lives in
 //! the atom table at load) must let `*_existing_atom` resolve it, while a
 //! never-referenced name must raise `badarg`, and a name that only becomes
 //! "existing" after a runtime `list_to_atom/1` must flip from `badarg` to the

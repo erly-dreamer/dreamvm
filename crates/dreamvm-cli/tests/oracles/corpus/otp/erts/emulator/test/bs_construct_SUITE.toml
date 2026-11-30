@@ -192,7 +192,7 @@ three specific things rather than a program:
    them in place; `process_info/2` needs an immutable read of the same
    categories and must not mutate the inspected process.
 2. Layering. `root_inventory` is a private module of `dreamvm-sched`, and
-   `dreamvm-sched` depends on `dreamvm-bif-erlang`, not the reverse, so the
+   `dreamvm-sched` depends on the BIF crate, not the reverse, so the
    BIF cannot reach the schema. It has to be handed the walk rather than call
    it.
 3. Timing. The schema is driven at a GC point on the running process;
@@ -207,8 +207,4 @@ doc records that the precursor "remains unreachable from `ProcessHeap` and
 exposes no production constructor" with "production binary-vheap accounting"
 still open. It would be the counting half once a root enumeration hands it
 roots; it is not the enumeration.
-
-The same `[]` answer is noted at its source in
-`dreamvm-bif-erlang/src/process.rs`, whose comment carries the older and now
-too-general claim.
 """

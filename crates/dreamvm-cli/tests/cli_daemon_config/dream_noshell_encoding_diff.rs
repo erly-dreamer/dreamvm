@@ -204,11 +204,9 @@ fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
 ///
 /// ## Root cause (traced 2026-06-19)
 ///
-/// `io:format(standard_io, ...)` and `io:format/1` short-circuit through
-/// `dreamvm-bif-erlang`'s `Device::Stdout` BIF path, which renders pids
-/// correctly. But `io:format(standard_error, ...)` / `io:format(user, ...)`
-/// resolve (in `io.erl`) to a registered io-server pid, so the request routes
-/// to the erly io-host, which rendered pids via `erly_etf::io_lib::write` --
+/// `io:format(standard_error, ...)` / `io:format(user, ...)` resolve (in
+/// `io.erl`) to a registered io-server pid, so the request routes to the erly
+/// io-host, which rendered pids via `erly_etf::io_lib::write` --
 /// emitting only `<Id.Serial>` and dropping OTP's mandatory leading node-index
 /// field (`0` for any local pid). Fixed in `erly-io-lib`'s pid render to emit
 /// the full `<0.Id.Serial>` for local (creation-0) pids.
@@ -282,11 +280,10 @@ fn dream_noshell_ts_above_latin1_escapes_like_otp() {
 /// `io:put_chars(standard_io, unicode, <<"hello">>)` returned `ok`
 /// where OTP raises `undef`.
 ///
-/// ## Fix (dreamvm-bif-erlang)
+/// ## Fix
 ///
-/// Remove the arity-3 BIF and its `ProcessBifEntry` registration. The
-/// `io_format.rs` NOTE at the put_chars/2 body documents the intentional
-/// absence. This test pins the corrected surface shape against OTP.
+/// DREAM registers no `io` BIFs, so `io:put_chars/3` is absent as on OTP.
+/// This test pins the corrected surface shape against OTP.
 ///
 /// Differential oracle: both OTP and DREAM must print `false` for
 /// `erlang:function_exported(io, put_chars, 3)`, and calling `io:put_chars/3`
