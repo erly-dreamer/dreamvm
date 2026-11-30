@@ -220,15 +220,16 @@ pub struct BoundedChild {
     notifier: Arc<DrainNotifier>,
     group: rustix::process::Pid,
     armed: bool,
-    /// Held open until [`BoundedChild::close_stdin`] or the child is reaped.
-    stdin: Option<std::process::ChildStdin>,
+    /// Dropping this releases the writer thread that holds the child's stdin
+    /// open, which closes it.
+    stdin_open: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl BoundedChild {
     /// Close the child's stdin so it reads end of input. A no-op for a child
     /// spawned with null stdin or whose stdin is already closed.
     pub fn close_stdin(&mut self) {
-        self.stdin = None;
+        self.stdin_open = None;
     }
 
     /// The child's pid, which is also its process group.
@@ -404,9 +405,8 @@ where
         notifier: Arc::clone(&notifier),
         group,
         armed: true,
-        stdin: None,
+        stdin_open: None,
     };
-    bounded.stdin = bounded.child.stdin.take();
     let stdout_pipe = bounded.child.stdout.take().expect("piped stdout");
     bounded.stdout = Some(start_stdout(
         stdout_pipe,
@@ -440,27 +440,31 @@ pub fn try_spawn_bounded(cmd: &mut Command) -> std::io::Result<BoundedChild> {
 
 /// [`spawn_bounded`] with `input` written to the child's stdin, which then
 /// stays open, as a terminal's does, until [`BoundedChild::close_stdin`] or
-/// the child is reaped. Pass `b""` for an open but silent stdin.
+/// the child is reaped or dropped. Pass `b""` for an open but silent stdin.
 ///
-/// `input` goes in before the child is handed back, so keep it below the pipe
-/// capacity (64 KiB on Linux).
+/// A background thread writes `input`, so a child that reads slowly, or not at
+/// all, cannot delay the caller or its deadline.
 ///
 /// # Panics
 ///
-/// Panics when `cmd` cannot be spawned or `input` cannot be written.
+/// Panics when `cmd` cannot be spawned.
 pub fn spawn_bounded_with_input(cmd: &mut Command, input: &[u8]) -> BoundedChild {
     use std::io::Write;
 
     let mut child = spawn_bounded_with(cmd, Stdio::piped(), Drain::start, Drain::start)
         .expect("spawn bounded command");
-    if !input.is_empty() {
-        child
-            .stdin
-            .as_mut()
-            .expect("piped stdin")
-            .write_all(input)
-            .expect("write bounded command stdin");
-    }
+    let mut stdin = child.child.stdin.take().expect("piped stdin");
+    let input = input.to_vec();
+    let (open, released) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // A write error means the child is gone; there is nothing left to feed.
+        if stdin.write_all(&input).is_ok() {
+            // Returns once the sender is dropped, then `stdin` drops and the
+            // child reads end of input.
+            let _ = released.recv();
+        }
+    });
+    child.stdin_open = Some(open);
     child
 }
 
@@ -794,5 +798,38 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"\xff\x00\xfe");
         assert_eq!(output.stderr, b"\x80\x81");
+    }
+
+    /// Input reaches the child, stdin stays open while the child waits for
+    /// more, and `close_stdin` gives it end of input.
+    #[test]
+    fn open_stdin_delivers_input_then_eof_on_close() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read first; echo got:$first; cat; echo eof"]);
+        let mut child = spawn_bounded_with_input(&mut cmd, b"hello\n");
+        // Still waiting for more input: it has not reached EOF on its own.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!child.try_exited(), "stdin must stay open until closed");
+        child.close_stdin();
+        let run = child.wait(Duration::from_secs(20));
+        assert!(!run.timed_out, "{}", run.stderr);
+        assert_eq!(run.stdout, "got:hello\neof\n");
+    }
+
+    /// Input larger than the pipe, to a child that never reads, does not stall
+    /// the caller past its wall.
+    #[test]
+    fn unread_input_cannot_stall_past_the_wall() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        let start = Instant::now();
+        let child = spawn_bounded_with_input(&mut cmd, &vec![b'x'; 1 << 20]);
+        let run = child.wait(Duration::from_millis(300));
+        assert!(run.timed_out);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }

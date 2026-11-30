@@ -292,14 +292,16 @@ B.t("tsup.async_stream", fn ->
   Task.Supervisor.async_stream(tsup, 1..4, fn x -> x * 2 end) |> Enum.to_list()
 end)
 B.t("tsup.temporary_default", fn ->
-  {:ok, pid} = Task.Supervisor.start_child(tsup, fn ->
+  # Its own supervisor: a restart of the crashed child would leave a live one.
+  {:ok, sup} = Task.Supervisor.start_link()
+  {:ok, pid} = Task.Supervisor.start_child(sup, fn ->
     receive do :go -> exit(:crashed) end
   end)
   ref = Process.monitor(pid)
   send(pid, :go)
   down = receive do {:DOWN, ^ref, _, _, reason} -> {:down, reason} after 500 -> :timeout end
-  gone = B.until(fn -> pid not in Task.Supervisor.children(tsup) end)
-  {down, gone}
+  gone = B.until(fn -> Task.Supervisor.children(sup) == [] end)
+  {down, gone, Supervisor.count_children(sup).active}
 end)
 B.t("tsup.terminate_child", fn ->
   {:ok, pid} = Task.Supervisor.start_child(tsup, fn -> Process.sleep(1000) end)

@@ -225,7 +225,7 @@ fn dream_rebar3_compile_and_eunit_matches_otp() {
         otp.stdout
     );
 
-    // -- DREAM: same inputs in its own directory, same commands. --
+    // DREAM: same inputs in its own directory, same commands.
     let mut dream_eunit = std::process::Command::new(&dream_bin);
     dream_eunit
         .arg("escript")

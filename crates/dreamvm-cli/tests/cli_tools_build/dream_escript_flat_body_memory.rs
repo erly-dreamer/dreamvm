@@ -1,11 +1,10 @@
-//! Regression: a `dreamvm escript` whose interpreted `main/1` body is a long flat
-//! sequence of statements stays within a bounded RSS envelope.
+//! Regression: a `dreamvm escript` that evaluates a long flat sequence of
+//! assignments through `erl_eval` stays within a bounded RSS envelope.
 //!
 //! ## The bug this pins
 //!
-//! An escript with `-mode(interpret)` runs through OTP's `erl_eval`, which
-//! threads a *bindings map* through the evaluation of the body and updates it on
-//! every expression. Once that map crosses 32 entries it is HAMT-backed, so each
+//! `erl_eval:exprs/2` seeded with a map threads a *bindings map* through the
+//! evaluation of a body and updates it on every expression. Once that map crosses 32 entries it is HAMT-backed, so each
 //! per-statement update ran the `put_map_assoc` / `put_map_exact` opcode on a
 //! large map.
 //!
@@ -29,22 +28,24 @@ use crate::support;
 use std::process::Command;
 use support::{TempFile, executable_tempfile};
 
-/// Build an escript whose `main/1` is `n` sequential `run(I, fun() -> ... end)`
-/// statements -- the flat interpreted-body shape that drives `erl_eval`'s
-/// bindings-map updates. Each `fun` evaluation is transient garbage, so a
-/// bounded implementation keeps the working set flat; the pre-fix whole-map
-/// re-copy made each statement's cost grow with the body length.
+/// An escript that evaluates `n` distinct flat assignments (`X<i> = <i> * 2`)
+/// through `erl_eval:exprs/2` seeded with a map, the shape that drives the
+/// evaluator's bindings-map updates, and prints the final binding count. Each
+/// statement adds a binding, so the map crosses the 32-entry HAMT threshold and
+/// the pre-fix whole-map re-copy made each statement's cost grow with the body.
 fn flat_body_escript(n: usize) -> String {
-    // Escript source defaults to compile mode, so select the interpreter that
-    // runs `main/1` through `erl_eval` explicitly.
-    let mut s =
-        String::from("#!/usr/bin/env escript\n%%! -noshell\n-mode(interpret).\nmain(_) ->\n");
-    for i in 0..n {
-        s.push_str(&format!("    run({i}, fun() -> X = {i} * 2, X + 1 end),\n"));
-    }
-    s.push_str("    io:format(\"done ~p~n\", [ok]),\n    halt(0).\n");
-    s.push_str("run(_I, F) -> _ = F(), ok.\n");
-    s
+    format!(
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20   Src = lists:flatten([io_lib:format(\"X~b = ~b * 2,~n\", [I, I])\n\
+         \x20                        || I <- lists:seq(1, {n})] ++ [\"ok.\"]),\n\
+         \x20   {{ok, Toks, _}} = erl_scan:string(Src),\n\
+         \x20   {{ok, Exprs}} = erl_parse:parse_exprs(Toks),\n\
+         \x20   {{value, ok, Bindings}} = erl_eval:exprs(Exprs, #{{}}),\n\
+         \x20   io:format(\"bindings ~p~n\", [map_size(Bindings)]),\n\
+         \x20   halt(0).\n"
+    )
 }
 
 fn write_escript(body: &str) -> TempFile {
@@ -63,7 +64,7 @@ fn rss_kb(pid: u32) -> Option<u64> {
     None
 }
 
-/// A `dreamvm escript` whose interpreted body is 150 sequential statements
+/// A `dreamvm escript` that evaluates 150 flat assignments through `erl_eval`
 /// completes with a peak RSS well under 1.5 GB. Pre-fix the per-statement
 /// whole-map re-copy drove RSS past 3 GB (OOM under load); the fix keeps it
 /// near the constant runtime baseline.
@@ -81,7 +82,7 @@ fn dream_escript_flat_body_rss_bounded() {
         .arg("escript")
         .arg(&script)
         .env("RUST_LOG", "off")
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn escript");
@@ -100,12 +101,20 @@ fn dream_escript_flat_body_rss_bounded() {
         }
     }
     let status = child.wait().expect("wait");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().expect("piped stdout"), &mut stdout)
+        .expect("read escript stdout");
 
     assert!(
         status.success(),
         "dreamvm escript flat body did not exit cleanly (status {:?}); pre-fix \
          this can OOM",
         status.code(),
+    );
+    assert_eq!(
+        stdout.trim(),
+        "bindings 150",
+        "the script must evaluate every assignment into one bindings map"
     );
     assert!(
         peak_kb > 0,

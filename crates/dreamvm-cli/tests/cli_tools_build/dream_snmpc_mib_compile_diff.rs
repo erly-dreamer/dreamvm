@@ -49,8 +49,13 @@ fn snmp_app_dir(otp_root: &Path) -> Option<PathBuf> {
             .to_str()
             .and_then(|n| n.strip_prefix("snmp-"))
             .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()));
-        if versioned && entry.path().is_dir() {
-            found.push(entry.path());
+        if versioned {
+            // Follow symlinks: a dangling entry is an error, not an absence.
+            let meta = std::fs::metadata(entry.path())
+                .unwrap_or_else(|error| panic!("stat {}: {error}", entry.path().display()));
+            if meta.is_dir() {
+                found.push(entry.path());
+            }
         }
     }
     assert!(

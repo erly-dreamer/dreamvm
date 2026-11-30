@@ -341,7 +341,7 @@ fn dream_xref_live_analysis_matches_otp() {
         otp_lines.len(),
         XREF_RESULT_ROWS,
         "sanity: pinned OTP xref battery must emit every authored result row; the \
-         driver likely failed before completing ({} rows) -- output:\n{}",
+         driver likely failed before completing ({} rows); output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );

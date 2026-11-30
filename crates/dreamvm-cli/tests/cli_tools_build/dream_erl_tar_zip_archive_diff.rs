@@ -136,6 +136,11 @@ fn assert_escript_matches(otp_root: &Path, name: &str, body: &str) {
     let _ = std::fs::remove_dir_all(&dream_dir);
 
     assert_eq!(
+        otp.1, 0,
+        "[{name}] OTP oracle must exit zero\n stdout={:?}\n stderr={}",
+        otp.0, otp.2
+    );
+    assert_eq!(
         dream.0, otp.0,
         "[{name}] stdout diverged:\n dream={:?}\n   otp={:?}\n dream status={} stderr={}\n   otp status={} stderr={}",
         dream.0, otp.0, dream.1, dream.2, otp.1, otp.2
