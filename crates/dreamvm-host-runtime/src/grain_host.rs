@@ -10132,6 +10132,60 @@ impl GrainHost {
         }
     }
 
+    /// Record that `key` moved from here, as `move_hint`, when the directory admits the move.
+    /// A move that loses to a newer residence published meanwhile records nothing.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn publish_handoff_hint(
+        &self,
+        cs: &ClusterHostState,
+        key: &GrainKey,
+        move_hint: GrainCacheHint,
+    ) {
+        if cs.coord.apply_cache_hint(&move_hint) {
+            cs.handoff_hints
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key.clone(), move_hint);
+        }
+    }
+
+    /// This node's record that `key` moved, while the directory still names the residence it
+    /// moved to. A record the directory has since replaced is dropped.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn current_handoff_hint(
+        &self,
+        cs: &ClusterHostState,
+        key: &GrainKey,
+    ) -> Option<GrainCacheHint> {
+        let mut hints = cs
+            .handoff_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hint = hints.get(key)?.clone();
+        if let GrainCacheHint::GrainMoved {
+            new_node_slot,
+            new_creation,
+            new_pid,
+            new_epoch,
+            schema,
+            ..
+        } = &hint
+        {
+            let moved = GrainResidence {
+                pid: *new_pid,
+                node_slot: *new_node_slot,
+                creation: *new_creation,
+                epoch: *new_epoch,
+                schema: *schema,
+            };
+            if self.directory.lookup(key) != Some(moved) {
+                hints.remove(key);
+                return None;
+            }
+        }
+        Some(hint)
+    }
+
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn no_local_activation_hint(
         &self,
@@ -10139,12 +10193,7 @@ impl GrainHost {
         key: GrainKey,
         expected_epoch: u64,
     ) -> ClusterGrainRpcResp {
-        if let Some(hint) = cs
-            .handoff_hints
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
-            .cloned()
+        if let Some(hint) = self.current_handoff_hint(cs, &key)
             && let Ok(b) = GrainWireMessage::CacheHint(hint).encode_etf()
         {
             return ClusterGrainRpcResp::Hint(Bytes::from(b));
@@ -10280,12 +10329,7 @@ impl GrainHost {
                 };
 
                 if !via_arbiter {
-                    if let Some(hint) = cs
-                        .handoff_hints
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&key)
-                        .cloned()
+                    if let Some(hint) = self.current_handoff_hint(cs, &key)
                         && let Ok(b) = GrainWireMessage::CacheHint(hint).encode_etf()
                     {
                         return ClusterGrainRpcResp::Hint(Bytes::from(b));
@@ -11134,10 +11178,24 @@ impl GrainHost {
                     if let Ok(GrainWireMessage::CacheHint(hint)) =
                         GrainWireMessage::decode_etf(hint_bytes.as_slice())
                     {
-                        // A hint that loses to a newer directory entry is stale: the normal
-                        // route takes over.
+                        // A hint the directory does not admit is stale: the retry follows
+                        // the route the directory keeps, if it names another live peer.
                         if !cs.coord.apply_cache_hint(&hint) {
-                            return Ok(None);
+                            let ring = cs.coord.current_ring();
+                            let Some((peer, epoch)) = self.directory.lookup(key).and_then(|kept| {
+                                let peer = ring.members().iter().find(|m| {
+                                    m.node_slot == kept.node_slot && m.creation == kept.creation
+                                })?;
+                                Some((peer.node.clone(), kept.epoch))
+                            }) else {
+                                return Ok(None);
+                            };
+                            if peer == cs.coord.local_member().node {
+                                return Ok(None);
+                            }
+                            target = peer;
+                            exp_ep = epoch;
+                            continue;
                         }
                         if let GrainCacheHint::GrainMoved {
                             new_node,
@@ -11922,11 +11980,7 @@ impl GrainHost {
                 .async_residents
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            cs.coord.apply_cache_hint(&move_hint);
-            cs.handoff_hints
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(key.clone(), move_hint);
+            self.publish_handoff_hint(&cs, key, move_hint);
             rx.close();
             if residents
                 .get(key)
@@ -12285,11 +12339,7 @@ impl GrainHost {
             new_epoch: final_res.epoch,
             schema: final_res.schema,
         };
-        cs.coord.apply_cache_hint(&move_hint);
-        cs.handoff_hints
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), move_hint);
+        self.publish_handoff_hint(cs, key, move_hint);
         // With the move published, mail held during the handoff goes to the new owner.
         self.end_beam_handoff(beam_actor);
 

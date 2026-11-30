@@ -148,7 +148,8 @@ pub enum GrainCacheHint {
 impl GrainCacheHint {
     /// Apply this hint to a peer's [`GrainDirectory`].
     ///
-    /// Returns `true` when the directory was mutated (invalidated or updated).
+    /// Returns `true` when the directory removed the residence or now holds exactly the moved
+    /// one; `false` when it keeps another, newer or equal-epoch, residence.
     pub fn apply_to_directory(&self, directory: &GrainDirectory) -> bool {
         match self {
             Self::GrainPassivated { key, epoch } => {
@@ -163,17 +164,14 @@ impl GrainCacheHint {
                 new_epoch,
                 schema,
             } => {
-                let updated = directory.insert_or_adopt(
-                    key.clone(),
-                    GrainResidence {
-                        pid: *new_pid,
-                        node_slot: *new_node_slot,
-                        creation: *new_creation,
-                        epoch: *new_epoch,
-                        schema: *schema,
-                    },
-                );
-                updated.epoch == *new_epoch && updated.pid == *new_pid
+                let moved = GrainResidence {
+                    pid: *new_pid,
+                    node_slot: *new_node_slot,
+                    creation: *new_creation,
+                    epoch: *new_epoch,
+                    schema: *schema,
+                };
+                directory.insert_or_adopt(key.clone(), moved) == moved
             }
         }
     }

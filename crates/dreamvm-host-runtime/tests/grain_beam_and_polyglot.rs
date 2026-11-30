@@ -2362,7 +2362,7 @@ kill(Name) ->
                         .node
                         == n1
                 })
-                .take(3)
+                .take(4)
                 .collect::<Vec<_>>()
         };
         let ids = on_n1("move_custody");
@@ -2457,12 +2457,6 @@ kill(Name) ->
             })
         };
         wait_holding(&vm1, "held_turn").await;
-        assert_eq!(
-            eval(&vm1, "queue_get", vec![Atom::known(moved_id.as_str())])
-                .await
-                .as_str(),
-            "ok"
-        );
         {
             let host = Arc::clone(&host1);
             let key = moved_key.clone();
@@ -2477,6 +2471,13 @@ kill(Name) ->
             .join()
             .expect("caller thread");
         }
+        // Queued behind the freeze, so the move takes this call to the target.
+        assert_eq!(
+            eval(&vm1, "queue_get", vec![Atom::known(moved_id.as_str())])
+                .await
+                .as_str(),
+            "ok"
+        );
         assert_eq!(
             eval(&vm1, "release", vec![Atom::known("held_turn")])
                 .await
@@ -2490,21 +2491,30 @@ kill(Name) ->
             if queued.as_str() != "pending" {
                 break queued;
             }
-            assert!(std::time::Instant::now() < deadline, "the queued call waits");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queued call waits"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
-        assert_eq!(queued.as_str(), "three", "the target answered the queued call");
+        assert_eq!(
+            queued.as_str(),
+            "three",
+            "the target answered the queued call"
+        );
         let n2_slot = ring
             .members()
             .iter()
             .find(|m| m.node == n2)
             .expect("n2 in the ring")
             .node_slot;
-        assert_eq!(
-            host1.directory().lookup(&moved_key).map(|r| r.node_slot),
-            Some(n2_slot),
-            "n1 routes the key to n2"
-        );
+        while host1.directory().lookup(&moved_key).map(|r| r.node_slot) != Some(n2_slot) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "n1 never routed the key to n2"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
             call("move_custody", moved_id, (Atom::known("add"), 0)).await,
             Ok(3)
@@ -2541,6 +2551,55 @@ kill(Name) ->
                 Err(GrainError::HandoffFailed(_))
             ),
             "the call the killed grain was running fails"
+        );
+
+        // A move that loses to a newer residence published while it ran leaves no record
+        // here that would send callers to the grain's old target.
+        let lost_id = &ids[3];
+        let lost_key = GrainKey::from_static("move_custody", lost_id);
+        assert_eq!(
+            call("move_custody", lost_id, (Atom::known("add"), 4)).await,
+            Ok(4)
+        );
+        let held = {
+            let host = Arc::clone(&host1);
+            let id = lost_id.clone();
+            tokio::spawn(async move {
+                host.call_dynamic_grain::<String, _, i64>("move_custody", &id, &Atom::known("hold"))
+                    .await
+            })
+        };
+        wait_holding(&vm1, "held_turn").await;
+        let stubs = host1.info().forwarder_stubs;
+        let moving = {
+            let host = Arc::clone(&host1);
+            let key = lost_key.clone();
+            let n2 = n2.clone();
+            tokio::spawn(async move { host.migrate_grain_to(&key, &n2).await })
+        };
+        let source = host1
+            .directory()
+            .lookup(&lost_key)
+            .expect("the source's directory entry");
+        let newest = GrainResidence {
+            pid: RawWord::pid(1, 0),
+            epoch: GrainEpoch(source.epoch.as_u64() + 1_000),
+            ..source
+        };
+        host1.directory().insert_or_adopt(lost_key.clone(), newest);
+        assert_eq!(
+            eval(&vm1, "release", vec![Atom::known("held_turn")])
+                .await
+                .as_str(),
+            "ok"
+        );
+        assert_eq!(held.await.unwrap(), Ok(4));
+        assert!(moving.await.unwrap().is_ok(), "the move completed");
+        assert_eq!(host1.directory().lookup(&lost_key), Some(newest));
+        assert_eq!(
+            host1.info().forwarder_stubs,
+            stubs,
+            "no record of the losing move"
         );
 
         // A refused move retires the source's directory entry, but not a newer one

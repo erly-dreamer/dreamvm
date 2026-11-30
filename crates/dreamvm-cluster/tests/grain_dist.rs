@@ -620,3 +620,37 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
         Ok(TurnExecutionMode::Primary)
     );
 }
+
+/// A move hint reports that it was admitted only when the directory now holds exactly the
+/// moved residence: a cached residence on another node at the same epoch and PID keeps its
+/// place, and the hint says so.
+#[test]
+fn equal_epoch_move_hint_for_another_node_is_rejected() {
+    let n1 = member("n1@127.0.0.1", 1, 1);
+    let cache = ClusterGrainCoordinator::new(n1.clone(), [n1.node.clone()], 500);
+    let key = GrainKey::from_static("room", "lobby-9");
+    let on_c = GrainResidence {
+        pid: RawWord::pid(77, 0),
+        node_slot: 3,
+        creation: 1,
+        epoch: GrainEpoch(5),
+        schema: 1,
+    };
+    cache.directory().insert_or_adopt(key.clone(), on_c);
+    let moved_to = |node_slot: u32, new_node: &str| GrainCacheHint::GrainMoved {
+        key: key.clone(),
+        new_node: NodeName::parse(new_node).unwrap(),
+        new_node_slot: node_slot,
+        new_creation: 1,
+        new_pid: on_c.pid,
+        new_epoch: on_c.epoch,
+        schema: 1,
+    };
+
+    assert!(!cache.apply_cache_hint(&moved_to(2, "b@127.0.0.1")));
+    assert_eq!(cache.directory().lookup(&key), Some(on_c));
+    assert!(
+        cache.apply_cache_hint(&moved_to(3, "c@127.0.0.1")),
+        "the same residence"
+    );
+}
