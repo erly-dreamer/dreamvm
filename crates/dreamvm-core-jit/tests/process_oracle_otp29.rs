@@ -166,9 +166,8 @@ normal_exit_trapping_mailbox_len() ->
                 verified += 1;
             }
             "linked_abnormal_exit_kills_non_trapping" => {
-                assert_eq!(entry.expected_kind, "status");
-                assert_eq!(entry.expected_value, "Exiting");
-                let boom = parse_term_notation("boom").unwrap();
+                assert_eq!(entry.expected_kind, "exit_reason");
+                let expected = parse_term_notation(&entry.expected_value).unwrap();
                 let out = harness.call_dual(
                     "proc_oracle_suite",
                     "linked_abnormal_non_trapping_victim",
@@ -177,8 +176,8 @@ normal_exit_trapping_mailbox_len() ->
                 );
                 assert_eq!(
                     out,
-                    DualExecOutcome::Exited(boom),
-                    "{}: a non-trapping linked partner must be killed by the exit signal with reason boom",
+                    DualExecOutcome::Exited(expected),
+                    "{}: a non-trapping linked partner must be killed by the exit signal",
                     entry.name
                 );
                 verified += 1;
@@ -223,11 +222,11 @@ normal_exit_trapping_mailbox_len() ->
                 verified += 1;
             }
             "kill_signal_bypasses_trap_exit" => {
-                assert_eq!(entry.expected_kind, "status");
-                assert_eq!(entry.expected_value, "Exiting");
-                // Verify on BOTH Interp and Cranelift JIT that direct `exit(Victim, kill)`
-                // terminates a `trap_exit=true` process unconditionally with reason `killed`
-                // and delivers ZERO `{'EXIT', ...}` message!
+                assert_eq!(entry.expected_kind, "exit_reason");
+                let expected = parse_term_notation(&entry.expected_value).unwrap();
+                // On both Interp and Cranelift JIT, a direct `exit(Victim, kill)` terminates a
+                // `trap_exit=true` victim with OTP's reason. A victim that handled an
+                // `{'EXIT', ...}` message would exit with `delivered_exit_msg_illegally` instead.
                 for use_jit in [false, true] {
                     let mut cluster = SimCluster::with_code_and_atoms(
                         2,
@@ -293,7 +292,7 @@ normal_exit_trapping_mailbox_len() ->
                         &harness.atoms,
                         &harness.code_server.global_literals(),
                     );
-                    assert_eq!(exit_etf, parse_term_notation("killed").unwrap());
+                    assert_eq!(exit_etf, expected, "{} (jit={use_jit})", entry.name);
                 }
                 verified += 1;
             }
@@ -318,7 +317,6 @@ normal_exit_trapping_mailbox_len() ->
         "all 8 process_oracle.toml entries must be verified"
     );
     eprintln!(
-        "process_oracle_otp29: {verified}/8 entries matched on Interp and Cranelift JIT \
-         (6 generated from the pinned OTP, 2 curated)"
+        "process_oracle_otp29: {verified}/8 entries matched the pinned OTP on Interp and Cranelift JIT"
     );
 }

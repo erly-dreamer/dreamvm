@@ -55,18 +55,14 @@
 //!     The 6 `ho_skip` entries are the curated carve-out (their `fun` is not in
 //!     the TOML; spot-checked against OTP -- same residual as the lists
 //!     `ho_only` rows).
-//!   - `gen-process-oracle`   (process_oracle.toml) -- PARTIAL regenerator via
-//!     the same `oracle_tag` -> `otp_expr` harness as maps. Each driveable entry
-//!     spins up an ISOLATED subject process, runs the exact lifecycle (spawn /
-//!     link / monitor / trap_exit / demonitor-flush), and projects the BEAM-
-//!     observable equivalent the consuming test compares (a mailbox message
-//!     count, a DOWN-message count, or an aliveness boolean); the generator
-//!     authors those `expected_value`s from OTP via `dream_oracle_fmt:fmt/1`. The
-//!     2 `curated` status entries are the carve-out: their DREAM-side projection
-//!     is the `ProcessStatus::Exiting` variant (plus the kill case's no-message
-//!     invariant), which `is_process_alive/1` flattens to a lossy boolean, so
-//!     authoring them from OTP would weaken the assertion -- read through
-//!     verbatim, manually verified against `erl_proc_sig_queue.c`.
+//!   - `gen-process-oracle`   (process_oracle.toml) -- FULL regenerator via
+//!     the same `oracle_tag` -> `otp_expr` harness as maps. Each entry spins up
+//!     an ISOLATED subject process, runs the exact lifecycle (spawn / link /
+//!     monitor / trap_exit / exit/2 kill / demonitor-flush), and projects the
+//!     BEAM-observable value the consuming test compares (a mailbox message
+//!     count, a DOWN-message count, a monitored exit reason, or an aliveness
+//!     boolean); the generator authors every `expected_value` from OTP via
+//!     `dream_oracle_fmt:fmt/1`.
 //!   - `gen-gc-oracle`        (gc_stress_oracle.toml) -- FULL regenerator for the
 //!     gc_stress oracle. Each of the 4 entries carries an `otp_expr` that inlines
 //!     the gc_stress recurrence (`F = fun F(0,A)->A; F(N,A) when N>0 -> F(N-1,

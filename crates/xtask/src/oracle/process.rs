@@ -1,46 +1,30 @@
-//! `gen-process-oracle` subcommand: regenerate the deterministic subset of the
-//! committed process oracle by driving the pinned OTP over each entry's
-//! `otp_expr`, and read the non-deterministic subset through verbatim.
+//! `gen-process-oracle` subcommand: regenerate the committed process oracle by
+//! driving the pinned OTP over each entry's `otp_expr`.
 //!
 //! # The `oracle_tag` -> `otp_expr` harness (shared with `gen-maps-oracle`)
 //!
-//! Process lifecycle behaviour (spawn / link / monitor / trap_exit / demonitor-
-//! flush) is internal signal-queue state the consuming test asserts on directly
-//! (a `ProcessStatus` variant, a mailbox length, a queued-`Signal::Down` count).
-//! The TOML cannot serialise that state, and the test compares a *projection* of
-//! the result, not a raw term. So each driveable entry carries an `otp_expr`: a
-//! complete Erlang expression that spins up an ISOLATED subject process, runs the
-//! exact lifecycle, and projects the BEAM-observable equivalent the test compares
-//! -- a mailbox message count (`process_info(self(), message_queue_len)`), a DOWN-
-//! message count, or an aliveness boolean (`is_process_alive/1`).
+//! The consuming test replays process lifecycle behaviour (spawn / link /
+//! monitor / trap_exit / exit/2 kill / demonitor-flush) and compares a
+//! *projection* of what happened, not a raw term. So each entry carries an
+//! `otp_expr`: a complete Erlang expression that spins up an ISOLATED subject
+//! process, runs the exact lifecycle, and projects the BEAM-observable value the
+//! test compares -- a mailbox message count
+//! (`process_info(self(), message_queue_len)`), a DOWN-message count, a
+//! monitored process's exit reason, or an aliveness boolean
+//! (`is_process_alive/1`).
 //!
 //! The generator drives every `otp_expr` through a single `erl -noshell` program
 //! and authors that entry's `expected_value` from OTP's actual output, rendered
-//! via the shared `dream_oracle_fmt:fmt/1`. No human authors a driveable value;
-//! a no-op regeneration replaces any hand edit with OTP's output. This satisfies
-//! the ADR 0008 amendment ("Generator must regenerate; a narrow `curated`
-//! carve-out is the only exception").
-//!
-//! # The `curated` carve-out (ADR 0008 amendment)
-//!
-//! Two `status` entries carry `oracle_tag = "curated"` and no `otp_expr`. Their
-//! DREAM-side projection is the `ProcessStatus::Exiting` variant plus, for the
-//! kill case, the "no EXIT message delivered" invariant. The only BEAM-observable
-//! projection (`is_process_alive/1` -> a boolean) flattens both lethal paths
-//! (link-propagated abnormal exit vs direct `exit/2` kill) to the same `false`
-//! and cannot capture "kill delivered no message", so authoring them from OTP
-//! would WEAKEN the assertion. They are the canonical `curated` case here --
-//! manually verified against the `erl_proc_sig_queue.c` citations in the TOML,
-//! read through verbatim by the generator. Same shape as the maps `ho_skip` and
-//! bif process-BIF carve-outs.
+//! via the shared `dream_oracle_fmt:fmt/1`. No human authors a value; a no-op
+//! regeneration replaces any hand edit with OTP's output (ADR 0008).
 //!
 //! # What is preserved vs authored
 //!
-//! - **Authored from OTP**: every non-curated `expected_value` string, rendered
-//!   via `dream_oracle_fmt:fmt/1`.
+//! - **Authored from OTP**: every `expected_value` string, rendered via
+//!   `dream_oracle_fmt:fmt/1`.
 //! - **Read through verbatim**: the file header, every per-entry comment block,
 //!   the entry skeletons (`name` / `description` / `expected_kind` / `oracle_tag`
-//!   / `otp_expr`), `[provenance].generated_at`, and every curated entry in full.
+//!   / `otp_expr`), and `[provenance].generated_at`.
 
 use super::{
     compile_term_formatter, mise_in_workspace, read_oracle_preamble, render_expected_values,
@@ -54,19 +38,9 @@ const PROCESS_ORACLE_REL: &str = "crates/dreamvm-core-jit/tests/oracles/process_
 /// re-author values). Parsed from `toml::Value` to avoid a serde dependency.
 struct ProcessEntry {
     name: String,
-    /// The `oracle_tag` routing key; `curated` marks the non-deterministic
-    /// carve-out (a `ProcessStatus` projection no BEAM one-liner can capture).
-    oracle_tag: Option<String>,
     /// The canonical OTP expression: spins up the subject, runs the lifecycle,
-    /// and projects the comparable scalar. `None` for curated entries.
-    otp_expr: Option<String>,
-}
-
-impl ProcessEntry {
-    /// True if this entry is the curated carve-out (a status entry, no `otp_expr`).
-    fn curated(&self) -> bool {
-        self.oracle_tag.as_deref() == Some("curated")
-    }
+    /// and projects the comparable scalar.
+    otp_expr: String,
 }
 
 /// The whole committed oracle, used only to enumerate entries for the OTP drive.
@@ -92,25 +66,22 @@ fn parse_entries(committed: &str) -> Result<ProcessFile, String> {
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .ok_or("entry missing string field \"name\"")?;
-        let oracle_tag = raw
-            .get("oracle_tag")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
         let otp_expr = raw
             .get("otp_expr")
             .and_then(|v| v.as_str())
-            .map(str::to_string);
-        entries.push(ProcessEntry {
-            name,
-            oracle_tag,
-            otp_expr,
-        });
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!(
+                    "entry {name:?} has no otp_expr -- the harness needs a canonical OTP \
+                     expression for every entry (ADR 0008)"
+                )
+            })?;
+        entries.push(ProcessEntry { name, otp_expr });
     }
     Ok(ProcessFile { entries })
 }
 
-/// Regenerate the deterministic subset of the process oracle TOML from the
-/// pinned OTP and write it. The curated `status` entries are read through.
+/// Regenerate the process oracle TOML from the pinned OTP and write it.
 pub fn gen_process_oracle() -> Result<(), String> {
     let (toml, otp_version, n) = build_process_oracle_toml()?;
     write_oracle_output(
@@ -139,7 +110,7 @@ pub fn verify_process_oracle() -> Result<(), String> {
     )
 }
 
-/// Drive the pinned OTP over every non-curated entry and render the oracle TOML
+/// Drive the pinned OTP over every entry and render the oracle TOML
 /// in memory. Returns `(toml, otp_version, entry_count)`. Spawns `erl` once but
 /// writes nothing -- both the write and verify paths build on this.
 fn build_process_oracle_toml() -> Result<(String, String, usize), String> {
@@ -155,13 +126,13 @@ fn build_process_oracle_toml() -> Result<(String, String, usize), String> {
         &committed,
         &parsed.entries,
         |e| e.name.as_str(),
-        ProcessEntry::curated,
+        |_| false,
         &captured,
     )?;
     Ok((toml, otp_version, parsed.entries.len()))
 }
 
-/// Drive every non-curated entry's `otp_expr` through a single `erl -noshell`
+/// Drive every entry's `otp_expr` through a single `erl -noshell`
 /// program and record OTP's output keyed by the entry's *position* in the full
 /// entry list.
 ///
@@ -169,7 +140,7 @@ fn build_process_oracle_toml() -> Result<(String, String, usize), String> {
 /// robust to any future duplicate `name` value and keeps the renderer's walk in
 /// lock-step with the captured map.
 ///
-/// Every process `otp_expr` is a value expression (no driveable entry models an
+/// Every process `otp_expr` is a value expression (no entry models an
 /// exception), so the program prints `"IDX|<term>"` per entry; an `otp_expr`
 /// that unexpectedly raised would crash the whole `erl` run and surface as a
 /// non-zero exit, flagged loud (ADR 0008).
@@ -180,20 +151,9 @@ fn drive_entries(
 ) -> Result<std::collections::HashMap<usize, String>, String> {
     let mut prog = String::new();
     for (idx, e) in parsed.entries.iter().enumerate() {
-        if e.curated() {
-            continue;
-        }
-        let expr = e.otp_expr.as_deref().ok_or_else(|| {
-            format!(
-                "entry {:?}: non-curated entry has no otp_expr -- the harness needs a \
-                 canonical OTP expression for every driveable tag (ADR 0008)",
-                e.name
-            )
-        })?;
         prog.push_str(&format!(
             "io:format(\"{idx}|~s~n\", [dream_oracle_fmt:fmt({expr})]), ",
-            idx = idx,
-            expr = expr,
+            expr = e.otp_expr,
         ));
     }
     prog.push_str("halt(0).");

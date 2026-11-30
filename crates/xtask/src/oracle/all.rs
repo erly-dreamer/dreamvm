@@ -50,13 +50,11 @@
 //!                             regenerator -- projects module, export, and
 //!                             function metadata through beam_disasm:file/1.
 //!                             The aggregate sweep runs it in verify-only mode)
-//!   dreamvm-core-jit       -- gen-process-oracle  (process_oracle.toml; partial
-//!                             regenerator -- drives each driveable entry's
-//!                             otp_expr (the oracle_tag -> canonical-lifecycle/
-//!                             projection harness) per entry. The aggregate sweep
-//!                             runs it in verify-only mode. The 2 curated status
-//!                             entries are the carve-out -- their ProcessStatus
-//!                             projection is not BEAM-observable from a one-liner)
+//!   dreamvm-core-jit       -- gen-process-oracle  (process_oracle.toml; FULL
+//!                             regenerator -- drives each entry's otp_expr (the
+//!                             oracle_tag -> canonical-lifecycle/projection
+//!                             harness). The aggregate sweep runs it in
+//!                             verify-only mode)
 //!   dreamvm-core-exec      -- gen-gc-oracle       (gc_stress_oracle.toml; FULL
 //!                             regenerator for the gc_stress oracle -- drives each
 //!                             of the 4 entries' otp_expr (the gc_stress recurrence
@@ -214,12 +212,10 @@ pub fn gen_all_oracles() -> Result<(), String> {
             "dreamvm-core-code",
             verify_loader_oracle,
         ),
-        // verify-only: regenerates in memory from OTP (driving each driveable
-        // entry's otp_expr) and compares byte-for-byte, never writes, so the
+        // verify-only: regenerates in memory from OTP (driving each entry's
+        // otp_expr) and compares byte-for-byte, never writes, so the
         // aggregate sweep does not dirty the worktree. `gen-process-oracle`
-        // remains the real (writing) regenerator. The 2 curated status entries
-        // are the carve-out -- their ProcessStatus projection is not BEAM-
-        // observable, so they are read through verbatim.
+        // remains the real (writing) regenerator.
         (
             "gen-process-oracle",
             "dreamvm-core-jit",

@@ -37,10 +37,9 @@
 //! - `gen-loader-oracle` : FULL regenerator: project module, export, and
 //!   function-table metadata from pinned OTP's `beam_disasm:file/1` over a
 //!   small set of committed `.beam` fixtures (ADR 0008).
-//! - `gen-process-oracle`: PARTIAL regenerator: drive each entry's `otp_expr`
-//!   through the pinned OTP, rewrite the deterministic subset of the committed
-//!   process-lifecycle oracle from OTP's actual output, and read the
-//!   non-deterministic subset through verbatim.
+//! - `gen-process-oracle`: FULL regenerator: drive each entry's `otp_expr`
+//!   through the pinned OTP and rewrite the committed process-lifecycle oracle
+//!   from OTP's actual output.
 //! - `gen-gc-oracle`     : FULL regenerator for the gc_stress oracle: drive
 //!   each of the 4 entries' `otp_expr` (inlined gc_stress recurrence) through
 //!   the pinned OTP and rewrite the committed gc_stress_oracle.toml. The
@@ -499,7 +498,7 @@ pub(crate) fn usage() {
     eprintln!("  gen-interp-oracle  regenerate the interp oracle from pinned OTP (full)");
     eprintln!("  gen-loader-oracle  regenerate the loader projection from pinned OTP (full)");
     eprintln!(
-        "  gen-process-oracle regenerate the process-lifecycle oracle's deterministic subset from pinned OTP"
+        "  gen-process-oracle regenerate the process-lifecycle oracle from pinned OTP (full)"
     );
     eprintln!("  gen-gc-oracle      regenerate gc_stress oracle from pinned OTP");
     eprintln!(
