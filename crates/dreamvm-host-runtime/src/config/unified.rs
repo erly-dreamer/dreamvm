@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, Visitor};
+use unicode_width::UnicodeWidthStr as _;
 
 #[cfg(test)]
 use super::vm_config::{
@@ -1251,13 +1252,9 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
             }
         }
     }
-    if ov.project.beam.is_some()
-        && ov
-            .project
-            .beam_projects
-            .as_ref()
-            .is_some_and(|projs| !projs.is_empty())
-    {
+    // One spelling per table, even `beam_projects = []`: the pair would be
+    // ambiguous when layers resolve them as one setting.
+    if ov.project.beam.is_some() && ov.project.beam_projects.is_some() {
         return Err(UnifiedConfigError::InvalidSetting {
             field: "project.beam_projects".to_owned(),
             value: "both `beam` and `beam_projects`".to_owned(),
@@ -2617,8 +2614,9 @@ impl ResolvedDreamConfig {
     /// Format a clean aligned table for `dreamvm config effective`.
     ///
     /// Each setting takes one line: control characters in a value (a newline in
-    /// a project name, say) print escaped. Values wider than 40 characters push
-    /// that row's source column right rather than being cut.
+    /// a project name, say) print escaped. Columns are measured in terminal
+    /// cells, so a double-width character counts twice. Values wider than 40
+    /// cells push that row's source column right rather than being cut.
     #[must_use]
     pub fn format_table(&self) -> String {
         let mut out = String::new();
@@ -2639,16 +2637,17 @@ impl ResolvedDreamConfig {
             .max()
             .unwrap_or(16)
             .max(7);
-        // `{:<w$}` pads by `char` count, so measure in chars too.
         let val_w = rows
             .iter()
-            .map(|(_, value, _)| value.chars().count())
+            .map(|(_, value, _)| value.width())
             .max()
             .unwrap_or(12)
             .clamp(8, 40);
         let _ = writeln!(out, "{:<key_w$}  {:<val_w$}  SOURCE", "SETTING", "VALUE");
         for (key, value, source) in &rows {
-            let _ = writeln!(out, "{key:<key_w$}  {value:<val_w$}  {source}");
+            // `{:<w$}` pads by `char` count, so pad to the cell width by hand.
+            let pad = val_w.saturating_sub(value.width());
+            let _ = writeln!(out, "{key:<key_w$}  {value}{:pad$}  {source}", "");
         }
         out
     }
@@ -4488,15 +4487,27 @@ pub fn init_dreamvm_toml_in_dir(
         })?;
     }
     // The starter goes last: it is what makes a rerun refuse, so no earlier
-    // failure may leave it behind. Without `force` it is created exclusively,
-    // so a file that appeared since the check above is never replaced.
-    let written = if force {
-        std::fs::write(&target_path, starter)
-    } else {
-        std::fs::File::create_new(&target_path)
-            .and_then(|mut file| io::Write::write_all(&mut file, starter.as_bytes()))
-    };
-    match written {
+    // failure may leave it behind. It is staged whole beside its destination
+    // and then published: renamed over it with `force`, otherwise hard-linked,
+    // which never replaces an entry that appeared since the check above.
+    let staged = project_root.join(format!(".dreamvm.toml.{}.tmp", std::process::id()));
+    // A leftover from an earlier run with this process id is ours to replace.
+    let _ = std::fs::remove_file(&staged);
+    let published = std::fs::File::create_new(&staged)
+        .and_then(|mut file| {
+            io::Write::write_all(&mut file, starter.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| {
+            if force {
+                std::fs::rename(&staged, &target_path)
+            } else {
+                std::fs::hard_link(&staged, &target_path)
+            }
+        });
+    // Gone after a rename; otherwise the starter's spare name or a failed stage.
+    let _ = std::fs::remove_file(&staged);
+    match published {
         Ok(()) => Ok(target_path),
         Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
             Err(UnifiedConfigError::AlreadyExists(target_path))
@@ -5365,6 +5376,22 @@ mod tests {
         assert_eq!(producer_kinds(&multi), [BeamProjectKind::Gleam]);
         assert_eq!(multi.effective.applications.len(), 1);
         assert!(multi.format_table().contains("[gleam]"));
+        let cleared = format!("{single_base}\n[profiles.none.project]\nbeam_projects = []\n");
+        assert!(producer_kinds(&resolve_profile(&cleared, "none")).is_empty());
+
+        // One table may use only one spelling, even with an empty list.
+        for both in [
+            "[project]\nbeam = { kind = \"mix\" }\nbeam_projects = []\n",
+            "[profiles.p.project]\nbeam = { kind = \"mix\" }\nbeam_projects = [{ kind = \"gleam\" }]\n",
+        ] {
+            assert!(
+                matches!(
+                    UnifiedDreamToml::parse(both),
+                    Err(UnifiedConfigError::InvalidSetting { .. })
+                ),
+                "{both}"
+            );
+        }
     }
 
     #[test]
@@ -5404,8 +5431,8 @@ mod tests {
             .unwrap();
         assert!(row.contains("first\\nsecond"), "{row}");
 
-        // The value column is as wide as its widest value in characters, not
-        // bytes: 39 two-byte letters pad to 39 columns, not the 40 cap.
+        // The value column is as wide as its widest value in terminal cells:
+        // 39 two-byte letters pad to 39 columns, not the 40 cap.
         let name = "\u{e4}".repeat(39);
         let wide = resolve_unified(&UnifiedResolveInputs {
             base_file: Some(
@@ -5420,6 +5447,28 @@ mod tests {
             .find(|line| line.starts_with("project.name "))
             .unwrap();
         assert!(row.contains(&format!("{name}  base")), "{wide}");
+
+        // Ten double-width characters fill 20 cells: every row's source column
+        // starts at the same terminal cell.
+        let cjk = "\u{754c}".repeat(10);
+        let table = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(
+                UnifiedDreamToml::parse(&format!("[project]\nname = \"{cjk}\"\n")).unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap()
+        .format_table();
+        let source_cell = |key: &str| {
+            let line = table.lines().find(|l| l.starts_with(key)).unwrap();
+            let source = line.rsplit("  ").next().unwrap();
+            line[..line.len() - source.len()].width()
+        };
+        assert_eq!(
+            source_cell("project.name "),
+            source_cell("project.runtime "),
+            "{table}"
+        );
     }
 
     #[test]

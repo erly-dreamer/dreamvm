@@ -128,6 +128,47 @@ fn dreamvm_init_that_fails_updating_gitignore_can_be_run_again() {
     assert!(root.join("dreamvm.toml").is_file());
 }
 
+/// A starter whose write fails (here, a zero file-size limit) leaves no
+/// partial `dreamvm.toml` behind, so an ordinary retry succeeds.
+#[cfg(unix)]
+#[test]
+fn dreamvm_init_that_fails_writing_the_starter_can_be_run_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("mix.exs"),
+        "defmodule Retry.MixProject do\n  def project, do: [app: :retry, version: \"0.1.0\"]\nend\n",
+    )
+    .unwrap();
+    // Already ignored, so init writes no `.gitignore` under the limit.
+    std::fs::write(
+        root.join(".gitignore"),
+        "/dreamvm.local.toml\n/.dreamvm/\n/build/\n",
+    )
+    .unwrap();
+
+    let bin = assert_cmd::cargo::cargo_bin("dreamvm");
+    let limited = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" init \"$1\""])
+        .arg(&bin)
+        .arg(root)
+        .output()
+        .expect("run dreamvm init under a zero file-size limit");
+    assert!(
+        !limited.status.success(),
+        "init under a zero file-size limit must fail: {limited:?}"
+    );
+    let left: Vec<_> = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != ".gitignore" && name != "mix.exs")
+        .collect();
+    assert!(left.is_empty(), "a failed init left {left:?}");
+
+    dreamvm_cli().arg("init").arg(root).assert().success();
+    assert!(root.join("dreamvm.toml").is_file());
+}
+
 #[test]
 fn dreamvm_config_effective_resolves_8_rung_provenance_profiles_targets_and_json() {
     let dir = tempfile::tempdir().expect("tempdir");

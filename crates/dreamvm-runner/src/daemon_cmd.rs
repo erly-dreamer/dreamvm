@@ -915,6 +915,22 @@ mod tests {
             enabled_dump.exists(),
             "installed fatal panic hook must create crashdump when crashdump.enabled = true"
         );
+
+        let zero_dump = dir.path().join("zero.dump.cbor");
+        let zero_cfg = dir.path().join("zero.toml");
+        std::fs::write(
+            &zero_cfg,
+            format!(
+                "[observability.crashdump]\ntimeout = 0\nformat = \"cbor\"\npath = {:?}\n",
+                zero_dump
+            ),
+        )
+        .expect("write zero-timeout dreamvm.toml");
+        run_crashdump_hook_probe_subprocess("zero-timeout", &zero_cfg);
+        assert!(
+            !zero_dump.exists(),
+            "installed fatal panic hook must not create crashdump when crashdump.timeout = 0"
+        );
     }
 
     #[cfg(unix)]

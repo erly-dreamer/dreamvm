@@ -487,20 +487,17 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
 }
 
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dreamvm.toml
-/// [crashdump] path` / the default `erl_crash.dump`.
+/// [crashdump] path` / the default `erl_crash.dump`. A zero dump budget
+/// (`ERL_CRASH_DUMP_SECONDS=0` or `timeout = 0`) writes nothing, as in OTP.
 pub(crate) fn write_crashdump_now(
     slogan: &str,
     crashdump_path: Option<&std::path::Path>,
     erl_crash_dump_seconds: Option<u64>,
     format: dreamvm_host_runtime::config::CrashdumpFormat,
 ) {
-    let _deadline = erl_crash_dump_seconds.and_then(|s| {
-        if s == 0 {
-            None
-        } else {
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(s))
-        }
-    });
+    if erl_crash_dump_seconds == Some(0) {
+        return;
+    }
 
     let requested_path: std::path::PathBuf = std::env::var("ERL_CRASH_DUMP")
         .ok()

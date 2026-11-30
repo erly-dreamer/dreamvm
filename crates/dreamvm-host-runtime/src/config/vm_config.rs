@@ -756,9 +756,8 @@ pub struct CrashdumpConfig {
     ///
     /// OTP's `ERL_CRASH_DUMP_SECONDS` (default 30 seconds in OTP; `None` here
     /// means no timeout, which is DREAM's default, since large crashdumps are
-    /// not yet a concern). When `Some(0)`, the dump is attempted but truncated
-    /// immediately if writing takes any time. A `None` means uncapped; a `0`
-    /// value disables the dump entirely, matching OTP's interpretation of `0`.
+    /// not yet a concern). `Some(0)` disables the dump entirely, as OTP reads
+    /// `0`, and resolution then also sets `enabled` to `false`.
     pub dump_seconds: Option<u64>,
     /// The on-disk format(s) to emit when a crashdump is triggered.
     /// Default: [`CrashdumpFormat::Both`].
@@ -2788,7 +2787,9 @@ pub(crate) fn resolve(
         })
         .unwrap_or(defaults.crashdump.format);
     let crashdump = CrashdumpConfig {
-        enabled: file.crashdump.enabled.unwrap_or(defaults.crashdump.enabled),
+        // A zero budget turns dumps off, as `ERL_CRASH_DUMP_SECONDS=0` does.
+        enabled: file.crashdump.enabled.unwrap_or(defaults.crashdump.enabled)
+            && dump_seconds != Some(0),
         path: crashdump_path,
         dump_seconds,
         format: crashdump_format,

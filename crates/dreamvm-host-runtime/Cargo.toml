@@ -79,6 +79,7 @@ config = [
     "dep:serde",
     "dep:toml",
     "dep:tracing",
+    "dep:unicode-width",
 ]
 
 # OTP logger bridge, tracing subscriber/rotation, and CBOR crashdumps (`pub mod logging`).
@@ -231,6 +232,7 @@ tokio = { workspace = true, optional = true }
 toml = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+unicode-width = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

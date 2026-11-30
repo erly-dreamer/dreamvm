@@ -349,7 +349,8 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
 `dreamvm check --config`, and `dreamvm daemon --check` exit with status `2`):
 
 - Unknown keys in any table are rejected (`deny_unknown_fields`).
-- `[project]` cannot specify both `beam` and a non-empty `beam_projects`.
+- A `[project]` table (including a profile's or target's) cannot set both `beam`
+  and `beam_projects`, even `beam_projects = []`.
 - `[node]` `port_range` requires `min <= max`; `[node] epmd` must be a valid
   `host:port` socket address.
 - `[node.tls]` requires `cert`, `key`, and `ca` together; `verify` must be
