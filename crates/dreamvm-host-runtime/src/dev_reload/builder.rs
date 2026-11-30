@@ -22,6 +22,8 @@ pub struct DiscoveredLeafCrate {
     pub manifest_path: PathBuf,
     /// Absolute path to the crate's root directory.
     pub crate_dir: PathBuf,
+    /// The library target's root source file: `[lib] path`, or `src/lib.rs`.
+    pub lib_root: PathBuf,
     /// Whether the crate depends on `rustler`.
     pub uses_rustler: bool,
     /// Whether the crate depends on a DREAM SDK crate; see [`SdkDependencies::sdk`].
@@ -335,10 +337,17 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeaf
     };
 
     // Skip pure binary crates that have `src/main.rs` and no `src/lib.rs` (those are outer hosts).
-    let has_lib = crate_dir.join("src/lib.rs").is_file() || doc.get("lib").is_some();
+    let lib_table = doc.get("lib");
+    let has_lib = crate_dir.join("src/lib.rs").is_file() || lib_table.is_some();
     if !has_lib {
         return Ok(None);
     }
+    let lib_root = crate_dir.join(
+        lib_table
+            .and_then(|lib| lib.get("path"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("src/lib.rs"),
+    );
 
     let workspace = cargo_workspace(manifest_path)?;
     let deps = sdk_dependencies(&doc, &crate_dir, &workspace.dependencies, &workspace.root);
@@ -348,6 +357,7 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeaf
         package_name: pkg_name,
         manifest_path: manifest_path.to_path_buf(),
         crate_dir,
+        lib_root,
         uses_rustler: deps.rustler,
         uses_dream_sdk: deps.sdk,
         crate_type_without_rlib: missing_rlib_crate_type(&raw),
@@ -355,75 +365,111 @@ pub fn parse_leaf_manifest(manifest_path: &Path) -> Result<Option<DiscoveredLeaf
     }))
 }
 
-#[derive(Clone)]
 struct ScannedTypeDecl {
     ident: String,
     base_hash: u64,
     referenced_idents: Vec<String>,
 }
 
-/// Scans `.rs` files under `src_dir` with `syn` and computes deterministic 64-bit AST layout
-/// hashes for every `struct` and `enum` item (`DREAMVM_LAYOUT_<IDENT>`), running a multi-pass
-/// transitive fixpoint so nested local struct/enum edits propagate into enclosing resources!
-#[must_use]
-pub fn scan_crate_type_layout_hashes(src_dir: &Path) -> BTreeMap<String, u64> {
-    let mut files = Vec::new();
-    collect_rs_files(src_dir, &mut files);
-    files.sort();
-
+/// Computes a deterministic 64-bit layout signature for every `struct` and
+/// `enum` in a library's module tree, starting at its root source file
+/// `lib_root` and following `mod` declarations the way `rustc` does.
+///
+/// A type's signature covers its own fields and every local type reachable
+/// through its field types, at any depth, so a nested edit reaches each
+/// enclosing resource. The `#[resource]` derives read the result as
+/// `DREAMVM_LAYOUT_<Ident>` and can name a type only by its identifier, so
+/// same-named types in different modules share one signature: an edit to
+/// either changes both, which errs toward quarantining a resource.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the module file that cannot be read or parsed;
+/// a signature computed without it would miss that file's types.
+pub fn scan_crate_type_layout_hashes(
+    lib_root: &Path,
+) -> Result<BTreeMap<String, u64>, DevCompileDiagnostic> {
     let mut decls = Vec::new();
-    for file in files {
-        let Ok(src) = std::fs::read_to_string(&file) else {
-            continue;
-        };
-        let Ok(ast) = syn::parse_file(&src) else {
-            continue;
-        };
-        let rel = file
-            .strip_prefix(src_dir)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        collect_items_type_decls(&rel, &ast.items, &mut decls);
-    }
+    let dir = lib_root.parent().unwrap_or(Path::new("."));
+    let mut visited = std::collections::BTreeSet::new();
+    scan_module_file(lib_root, dir, "crate", &mut visited, &mut decls)?;
 
-    let mut current = BTreeMap::new();
+    let mut by_ident: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (idx, d) in decls.iter().enumerate() {
+        by_ident.entry(d.ident.as_str()).or_default().push(idx);
+    }
+    let mut hashes = BTreeMap::new();
     for d in &decls {
-        let entry = current.entry(d.ident.clone()).or_insert(0u64);
-        *entry = LayoutHasher::new(&d.ident)
-            .u64(*entry)
-            .u64(d.base_hash)
-            .finish();
-    }
-
-    // Multi-pass transitive fixpoint over referenced local type identifiers (handles arbitrary
-    // nesting depth and cycles deterministically).
-    for _pass in 0..8 {
-        let mut next = BTreeMap::new();
-        for d in &decls {
-            let mut h = LayoutHasher::new(&d.ident).u64(d.base_hash);
-            for dep in &d.referenced_idents {
-                if let Some(&dep_hash) = current.get(dep) {
-                    h = h.str(dep).u64(dep_hash);
+        // Every declaration reachable through field types; a cycle ends where it closes.
+        let mut reachable = std::collections::BTreeSet::new();
+        let mut pending = vec![d];
+        while let Some(cur) = pending.pop() {
+            for dep in &cur.referenced_idents {
+                for &idx in by_ident.get(dep.as_str()).into_iter().flatten() {
+                    if reachable.insert(idx) {
+                        pending.push(&decls[idx]);
+                    }
                 }
             }
-            let combined = h.finish();
-            let entry = next.entry(d.ident.clone()).or_insert(0u64);
-            *entry = LayoutHasher::new(&d.ident)
-                .u64(*entry)
-                .u64(combined)
-                .finish();
         }
-        if next == current {
-            break;
+        let mut h = LayoutHasher::new(&d.ident).u64(d.base_hash);
+        for &idx in &reachable {
+            h = h.str(&decls[idx].ident).u64(decls[idx].base_hash);
         }
-        current = next;
+        let combined = h.finish();
+        let entry = hashes.entry(d.ident.clone()).or_insert(0u64);
+        *entry = LayoutHasher::new(&d.ident)
+            .u64(*entry)
+            .u64(combined)
+            .finish();
     }
-
-    current
+    Ok(hashes)
 }
 
-fn collect_items_type_decls(prefix: &str, items: &[syn::Item], out: &mut Vec<ScannedTypeDecl>) {
+/// Scans `file`, the source of module `prefix`, whose out-of-line child
+/// modules live in `child_dir`.
+fn scan_module_file(
+    file: &Path,
+    child_dir: &Path,
+    prefix: &str,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<ScannedTypeDecl>,
+) -> Result<(), DevCompileDiagnostic> {
+    if !visited.insert(file.to_path_buf()) {
+        return Ok(());
+    }
+    let unscannable = |line: usize, column: usize, message: String| DevCompileDiagnostic {
+        file: file.display().to_string(),
+        line,
+        column,
+        message,
+        rendered: String::new(),
+    };
+    let src = std::fs::read_to_string(file)
+        .map_err(|e| unscannable(1, 1, format!("cannot read this module: {e}")))?;
+    let ast = syn::parse_file(&src).map_err(|e| {
+        let at = e.span().start();
+        unscannable(
+            at.line,
+            at.column + 1,
+            format!("cannot parse this module: {e}"),
+        )
+    })?;
+    let file_dir = file.parent().unwrap_or(Path::new("."));
+    collect_items_type_decls(&ast.items, prefix, file_dir, child_dir, visited, out)
+}
+
+/// Collects the type declarations of `items` in module `prefix`. A `#[path]`
+/// on a child module is relative to `path_base`; a child without one lives in
+/// `child_dir`.
+fn collect_items_type_decls(
+    items: &[syn::Item],
+    prefix: &str,
+    path_base: &Path,
+    child_dir: &Path,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<ScannedTypeDecl>,
+) -> Result<(), DevCompileDiagnostic> {
     for item in items {
         match item {
             syn::Item::Struct(s) => {
@@ -483,14 +529,48 @@ fn collect_items_type_decls(prefix: &str, items: &[syn::Item], out: &mut Vec<Sca
                 });
             }
             syn::Item::Mod(m) => {
-                if let Some((_, inner_items)) = &m.content {
-                    let nested = format!("{prefix}::{}", m.ident);
-                    collect_items_type_decls(&nested, inner_items, out);
+                let name = syn::ext::IdentExt::unraw(&m.ident).to_string();
+                let nested = format!("{prefix}::{name}");
+                let path_attr = m.attrs.iter().find_map(|attr| {
+                    let syn::Meta::NameValue(nv) = &attr.meta else {
+                        return None;
+                    };
+                    let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(path),
+                        ..
+                    }) = &nv.value
+                    else {
+                        return None;
+                    };
+                    nv.path.is_ident("path").then(|| path.value())
+                });
+                if let Some((_, inner)) = &m.content {
+                    let dir =
+                        path_attr.map_or_else(|| child_dir.join(&name), |p| path_base.join(p));
+                    collect_items_type_decls(inner, &nested, &dir, &dir, visited, out)?;
+                    continue;
+                }
+                // A file named by `#[path]`, or `name/mod.rs`, owns the
+                // directory it is in; `name.rs` keeps its children in `name/`.
+                let (file, grandchild_dir) = if let Some(p) = path_attr {
+                    let file = path_base.join(p);
+                    let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+                    (file, dir)
+                } else if child_dir.join(format!("{name}.rs")).is_file() {
+                    (child_dir.join(format!("{name}.rs")), child_dir.join(&name))
+                } else {
+                    (child_dir.join(&name).join("mod.rs"), child_dir.join(&name))
+                };
+                // A module whose file is absent is configured out; `rustc`
+                // reports one that is not.
+                if file.is_file() {
+                    scan_module_file(&file, &grandchild_dir, &nested, visited, out)?;
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 fn collect_referenced_type_idents(ty: &syn::Type, out: &mut Vec<String>) {
@@ -537,20 +617,6 @@ fn canonical_type_tokens(ty: &syn::Type) -> String {
         }
     }
     out
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(path);
-        }
-    }
 }
 
 /// Builds a synthetic `dreamvm_dev_reload` wrapper `cdylib` around `leaf` inside `work_dir`
@@ -629,7 +695,9 @@ pub fn build_dev_leaf_cdylib(
     // features, so the two agree on every type that crosses the boundary.
     let cargo_profile = if host_is_release { "release" } else { "dev" };
     let host_runtime_features = {
-        let mut features = vec!["dev-reload"];
+        // `dev-reload-leaf` leaves the host's allocator table out of the leaf,
+        // so the leaf's allocator can only find the host's.
+        let mut features = vec!["dev-reload", "dev-reload-leaf"];
         if host_is_release {
             features.push("force-dev-reload");
         }
@@ -790,16 +858,32 @@ pub extern "C" fn __dreamvm_dev_register(
 "#
     );
 
-    let _ = write_if_changed(&wrapper_dir.join("Cargo.toml"), &cargo_toml);
-    let _ = write_if_changed(&src_dir.join("lib.rs"), &lib_rs);
-    if let Some(ws_lock) = dream_crates_dir.parent().map(|r| r.join("Cargo.lock"))
-        && ws_lock.is_file()
-        && let Ok(lock_str) = std::fs::read_to_string(&ws_lock)
-    {
-        let _ = write_if_changed(&wrapper_dir.join("Cargo.lock"), &lock_str);
+    // The lockfile seeds the wrapper with the versions the host was built
+    // with; a stale copy left by an earlier build would pin others.
+    let ws_lock = dream_crates_dir
+        .parent()
+        .map(|r| r.join("Cargo.lock"))
+        .filter(|lock| lock.is_file())
+        .and_then(|lock| std::fs::read_to_string(lock).ok());
+    let generated = [
+        (wrapper_dir.join("Cargo.toml"), Some(cargo_toml)),
+        (src_dir.join("lib.rs"), Some(lib_rs)),
+        (wrapper_dir.join("Cargo.lock"), ws_lock),
+    ];
+    for (path, content) in generated {
+        let Some(content) = content else { continue };
+        if let Err(e) = write_if_changed(&path, &content) {
+            return Err(vec![DevCompileDiagnostic {
+                file: path.display().to_string(),
+                line: 1,
+                column: 1,
+                message: format!("failed to write the dev build wrapper: {e}"),
+                rendered: String::new(),
+            }]);
+        }
     }
 
-    let type_hashes = scan_crate_type_layout_hashes(&leaf.crate_dir.join("src"));
+    let type_hashes = scan_crate_type_layout_hashes(&leaf.lib_root).map_err(|d| vec![d])?;
     let mut cmd = Command::new("cargo");
     cmd.arg("build")
         .arg("--manifest-path")
@@ -1005,6 +1089,7 @@ mod tests {
             crate_ident: "native_math".to_owned(),
             manifest_path: PathBuf::from(dir).join("Cargo.toml"),
             crate_dir: PathBuf::from(dir),
+            lib_root: PathBuf::from(dir).join("src/lib.rs"),
             uses_rustler: false,
             uses_dream_sdk: true,
             crate_type_without_rlib: None,
@@ -1230,5 +1315,108 @@ mod tests {
             Some(Some("--cfg\x1fdreamvm_dev_reload".to_owned())),
             "explicit empty CARGO_ENCODED_RUSTFLAGS must take precedence over RUSTFLAGS"
         );
+    }
+
+    fn scan(lib_root: &Path) -> BTreeMap<String, u64> {
+        scan_crate_type_layout_hashes(lib_root).expect("scannable module tree")
+    }
+
+    #[test]
+    fn a_layout_edit_reaches_a_type_any_number_of_references_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        let chain = |leaf_ty: &str| {
+            let mut src = String::new();
+            for depth in 0..12 {
+                src.push_str(&format!("pub struct T{depth}(pub T{});\n", depth + 1));
+            }
+            src.push_str(&format!("pub struct T12(pub {leaf_ty});\n"));
+            src
+        };
+        std::fs::write(&lib, chain("u32")).unwrap();
+        let before = scan(&lib)["T0"];
+        std::fs::write(&lib, chain("f32")).unwrap();
+        assert_ne!(before, scan(&lib)["T0"]);
+    }
+
+    #[test]
+    fn mutually_referencing_types_get_a_stable_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(
+            &lib,
+            "pub struct A(pub Option<Box<B>>);\npub struct B(pub Option<Box<A>>, pub u8);\n",
+        )
+        .unwrap();
+        let first = scan(&lib);
+        assert_eq!(first, scan(&lib));
+        std::fs::write(
+            &lib,
+            "pub struct A(pub Option<Box<B>>);\npub struct B(pub Option<Box<A>>, pub u16);\n",
+        )
+        .unwrap();
+        assert_ne!(first["A"], scan(&lib)["A"]);
+    }
+
+    #[test]
+    fn the_scan_follows_the_library_target_and_its_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::write(
+            &manifest,
+            "[package]\nname = \"custom_root\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [lib]\npath = \"native_src/root.rs\"\n",
+        )
+        .unwrap();
+        let root = dir.path().join("native_src");
+        std::fs::create_dir_all(root.join("inner")).unwrap();
+        std::fs::write(
+            root.join("root.rs"),
+            "mod inner;\n#[path = \"elsewhere.rs\"]\nmod moved;\n#[cfg(any())]\nmod absent;\n\
+             pub struct Outer(pub inner::Deep, pub moved::Moved);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("inner.rs"),
+            "mod deeper;\npub use deeper::Deep;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inner/deeper.rs"), "pub struct Deep(pub u8);\n").unwrap();
+        std::fs::write(root.join("elsewhere.rs"), "pub struct Moved(pub u8);\n").unwrap();
+        // Not in the module tree, and not valid Rust: never read.
+        std::fs::write(root.join("scratch.rs"), "fn {").unwrap();
+
+        let leaf = parse_leaf_manifest(&manifest)
+            .unwrap()
+            .expect("a library crate");
+        assert_eq!(leaf.lib_root, root.join("root.rs"));
+        let before = scan(&leaf.lib_root);
+        assert!(
+            ["Outer", "Deep", "Moved"]
+                .iter()
+                .all(|t| before.contains_key(*t))
+        );
+
+        std::fs::write(root.join("inner/deeper.rs"), "pub struct Deep(pub i8);\n").unwrap();
+        let after_deep = scan(&leaf.lib_root);
+        assert_ne!(before["Outer"], after_deep["Outer"]);
+        std::fs::write(root.join("elsewhere.rs"), "pub struct Moved(pub i8);\n").unwrap();
+        assert_ne!(after_deep["Outer"], scan(&leaf.lib_root)["Outer"]);
+    }
+
+    #[test]
+    fn a_module_the_scan_cannot_parse_is_reported_with_its_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(&lib, "mod broken;\npub struct Fine(pub u8);\n").unwrap();
+        std::fs::write(
+            dir.path().join("broken.rs"),
+            "pub struct Ok;\n\npub struct {\n",
+        )
+        .unwrap();
+        let diag = scan_crate_type_layout_hashes(&lib).unwrap_err();
+        assert!(diag.file.ends_with("broken.rs"), "{diag:?}");
+        assert_eq!(diag.line, 3, "{diag:?}");
+        assert!(diag.message.contains("cannot parse"), "{diag:?}");
     }
 }

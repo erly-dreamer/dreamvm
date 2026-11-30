@@ -227,7 +227,6 @@ struct GlobalDevSession {
     work_dir: PathBuf,
     cargo_target_dir: PathBuf,
     registry: Arc<DevReloadRegistry>,
-    watched_rust_dirs: Mutex<BTreeSet<PathBuf>>,
     last_verdict: Mutex<String>,
     last_error_location: Mutex<Option<(String, usize)>>,
     live_vm: Mutex<Option<LiveVmDevHandle>>,
@@ -328,7 +327,6 @@ fn ensure_global_dev_session(
         work_dir,
         cargo_target_dir,
         registry,
-        watched_rust_dirs: Mutex::new(BTreeSet::new()),
         last_verdict: Mutex::new("initial boot ready".to_owned()),
         last_error_location: Mutex::new(None),
         live_vm: Mutex::new(None),
@@ -468,11 +466,6 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                                     .registry
                                     .notify_code_server(&cs_live, &atoms_arc, &report);
                             }
-                            session
-                                .watched_rust_dirs
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .insert(leaf.crate_dir.join("src"));
                             let verdict = format_reload_report_banner(&report);
                             eprintln!("{verdict}");
                             *session

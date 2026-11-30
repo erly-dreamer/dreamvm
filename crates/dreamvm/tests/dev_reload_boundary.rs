@@ -601,7 +601,7 @@ fn transitive_struct_and_enum_layout_hashes_propagate_nested_field_changes() {
     )
     .unwrap();
 
-    let h1 = scan_crate_type_layout_hashes(&src);
+    let h1 = scan_crate_type_layout_hashes(&src.join("lib.rs")).expect("scannable");
     let outer_before = *h1.get("Outer").expect("Outer hash");
 
     // Change nested::Inner { x: u32 } -> { x: f32 } (same size/align on 32-bit, identical Outer tokens!):
@@ -610,7 +610,7 @@ fn transitive_struct_and_enum_layout_hashes_propagate_nested_field_changes() {
         "pub struct Inner {\n    pub x: f32,\n}\n",
     )
     .unwrap();
-    let h2 = scan_crate_type_layout_hashes(&src);
+    let h2 = scan_crate_type_layout_hashes(&src.join("lib.rs")).expect("scannable");
     let outer_after_inner = *h2.get("Outer").expect("Outer hash after Inner edit");
     assert_ne!(
         outer_before, outer_after_inner,
@@ -623,7 +623,7 @@ fn transitive_struct_and_enum_layout_hashes_propagate_nested_field_changes() {
         "mod nested;\npub struct Outer {\n    pub inner: nested::Inner,\n    pub mode: Mode,\n}\npub enum Mode {\n    Fast(Leaf),\n    Slow,\n}\npub struct Leaf(i32);\n",
     )
     .unwrap();
-    let h3 = scan_crate_type_layout_hashes(&src);
+    let h3 = scan_crate_type_layout_hashes(&src.join("lib.rs")).expect("scannable");
     let outer_after_leaf = *h3.get("Outer").expect("Outer hash after Leaf edit");
     assert_ne!(
         outer_after_inner, outer_after_leaf,
