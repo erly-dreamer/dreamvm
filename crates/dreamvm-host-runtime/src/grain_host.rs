@@ -698,7 +698,8 @@ pub struct GrainHostInfo {
     pub active_grains: usize,
     /// Active passivation/handoff forwarding stubs still within their drain window.
     pub forwarder_stubs: usize,
-    /// Total single-activation wakes since VM boot.
+    /// Activations started on this node since VM boot, counted when each one starts,
+    /// including one whose state then fails to load.
     pub total_activations: u64,
     /// Total clean passivations since VM boot.
     pub total_passivations: u64,
@@ -2345,6 +2346,10 @@ impl<G: GrainSpec> GrainRef<G> {
 
     /// Call this grain from a blocking OS thread with a bounded `timeout`.
     ///
+    /// Inside a multi-thread Tokio runtime the wait moves off the runtime's worker. Inside a
+    /// current-thread runtime the waiting thread is the one that would run the grain, so the
+    /// call waits out `timeout`; use [`Self::call`] there.
+    ///
     /// # Errors
     ///
     /// Returns [`GrainError`] on timeout, `StaleEpoch`, quorum/lease rejection, or handler failure.
@@ -2362,6 +2367,8 @@ impl<G: GrainSpec> GrainRef<G> {
     }
 
     /// Call this grain from a blocking OS thread with an explicit [`RequestId`] and `timeout`.
+    ///
+    /// The runtime rules of [`Self::call_blocking`] apply.
     ///
     /// # Errors
     ///
@@ -2392,7 +2399,8 @@ impl<G: GrainSpec> GrainRef<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if the grain type is unregistered or encoding fails.
+    /// Returns [`GrainError`] if the grain type is unregistered or encoding fails, and
+    /// [`GrainError::GrainNotFound`] if the activation stops before it accepts the cast.
     pub fn cast(&self, msg: G::Cast) -> Result<(), GrainError> {
         let payload = encode_grain_bytes(&msg)?;
         self.host.dispatch_async_cast(&self.key, None, payload)
@@ -7753,6 +7761,27 @@ impl GrainHost {
             return Ok(Arc::clone(&list[rr]));
         }
 
+        {
+            let residents = self.lock_unless_purging(&self.sync_residents, key);
+            if self.is_stopped() {
+                return Err(GrainError::GrainNotFound);
+            }
+            if let Some((_, existing)) = residents.get(key)
+                && !existing
+                    .branch()
+                    .is_some_and(|id| self.branch_outdated(key, options, id))
+            {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        // Stored branches come from the grain's storage adapter, which may call back into
+        // this host, so they are read while the resident map is unlocked.
+        let stored_branches = if options.partition == PartitionPolicy::Availability {
+            factory.store().list_branches(key)?
+        } else {
+            Vec::new()
+        };
+
         // Declared before the lock so a retired activation, and any user state it owns, drops
         // only after the residents lock is released.
         let _retired: Option<SyncResidentEntry>;
@@ -7781,9 +7810,7 @@ impl GrainHost {
         {
             // Minority-partition `Availability` activation: start from any existing local branch
             // without bumping the majority timeline's epoch fence!
-            let existing_branch = factory
-                .store()
-                .list_branches(key)?
+            let existing_branch = stored_branches
                 .into_iter()
                 .find(|b| b.branch_id == branch_id);
             let branch_loaded = existing_branch.map(|b| LoadedGrainRecord {
@@ -7806,6 +7833,8 @@ impl GrainHost {
 
         let creation = self.local_creation();
         let seq = self.bump_seq() as u32;
+        // No activation of `key` runs here, and the resident lock keeps another from
+        // starting, so a cached residence is stale: clear it so the arbiter mints anew.
         self.directory.invalidate(key);
         let act = self.arbiter.locate_or_activate(
             key,
@@ -7917,6 +7946,28 @@ impl GrainHost {
             return Ok(handles[chosen_idx % handles.len()].clone());
         }
 
+        {
+            let residents = self.lock_unless_purging(&self.async_residents, key);
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(GrainError::GrainNotFound);
+            }
+            if let Some(existing) = residents.get(key)
+                && !existing.tx.is_closed()
+                && !existing
+                    .branch
+                    .is_some_and(|id| self.branch_outdated(key, options, id))
+            {
+                return Ok(existing.clone());
+            }
+        }
+        // Stored branches come from the grain's storage adapter, which may call back into
+        // this host, so they are read while the resident map is unlocked.
+        let stored_branches = if options.partition == PartitionPolicy::Availability {
+            factory.store().list_branches(key)?
+        } else {
+            Vec::new()
+        };
+
         let mut residents = self.lock_unless_purging(&self.async_residents, key);
         if self.stopped.load(Ordering::Acquire) {
             return Err(GrainError::GrainNotFound);
@@ -7943,9 +7994,7 @@ impl GrainHost {
         {
             // Minority-partition `Availability` activation: start from any existing local branch
             // without bumping the majority timeline's epoch fence!
-            let existing_branch = factory
-                .store()
-                .list_branches(key)?
+            let existing_branch = stored_branches
                 .into_iter()
                 .find(|b| b.branch_id == branch_id);
             let branch_loaded = existing_branch.map(|b| LoadedGrainRecord {
@@ -7988,6 +8037,8 @@ impl GrainHost {
             }
         };
         let seq = self.bump_seq() as u32;
+        // No activation of `key` runs here, and the resident lock keeps another from
+        // starting, so a cached residence is stale: clear it so the arbiter mints anew.
         self.directory.invalidate(key);
         let act = self.arbiter.locate_or_activate(
             key,
@@ -8078,8 +8129,11 @@ impl GrainHost {
         None
     }
 
-    /// Background-compact all stored non-resident snapshots and trailing journal entries for a
+    /// Rewrite all stored non-resident snapshots and trailing journal entries for a
     /// registered Rust grain type (`GrainSpec` or `SyncGrainSpec`) to its current schema version.
+    ///
+    /// The rewrite runs on the calling thread and returns the number of keys it rewrote once
+    /// every stored key has been visited; run it on a blocking thread from async code.
     ///
     /// # Errors
     ///
@@ -8093,26 +8147,30 @@ impl GrainHost {
     }
 
     fn rewrite_registered_rust_grain_type(&self, grain_type: &Atom) -> Result<usize, GrainError> {
+        // Each factory is taken out of its registry before the rewrite runs, so upcasts and
+        // the storage adapter run with no registry lock held and may call back into this host.
         #[cfg(feature = "tokio")]
-        if let Some(f) = self
-            .async_types
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(grain_type)
-            .cloned()
         {
-            return f.rewrite_stored(self, grain_type);
+            let factory = self
+                .async_types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(grain_type)
+                .cloned();
+            if let Some(f) = factory {
+                return f.rewrite_stored(self, grain_type);
+            }
         }
-        if let Some(f) = self
+        let factory = self
             .sync_types
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(grain_type)
-            .cloned()
-        {
-            return f.rewrite_stored(self, grain_type);
+            .cloned();
+        match factory {
+            Some(f) => f.rewrite_stored(self, grain_type),
+            None => Err(GrainError::GrainNotFound),
         }
-        Err(GrainError::GrainNotFound)
     }
 
     #[cfg(feature = "beam-core")]
@@ -8203,7 +8261,8 @@ impl GrainHost {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on invalid key or codec failure.
+    /// Returns [`GrainError`] on invalid key or codec failure, and
+    /// [`GrainError::GrainNotFound`] if the activation stops before it accepts the cast.
     #[cfg(feature = "tokio")]
     pub fn cast_dynamic_grain<K, Msg>(
         self: &Arc<Self>,
@@ -8299,13 +8358,24 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key.grain_type);
         if is_sync_rust {
-            return self.dispatch_sync_call(
-                key,
-                Some(cid),
-                request_id,
-                payload,
-                Duration::from_secs(30),
-            );
+            // A synchronous grain runs its turn on the calling thread, behind its turn lock,
+            // so the call runs on a blocking thread instead of this task's polling thread.
+            let host = Arc::clone(self);
+            let key = key.clone();
+            let call = tokio::task::spawn_blocking(move || {
+                host.dispatch_sync_call(
+                    &key,
+                    Some(cid),
+                    request_id,
+                    payload,
+                    Duration::from_secs(30),
+                )
+            });
+            return match call.await {
+                Ok(res) => res,
+                Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+                Err(_) => Err(GrainError::GrainNotFound),
+            };
         }
 
         Err(GrainError::GrainNotFound)
@@ -8324,9 +8394,17 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key.grain_type);
         if is_async_rust {
-            let handle = self.resolve_or_activate_async(key)?;
-            let _ = handle.tx.send(GrainEnvelope::Cast { chain_id, payload });
-            return Ok(());
+            // An activation that stopped after it was resolved hands the cast back unsent;
+            // the next resolution finds its successor.
+            let mut cast = GrainEnvelope::Cast { chain_id, payload };
+            for _attempt in 0..2 {
+                let handle = self.resolve_or_activate_async(key)?;
+                match handle.tx.send(cast) {
+                    Ok(()) => return Ok(()),
+                    Err(unsent) => cast = unsent.0,
+                }
+            }
+            return Err(GrainError::GrainNotFound);
         }
 
         #[cfg(feature = "beam-core")]
@@ -8709,53 +8787,28 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<(), GrainError> {
-        #[cfg(feature = "tokio")]
-        {
-            let maybe_handle = self
-                .async_residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(key);
-            if let Some(handle) = maybe_handle {
-                self.directory.invalidate(key);
-                return self.evict_removed_blocking(RemovedResident::Async(handle), timeout);
+        // A new activation of `key` waits until the removed one can serve nothing more, so
+        // the two never serve at the same time.
+        match self.reserve_and_remove_resident(key) {
+            Some(removed) => {
+                self.evict_removed_blocking(removed, timeout, || self.release_reservation(key))
             }
-        }
-
-        #[cfg(feature = "beam-core")]
-        {
-            let maybe_beam = self
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(key);
-            if let Some(actor) = maybe_beam {
-                self.directory.invalidate(key);
-                return self.evict_removed_blocking(RemovedResident::Beam(actor), timeout);
+            None => {
+                self.release_reservation(key);
+                Ok(())
             }
-        }
-
-        let maybe_sync = self
-            .sync_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(key);
-        self.directory.invalidate(key);
-        match maybe_sync {
-            Some((_, driver)) => {
-                self.evict_removed_blocking(RemovedResident::Sync(driver), timeout)
-            }
-            None => Ok(()),
         }
     }
 
     /// Stop a resident already removed from its registry without passivating it, and wait
-    /// until it confirms.
+    /// until it confirms. `fenced` runs once on every path, as soon as the activation can
+    /// serve nothing more: a Rust activation has then stopped, and a BEAM activation is
+    /// fenced while its process may still finish the callback it is running.
     fn evict_removed_blocking(
         self: &Arc<Self>,
         removed: RemovedResident,
         timeout: Duration,
+        fenced: impl FnOnce(),
     ) -> Result<(), GrainError> {
         let (done, slot) = ReplyResponder::new_sync();
         let done = Some(done);
@@ -8768,32 +8821,38 @@ impl GrainHost {
                     .send(GrainEnvelope::EvictWithoutPassivate { done })
                     .is_err()
                 {
+                    fenced();
                     return Ok(());
                 }
-                if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
+                let stopped = if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
                     h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
                 }) {
-                    return tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))
-                        .map(drop);
-                }
+                    tokio::task::block_in_place(|| wait_sync_reply(&slot, timeout))
+                } else {
+                    wait_sync_reply(&slot, timeout)
+                };
+                fenced();
+                stopped.map(drop)
             }
             #[cfg(feature = "beam-core")]
             RemovedResident::Beam(actor) => {
                 let deadline = Instant::now() + timeout;
+                // The eviction fences and unregisters the activation at once, but its process
+                // stops only when it reads the eviction.
                 self.enqueue_envelope_to_beam_actor(
                     &actor,
                     GrainEnvelope::EvictWithoutPassivate { done },
                 );
-                // The activation is unregistered at once, but its process stops only when
-                // it reads the eviction.
+                fenced();
                 wait_sync_reply(&slot, timeout)?;
-                return self.beam.wait_for_actor_exit(&actor, deadline);
+                self.beam.wait_for_actor_exit(&actor, deadline)
             }
             RemovedResident::Sync(driver) => {
                 driver.handle_envelope(GrainEnvelope::EvictWithoutPassivate { done });
+                fenced();
+                wait_sync_reply(&slot, timeout).map(drop)
             }
         }
-        wait_sync_reply(&slot, timeout).map(drop)
     }
 
     /// Lock an activation registry once no purge holds `key` reserved.
@@ -8881,8 +8940,14 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear_for_key(key);
+        self.release_reservation(key);
+        Ok(purged?)
+    }
+
+    /// Admit activation of `key` again once every reservation of it is released.
+    fn release_reservation(&self, key: &GrainKey) {
         {
-            // A concurrent purge of the same key keeps it reserved until it finishes too.
+            // A concurrent reservation of the same key keeps it reserved until it ends too.
             let mut purging = self.purging.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(holders) = purging.get_mut(key) {
                 *holders -= 1;
@@ -8892,7 +8957,6 @@ impl GrainHost {
             }
         }
         self.purge_done.notify_all();
-        Ok(purged?)
     }
 
     fn store_for_grain_type(&self, grain_type: &Atom) -> Arc<dyn GrainStorageAdapter> {
@@ -8934,14 +8998,16 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        // Activation of `key` waits from the reservation until storage, reminders, and the
-        // cached branch are purged, and only the resident removed here is stopped.
-        let removed = self.reserve_and_remove_resident(key);
-        let purged = self.purge_reserved(key);
-        if let Some(removed) = removed {
-            let _ = self.evict_removed_blocking(removed, timeout);
-        }
-        purged
+        // Activation of `key` waits from the reservation until the resident removed here can
+        // serve nothing more and storage, reminders, and the cached branch are purged.
+        let Some(removed) = self.reserve_and_remove_resident(key) else {
+            return self.purge_reserved(key);
+        };
+        let mut purged = None;
+        let _ = self.evict_removed_blocking(removed, timeout, || {
+            purged = Some(self.purge_reserved(key));
+        });
+        purged.unwrap_or_else(|| self.purge_reserved(key))
     }
 
     /// Async counterpart to [`Self::evict_and_purge_grain_blocking`] (`feature = "tokio"`).
@@ -8955,11 +9021,9 @@ impl GrainHost {
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        // Activation of `key` waits from the reservation until storage, reminders, and the
-        // cached branch are purged, and only the resident removed here is stopped.
-        let removed = self.reserve_and_remove_resident(key);
-        let purged = self.purge_reserved(key);
-        match removed {
+        // Activation of `key` waits from the reservation until the resident removed here can
+        // serve nothing more and storage, reminders, and the cached branch are purged.
+        match self.reserve_and_remove_resident(key) {
             Some(RemovedResident::Async(handle)) => {
                 let (done, rx) = ReplyResponder::new_async();
                 if handle
@@ -8969,13 +9033,17 @@ impl GrainHost {
                 {
                     let _ = tokio::time::timeout(timeout, rx).await;
                 }
+                self.purge_reserved(key)
             }
             Some(removed) => {
-                let _ = self.evict_removed_blocking(removed, timeout);
+                let mut purged = None;
+                let _ = self.evict_removed_blocking(removed, timeout, || {
+                    purged = Some(self.purge_reserved(key));
+                });
+                purged.unwrap_or_else(|| self.purge_reserved(key))
             }
-            None => {}
+            None => self.purge_reserved(key),
         }
-        purged
     }
 
     // ========================================================================
@@ -9549,15 +9617,15 @@ impl GrainHost {
                                 GrainEnvelope::Call {
                                     chain_id: cid,
                                     request_id: req_id,
-                                    payload: payload.into_vec(),
+                                    payload: payload.as_slice().to_vec(),
                                     reply,
                                 },
                             );
-                            return match rx.await {
+                            match rx.await {
                                 // The reply names the activation that answered it.
                                 Ok(Ok(rep)) => {
                                     let m = cs.coord.local_member();
-                                    ClusterGrainRpcResp::CallOk {
+                                    return ClusterGrainRpcResp::CallOk {
                                         reply: Bytes::from(rep),
                                         node: m.node.as_str().to_owned(),
                                         node_slot: m.node_slot,
@@ -9565,11 +9633,14 @@ impl GrainHost {
                                         pid_raw: actor.pid.0,
                                         epoch: actor.epoch.as_u64(),
                                         schema,
-                                    }
+                                    };
                                 }
-                                Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
-                                Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
-                            };
+                                // The activation stopped before it accepted the call, as one
+                                // that handed its grain on after the check above: the hint
+                                // below sends the caller to resolve the grain again.
+                                Ok(Err(GrainError::GrainNotFound)) | Err(_) => {}
+                                Ok(Err(e)) => return ClusterGrainRpcResp::Err(e),
+                            }
                         }
                     }
 
@@ -10458,8 +10529,11 @@ impl GrainHost {
                     reply,
                 },
             );
-            if let Ok(res) = rx.await {
-                return res;
+            match rx.await {
+                // The activation stopped before it accepted the call, as one that handed its
+                // grain to another node: route the call as if it had no local resident.
+                Ok(Err(GrainError::GrainNotFound)) | Err(_) => {}
+                Ok(res) => return res,
             }
         }
 
@@ -12448,5 +12522,347 @@ mod effect_record_tests {
             effect_outcome(record),
             Err(GrainError::CorruptSnapshot(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod rewrite_lock_tests {
+    use std::sync::mpsc;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
+        SnapshotPayloadKind, SnapshotRecord,
+    };
+    use dreamvm_core_word::AtomTable;
+
+    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec, encode_grain_bytes};
+
+    static HOST: OnceLock<Arc<GrainHost>> = OnceLock::new();
+
+    struct Upcasting;
+
+    impl SyncGrainSpec for Upcasting {
+        const GRAIN_TYPE: &'static str = "rewrite_lock_upcasting";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .schema(2);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        fn handle_call(_req: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.state(|s| *s))
+        }
+
+        fn upcast(_from_schema: u32, raw_bytes: &[u8]) -> Result<Vec<u8>, GrainError> {
+            // An upcast may ask its host anything, including the registered types.
+            let host = HOST.get().expect("host set");
+            assert_eq!(host.info().registered_types, 1);
+            Ok(raw_bytes.to_vec())
+        }
+    }
+
+    /// A rewrite's upcasts run with no type registry lock held, so one that calls back into
+    /// its host does not deadlock.
+    #[test]
+    fn a_rewrite_upcast_can_call_its_host() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let _ = HOST.set(Arc::clone(&host));
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_sync_grain::<Upcasting>(store.clone())
+            .expect("register");
+        let key = host
+            .sync_grain::<Upcasting>("k")
+            .expect("ref")
+            .key()
+            .clone();
+        let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+        let snap = SnapshotRecord {
+            epoch,
+            last_turn_seq: 0,
+            schema: 1,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            bytes: encode_grain_bytes(&5_i64).expect("encode"),
+            dedup_entries: Vec::new(),
+        };
+        store.put_snapshot(&key, epoch, &snap, 0).expect("seed");
+
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(host.rewrite_grain_type(Upcasting::GRAIN_TYPE));
+        });
+        let rewritten = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the rewrite finished instead of deadlocking on the type registry");
+        assert_eq!(rewritten, Ok(1));
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod sync_dispatch_tests {
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+
+    use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
+    use dreamvm_core_word::AtomTable;
+
+    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
+
+    static HANDLER_THREAD: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+    struct Echo;
+
+    impl SyncGrainSpec for Echo {
+        const GRAIN_TYPE: &'static str = "sync_dispatch_echo";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        fn handle_call(req: i64, _ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+            *HANDLER_THREAD.lock().expect("lock") = Some(std::thread::current().id());
+            Ok(req)
+        }
+    }
+
+    /// An async call to a synchronous grain runs its turn off the task's polling thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_async_call_runs_a_sync_grain_on_a_blocking_thread() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_sync_grain::<Echo>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+
+        let reply: i64 = host
+            .call_dynamic_grain::<String, i64, i64>(Echo::GRAIN_TYPE, "k", &7)
+            .await
+            .expect("call");
+        assert_eq!(reply, 7);
+        let handler = HANDLER_THREAD.lock().expect("lock").expect("handler ran");
+        assert_ne!(
+            handler,
+            std::thread::current().id(),
+            "the handler ran on the thread polling the call"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "beam-core", feature = "cluster", feature = "tokio"))]
+mod beam_handoff_tests {
+    use std::process::Command;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{GrainError, GrainKey};
+    use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+
+    use super::{ChainId, GrainEnvelope, GrainHost, ReplyResponder, wait_sync_reply};
+    use crate::core_vm::{CodePath, ExecOutcome, VmIsolate, VmIsolateConfig};
+
+    const PROBE: &str = r#"
+-module(handoff_probe).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(handoff_probe, #{durability => none}),
+    0 = dreamvm_grain:call({handoff_probe, <<"k">>}, get),
+    ok.
+"#;
+
+    /// Mail that reaches a BEAM activation after it froze for a handoff is refused as never
+    /// accepted, so its caller resolves the grain again instead of waiting forever.
+    #[test]
+    fn mail_after_a_handoff_freeze_is_refused() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("handoff_probe.erl");
+        std::fs::write(&src, PROBE).expect("write source");
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let erlc = otp.executable("erlc").expect("erlc");
+        let out = output_bounded(
+            Command::new(&erlc).arg("-o").arg(tmp.path()).arg(&src),
+            Duration::from_secs(15),
+        );
+        assert!(
+            out.status.success(),
+            "erlc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 2,
+            multi_threaded: true,
+            ..VmIsolateConfig::default()
+        });
+        vm.configure_code_path(CodePath::from_dirs(otp.ebin_dirs().expect("OTP ebin dirs")));
+        vm.preload_boot_support_modules()
+            .expect("preload boot support modules");
+        vm.load_file(tmp.path().join("handoff_probe.beam"))
+            .expect("load probe");
+        match vm.run_scheduled_etf("handoff_probe", "run", &[]) {
+            Ok(ExecOutcome::Value(erly_etf::Term::Atom(ref a))) if a.as_str() == "ok" => {}
+            other => panic!("handoff_probe:run/0 returned {other:?}"),
+        }
+
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let key = GrainKey::from_static("handoff_probe", "k");
+        let actor = host
+            .beam
+            .residents
+            .lock()
+            .expect("residents")
+            .get(&key)
+            .cloned()
+            .expect("the grain is resident");
+        let frozen = host
+            .start_beam_handoff_freeze(&actor)
+            .expect("freeze starts");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), frozen).await })
+            .expect("the grain froze in time")
+            .expect("the freeze answered")
+            .expect("the grain froze");
+
+        // A caller that resolved the activation before it froze delivers its call now.
+        let (reply, slot) = ReplyResponder::new_sync();
+        host.enqueue_envelope_to_beam_actor(
+            &actor,
+            GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: vec![131, 119, 3, b'g', b'e', b't'],
+                reply,
+            },
+        );
+        assert_eq!(
+            wait_sync_reply(&slot, Duration::from_secs(5)),
+            Err(GrainError::GrainNotFound)
+        );
+    }
+}
+
+#[cfg(test)]
+mod eviction_overlap_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
+    use dreamvm_core_word::AtomTable;
+
+    use super::{GrainHost, SyncGrainCtx, SyncGrainSpec};
+
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    static OVERLAPPED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+
+    struct Held;
+
+    impl SyncGrainSpec for Held {
+        const GRAIN_TYPE: &'static str = "eviction_overlap_held";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = bool;
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        fn on_activate(_ctx: &SyncGrainCtx<Self>, _restored: bool) -> Result<(), GrainError> {
+            if HOLDING.load(Ordering::Acquire) {
+                OVERLAPPED.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn handle_call(hold: bool, _ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+            if hold {
+                HOLDING.store(true, Ordering::Release);
+                let release = RELEASE.lock().expect("lock").take().expect("one hold");
+                let _ = release.recv_timeout(Duration::from_secs(10));
+                HOLDING.store(false, Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    /// While an evicted activation still runs a turn, a call to its grain waits for it to
+    /// stop instead of starting a second activation beside it.
+    #[test]
+    fn eviction_admits_no_second_activation_while_the_first_serves() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_sync_grain::<Held>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.sync_grain::<Held>("k").expect("ref");
+        let key = grain.key().clone();
+        let (release, released) = mpsc::channel();
+        *RELEASE.lock().expect("lock") = Some(released);
+
+        let holder = {
+            let grain = grain.clone();
+            std::thread::spawn(move || grain.call_blocking(true, Duration::from_secs(20)))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !HOLDING.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the holding turn never started");
+            std::thread::yield_now();
+        }
+        let evicting = {
+            let host = Arc::clone(&host);
+            std::thread::spawn(move || {
+                host.evict_without_passivate_blocking(&key, Duration::from_secs(20))
+            })
+        };
+        while host.info().active_grains != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the eviction never removed the grain"
+            );
+            std::thread::yield_now();
+        }
+        // A second activation would start at once; give it the chance before the held
+        // turn ends.
+        let second = {
+            let grain = grain.clone();
+            std::thread::spawn(move || grain.call_blocking(false, Duration::from_secs(20)))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).expect("release the held turn");
+
+        holder
+            .join()
+            .expect("holder")
+            .expect("the held turn finished");
+        evicting
+            .join()
+            .expect("evicting")
+            .expect("the eviction finished");
+        second.join().expect("second").expect("the second call");
+        assert!(
+            !OVERLAPPED.load(Ordering::Acquire),
+            "a second activation started while the evicted one still ran a turn"
+        );
     }
 }

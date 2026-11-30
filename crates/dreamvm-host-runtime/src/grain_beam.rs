@@ -12,7 +12,7 @@
 //! - rolling `v1 -> v2` `upcast/2` + `upcast_entry/2` + background `rewrite/1`,
 //! - polyglot `Rust <-> Erlang/Elixir` grain calls locally and across multi-node clusters.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -336,10 +336,15 @@ struct BeamActorCell {
     effect_depth: u32,
     boot_claimed: bool,
     ready: bool,
-    boot_abort_err: Option<GrainError>,
+    /// Set once this activation stops serving: its boot failed, it was fenced or evicted,
+    /// or it handed its grain to another node. Mail that reaches it afterwards gets this
+    /// error instead of a turn.
+    stopped_with: Option<GrainError>,
     boot_loaded: Option<LoadedGrainRecord>,
     boot_branches: Vec<BranchRecord>,
-    envelopes: HashMap<u64, BeamInboundKind>,
+    /// Admitted mail by envelope ID. IDs rise with admission, so iteration follows the
+    /// order the mail was admitted in.
+    envelopes: BTreeMap<u64, BeamInboundKind>,
     pre_ready_env_ids: Vec<(ChainId, u64)>,
     forwarding: ForwardingBuffer<GrainEnvelope>,
     freeze_done_tokens: HashMap<u64, ReplyResponder>,
@@ -393,7 +398,7 @@ impl BeamGrainActor {
             return false;
         }
         let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        cell.boot_abort_err.is_none() && cell.forwarding.stub_reply().is_none()
+        cell.stopped_with.is_none() && cell.forwarding.stub_reply().is_none()
     }
 
     /// Whether this activation runs turns itself right now: it owns its grain and is not
@@ -404,7 +409,7 @@ impl BeamGrainActor {
             return false;
         }
         let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        cell.boot_abort_err.is_none() && cell.forwarding.is_active()
+        cell.stopped_with.is_none() && cell.forwarding.is_active()
     }
 }
 
@@ -1448,10 +1453,10 @@ fn spawn_beam_grain_actor_process(
             effect_depth: 0,
             boot_claimed: false,
             ready: false,
-            boot_abort_err: None,
+            stopped_with: None,
             boot_loaded: loaded,
             boot_branches: branches,
-            envelopes: HashMap::new(),
+            envelopes: BTreeMap::new(),
             pre_ready_env_ids: Vec::new(),
             forwarding: ForwardingBuffer::new(),
             freeze_done_tokens: HashMap::new(),
@@ -1786,9 +1791,9 @@ impl GrainHost {
                 reply,
             } => {
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(abort_err) = cell.boot_abort_err.clone() {
+                if let Some(stop_err) = cell.stopped_with.clone() {
                     drop(cell);
-                    reply.resolve(Err(abort_err));
+                    reply.resolve(Err(stop_err));
                     return;
                 }
                 if cell.forwarding.stub_reply().is_some() {
@@ -1832,7 +1837,7 @@ impl GrainHost {
                     ))
                 });
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                if cell.boot_abort_err.is_some() {
+                if cell.stopped_with.is_some() {
                     return;
                 }
                 if cell.forwarding.stub_reply().is_some() {
@@ -1864,10 +1869,10 @@ impl GrainHost {
             }
             GrainEnvelope::Reminder { delivery, ack_tx } => {
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(abort_err) = cell.boot_abort_err.clone() {
+                if let Some(stop_err) = cell.stopped_with.clone() {
                     drop(cell);
                     if let Some(ack) = ack_tx {
-                        ack.resolve(Err(abort_err));
+                        ack.resolve(Err(stop_err));
                     }
                     return;
                 }
@@ -2125,11 +2130,12 @@ fn abort_beam_actor_as_zombie(
     let (drained_frames, drained_envs, drained_forwarding) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.state = None;
-        if cell.boot_abort_err.is_none() {
-            cell.boot_abort_err = Some(err.clone());
+        if cell.stopped_with.is_none() {
+            cell.stopped_with = Some(err.clone());
         }
         let frames = core::mem::take(&mut cell.turn_stack);
-        let envs: Vec<BeamInboundKind> = cell.envelopes.drain().map(|(_, v)| v).collect();
+        let envs: Vec<BeamInboundKind> =
+            core::mem::take(&mut cell.envelopes).into_values().collect();
         cell.forwarding.begin_freeze();
         let fwd = cell.forwarding.drain_stub_queue();
         (frames, envs, fwd)
@@ -2797,9 +2803,9 @@ fn impl_bif_dispatch_call<'call>(
             .cell
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(abort_err) = cell.boot_abort_err.clone() {
+        if let Some(stop_err) = cell.stopped_with.clone() {
             drop(cell);
-            caller_entry.resolve_bytes(&host, &atoms, &dir, &nodes, Err(abort_err));
+            caller_entry.resolve_bytes(&host, &atoms, &dir, &nodes, Err(stop_err));
         } else if cell.forwarding.is_active() {
             let env_id = host.next_seq();
             cell.envelopes.insert(
@@ -2985,8 +2991,8 @@ fn send_grain_cast(
         .last_active_mono_ms
         .store(current_monotonic_ms(), Ordering::Release);
     let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-    if cell.boot_abort_err.is_some() {
-        // Actor failed activation; drop fire-and-forget cast.
+    if cell.stopped_with.is_some() {
+        // The activation stopped serving; the fire-and-forget cast is dropped.
     } else if cell.forwarding.is_active() {
         let env_id = host.next_seq();
         cell.envelopes.insert(
@@ -4698,12 +4704,14 @@ fn abort_beam_actor_on_boot_error(
     nodes: &NodeIdentityTable,
     err: GrainError,
 ) {
-    host.directory().invalidate(&actor.key);
+    // A later activation's residence stays: only this epoch's entry is cleared.
+    host.directory()
+        .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
     host.beam.unregister_actor(actor);
     let drained_envs: Vec<BeamInboundKind> = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        cell.boot_abort_err = Some(err.clone());
-        cell.envelopes.drain().map(|(_, v)| v).collect()
+        cell.stopped_with = Some(err.clone());
+        core::mem::take(&mut cell.envelopes).into_values().collect()
     };
     for inbound in drained_envs {
         fail_inbound(host, atoms, dir, nodes, inbound, err.clone());
@@ -5337,7 +5345,7 @@ fn impl_actor_mark_ready<'call>(
     let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
     // An abort that began after the lookup above marks the activation before it takes
     // the cell lock (zombie) or under it (boot failure), so it is seen here.
-    if actor.zombie_killed.load(Ordering::Acquire) || cell.boot_abort_err.is_some() {
+    if actor.zombie_killed.load(Ordering::Acquire) || cell.stopped_with.is_some() {
         return env.ret_atom_str("stop");
     }
     for (cid, eid) in core::mem::take(&mut cell.pre_ready_env_ids) {
@@ -5696,7 +5704,7 @@ fn impl_actor_begin_turn<'call>(
     let (state_slab, mut chain_keys) = {
         let cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let state = cell.state.clone().ok_or_else(|| {
-            cell.boot_abort_err
+            cell.stopped_with
                 .clone()
                 .unwrap_or(GrainError::GrainNotFound)
         });
@@ -6661,7 +6669,7 @@ fn impl_actor_check_idle_passivate<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let force = env.atom_str(force_raw).as_deref() == Some("true");
-    let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
+    let Some((host, atoms, dir, _, _)) = host_and_vm_for_bif(env) else {
         return env.ret_atom_str("not_idle");
     };
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
@@ -6679,7 +6687,7 @@ fn impl_actor_check_idle_passivate<'call>(
         }
     }
 
-    let state_slab = {
+    let slab = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         if !cell.turn_stack.is_empty() || !cell.envelopes.is_empty() {
             if done_i64 != 0
@@ -6689,17 +6697,18 @@ fn impl_actor_check_idle_passivate<'call>(
             }
             return env.ret_atom_str("not_idle");
         }
+        // Passivation saves the main copy, never a branch state.
+        cell.restore_main_state();
+        // A stopped activation has no state to save and does not freeze.
+        let Some(slab) = cell.state.clone() else {
+            return env.ret_atom_str("not_idle");
+        };
         // This passivation answers a request from a turn.
         actor.deactivate_requested.store(false, Ordering::Release);
         cell.forwarding.begin_freeze();
-        // Passivation saves the main copy, never a branch state.
-        cell.restore_main_state();
-        cell.state.clone()
+        slab
     };
 
-    let Some(slab) = state_slab else {
-        return env.ret_atom_str("not_idle");
-    };
     let res = (|| -> Result<RawWord, BifErr> {
         let st_w = slab
             .copy_into_heap(&mut env.ctx.heap)
@@ -6709,7 +6718,37 @@ fn impl_actor_check_idle_passivate<'call>(
     })();
     match res {
         Ok(w) => env.ret_raw(w),
-        Err(e) => BifRet::err(e),
+        Err(_) => {
+            // The state cannot reach the callback, so the grain keeps running unfrozen.
+            let done = {
+                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                resume_after_freeze(&host, &atoms, &dir, &actor, &mut cell);
+                (done_i64 != 0)
+                    .then(|| cell.freeze_done_tokens.remove(&(done_i64 as u64)))
+                    .flatten()
+            };
+            if let Some(d) = done {
+                d.resolve(Err(GrainError::HandoffFailed(
+                    "BEAM grain state does not fit the process heap for passivate/1".into(),
+                )));
+            }
+            env.ret_atom_str("not_idle")
+        }
+    }
+}
+
+/// Cancel `actor`'s passivation freeze: the mail buffered during it is admitted again, in
+/// arrival order, and signalled to the actor.
+fn resume_after_freeze(
+    host: &Arc<GrainHost>,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    actor: &BeamGrainActor,
+    cell: &mut BeamActorCell,
+) {
+    for buffered in cell.forwarding.abort_freeze() {
+        let (chain_id, eid) = host.insert_beam_envelope(actor, cell, buffered);
+        deliver_env_signal_to_actor(atoms, dir, actor.pid, chain_id, eid);
     }
 }
 
@@ -6834,10 +6873,7 @@ fn impl_actor_finalize_passivate<'call>(
                 };
                 deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
             }
-            for buffered in cell.forwarding.abort_freeze() {
-                let (chain_id, eid) = host.insert_beam_envelope(&actor, &mut cell, buffered);
-                deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
-            }
+            resume_after_freeze(&host, &atoms, &dir, &actor, &mut cell);
             (done_i64 != 0)
                 .then(|| cell.freeze_done_tokens.remove(&(done_i64 as u64)))
                 .flatten()
@@ -6858,7 +6894,7 @@ fn impl_actor_finalize_passivate<'call>(
                 ));
             }
         }
-        for (_, k) in cell.envelopes.drain() {
+        for k in core::mem::take(&mut cell.envelopes).into_values() {
             pre.push(convert_beam_env_to_grain_env(
                 &host, &atoms, &dir, &nodes, k,
             ));
@@ -6965,13 +7001,16 @@ fn impl_actor_complete_handoff_freeze<'call>(
                     ));
                 }
             }
-            for (_, k) in cell.envelopes.drain() {
+            for k in core::mem::take(&mut cell.envelopes).into_values() {
                 envs.push(convert_beam_env_to_grain_env(
                     &host, &atoms, &dir, &nodes, k,
                 ));
             }
             envs.extend(cell.forwarding.drain_stub_queue());
             cell.restore_main_state();
+            // Mail that reaches this activation from here on was not taken with its state:
+            // it is refused as never accepted, and the caller resolves the grain again.
+            cell.stopped_with = Some(GrainError::GrainNotFound);
             (tx, cell.state.clone(), envs)
         };
 

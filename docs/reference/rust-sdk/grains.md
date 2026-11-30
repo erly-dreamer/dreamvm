@@ -252,7 +252,8 @@ configurations without Tokio:
 
 - `info(&self) -> GrainHostInfo`: snapshots `registered_types`, `active_grains`,
   `forwarder_stubs` (active passivation or handoff forwarding stubs within
-  `drain_window`), `total_activations`, `total_passivations`,
+  `drain_window`), `total_activations` (activations started, counted as each
+  starts, including one whose state then fails to load), `total_passivations`,
   `stale_epoch_kills`, `active_reminders`, `activations_in_flight`,
   `fast_lane_restores` (wakes restored via fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
@@ -273,8 +274,8 @@ configurations without Tokio:
   `dreamvm_grain`, and Elixir `DreamVM.Grain` types.
 - `rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError>`:
   compacts stored old-schema snapshots and journals for a registered grain type
-  to its current code schema, returning the number of rewritten grain keys. On
-  an error, keys rewritten before it stay rewritten and a rerun skips them, so
+  to its current code schema on the calling thread, returning the number of
+  rewritten grain keys once every stored key has been visited. On an error, keys rewritten before it stay rewritten and a rerun skips them, so
   retry once the cause is fixed.
 - `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
   and `semaphore(&self) -> &Arc<ActivationSemaphore>`. Activation admission
@@ -295,7 +296,8 @@ configurations without Tokio:
   drops the in-memory resident immediately without calling `on_passivate` or
   writing a snapshot (used to test ungraceful crash recovery), and returns once
   the activation has stopped, or `GrainError::HandoffFailed` if it does not
-  confirm within `timeout`.
+  confirm within `timeout`. A call that would start a new activation of the key
+  waits until the old one has stopped or the eviction gives up.
 - `reconcile_branches(&self, key: &GrainKey) -> Result<usize, GrainError>` (`async`),
   `reconcile_branches_blocking`, and `reconcile_sync_branches`: run on the node
   that hosts the main copy. Replay each stored minority branch, fold it with

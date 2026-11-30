@@ -485,8 +485,8 @@ handle_cast(passivate_now, Count) ->
 - `drain(TargetNode)`: migrate active local grains smoothly to `TargetNode`
   without dropping queued calls or casts.
 - `rewrite(GrainType)`: compact stored old-schema snapshots and journals to the
-  current code schema in bounded background batches, returning
-  `{ok, RewrittenKeys}`. On `{error, Reason}`, keys rewritten before the error
+  current code schema in bounded batches in the calling process, returning
+  `{ok, RewrittenKeys}` once every stored key has been visited. On `{error, Reason}`, keys rewritten before the error
   stay rewritten and a rerun skips them, so retry once the cause is fixed.
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
   stale-epoch fencing counts, reminder backlogs, and hot grains.
