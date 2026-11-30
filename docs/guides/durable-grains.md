@@ -269,7 +269,8 @@ dropped at once; see [failed BEAM turns](#failed-beam-turns).)
   `ctx.cancel_reminder(reminder_id)`: manage durable `OneShot` and `Repeating`
   timers. Journal replay passes the original reminder metadata and firing time,
   and committed deliveries retry storage acknowledgements without re-running
-  the handler.
+  the handler. Reminders belong to the main copy: a turn running on a branch
+  (while its node is cut off) gets `GrainError::MinorityPartition` instead.
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
   commits and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
@@ -471,7 +472,8 @@ handle_cast(passivate_now, Count) ->
   be journaled, the activation stops before the turn commits, and the next
   activation resumes the turn.
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
-  manage durable timers from inside a grain turn.
+  manage durable timers from inside a grain turn. A turn running on a branch
+  (while its node is cut off) gets `{error, minority_partition}` instead.
 - `passivate()`: request cooperative passivation after the current turn commits.
   If the passivation snapshot cannot be written, the grain keeps running with
   its unsaved state and a blocking passivation request returns the storage

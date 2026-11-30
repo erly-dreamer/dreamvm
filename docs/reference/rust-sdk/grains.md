@@ -179,7 +179,8 @@ Available when `features = ["grains", "tokio"]` are active.
 - `schedule_reminder(&self, name: impl Into<String>, schedule: ReminderSchedule, payload: Vec<u8>) -> Result<ReminderId, GrainError>`:
   persists and arms a durable reminder via `self.effect(...)`.
 - `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>`: cancels
-  a scheduled reminder via `self.effect(...)`.
+  a scheduled reminder via `self.effect(...)`. Reminders belong to the main
+  copy, so in a branch turn both return `GrainError::MinorityPartition`.
 - `deactivate_on_idle(&self)`: marks the activation for cooperative passivation
   once the current turn commits and no messages remain queued.
 

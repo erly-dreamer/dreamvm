@@ -2659,3 +2659,105 @@ mod failed_journal_turns {
         assert_eq!(grain.call(0).await, Ok(6));
     }
 }
+
+/// An `Availability` grain that schedules a reminder in every turn.
+struct BranchReminderGrain;
+
+impl SyncGrainSpec for BranchReminderGrain {
+    const GRAIN_TYPE: &'static str = "branch_reminder_sync";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Snapshot)
+        .partition(PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        let schedule = ReminderSchedule::OneShot {
+            due_epoch_ms: u64::MAX,
+        };
+        ctx.schedule_reminder("later", schedule, Vec::new())?;
+        Ok(())
+    }
+}
+
+/// Reminders belong to the main copy: a sync branch turn cannot schedule one.
+#[test]
+fn sync_branch_turn_cannot_schedule_a_reminder() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.quorum().set_voters(3, 1);
+    host.register_sync_grain::<BranchReminderGrain>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<BranchReminderGrain>("api").expect("ref");
+    assert_eq!(
+        grain.call_blocking((), Duration::from_secs(1)),
+        Err(GrainError::MinorityPartition)
+    );
+    assert!(store.list_shard_reminders(0, 1).expect("list").is_empty());
+}
+
+#[cfg(feature = "tokio")]
+mod async_branch_reminders {
+    use std::sync::Arc;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
+        PartitionPolicy, ReminderSchedule,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec, MergeFn};
+
+    use super::{add_branch, standalone_host};
+
+    /// The async twin of [`super::BranchReminderGrain`].
+    struct AsyncBranchReminderGrain;
+
+    impl GrainSpec for AsyncBranchReminderGrain {
+        const GRAIN_TYPE: &'static str = "branch_reminder_async";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            let schedule = ReminderSchedule::OneShot {
+                due_epoch_ms: u64::MAX,
+            };
+            ctx.schedule_reminder("later", schedule, Vec::new())?;
+            Ok(())
+        }
+    }
+
+    /// Reminders belong to the main copy: an async branch turn cannot schedule one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_branch_turn_cannot_schedule_a_reminder() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 1);
+        host.register_grain::<AsyncBranchReminderGrain>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncBranchReminderGrain>("api").expect("ref");
+        assert_eq!(grain.call(()).await, Err(GrainError::MinorityPartition));
+        assert!(store.list_shard_reminders(0, 1).expect("list").is_empty());
+    }
+}

@@ -1039,13 +1039,15 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
+    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
     pub fn schedule_reminder(
         &self,
         name: impl Into<String>,
         schedule: ReminderSchedule,
         payload: Vec<u8>,
     ) -> Result<ReminderId, GrainError> {
+        self.refuse_branch_reminder_write()?;
         let name = name.into();
         let raw_id = self.effect(|| {
             let id = self.host.mint_reminder_id(&self.key);
@@ -1069,8 +1071,10 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
+    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
     pub fn cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError> {
+        self.refuse_branch_reminder_write()?;
         self.effect(|| {
             self.host
                 .cancel_reminder(self.store.as_ref(), &self.key, self.epoch, id)
@@ -1080,6 +1084,17 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     /// Request cooperative passivation once the current turn commits and no further messages are queued.
     pub fn deactivate_on_idle(&self) {
         self.deactivate_requested.store(true, Ordering::Release);
+    }
+
+    fn refuse_branch_reminder_write(&self) -> Result<(), GrainError> {
+        match *self
+            .turn_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            LocalTurnMode::MinorityBranch(_) => Err(GrainError::MinorityPartition),
+            LocalTurnMode::Primary => Ok(()),
+        }
     }
 }
 
@@ -1903,13 +1918,15 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
+    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
     pub fn schedule_reminder(
         &self,
         name: impl Into<String>,
         schedule: ReminderSchedule,
         payload: Vec<u8>,
     ) -> Result<ReminderId, GrainError> {
+        self.refuse_branch_reminder_write()?;
         let name = name.into();
         let raw_id = self.effect(|| {
             let id = self.host.mint_reminder_id(&self.key);
@@ -1933,8 +1950,10 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on `StaleEpoch` or storage failure.
+    /// Returns [`GrainError`] on `StaleEpoch` or storage failure, and
+    /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
     pub fn cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError> {
+        self.refuse_branch_reminder_write()?;
         self.effect(|| {
             self.host
                 .cancel_reminder(self.store.as_ref(), &self.key, self.epoch, id)
@@ -1944,6 +1963,13 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     /// Cooperatively passivate this grain once the current turn commits and its queue is empty.
     pub fn deactivate_on_idle(&self) {
         self.deactivate_requested.store(true, Ordering::Release);
+    }
+
+    const fn refuse_branch_reminder_write(&self) -> Result<(), GrainError> {
+        match self.journal {
+            TurnJournalMode::MinorityBranch { .. } => Err(GrainError::MinorityPartition),
+            TurnJournalMode::Cursor(_) | TurnJournalMode::ConcurrentLive { .. } => Ok(()),
+        }
     }
 }
 
