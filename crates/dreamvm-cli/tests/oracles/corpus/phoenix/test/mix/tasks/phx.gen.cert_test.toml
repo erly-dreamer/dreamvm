@@ -26,8 +26,8 @@
 corpus = "phoenix"
 suite_path = "test/mix/tasks/phx.gen.cert_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
-corpus_tag = "v1.8.9"
-corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+corpus_tag = "v1.8.17"
+corpus_commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 otp_version = "29.1.2"
 budget_secs = 120
 
@@ -35,39 +35,13 @@ budget_secs = 120
 name = "phx.gen.cert_test.exs"
 
 [suite.otp]
-"test TLS connection with generated certificate and key" = "ok"
-"test write certificate and key files" = "ok"
-"test write certificate and key with custom filename" = "ok"
+"Mix.Tasks.Phx.CertTest: test TLS connection with generated certificate and key" = "ok"
+"Mix.Tasks.Phx.CertTest: test subjectPublicKeyInfo algorithm carries the RFC 3279 NULL parameters Chrome requires" = "ok"
+"Mix.Tasks.Phx.CertTest: test write certificate and key files" = "ok"
+"Mix.Tasks.Phx.CertTest: test write certificate and key with custom filename" = "ok"
 
 [suite.dream]
-"test TLS connection with generated certificate and key" = "failed"
-"test write certificate and key files" = "ok"
-"test write certificate and key with custom filename" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-
-[[suite.divergence]]
-case = "test TLS connection with generated certificate and key"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-The TLS handshake fails with the certificate `mix phx.gen.cert` generates. The
-suite's other two cases pass, so the files are written; only the case that
-listens with them and completes a handshake fails.
-
-Narrowed by measurement rather than left as "TLS is broken": an ordinary
-self-signed RSA-2048 certificate produced by `openssl req -x509` drives the
-exact same sequence to completion on DREAM (`ssl:listen/2` with `certfile` and
-`keyfile`, `ssl:transport_accept/2`, `ssl:handshake/2`, and a
-`{verify, verify_none}` client), and `public_key:generate_key({rsa, 2048,
-65537})` answers an `'RSAPrivateKey'` here. So neither self-signed TLS nor RSA
-key generation is the gap.
-
-ADDRESS, not yet isolated. What is left is the certificate this task builds
-itself through `public_key`: its extension set, its signature algorithm, or
-its encoding. The comparison to make is that certificate against the openssl
-one, which is a `public_key:pkix_decode_cert/2` diff rather than a TLS
-investigation.
-"""
+"Mix.Tasks.Phx.CertTest: test TLS connection with generated certificate and key" = "ok"
+"Mix.Tasks.Phx.CertTest: test subjectPublicKeyInfo algorithm carries the RFC 3279 NULL parameters Chrome requires" = "ok"
+"Mix.Tasks.Phx.CertTest: test write certificate and key files" = "ok"
+"Mix.Tasks.Phx.CertTest: test write certificate and key with custom filename" = "ok"

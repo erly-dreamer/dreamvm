@@ -26,8 +26,8 @@
 corpus = "phoenix"
 suite_path = "test/phoenix/config_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
-corpus_tag = "v1.8.9"
-corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+corpus_tag = "v1.8.17"
+corpus_commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 otp_version = "29.1.2"
 budget_secs = 120
 
@@ -35,15 +35,15 @@ budget_secs = 120
 name = "config_test.exs"
 
 [suite.otp]
-"test can cache" = "ok"
-"test can change configuration" = "ok"
-"test raises with warning about compile time when table not started" = "ok"
-"test reads configuration from env" = "ok"
-"test starts an ets table as part of the module" = "ok"
+"Phoenix.ConfigTest: test can cache" = "ok"
+"Phoenix.ConfigTest: test can change configuration" = "ok"
+"Phoenix.ConfigTest: test raises with warning about compile time when table not started" = "ok"
+"Phoenix.ConfigTest: test reads configuration from env" = "ok"
+"Phoenix.ConfigTest: test starts an ets table as part of the module" = "ok"
 
 [suite.dream]
-"test can cache" = "ok"
-"test can change configuration" = "ok"
-"test raises with warning about compile time when table not started" = "ok"
-"test reads configuration from env" = "ok"
-"test starts an ets table as part of the module" = "ok"
+"Phoenix.ConfigTest: test can cache" = "ok"
+"Phoenix.ConfigTest: test can change configuration" = "ok"
+"Phoenix.ConfigTest: test raises with warning about compile time when table not started" = "ok"
+"Phoenix.ConfigTest: test reads configuration from env" = "ok"
+"Phoenix.ConfigTest: test starts an ets table as part of the module" = "ok"

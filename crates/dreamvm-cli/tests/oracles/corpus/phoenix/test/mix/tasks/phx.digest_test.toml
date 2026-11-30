@@ -26,8 +26,8 @@
 corpus = "phoenix"
 suite_path = "test/mix/tasks/phx.digest_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
-corpus_tag = "v1.8.9"
-corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+corpus_tag = "v1.8.17"
+corpus_commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 otp_version = "29.1.2"
 budget_secs = 120
 
@@ -35,13 +35,13 @@ budget_secs = 120
 name = "phx.digest_test.exs"
 
 [suite.otp]
-"test digests and compress files" = "ok"
-"test digests and compress files without the input path" = "ok"
-"test logs when the path is invalid" = "ok"
-"test uses the input path as output path when no output path is given" = "ok"
+"Mix.Tasks.Phx.DigestTest: test digests and compress files" = "ok"
+"Mix.Tasks.Phx.DigestTest: test digests and compress files without the input path" = "ok"
+"Mix.Tasks.Phx.DigestTest: test logs when the path is invalid" = "ok"
+"Mix.Tasks.Phx.DigestTest: test uses the input path as output path when no output path is given" = "ok"
 
 [suite.dream]
-"test digests and compress files" = "ok"
-"test digests and compress files without the input path" = "ok"
-"test logs when the path is invalid" = "ok"
-"test uses the input path as output path when no output path is given" = "ok"
+"Mix.Tasks.Phx.DigestTest: test digests and compress files" = "ok"
+"Mix.Tasks.Phx.DigestTest: test digests and compress files without the input path" = "ok"
+"Mix.Tasks.Phx.DigestTest: test logs when the path is invalid" = "ok"
+"Mix.Tasks.Phx.DigestTest: test uses the input path as output path when no output path is given" = "ok"

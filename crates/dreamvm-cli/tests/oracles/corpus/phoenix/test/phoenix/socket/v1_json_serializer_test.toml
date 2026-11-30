@@ -26,8 +26,8 @@
 corpus = "phoenix"
 suite_path = "test/phoenix/socket/v1_json_serializer_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
-corpus_tag = "v1.8.9"
-corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+corpus_tag = "v1.8.17"
+corpus_commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 otp_version = "29.1.2"
 budget_secs = 120
 
@@ -35,15 +35,19 @@ budget_secs = 120
 name = "v1_json_serializer_test.exs"
 
 [suite.otp]
-"test decode!/2 decodes `Phoenix.Socket.Message` from JSON" = "ok"
-"test decode!/2 raise a PayloadFormatException if the JSON doesn't contain a map" = "ok"
-"test encode!/1 encodes `Phoenix.Socket.Message` as JSON" = "ok"
-"test encode!/1 encodes `Phoenix.Socket.Reply` as JSON" = "ok"
-"test fastlane!/1 encodes a broadcast into a message as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test decode!/2 decodes `Phoenix.Socket.Message` from JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test decode!/2 raise a PayloadFormatException if the JSON doesn't contain a map" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test encode!/1 encodes `Phoenix.Socket.Message` as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test encode!/1 encodes `Phoenix.Socket.Reply` as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test encode!/1 raises on binary payloads" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test fastlane!/1 encodes a broadcast into a message as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test fastlane!/1 raises on binary payloads" = "ok"
 
 [suite.dream]
-"test decode!/2 decodes `Phoenix.Socket.Message` from JSON" = "ok"
-"test decode!/2 raise a PayloadFormatException if the JSON doesn't contain a map" = "ok"
-"test encode!/1 encodes `Phoenix.Socket.Message` as JSON" = "ok"
-"test encode!/1 encodes `Phoenix.Socket.Reply` as JSON" = "ok"
-"test fastlane!/1 encodes a broadcast into a message as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test decode!/2 decodes `Phoenix.Socket.Message` from JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test decode!/2 raise a PayloadFormatException if the JSON doesn't contain a map" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test encode!/1 encodes `Phoenix.Socket.Message` as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test encode!/1 encodes `Phoenix.Socket.Reply` as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test encode!/1 raises on binary payloads" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test fastlane!/1 encodes a broadcast into a message as JSON" = "ok"
+"Phoenix.Socket.V1.JSONSerializerTest: test fastlane!/1 raises on binary payloads" = "ok"

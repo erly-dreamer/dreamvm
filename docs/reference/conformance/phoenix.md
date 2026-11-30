@@ -21,7 +21,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-62 suites, 1088 cases. **1088 actually compared**, of which 1087 agree with C BEAM. 61 suites are fully compared and fully agreeing.
+62 suites, 1151 cases. **1151 actually compared**, of which 1151 agree with C BEAM. 62 suites are fully compared and fully agreeing.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -30,7 +30,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `phx.digest_test.exs` | `test/mix/tasks/phx.digest_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `injector_test.exs` | `test/mix/tasks/phx.gen.auth/injector_test.exs` | 31 | 31 | 31 | 0 | 0 |
 | `phx.gen.auth_test.exs` | `test/mix/tasks/phx.gen.auth_test.exs` | 33 | 33 | 33 | 0 | 0 |
-| `phx.gen.cert_test.exs` | `test/mix/tasks/phx.gen.cert_test.exs` | 3 | 3 | 2 | 1 | 0 |
+| `phx.gen.cert_test.exs` | `test/mix/tasks/phx.gen.cert_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `phx.gen.channel_test.exs` | `test/mix/tasks/phx.gen.channel_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `phx.gen.context_test.exs` | `test/mix/tasks/phx.gen.context_test.exs` | 18 | 18 | 18 | 0 | 0 |
 | `phx.gen.embedded_test.exs` | `test/mix/tasks/phx.gen.embedded_test.exs` | 7 | 7 | 7 | 0 | 0 |
@@ -39,54 +39,54 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `phx.gen.live_test.exs` | `test/mix/tasks/phx.gen.live_test.exs` | 17 | 17 | 17 | 0 | 0 |
 | `phx.gen.notifier_test.exs` | `test/mix/tasks/phx.gen.notifier_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `phx.gen.presence_test.exs` | `test/mix/tasks/phx.gen.presence_test.exs` | 3 | 3 | 3 | 0 | 0 |
-| `phx.gen.release_test.exs` | `test/mix/tasks/phx.gen.release_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `phx.gen.release_test.exs` | `test/mix/tasks/phx.gen.release_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `phx.gen.schema_test.exs` | `test/mix/tasks/phx.gen.schema_test.exs` | 36 | 36 | 36 | 0 | 0 |
 | `phx.gen.secret_test.exs` | `test/mix/tasks/phx.gen.secret_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `phx.gen.socket_test.exs` | `test/mix/tasks/phx.gen.socket_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `phx.routes_test.exs` | `test/mix/tasks/phx.routes_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `phx_test.exs` | `test/mix/tasks/phx_test.exs` | 2 | 2 | 2 | 0 | 0 |
-| `channel_test.exs` | `test/phoenix/channel_test.exs` | 6 | 6 | 6 | 0 | 0 |
-| `code_reloader_test.exs` | `test/phoenix/code_reloader_test.exs` | 3 | 3 | 3 | 0 | 0 |
+| `channel_test.exs` | `test/phoenix/channel_test.exs` | 8 | 8 | 8 | 0 | 0 |
+| `code_reloader_test.exs` | `test/phoenix/code_reloader_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `config_test.exs` | `test/phoenix/config_test.exs` | 5 | 5 | 5 | 0 | 0 |
-| `controller_test.exs` | `test/phoenix/controller/controller_test.exs` | 70 | 70 | 70 | 0 | 0 |
+| `controller_test.exs` | `test/phoenix/controller/controller_test.exs` | 71 | 71 | 71 | 0 | 0 |
 | `flash_test.exs` | `test/phoenix/controller/flash_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `pipeline_test.exs` | `test/phoenix/controller/pipeline_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `render_test.exs` | `test/phoenix/controller/render_test.exs` | 22 | 22 | 22 | 0 | 0 |
 | `debug_test.exs` | `test/phoenix/debug_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `gzip_test.exs` | `test/phoenix/digester/gzip_test.exs` | 1 | 1 | 1 | 0 | 0 |
 | `digester_test.exs` | `test/phoenix/digester_test.exs` | 26 | 26 | 26 | 0 | 0 |
-| `endpoint_test.exs` | `test/phoenix/endpoint/endpoint_test.exs` | 23 | 23 | 23 | 0 | 0 |
+| `endpoint_test.exs` | `test/phoenix/endpoint/endpoint_test.exs` | 25 | 25 | 25 | 0 | 0 |
 | `render_errors_test.exs` | `test/phoenix/endpoint/render_errors_test.exs` | 23 | 23 | 23 | 0 | 0 |
-| `supervisor_test.exs` | `test/phoenix/endpoint/supervisor_test.exs` | 11 | 11 | 11 | 0 | 0 |
+| `supervisor_test.exs` | `test/phoenix/endpoint/supervisor_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `watcher_test.exs` | `test/phoenix/endpoint/watcher_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `endpoint_test.exs` | `test/phoenix/integration/endpoint_test.exs` | 4 | 4 | 4 | 0 | 0 |
-| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 72 | 72 | 72 | 0 | 0 |
-| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 8 | 8 | 8 | 0 | 0 |
-| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 105 | 105 | 105 | 0 | 0 |
+| `long_poll_channels_test.exs` | `test/phoenix/integration/long_poll_channels_test.exs` | 90 | 90 | 90 | 0 | 0 |
+| `long_poll_socket_test.exs` | `test/phoenix/integration/long_poll_socket_test.exs` | 14 | 14 | 14 | 0 | 0 |
+| `websocket_channels_test.exs` | `test/phoenix/integration/websocket_channels_test.exs` | 118 | 118 | 118 | 0 | 0 |
 | `websocket_socket_test.exs` | `test/phoenix/integration/websocket_socket_test.exs` | 18 | 18 | 18 | 0 | 0 |
 | `logger_test.exs` | `test/phoenix/logger_test.exs` | 11 | 11 | 11 | 0 | 0 |
 | `naming_test.exs` | `test/phoenix/naming_test.exs` | 11 | 11 | 11 | 0 | 0 |
 | `param_test.exs` | `test/phoenix/param_test.exs` | 7 | 7 | 7 | 0 | 0 |
-| `presence_test.exs` | `test/phoenix/presence_test.exs` | 21 | 21 | 21 | 0 | 0 |
+| `presence_test.exs` | `test/phoenix/presence_test.exs` | 22 | 22 | 22 | 0 | 0 |
 | `console_formatter_test.exs` | `test/phoenix/router/console_formatter_test.exs` | 6 | 6 | 6 | 0 | 0 |
 | `forward_test.exs` | `test/phoenix/router/forward_test.exs` | 9 | 9 | 9 | 0 | 0 |
 | `group_by_test.exs` | `test/phoenix/router/group_by_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `helpers_test.exs` | `test/phoenix/router/helpers_test.exs` | 39 | 39 | 39 | 0 | 0 |
-| `pipeline_test.exs` | `test/phoenix/router/pipeline_test.exs` | 9 | 9 | 9 | 0 | 0 |
+| `pipeline_test.exs` | `test/phoenix/router/pipeline_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `resource_test.exs` | `test/phoenix/router/resource_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `resources_test.exs` | `test/phoenix/router/resources_test.exs` | 22 | 22 | 22 | 0 | 0 |
 | `route_test.exs` | `test/phoenix/router/route_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `routing_test.exs` | `test/phoenix/router/routing_test.exs` | 35 | 35 | 35 | 0 | 0 |
 | `scope_test.exs` | `test/phoenix/router/scope_test.exs` | 16 | 16 | 16 | 0 | 0 |
 | `message_test.exs` | `test/phoenix/socket/message_test.exs` | 3 | 3 | 3 | 0 | 0 |
-| `socket_test.exs` | `test/phoenix/socket/socket_test.exs` | 12 | 12 | 12 | 0 | 0 |
+| `socket_test.exs` | `test/phoenix/socket/socket_test.exs` | 11 | 11 | 11 | 0 | 0 |
 | `transport_test.exs` | `test/phoenix/socket/transport_test.exs` | 23 | 23 | 23 | 0 | 0 |
-| `v1_json_serializer_test.exs` | `test/phoenix/socket/v1_json_serializer_test.exs` | 5 | 5 | 5 | 0 | 0 |
+| `v1_json_serializer_test.exs` | `test/phoenix/socket/v1_json_serializer_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `v2_json_serializer_test.exs` | `test/phoenix/socket/v2_json_serializer_test.exs` | 13 | 13 | 13 | 0 | 0 |
-| `channel_test.exs` | `test/phoenix/test/channel_test.exs` | 41 | 41 | 41 | 0 | 0 |
+| `channel_test.exs` | `test/phoenix/test/channel_test.exs` | 43 | 43 | 43 | 0 | 0 |
 | `conn_test.exs` | `test/phoenix/test/conn_test.exs` | 47 | 47 | 47 | 0 | 0 |
-| `token_test.exs` | `test/phoenix/token_test.exs` | 21 | 21 | 21 | 0 | 0 |
-| `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 44 | 44 | 44 | 0 | 0 |
+| `token_test.exs` | `test/phoenix/token_test.exs` | 22 | 22 | 22 | 0 | 0 |
+| `verified_routes_test.exs` | `test/phoenix/verified_routes_test.exs` | 51 | 51 | 51 | 0 | 0 |
 
 ## Divergences
 
@@ -95,25 +95,4 @@ gap to close; **DEFERRED** has a verified external constraint; **OUT-OF-DOMAIN**
 durable boundary; an **Intentional deviation** is a deliberate difference; **VERIFY**
 still needs proof either way.
 
-### `phx.gen.cert_test.exs`
-
-`test/mix/tasks/phx.gen.cert_test.exs`
-
-- **`test TLS connection with generated certificate and key`** - ADDRESS. The TLS handshake fails with the certificate `mix phx.gen.cert` generates. The
-suite's other two cases pass, so the files are written; only the case that
-listens with them and completes a handshake fails.
-
-Narrowed by measurement rather than left as "TLS is broken": an ordinary
-self-signed RSA-2048 certificate produced by `openssl req -x509` drives the
-exact same sequence to completion on DREAM (`ssl:listen/2` with `certfile` and
-`keyfile`, `ssl:transport_accept/2`, `ssl:handshake/2`, and a
-`{verify, verify_none}` client), and `public_key:generate_key({rsa, 2048,
-65537})` answers an `'RSAPrivateKey'` here. So neither self-signed TLS nor RSA
-key generation is the gap.
-
-ADDRESS, not yet isolated. What is left is the certificate this task builds
-itself through `public_key`: its extension set, its signature algorithm, or
-its encoding. The comparison to make is that certificate against the openssl
-one, which is a `public_key:pkix_decode_cert/2` diff rather than a TLS
-investigation.
-
+None.

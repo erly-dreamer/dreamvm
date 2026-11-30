@@ -26,8 +26,8 @@
 corpus = "phoenix"
 suite_path = "test/phoenix/digester/gzip_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
-corpus_tag = "v1.8.9"
-corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+corpus_tag = "v1.8.17"
+corpus_commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 otp_version = "29.1.2"
 budget_secs = 120
 
@@ -35,7 +35,7 @@ budget_secs = 120
 name = "gzip_test.exs"
 
 [suite.otp]
-"test compress_file/2 compresses file" = "ok"
+"Phoenix.Digester.GzipTest: test compress_file/2 compresses file" = "ok"
 
 [suite.dream]
-"test compress_file/2 compresses file" = "ok"
+"Phoenix.Digester.GzipTest: test compress_file/2 compresses file" = "ok"

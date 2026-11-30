@@ -26,8 +26,8 @@
 corpus = "phoenix"
 suite_path = "test/phoenix/router/console_formatter_test.exs"
 corpus_repo = "https://github.com/phoenixframework/phoenix"
-corpus_tag = "v1.8.9"
-corpus_commit = "734c8d1c32253627e234c8a1cb831367191ff5dd"
+corpus_tag = "v1.8.17"
+corpus_commit = "bd8b91c97c3e3b657fa29f81f7287461e6d34c9e"
 otp_version = "29.1.2"
 budget_secs = 120
 
@@ -35,17 +35,17 @@ budget_secs = 120
 name = "console_formatter_test.exs"
 
 [suite.otp]
-"test endpoint sockets format with sockets" = "ok"
-"test endpoint sockets format without sockets" = "ok"
-"test format multiple routes" = "ok"
-"test format resource routes" = "ok"
-"test format single resource routes" = "ok"
-"test helpers: false" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test endpoint sockets format with sockets" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test endpoint sockets format without sockets" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test format multiple routes" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test format resource routes" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test format single resource routes" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test helpers: false" = "ok"
 
 [suite.dream]
-"test endpoint sockets format with sockets" = "ok"
-"test endpoint sockets format without sockets" = "ok"
-"test format multiple routes" = "ok"
-"test format resource routes" = "ok"
-"test format single resource routes" = "ok"
-"test helpers: false" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test endpoint sockets format with sockets" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test endpoint sockets format without sockets" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test format multiple routes" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test format resource routes" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test format single resource routes" = "ok"
+"Phoenix.Router.ConsoleFormatterTest: test helpers: false" = "ok"
