@@ -642,6 +642,19 @@ All ten `dreamvm debug` subcommands:
 | `debug export` | Reproduce a crash incident from a zero-arity entry point (`--dump`, `--pa`, optional `--module`/`--function`, `--out`) and write a minimized `.sim.cbor` scenario. |
 | `debug bisect` | Binary-search git commits (`--scenario`, `--good`, `--bad`, optional `--command CMD` custom probe) inside a temporary git worktree (exporting `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, and `DREAMVM_BISECT_WORKTREE`). The probe's exit status is the verdict: `0` good, `125` skip (also used when the probe is killed by a signal), `126` scenario surface divergence (exits `2` naming the divergence commit), anything else bad. The range between `--good` and `--bad` must be linear: a range containing a merge commit is refused, so choose both endpoints on one branch. `--good` must pass and `--bad` must fail when tested. With `--json`, skipped commits before the first testable bad commit report `status: found_with_skips`, a null `first_bad_commit`, and `first_testable_bad_commit`. |
 
+The `debug dap` session reports what it observed. `launch` arguments must be an
+array of integers in the small-integer range, and any other entry fails the
+request instead of being dropped. A request without a `command` fails, and a
+`setBreakpoints` reply carries one result per requested breakpoint, with an
+unverified entry for a missing or out-of-range line. A `continue` or `next`
+that exhausts its step budget with work still runnable emits a `stopped` event
+with reason `pause`; `terminated` means the program ran to quiescence. A
+reverse step that lands on the launch state reports reason `entry`, and one that
+cannot replay to its checkpoint fails. Continuing releases only the debugger's
+own freeze leases; a process the program suspended with
+`erlang:suspend_process/1` stays suspended. The `variables` scope lists the
+non-nil X registers and selected causal fields.
+
 The `arm-shadow`, `freeze`, `thaw`, and `arm-context` subcommands are local
 policy planners: they do not connect to or mutate a remote node over
 distribution. Instead, they emit the validated `dreamvm_debug:*` `beam_call`

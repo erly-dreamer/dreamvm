@@ -1338,6 +1338,13 @@ pub struct ShadowFrame {
 const _: () = assert!(core::mem::size_of::<ShadowFrame>() == 24);
 
 impl ShadowFrame {
+    /// Code module ID of the generation the frame was recorded in.
+    #[inline]
+    #[must_use]
+    pub const fn mod_id(self) -> u32 {
+        ((self.mod_id_high16 as u32) << 16) | self.mod_id_low16 as u32
+    }
+
     #[inline(always)]
     #[must_use]
     const fn same_function_version(self, other: Self) -> bool {

@@ -15,7 +15,6 @@ use std::sync::Arc;
 use clap::{Args, Subcommand, ValueEnum};
 use dreamvm_core_actor::{
     ActorSliceCheckpoint, DEFAULT_FREEZE_LEASE_MS, DetachedTerm, FreezeScope, LocalTimerWheel,
-    gate_bits,
 };
 use dreamvm_core_code::{CodeServer, beam_loader};
 use dreamvm_core_exec::SimCluster;
@@ -479,6 +478,27 @@ struct DapSliceCheckpoint {
     actors: Vec<(u32, ActorSliceCheckpoint)>,
 }
 
+/// Source file names to module atoms. Names recorded in a module's line table
+/// outrank names inferred from `.beam` file stems, and the first module loaded wins
+/// within each tier.
+#[derive(Default)]
+struct SourceIndex {
+    recorded: HashMap<String, u32>,
+    inferred: HashMap<String, u32>,
+}
+
+impl SourceIndex {
+    fn get(&self, name: &str) -> Option<u32> {
+        self.recorded
+            .get(name)
+            .or_else(|| self.inferred.get(name))
+            .copied()
+    }
+}
+
+/// Scheduler index in the pid word that `lease_suspender_word` mints for debugger leases.
+const LEASE_SUSPENDER_SCHED: u16 = 0xFFFE;
+
 /// Live embedded `CoreVm` DAP session state backing `dreamvm debug dap`.
 pub(crate) struct DapSession {
     atoms: Arc<AtomTable>,
@@ -489,7 +509,7 @@ pub(crate) struct DapSession {
     freeze_scope: FreezeScope,
     lease_ms: u64,
     active_leases: Vec<u64>,
-    source_to_mod: HashMap<String, u32>,
+    source_to_mod: SourceIndex,
     target_pid: Option<RawWord>,
     launch_spec: Option<(String, String, Vec<DetachedTerm>)>,
     seq: u64,
@@ -509,7 +529,7 @@ impl DapSession {
         if dev_mode {
             cs_mut.debugger.enable();
         }
-        let mut source_to_mod = HashMap::new();
+        let mut source_to_mod = SourceIndex::default();
         for p in beam_paths {
             Self::preload_path(&atoms, &mut cs_mut, &mut source_to_mod, p);
         }
@@ -541,17 +561,21 @@ impl DapSession {
     fn preload_path(
         atoms: &AtomTable,
         cs: &mut CodeServer,
-        source_to_mod: &mut HashMap<String, u32>,
+        source_to_mod: &mut SourceIndex,
         path: &Path,
     ) {
         if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("beam") {
             Self::load_one_beam(atoms, cs, source_to_mod, path);
         } else if let Ok(rd) = std::fs::read_dir(path) {
-            for entry in rd.flatten() {
-                let ep = entry.path();
-                if ep.extension().and_then(|s| s.to_str()) == Some("beam") {
-                    Self::load_one_beam(atoms, cs, source_to_mod, &ep);
-                }
+            // Directory order is unspecified; sort so alias precedence is stable.
+            let mut beams: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("beam"))
+                .collect();
+            beams.sort();
+            for beam in beams {
+                Self::load_one_beam(atoms, cs, source_to_mod, &beam);
             }
         }
     }
@@ -559,7 +583,7 @@ impl DapSession {
     fn load_one_beam(
         atoms: &AtomTable,
         cs: &mut CodeServer,
-        source_to_mod: &mut HashMap<String, u32>,
+        source_to_mod: &mut SourceIndex,
         beam_file: &Path,
     ) {
         let Ok(bytes) = std::fs::read(beam_file) else {
@@ -571,17 +595,28 @@ impl DapSession {
         let mod_atom = module.name_atom;
         for lf in &*module.line_files {
             if let Ok(s) = core::str::from_utf8(lf) {
-                source_to_mod.insert(s.to_string(), mod_atom);
+                source_to_mod
+                    .recorded
+                    .entry(s.to_string())
+                    .or_insert(mod_atom);
                 if let Some((_, base)) = s.rsplit_once(['/', '\\']) {
-                    source_to_mod.insert(base.to_string(), mod_atom);
+                    source_to_mod
+                        .recorded
+                        .entry(base.to_string())
+                        .or_insert(mod_atom);
                 }
             }
         }
+        // File-name aliases are inferred, so they never displace a recorded source name.
         if let Some(stem) = beam_file.file_stem().and_then(|s| s.to_str()) {
-            source_to_mod.insert(format!("{stem}.erl"), mod_atom);
-            source_to_mod.insert(format!("{stem}.ex"), mod_atom);
-            source_to_mod.insert(format!("{stem}.gleam"), mod_atom);
-            source_to_mod.insert(stem.to_string(), mod_atom);
+            for alias in [
+                format!("{stem}.erl"),
+                format!("{stem}.ex"),
+                format!("{stem}.gleam"),
+                stem.to_string(),
+            ] {
+                source_to_mod.inferred.entry(alias).or_insert(mod_atom);
+            }
         }
         let _ = cs.register_module(module);
     }
@@ -593,11 +628,11 @@ impl DapSession {
     }
 
     fn resolve_module_for_source(&self, source_path: &str) -> Option<u32> {
-        if let Some(&m) = self.source_to_mod.get(source_path) {
+        if let Some(m) = self.source_to_mod.get(source_path) {
             return Some(m);
         }
         if let Some((_, base)) = source_path.rsplit_once(['/', '\\']) {
-            if let Some(&m) = self.source_to_mod.get(base) {
+            if let Some(m) = self.source_to_mod.get(base) {
                 return Some(m);
             }
             if let Some((stem, _)) = base.rsplit_once('.') {
@@ -607,10 +642,118 @@ impl DapSession {
         self.atoms.lookup(source_path)
     }
 
+    fn error_response(&mut self, req_seq: u64, cmd: &str, message: &str) -> Value {
+        let seq = self.next_seq();
+        json!({
+            "seq": seq,
+            "type": "response",
+            "request_seq": req_seq,
+            "success": false,
+            "command": cmd,
+            "message": message
+        })
+    }
+
+    /// Converts launch `args` to spawn arguments, rejecting any entry that is not an
+    /// integer in the small-integer range instead of dropping it.
+    fn parse_launch_args(args: &Value) -> Result<Vec<DetachedTerm>, String> {
+        let Some(list) = args.get("args") else {
+            return Ok(Vec::new());
+        };
+        let Some(list) = list.as_array() else {
+            return Err("launch_args_must_be_an_array".to_owned());
+        };
+        list.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                v.as_i64()
+                    .and_then(RawWord::try_from_i64)
+                    .map(DetachedTerm::immediate)
+                    .ok_or_else(|| format!("launch_args[{i}]_must_be_a_small_integer"))
+            })
+            .collect()
+    }
+
+    /// Arms break and shadow-stack recording on the debuggee.
+    fn arm_debuggee(&mut self, pid: RawWord) -> Result<(), String> {
+        let break_armed = self.cluster.dir.send_signal(
+            pid,
+            dreamvm_core_actor::SignalEnvelope::DebugControl(
+                dreamvm_core_actor::DebugControlOp::ArmBreak { on: true },
+            ),
+        );
+        let shadow_armed = self.cluster.dir.send_signal(
+            pid,
+            dreamvm_core_actor::SignalEnvelope::DebugControl(
+                dreamvm_core_actor::DebugControlOp::ArmShadow {
+                    head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
+                    tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
+                    backtrace_depth: Some(32),
+                    include_in_beam_stacktrace: false,
+                },
+            ),
+        );
+        if break_armed && shadow_armed {
+            Ok(())
+        } else {
+            Err("debuggee_not_reachable_for_arming".to_owned())
+        }
+    }
+
+    fn launch(&mut self, args: &Value) -> Result<(), String> {
+        let spawn = match (
+            args.get("module").and_then(Value::as_str),
+            args.get("function").and_then(Value::as_str),
+        ) {
+            (Some(m), Some(f)) => {
+                Some((m.to_owned(), f.to_owned(), Self::parse_launch_args(args)?))
+            }
+            _ => None,
+        };
+        if let Some(beam_dir) = args.get("beamPath").and_then(Value::as_str) {
+            self.beam_paths.push(PathBuf::from(beam_dir));
+            let mut cs_mut = CodeServer::new();
+            if self.dev_mode {
+                cs_mut.debugger.enable();
+            }
+            self.source_to_mod = SourceIndex::default();
+            for p in &self.beam_paths {
+                Self::preload_path(&self.atoms, &mut cs_mut, &mut self.source_to_mod, p);
+            }
+            self.code_server = Arc::new(cs_mut);
+            self.cluster = SimCluster::with_code_and_atoms(
+                1,
+                1,
+                Arc::clone(&self.code_server),
+                Arc::clone(&self.atoms),
+            );
+            // The replaced cluster owned the target, leases and history.
+            self.target_pid = None;
+            self.launch_spec = None;
+            self.active_leases.clear();
+            self.dap_turn_cursor = 0;
+            self.dap_checkpoints.clear();
+        }
+        if let Some((mod_s, fun_s, call_args)) = spawn {
+            let pid = self.cluster.spawn_beam_mfa(&mod_s, &fun_s, &call_args);
+            self.arm_debuggee(pid)?;
+            self.launch_spec = Some((mod_s, fun_s, call_args));
+            self.target_pid = Some(pid);
+            for shard in &mut self.cluster.shards {
+                shard.drain_spawns_and_signals();
+            }
+            self.capture_dap_slice_checkpoint(true);
+        }
+        Ok(())
+    }
+
     /// Processes a single DAP request JSON object and returns `(responses_and_events, should_exit)`.
     pub(crate) fn handle_dap_request(&mut self, req: &Value) -> (Vec<Value>, bool) {
         let req_seq = req.get("seq").and_then(Value::as_u64).unwrap_or(0);
-        let cmd = req.get("command").and_then(Value::as_str).unwrap_or("");
+        let Some(cmd) = req.get("command").and_then(Value::as_str) else {
+            let resp = self.error_response(req_seq, "", "malformed_request:missing_command");
+            return (vec![resp], false);
+        };
         let args = req.get("arguments").unwrap_or(&Value::Null);
         let mut out = Vec::new();
 
@@ -638,98 +781,58 @@ impl DapSession {
                     "event": "initialized"
                 }));
             }
-            "launch" | "attach" => {
-                if let Some(beam_dir) = args.get("beamPath").and_then(Value::as_str) {
-                    self.beam_paths.push(PathBuf::from(beam_dir));
-                    let mut cs_mut = CodeServer::new();
-                    if self.dev_mode {
-                        cs_mut.debugger.enable();
-                    }
-                    self.source_to_mod.clear();
-                    for p in &self.beam_paths {
-                        Self::preload_path(&self.atoms, &mut cs_mut, &mut self.source_to_mod, p);
-                    }
-                    self.code_server = Arc::new(cs_mut);
-                    self.cluster = SimCluster::with_code_and_atoms(
-                        1,
-                        1,
-                        Arc::clone(&self.code_server),
-                        Arc::clone(&self.atoms),
-                    );
+            "launch" | "attach" => match self.launch(args) {
+                Ok(()) => {
+                    let seq = self.next_seq();
+                    out.push(json!({
+                        "seq": seq,
+                        "type": "response",
+                        "request_seq": req_seq,
+                        "success": true,
+                        "command": cmd,
+                        "body": {
+                            "freezeScope": self.freeze_scope.as_str(),
+                            "autoThawLeaseMs": self.lease_ms
+                        }
+                    }));
                 }
-                if let (Some(mod_s), Some(fun_s)) = (
-                    args.get("module").and_then(Value::as_str),
-                    args.get("function").and_then(Value::as_str),
-                ) {
-                    let call_args: Vec<DetachedTerm> = args
-                        .get("args")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_i64)
-                                .map(|v| DetachedTerm::immediate(RawWord::small(v)))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let pid = self.cluster.spawn_beam_mfa(mod_s, fun_s, &call_args);
-                    self.launch_spec = Some((mod_s.to_owned(), fun_s.to_owned(), call_args));
-                    // Arm per-actor `DEBUG_BREAK` + `SHADOW_STACK` on the debuggee!
-                    let _ = self.cluster.dir.send_signal(
-                        pid,
-                        dreamvm_core_actor::SignalEnvelope::DebugControl(
-                            dreamvm_core_actor::DebugControlOp::ArmBreak { on: true },
-                        ),
-                    );
-                    let _ = self.cluster.dir.send_signal(
-                        pid,
-                        dreamvm_core_actor::SignalEnvelope::DebugControl(
-                            dreamvm_core_actor::DebugControlOp::ArmShadow {
-                                head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
-                                tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
-                                backtrace_depth: Some(32),
-                                include_in_beam_stacktrace: false,
-                            },
-                        ),
-                    );
-                    self.target_pid = Some(pid);
-                    for shard in &mut self.cluster.shards {
-                        shard.drain_spawns_and_signals();
-                    }
-                    self.capture_dap_slice_checkpoint(true);
-                }
-                let seq = self.next_seq();
-                out.push(json!({
-                    "seq": seq,
-                    "type": "response",
-                    "request_seq": req_seq,
-                    "success": true,
-                    "command": cmd,
-                    "body": {
-                        "freezeScope": self.freeze_scope.as_str(),
-                        "autoThawLeaseMs": self.lease_ms
-                    }
-                }));
-            }
+                Err(message) => out.push(self.error_response(req_seq, cmd, &message)),
+            },
             "setBreakpoints" => {
                 let src_path = args
                     .get("source")
                     .and_then(|s| s.get("path").or_else(|| s.get("name")))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let requested: Vec<u32> = args
+                // One result per requested entry, in request order: an entry whose
+                // line is missing or out of range is reported unverified.
+                let requested: Vec<Result<u32, Option<u64>>> = args
                     .get("breakpoints")
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|bp| bp.get("line").and_then(Value::as_u64))
-                            .map(|l| l as u32)
+                            .map(|bp| {
+                                let line = bp.get("line").and_then(Value::as_u64);
+                                line.and_then(|l| u32::try_from(l).ok()).ok_or(line)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
                 let mut verified_bps = Vec::with_capacity(requested.len());
                 if let Some(mod_atom) = self.resolve_module_for_source(src_path) {
                     self.code_server.clear_cow_module_breakpoints(mod_atom);
-                    for req_line in requested {
+                    for req in requested {
+                        let req_line = match req {
+                            Ok(line) => line,
+                            Err(raw) => {
+                                verified_bps.push(json!({
+                                    "verified": false,
+                                    "line": raw,
+                                    "message": "invalid_line"
+                                }));
+                                continue;
+                            }
+                        };
                         match self
                             .code_server
                             .set_cow_line_breakpoint(mod_atom, req_line, true)
@@ -751,10 +854,10 @@ impl DapSession {
                         }
                     }
                 } else {
-                    for req_line in requested {
+                    for req in requested {
                         verified_bps.push(json!({
                             "verified": false,
-                            "line": req_line,
+                            "line": req.map_or_else(|raw| json!(raw), |l| json!(l)),
                             "message": "module_not_loaded"
                         }));
                     }
@@ -888,7 +991,7 @@ impl DapSession {
                     "command": cmd,
                     "body": {
                         "scopes": [
-                            { "name": "Registers & State", "variablesReference": 1, "expensive": false }
+                            { "name": "X registers & state", "variablesReference": 1, "expensive": false }
                         ]
                     }
                 }));
@@ -924,8 +1027,14 @@ impl DapSession {
                         "type": "event",
                         "event": "stopped",
                         "body": {
-                            "reason": if want_bp { "breakpoint" } else { "step" },
-                            "threadId": 1,
+                            "reason": if self.dap_turn_cursor == 0 {
+                                "entry"
+                            } else if want_bp {
+                                "breakpoint"
+                            } else {
+                                "step"
+                            },
+                            "threadId": self.stopped_thread_id(),
                             "allThreadsStopped": self.freeze_scope == FreezeScope::Node
                         }
                     }));
@@ -1035,8 +1144,12 @@ impl DapSession {
         for shard in &self.cluster.shards {
             for actor in shard.slots.iter().flatten() {
                 if let Some(cold) = actor.exec.cold_suspended.as_deref() {
+                    // Only lease suspenders belong to the debugger; a process the
+                    // debuggee suspended with `erlang:suspend_process/1` stays suspended.
                     for &suspender in &cold.suspended_by {
-                        extra_suspenders.push((actor.hot.pid, suspender));
+                        if matches!(suspender.as_pid(), Some((LEASE_SUSPENDER_SCHED, _, _))) {
+                            extra_suspenders.push((actor.hot.pid, suspender));
+                        }
                     }
                 }
             }
@@ -1136,23 +1249,9 @@ impl DapSession {
             Arc::clone(&self.atoms),
         );
         let pid = self.cluster.spawn_beam_mfa(&mod_s, &fun_s, &call_args);
-        let _ = self.cluster.dir.send_signal(
-            pid,
-            dreamvm_core_actor::SignalEnvelope::DebugControl(
-                dreamvm_core_actor::DebugControlOp::ArmBreak { on: true },
-            ),
-        );
-        let _ = self.cluster.dir.send_signal(
-            pid,
-            dreamvm_core_actor::SignalEnvelope::DebugControl(
-                dreamvm_core_actor::DebugControlOp::ArmShadow {
-                    head_cap: dreamvm_core_actor::SHADOW_HEAD_CAP,
-                    tail_cap: dreamvm_core_actor::SHADOW_TAIL_CAP,
-                    backtrace_depth: Some(32),
-                    include_in_beam_stacktrace: false,
-                },
-            ),
-        );
+        if self.arm_debuggee(pid).is_err() {
+            return false;
+        }
         self.target_pid = Some(pid);
         for shard in &mut self.cluster.shards {
             shard.drain_spawns_and_signals();
@@ -1165,15 +1264,19 @@ impl DapSession {
             }
             self.dap_turn_cursor += 1;
         }
-        true
+        // Replay is deterministic; a run that goes quiet early did not reach the
+        // checkpoint, so it must not be reported as a restore.
+        self.dap_turn_cursor == cp.turn
     }
 
     fn step_and_emit_stop(&mut self, out: &mut Vec<Value>) {
+        let mut quiescent = false;
         for _ in 0..10_000 {
             if self.cluster.dir.debug_freezes.has_active_leases() {
                 break;
             }
             if !self.cluster.step_one_cluster_turn(1_000) {
+                quiescent = true;
                 break;
             }
             self.dap_turn_cursor += 1;
@@ -1181,27 +1284,61 @@ impl DapSession {
                 self.capture_dap_slice_checkpoint(false);
             }
         }
+        let ev_seq = self.next_seq();
         if self.cluster.dir.debug_freezes.has_active_leases() {
             self.capture_dap_slice_checkpoint(true);
-            let ev_seq = self.next_seq();
             out.push(json!({
                 "seq": ev_seq,
                 "type": "event",
                 "event": "stopped",
                 "body": {
                     "reason": "breakpoint",
-                    "threadId": 1,
+                    "threadId": self.stopped_thread_id(),
                     "allThreadsStopped": self.freeze_scope == FreezeScope::Node
                 }
             }));
-        } else {
-            let ev_seq = self.next_seq();
+        } else if quiescent {
             out.push(json!({
                 "seq": ev_seq,
                 "type": "event",
                 "event": "terminated"
             }));
+        } else {
+            // The step budget ran out with work still runnable: the program has
+            // not terminated, so report a pause the client can continue from.
+            out.push(json!({
+                "seq": ev_seq,
+                "type": "event",
+                "event": "stopped",
+                "body": {
+                    "reason": "pause",
+                    "description": "step budget exhausted",
+                    "threadId": self.stopped_thread_id(),
+                    "allThreadsStopped": false
+                }
+            }));
         }
+    }
+
+    /// The `threads` id of the frozen lease holder, or of the launch target.
+    fn stopped_thread_id(&self) -> u64 {
+        let holder = self
+            .cluster
+            .dir
+            .debug_freezes
+            .active_leases()
+            .first()
+            .map(|l| l.holder_pid)
+            .or(self.target_pid);
+        holder
+            .and_then(|h| {
+                self.cluster
+                    .dir
+                    .all_live_pids()
+                    .iter()
+                    .position(|&p| p == h)
+            })
+            .map_or(1, |idx| idx as u64 + 1)
     }
 
     fn collect_dap_stack_frames(&self) -> Vec<Value> {
@@ -1304,7 +1441,6 @@ impl DapSession {
                 next_id += 1;
             }
         }
-        let _ = gate_bits::DEBUG_BREAK;
         frames
     }
 
@@ -1317,9 +1453,10 @@ impl DapSession {
         *next_id += 1;
         let m_s = self.atoms.resolve(sf.module_atom).unwrap_or_default();
         let f_s = self.atoms.resolve(sf.fun_atom).unwrap_or_default();
+        // Resolve the generation the frame recorded, not whichever one is active now.
         let loc = self.cluster.shards[0]
             .code_server
-            .get_active(sf.module_atom)
+            .get_by_id(sf.mod_id())
             .and_then(|m| {
                 let fd = m.function_containing_pc(sf.insn_pc)?;
                 m.location_at_pc(sf.insn_pc, fd.func_info_pc)
@@ -1978,4 +2115,89 @@ fn run_debug_arm_context(
         );
     }
     ExitCode::from(crate::EXIT_SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> DapSession {
+        DapSession::new(FreezeScope::Process, 0, false, &[])
+    }
+
+    fn one_response(session: &mut DapSession, req: Value) -> Value {
+        let (mut out, exit) = session.handle_dap_request(&req);
+        assert!(!exit);
+        out.remove(0)
+    }
+
+    fn launch_args(args: Value) -> Value {
+        json!({ "seq": 1, "command": "launch",
+                "arguments": { "module": "arith", "function": "add", "args": args } })
+    }
+
+    #[test]
+    fn request_without_command_is_rejected() {
+        let resp = one_response(&mut session(), json!({ "seq": 4, "type": "request" }));
+        assert_eq!(resp["success"], false);
+        assert_eq!(resp["request_seq"], 4);
+    }
+
+    #[test]
+    fn launch_rejects_arguments_it_cannot_convert() {
+        for bad in [
+            json!(["one"]),
+            json!([1, 2.5]),
+            json!([1_i64 << 62]),
+            json!("not-a-list"),
+        ] {
+            let mut s = session();
+            let resp = one_response(&mut s, launch_args(bad.clone()));
+            assert_eq!(resp["success"], false, "{bad}: {resp}");
+            assert!(s.target_pid.is_none(), "{bad}: nothing is spawned");
+        }
+    }
+
+    #[test]
+    fn launch_with_beam_path_resets_state_of_the_replaced_cluster() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut s = session();
+        s.target_pid = Some(RawWord::small(7));
+        s.dap_turn_cursor = 5;
+        s.active_leases.push(1);
+        let resp = one_response(
+            &mut s,
+            json!({ "seq": 1, "command": "launch",
+                    "arguments": { "beamPath": dir.path().to_str().unwrap() } }),
+        );
+        assert_eq!(resp["success"], true);
+        assert!(s.target_pid.is_none());
+        assert_eq!(s.dap_turn_cursor, 0);
+        assert!(s.active_leases.is_empty());
+        assert!(s.dap_checkpoints.is_empty());
+    }
+
+    #[test]
+    fn set_breakpoints_answers_every_requested_entry_in_order() {
+        let resp = one_response(
+            &mut session(),
+            json!({ "seq": 1, "command": "setBreakpoints", "arguments": {
+                "source": { "path": "nowhere.erl" },
+                "breakpoints": [{ "line": 3 }, {}, { "line": 5_000_000_000_u64 }] } }),
+        );
+        let bps = resp["body"]["breakpoints"].as_array().unwrap();
+        assert_eq!(bps.len(), 3);
+        assert_eq!(bps[0]["line"], 3);
+        assert!(bps[1]["line"].is_null());
+        assert_eq!(bps[2]["line"], 5_000_000_000_u64);
+    }
+
+    #[test]
+    fn recorded_source_names_outrank_inferred_file_stem_aliases() {
+        let mut index = SourceIndex::default();
+        index.inferred.insert("a.erl".into(), 1);
+        index.recorded.insert("a.erl".into(), 2);
+        assert_eq!(index.get("a.erl"), Some(2));
+        assert_eq!(index.get("missing.erl"), None);
+    }
 }
