@@ -676,7 +676,7 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         );
         // The unlink handshake starts only after the target has folded the
         // link, so it always retracts a real relationship.
-        rpc_call(
+        let unlinked = rpc_call(
             c1,
             "unlink_remote",
             vec![target.clone()],
@@ -684,10 +684,48 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         )
         .await
         .expect("unlink_remote on n1");
-        // Give the DOP_UNLINK_ID/ACK handshake time to drain before the
-        // target dies. (TODO: replace this fixed sleep with a readiness poll
-        // on the un-link propagation.)
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            atom_str(&unlinked).as_deref(),
+            Some("ok"),
+            "unlink_remote must complete on the coordinator"
+        );
+        // Unlink is asynchronous on the peer: wait until the target itself
+        // reports no links (the coordinator held the only one), rather than
+        // sleeping and hoping the DOP_UNLINK_ID/ACK handshake has drained.
+        let retired_by = Instant::now() + Duration::from_secs(15);
+        loop {
+            let links = rpc_call_mod(
+                c2,
+                "erlang",
+                "process_info",
+                vec![
+                    target.clone(),
+                    Term::Atom(Atom::from_utf8(b"links").unwrap()),
+                ],
+                "erlang:process_info/2 (unlink readiness)",
+            )
+            .await
+            .expect("process_info(Target, links) on n2");
+            let retired = matches!(
+                &links,
+                Term::Tuple(items) if matches!(
+                    items.as_slice(),
+                    [Term::Atom(tag), Term::Nil] if tag.as_str() == "links"
+                ) || matches!(
+                    items.as_slice(),
+                    [Term::Atom(tag), Term::List { elements, .. }]
+                        if tag.as_str() == "links" && elements.is_empty()
+                )
+            );
+            if retired {
+                break;
+            }
+            assert!(
+                Instant::now() < retired_by,
+                "the target on n2 must retire its link after unlink; process_info said {links:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         rpc_call(
             c2,
             "kill_target",

@@ -82,9 +82,11 @@ fn beam_triggered_connect_node_and_ping() {
     );
 
     // Baseline sanity: n1 is NOT yet connected to n2/n3 (isolated boot).
-    let before = lab.rpc(n1, "erlang", "nodes", &[]).unwrap_or_default();
+    let before = lab
+        .nodes_within(n1, Duration::from_secs(30))
+        .expect("n1's erlang:nodes() baseline must be observed");
     assert!(
-        !before.contains(n2) && !before.contains(n3),
+        !before.iter().any(|n| n == n2 || n == n3),
         "n1 must start ISOLATED (no auto-mesh); got nodes()={before:?}"
     );
 
@@ -98,7 +100,9 @@ fn beam_triggered_connect_node_and_ping() {
     );
     let after_connect = lab.await_nodes_contains(n1, n2, Duration::from_secs(15));
     assert!(
-        after_connect.contains(n2),
+        after_connect
+            .as_ref()
+            .is_ok_and(|v| v.iter().any(|n| n == n2)),
         "after BEAM connect_node, n1's erlang:nodes() must list {n2}, got {after_connect:?}"
     );
 
@@ -112,7 +116,7 @@ fn beam_triggered_connect_node_and_ping() {
     );
     let after_ping = lab.await_nodes_contains(n1, n3, Duration::from_secs(15));
     assert!(
-        after_ping.contains(n3),
+        after_ping.as_ref().is_ok_and(|v| v.iter().any(|n| n == n3)),
         "after BEAM net_adm:ping, n1's erlang:nodes() must list {n3}, got {after_ping:?}"
     );
 
@@ -127,6 +131,6 @@ fn beam_triggered_connect_node_and_ping() {
 
     println!(
         "beam_triggered_connect_diff: connect_node->{conn} ping->{ping} \
-         unreachable->{pang}; nodes after connect={after_connect}, after ping={after_ping}"
+         unreachable->{pang}; nodes after connect={after_connect:?}, after ping={after_ping:?}"
     );
 }

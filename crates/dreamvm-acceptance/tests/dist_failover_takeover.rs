@@ -2,9 +2,12 @@
 //!
 //! # What this proves (when green)
 //!
-//! Under OTP 29.0.5 (`lib/kernel/src/dist_ac.erl:670-709`), `dist_ac` does not
-//! move a failover'd distributed application back to the higher-priority primary
-//! on `{nodeup, Node}`. A healed partition leaves the application running on
+//! In OTP's `dist_ac` (`handle_info/2` in `lib/kernel/src/dist_ac.erl`), the
+//! `{nodeup, Node}` messages delivered by `net_kernel:monitor_nodes/1` have no
+//! clause of their own and fall through to the generic `handle_info(_, S)`
+//! no-op, so a failover'd distributed application is not moved back to the
+//! higher-priority primary. This is read from the source, not from a stored
+//! oracle; the expectations below are literal. A healed partition leaves the application running on
 //! both nodes until a node restarts or explicit takeover is invoked.
 //!
 //! Lifecycle under test:
@@ -13,13 +16,16 @@
 //!   * **step 2 -- partition & failover:** link between n1 and n2 is severed via
 //!     `erlang:disconnect_node/1`. Both report disconnected. n2 receives `{nodedown, n1}`,
 //!     re-elects itself, and fails over -> `r5_dist_app` becomes `running` on n2
-//!     (n1 also continues running its copy during the partition).
+//!     while n1 keeps running its own copy during the partition.
 //!   * **step 3 -- healed partition parity:** n1 and n2 reconnect via
 //!     `net_kernel:connect_node/1`. Both nodes receive `{nodeup, _}`.
-//!     `dreamvm_dist_ac` ignores `{nodeup, _}` per OTP `dist_ac.erl:708`, so `r5_dist_app`
-//!     REMAINS `running` on both nodes (no automatic hand-back). An explicit
-//!     takeover call on n1 while already running locally returns
-//!     `{error, {already_running_locally, ...}}` per OTP `dist_ac.erl:336-337`.
+//!     `dreamvm_dist_ac` ignores `{nodeup, _}` like OTP's generic fallthrough clause, so
+//!     `r5_dist_app` REMAINS `running` on both nodes (no automatic hand-back).
+//!     An explicit takeover call on a node already running the application
+//!     locally returns `{error, {already_running_locally, r5_dist_app}}` (the
+//!     `takeover_application` clause of OTP's `dist_ac`). Those calls are
+//!     synchronous requests to each node's `dist_ac`, so they also mark the point
+//!     where its earlier `{nodeup, _}` has been handled.
 //!   * **step 4 -- recovery via primary restart:** n1 restarts, executing
 //!     `sync_dacs` and `do_start_application_req` takeover against n2 per OTP
 //!     `dist_ac.erl:831-837`. n1 starts the app as primary and broadcasts
@@ -108,6 +114,14 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
         "step 2: after partition, r5_dist_app must FAIL OVER to n2 (running). Got {f2:?}"
     );
 
+    // The primary keeps its own copy while the cut is in force.
+    let p1 = lab.app_status("r5_dist_app", n1);
+    assert_eq!(
+        p1.as_deref(),
+        Some("running"),
+        "step 2: during the partition r5_dist_app must keep RUNNING on n1. Got {p1:?}"
+    );
+
     // --- step 3: heal partition -> verify NO automatic hand-back ------------
     let reconnected = lab.connect_peer(n2, n1);
     assert!(
@@ -119,11 +133,29 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
         "step 3: nodes must reconnect mesh"
     );
 
-    // Give time for any unexpected {nodeup, _} hand-back message to be processed
-    std::thread::sleep(Duration::from_millis(1500));
+    // A takeover request is a synchronous call to the node's own `dist_ac`,
+    // which handled its `{nodeup, _}` before it (the connection was up before
+    // the request was issued). Each node already runs the application locally,
+    // so each must refuse with the exact error tuple; that also replaces a
+    // fixed delay as the boundary after which the status samples below are
+    // taken. OTP `dist_ac` has the same refusal for an application running
+    // locally.
+    let refused = "{error,{already_running_locally,r5_dist_app}}";
+    for node in [n1, n2] {
+        let takeover_local = lab.rpc(
+            node,
+            "application",
+            "takeover",
+            &["r5_dist_app", "permanent"],
+        );
+        assert_eq!(
+            takeover_local.as_ref().map(String::as_str),
+            Ok(refused),
+            "step 3: takeover on {node} while already running locally must be refused"
+        );
+    }
 
-    // Parity check: both n1 and n2 MUST report running!
-    // Per OTP dist_ac.erl:708, {nodeup, Node} is ignored and does NOT hand back the app.
+    // Parity check: both n1 and n2 MUST still report running.
     let h1 = lab.app_status("r5_dist_app", n1);
     let h2 = lab.app_status("r5_dist_app", n2);
     assert_eq!(
@@ -135,17 +167,7 @@ fn dist_failover_healed_partition_no_auto_handback_until_explicit_takeover() {
         h2.as_deref(),
         Some("running"),
         "step 3: after partition heal, r5_dist_app must REMAIN RUNNING on n2 \
-         (no automatic hand-back on nodeup, matching OTP dist_ac.erl:708). Got {h2:?}"
-    );
-
-    // Calling takeover on n1 while already local returns {error, {already_running_locally, ...}}
-    // per OTP dist_ac.erl:336-337.
-    let takeover_local = lab.rpc(n1, "application", "takeover", &["r5_dist_app", "permanent"]);
-    assert!(
-        takeover_local
-            .as_ref()
-            .is_ok_and(|r| r.contains("already_running_locally")),
-        "step 3: takeover on n1 while already running locally must report already_running_locally: {takeover_local:?}"
+         (no automatic hand-back on nodeup). Got {h2:?}"
     );
 
     // --- step 4: recovery via primary restart -------------------------------

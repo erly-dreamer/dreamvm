@@ -40,7 +40,7 @@
 mod harness;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness::cluster_lab::{self, ClusterLab, NodeSpec};
 
@@ -48,10 +48,12 @@ const DREAM: &str = "sodream@127.0.0.1";
 const CBEAM: &str = "socbeam@127.0.0.1";
 const TARGET: &str = "sotarget@127.0.0.1";
 
-/// Whether the printed reply holds `observation` as a whole atom, so a
-/// fragment of one observation cannot satisfy another.
+/// Whether the printed reply is exactly the atom `observation` (bare, or
+/// quoted as `io_lib:write/1` prints an atom that needs it). Every driver
+/// function returns a single atom, so a different reply shape, or an atom
+/// nested inside one, is not a match.
 fn says(reply: &str, observation: &str) -> bool {
-    harness::has_atom(reply, observation)
+    reply == observation || reply == format!("'{observation}'")
 }
 
 fn drive(lab: &ClusterLab, node: &str, func: &str, args: &[&str]) -> String {
@@ -59,14 +61,18 @@ fn drive(lab: &ClusterLab, node: &str, func: &str, args: &[&str]) -> String {
         .unwrap_or_else(|e| panic!("signal_order_driver:{func} on {node} failed: {e}"))
 }
 
-/// Boot the three-node lab. Returns `(lab, scratch)`; `scratch` outlives the
-/// lab because the C BEAM nodes lazily load the driver's `.beam` bytes from it.
-fn boot_lab(tag: &str) -> Option<(ClusterLab, PathBuf)> {
+/// Boot the three-node lab. Returns `(scratch, lab)`; `scratch` is declared
+/// first so it is removed after the lab on every exit, including an assertion
+/// unwind, because the C BEAM nodes lazily load the driver's `.beam` bytes
+/// from it.
+fn boot_lab(tag: &str) -> Option<(tempfile::TempDir, ClusterLab)> {
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/signal_order/signal_order_driver.erl");
-    let scratch =
-        std::env::temp_dir().join(format!("dist-signal-order-{tag}-{}", std::process::id()));
-    let driver_ebin = cluster_lab::compile_fixture(&src, &scratch.join("ebin"))?;
+    let scratch = tempfile::Builder::new()
+        .prefix(&format!("dist-signal-order-{tag}-"))
+        .tempdir()
+        .expect("create signal-order scratch dir");
+    let driver_ebin = cluster_lab::compile_fixture(&src, &scratch.path().join("ebin"))?;
 
     let specs = [
         NodeSpec::dream(DREAM)
@@ -75,14 +81,13 @@ fn boot_lab(tag: &str) -> Option<(ClusterLab, PathBuf)> {
         NodeSpec::cbeam(CBEAM).extra_ebins([driver_ebin.clone()]),
         NodeSpec::cbeam(TARGET).extra_ebins([driver_ebin.clone()]),
     ];
-    let Some(lab) = ClusterLab::boot(&specs) else {
-        let _ = std::fs::remove_dir_all(&scratch);
-        return None;
-    };
+    let lab = ClusterLab::boot(&specs)?;
 
+    // One readiness window covers all three nodes.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let up: Vec<bool> = [DREAM, CBEAM, TARGET]
         .iter()
-        .map(|n| lab.await_ping(n, Duration::from_secs(120)))
+        .map(|n| lab.await_ping(n, deadline.saturating_duration_since(Instant::now())))
         .collect();
     if !up.iter().any(|u| *u) {
         panic!("dist_signal_order_diff/{tag}: no node answered `cluster ping`");
@@ -91,13 +96,13 @@ fn boot_lab(tag: &str) -> Option<(ClusterLab, PathBuf)> {
         up.iter().all(|u| *u),
         "all three nodes must answer `cluster ping`; got {up:?} for [{DREAM}, {CBEAM}, {TARGET}]"
     );
-    Some((lab, scratch))
+    Some((scratch, lab))
 }
 
 /// Run one scenario from DREAM and from C BEAM against the C BEAM receiver,
 /// assert the oracle's own answer, then require DREAM to match it.
 fn scenario(function: &str, expected: &str) {
-    let Some((lab, scratch)) = boot_lab(function) else {
+    let Some((_scratch, lab)) = boot_lab(function) else {
         return;
     };
     let dream_tag = format!("{function}_dream");
@@ -123,9 +128,6 @@ fn scenario(function: &str, expected: &str) {
         "DREAM and C BEAM must put {function}'s signals on the wire in the same \
          order.\nDREAM: {dream}\nC BEAM (oracle): {cbeam}"
     );
-
-    drop(lab);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// `exit(R, first), R ! second` to a trapping `R`: the exit signal is first.

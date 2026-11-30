@@ -57,6 +57,22 @@ fn transient_probe_name() -> String {
 /// only after it has connected, so the child needs a parent bound as well.
 const RPC_BUDGET: Duration = Duration::from_secs(60);
 
+/// Why a `cluster rpc` child returned no reply.
+#[derive(Debug)]
+pub enum RpcFailure {
+    /// The prober timed out or could not connect to the node.
+    Transport(String),
+    /// The call, its arguments or the prober's output failed.
+    Call(String),
+}
+
+impl std::fmt::Display for RpcFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Transport(e) | Self::Call(e)) = self;
+        f.write_str(e)
+    }
+}
+
 /// Wall-clock bound on one fixture compile.
 const COMPILE_BUDGET: Duration = Duration::from_secs(45);
 
@@ -835,6 +851,21 @@ impl ClusterLab {
         args: &[&str],
         budget: Duration,
     ) -> Result<String, String> {
+        self.rpc_classified(node, m, f, args, budget)
+            .map_err(|e| e.to_string())
+    }
+
+    /// [`rpc_within`](Self::rpc_within) that keeps apart a prober that could not
+    /// reach the node (worth retrying with a fresh prober) from every other
+    /// failure.
+    pub fn rpc_classified(
+        &self,
+        node: &str,
+        m: &str,
+        f: &str,
+        args: &[&str],
+        budget: Duration,
+    ) -> Result<String, RpcFailure> {
         let probe_name = transient_probe_name();
         let mut cmd = Command::new(&self.bin);
         cmd.arg("cluster")
@@ -853,21 +884,30 @@ impl ClusterLab {
         }
         let out = dreamvm_test::toolchain::run_bounded(cmd, budget);
         if out.timed_out {
-            return Err(format!(
+            return Err(RpcFailure::Transport(format!(
                 "cluster rpc {m}:{f} on {node} outlived {budget:?}: {}",
                 out.stderr.trim()
-            ));
+            )));
         }
         if !out.status.success() {
-            return Err(format!(
+            let detail = format!(
                 "cluster rpc {m}:{f} on {node} exited {:?}: {}",
                 out.status.code(),
                 out.stderr.trim()
-            ));
+            );
+            // The CLI prints this when the dial or handshake fails; any other
+            // nonzero exit is the call or its arguments failing.
+            return Err(if out.stderr.contains("could not connect to") {
+                RpcFailure::Transport(detail)
+            } else {
+                RpcFailure::Call(detail)
+            });
         }
         let line = out.stdout.trim().to_owned();
         if line.is_empty() {
-            return Err(format!("cluster rpc {m}:{f} on {node} produced no output"));
+            return Err(RpcFailure::Call(format!(
+                "cluster rpc {m}:{f} on {node} produced no output"
+            )));
         }
         Ok(line)
     }
@@ -928,42 +968,69 @@ impl ClusterLab {
         (a, b)
     }
 
-    /// Poll `node`'s own `erlang:nodes()` (over `cluster rpc`) until it lists
-    /// `peer`, or the timeout passes. Returns the last view seen.
-    pub fn await_nodes_contains(&self, node: &str, peer: &str, timeout: Duration) -> String {
+    /// `node`'s own `erlang:nodes()` (over `cluster rpc`) as complete node names.
+    ///
+    /// This is the node's own vantage. `cluster nodes` reports the TRANSIENT
+    /// prober's connection pool, which only ever holds the target, so it can
+    /// never witness a DREAM-daemon <-> C-BEAM link; only each node's own
+    /// `nodes()` does. The reply is the printed list (`['a@h','b@h']` / `[]`),
+    /// decoded here so callers compare whole names. `Err` means no view was
+    /// obtained (failed dial, timeout, or an unparseable reply), which is never
+    /// a statement about connectivity.
+    pub fn nodes_within(&self, node: &str, budget: Duration) -> Result<Vec<String>, String> {
+        let reply = self.rpc_within(node, "erlang", "nodes", &[], budget)?;
+        let inner = reply
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .ok_or_else(|| format!("erlang:nodes() on {node} is not a list: {reply:?}"))?;
+        Ok(inner
+            .split(',')
+            .map(|n| n.trim().trim_matches('\'').to_owned())
+            .filter(|n| !n.is_empty())
+            .collect())
+    }
+
+    /// Poll `node`'s `erlang:nodes()` until it lists exactly `peer`, or the
+    /// timeout passes. Returns the last view obtained, or the last error when
+    /// none was.
+    pub fn await_nodes_contains(
+        &self,
+        node: &str,
+        peer: &str,
+        timeout: Duration,
+    ) -> Result<Vec<String>, String> {
         let deadline = Instant::now() + timeout;
-        let mut view = String::new();
-        while Instant::now() < deadline {
-            view = self.rpc(node, "erlang", "nodes", &[]).unwrap_or_default();
-            if view.contains(peer) {
-                break;
+        loop {
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .min(RPC_BUDGET);
+            let view = self.nodes_within(node, left);
+            if view.as_ref().is_ok_and(|v| v.iter().any(|n| n == peer))
+                || Instant::now() >= deadline
+            {
+                return view;
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        view
     }
 
-    /// Whether `node`'s OWN dist connection set -- its authoritative
-    /// `erlang:nodes()`, queried via `cluster rpc` -- currently lists `peer`.
+    /// Whether `node`'s own connection set currently lists `peer` by its
+    /// complete name. A failed query counts as "not connected" so a positive
+    /// poll just retries; negative polls use [`await_peer_disconnected`], which
+    /// needs an obtained view.
     ///
-    /// This is the node's own vantage. `cluster nodes`
-    /// reports the TRANSIENT prober's connection pool: the prober dials the
-    /// target and never learns the target's other peers, so its set is always
-    /// just `[target]` -- it can never witness a DREAM-daemon <-> C-BEAM link.
-    /// The cross-node differentials need to know that link actually formed, and
-    /// only each node's own `nodes()` reveals it. The reply is the printed term
-    /// (`[peer]` / `[]`); a substring match on the fully-qualified `peer` name
-    /// is unambiguous (node names are `name@host`). A failed dial counts as "not
-    /// connected" so the caller's poll just retries.
+    /// [`await_peer_disconnected`]: Self::await_peer_disconnected
     pub fn peer_connected(&self, node: &str, peer: &str) -> bool {
         self.peer_connected_within(node, peer, RPC_BUDGET)
     }
 
     fn peer_connected_within(&self, node: &str, peer: &str, budget: Duration) -> bool {
-        match self.rpc_within(node, "erlang", "nodes", &[], budget) {
-            Ok(reply) => reply.contains(peer),
-            Err(_) => false,
-        }
+        self.peer_listed_within(node, peer, budget) == Ok(true)
+    }
+
+    /// `Ok(listed)` only when a view of `node`'s `nodes()` was obtained.
+    fn peer_listed_within(&self, node: &str, peer: &str, budget: Duration) -> Result<bool, String> {
+        Ok(self.nodes_within(node, budget)?.iter().any(|n| n == peer))
     }
 
     /// Poll until both nodes report the other in their live connection set.
@@ -987,7 +1054,8 @@ impl ClusterLab {
         }
     }
 
-    /// Poll until both nodes report the other disconnected.
+    /// Poll until both nodes, each in an obtained view, report the other
+    /// disconnected. A failed query never counts as a disconnect.
     pub fn await_peer_disconnected(&self, first: &str, second: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
@@ -996,8 +1064,8 @@ impl ClusterLab {
                     .saturating_duration_since(Instant::now())
                     .min(RPC_BUDGET)
             };
-            if !self.peer_connected_within(first, second, left())
-                && !self.peer_connected_within(second, first, left())
+            if self.peer_listed_within(first, second, left()) == Ok(false)
+                && self.peer_listed_within(second, first, left()) == Ok(false)
             {
                 return true;
             }
