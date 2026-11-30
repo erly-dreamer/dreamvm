@@ -7405,8 +7405,8 @@ impl GrainHost {
     }
 
     /// Merges the stored branches of `key` into its main copy on this node, activating the
-    /// main copy here when `activate` is set. `None` when the main copy is not running here
-    /// and `activate` is not set.
+    /// main copy here when `activate` is set. `None` when the main copy is not running here,
+    /// or its type is not registered here, and `activate` is not set.
     #[cfg(feature = "tokio")]
     async fn merge_on_this_node(
         self: &Arc<Self>,
@@ -7437,7 +7437,12 @@ impl GrainHost {
         if self.beam.get_type(&key.grain_type).is_some() {
             return self.merge_beam_on_this_node(key, activate);
         }
-        Err(GrainError::GrainNotFound)
+        // A type this node does not host may still run on another node.
+        if activate {
+            Err(GrainError::GrainNotFound)
+        } else {
+            Ok(None)
+        }
     }
 
     /// An Erlang or Elixir grain's main copy merges the stored branches only as it
@@ -12711,9 +12716,7 @@ mod healed_branch_tests {
         };
 
         main_host.quorum().set_voters(3, 2);
-        let main = main_host
-            .resolve_or_activate_sync(&key)
-            .expect("main copy");
+        let main = main_host.resolve_or_activate_sync(&key).expect("main copy");
         assert!(call(&main, 100).is_ok());
 
         host.quorum().set_voters(3, 1);

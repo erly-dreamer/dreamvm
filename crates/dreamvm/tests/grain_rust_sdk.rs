@@ -2693,10 +2693,13 @@ mod cluster_sdk_tests {
                 .node()
                 .register_grain::<ShortLeaseConsistencyGrain>(Arc::clone(&store))
                 .expect("register lease grain");
-            member
-                .node()
-                .register_grain::<SnapshotHitCounter>(Arc::clone(&store))
-                .expect("register counter");
+            // The third node does not host the counter; it still reaches it, as a caller.
+            if member.name() != third {
+                member
+                    .node()
+                    .register_grain::<SnapshotHitCounter>(Arc::clone(&store))
+                    .expect("register counter");
+            }
             enable_cluster_grains(member, voters.iter().cloned())
                 .await
                 .expect("enable_cluster_grains");
