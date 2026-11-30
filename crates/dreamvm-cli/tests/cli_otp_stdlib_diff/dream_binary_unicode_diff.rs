@@ -44,6 +44,10 @@
 //!   `{incomplete,_,_}` shapes (a known divergence-prone surface), including
 //!   surrogate, negative, and bignum list elements and the nested `Rest`.
 //! - `characters_to_list/1,2`: same shape families.
+//! - The remainders of the conversions OTP runs in `unicode.erl` (UTF-16 and
+//!   UTF-32 input, output other than UTF-8): failing integers, fragments
+//!   joined across binaries, and binaries longer than 8,192 bytes converted
+//!   in parts, including errors in a later part.
 //! - `bom_to_encoding/1` for all BOM prefixes.
 //! - `encoding_to_bom/1` for `utf8`, `{utf16,big}`, `{utf16,little}`,
 //!   `{utf32,big}`, `{utf32,little}`.
@@ -439,6 +443,101 @@ main(_) ->
     Pr("ctb_held_bad_then_int",    unicode:characters_to_binary([<<$a, 16#E2, $x>>, $z])),
     Pr("ctb_held_bad_then_bin",    unicode:characters_to_binary([<<$a, 16#F5>>, <<$y, $z>>])),
     Pr("ctb3_end_surrogate_lead",  unicode:characters_to_binary([<<$a, 16#ED, 16#A0>>], utf8, utf16)),
+
+    %% --- remainders of the conversions OTP runs in unicode.erl ---
+    %% UTF-16 or UTF-32 input, or output other than UTF-8. `ml_map/3` wraps a
+    %% failing integer in a list, joins a held fragment with the bytes that
+    %% complete it into a binary of its own, and converts a binary longer
+    %% than 8,192 bytes as parts. Large binaries print as size and hash.
+    Sum = fun Sum(B) when is_binary(B), byte_size(B) > 12 ->
+                  {bin, byte_size(B), erlang:phash2(B)};
+              Sum([H | T]) -> [Sum(H) | Sum(T)];
+              Sum(T) when is_tuple(T) -> list_to_tuple([Sum(E) || E <- tuple_to_list(T)]);
+              Sum(X) -> X
+          end,
+    Pe = fun(Tag, F) -> Pr(Tag, Sum(Bg(F))) end,
+    C3 = fun(D, I, O) -> fun() -> unicode:characters_to_binary(D, I, O) end end,
+    C2 = fun(D, I) -> fun() -> unicode:characters_to_binary(D, I) end end,
+    L2 = fun(D, I) -> fun() -> unicode:characters_to_list(D, I) end end,
+    Pe("erl_int_latin1",          C3([300, 98], utf8, latin1)),
+    Pe("erl_int_surrogate_utf16", C3([16#D800, 98], utf8, utf16)),
+    Pe("erl_int_neg_latin1",      C3([-1, 98], unicode, latin1)),
+    Pe("erl_int_negbig_latin1",   C3([-(1 bsl 70), 98], unicode, latin1)),
+    Pe("erl_int_neg_utf16",       C3([-1, 98], unicode, utf16)),
+    Pe("erl_int_big_utf16",       C3([1 bsl 70, 98], unicode, utf16)),
+    Pe("erl_int_nested",          C3([[97, 300], 98], unicode, latin1)),
+    Pe("erl_int_improper",        C3([<<"a">>, [97, 300 | <<"x">>]], unicode, latin1)),
+    Pe("erl_int_ctl2_utf16",      L2([16#110000, 98], utf16)),
+    Pe("erl_int_ctb2_utf16",      C2([16#110000, 98], utf16)),
+    Pe("erl_int_latin1_utf16",    C3([300, 98], latin1, utf16)),
+    Pe("erl_int_latin1_latin1",   C3([97, 300], latin1, latin1)),
+    Pe("erl_join_err",            C2([<<216>>, <<0, 0, 98>>], utf16)),
+    Pe("erl_join_err_trailing",   C2([<<216>>, <<0, 0, 98, 0, 99>>], utf16)),
+    Pe("erl_join_err_nested",     C2([<<216>>, [<<0, 0, 98>>]], utf16)),
+    Pe("erl_join_ctl2",           L2([<<216>>, <<0, 0, 98>>], utf16)),
+    Pe("erl_pend_int",            C2([<<216>>, 98], utf16)),
+    Pe("erl_pend_int_nested",     C2([<<216>>, [98]], utf16)),
+    Pe("erl_pend_int_outer",      C2([[<<216>>], 98], utf16)),
+    Pe("erl_pend_big",            C2([<<216>>, 1 bsl 70], utf16)),
+    Pe("erl_pend_neg_latin1",     C3([<<16#C3>>, -1], utf8, latin1)),
+    Pe("erl_pend_gather_int",     C2([<<216>>, <<0>>, <<0>>, 98], utf16)),
+    Pe("erl_pend_gather_end",     C2([<<216>>, <<0>>, <<0>>], utf16)),
+    Pe("erl_pend_empty_int",      C2([<<216>>, [], <<>>, 98], utf16)),
+    Pe("erl_pend_utf32_out",      C3([<<216>>, 98], utf16, utf32)),
+    Pe("erl_utf8_gather_end",     C3([<<16#E0>>, <<16#41>>], utf8, latin1)),
+    Pe("erl_utf8_join_err",       C3([<<16#E0>>, <<16#41, 16#42>>], utf8, latin1)),
+    Pe("erl_utf8_join_ok",        C3([<<16#C3>>, <<16#A9, $x>>], utf8, latin1)),
+    Pe("erl_utf8_join_range",     C3([<<16#E2>>, <<16#82, 16#AC>>], utf8, latin1)),
+    Pe("erl_utf8_join_range_tail", C3([<<16#E2>>, <<16#82, 16#AC, $z>>, 98], utf8, latin1)),
+    Pe("erl_le_chain_ok",         C2([<<0>>, <<16#D8, 0, 16#DC>>], {utf16, little})),
+    Pe("erl_le_chain_err",        C2([<<0>>, <<16#D8, 0, 0>>], {utf16, little})),
+    Pe("erl_utf32_join_err",      C2([<<0, 0>>, <<16#D8, 0, 1, 2>>], utf32)),
+    Pe("erl_tail_join",           C2([<<216>> | <<0, 0, 98>>], utf16)),
+    Pe("erl_tail_err",            C2([<<0, 97>> | <<16#DC, 0, 0, 98>>], utf16)),
+    Pe("erl_tail_regather",       C2([<<216>>, <<0, 0>> | <<99>>], utf16)),
+    Pe("erl_tail_regather_ok",    C2([<<216>>, <<0>> | <<16#DC, 0, 0, 98>>], utf16)),
+    Pe("erl_tail_absorb",         C2([<<216>> | <<0>>], utf16)),
+    Pe("erl_top_err",             C2(<<0, 97, 16#DC, 0, 0, 98>>, utf16)),
+    Pe("erl_list_err",            C2([<<0, 97, 16#DC, 0, 0, 98>>, 99], utf16)),
+    Pe("erl_empty_bins",          C2([<<>>, [<<>>], <<0, 97>> | <<>>], utf16)),
+    Bad = fun(N, At) -> <<(binary:copy(<<"a">>, At))/binary, 255,
+                          (binary:copy(<<"b">>, N - At - 1))/binary>> end,
+    Pe("erl_part_err_first",      C3([Bad(9001, 1), 122], utf8, latin1)),
+    Pe("erl_part_top_err_first",  C3(Bad(9001, 1), utf8, latin1)),
+    Pe("erl_part_top_err_last",   C3(Bad(9001, 8500), utf8, latin1)),
+    Pe("erl_part_err_last",       C3([Bad(9001, 8500), 122], utf8, latin1)),
+    Pe("erl_part_err_middle",     C3([Bad(20000, 9000), 122], utf8, latin1)),
+    Pe("erl_part_err_start",      C3([Bad(20000, 5), 122], utf8, latin1)),
+    Pe("erl_part_tail",           C3([97 | Bad(9001, 3)], utf8, latin1)),
+    Pe("erl_part_nested",         C3([[Bad(9001, 9000)], 1], utf8, latin1)),
+    Pe("erl_part_ctl2_le",        L2([Bad(9001, 1), 122], {utf16, little})),
+    U16 = fun(N) -> binary:copy(<<0, $a>>, N) end,
+    Straddle = fun(BadAt) ->
+                   B0 = <<(U16(4095))/binary, 16#D8, 0, 16#DC, 0, (U16(5902))/binary>>,
+                   <<Pre:BadAt/binary, _:2/binary, Post/binary>> = B0,
+                   <<Pre/binary, 16#DC, 0, Post/binary>>
+               end,
+    [Pe("erl_part_shift_" ++ integer_to_list(At), C2([Straddle(At), 122], utf16))
+     || At <- [16384, 16388, 16390]],
+    Pe("erl_part_join_err",
+       C2([<<(U16(4095))/binary, 16#D8, 0, 0, $x, (U16(10))/binary>>, 122], utf16)),
+    Pe("erl_part_incomplete",     C2(<<(U16(4500))/binary, 0>>, utf16)),
+    Pe("erl_part_incomplete_list", C2([<<(U16(4500))/binary, 0>>], utf16)),
+    Pe("erl_part_le_chain",
+       C2([<<(binary:copy(<<"a", 0>>, 4095))/binary, 1, 16#D8, 0, 16#DC, $b, 0, 255>>],
+          {utf16, little})),
+    Pe("erl_part_utf32_err",
+       C2([<<(binary:copy(<<0, 0, 0, $a>>, 3000))/binary, 0, 17, 0, 0>>, 7], utf32)),
+    Pe("erl_part_ctl2_err",       L2([<<(U16(5000))/binary, 16#DC, 0, 0, 1>>, 122], utf16)),
+    A8 = fun(N) -> binary:copy(<<"a">>, N) end,
+    Pe("erl_part_utf8_join_then_err",
+       C3([<<(A8(8191))/binary, 16#C3, 16#A9, (A8(8191))/binary, 255, "zz">>], utf8, latin1)),
+    Pe("erl_part_utf8_join_range",
+       C3([<<(A8(8191))/binary, 16#E2, 16#82, 16#AC, "tail">>, 9], utf8, latin1)),
+    Pe("erl_part_utf8_incomplete", C3(<<(A8(8191))/binary, 16#E2, 16#82>>, utf8, latin1)),
+    Pe("erl_part_utf8_gather_end", C3(<<(A8(8191))/binary, 16#E2, 16#41>>, utf8, latin1)),
+    Pe("erl_part_utf8_valid",     C3([<<(A8(9000))/binary, 16#C3, 16#A9>>, <<"x">>], utf8, latin1)),
+    Pe("erl_part_utf16_out",      C3([<<(A8(20000))/binary, 255>>], latin1, utf16)),
 
     %% --- unicode:characters_to_list/{1,2} ---
     Pr("ctl1_ascii",   unicode:characters_to_list(<<"hello">>)),

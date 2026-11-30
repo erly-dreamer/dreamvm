@@ -2901,8 +2901,8 @@ fn parse_uni_enc(heap: &HeapMut<'_>, atoms: &AtomTable, w: RawWord) -> Option<Un
     }
 }
 
-/// Up to 3 undecoded trailing bytes from a preceding binary leaf in a
-/// multi-byte input encoding (`utf8`, `utf16`, `utf32`).
+/// Up to 4 bytes of one character: a fragment held for the bytes that complete
+/// it, or a character joined from such a fragment.
 #[derive(Clone, Copy, Default)]
 struct PendingBytes {
     buf: [u8; 4],
@@ -2932,340 +2932,146 @@ impl PendingBytes {
 
     #[inline]
     fn set(&mut self, bytes: &[u8]) {
-        debug_assert!(bytes.len() <= 3);
-        let n = bytes.len().min(3);
-        self.buf[..n].copy_from_slice(&bytes[..n]);
-        self.len = n as u8;
+        self.clear();
+        self.extend(bytes);
+    }
+
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        let start = self.len();
+        debug_assert!(start + bytes.len() <= 4);
+        let n = bytes.len().min(4 - start);
+        self.buf[start..start + n].copy_from_slice(&bytes[..n]);
+        self.len = (start + n) as u8;
     }
 }
 
-/// The unconverted remainder of chardata, as `erl_unicode.c` returns it: the
-/// failing element's list cell, or a binary's undecoded bytes consed onto that
-/// list's tail, wrapped once in each enclosing list's tail, with any preceding
-/// pending binary fragment put in front at the outside.
+/// The unconverted remainder of chardata: `pieces` consed onto `tail` at the
+/// level of the failing element, or the single piece itself when `tail` is
+/// `None`, then wrapped once in each enclosing list's tail. A fragment the
+/// `erl_unicode.c` BIFs held before the failure goes in front, outside all
+/// of that, as `[Fragment, Rest]`.
 struct UniRest {
-    pending_prefix: Option<PendingBytes>,
-    head: UniRestHead,
+    pieces: Vec<RestPiece>,
+    tail: Option<RawWord>,
     /// The tails of the enclosing lists, innermost last.
     enclosing: Vec<RawWord>,
+    held_fragment: Option<PendingBytes>,
 }
 
-enum UniRestHead {
-    /// The list cell whose head is the failing code point.
-    Cell(RawWord),
-    /// A binary leaf's undecoded bytes from byte `from` on, and the tail of
-    /// the list holding the leaf.
-    Suffix {
+enum RestPiece {
+    /// The one-element list holding an input term.
+    Singleton(RawWord),
+    /// Bytes that are not a range of one input binary.
+    Bytes(PendingBytes),
+    /// Bytes `from..to` of a binary leaf.
+    Leaf {
         leaf: RawWord,
         from: usize,
-        tail: Option<RawWord>,
-    },
-    /// A split scalar that decoded validly but failed the output encoding
-    /// range (e.g., `> 255` for `latin1`), the rest of the leaf after it from
-    /// byte `from`, and the list tail.
-    Split {
-        scalar: Vec<u8>,
-        leaf: RawWord,
-        from: usize,
-        tail: Option<RawWord>,
+        to: usize,
     },
 }
 
-/// Bytes `from..` of a whole-byte binary leaf: the leaf itself from `0`,
-/// otherwise a sub-binary of it, or `None` when nothing is left.
-fn leaf_suffix(heap: &mut HeapMut<'_>, leaf: RawWord, from: usize) -> Option<RawWord> {
-    let (_, _, bits) = unwrap_bit_window_in_heap(heap, leaf)?;
-    let rest_bits = bits.checked_sub(from * 8).filter(|&b| b > 0)?;
-    if from == 0 {
-        return Some(leaf);
+impl RestPiece {
+    fn alloc(self, heap: &mut HeapMut<'_>) -> RawWord {
+        match self {
+            RestPiece::Singleton(term) => heap.alloc_cons(term, RawWord::nil()),
+            RestPiece::Bytes(bytes) => alloc_binary_raw(heap, bytes.as_slice()),
+            RestPiece::Leaf { leaf, from, to } => leaf_range(heap, leaf, from, to),
+        }
     }
-    sub_bitstring_slice_raw(heap, leaf, from * 8, rest_bits).ok()
+}
+
+/// Bytes `from..to` of a whole-byte binary leaf: the leaf itself when that is
+/// all of it, otherwise a sub-binary of it.
+fn leaf_range(heap: &mut HeapMut<'_>, leaf: RawWord, from: usize, to: usize) -> RawWord {
+    if from == to {
+        return alloc_binary_raw(heap, &[]);
+    }
+    if from == 0 && unwrap_bit_window_in_heap(heap, leaf).is_some_and(|(_, _, bits)| bits == to * 8)
+    {
+        return leaf;
+    }
+    sub_bitstring_slice_raw(heap, leaf, from * 8, (to - from) * 8)
+        .expect("a remainder range lies inside its leaf")
 }
 
 impl UniRest {
-    /// Builds the remainder term. A pending fragment goes in front of the rest
-    /// as `[Fragment, Rest]` where the `erl_unicode.c` BIFs convert
-    /// (`native_bif`), and as `[Fragment | Rest]` where `unicode.erl` does.
-    fn alloc(self, heap: &mut HeapMut<'_>, native_bif: bool) -> RawWord {
-        let mut rest = match self.head {
-            UniRestHead::Cell(cell) => cell,
-            UniRestHead::Suffix { leaf, from, tail } => {
-                let bin =
-                    leaf_suffix(heap, leaf, from).unwrap_or_else(|| alloc_binary_raw(heap, &[]));
-                match tail {
-                    Some(tail) => heap.alloc_cons(bin, tail),
-                    None => bin,
+    fn alloc(self, heap: &mut HeapMut<'_>) -> RawWord {
+        let mut rest = match self.tail {
+            None => {
+                debug_assert_eq!(self.pieces.len(), 1);
+                match self.pieces.into_iter().next() {
+                    Some(piece) => piece.alloc(heap),
+                    None => RawWord::nil(),
                 }
             }
-            UniRestHead::Split {
-                scalar,
-                leaf,
-                from,
-                tail,
-            } => {
-                let scalar_bin = alloc_binary_raw(heap, &scalar);
-                match (leaf_suffix(heap, leaf, from), tail) {
-                    (Some(rem), Some(t)) => {
-                        let r = heap.alloc_cons(rem, t);
-                        heap.alloc_cons(scalar_bin, r)
-                    }
-                    (Some(rem), None) => heap.alloc_cons(scalar_bin, rem),
-                    (None, Some(t)) => heap.alloc_cons(scalar_bin, t),
-                    (None, None) => scalar_bin,
+            Some(mut rest) => {
+                for piece in self.pieces.into_iter().rev() {
+                    let head = piece.alloc(heap);
+                    rest = heap.alloc_cons(head, rest);
                 }
+                rest
             }
         };
         for tail in self.enclosing.into_iter().rev() {
             rest = heap.alloc_cons(rest, tail);
         }
-        if let Some(pending) = self.pending_prefix {
-            let pbin = alloc_binary_raw(heap, pending.as_slice());
-            if native_bif {
-                rest = heap.alloc_cons(rest, RawWord::nil());
-            }
-            rest = heap.alloc_cons(pbin, rest);
+        if let Some(fragment) = self.held_fragment {
+            let fragment = alloc_binary_raw(heap, fragment.as_slice());
+            let rest_list = heap.alloc_cons(rest, RawWord::nil());
+            rest = heap.alloc_cons(fragment, rest_list);
         }
         rest
     }
 }
 
-/// Validates whether a short byte slice (`1..=3` bytes) can begin a valid
-/// scalar in `enc`, matching OTP `unicode:cbv/2`.
-fn is_valid_incomplete_prefix(enc: UniEnc, bytes: &[u8]) -> bool {
-    match enc {
-        UniEnc::Latin1 => false,
-        UniEnc::Utf8 => utf8_fragment_can_continue(bytes),
-        UniEnc::Utf16Be => match bytes {
-            [a] => !(0xDC..=0xDF).contains(a),
-            [a, _] => (a & 0xFC) == 0xD8,
-            [a, _, c] => (a & 0xFC) == 0xD8 && (c & 0xFC) == 0xDC,
-            _ => false,
-        },
-        UniEnc::Utf16Le => match bytes {
-            [_] => true,
-            [_, b] | [_, b, _] => (b & 0xFC) == 0xD8,
-            _ => false,
-        },
-        UniEnc::Utf32Be => match bytes {
-            [0] => true,
-            [0, x] => *x <= 0x10,
-            [0, x, y] => *x <= 0x10 && (*x > 0 || !(0xD8..=0xDF).contains(y)),
-            _ => false,
-        },
-        UniEnc::Utf32Le => match bytes {
-            [_] | [_, _] => true,
-            [0xFE | 0xFF, 0xFF, 0x00] => false,
-            [_, y, x] => *x <= 0x10 && (*x > 0 || !(0xD8..=0xDF).contains(y)),
-            _ => false,
-        },
-    }
-}
-
-enum OneScalar {
-    Char(char, usize),
-    Incomplete,
-    Error,
-}
-
-fn decode_one_scalar(bytes: &[u8], enc: UniEnc) -> OneScalar {
-    if bytes.is_empty() {
-        return OneScalar::Incomplete;
-    }
-    match enc {
-        UniEnc::Latin1 => OneScalar::Char(bytes[0] as char, 1),
-        UniEnc::Utf8 => match core::str::from_utf8(bytes) {
-            Ok(s) => {
-                let ch = s.chars().next().expect("non-empty utf8");
-                OneScalar::Char(ch, ch.len_utf8())
+/// How many more bytes `fragment`, left at the end of a part, needs to
+/// complete a character in `enc`, or `None` when it cannot begin one: `cbv/2`
+/// in `unicode.erl`.
+fn cbv(enc: UniEnc, fragment: &[u8]) -> Option<u8> {
+    let surrogate = |b: u8| (0xD8..=0xDF).contains(&b);
+    let high = |b: u8| b & 0xFC == 0xD8;
+    let total = match enc {
+        UniEnc::Latin1 => return None,
+        UniEnc::Utf8 => {
+            if !utf8_fragment_can_continue(fragment) {
+                return None;
             }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid > 0
-                    && let Ok(prefix) = core::str::from_utf8(&bytes[..valid])
-                    && let Some(ch) = prefix.chars().next()
-                {
-                    OneScalar::Char(ch, ch.len_utf8())
-                } else if e.error_len().is_none() {
-                    OneScalar::Incomplete
-                } else {
-                    OneScalar::Error
-                }
-            }
-        },
-        UniEnc::Utf16Be | UniEnc::Utf16Le => {
-            if bytes.len() < 2 {
-                return if is_valid_incomplete_prefix(enc, bytes) {
-                    OneScalar::Incomplete
-                } else {
-                    OneScalar::Error
-                };
-            }
-            let le = enc == UniEnc::Utf16Le;
-            let u1 = if le {
-                u16::from_le_bytes([bytes[0], bytes[1]])
-            } else {
-                u16::from_be_bytes([bytes[0], bytes[1]])
-            };
-            if (0xD800..=0xDBFF).contains(&u1) {
-                if bytes.len() < 4 {
-                    return if is_valid_incomplete_prefix(enc, bytes) {
-                        OneScalar::Incomplete
-                    } else {
-                        OneScalar::Error
-                    };
-                }
-                let u2 = if le {
-                    u16::from_le_bytes([bytes[2], bytes[3]])
-                } else {
-                    u16::from_be_bytes([bytes[2], bytes[3]])
-                };
-                if !(0xDC00..=0xDFFF).contains(&u2) {
-                    return OneScalar::Error;
-                }
-                let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                match char::from_u32(cp) {
-                    Some(ch) => OneScalar::Char(ch, 4),
-                    None => OneScalar::Error,
-                }
-            } else {
-                match char::from_u32(u1 as u32) {
-                    Some(ch) => OneScalar::Char(ch, 2),
-                    None => OneScalar::Error,
-                }
-            }
+            utf8_lead_len(*fragment.first()?)?
         }
-        UniEnc::Utf32Be | UniEnc::Utf32Le => {
-            if bytes.len() < 4 {
-                return if is_valid_incomplete_prefix(enc, bytes) {
-                    OneScalar::Incomplete
-                } else {
-                    OneScalar::Error
-                };
-            }
-            let b4 = [bytes[0], bytes[1], bytes[2], bytes[3]];
-            let cp = if enc == UniEnc::Utf32Le {
-                u32::from_le_bytes(b4)
-            } else {
-                u32::from_be_bytes(b4)
-            };
-            match char::from_u32(cp) {
-                Some(ch) => OneScalar::Char(ch, 4),
-                None => OneScalar::Error,
-            }
-        }
-    }
+        UniEnc::Utf16Be => match *fragment {
+            [a] if !surrogate(a) => 2,
+            [a] | [a, _] if high(a) => 4,
+            [a, _, c] if high(a) && c & 0xFC == 0xDC => 4,
+            _ => return None,
+        },
+        UniEnc::Utf16Le => match *fragment {
+            [_] => 2,
+            [_, b] | [_, b, _] if high(b) => 4,
+            _ => return None,
+        },
+        UniEnc::Utf32Be => match *fragment {
+            [0] => 4,
+            [0, x] if x <= 0x10 => 4,
+            [0, x, y] if x <= 0x10 && (x > 0 || !surrogate(y)) => 4,
+            _ => return None,
+        },
+        UniEnc::Utf32Le => match *fragment {
+            [_] | [_, _] => 4,
+            [0xFE | 0xFF, 0xFF, 0x00] => return None,
+            [_, y, x] if x <= 0x10 && (x > 0 || !surrogate(y)) => 4,
+            _ => return None,
+        },
+    };
+    u8::try_from(total.checked_sub(fragment.len())?).ok()
 }
 
-enum SegmentErr {
-    /// Decoding failed at `bytes[offset..]` (with `pending` empty).
-    ErrorAt(usize),
-    /// A preceding incomplete fragment could not be completed by `bytes`.
-    PendingMismatch(PendingBytes),
-    /// A split scalar decoded validly across the boundary but exceeded `out_max_cp`.
-    PendingOutOfRange {
-        combined: [u8; 4],
-        combined_len: u8,
-        bytes_consumed: usize,
-    },
-}
-
-impl SegmentErr {
-    /// The remainder for a failure in the window of binary leaf `leaf` that
-    /// starts at byte `window_start`.
-    fn into_leaf_rest(
-        self,
-        leaf: RawWord,
-        window_start: usize,
-        tail: Option<RawWord>,
-        enclosing: Vec<RawWord>,
-    ) -> UniRest {
-        let (pending_prefix, head) = match self {
-            SegmentErr::ErrorAt(off) => (
-                None,
-                UniRestHead::Suffix {
-                    leaf,
-                    from: window_start + off,
-                    tail,
-                },
-            ),
-            SegmentErr::PendingMismatch(pending) => (
-                Some(pending),
-                UniRestHead::Suffix {
-                    leaf,
-                    from: window_start,
-                    tail,
-                },
-            ),
-            SegmentErr::PendingOutOfRange {
-                combined,
-                combined_len,
-                bytes_consumed,
-            } => (
-                None,
-                UniRestHead::Split {
-                    scalar: combined[..usize::from(combined_len)].to_vec(),
-                    leaf,
-                    from: window_start + bytes_consumed,
-                    tail,
-                },
-            ),
-        };
-        UniRest {
-            pending_prefix,
-            head,
-            enclosing,
-        }
-    }
-}
-
-/// Resolves any pending fragment carried from a previous binary leaf against
-/// the front of `bytes`. Returns `Ok(None)` when `bytes` was entirely absorbed
-/// into `pending`, or `Ok(Some(start))` for the remaining slice `&bytes[start..]`.
-fn resolve_pending_prefix(
-    pending: &mut PendingBytes,
-    bytes: &[u8],
-    enc: UniEnc,
-    out_max_cp: u32,
-    mut emit: impl FnMut(char),
-) -> Result<Option<usize>, SegmentErr> {
-    if pending.is_empty() {
-        return Ok(Some(0));
-    }
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let plen = pending.len();
-    let take = (4 - plen).min(bytes.len());
-    let mut combined = [0u8; 4];
-    combined[..plen].copy_from_slice(pending.as_slice());
-    combined[plen..plen + take].copy_from_slice(&bytes[..take]);
-    let clen = plen + take;
-    match decode_one_scalar(&combined[..clen], enc) {
-        OneScalar::Char(ch, used) => {
-            let from_bytes = used - plen;
-            if (ch as u32) > out_max_cp {
-                return Err(SegmentErr::PendingOutOfRange {
-                    combined,
-                    combined_len: used as u8,
-                    bytes_consumed: from_bytes,
-                });
-            }
-            emit(ch);
-            pending.clear();
-            Ok(Some(from_bytes))
-        }
-        OneScalar::Incomplete => {
-            pending.set(&combined[..clen]);
-            Ok(None)
-        }
-        OneScalar::Error => Err(SegmentErr::PendingMismatch(*pending)),
-    }
-}
-
-/// Decodes `bytes` in `enc` into `emit`, completing any `pending` fragment
-/// first. A scalar cut short at the end becomes the new `pending` fragment if
-/// it can still begin a valid scalar, or whenever `more` bytes of the same
-/// binary follow and will be decoded with it.
+/// Decodes `bytes` in `enc` into `emit`, as `unicode.erl` converts one part,
+/// returning the offset of the first character it cannot convert (one above
+/// `out_max_cp` included). A character cut short at the end goes to the empty
+/// `pending` when it can still be completed (`cbv/2`), or whenever `more`
+/// bytes of the same part follow and will be decoded with it.
 fn decode_binary_segment_checked(
     bytes: &[u8],
     enc: UniEnc,
@@ -3273,151 +3079,120 @@ fn decode_binary_segment_checked(
     pending: &mut PendingBytes,
     more: bool,
     mut emit: impl FnMut(char),
-) -> Result<(), SegmentErr> {
-    let Some(start) = resolve_pending_prefix(pending, bytes, enc, out_max_cp, &mut emit)? else {
-        return Ok(());
+) -> Result<(), usize> {
+    debug_assert!(pending.is_empty());
+    let mut hold = |tail: &[u8], at: usize| {
+        if more || cbv(enc, tail).is_some() {
+            pending.set(tail);
+            Ok(())
+        } else {
+            Err(at)
+        }
     };
-    let rest = &bytes[start..];
-    if rest.is_empty() {
-        return Ok(());
-    }
     match enc {
         UniEnc::Latin1 => {
-            rest.iter().for_each(|&b| emit(b as char));
+            bytes.iter().for_each(|&b| emit(b as char));
             Ok(())
         }
         UniEnc::Utf8 => {
-            if is_ascii_simd(rest) {
-                rest.iter().for_each(|&b| emit(b as char));
+            if is_ascii_simd(bytes) {
+                bytes.iter().for_each(|&b| emit(b as char));
                 return Ok(());
             }
-            match core::str::from_utf8(rest) {
-                Ok(s) => {
-                    if out_max_cp >= 0x10FFFF {
-                        s.chars().for_each(&mut emit);
-                    } else {
-                        for (idx, ch) in s.char_indices() {
-                            if (ch as u32) > out_max_cp {
-                                return Err(SegmentErr::ErrorAt(start + idx));
-                            }
-                            emit(ch);
-                        }
-                    }
-                    Ok(())
+            let (valid, valid_up_to) = match core::str::from_utf8(bytes) {
+                Ok(s) => (s, bytes.len()),
+                Err(e) => (
+                    core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
+                    e.valid_up_to(),
+                ),
+            };
+            for (idx, ch) in valid.char_indices() {
+                if (ch as u32) > out_max_cp {
+                    return Err(idx);
                 }
-                Err(e) => {
-                    let valid_up_to = e.valid_up_to();
-                    if valid_up_to > 0
-                        && let Ok(prefix) = core::str::from_utf8(&rest[..valid_up_to])
-                    {
-                        if out_max_cp >= 0x10FFFF {
-                            prefix.chars().for_each(&mut emit);
-                        } else {
-                            for (idx, ch) in prefix.char_indices() {
-                                if (ch as u32) > out_max_cp {
-                                    return Err(SegmentErr::ErrorAt(start + idx));
-                                }
-                                emit(ch);
-                            }
-                        }
-                    }
-                    let tail = &rest[valid_up_to..];
-                    let cut_short = utf8_lead_len(tail[0]).is_some_and(|need| tail.len() < need);
-                    if (more && cut_short) || is_valid_incomplete_prefix(enc, tail) {
-                        pending.set(tail);
-                        Ok(())
-                    } else {
-                        Err(SegmentErr::ErrorAt(start + valid_up_to))
-                    }
-                }
+                emit(ch);
+            }
+            if valid_up_to == bytes.len() {
+                return Ok(());
+            }
+            let tail = &bytes[valid_up_to..];
+            let cut_short = utf8_lead_len(tail[0]).is_some_and(|need| tail.len() < need);
+            if (more && cut_short) || cbv(enc, tail).is_some() {
+                pending.set(tail);
+                Ok(())
+            } else {
+                Err(valid_up_to)
             }
         }
         UniEnc::Utf16Be | UniEnc::Utf16Le => {
             let le = enc == UniEnc::Utf16Le;
+            let unit = |at: usize| {
+                let pair = [bytes[at], bytes[at + 1]];
+                if le {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            };
             let mut i = 0;
-            while i < rest.len() {
-                if i + 2 > rest.len() {
-                    let tail = &rest[i..];
-                    if more || is_valid_incomplete_prefix(enc, tail) {
-                        pending.set(tail);
-                        return Ok(());
-                    }
-                    return Err(SegmentErr::ErrorAt(start + i));
+            while i < bytes.len() {
+                if i + 2 > bytes.len() {
+                    return hold(&bytes[i..], i);
                 }
-                let u1 = if le {
-                    u16::from_le_bytes([rest[i], rest[i + 1]])
-                } else {
-                    u16::from_be_bytes([rest[i], rest[i + 1]])
-                };
-                if (0xD800..=0xDBFF).contains(&u1) {
-                    if i + 4 > rest.len() {
-                        let tail = &rest[i..];
-                        if more || is_valid_incomplete_prefix(enc, tail) {
-                            pending.set(tail);
-                            return Ok(());
-                        }
-                        return Err(SegmentErr::ErrorAt(start + i));
+                let u1 = unit(i);
+                let (cp, width) = if (0xD800..=0xDBFF).contains(&u1) {
+                    if i + 4 > bytes.len() {
+                        return hold(&bytes[i..], i);
                     }
-                    let u2 = if le {
-                        u16::from_le_bytes([rest[i + 2], rest[i + 3]])
-                    } else {
-                        u16::from_be_bytes([rest[i + 2], rest[i + 3]])
-                    };
+                    let u2 = unit(i + 2);
                     if !(0xDC00..=0xDFFF).contains(&u2) {
-                        return Err(SegmentErr::ErrorAt(start + i));
+                        return Err(i);
                     }
-                    let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                    let Some(ch) = char::from_u32(cp) else {
-                        return Err(SegmentErr::ErrorAt(start + i));
-                    };
-                    if (ch as u32) > out_max_cp {
-                        return Err(SegmentErr::ErrorAt(start + i));
-                    }
-                    emit(ch);
-                    i += 4;
-                } else if let Some(ch) = char::from_u32(u1 as u32) {
-                    if (ch as u32) > out_max_cp {
-                        return Err(SegmentErr::ErrorAt(start + i));
-                    }
-                    emit(ch);
-                    i += 2;
+                    (
+                        0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00)),
+                        4,
+                    )
                 } else {
-                    return Err(SegmentErr::ErrorAt(start + i));
+                    (u32::from(u1), 2)
+                };
+                match char::from_u32(cp).filter(|&ch| (ch as u32) <= out_max_cp) {
+                    Some(ch) => emit(ch),
+                    None => return Err(i),
                 }
+                i += width;
             }
             Ok(())
         }
         UniEnc::Utf32Be | UniEnc::Utf32Le => {
             let le = enc == UniEnc::Utf32Le;
             let mut i = 0;
-            while i < rest.len() {
-                if i + 4 > rest.len() {
-                    let tail = &rest[i..];
-                    if more || is_valid_incomplete_prefix(enc, tail) {
-                        pending.set(tail);
-                        return Ok(());
-                    }
-                    return Err(SegmentErr::ErrorAt(start + i));
+            while i < bytes.len() {
+                if i + 4 > bytes.len() {
+                    return hold(&bytes[i..], i);
                 }
-                let b4 = [rest[i], rest[i + 1], rest[i + 2], rest[i + 3]];
+                let b4 = [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]];
                 let cp = if le {
                     u32::from_le_bytes(b4)
                 } else {
                     u32::from_be_bytes(b4)
                 };
-                if let Some(ch) = char::from_u32(cp) {
-                    if (ch as u32) > out_max_cp {
-                        return Err(SegmentErr::ErrorAt(start + i));
-                    }
-                    emit(ch);
-                    i += 4;
-                } else {
-                    return Err(SegmentErr::ErrorAt(start + i));
+                match char::from_u32(cp).filter(|&ch| (ch as u32) <= out_max_cp) {
+                    Some(ch) => emit(ch),
+                    None => return Err(i),
                 }
+                i += 4;
             }
             Ok(())
         }
     }
+}
+
+/// Why the `erl_unicode.c` conversion of a binary window stopped.
+enum SegmentErr {
+    /// Decoding failed at this offset of the window.
+    ErrorAt(usize),
+    /// The fragment held from before the window could not be completed by it.
+    PendingMismatch(PendingBytes),
 }
 
 fn is_cons_word(w: RawWord) -> bool {
@@ -3425,10 +3200,10 @@ fn is_cons_word(w: RawWord) -> bool {
         || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
 }
 
-fn is_bignum_word(heap: &HeapMut<'_>, w: RawWord) -> bool {
-    heap.object_tail(w, TAG_BOXED)
-        .and_then(|tail| tail.first())
-        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT)
+/// Whether `w` is a negative integer, when it is a bignum.
+fn bignum_sign(heap: &HeapMut<'_>, w: RawWord) -> Option<bool> {
+    let hdr = heap.object_tail(w, TAG_BOXED)?.first()?.0;
+    ((hdr & HDR_SUBTAG_MASK) == HDR_BIG_INT).then(|| RawWord::big_int_is_negative(hdr))
 }
 
 /// The binary of whole bytes that `w` is, or that `[Binary]` holds.
@@ -3475,32 +3250,22 @@ fn push_encoded(out: &mut TrackedBinVec, ch: char, enc: UniEnc) {
     }
 }
 
-/// Decodes one window of a binary leaf from `in_enc` into `out` as `out_enc`,
-/// completing and carrying a partial scalar in `pending`. `more` says bytes
-/// of the same leaf follow the window.
-fn decode_window(
+/// Converts one window of a binary leaf from Latin-1 or UTF-8 to UTF-8 as
+/// `copy_utf8_bin` in `erl_unicode.c` does, copying valid runs as bytes and
+/// completing and carrying a partial character in `pending`.
+fn decode_native_window(
     bytes: &[u8],
     in_enc: UniEnc,
-    out_enc: UniEnc,
     pending: &mut PendingBytes,
     out: &mut TrackedBinVec,
-    more: bool,
 ) -> Result<(), SegmentErr> {
-    let out_max_cp = uni_max_cp(out_enc);
-    if out_enc != UniEnc::Utf8 || !matches!(in_enc, UniEnc::Latin1 | UniEnc::Utf8) {
-        return decode_binary_segment_checked(bytes, in_enc, out_max_cp, pending, more, |ch| {
-            push_encoded(out, ch, out_enc);
-        });
-    }
-    // Latin-1 or UTF-8 to UTF-8, as `copy_utf8_bin` in `erl_unicode.c`
-    // converts: valid runs are copied as bytes.
     if in_enc == UniEnc::Latin1 {
         if is_ascii_simd(bytes) {
             out.extend_from_slice(bytes);
         } else {
             bytes
                 .iter()
-                .for_each(|&b| push_encoded(out, char::from(b), out_enc));
+                .for_each(|&b| push_encoded(out, char::from(b), UniEnc::Utf8));
         }
         return Ok(());
     }
@@ -3646,15 +3411,34 @@ impl<'r, 't> LeafBytes<'r, 't> {
     }
 }
 
+/// The most bytes of a binary `unicode.erl` converts as one part: `ml_map/3`
+/// splits a longer binary and converts the rest of it as the next element.
+const ERL_PART_BYTES: usize = 8192;
+
 /// A chardata walk that converts to `out_enc` in bounded steps. A binary leaf
 /// is decoded in windows, so one large leaf also yields; `leaf_offset` is how
 /// far decoding of the leaf at `roots[0]` (or its head) has reached.
+///
+/// The `erl_unicode.c` conversions (Latin-1 or UTF-8 to UTF-8) and the
+/// `unicode.erl` ones (every other pair) hold a cut-short character and shape
+/// an error's remainder differently; [`UniWalk::native_bif`] picks the model.
 struct UniWalk {
     in_enc: UniEnc,
     out_enc: UniEnc,
     out: TrackedBinVec,
     pending: PendingBytes,
+    /// `unicode.erl` only: how many more bytes `pending` takes before it is
+    /// converted as a part of its own.
+    missing: u8,
     leaf_offset: usize,
+    /// `unicode.erl` only: where in the current leaf the element being
+    /// converted starts. It moves past each part and past the bytes joined
+    /// to a held fragment.
+    part_start: usize,
+    /// `unicode.erl` only: whether a binary in tail position is converted as a
+    /// list, being longer than one part or following a held fragment, so its
+    /// remainder is a list too.
+    tail_listed: bool,
 }
 
 impl UniWalk {
@@ -3664,36 +3448,65 @@ impl UniWalk {
             out_enc,
             out: Vec::new_in(dreamvm_core_heap::OriginAlloc::new()),
             pending: PendingBytes::default(),
+            missing: 0,
             leaf_offset: 0,
+            part_start: 0,
+            tail_listed: false,
         }
     }
 
-    /// Decodes the next window of `leaf`, returning whether the leaf is done,
-    /// or the error and the leaf offset its window started at.
+    /// Decodes the next stretch of binary leaf `raw`, returning whether the
+    /// leaf is done, or the remainder (without its enclosing lists) when it
+    /// fails. `list_tail` is the tail of the list holding the leaf, or `None`
+    /// for a leaf in tail position.
     fn leaf_window(
         &mut self,
         leaf: &LeafBytes<'_, '_>,
+        raw: RawWord,
+        list_tail: Option<RawWord>,
         elements_left: usize,
         processed: &mut usize,
-    ) -> Result<bool, (SegmentErr, usize)> {
+    ) -> Result<bool, UniRest> {
+        if self.native_bif() {
+            self.native_leaf_window(leaf, raw, list_tail, elements_left, processed)
+        } else {
+            self.erl_leaf_window(leaf, raw, list_tail, elements_left, processed)
+        }
+    }
+
+    fn native_leaf_window(
+        &mut self,
+        leaf: &LeafBytes<'_, '_>,
+        raw: RawWord,
+        list_tail: Option<RawWord>,
+        elements_left: usize,
+        processed: &mut usize,
+    ) -> Result<bool, UniRest> {
         let start = self.leaf_offset;
         let len = leaf.len();
         let end = len.min(start.saturating_add((elements_left << 2).max(MIN_LEAF_WINDOW)));
         *processed = processed.saturating_add((end - start) >> 2);
-        let more = end < len;
         let window = leaf.slice(start, end);
-        if let Err(err) = decode_window(
-            &window,
-            self.in_enc,
-            self.out_enc,
-            &mut self.pending,
-            &mut self.out,
-            more,
-        ) {
+        if let Err(err) =
+            decode_native_window(&window, self.in_enc, &mut self.pending, &mut self.out)
+        {
             self.leaf_offset = 0;
-            return Err((err, start));
+            let (from, held_fragment) = match err {
+                SegmentErr::ErrorAt(off) => (start + off, None),
+                SegmentErr::PendingMismatch(fragment) => (start, Some(fragment)),
+            };
+            return Err(UniRest {
+                pieces: vec![RestPiece::Leaf {
+                    leaf: raw,
+                    from,
+                    to: len,
+                }],
+                tail: list_tail,
+                enclosing: Vec::new(),
+                held_fragment,
+            });
         }
-        if !more {
+        if end == len {
             self.leaf_offset = 0;
             return Ok(true);
         }
@@ -3703,6 +3516,207 @@ impl UniWalk {
         self.leaf_offset = end - self.pending.len();
         self.pending.clear();
         Ok(false)
+    }
+
+    /// Converts the leaf as `ml_map/3` in `unicode.erl` does: in parts of at
+    /// most [`ERL_PART_BYTES`] from where each element starts, with a held
+    /// fragment first joined to the bytes that complete it as a part of its
+    /// own, the rest of the leaf after them being the next element.
+    fn erl_leaf_window(
+        &mut self,
+        leaf: &LeafBytes<'_, '_>,
+        raw: RawWord,
+        list_tail: Option<RawWord>,
+        elements_left: usize,
+        processed: &mut usize,
+    ) -> Result<bool, UniRest> {
+        let len = leaf.len();
+        let (in_enc, out_enc) = (self.in_enc, self.out_enc);
+        let out_max_cp = uni_max_cp(out_enc);
+        if self.leaf_offset == 0 {
+            self.part_start = 0;
+            self.tail_listed = len > ERL_PART_BYTES || !self.pending.is_empty();
+            // A binary in tail position takes a held fragment as its own
+            // first part (`ml_map([Incomplete, Bin], ...)`), which converts it
+            // again: bytes gathered across binaries may not begin a character.
+            if list_tail.is_none()
+                && !self.pending.is_empty()
+                && len >= usize::from(self.missing)
+                && cbv(in_enc, self.pending.as_slice()).is_none()
+            {
+                let fragment = self.pending;
+                self.pending.clear();
+                return Err(self.erl_rest(
+                    vec![
+                        RestPiece::Bytes(fragment),
+                        RestPiece::Leaf {
+                            leaf: raw,
+                            from: 0,
+                            to: len,
+                        },
+                    ],
+                    list_tail,
+                ));
+            }
+        }
+        let stop_at = processed.saturating_add(elements_left);
+        loop {
+            let start = self.leaf_offset;
+            if !self.pending.is_empty() {
+                let take = usize::from(self.missing);
+                if len - start < take {
+                    self.pending.extend(&leaf.slice(start, len));
+                    self.missing -= (len - start) as u8;
+                    self.leaf_offset = 0;
+                    return Ok(true);
+                }
+                let mut joined = self.pending;
+                joined.extend(&leaf.slice(start, start + take));
+                self.pending.clear();
+                let trailing = start + take;
+                let out = &mut self.out;
+                let decoded = decode_binary_segment_checked(
+                    joined.as_slice(),
+                    in_enc,
+                    out_max_cp,
+                    &mut self.pending,
+                    false,
+                    |ch| push_encoded(out, ch, out_enc),
+                );
+                if let Err(at) = decoded {
+                    self.leaf_offset = 0;
+                    let mut unconverted = PendingBytes::default();
+                    unconverted.set(&joined.as_slice()[at..]);
+                    return Err(self.erl_rest(
+                        vec![
+                            RestPiece::Bytes(unconverted),
+                            RestPiece::Leaf {
+                                leaf: raw,
+                                from: trailing,
+                                to: len,
+                            },
+                        ],
+                        list_tail,
+                    ));
+                }
+                self.hold_missing();
+                self.part_start = trailing;
+                self.leaf_offset = trailing;
+                if trailing == len {
+                    self.leaf_offset = 0;
+                    return Ok(true);
+                }
+                continue;
+            }
+            let part_end = if len - self.part_start > ERL_PART_BYTES {
+                self.part_start + ERL_PART_BYTES
+            } else {
+                len
+            };
+            let window_bytes = (stop_at.saturating_sub(*processed) << 2).max(MIN_LEAF_WINDOW);
+            let end = part_end.min(start.saturating_add(window_bytes));
+            *processed = processed.saturating_add((end - start) >> 2);
+            let more = end < part_end;
+            let window = leaf.slice(start, end);
+            let out = &mut self.out;
+            let decoded = decode_binary_segment_checked(
+                &window,
+                in_enc,
+                out_max_cp,
+                &mut self.pending,
+                more,
+                |ch| push_encoded(out, ch, out_enc),
+            );
+            if let Err(at) = decoded {
+                self.leaf_offset = 0;
+                let from = start + at;
+                let pieces = if part_end < len {
+                    vec![
+                        RestPiece::Leaf {
+                            leaf: raw,
+                            from,
+                            to: part_end,
+                        },
+                        RestPiece::Leaf {
+                            leaf: raw,
+                            from: part_end,
+                            to: len,
+                        },
+                    ]
+                } else {
+                    vec![RestPiece::Leaf {
+                        leaf: raw,
+                        from,
+                        to: len,
+                    }]
+                };
+                return Err(self.erl_rest(pieces, list_tail));
+            }
+            if more {
+                // A character cut by the window edge is decoded again with
+                // the bytes after it.
+                self.leaf_offset = end - self.pending.len();
+                self.pending.clear();
+                return Ok(false);
+            }
+            self.hold_missing();
+            if part_end == len {
+                self.leaf_offset = 0;
+                return Ok(true);
+            }
+            self.part_start = part_end;
+            self.leaf_offset = part_end;
+            if *processed >= stop_at {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Records how many bytes a fragment held at the end of a part still
+    /// takes; it was held because it can begin a character.
+    fn hold_missing(&mut self) {
+        if !self.pending.is_empty() {
+            self.missing = cbv(self.in_enc, self.pending.as_slice())
+                .expect("a held fragment can begin a character");
+        }
+    }
+
+    /// A `unicode.erl` remainder of `pieces` for a binary leaf: consed onto
+    /// the tail of the list holding it, or for a leaf in tail position, the
+    /// one piece itself unless the leaf was converted as a list.
+    fn erl_rest(&self, pieces: Vec<RestPiece>, list_tail: Option<RawWord>) -> UniRest {
+        let tail = list_tail.or(self.tail_listed.then(RawWord::nil));
+        UniRest {
+            pieces,
+            tail,
+            enclosing: Vec::new(),
+            held_fragment: None,
+        }
+    }
+
+    /// The remainder when list cell `cell` holds an integer that cannot be
+    /// converted: the cell itself for the BIFs, `[[Int] | Tail]` for
+    /// `unicode.erl`. A fragment held before it goes in front.
+    fn integer_rest(&self, cell: RawWord, int: RawWord, tail: RawWord) -> UniRest {
+        let (pieces, tail, held_fragment) = match (self.native_bif(), self.pending.is_empty()) {
+            (true, true) => (Vec::new(), cell, None),
+            (true, false) => (Vec::new(), cell, Some(self.pending)),
+            (false, true) => (vec![RestPiece::Singleton(int)], tail, None),
+            (false, false) => (vec![RestPiece::Bytes(self.pending)], cell, None),
+        };
+        UniRest {
+            pieces,
+            tail: Some(tail),
+            enclosing: Vec::new(),
+            held_fragment,
+        }
+    }
+
+    /// Whether an integer that cannot be converted raises `badarg` rather than
+    /// ending the conversion with an error: `unicode.erl` converts an integer
+    /// to Latin-1 with `list_to_binary/1`, which rejects a negative one.
+    fn integer_badarg(&self, negative: bool) -> bool {
+        negative && self.pending.is_empty() && self.out_enc == UniEnc::Latin1
     }
 
     /// Converts up to about `max_elements` of chardata rooted at `roots[0]`
@@ -3729,59 +3743,53 @@ impl UniWalk {
                 };
                 let (h, t) = (pair[0], pair[1]);
                 processed += 1;
-                if let Some(cp) = h.as_small() {
-                    if !self.pending.is_empty() {
-                        break WalkStep::Error(UniRest {
-                            pending_prefix: Some(self.pending),
-                            head: UniRestHead::Cell(cur),
-                            enclosing: roots[1..].to_vec(),
-                        });
-                    }
-                    match u32::try_from(cp)
+                let failed_int = if let Some(cp) = h.as_small() {
+                    let ch = u32::try_from(cp)
                         .ok()
                         .filter(|&cp| cp <= max_cp)
-                        .and_then(char::from_u32)
-                    {
-                        Some(ch) => {
+                        .and_then(char::from_u32);
+                    match ch {
+                        Some(ch) if self.pending.is_empty() => {
                             push_encoded(&mut self.out, ch, self.out_enc);
                             cur = t;
+                            continue;
                         }
-                        None => {
-                            break WalkStep::Error(UniRest {
-                                pending_prefix: None,
-                                head: UniRestHead::Cell(cur),
-                                enclosing: roots[1..].to_vec(),
-                            });
-                        }
+                        _ => cp < 0,
                     }
-                } else if is_bignum_word(heap, h) {
-                    break WalkStep::Error(UniRest {
-                        pending_prefix: (!self.pending.is_empty()).then_some(self.pending),
-                        head: UniRestHead::Cell(cur),
-                        enclosing: roots[1..].to_vec(),
-                    });
-                } else if h.is_nil() {
-                    cur = t;
-                } else if is_cons_word(h) {
-                    roots.push(t);
-                    cur = h;
-                } else if let Some(leaf) = LeafBytes::read(&read, heap, h) {
-                    match self.leaf_window(&leaf, max_elements - processed, &mut processed) {
-                        Ok(true) => cur = t,
-                        Ok(false) => break WalkStep::Paused,
-                        Err((err, start)) => {
-                            let enclosing = roots[1..].to_vec();
-                            break WalkStep::Error(err.into_leaf_rest(
-                                h,
-                                start,
-                                Some(t),
-                                enclosing,
-                            ));
-                        }
-                    }
+                } else if let Some(negative) = bignum_sign(heap, h) {
+                    negative
                 } else {
+                    if h.is_nil() {
+                        cur = t;
+                    } else if is_cons_word(h) {
+                        roots.push(t);
+                        cur = h;
+                    } else if let Some(leaf) = LeafBytes::read(&read, heap, h) {
+                        match self.leaf_window(
+                            &leaf,
+                            h,
+                            Some(t),
+                            max_elements - processed,
+                            &mut processed,
+                        ) {
+                            Ok(true) => cur = t,
+                            Ok(false) => break WalkStep::Paused,
+                            Err(mut rest) => {
+                                rest.enclosing = roots[1..].to_vec();
+                                break WalkStep::Error(rest);
+                            }
+                        }
+                    } else {
+                        break WalkStep::BadArg;
+                    }
+                    continue;
+                };
+                if self.integer_badarg(failed_int) {
                     break WalkStep::BadArg;
                 }
+                let mut rest = self.integer_rest(cur, h, t);
+                rest.enclosing = roots[1..].to_vec();
+                break WalkStep::Error(rest);
             } else if cur.is_nil() {
                 if roots.len() <= 1 {
                     break self.finished();
@@ -3789,7 +3797,7 @@ impl UniWalk {
                 cur = roots.pop().unwrap_or(RawWord::nil());
             } else if let Some(leaf) = LeafBytes::read(&read, heap, cur) {
                 processed += 1;
-                match self.leaf_window(&leaf, max_elements - processed, &mut processed) {
+                match self.leaf_window(&leaf, cur, None, max_elements - processed, &mut processed) {
                     Ok(true) => {
                         if roots.len() <= 1 {
                             break self.finished();
@@ -3797,9 +3805,9 @@ impl UniWalk {
                         cur = roots.pop().unwrap_or(RawWord::nil());
                     }
                     Ok(false) => break WalkStep::Paused,
-                    Err((err, start)) => {
-                        let enclosing = roots[1..].to_vec();
-                        break WalkStep::Error(err.into_leaf_rest(cur, start, None, enclosing));
+                    Err(mut rest) => {
+                        rest.enclosing = roots[1..].to_vec();
+                        break WalkStep::Error(rest);
                     }
                 }
             } else {
@@ -3818,8 +3826,8 @@ impl UniWalk {
     }
 
     /// The tag of the result when `fragment` is left at the end of the input.
-    /// `unicode.erl` holds only fragments that can continue; the BIFs hold any
-    /// sequence cut short and check it here.
+    /// `unicode.erl` reports any fragment it holds as incomplete; the BIFs
+    /// hold any sequence cut short and check it here.
     fn end_tag(&self, atoms: &AtomTable, fragment: &PendingBytes) -> RawWord {
         if self.native_bif() && !utf8_fragment_can_continue(fragment.as_slice()) {
             RawWord::atom(ATOM_ERROR)
@@ -3937,7 +3945,7 @@ impl CharactersToBinary {
             WalkStep::Done => UniAdvance::Done(alloc_converted(heap, &mut self.walk.out)),
             WalkStep::Error(rest) => {
                 let prefix = alloc_converted(heap, &mut self.walk.out);
-                let rest = rest.alloc(heap, self.walk.native_bif());
+                let rest = rest.alloc(heap);
                 UniAdvance::Done(heap.alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix, rest]))
             }
             WalkStep::Incomplete(pending) => {
@@ -3985,7 +3993,7 @@ impl CharactersToList {
                 WalkStep::BadArg => return (UniAdvance::BadArg, processed),
                 WalkStep::Done => ListResult::Done,
                 WalkStep::Error(rest) => {
-                    let rest = rest.alloc(heap, self.walk.native_bif());
+                    let rest = rest.alloc(heap);
                     roots.truncate(1);
                     roots.push(rest);
                     ListResult::Error

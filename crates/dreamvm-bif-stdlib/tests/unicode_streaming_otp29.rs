@@ -794,7 +794,9 @@ fn characters_to_binary_3_converts_large_input_in_steps() {
         .collect();
     assert_eq!(read_bin(&owner, res), Some(expected));
 
-    // Latin-1 output stops at the first scalar above 255, keeping the rest of the leaf.
+    // Latin-1 output stops at the first scalar above 255. `unicode.erl`
+    // converts a binary longer than 8,192 bytes as a list of parts, so the
+    // rest of the leaf comes back in a list.
     let narrow_text = "a\u{e9}".repeat(60_000) + "\u{20ac}z";
     let narrow = alloc_bin(&mut owner, narrow_text.as_bytes());
     let (res, steps) = call_uni_steps(
@@ -814,8 +816,10 @@ fn characters_to_binary_3_converts_large_input_in_steps() {
         .map(|c| u8::try_from(u32::from(c)).unwrap())
         .collect();
     assert_eq!(read_bin(&owner, prefix), Some(expected));
+    let rest = read_list(&owner, rest);
+    assert_eq!(rest.len(), 1);
     assert_eq!(
-        read_bin(&owner, rest).as_deref(),
+        read_bin(&owner, rest[0]).as_deref(),
         Some("\u{20ac}z".as_bytes())
     );
 }
@@ -857,4 +861,82 @@ fn unaligned_binary_leaf_decodes_like_an_aligned_one() {
         smalls(&owner, res),
         text.chars().map(u32::from).collect::<Vec<_>>()
     );
+}
+
+/// UTF-16 input converts in `unicode.erl`, which splits a binary into parts
+/// of at most 8,192 bytes from where each element starts and joins a
+/// character split between two parts into a binary of its own. The
+/// remainder keeps those parts, whatever budget each step gets.
+#[test]
+fn utf16_remainders_keep_unicode_erl_parts_across_steps() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(8 * 1024 * 1024, 4096);
+    let utf16 = RawWord::atom(atoms.intern("utf16"));
+    let units = |n: usize| [0u8, b'a'].repeat(n);
+    let z = RawWord::small(i64::from(b'z'));
+
+    // A surrogate pair straddles the first part edge at byte 8,192, so the
+    // later parts start at 8,194 + k * 8,192. A lone low surrogate at byte
+    // 300,000 lies in the part 294,914..303,106; pinned OTP leaves
+    // `[3,106 bytes, 105,088 bytes, $z]`.
+    let mut text = units(4095);
+    text.extend_from_slice(&[0xD8, 0, 0xDC, 0]);
+    text.extend(units(200_000));
+    text[300_000] = 0xDC;
+    let len = text.len();
+    let leaf = alloc_bin(&mut owner, &text);
+    let data = alloc_list(&mut owner, &[leaf, z]);
+
+    // A character split between two nested leaves after the large leaf is
+    // joined into one binary at the inner level: pinned OTP leaves
+    // `[[<<216,0,0,98>>, <<>>]]`.
+    let big = alloc_bin(&mut owner, &units(70_000));
+    let high = alloc_bin(&mut owner, &[0xD8]);
+    let low = alloc_bin(&mut owner, &[0, 0, b'b']);
+    let high = alloc_list(&mut owner, &[high]);
+    let low = alloc_list(&mut owner, &[low]);
+    let joined = alloc_list(&mut owner, &[big, high, low]);
+
+    for budget in [1, 7, 64] {
+        let (res, steps) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[data, utf16],
+            budget,
+        );
+        assert!(steps > 1, "budget {budget}: the conversion yields");
+        let (tag, converted, rest) = read_tuple3(&owner, res);
+        assert_eq!(tag, RawWord::atom(dreamvm_core_word::ATOM_ERROR));
+        assert_eq!(read_bin(&owner, converted).map(|b| b.len()), Some(150_002));
+        let rest = read_list(&owner, rest);
+        assert_eq!(rest.len(), 3, "budget {budget}");
+        assert_eq!(
+            read_bin(&owner, rest[0]).as_deref(),
+            Some(&text[300_000..303_106]),
+            "budget {budget}"
+        );
+        assert_eq!(
+            read_bin(&owner, rest[1]).as_deref(),
+            Some(&text[303_106..len]),
+            "budget {budget}"
+        );
+        assert_eq!(rest[2], z);
+
+        for bif in ["characters_to_binary", "characters_to_list"] {
+            let (res, steps) =
+                call_uni_steps(&mut owner, &atoms, &ets, bif, &[joined, utf16], budget);
+            assert!(steps > 1, "budget {budget}: {bif} yields");
+            let (tag, _, rest) = read_tuple3(&owner, res);
+            assert_eq!(tag, RawWord::atom(dreamvm_core_word::ATOM_ERROR));
+            let rest = read_list(&owner, rest);
+            assert_eq!(rest.len(), 1, "budget {budget}: {bif}");
+            let inner = read_list(&owner, rest[0]);
+            assert_eq!(inner.len(), 2, "budget {budget}: {bif}");
+            assert_eq!(read_bin(&owner, inner[0]), Some(vec![0xD8, 0, 0, b'b']));
+            assert_eq!(read_bin(&owner, inner[1]), Some(Vec::new()));
+        }
+    }
 }
