@@ -368,18 +368,19 @@ fn sync_split_heal_and_reconcile<const MODE: u8>() {
         );
     }
 
-    // A main copy that is not active merges the same way.
+    // A main copy that is not running merges the stored branch as it activates.
     let cold_main = main.sync_grain::<HitCounter<MODE>>("cold").expect("ref");
     let cold_cut = cut_off.sync_grain::<HitCounter<MODE>>("cold").expect("ref");
     cut_off.quorum().set_voters(3, 1);
     assert_eq!(cold_cut.call_blocking(5, timeout), Ok(5), "branch turn");
     cut_off.quorum().set_voters(3, 2);
-    assert_eq!(main.reconcile_sync_branches(cold_main.key()), Ok(1));
     assert_eq!(
         cold_main.call_blocking(0, timeout),
         Ok(5),
         "{mode:?}: inactive main copy"
     );
+    assert!(store.list_branches(cold_main.key()).expect("branches").is_empty());
+    assert_eq!(main.reconcile_sync_branches(cold_main.key()), Ok(0));
 }
 
 #[test]
@@ -430,7 +431,7 @@ fn sync_main_copy_cut_off<const MODE: u8>() {
     host.passivate_grain_blocking(parked.key(), timeout)
         .expect("passivate");
     host.quorum().set_voters(3, 2);
-    assert_eq!(host.reconcile_sync_branches(parked.key()), Ok(1));
+    // The next activation merges the stored branch.
     let saved = if MODE == NONE { 0 } else { 100 };
     assert_eq!(
         parked.call_blocking(0, timeout),
@@ -562,7 +563,6 @@ fn sync_passivation_hook_persists_where_the_activation_lives() {
     host.passivate_grain_blocking(main_copy.key(), timeout)
         .expect("passivate");
     host.quorum().set_voters(3, 2);
-    assert_eq!(host.reconcile_sync_branches(main_copy.key()), Ok(1));
     assert_eq!(main_copy.call_blocking(0, timeout), Ok(140), "main copy");
 
     let branch = host
@@ -580,7 +580,6 @@ fn sync_passivation_hook_persists_where_the_activation_lives() {
     host.passivate_grain_blocking(branch.key(), timeout)
         .expect("passivate");
     host.quorum().set_voters(3, 2);
-    assert_eq!(host.reconcile_sync_branches(branch.key()), Ok(1));
     assert_eq!(
         branch.call_blocking(0, timeout),
         Ok(140),
@@ -593,7 +592,7 @@ mod async_reconcile {
     use std::sync::Arc;
 
     use dreamvm_core_actor::grain::{
-        GrainError, GrainOptions, InMemoryGrainStore, PartitionPolicy,
+        GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy,
     };
     use std::time::Duration;
 
@@ -667,12 +666,14 @@ mod async_reconcile {
         cut_off.quorum().set_voters(3, 1);
         assert_eq!(cold_cut.call(5).await, Ok(5), "branch turn");
         cut_off.quorum().set_voters(3, 2);
-        assert_eq!(main.reconcile_branches(cold_main.key()).await, Ok(1));
+        // A main copy that is not running merges the stored branch as it activates.
         assert_eq!(
             cold_main.call(0).await,
             Ok(5),
             "{mode:?}: inactive main copy"
         );
+        assert!(store.list_branches(cold_main.key()).expect("branches").is_empty());
+        assert_eq!(main.reconcile_branches(cold_main.key()).await, Ok(0));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -722,7 +723,7 @@ mod async_reconcile {
         host.passivate_grain_blocking(parked.key(), Duration::from_secs(1))
             .expect("passivate");
         host.quorum().set_voters(3, 2);
-        assert_eq!(host.reconcile_branches(parked.key()).await, Ok(1));
+        // The next activation merges the stored branch.
         let saved = if MODE == NONE { 0 } else { 100 };
         assert_eq!(
             parked.call(0).await,
@@ -802,7 +803,6 @@ mod async_reconcile {
         host.passivate_grain_blocking(main_copy.key(), timeout)
             .expect("passivate");
         host.quorum().set_voters(3, 2);
-        assert_eq!(host.reconcile_branches(main_copy.key()).await, Ok(1));
         assert_eq!(main_copy.call(0).await, Ok(140), "main copy");
 
         let branch = host
@@ -816,7 +816,6 @@ mod async_reconcile {
         host.passivate_grain_blocking(branch.key(), timeout)
             .expect("passivate");
         host.quorum().set_voters(3, 2);
-        assert_eq!(host.reconcile_branches(branch.key()).await, Ok(1));
         assert_eq!(branch.call(0).await, Ok(140), "branch activation");
     }
 
@@ -1792,7 +1791,7 @@ mod branch_turns {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        assert_eq!(host.reconcile_branches(grain.key()).await, Ok(1));
+        // The main copy's activation merges the branch.
         assert_eq!(grain.call(1).await, Ok(6));
     }
 }
@@ -1892,7 +1891,8 @@ mod retired_state_drop {
             .recv_timeout(Duration::from_secs(10))
             .expect("retiring the branch did not deadlock");
         assert_eq!(branch, Ok(4));
-        assert_eq!(main, Ok(1));
+        // The main copy's activation merged the branch.
+        assert_eq!(main, Ok(5));
     }
 }
 

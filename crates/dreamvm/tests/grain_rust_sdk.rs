@@ -172,27 +172,15 @@ fn sync_grain_spec_works_across_all_profiles_including_tokio_free() {
         .passivate_grain_blocking(fresh_avail.key(), Duration::from_secs(2))
         .expect("passivate fresh minority");
 
-    // 3. Heal majority quorum (`2 of 3`) and reconcile branches!
+    // 3. Heal majority quorum (`2 of 3`): each main copy merges its branch as it activates.
     node.grain_host().quorum().set_voters(3, 2);
-    assert_eq!(
-        node.grain_host()
-            .reconcile_sync_branches(avail.key())
-            .unwrap(),
-        1
-    );
-    assert!(store.list_branches(avail.key()).unwrap().is_empty());
     assert_eq!(
         avail.call_blocking(0, Duration::from_secs(2)).unwrap(),
         150,
         "105 (primary) + 45 (minority branch) = 150"
     );
+    assert!(store.list_branches(avail.key()).unwrap().is_empty());
 
-    assert_eq!(
-        node.grain_host()
-            .reconcile_sync_branches(fresh_avail.key())
-            .unwrap(),
-        1
-    );
     assert_eq!(
         fresh_avail
             .call_blocking(0, Duration::from_secs(2))
@@ -1416,7 +1404,7 @@ mod async_sdk_tests {
 
         // Passivate, write an Availability minority branch containing BOTH a `schema = 2` snapshot
         // (`points = 30`) AND a trailing `schema = 1` branch journal entry (`Award(15)` -> `+15`),
-        // and reconcile via `reconcile_branches`!
+        // and let the next activation merge it.
         node.grain_host()
             .passivate_grain_blocking(g.key(), Duration::from_secs(2))
             .unwrap();
@@ -1456,11 +1444,8 @@ mod async_sdk_tests {
             )
             .unwrap();
 
-        let merged_n = node.grain_host().reconcile_branches(&key).await.unwrap();
-        assert_eq!(merged_n, 1);
-        assert!(store.list_branches(&key).unwrap().is_empty());
-
         let reconciled = g.call(CallV3::Read).await.expect("read merged state");
+        assert!(store.list_branches(&key).unwrap().is_empty());
         // 175 (majority) + 30 (branch snap) + 15 (folded trailing branch journal!) = 220!
         assert_eq!(reconciled.points, 220);
         assert!(
@@ -1500,12 +1485,6 @@ mod async_sdk_tests {
             )
             .unwrap();
 
-        let fresh_merged_n = node
-            .grain_host()
-            .reconcile_branches(&fresh_key)
-            .await
-            .unwrap();
-        assert_eq!(fresh_merged_n, 1);
         let fresh_reconciled = node
             .grain::<ProfileGrainV3>("never-activated-maj")
             .call(CallV3::Read)
@@ -2743,6 +2722,7 @@ mod cluster_sdk_tests {
         });
         let id = owned.next().expect("an id owned by the owner node");
         let quiet_id = owned.next().expect("a second id owned by the owner node");
+        let cold_id = owned.next().expect("a third id owned by the owner node");
         let from_cut = on_cut.node().grain::<SnapshotHitCounter>(&id);
         let from_owner = on_owner.node().grain::<SnapshotHitCounter>(&id);
         let quiet_from_cut = on_cut.node().grain::<SnapshotHitCounter>(&quiet_id);
@@ -2763,6 +2743,9 @@ mod cluster_sdk_tests {
         );
         assert_eq!(from_owner.call(1).await, Ok(101), "main copy on the owner");
         assert_eq!(quiet_from_cut.call(40).await, Ok(40), "second branch");
+        // No main copy of this key runs anywhere during the split.
+        let cold_from_cut = on_cut.node().grain::<SnapshotHitCounter>(&cold_id);
+        assert_eq!(cold_from_cut.call(40).await, Ok(40), "third branch");
 
         cluster.heal();
         wait_for_lease(on_cut, true).await;
@@ -2773,22 +2756,24 @@ mod cluster_sdk_tests {
             matches!(moved, Err(GrainError::HandoffFailed(_))),
             "{moved:?}"
         );
-        // Only the node hosting the main copy may reconcile; elsewhere it would fence that copy.
+        // Reconcile from nodes that do not host the main copy: the merge goes to the main copy
+        // on the owner, which keeps its unsaved hits, and no other node activates a copy that
+        // would fence it.
         let on_third = cluster.member(&third).unwrap();
-        for elsewhere in [on_third, on_cut] {
-            assert_eq!(
-                elsewhere.node().grain_host().reconcile_branches(&key).await,
-                Err(GrainError::ReconcileRefused(
-                    dreamvm::grain::ReconcileRefusal::MainCopyNotLocal
-                )),
-                "{}",
-                elsewhere.name()
-            );
-        }
+        let activations = || {
+            [on_third, on_cut].map(|member| member.node().grain_info().total_activations)
+        };
+        let before = activations();
         assert_eq!(
-            on_owner.node().grain_host().reconcile_branches(&key).await,
+            on_third.node().grain_host().reconcile_branches(&key).await,
             Ok(1)
         );
+        assert_eq!(
+            on_cut.node().grain_host().reconcile_branches(&key).await,
+            Ok(0),
+            "nothing left to merge"
+        );
+        assert_eq!(activations(), before);
         // The formerly cut-off node's first message reaches the merged main copy.
         from_cut.cast(5).expect("cast");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -2801,15 +2786,20 @@ mod cluster_sdk_tests {
         }
         assert_eq!(from_cut.call(0).await, Ok(146));
 
-        // The cut-off node sees no turn for the quiet key while the owner reconciles it,
-        // then the network splits again: the cut-off node starts a fresh branch.
+        // A main copy that activates after the heal merges the stored branch by itself.
+        assert_eq!(cold_from_cut.call(2).await, Ok(42));
+        assert!(
+            store
+                .list_branches(cold_from_cut.key())
+                .expect("branches")
+                .is_empty()
+        );
+
+        // The cut-off node sees no turn for the quiet key while it reconciles it, then the
+        // network splits again: the cut-off node starts a fresh branch.
         let quiet_key = quiet_from_owner.key().clone();
         assert_eq!(
-            on_owner
-                .node()
-                .grain_host()
-                .reconcile_branches(&quiet_key)
-                .await,
+            on_cut.node().grain_host().reconcile_branches(&quiet_key).await,
             Ok(1)
         );
         cluster
