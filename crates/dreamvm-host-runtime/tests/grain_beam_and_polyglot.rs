@@ -2272,6 +2272,71 @@ fn beam_passivation_keeps_the_grain_when_its_snapshot_write_fails() {
     ));
 }
 
+const REFUSING_PASSIVATE_ERL: &str = r#"
+-module(refusing_passivate).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, passivate/1, seed/0, get/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, N}) -> {ok, N}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(get, _From, S) -> {reply, S}.
+
+%% Refuses once, raises once, then saves the state.
+passivate(S) ->
+    case persistent_term:get(refusing_passivate_runs, 0) of
+        0 -> persistent_term:put(refusing_passivate_runs, 1), {error, not_now};
+        1 -> persistent_term:put(refusing_passivate_runs, 2), erlang:error(boom);
+        _ -> {ok, S}
+    end.
+
+seed() ->
+    ok = dreamvm_grain:register_type(refusing_passivate, #{durability => snapshot}),
+    5 = dreamvm_grain:call({refusing_passivate, <<"k">>}, {add, 5}),
+    ok.
+
+get() -> dreamvm_grain:call({refusing_passivate, <<"k">>}, get).
+"#;
+
+/// A `passivate/1` callback that fails cancels the passivation: the request gets the
+/// failure, and the grain keeps running with its state.
+#[test]
+fn beam_passivation_callback_failure_keeps_the_grain() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[("refusing_passivate", REFUSING_PASSIVATE_ERL)],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let key = GrainKey::from_static("refusing_passivate", "k");
+    let timeout = Duration::from_secs(2);
+
+    assert_eval_ok(&mut vm, "refusing_passivate", "seed");
+    for expected in ["not_now", "boom"] {
+        match host.passivate_grain_blocking(&key, timeout) {
+            Err(GrainError::HandoffFailed(msg)) => assert!(msg.contains(expected), "{msg}"),
+            other => panic!("passivation with a failing callback returned {other:?}"),
+        }
+        assert_eq!(
+            eval_int(&mut vm, "refusing_passivate", "get"),
+            5,
+            "still running"
+        );
+    }
+
+    host.passivate_grain_blocking(&key, timeout)
+        .expect("passivate once the callback succeeds");
+    assert_eq!(
+        eval_int(&mut vm, "refusing_passivate", "get"),
+        5,
+        "restored"
+    );
+}
+
 #[test]
 fn beam_passivation_request_stands_when_its_turn_fails() {
     let source = r#"

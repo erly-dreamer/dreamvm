@@ -4693,6 +4693,19 @@ fn parse_beam_fail_reason(
             _ => {}
         }
     }
+    GrainError::HandoffFailed(format!(
+        "BEAM grain activation failed: {}",
+        beam_reason_text(env, host, nodes, raw)
+    ))
+}
+
+/// A BEAM failure reason as bounded `~p`-style text.
+fn beam_reason_text(
+    env: &CoreBifEnv<'_, '_, '_>,
+    host: &GrainHost,
+    nodes: &NodeIdentityTable,
+    raw: RawWord,
+) -> String {
     let mut reason = encode_word_to_etf(
         env,
         nodes,
@@ -4718,13 +4731,13 @@ fn parse_beam_fail_reason(
         reason.truncate(cut);
         reason.push_str("...");
     }
-    GrainError::HandoffFailed(format!("BEAM grain activation failed: {reason}"))
+    reason
 }
 
-/// Longest activation failure reason text kept in a [`GrainError::HandoffFailed`] message.
+/// Longest BEAM failure reason text kept in a [`GrainError::HandoffFailed`] message.
 const MAX_FAIL_REASON_LEN: usize = 1024;
 
-/// Largest activation failure reason, in external term format bytes, written as text.
+/// Largest BEAM failure reason, in external term format bytes, written as text.
 const MAX_FAIL_REASON_ETF_LEN: usize = 4096;
 
 /// Report activation failure during BEAM grain actor boot.
@@ -6631,7 +6644,7 @@ fn impl_actor_finalize_passivate<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(tok_i64), Some(final_raw), Some(drained_raw), Some(done_i64)) = (
+    let (Some(tok_i64), Some(outcome_raw), Some(drained_raw), Some(done_i64)) = (
         args.first().and_then(|v| env.as_i64(v.raw())),
         args.get(1).map(|v| v.raw()),
         args.get(2).map(|v| v.raw()),
@@ -6653,98 +6666,110 @@ fn impl_actor_finalize_passivate<'call>(
         }
     }
 
+    // `{ok, FinalState}`, or `{error, Reason}` when the `passivate/1` callback failed.
+    let final_state = match tuple2(env, outcome_raw) {
+        Some([tag, state]) if env.atom_str(tag).as_deref() == Some("ok") => Ok(state),
+        Some([tag, reason]) if env.atom_str(tag).as_deref() == Some("error") => {
+            Err(GrainError::HandoffFailed(format!(
+                "BEAM grain passivate/1 failed: {}",
+                beam_reason_text(env, &host, &nodes, reason)
+            )))
+        }
+        _ => return BifRet::err(BifErr::BadArg),
+    };
     // A branch activation's turns are already in its branch record.
-    if actor.branch.is_none()
+    let needs_snapshot = actor.branch.is_none()
         && matches!(
             actor.options.durability,
             DurabilityMode::Snapshot | DurabilityMode::Journal
-        )
-    {
-        let saved = (|| -> Result<(), GrainError> {
-            let slab = DetachedTermSlab::from_heap(&env.ctx.heap, final_raw).map_err(|_| {
-                GrainError::CorruptSnapshot("passivation state does not fit a snapshot".into())
-            })?;
-            let code_hash =
-                module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
-            let (kind, bytes) = pack_slab_snapshot_v1(
-                &slab,
-                actor.options.schema,
-                code_hash,
-                GrainSnapPackMode::DurableDualLane,
-                &atoms,
-                &nodes,
-                &host.node_name_str(),
-                host.local_creation(),
-            )?;
-            let last_seq = actor
-                .cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last_turn_seq();
-            let dedup = actor
-                .dedup_ring
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let snap = build_snapshot_record(
-                actor.epoch,
-                last_seq,
-                actor.options.schema,
-                kind,
-                bytes,
-                &dedup,
-            );
-            drop(dedup);
-            actor
-                .store
-                .put_snapshot(&actor.key, actor.epoch.as_u64(), &snap, last_seq)?;
-            Ok(())
-        })();
-        if let Err(err) = saved {
-            if matches!(err, GrainError::StaleEpoch(_)) {
-                abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-                let done = (done_i64 != 0)
-                    .then(|| {
-                        actor
-                            .cell
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .freeze_done_tokens
-                            .remove(&(done_i64 as u64))
-                    })
-                    .flatten();
-                if let Some(d) = done {
-                    d.resolve(Err(err));
-                }
-                return env.ret_atom_str("passivated");
-            }
-            // Never retire a grain whose state was not saved: it keeps running and gets back,
-            // in order, the mail it drained and the mail that arrived during the freeze.
-            let done = {
-                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                for eid in drained_ids {
-                    let chain_id = match cell.envelopes.get(&eid) {
-                        Some(
-                            BeamInboundKind::Call { chain_id, .. }
-                            | BeamInboundKind::Cast { chain_id, .. }
-                            | BeamInboundKind::Reminder { chain_id, .. },
-                        ) => *chain_id,
-                        None => continue,
-                    };
-                    deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
-                }
-                for buffered in cell.forwarding.abort_freeze() {
-                    let (chain_id, eid) = host.insert_beam_envelope(&actor, &mut cell, buffered);
-                    deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
-                }
-                (done_i64 != 0)
-                    .then(|| cell.freeze_done_tokens.remove(&(done_i64 as u64)))
-                    .flatten()
-            };
+        );
+    let saved = final_state.and_then(|final_raw| -> Result<(), GrainError> {
+        if !needs_snapshot {
+            return Ok(());
+        }
+        let slab = DetachedTermSlab::from_heap(&env.ctx.heap, final_raw).map_err(|_| {
+            GrainError::CorruptSnapshot("passivation state does not fit a snapshot".into())
+        })?;
+        let code_hash =
+            module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
+        let (kind, bytes) = pack_slab_snapshot_v1(
+            &slab,
+            actor.options.schema,
+            code_hash,
+            GrainSnapPackMode::DurableDualLane,
+            &atoms,
+            &nodes,
+            &host.node_name_str(),
+            host.local_creation(),
+        )?;
+        let last_seq = actor
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_turn_seq();
+        let dedup = actor
+            .dedup_ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let snap = build_snapshot_record(
+            actor.epoch,
+            last_seq,
+            actor.options.schema,
+            kind,
+            bytes,
+            &dedup,
+        );
+        drop(dedup);
+        actor
+            .store
+            .put_snapshot(&actor.key, actor.epoch.as_u64(), &snap, last_seq)?;
+        Ok(())
+    });
+    if let Err(err) = saved {
+        if matches!(err, GrainError::StaleEpoch(_)) {
+            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+            let done = (done_i64 != 0)
+                .then(|| {
+                    actor
+                        .cell
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .freeze_done_tokens
+                        .remove(&(done_i64 as u64))
+                })
+                .flatten();
             if let Some(d) = done {
                 d.resolve(Err(err));
             }
-            return env.ret_atom_str("keep_running");
+            return env.ret_atom_str("passivated");
         }
+        // Never retire a grain whose state was not saved: it keeps running and gets back,
+        // in order, the mail it drained and the mail that arrived during the freeze.
+        let done = {
+            let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            for eid in drained_ids {
+                let chain_id = match cell.envelopes.get(&eid) {
+                    Some(
+                        BeamInboundKind::Call { chain_id, .. }
+                        | BeamInboundKind::Cast { chain_id, .. }
+                        | BeamInboundKind::Reminder { chain_id, .. },
+                    ) => *chain_id,
+                    None => continue,
+                };
+                deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
+            }
+            for buffered in cell.forwarding.abort_freeze() {
+                let (chain_id, eid) = host.insert_beam_envelope(&actor, &mut cell, buffered);
+                deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
+            }
+            (done_i64 != 0)
+                .then(|| cell.freeze_done_tokens.remove(&(done_i64 as u64)))
+                .flatten()
+        };
+        if let Some(d) = done {
+            d.resolve(Err(err));
+        }
+        return env.ret_atom_str("keep_running");
     }
 
     let (mut pre_envs, outcome, done_resp) = {

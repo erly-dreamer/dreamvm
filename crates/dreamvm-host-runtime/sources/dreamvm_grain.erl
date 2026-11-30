@@ -97,6 +97,7 @@
 -callback handle_continue(ContinueArg :: {term(), term()}, LatestState :: term()) ->
     call_reply().
 
+%% `{error, Reason}` or a raise cancels the passivation: the grain keeps running.
 -callback passivate(State :: term()) ->
     ok | {ok, FinalState :: term()} | {error, Reason :: term()}.
 
@@ -899,21 +900,24 @@ try_run_passivate(InitToken, Module, Force, NowMonoMs, DoneToken) ->
         not_idle ->
             continue;
         {freeze_ok, CurState} ->
-            FinalState =
+            Outcome =
                 case erlang:function_exported(Module, passivate, 1) of
                     true ->
                         try Module:passivate(CurState) of
-                            {ok, S1} -> S1;
-                            _ -> CurState
+                            ok -> {ok, CurState};
+                            {ok, S1} -> {ok, S1};
+                            {error, Reason} -> {error, Reason};
+                            Other -> {error, {bad_return_value, Other}}
                         catch
-                            _:_:_ -> CurState
+                            Class:Reason:_Stack -> {error, {callback_exception, Class, Reason}}
                         end;
                     false ->
-                        CurState
+                        {ok, CurState}
                 end,
             DrainedEnvIds = drain_mailbox_envs([]),
-            case '__actor_finalize_passivate__'(InitToken, FinalState, DrainedEnvIds, DoneToken) of
-                %% The snapshot write failed: the grain keeps serving its unsaved state.
+            case '__actor_finalize_passivate__'(InitToken, Outcome, DrainedEnvIds, DoneToken) of
+                %% passivate/1 failed or the snapshot write did: the grain keeps serving its
+                %% unsaved state.
                 keep_running -> continue;
                 _ -> stop
             end

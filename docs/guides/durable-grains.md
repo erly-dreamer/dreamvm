@@ -477,9 +477,9 @@ handle_cast(passivate_now, Count) ->
   (while its node is cut off) gets `{error, minority_partition}` instead.
 - `passivate()`: request cooperative passivation once the current turn ends,
   whether it commits or fails.
-  If the passivation snapshot cannot be written, the grain keeps running with
-  its unsaved state and a blocking passivation request returns the storage
-  error.
+  If the optional `passivate/1` callback returns `{error, Reason}` or raises,
+  or the passivation snapshot cannot be written, the grain keeps running with
+  its unsaved state and a blocking passivation request returns the error.
 - `drain(TargetNode)`: migrate active local grains smoothly to `TargetNode`
   without dropping queued calls or casts.
 - `rewrite(GrainType)`: compact stored old-schema snapshots and journals to the

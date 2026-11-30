@@ -37,6 +37,10 @@ defmodule DreamVM.Grain do
               | {:call_and_continue, grain_key(), term(), timeout(), term()}
               | {:error, term()}
 
+  @doc """
+  Runs before passivation saves the returned state. `{:error, reason}` or a raise
+  cancels the passivation, and the grain keeps running.
+  """
   @callback passivate(state :: term()) ::
               :ok | {:ok, term()} | {:error, term()}
 
