@@ -225,6 +225,17 @@ Capture a live unified CBOR snapshot without stopping the node using
 ok = dreamvm:snapshot(#{path => <<"live.dump.cbor">>, tier => summary}).
 ```
 
+Without `path`, the call returns `{ok, CborBinary}`. `max_bytes` caps the
+encoded size whether the snapshot goes to a file or comes back as a binary.
+When a `section` or `full` snapshot exceeds the cap, DREAM falls back to a
+`summary` snapshot and records a `max_bytes` truncation marker. When even
+the summary does not fit, the call returns `{error, Message}` with a binary
+message and writes nothing:
+
+```erlang
+{error, Message} = dreamvm:snapshot(#{tier => full, max_bytes => 1}).
+```
+
 A `summary` snapshot keeps at most 64 process rows, taking native Rust
 processes first. It still records the live process count and each
 scheduler's reductions, so `dreamvm top --dump live.dump.cbor` reports the
