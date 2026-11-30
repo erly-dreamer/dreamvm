@@ -756,7 +756,7 @@ impl<'a> ser::SerializeTupleVariant for SequenceSerializer<'a> {
 fn visit_atom_str<'de, V: Visitor<'de>>(term: Term<'_>, visitor: V) -> Result<V::Value, Error> {
     let id = term.raw.as_atom().ok_or(Error::InvalidAtom)?;
     let name = term.env.0.atoms.resolve(id).ok_or(Error::InvalidAtom)?;
-    visitor.visit_str(name.as_str())
+    visitor.visit_string(name)
 }
 
 fn build_map_bulk<'a>(
@@ -1123,7 +1123,8 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
         len: usize,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        let total = validate_tuple_len(self.term, Some(len + 1))?;
+        let tagged_len = len.checked_add(1).ok_or(Error::InvalidTuple)?;
+        let total = validate_tuple_len(self.term, Some(tagged_len))?;
         let tag = tuple_elem(self.term, 0)?;
         if !term_matches_str_or_bin(tag, name, false)? {
             return Err(Error::InvalidStructName);
@@ -1408,7 +1409,8 @@ impl<'de, 'a: 'de> VariantAccess<'de> for EnumDeserializer<'a> {
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Error> {
         match self.kind {
             EnumKind::Tuple => {
-                let total = validate_tuple_len(self.full_term, Some(len + 1))?;
+                let tagged_len = len.checked_add(1).ok_or(Error::InvalidTuple)?;
+                let total = validate_tuple_len(self.full_term, Some(tagged_len))?;
                 visitor.visit_seq(TupleSeqDeserializer::new(self.full_term, 1, total))
             }
             _ => Err(Error::ExpectedTupleVariant),
@@ -1450,14 +1452,15 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for VariantNameDeserializer<'a> {
                     .resolve(id)
                     .ok_or(Error::InvalidVariantName)?;
                 let mapped = match name.as_str() {
-                    "ok" => "Ok",
-                    "error" => "Err",
-                    other => other,
+                    "ok" => "Ok".to_owned(),
+                    "error" => "Err".to_owned(),
+                    _ => name,
                 };
-                visitor.visit_str(mapped)
+                visitor.visit_string(mapped)
             }
-            TermType::Binary => visitor.visit_borrowed_str(parse_str(self.0)?),
-            TermType::Integer | TermType::Float => visitor.visit_string(term_to_str(&self.0)?),
+            TermType::Binary | TermType::Integer | TermType::Float => {
+                visitor.visit_string(term_to_str(&self.0)?)
+            }
             _ => Err(Error::ExpectedStringable),
         }
     }
@@ -1908,6 +1911,71 @@ mod tests {
         fn serialize<S: ser::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
             Err(ser::Error::custom("value refused"))
         }
+    }
+
+    /// Accepts text only through `visit_string`, the event Rustler sends for
+    /// atoms and variant names.
+    struct OwnedStringOnly;
+
+    impl Visitor<'_> for OwnedStringOnly {
+        type Value = String;
+
+        fn expecting(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+            f.write_str("an owned string")
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<String, E> {
+            Ok(v)
+        }
+    }
+
+    #[test]
+    fn atoms_and_variant_names_arrive_as_owned_strings_like_rustler() {
+        with_serde_env(|env| {
+            let atom = crate::Atom::from_str(env, "plain_atom")
+                .unwrap()
+                .encode(env);
+            let got = Deserializer::from(atom).deserialize_any(OwnedStringOnly);
+            assert_eq!(got.unwrap(), "plain_atom");
+
+            let ok = atoms::ok().encode(env);
+            let got = VariantNameDeserializer(ok).deserialize_any(OwnedStringOnly);
+            assert_eq!(got.unwrap(), "Ok");
+
+            let bin = "BinaryVariant".encode(env);
+            let got = VariantNameDeserializer(bin).deserialize_any(OwnedStringOnly);
+            assert_eq!(got.unwrap(), "BinaryVariant");
+        });
+    }
+
+    #[test]
+    fn tag_slot_length_overflow_is_a_tuple_error() {
+        struct NoElements;
+
+        impl Visitor<'_> for NoElements {
+            type Value = ();
+
+            fn expecting(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a sequence")
+            }
+        }
+
+        with_serde_env(|env| {
+            let tag = crate::Atom::from_str(env, "Tagged").unwrap().encode(env);
+            let raw = env
+                .0
+                .bridge
+                .make_tuple_raw(&[tag.raw, RawWord::small(1), RawWord::small(2)]);
+            let term = Term { env, raw };
+
+            let got =
+                Deserializer::from(term).deserialize_tuple_struct("Tagged", usize::MAX, NoElements);
+            assert_eq!(got, Err(Error::InvalidTuple));
+
+            let variant = EnumDeserializer::new(EnumKind::Tuple, tag, &["Tagged"], term).unwrap();
+            let got = VariantAccess::tuple_variant(variant, usize::MAX, NoElements);
+            assert_eq!(got, Err(Error::InvalidTuple));
+        });
     }
 
     #[test]
