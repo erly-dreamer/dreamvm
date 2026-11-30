@@ -51,7 +51,8 @@
     '__actor_claim_boot__'/1,
     '__actor_fail_boot__'/2,
     '__actor_set_branch_replay__'/3,
-    '__actor_commit_merged_branches__'/3,
+    '__actor_begin_merge__'/2,
+    '__actor_finish_merge__'/2,
     '__actor_init_state__'/2,
     '__actor_enter_branch__'/3,
     '__actor_begin_replay_turn__'/2,
@@ -551,16 +552,10 @@ boot_activate_and_replay(
                 ok ->
                     %% Branches merge into the fully recovered main copy, so the merged
                     %% snapshot covers every journal turn it prunes.
-                    case
-                        reconcile_branches_if_any(
-                            InitToken, Module, IdTerm, TargetSchema, state(), BranchesSpec, []
-                        )
-                    of
-                        {ok, MergedState} ->
-                            '__actor_init_state__'(InitToken, MergedState);
-                        {error, _} = BErr ->
-                            BErr
-                    end;
+                    Folded = fold_branches(
+                        InitToken, Module, IdTerm, TargetSchema, state(), BranchesSpec, []
+                    ),
+                    '__actor_finish_merge__'(InitToken, Folded);
                 {error, _} = RErr ->
                     RErr
             end
@@ -630,22 +625,13 @@ upcast_entry_chain(Module, Schema, TargetSchema, Entry) ->
             end
     end.
 
-reconcile_branches_if_any(
-    _InitToken, _Module, _IdTerm, _TargetSchema, WinnerState, [], []
+%% Fold each stored branch into the main copy's state with `merge/3`: `{ok, Winner, BranchIds}`
+%% with the IDs of the folded branches, or the first error.
+fold_branches(
+    _InitToken, _Module, _IdTerm, _TargetSchema, WinnerState, [], MergedIdsAcc
 ) ->
-    {ok, WinnerState};
-reconcile_branches_if_any(
-    InitToken, _Module, _IdTerm, _TargetSchema, WinnerState, [], MergedIdsAcc
-) ->
-    case
-        '__actor_commit_merged_branches__'(
-            InitToken, WinnerState, lists:reverse(MergedIdsAcc)
-        )
-    of
-        ok -> {ok, WinnerState};
-        {error, _} = Err -> Err
-    end;
-reconcile_branches_if_any(
+    {ok, WinnerState, lists:reverse(MergedIdsAcc)};
+fold_branches(
     InitToken,
     Module,
     IdTerm,
@@ -666,7 +652,7 @@ reconcile_branches_if_any(
                 {ok, FoldedBranchState} ->
                     try Module:merge(WinnerState, FoldedBranchState, BranchMeta) of
                         {ok, NextWinner} ->
-                            reconcile_branches_if_any(
+                            fold_branches(
                                 InitToken,
                                 Module,
                                 IdTerm,
@@ -795,6 +781,12 @@ actor_loop(InitToken, Module, ReentrancyMode) ->
                 stop_zombie ->
                     ok
             end;
+        %% Only this top-level receive takes a merge, so it runs between turns.
+        {'$dreamvm_grain_merge', EnvId} ->
+            case run_live_merge(InitToken, Module, EnvId) of
+                continue -> actor_loop(InitToken, Module, ReentrancyMode);
+                stop -> ok
+            end;
         {'$dreamvm_grain_ctrl', evict_zombie} ->
             ok;
         {'$dreamvm_grain_ctrl', {passivate, Force, NowMonoMs, DoneToken}} ->
@@ -806,6 +798,25 @@ actor_loop(InitToken, Module, ReentrancyMode) ->
             DrainedEnvIds = drain_mailbox_envs([]),
             _ = '__actor_complete_handoff_freeze__'(InitToken, HandoffToken, DrainedEnvIds),
             ok
+    end.
+
+%% Merge the stored branches into the running main copy. A failed merge leaves its state and
+%% the stored branches as they were; one whose branch changed while it folded starts over.
+run_live_merge(InitToken, Module, EnvId) ->
+    case '__actor_begin_merge__'(InitToken, EnvId) of
+        {merge, IdTerm, TargetSchema, BranchesSpec, MainState} ->
+            Folded = fold_branches(
+                InitToken, Module, IdTerm, TargetSchema, MainState, BranchesSpec, []
+            ),
+            case '__actor_finish_merge__'(InitToken, Folded) of
+                retry -> run_live_merge(InitToken, Module, EnvId);
+                stop_zombie -> stop;
+                _ -> continue
+            end;
+        skip ->
+            continue;
+        stop_zombie ->
+            stop
     end.
 
 execute_envelope(InitToken, Module, ReentrancyMode, ChainId, EnvId) ->
@@ -958,7 +969,8 @@ drain_mailbox_envs(Acc) ->
 '__actor_claim_boot__'(_InitToken) -> erlang:nif_error(undef).
 '__actor_fail_boot__'(_InitToken, _Reason) -> erlang:nif_error(undef).
 '__actor_set_branch_replay__'(_InitToken, _TurnSeq, _Effects) -> erlang:nif_error(undef).
-'__actor_commit_merged_branches__'(_InitToken, _Winner, _BranchIds) -> erlang:nif_error(undef).
+'__actor_begin_merge__'(_InitToken, _EnvId) -> erlang:nif_error(undef).
+'__actor_finish_merge__'(_InitToken, _Folded) -> erlang:nif_error(undef).
 '__actor_init_state__'(_InitToken, _State) -> erlang:nif_error(undef).
 '__actor_enter_branch__'(_InitToken, _EnvId, _Entered) -> erlang:nif_error(undef).
 '__actor_begin_replay_turn__'(_InitToken, _TurnSeq) -> erlang:nif_error(undef).

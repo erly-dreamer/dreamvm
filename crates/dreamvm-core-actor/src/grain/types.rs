@@ -496,9 +496,6 @@ pub enum ReconcileRefusal {
     /// running on this node. It cannot route the merge to another node, and activating the
     /// main copy here could fence the one running elsewhere and drop its unsaved state.
     MainCopyNotLocal,
-    /// An Erlang or Elixir grain's main copy is running while branches are stored. It
-    /// merges them when it next activates.
-    BeamMainCopyActive,
 }
 
 /// Unified typed error surface for core grain operations.
@@ -590,10 +587,6 @@ impl fmt::Display for GrainError {
                 "the grain's main copy is not running on this node and a synchronous \
                  reconciliation cannot reach another node; use reconcile_branches, which \
                  routes the merge to the main copy",
-            ),
-            Self::ReconcileRefused(ReconcileRefusal::BeamMainCopyActive) => f.write_str(
-                "an Erlang or Elixir grain's running main copy cannot merge now; it merges \
-                 its stored branches when it next activates",
             ),
         }
     }

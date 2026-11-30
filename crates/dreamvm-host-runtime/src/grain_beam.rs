@@ -56,7 +56,7 @@ use sha2::{Digest as _, Sha256};
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
     ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
-    encode_grain_bytes, mint_128_token,
+    encode_grain_bytes, is_fence_error, mint_128_token,
 };
 
 const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
@@ -191,6 +191,28 @@ enum BeamInboundKind {
         delivery: ReminderDelivery,
         ack: Option<ReplyResponder>,
     },
+    /// Merge the stored branches into the running main copy between turns. `attempt`
+    /// counts the merges that started over because a branch changed while it was folded.
+    Merge {
+        chain_id: ChainId,
+        done: ReplyResponder,
+        attempt: usize,
+    },
+}
+
+/// How many times a merge starts over when a branch changes while it is folded.
+const MERGE_ATTEMPTS: usize = 3;
+
+/// A merge into the running main copy, from `__actor_begin_merge__` until
+/// `__actor_finish_merge__` answers it.
+struct LiveMerge {
+    env_id: u64,
+    chain_id: ChainId,
+    done: ReplyResponder,
+    attempt: usize,
+    /// The main copy's state and its revision before the merge, restored if it fails.
+    main_state: Option<Arc<DetachedTermSlab>>,
+    main_rev: u64,
 }
 
 enum BeamTurnJournalMode {
@@ -343,14 +365,15 @@ struct BeamActorCell {
     /// error instead of a turn.
     stopped_with: Option<GrainError>,
     boot_loaded: Option<LoadedGrainRecord>,
-    boot_branches: Vec<BranchRecord>,
+    /// The stored branches the running merge folds, as loaded, so its commit can check
+    /// each is still stored as folded: the boot merge's, then each live merge's.
+    merging: Vec<BranchRecord>,
+    /// The live merge running now, if any.
+    live_merge: Option<LiveMerge>,
     /// Admitted mail by envelope ID. IDs rise with admission, so iteration follows the
     /// order the mail was admitted in.
     envelopes: BTreeMap<u64, BeamInboundKind>,
     pre_ready_env_ids: Vec<(ChainId, u64)>,
-    /// Merge requests waiting for this activation to finish starting, which merges the
-    /// stored branches: answered once it is ready, or with the error that stopped it.
-    ready_waiters: Vec<ReplyResponder>,
     forwarding: ForwardingBuffer<GrainEnvelope>,
     freeze_done_tokens: HashMap<u64, ReplyResponder>,
     /// Where a live handoff of this activation's grain stands.
@@ -437,15 +460,6 @@ impl BeamGrainActor {
         {
             false
         }
-    }
-
-    /// Whether this activation has finished starting, including merging stored branches.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn is_ready(&self) -> bool {
-        self.cell
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .ready
     }
 
     /// Whether this activation runs turns itself right now: it owns its grain and is not
@@ -1232,6 +1246,34 @@ fn deliver_env_signal_to_actor(
     deliver_detached_to_pid(dir, pid, det);
 }
 
+/// Signal admitted envelope `env_id` to the actor. A merge gets its own message, which
+/// only the actor's top-level receive takes, so it runs between turns and never inside a
+/// turn that waits on an outbound call.
+fn signal_admitted(
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    pid: RawWord,
+    cell: &BeamActorCell,
+    chain_id: ChainId,
+    env_id: u64,
+) {
+    if !matches!(
+        cell.envelopes.get(&env_id),
+        Some(BeamInboundKind::Merge { .. })
+    ) {
+        deliver_env_signal_to_actor(atoms, dir, pid, chain_id, env_id);
+        return;
+    }
+    let mut owner = RegionOwner::with_capacity(8, 0);
+    let tag = RawWord::atom(atoms.intern("$dreamvm_grain_merge"));
+    let eid_w = RawWord::small((env_id & ((1u64 << 59) - 1)) as i64);
+    let tup = owner
+        .try_alloc_tuple(&[tag, eid_w])
+        .expect("tuple fits reserved young");
+    let det = DetachedTerm::from_owner(&mut owner, tup);
+    deliver_detached_to_pid(dir, pid, det);
+}
+
 #[inline]
 fn chain_guard_key(chain_id: ChainId) -> i64 {
     if let Ok(v) = i64::try_from(chain_id.as_u128())
@@ -1502,10 +1544,10 @@ fn spawn_beam_grain_actor_process(
             ready: false,
             stopped_with: None,
             boot_loaded: loaded,
-            boot_branches: branches,
+            merging: branches,
+            live_merge: None,
             envelopes: BTreeMap::new(),
             pre_ready_env_ids: Vec::new(),
-            ready_waiters: Vec::new(),
             forwarding: ForwardingBuffer::new(),
             freeze_done_tokens: HashMap::new(),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -2000,18 +2042,43 @@ impl GrainHost {
                     d.resolve(Ok(Vec::new()));
                 }
             }
-            // An Erlang or Elixir activation merges the stored branches only as it starts, so
-            // a merge request is answered once it has started, or with what stopped it.
+            // A merge is admitted like a call and runs between turns, after the activation has
+            // started (which merges the branches stored by then).
             GrainEnvelope::MergeBranches { done, .. } => {
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(stop_err) = cell.stopped_with.clone() {
                     drop(cell);
                     done.resolve(Err(stop_err));
-                } else if cell.ready {
+                    return;
+                }
+                if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
-                    done.resolve(encode_grain_bytes(&0_u64));
+                    match self.next_beam_activation(actor) {
+                        Ok(next_actor) => self.enqueue_envelope_to_beam_actor(
+                            &next_actor,
+                            GrainEnvelope::MergeBranches {
+                                branches: Vec::new(),
+                                done,
+                            },
+                        ),
+                        Err(err) => done.resolve(Err(err)),
+                    }
+                    return;
+                }
+                let Err(admitted) = cell
+                    .forwarding
+                    .route_incoming(GrainEnvelope::MergeBranches {
+                        branches: Vec::new(),
+                        done,
+                    })
+                else {
+                    return;
+                };
+                let (cid, env_id) = self.insert_beam_envelope(actor, &mut cell, admitted);
+                if cell.ready {
+                    signal_admitted(&atoms, &dir, actor.pid, &cell, cid, env_id);
                 } else {
-                    cell.ready_waiters.push(done);
+                    cell.pre_ready_env_ids.push((cid, env_id));
                 }
             }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -2033,8 +2100,8 @@ impl GrainHost {
         Ok(next)
     }
 
-    /// Store an admitted call, cast or reminder in `cell` and return the chain and envelope
-    /// IDs that its mailbox signal carries.
+    /// Store an admitted call, cast, reminder or merge in `cell` and return the chain and
+    /// envelope IDs that its mailbox signal carries.
     fn insert_beam_envelope(
         &self,
         actor: &BeamGrainActor,
@@ -2073,12 +2140,22 @@ impl GrainHost {
                 delivery,
                 ack: ack_tx,
             },
+            GrainEnvelope::MergeBranches { done, .. } => BeamInboundKind::Merge {
+                chain_id: ChainId(mint_128_token(
+                    actor.key.stable_hash(),
+                    current_epoch_ms(),
+                    self.next_seq(),
+                )),
+                done,
+                attempt: 1,
+            },
             other => unreachable!("only turn envelopes are admitted: {other:?}"),
         };
         let chain_id = match &inbound {
             BeamInboundKind::Call { chain_id, .. }
             | BeamInboundKind::Cast { chain_id, .. }
-            | BeamInboundKind::Reminder { chain_id, .. } => *chain_id,
+            | BeamInboundKind::Reminder { chain_id, .. }
+            | BeamInboundKind::Merge { chain_id, .. } => *chain_id,
         };
         actor
             .last_active_mono_ms
@@ -2153,7 +2230,7 @@ impl GrainHost {
     }
 
     /// Dispatch `mail`, which reached an activation of `key` that no longer serves it, as
-    /// new calls, casts, and reminder deliveries of `key`. One task dispatches it in order,
+    /// new calls, casts, merges, and reminder deliveries of `key`. One task dispatches it in order,
     /// each call answered before the next envelope goes.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn dispatch_beam_mail_again(self: &Arc<Self>, key: &GrainKey, mail: Vec<GrainEnvelope>) {
@@ -2189,6 +2266,7 @@ impl GrainHost {
                         // A cast has no caller left to tell about a failed dispatch.
                         let _ = host.dispatch_polyglot_cast(&key, chain_id, payload);
                     }
+                    GrainEnvelope::MergeBranches { done, .. } => host.reroute_merge(&key, done),
                     other => fail_grain_envelope(other, &GrainError::GrainNotFound),
                 }
             }
@@ -2261,7 +2339,7 @@ fn abort_beam_actor_as_zombie(
     }
     host.beam.unregister_actor(actor);
 
-    let (drained_frames, drained_envs, drained_forwarding, merge_waiters) = {
+    let (drained_frames, drained_envs, drained_forwarding, live_merge) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.state = None;
         if cell.stopped_with.is_none() {
@@ -2272,10 +2350,10 @@ fn abort_beam_actor_as_zombie(
             core::mem::take(&mut cell.envelopes).into_values().collect();
         cell.forwarding.begin_freeze();
         let fwd = cell.forwarding.drain_stub_queue();
-        (frames, envs, fwd, core::mem::take(&mut cell.ready_waiters))
+        (frames, envs, fwd, cell.live_merge.take())
     };
-    for done in merge_waiters {
-        done.resolve(Err(err.clone()));
+    if let Some(merge) = live_merge {
+        merge.done.resolve(Err(err.clone()));
     }
     let inf_waiters = actor
         .in_flight_dedup
@@ -2310,7 +2388,6 @@ const fn reconcile_refusal_atom(why: ReconcileRefusal) -> &'static str {
     match why {
         ReconcileRefusal::OwnTurn => "own_turn",
         ReconcileRefusal::MainCopyNotLocal => "main_copy_not_local",
-        ReconcileRefusal::BeamMainCopyActive => "beam_main_copy_active",
     }
 }
 
@@ -2347,6 +2424,10 @@ fn convert_beam_env_to_grain_env(
         BeamInboundKind::Reminder { delivery, ack, .. } => GrainEnvelope::Reminder {
             delivery,
             ack_tx: ack,
+        },
+        BeamInboundKind::Merge { done, .. } => GrainEnvelope::MergeBranches {
+            branches: Vec::new(),
+            done,
         },
     }
 }
@@ -4622,7 +4703,7 @@ fn impl_actor_claim_boot<'call>(
         (
             cell.boot_loaded.take(),
             // Kept so the merge commit can check each branch is still stored as folded.
-            cell.boot_branches.clone(),
+            cell.merging.clone(),
         )
     };
 
@@ -4655,56 +4736,9 @@ fn impl_actor_claim_boot<'call>(
                 .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?
         };
 
-        let mut branch_specs = Vec::with_capacity(branches.len());
-        for br in &branches {
-            let (br_restored, br_turns) = alloc_branch_restore_on_bif(
-                env,
-                &host,
-                &atoms,
-                &nodes,
-                &node_name,
-                creation,
-                code_hash,
-                Some(br),
-            )?;
-            let meta_pairs = [
-                (
-                    env.intern_atom("branch_id")
-                        .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
-                    alloc_u128_on_bif(env, br.branch_id.as_u128())
-                        .map_err(|_| GrainError::CorruptSnapshot("id".into()))?,
-                ),
-                (
-                    env.intern_atom("created_epoch_ms")
-                        .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
-                    env.alloc_i64(br.meta.created_epoch_ms as i64),
-                ),
-                (
-                    env.intern_atom("node_name")
-                        .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
-                    env.alloc_bytes(br.meta.node_name.as_bytes())
-                        .map_err(|_| GrainError::CorruptSnapshot("bin".into()))?,
-                ),
-                (
-                    env.intern_atom("creation")
-                        .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
-                    env.alloc_i64(i64::from(br.meta.creation)),
-                ),
-            ];
-            let meta_w = env
-                .alloc_map_from_pairs(&meta_pairs)
-                .map_err(|_| GrainError::CorruptSnapshot("meta map".into()))?;
-            let bid_bin = env
-                .alloc_bytes(&br.branch_id.as_u128().to_be_bytes())
-                .map_err(|_| GrainError::CorruptSnapshot("bid bin".into()))?;
-            branch_specs.push(
-                env.alloc_tuple(&[bid_bin, br_restored, br_turns, meta_w])
-                    .map_err(|_| GrainError::CorruptSnapshot("br spec".into()))?,
-            );
-        }
-        let branches_list = env
-            .alloc_proper_list(&branch_specs)
-            .map_err(|_| GrainError::CorruptSnapshot("br list".into()))?;
+        let branches_list = alloc_branch_specs_on_bif(
+            env, &host, &atoms, &nodes, &node_name, creation, code_hash, &branches,
+        )?;
 
         let replay_list = {
             let cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
@@ -4892,30 +4926,26 @@ fn abort_beam_actor_on_boot_error(
     host.directory()
         .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
     host.beam.unregister_actor(actor);
-    let (drained_envs, merge_waiters) = {
+    let drained_envs = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.stopped_with = Some(err.clone());
-        (
-            core::mem::take(&mut cell.envelopes)
-                .into_values()
-                .collect::<Vec<BeamInboundKind>>(),
-            core::mem::take(&mut cell.ready_waiters),
-        )
+        core::mem::take(&mut cell.envelopes)
+            .into_values()
+            .collect::<Vec<BeamInboundKind>>()
     };
     for inbound in drained_envs {
         fail_inbound(host, atoms, dir, nodes, inbound, err.clone());
     }
-    for done in merge_waiters {
-        done.resolve(Err(err.clone()));
-    }
 }
 
-/// Map an activation failure reason to its [`GrainError`]. A reason without its own variant
-/// keeps its text in the `HandoffFailed` message.
+/// Map the reason a BEAM grain's `what` (its activation or a merge) failed with to its
+/// [`GrainError`]. A reason without its own variant keeps its text in the `HandoffFailed`
+/// message.
 fn parse_beam_fail_reason(
     env: &CoreBifEnv<'_, '_, '_>,
     host: &GrainHost,
     nodes: &NodeIdentityTable,
+    what: &str,
     raw: RawWord,
 ) -> GrainError {
     if let Some(a) = env.atom_str(raw)
@@ -4953,7 +4983,7 @@ fn parse_beam_fail_reason(
         }
     }
     GrainError::HandoffFailed(format!(
-        "BEAM grain activation failed: {}",
+        "BEAM grain {what} failed: {}",
         beam_reason_text(env, host, nodes, raw)
     ))
 }
@@ -5026,7 +5056,7 @@ fn impl_actor_fail_boot<'call>(
             .replay_diverged;
         let err = match diverged {
             Some(turn_seq) => GrainError::ReplayDiverged { turn_seq },
-            None => parse_beam_fail_reason(env, &host, &nodes, reason_raw),
+            None => parse_beam_fail_reason(env, &host, &nodes, "activation", reason_raw),
         };
         abort_beam_actor_on_boot_error(&host, &actor, &atoms, &dir, &nodes, err);
     }
@@ -5082,32 +5112,241 @@ fn impl_actor_set_branch_replay<'call>(
     env.ret_atom_str("ok")
 }
 
-/// Persist reconciled state and delete merged branch records after `merge/3`.
+/// Allocate the stored `branches` a merge folds as `[{BranchIdBin, Restored, Turns, Meta}]`.
+#[allow(clippy::too_many_arguments)]
+fn alloc_branch_specs_on_bif(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    host: &GrainHost,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    node_name: &str,
+    creation: u32,
+    code_hash: [u8; 32],
+    branches: &[BranchRecord],
+) -> Result<RawWord, GrainError> {
+    let mut branch_specs = Vec::with_capacity(branches.len());
+    for br in branches {
+        let (br_restored, br_turns) = alloc_branch_restore_on_bif(
+            env,
+            host,
+            atoms,
+            nodes,
+            node_name,
+            creation,
+            code_hash,
+            Some(br),
+        )?;
+        let meta_pairs = [
+            (
+                env.intern_atom("branch_id")
+                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
+                alloc_u128_on_bif(env, br.branch_id.as_u128())
+                    .map_err(|_| GrainError::CorruptSnapshot("id".into()))?,
+            ),
+            (
+                env.intern_atom("created_epoch_ms")
+                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
+                env.alloc_i64(br.meta.created_epoch_ms as i64),
+            ),
+            (
+                env.intern_atom("node_name")
+                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
+                env.alloc_bytes(br.meta.node_name.as_bytes())
+                    .map_err(|_| GrainError::CorruptSnapshot("bin".into()))?,
+            ),
+            (
+                env.intern_atom("creation")
+                    .map_err(|_| GrainError::CorruptSnapshot("atom".into()))?,
+                env.alloc_i64(i64::from(br.meta.creation)),
+            ),
+        ];
+        let meta_w = env
+            .alloc_map_from_pairs(&meta_pairs)
+            .map_err(|_| GrainError::CorruptSnapshot("meta map".into()))?;
+        let bid_bin = env
+            .alloc_bytes(&br.branch_id.as_u128().to_be_bytes())
+            .map_err(|_| GrainError::CorruptSnapshot("bid bin".into()))?;
+        branch_specs.push(
+            env.alloc_tuple(&[bid_bin, br_restored, br_turns, meta_w])
+                .map_err(|_| GrainError::CorruptSnapshot("br spec".into()))?,
+        );
+    }
+    let branches_list = env
+        .alloc_proper_list(&branch_specs)
+        .map_err(|_| GrainError::CorruptSnapshot("br list".into()))?;
+    Ok(branches_list)
+}
+
+/// Start merging the stored branches into the running main copy, between its turns, for
+/// merge envelope `EnvId`. Returns `{merge, Id, TargetSchema, Branches, MainState}` for the
+/// actor to fold with `merge/3`, `skip` once the request is answered without folding (no
+/// branch stored, or the merge cannot run here now), or `stop_zombie` when the activation
+/// was fenced.
 ///
 /// stability: internal
-#[bif(
-    module = "dreamvm_grain",
-    name = "__actor_commit_merged_branches__",
-    arity = 3
-)]
-fn impl_actor_commit_merged_branches<'call>(
+#[bif(module = "dreamvm_grain", name = "__actor_begin_merge__", arity = 2)]
+fn impl_actor_begin_merge<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(tok_i64), Some(winner_raw), Some(ids_raw)) = (
+    let (Some(tok_i64), Some(eid_i64)) = (
         args.first().and_then(|v| env.as_i64(v.raw())),
-        args.get(1).map(|v| v.raw()),
-        args.get(2).map(|v| v.raw()),
+        args.get(1).and_then(|v| env.as_i64(v.raw())),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some((host, atoms, _, cs_view, nodes)) = host_and_vm_for_bif(env) else {
+    let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
+        return env.ret_atom_str("skip");
+    };
+    let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
+        return env.ret_atom_str("skip");
+    };
+    if actor.zombie_killed.load(Ordering::Acquire) {
+        return env.ret_atom_str("stop_zombie");
+    }
+    let env_id = eid_i64 as u64;
+    let (chain_id, done, attempt) = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        match cell.envelopes.remove(&env_id) {
+            Some(BeamInboundKind::Merge {
+                chain_id,
+                done,
+                attempt,
+            }) => (chain_id, done, attempt),
+            Some(other) => {
+                cell.envelopes.insert(env_id, other);
+                return env.ret_atom_str("skip");
+            }
+            None => return env.ret_atom_str("skip"),
+        }
+    };
+
+    // A merge needs the same admission as a turn, on the main copy's side of a split.
+    let mode = host
+        .check_local_turn_mode_pub(
+            &actor.key,
+            actor.options.partition,
+            actor.options.schema,
+            current_epoch_ms(),
+        )
+        .map(|mode| activation_turn_mode(mode, actor.branch));
+    match mode {
+        Ok(LocalTurnMode::Primary) => {}
+        Ok(LocalTurnMode::MinorityBranch(_)) => {
+            done.resolve(Err(GrainError::MinorityPartition));
+            return env.ret_atom_str("skip");
+        }
+        Err(err) => {
+            let fenced = matches!(err, GrainError::LeaseExpired | GrainError::StaleEpoch(_));
+            if fenced {
+                abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+            }
+            done.resolve(Err(err));
+            return env.ret_atom_str(if fenced { "stop_zombie" } else { "skip" });
+        }
+    }
+    let branches = match actor.store.list_branches(&actor.key) {
+        Ok(mut branches) => {
+            branches.sort_by_key(|b| b.branch_id);
+            branches
+        }
+        Err(err) => {
+            done.resolve(Err(err.into()));
+            return env.ret_atom_str("skip");
+        }
+    };
+    if branches.is_empty() || actor.is_stateless_worker {
+        done.resolve(encode_grain_bytes(&0_u64));
+        return env.ret_atom_str("skip");
+    }
+    let (main_state, main_rev) = {
+        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.restore_main_state();
+        cell.merging.clone_from(&branches);
+        (cell.state.clone(), cell.state_rev)
+    };
+
+    let node_name = host.node_name_str();
+    let creation = host.local_creation();
+    let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
+    let spec = (|| -> Result<RawWord, GrainError> {
+        let state = main_state
+            .as_ref()
+            .ok_or_else(|| GrainError::HandoffFailed("missing BEAM grain state".into()))?;
+        let id_w = decode_grain_id_to_bif(env, &nodes, &node_name, creation, &actor.key.grain_id)
+            .map_err(|_| GrainError::InvalidKey("invalid grain id".into()))?;
+        let branches_w = alloc_branch_specs_on_bif(
+            env, &host, &atoms, &nodes, &node_name, creation, code_hash, &branches,
+        )?;
+        let state_w = state
+            .copy_into_heap(&mut env.ctx.heap)
+            .map_err(|_| GrainError::CorruptSnapshot("heap limit".into()))?;
+        let tag = env
+            .intern_atom("merge")
+            .map_err(|_| GrainError::CorruptSnapshot("atom limit".into()))?;
+        let schema_w = env.alloc_i64(i64::from(actor.options.schema));
+        env.alloc_tuple(&[tag, id_w, schema_w, branches_w, state_w])
+            .map_err(|_| GrainError::CorruptSnapshot("merge tuple".into()))
+    })();
+    match spec {
+        Ok(w) => {
+            actor
+                .cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .live_merge = Some(LiveMerge {
+                env_id,
+                chain_id,
+                done,
+                attempt,
+                main_state,
+                main_rev,
+            });
+            env.ret_raw(w)
+        }
+        Err(err) => {
+            actor
+                .cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .merging
+                .clear();
+            done.resolve(Err(err));
+            env.ret_atom_str("skip")
+        }
+    }
+}
+
+/// Finish the merge of the stored branches into the main copy, as its activation's last
+/// start step or between its turns. `Folded` is `{ok, Winner, BranchIds}` once `merge/3` has
+/// folded every branch, or `{error, Reason}`.
+///
+/// A folded merge persists the merged state (durable grains) and deletes the merged branch
+/// records in one storage operation, and the main copy takes the merged state. Returns `ok`,
+/// or the error that stopped the merge. A failed live merge answers its request with the
+/// error and leaves the main copy's state and the stored branches as they were; it returns
+/// `retry` to fold again when a branch changed while it was folded, and `stop_zombie` when
+/// the commit found the activation fenced.
+///
+/// stability: internal
+#[bif(module = "dreamvm_grain", name = "__actor_finish_merge__", arity = 2)]
+fn impl_actor_finish_merge<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let (Some(tok_i64), Some(folded_raw)) = (
+        args.first().and_then(|v| env.as_i64(v.raw())),
+        args.get(1).map(|v| v.raw()),
+    ) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((host, atoms, dir, cs_view, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_error_atom("notsup");
     };
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
         return env.ret_error_atom("not_found");
     };
-    {
+    let (live, branches, diverged) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         if cell.in_branch_replay {
             cell.check_replay_effects_used();
@@ -5115,109 +5354,169 @@ fn impl_actor_commit_merged_branches<'call>(
         cell.in_branch_replay = false;
         cell.replay_effects.clear();
         cell.replay_idx = 0;
-        // A folded branch turn asked for other effects than it recorded.
-        if let Some(turn_seq) = cell.replay_diverged {
-            drop(cell);
-            return match alloc_grain_error_term(env, &GrainError::ReplayDiverged { turn_seq }) {
+        let live = cell.live_merge.take();
+        // A boot failure reports a diverged branch turn from the cell, so it stays there.
+        let diverged = if live.is_some() {
+            cell.replay_diverged.take()
+        } else {
+            cell.replay_diverged
+        };
+        (live, core::mem::take(&mut cell.merging), diverged)
+    };
+
+    // A folded branch turn asked for other effects than it recorded.
+    let folded = match diverged {
+        Some(turn_seq) => Err(GrainError::ReplayDiverged { turn_seq }),
+        None => match (tuple3(env, folded_raw), tuple2(env, folded_raw)) {
+            (Some([tag, winner, ids]), _) if env.atom_str(tag).as_deref() == Some("ok") => {
+                let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, winner) else {
+                    return BifRet::err(BifErr::SystemLimit);
+                };
+                let Some(raw_ids) = collect_binary_list(env, ids) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                let merged_ids: Vec<BranchId> = raw_ids
+                    .iter()
+                    .filter_map(|id_b| <[u8; 16]>::try_from(id_b.as_slice()).ok())
+                    .map(|arr| BranchId(u128::from_be_bytes(arr)))
+                    .collect();
+                Ok((slab, merged_ids))
+            }
+            // The activation fails with the reason itself.
+            (_, Some(_)) if live.is_none() => return env.ret_raw(folded_raw),
+            (_, Some([_, reason])) => {
+                Err(parse_beam_fail_reason(env, &host, &nodes, "merge", reason))
+            }
+            _ => return BifRet::err(BifErr::BadArg),
+        },
+    };
+    let committed = folded.and_then(|(slab, merged_ids)| {
+        let merged: Vec<BranchRecord> = branches
+            .into_iter()
+            .filter(|b| merged_ids.contains(&b.branch_id))
+            .collect();
+        commit_merged_branches(&host, &actor, &atoms, &nodes, &cs_view, &slab, &merged)?;
+        Ok((slab, merged.len()))
+    });
+
+    let Some(live) = live else {
+        return match committed {
+            Ok((slab, _)) => {
+                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                cell.state = Some(Arc::new(slab));
+                cell.state_rev = 0;
+                env.ret_atom_str("ok")
+            }
+            Err(err) => match alloc_grain_error_term(env, &err) {
                 Ok(w) => env.ret_raw(w),
                 Err(e) => BifRet::err(e),
-            };
+            },
+        };
+    };
+    let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+    cell.state_rev = live.main_rev.saturating_add(1);
+    let err = match committed {
+        Ok((slab, count)) => {
+            cell.state = Some(Arc::new(slab));
+            drop(cell);
+            live.done.resolve(encode_grain_bytes(&(count as u64)));
+            return env.ret_atom_str("ok");
+        }
+        Err(err) => err,
+    };
+    cell.state = live.main_state;
+    if err == GrainError::Storage(StorageError::BranchChanged) && live.attempt < MERGE_ATTEMPTS {
+        cell.envelopes.insert(
+            live.env_id,
+            BeamInboundKind::Merge {
+                chain_id: live.chain_id,
+                done: live.done,
+                attempt: live.attempt + 1,
+            },
+        );
+        return env.ret_atom_str("retry");
+    }
+    drop(cell);
+    if is_fence_error(&err) {
+        abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+        live.done.resolve(Err(err));
+        return env.ret_atom_str("stop_zombie");
+    }
+    live.done.resolve(Err(err));
+    env.ret_atom_str("ok")
+}
+
+/// Persist the merged main-copy state `slab` (durable grains) and delete the `merged`
+/// branch records, fenced at the activation's epoch, in one storage operation.
+fn commit_merged_branches(
+    host: &GrainHost,
+    actor: &BeamGrainActor,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    cs_view: &CodeServerView,
+    slab: &DetachedTermSlab,
+    merged: &[BranchRecord],
+) -> Result<(), GrainError> {
+    // The merged snapshot prunes the journal through its last turn, so every journal turn
+    // must have replayed and finished first.
+    {
+        let cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(turn_seq) = cursor.active_turn_seq() {
+            return Err(StorageError::CorruptData(format!(
+                "branch merge refused: journal turn {turn_seq} has not finished"
+            ))
+            .into());
+        }
+        if cursor.remaining_turns() > 0 {
+            return Err(StorageError::CorruptData(
+                "branch merge refused: journal turns have not replayed".into(),
+            )
+            .into());
         }
     }
-
-    let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, winner_raw) else {
-        return BifRet::err(BifErr::SystemLimit);
-    };
-    let Some(raw_ids) = collect_binary_list(env, ids_raw) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
-
-    let merged_ids: Vec<BranchId> = raw_ids
-        .iter()
-        .filter_map(|id_b| <[u8; 16]>::try_from(id_b.as_slice()).ok())
-        .map(|arr| BranchId(u128::from_be_bytes(arr)))
-        .collect();
-    let merged: Vec<BranchRecord> = core::mem::take(
-        &mut actor
-            .cell
+    let mut snapshot = None;
+    if actor.options.durability != DurabilityMode::None {
+        let code_hash = module_code_hash(cs_view, atoms, &actor.module_name, actor.options.schema);
+        let (kind, bytes) = pack_slab_snapshot_v1(
+            slab,
+            actor.options.schema,
+            code_hash,
+            GrainSnapPackMode::DurableDualLane,
+            atoms,
+            nodes,
+            &host.node_name_str(),
+            host.local_creation(),
+        )?;
+        let last_seq = actor
+            .cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .boot_branches,
-    )
-    .into_iter()
-    .filter(|b| merged_ids.contains(&b.branch_id))
-    .collect();
-
-    let commit_res = (|| -> Result<(), GrainError> {
-        // The merged snapshot prunes the journal through its last turn, so every journal
-        // turn must have replayed and finished first.
-        {
-            let cursor = actor.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(turn_seq) = cursor.active_turn_seq() {
-                return Err(StorageError::CorruptData(format!(
-                    "branch merge refused: journal turn {turn_seq} has not finished"
-                ))
-                .into());
-            }
-            if cursor.remaining_turns() > 0 {
-                return Err(StorageError::CorruptData(
-                    "branch merge refused: journal turns have not replayed".into(),
-                )
-                .into());
-            }
-        }
-        let mut snapshot = None;
-        if actor.options.durability != DurabilityMode::None {
-            let (kind, bytes) = pack_slab_snapshot_v1(
-                &slab,
-                actor.options.schema,
-                code_hash,
-                GrainSnapPackMode::DurableDualLane,
-                &atoms,
-                &nodes,
-                &host.node_name_str(),
-                host.local_creation(),
-            )?;
-            let last_seq = actor
-                .cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last_turn_seq();
-            let dedup = actor
-                .dedup_ring
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let snap = build_snapshot_record(
-                actor.epoch,
-                last_seq,
-                actor.options.schema,
-                kind,
-                bytes,
-                &dedup,
-            );
-            drop(dedup);
-            snapshot = Some((snap, last_seq));
-        }
-        actor.store.merge_branches(
-            &actor.key,
-            actor.epoch.as_u64(),
-            snapshot.as_ref().map(|(snap, last_seq)| (snap, *last_seq)),
-            &merged,
-        )?;
-        for branch in &merged {
-            host.clear_local_branch_pub(&actor.key, branch.branch_id);
-        }
-        Ok(())
-    })();
-
-    match commit_res {
-        Ok(()) => env.ret_atom_str("ok"),
-        Err(err) => match alloc_grain_error_term(env, &err) {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        },
+            .last_turn_seq();
+        let dedup = actor
+            .dedup_ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let snap = build_snapshot_record(
+            actor.epoch,
+            last_seq,
+            actor.options.schema,
+            kind,
+            bytes,
+            &dedup,
+        );
+        drop(dedup);
+        snapshot = Some((snap, last_seq));
     }
+    actor.store.merge_branches(
+        &actor.key,
+        actor.epoch.as_u64(),
+        snapshot.as_ref().map(|(snap, last_seq)| (snap, *last_seq)),
+        merged,
+    )?;
+    for branch in merged {
+        host.clear_local_branch_pub(&actor.key, branch.branch_id);
+    }
+    Ok(())
 }
 
 /// Initialize the BEAM grain actor's host state cell after `activate/2` and `merge/3`.
@@ -5564,14 +5863,9 @@ fn impl_actor_mark_ready<'call>(
         return env.ret_atom_str("stop");
     }
     for (cid, eid) in core::mem::take(&mut cell.pre_ready_env_ids) {
-        deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, eid);
+        signal_admitted(&atoms, &dir, actor.pid, &cell, cid, eid);
     }
     cell.ready = true;
-    let merge_waiters = core::mem::take(&mut cell.ready_waiters);
-    drop(cell);
-    for done in merge_waiters {
-        done.resolve(encode_grain_bytes(&0_u64));
-    }
     env.ret_atom_str("ok")
 }
 
@@ -5665,6 +5959,16 @@ fn impl_actor_begin_turn<'call>(
     let Some(inbound) = inbound_opt else {
         return env.ret_atom_str("skip");
     };
+    if matches!(inbound, BeamInboundKind::Merge { .. }) {
+        // A merge runs from its own signal, between turns.
+        actor
+            .cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .envelopes
+            .insert(env_id, inbound);
+        return env.ret_atom_str("skip");
+    }
 
     actor
         .last_active_mono_ms
@@ -5877,6 +6181,7 @@ fn impl_actor_begin_turn<'call>(
                 Some((rem_name, rem_due)),
             )
         }
+        BeamInboundKind::Merge { .. } => unreachable!("a merge never starts a turn"),
     };
 
     let should_journal = !actor.is_stateless_worker
@@ -6144,6 +6449,7 @@ fn fail_inbound(
             caller: Some(c), ..
         } => c.resolve_bytes(host, atoms, dir, nodes, Err(err)),
         BeamInboundKind::Reminder { ack: Some(a), .. } => a.resolve(Err(err)),
+        BeamInboundKind::Merge { done, .. } => done.resolve(Err(err)),
         _ => {}
     }
 }
@@ -6156,6 +6462,7 @@ fn fail_grain_envelope(env: GrainEnvelope, err: &GrainError) {
         GrainEnvelope::Reminder {
             ack_tx: Some(ack), ..
         } => ack.resolve(Err(err.clone())),
+        GrainEnvelope::MergeBranches { done, .. } => done.resolve(Err(err.clone())),
         _ => {}
     }
 }
@@ -6197,8 +6504,20 @@ fn impl_actor_enter_branch<'call>(
                 Err(_) => return BifRet::err(BifErr::SystemLimit),
             }
         }
-        Some([_, reason]) => Err(parse_beam_fail_reason(env, &host, &nodes, reason)),
-        None => Err(parse_beam_fail_reason(env, &host, &nodes, entered_raw)),
+        Some([_, reason]) => Err(parse_beam_fail_reason(
+            env,
+            &host,
+            &nodes,
+            "activation",
+            reason,
+        )),
+        None => Err(parse_beam_fail_reason(
+            env,
+            &host,
+            &nodes,
+            "activation",
+            entered_raw,
+        )),
     };
     let entered = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -6990,7 +7309,7 @@ fn resume_after_freeze(
 ) {
     for buffered in cell.forwarding.abort_freeze() {
         let (chain_id, eid) = host.insert_beam_envelope(actor, cell, buffered);
-        deliver_env_signal_to_actor(atoms, dir, actor.pid, chain_id, eid);
+        signal_admitted(atoms, dir, actor.pid, cell, chain_id, eid);
     }
 }
 
@@ -7114,11 +7433,12 @@ fn impl_actor_finalize_passivate<'call>(
                     Some(
                         BeamInboundKind::Call { chain_id, .. }
                         | BeamInboundKind::Cast { chain_id, .. }
-                        | BeamInboundKind::Reminder { chain_id, .. },
+                        | BeamInboundKind::Reminder { chain_id, .. }
+                        | BeamInboundKind::Merge { chain_id, .. },
                     ) => *chain_id,
                     None => continue,
                 };
-                deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, eid);
+                signal_admitted(&atoms, &dir, actor.pid, &cell, chain_id, eid);
             }
             resume_after_freeze(&host, &atoms, &dir, &actor, &mut cell);
             (done_i64 != 0)
@@ -7355,7 +7675,8 @@ pub(crate) fn link_anchor() -> usize {
         impl_actor_claim_boot_shim as *const (),
         impl_actor_fail_boot_shim as *const (),
         impl_actor_set_branch_replay_shim as *const (),
-        impl_actor_commit_merged_branches_shim as *const (),
+        impl_actor_begin_merge_shim as *const (),
+        impl_actor_finish_merge_shim as *const (),
         impl_actor_enter_branch_shim as *const (),
         impl_actor_init_state_shim as *const (),
         impl_actor_begin_replay_turn_shim as *const (),

@@ -3222,13 +3222,12 @@ fn beam_branch_activation_retires_once_its_node_is_back_in_the_majority() {
 }
 
 /// Reconciling an Erlang grain activates a main copy that is not running and returns once
-/// it has started, which merges the stored branch, and refuses a running one while a branch
-/// is stored, which it merges at its next activation.
+/// it has started, which merges the stored branch, and merges into a running one between
+/// its turns, keeping its unsaved updates and saving the merged state, without activating it
+/// again.
 #[cfg(feature = "tokio")]
 #[test]
-fn beam_reconcile_activates_a_stopped_main_copy_and_refuses_a_running_one() {
-    use dreamvm_host_runtime::grain_host::{BranchId, BranchMeta, BranchRecord, ReconcileRefusal};
-
+fn beam_reconcile_activates_a_stopped_main_copy_and_merges_into_a_running_one() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let counter_erl = heal_counter_erl("reconciled_counter");
     let ebin = compile_erl_batch(
@@ -3288,33 +3287,245 @@ fn beam_reconcile_activates_a_stopped_main_copy_and_refuses_a_running_one() {
         "merged before the reconciliation returned"
     );
     assert_eq!(heal_call(&mut vm, grain_type, "add", 1), Ok(141));
-    // The running main copy has nothing to merge, then a branch is stored that only its
-    // next activation can merge.
     assert_eq!(rt.block_on(host.reconcile_branches(&key)), Ok(0));
-    let branch_id = BranchId(5);
-    store
-        .put_branch(
-            &key,
-            &BranchRecord {
-                branch_id,
-                schema: 1,
-                snapshot: None,
-                journal_entries: Vec::new(),
-                meta: BranchMeta {
-                    branch_id,
-                    created_epoch_ms: 1,
-                    node_name: "cut@127.0.0.1".into(),
-                    creation: 1,
-                },
-            },
-        )
-        .expect("branch");
+
+    // The running main copy counts 10 it has not saved. Its node then falls into the
+    // minority, where a call records 7 on a new branch while the main copy keeps its state
+    // aside.
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 10), Ok(151));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 7), Ok(7), "branch");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(store.list_branches(&key).expect("branches").len(), 1);
+
+    let activations = host.info().total_activations;
+    assert_eq!(rt.block_on(host.reconcile_branches(&key)), Ok(1));
+    assert!(store.list_branches(&key).expect("branches").is_empty());
     assert_eq!(
-        rt.block_on(host.reconcile_branches(&key)),
-        Err(GrainError::ReconcileRefused(
-            ReconcileRefusal::BeamMainCopyActive
-        ))
+        heal_call(&mut vm, grain_type, "add", 0),
+        Ok(158),
+        "the merge keeps the unsaved 10 and adds the branch's 7"
     );
+    assert_eq!(
+        host.info().total_activations,
+        activations,
+        "the running main copy merged without activating again"
+    );
+    assert_eq!(rt.block_on(host.reconcile_branches(&key)), Ok(0));
+
+    // The merge saved the merged state: a crash loses nothing it merged.
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(5))
+        .expect("evict");
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(158));
+}
+
+/// A journaled main copy that merges while running saves a snapshot covering the journal
+/// turns it prunes, so recovery right after the merge, and after later turns, finds every
+/// update.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_journal_live_merge_survives_recovery() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("live_journal_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("live_journal_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "live_journal_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known(grain_type)),
+                Term::Atom(Atom::known("journal")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    host.quorum().set_voters(3, 2);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 100), Ok(100));
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 10), Ok(110));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 7), Ok(7), "branch");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(rt.block_on(host.reconcile_branches(&key)), Ok(1));
+
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(5))
+        .expect("evict");
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(117));
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 5), Ok(122));
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(5))
+        .expect("evict");
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(122));
+}
+
+/// An interleaving Erlang grain whose turn waits on an outbound call runs other calls
+/// meanwhile, but a merge requested then waits for that turn to finish: the turn's
+/// continuation sees the main copy's state without the branch, and the next call sees it
+/// merged.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_live_merge_waits_for_a_reentrant_turn_to_finish() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let relay_erl = r#"
+-module(relay_counter).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_continue/2, merge/3]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) ->
+    {reply, S + N, S + N};
+handle_call({relay, Ms}, _From, _S) ->
+    {call_and_continue, {slow_peer, <<"p">>}, {sleep, Ms}, 5000, relayed}.
+
+handle_continue({relayed, _Peer}, Latest) ->
+    {reply, Latest, Latest}.
+
+merge(Main, Branch, _Meta) -> {ok, Main + Branch}.
+"#;
+    let peer_erl = r#"
+-module(slow_peer).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _Restored) -> {ok, none}.
+
+handle_call({sleep, Ms}, _From, S) ->
+    receive after Ms -> ok end,
+    {reply, ok, S}.
+"#;
+    let driver_erl = r#"
+-module(relay_driver).
+-export([register/0]).
+
+register() ->
+    ok = dreamvm_grain:register_type(slow_peer, #{durability => none}),
+    dreamvm_grain:register_type(relay_counter, #{
+        durability => snapshot,
+        partition => availability,
+        reentrancy => interleave
+    }).
+"#;
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("relay_counter", relay_erl),
+            ("slow_peer", peer_erl),
+            ("relay_driver", driver_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "relay_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let registered = vm
+        .run_scheduled_etf("relay_driver", "register", &[])
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    host.quorum().set_voters(3, 2);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 100), Ok(100));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 7), Ok(7), "branch");
+    host.quorum().set_voters(3, 2);
+
+    // The merge is requested while the relay turn waits on the slow peer.
+    let merger = {
+        let host = Arc::clone(&host);
+        let key = key.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tokio::runtime::Runtime::new()
+                .expect("tokio runtime")
+                .block_on(host.reconcile_branches(&key))
+        })
+    };
+    assert_eq!(
+        heal_call(&mut vm, grain_type, "relay", 400),
+        Ok(100),
+        "the waiting turn's continuation does not see the branch"
+    );
+    assert_eq!(merger.join().expect("merger"), Ok(1));
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(107));
+}
+
+/// A running Erlang grain's `merge/3` that fails answers the reconciliation with the error,
+/// keeps the branch stored and the main copy's state as it was, and the main copy keeps
+/// serving.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_failed_live_merge_keeps_the_branch_and_the_main_state() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("picky_merge_counter").replace(
+        "merge(Main, Branch, _Meta) -> {ok, Main + Branch}.",
+        "merge(_Main, 13, _Meta) -> {error, unlucky};\nmerge(Main, Branch, _Meta) -> {ok, Main + Branch}.",
+    );
+    assert!(counter_erl.contains("{error, unlucky}"));
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("picky_merge_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "picky_merge_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known(grain_type)),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    host.quorum().set_voters(3, 2);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 100), Ok(100));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 13), Ok(13), "branch");
+    host.quorum().set_voters(3, 2);
+
+    let activations = host.info().total_activations;
+    let refused = rt.block_on(host.reconcile_branches(&key));
+    assert!(
+        matches!(&refused, Err(GrainError::HandoffFailed(msg)) if msg.contains("unlucky")),
+        "{refused:?}"
+    );
+    let store = host.default_store();
+    assert_eq!(store.list_branches(&key).expect("branches").len(), 1);
+    assert_eq!(
+        heal_call(&mut vm, grain_type, "add", 1),
+        Ok(101),
+        "the main copy keeps its own state and serves"
+    );
+    assert_eq!(host.info().total_activations, activations);
 }
 
 /// Reconciling an Erlang grain whose `merge/3` fails reports the failed activation instead
