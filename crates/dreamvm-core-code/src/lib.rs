@@ -4010,6 +4010,15 @@ pub type CodeLoadPolicyHook =
 /// Audit callback invoked when dynamic NIF loading is rejected under `SandboxedIsolate`.
 pub type NifRejectAuditHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Who put a directory on a [`CodeServer`]'s extra code path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodePathOrigin {
+    /// The embedding host configured it.
+    Host,
+    /// Running code added it.
+    Runtime,
+}
+
 /// Shared VM-wide tables and atomic module-generation epochs retained across copy-on-write
 /// [`CodeServer`] snapshots (`+S 1..32` zero-lock hot turns).
 pub struct CodeServerShared {
@@ -4066,7 +4075,8 @@ pub struct CodeServerShared {
     /// while no code change is in progress. See [`CodeServer::make_export_stub`]
     /// for the operations that merge them into the code view.
     staged_export_stubs: std::sync::Mutex<std::collections::HashSet<(u32, u32, u8)>>,
-    dynamic_code_paths: std::sync::RwLock<Vec<String>>,
+    /// Extra code path directories in lookup order, each with who added it.
+    dynamic_code_paths: std::sync::RwLock<Vec<(String, CodePathOrigin)>>,
     staged_binary_loads: std::sync::Mutex<std::collections::VecDeque<StagedBinaryLoad>>,
     has_staged_loads: core::sync::atomic::AtomicBool,
     staged_code_ops: std::sync::Mutex<std::collections::VecDeque<StagedCodeOp>>,
@@ -4903,15 +4913,16 @@ impl CodeServer {
             .insert(mod_atom);
     }
 
-    /// Swaps the host-configured directories `old` for `new` in one step, keeping
-    /// every other directory where it is and appending `new` after them.
-    pub fn replace_host_code_paths(&self, old: &[String], new: Vec<String>) {
+    /// Replaces the host-configured directories with `new` in one step. Directories
+    /// guest code added keep their place, even one equal to a host directory; the
+    /// new host directories follow them.
+    pub fn replace_host_code_paths(&self, new: Vec<String>) {
         let mut guard = self
             .dynamic_code_paths
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|p| !old.contains(p) && !new.contains(p));
-        guard.extend(new);
+        guard.retain(|(_, origin)| *origin == CodePathOrigin::Runtime);
+        guard.extend(new.into_iter().map(|dir| (dir, CodePathOrigin::Host)));
         drop(guard);
         // Different directories may now resolve previously missing modules.
         self.failed_autoloads
@@ -4920,16 +4931,19 @@ impl CodeServer {
             .clear();
     }
 
+    /// Adds a directory on behalf of running code, moving an earlier runtime
+    /// addition of the same directory.
     pub fn add_dynamic_code_path(&self, dir: String, prepend: bool) {
         let mut guard = self
             .dynamic_code_paths
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|p| p != &dir);
+        guard.retain(|(p, origin)| *origin == CodePathOrigin::Host || p != &dir);
+        let entry = (dir, CodePathOrigin::Runtime);
         if prepend {
-            guard.insert(0, dir);
+            guard.insert(0, entry);
         } else {
-            guard.push(dir);
+            guard.push(entry);
         }
         // Adding a code path allows previously missing modules to resolve on subsequent attempts.
         self.failed_autoloads
@@ -4938,11 +4952,19 @@ impl CodeServer {
             .clear();
     }
 
+    /// The extra code path directories in lookup order, each listed once.
     pub fn dynamic_code_paths(&self) -> Vec<String> {
-        self.dynamic_code_paths
+        let guard = self
+            .dynamic_code_paths
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut dirs: Vec<String> = Vec::with_capacity(guard.len());
+        for (dir, _) in guard.iter() {
+            if !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 
     pub fn enqueue_binary_load(&self, mod_atom: u32, bytes: Vec<u8>) {

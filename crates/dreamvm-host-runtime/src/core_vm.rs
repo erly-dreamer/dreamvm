@@ -2000,15 +2000,13 @@ impl VmIsolate {
     /// The directories of an earlier call leave the guest-visible code path;
     /// directories guest code added stay.
     pub fn configure_code_path(&mut self, path: CodePath) {
-        let dirs = |path: &CodePath| -> Vec<String> {
-            path.get_path()
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect()
-        };
+        let dirs = path
+            .get_path()
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let mut current = self.code_path.write().unwrap_or_else(|e| e.into_inner());
-        self.shared_cs
-            .replace_host_code_paths(&dirs(&current), dirs(&path));
+        self.shared_cs.replace_host_code_paths(dirs);
         *current = path;
     }
 
@@ -6110,13 +6108,21 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
             "/a/ebin".into(),
             "/b/ebin".into(),
         ]));
+        // Guest code adds a directory the host also configured.
+        vm.code_server()
+            .add_dynamic_code_path("/a/ebin".to_owned(), false);
         vm.configure_code_path(CodePath::from_dirs(vec![
             "/b/ebin".into(),
             "/c/ebin".into(),
         ]));
         assert_eq!(
             vm.code_server().dynamic_code_paths(),
-            ["/guest/ebin", "/b/ebin", "/c/ebin"]
+            ["/guest/ebin", "/a/ebin", "/b/ebin", "/c/ebin"]
+        );
+        vm.configure_code_path(CodePath::from_dirs(vec!["/guest/ebin".into()]));
+        assert_eq!(
+            vm.code_server().dynamic_code_paths(),
+            ["/guest/ebin", "/a/ebin"]
         );
     }
 
