@@ -335,17 +335,22 @@ pub fn expect_nonneg_integer(t: &Term) -> Result<u64, TermDescription> {
     term_to_u64(t).ok_or_else(|| describe_term(t))
 }
 
-/// Expect a proper list term; return a slice of its elements.
+/// Expect a proper list term stored as one segment; return a slice of its
+/// elements.
 ///
 /// Both `Term::Nil` (empty list) and `Term::List` with a `Nil` tail are
 /// accepted. An improper list (non-`Nil` tail) is a shape mismatch and
 /// fails loud: BIF replies that carry an improper list where a proper one
 /// is expected are malformed data, not silently decodable.
 ///
+/// A returned slice must hold every element, so a proper list built in Rust
+/// whose tail is another `Term::List` is rejected too. Decoded lists never
+/// take that shape.
+///
 /// # Errors
 ///
-/// Returns `Err(describe_term(t))` when `t` is neither `Nil` nor a proper
-/// `List` (a `List` whose tail is `Term::Nil`).
+/// Returns `Err(describe_term(t))` when `t` is neither `Nil` nor a `List`
+/// whose tail is `Term::Nil`.
 pub fn expect_list_ref(t: &Term) -> Result<&[Term], TermDescription> {
     match t {
         Term::Nil => Ok(&[]),
@@ -404,31 +409,39 @@ pub fn expect_pid(t: &Term) -> Result<Pid, TermDescription> {
 ///
 /// Returns `Err(TermDescription)` on any shape mismatch -- wrong outer
 /// term type, a `Binary` with invalid UTF-8, non-integer list element,
-/// out-of-range Unicode codepoint, or an improper charlist (a non-`Nil`
-/// list tail): a string must be a proper charlist, so an improper one is
-/// malformed input and fails loud rather than silently decoding its
-/// proper prefix.
+/// out-of-range Unicode codepoint, or an improper charlist (a list that
+/// ends in neither `Nil` nor another `List`): a string must be a proper
+/// charlist, so an improper one is malformed input and fails loud rather
+/// than silently decoding its proper prefix. A Rust-built list whose tail
+/// is another `Term::List` is read through to its end.
 pub fn decode_string(t: &Term) -> Result<String, TermDescription> {
     match t {
         Term::Binary(bytes) => core::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| describe_term(t)),
-        Term::List { elements, tail } => {
-            // A string must be a proper charlist; an improper list (non-Nil
-            // tail) is malformed string data -- fail loud rather than decode
+        Term::List { .. } => {
+            // A Rust-built list may continue in a `Term::List` tail; follow
+            // it. A string must be a proper charlist, so any other non-Nil
+            // tail is malformed string data -- fail loud rather than decode
             // the proper prefix silently.
-            if !matches!(**tail, Term::Nil) {
-                return Err(describe_term(t));
+            let mut s = String::new();
+            let mut rest = t;
+            loop {
+                match rest {
+                    Term::List { elements, tail } => {
+                        for e in elements {
+                            let c = term_to_u64(e)
+                                .and_then(|value| u32::try_from(value).ok())
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| describe_term(e))?;
+                            s.push(c);
+                        }
+                        rest = tail;
+                    }
+                    Term::Nil => return Ok(s),
+                    _ => return Err(describe_term(t)),
+                }
             }
-            let mut s = String::with_capacity(elements.len());
-            for e in elements {
-                let c = term_to_u64(e)
-                    .and_then(|value| u32::try_from(value).ok())
-                    .and_then(char::from_u32)
-                    .ok_or_else(|| describe_term(e))?;
-                s.push(c);
-            }
-            Ok(s)
         }
         // Empty string can arrive as Nil (empty charlist).
         Term::Nil => Ok(String::new()),

@@ -39,3 +39,32 @@ fn a_charlist_reads_its_element_values() {
     let list = decode_with_prefix(CHARLIST_OF_BIGNUMS).unwrap();
     assert_eq!(decode_string(&list).as_deref(), Ok("hi"));
 }
+
+fn list(elements: Vec<erly_etf::Term>, tail: erly_etf::Term) -> erly_etf::Term {
+    erly_etf::Term::List {
+        elements,
+        tail: Box::new(tail),
+    }
+}
+
+#[test]
+fn a_charlist_built_in_segments_reads_through_its_tails() {
+    use erly_etf::Term;
+
+    // `Term::List` permits a Rust-built list to continue in a list tail.
+    let segmented = list(
+        vec![Term::SmallInteger(104)],
+        list(vec![Term::SmallInteger(105)], Term::Nil),
+    );
+    assert_eq!(decode_string(&segmented).as_deref(), Ok("hi"));
+
+    // An improper tail after a segment is still malformed.
+    let improper = list(
+        vec![Term::SmallInteger(104)],
+        list(vec![Term::SmallInteger(105)], Term::SmallInteger(0)),
+    );
+    assert!(decode_string(&improper).is_err());
+
+    // A borrowed slice cannot span segments, so the slice accessor refuses.
+    assert!(erly_etf::expect_list_ref(&segmented).is_err());
+}
