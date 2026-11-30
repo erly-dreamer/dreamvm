@@ -239,6 +239,16 @@ impl BoundedMemFs {
         self.max_bytes
     }
 
+    /// Whether `raw` climbs above the namespace root, which `rename` refuses
+    /// with `eacces`.
+    fn escapes_root(&self, raw: &Path) -> bool {
+        let guard = self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::normalize_against(&guard.cwd, raw) == Err(PosixError::Eacces)
+    }
+
     fn normalize_against(cwd: &Path, raw: &Path) -> Result<PathBuf, PosixError> {
         if raw.as_os_str().is_empty() {
             return Err(PosixError::Enoent);
@@ -693,6 +703,9 @@ impl BoundedMemFs {
 #[derive(Clone, Default)]
 pub enum CoreVfsPolicy {
     /// Unrestricted host OS filesystem access (`VmProfile::TrustedNode` default).
+    ///
+    /// The working directory is the OS process's own: `file:set_cwd/1` changes
+    /// it for every VM in the process that uses this policy.
     #[default]
     HostUnrestricted,
     /// Deny all filesystem operations (`eacces` + optional audit callback).
@@ -975,8 +988,6 @@ pub struct CoreFileRegistry {
     open_count: Arc<AtomicU64>,
     total_opened: AtomicU64,
     owners: Arc<Mutex<HashMap<u64, Vec<ColdHandleId>>>>,
-    /// Serializes `set_cwd`/`get_cwd` coherence across concurrent scheduler threads.
-    cwd_lock: Mutex<()>,
     virtual_fs: RwLock<CoreVirtualFsHooks>,
     vfs_state: RwLock<VfsState>,
 }
@@ -990,7 +1001,6 @@ impl CoreFileRegistry {
             open_count: Arc::new(AtomicU64::new(0)),
             total_opened: AtomicU64::new(0),
             owners: Arc::new(Mutex::new(HashMap::new())),
-            cwd_lock: Mutex::new(()),
             virtual_fs: RwLock::new(CoreVirtualFsHooks::default()),
             vfs_state: RwLock::new(VfsState {
                 policy: CoreVfsPolicy::HostUnrestricted,
@@ -2057,6 +2067,22 @@ fn preopen_open_file(
 }
 
 impl PreopenRoot<'_> {
+    /// Resolves a rename source without touching it, so that a confinement
+    /// denial is audited against the source rather than the destination.
+    fn check_rename_source(&self, src: &Path) -> Result<(), PosixError> {
+        #[cfg(unix)]
+        {
+            match resolve_preopen_at(self.fd, self.canonical_root, src, false)? {
+                PreopenTarget::Entry { .. } => Ok(()),
+                PreopenTarget::Dir(_) => Err(PosixError::Eacces),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            resolve_preopen_path(self.canonical_root, src, false).map(drop)
+        }
+    }
+
     fn open_file(&self, path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
         #[cfg(unix)]
         {
@@ -5068,6 +5094,52 @@ enum PairOp {
     SoftLink,
 }
 
+/// Renames or links `a` to `b` under `reg`'s policy. A denied rename is
+/// audited against the operand that was refused.
+fn vfs_pair_op(reg: &CoreFileRegistry, op: PairOp, a: &Path, b: &Path) -> Result<(), PosixError> {
+    let state = reg.vfs_state();
+    match &state.policy {
+        CoreVfsPolicy::HostUnrestricted => match op {
+            PairOp::Rename => fs_ops::rename(a, b),
+            PairOp::HardLink => fs_ops::make_link(a, b),
+            PairOp::SoftLink => fs_ops::make_symlink(a, b),
+        },
+        CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
+            if let Some(cb) = audit {
+                cb("pair_op", b);
+            }
+            Err(PosixError::Eacces)
+        }
+        CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => match op {
+            PairOp::Rename => fs.rename(a, b).inspect_err(|e| {
+                if *e == PosixError::Eacces
+                    && let Some(cb) = audit
+                {
+                    cb("rename", if fs.escapes_root(a) { a } else { b });
+                }
+            }),
+            PairOp::HardLink | PairOp::SoftLink => {
+                if let Some(cb) = audit {
+                    cb("link", b);
+                }
+                Err(PosixError::Eacces)
+            }
+        },
+        CoreVfsPolicy::PreopenDir { audit, .. } => {
+            if !matches!(op, PairOp::Rename) {
+                if let Some(cb) = audit {
+                    cb("pair_op", b);
+                }
+                Err(PosixError::Eacces)
+            } else {
+                state
+                    .run_preopen("rename", a, true, |root| root.check_rename_source(a))
+                    .and_then(|()| state.run_preopen("rename", b, true, |root| root.rename(a, b)))
+            }
+        }
+    }
+}
+
 fn cbif_path_pair_common<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -5104,45 +5176,7 @@ fn cbif_path_pair_common<'ctx, 'call, 'vm>(
         };
         (a, b)
     };
-    let state = file_registry_from_env(env).vfs_state();
-    let res = match &state.policy {
-        CoreVfsPolicy::HostUnrestricted => match op {
-            PairOp::Rename => fs_ops::rename(&a, &b),
-            PairOp::HardLink => fs_ops::make_link(&a, &b),
-            PairOp::SoftLink => fs_ops::make_symlink(&a, &b),
-        },
-        CoreVfsPolicy::DenyAll { audit } | CoreVfsPolicy::ReadOnlyBundle { audit } => {
-            if let Some(cb) = audit {
-                cb("pair_op", &b);
-            }
-            Err(PosixError::Eacces)
-        }
-        CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => match op {
-            PairOp::Rename => fs.rename(&a, &b).inspect_err(|e| {
-                if *e == PosixError::Eacces
-                    && let Some(cb) = audit
-                {
-                    cb("rename", &b);
-                }
-            }),
-            PairOp::HardLink | PairOp::SoftLink => {
-                if let Some(cb) = audit {
-                    cb("link", &b);
-                }
-                Err(PosixError::Eacces)
-            }
-        },
-        CoreVfsPolicy::PreopenDir { audit, .. } => {
-            if !matches!(op, PairOp::Rename) {
-                if let Some(cb) = audit {
-                    cb("pair_op", &b);
-                }
-                Err(PosixError::Eacces)
-            } else {
-                state.run_preopen("rename", &b, true, |root| root.rename(&a, &b))
-            }
-        }
-    };
+    let res = vfs_pair_op(&file_registry_from_env(env), op, &a, &b);
     match res {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
@@ -5236,13 +5270,7 @@ pub fn cbif_prim_file_get_cwd_nif_0<'ctx, 'call, 'vm>(
     }
     let reg = file_registry_from_env(env);
     let dir_res: Result<PathBuf, PosixError> = match reg.vfs_policy() {
-        CoreVfsPolicy::HostUnrestricted => {
-            let _guard = reg
-                .cwd_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            fs_ops::cwd_raw().map_err(|e| io_error_to_posix(&e))
-        }
+        CoreVfsPolicy::HostUnrestricted => fs_ops::cwd_raw().map_err(|e| io_error_to_posix(&e)),
         CoreVfsPolicy::DenyAll { audit } => {
             if let Some(cb) = audit {
                 cb("get_cwd", Path::new("."));
@@ -5277,13 +5305,7 @@ pub fn cbif_prim_file_get_cwd_0<'ctx, 'call, 'vm>(
     }
     let reg = file_registry_from_env(env);
     let dir_res: Result<PathBuf, PosixError> = match reg.vfs_policy() {
-        CoreVfsPolicy::HostUnrestricted => {
-            let _guard = reg
-                .cwd_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            fs_ops::cwd_raw().map_err(|e| io_error_to_posix(&e))
-        }
+        CoreVfsPolicy::HostUnrestricted => fs_ops::cwd_raw().map_err(|e| io_error_to_posix(&e)),
         CoreVfsPolicy::DenyAll { audit } => {
             if let Some(cb) = audit {
                 cb("get_cwd", Path::new("."));
@@ -5330,10 +5352,6 @@ pub fn cbif_prim_file_get_device_cwd_nif_1<'ctx, 'call, 'vm>(
 fn vfs_set_cwd(reg: &CoreFileRegistry, path: &Path) -> Result<(), PosixError> {
     match reg.vfs_policy() {
         CoreVfsPolicy::HostUnrestricted => {
-            let _guard = reg
-                .cwd_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::env::set_current_dir(path).map_err(|e| io_error_to_posix(&e))
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => fs.set_cwd(path).inspect_err(|e| {
@@ -6402,6 +6420,62 @@ mod tests {
             Vec::<Vec<u8>>::new()
         );
         assert_eq!(fs.used_bytes(), 7);
+    }
+
+    /// A refused rename names the operand that was refused, for both
+    /// confining policies.
+    #[cfg(unix)]
+    #[test]
+    fn denied_rename_audits_the_refused_operand() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("inside.txt"), b"x").unwrap();
+        let mem = BoundedMemFs::new(64 * 1024);
+        mem.write_all(Path::new("/inside.txt"), b"x").unwrap();
+
+        let audited: Arc<Mutex<Vec<(String, PathBuf)>>> = Arc::default();
+        let audit = {
+            let audited = Arc::clone(&audited);
+            Some(Arc::new(move |op: &str, path: &Path| {
+                audited
+                    .lock()
+                    .unwrap()
+                    .push((op.to_owned(), path.to_owned()));
+            }) as VfsAuditCallback)
+        };
+        let policies = [
+            CoreVfsPolicy::BoundedMemFs {
+                fs: mem,
+                allow_bundle_reads: false,
+                audit: audit.clone(),
+            },
+            CoreVfsPolicy::PreopenDir {
+                canonical_root: std::fs::canonicalize(&root).unwrap(),
+                read_only: false,
+                audit,
+            },
+        ];
+        let escaping = Path::new("../../outside.txt");
+        let inside = Path::new("inside.txt");
+        for policy in policies {
+            let label = format!("{policy:?}");
+            let reg = CoreFileRegistry::new();
+            reg.set_vfs_policy(policy).expect("install the policy");
+            for (src, dst) in [(escaping, inside), (inside, escaping)] {
+                audited.lock().unwrap().clear();
+                assert_eq!(
+                    vfs_pair_op(&reg, PairOp::Rename, src, dst),
+                    Err(PosixError::Eacces),
+                    "{label}"
+                );
+                assert_eq!(
+                    *audited.lock().unwrap(),
+                    [("rename".to_owned(), escaping.to_path_buf())],
+                    "{label}: {src:?} -> {dst:?}"
+                );
+            }
+        }
     }
 
     #[test]
