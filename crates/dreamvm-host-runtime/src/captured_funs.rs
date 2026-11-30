@@ -37,8 +37,8 @@ use dreamvm_core_word::{
 };
 use dreamvm_nif::ExceptionClass;
 use dreamvm_nif::core_codec::{
-    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, HeapMutSink, TermSink,
-    TurnByteScratch, TurnDecoder, encode_to_detached_slab_with_node,
+    BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnByteScratch,
+    TurnDecoder, encode_to_detached_slab_with_node,
 };
 use erly_symbols::{Atom, Pid};
 
@@ -124,8 +124,7 @@ impl CallbackError {
     fn into_callable_result(
         self,
         heap: &mut RegionOwner,
-        atoms: &AtomTable,
-        resources: &SharedColdResourceTable,
+        inner: &CoreNodeInner,
     ) -> NativeCallableResult {
         match self {
             Self::VmStopped => NativeCallableResult::Closed,
@@ -139,7 +138,8 @@ impl CallbackError {
                     ExceptionClass::Exit => ATOM_EXIT,
                     ExceptionClass::Throw => ATOM_THROW,
                 };
-                let reason_w = encode_on_region_owner(&reason, heap, atoms, resources)
+                let reason_w = inner
+                    .encode_on(&reason, heap)
                     .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
                 NativeCallableResult::Raised {
                     class_atom,
@@ -152,7 +152,8 @@ impl CallbackError {
                     Atom::from_utf8(op.as_bytes()).unwrap_or_else(|_| Atom::known("host")),
                     dreamvm_nif::Bytes::from(detail.into_bytes()),
                 );
-                let reason_w = encode_on_region_owner(&tup, heap, atoms, resources)
+                let reason_w = inner
+                    .encode_on(&tup, heap)
                     .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
                 NativeCallableResult::Raised {
                     class_atom: ATOM_ERROR,
@@ -166,7 +167,8 @@ impl CallbackError {
                         ExceptionClass::Exit => ATOM_EXIT,
                         ExceptionClass::Throw => ATOM_THROW,
                     };
-                    let reason_w = encode_on_region_owner(&reason, heap, atoms, resources)
+                    let reason_w = inner
+                        .encode_on(&reason, heap)
                         .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
                     NativeCallableResult::Raised {
                         class_atom,
@@ -176,7 +178,8 @@ impl CallbackError {
                 other => {
                     let msg = dreamvm_nif::Bytes::from(other.to_string().into_bytes());
                     let tup = (Atom::known("eval_error"), msg);
-                    let reason_w = encode_on_region_owner(&tup, heap, atoms, resources)
+                    let reason_w = inner
+                        .encode_on(&tup, heap)
                         .unwrap_or_else(|_| RawWord::atom(ATOM_BADARG));
                     NativeCallableResult::Raised {
                         class_atom: ATOM_ERROR,
@@ -189,7 +192,7 @@ impl CallbackError {
 
     fn into_async_outcome(self, inner: &CoreNodeInner) -> AsyncFunOutcome {
         let mut temp = RegionOwner::with_capacity(64, 8);
-        match self.into_callable_result(&mut temp, &inner.atoms, &inner.resources) {
+        match self.into_callable_result(&mut temp, inner) {
             NativeCallableResult::Raised { class_atom, reason } => AsyncFunOutcome::Raised {
                 class_atom,
                 reason: DetachedTerm::from_owner(&mut temp, reason),
@@ -396,51 +399,6 @@ impl_fun_args_tuple!(6, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5);
 impl_fun_args_tuple!(7, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6);
 impl_fun_args_tuple!(8, 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6, 7: A7);
 
-fn encode_on_region_owner<T: BeamEncode>(
-    val: &T,
-    heap: &mut RegionOwner,
-    atoms: &AtomTable,
-    resources: &SharedColdResourceTable,
-) -> Result<RawWord, CoreEncodeError> {
-    let saved_top = heap.young_top;
-    let saved_vheap = heap.bin_vheap_young;
-    let saved_gc = heap.needs_gc;
-    let (res, overflow) = heap
-        .with_heap_mut(|hm| {
-            let mut sink = HeapMutSink::new(hm, atoms).with_shared_cold_table(resources);
-            val.encode_beam(&mut sink)
-        })
-        .ok_or(CoreEncodeError::SystemLimit)?;
-    let root = res?;
-    if overflow.is_none() {
-        return Ok(root);
-    }
-    // Encoding spilled into `OverflowScratch`. Never run a rootless `collect_minor` on a
-    // live caller `env.heap` (which would omit `regs`, `Y`-stack `saved_words`, `mailbox`,
-    // `pdict`, and `cold_suspended`!). Roll back partial writes on `heap`, encode onto an
-    // isolated scratch `RegionOwner`, and materialize via `reserve_young`.
-    heap.young_top = saved_top;
-    heap.bin_vheap_young = saved_vheap;
-    heap.needs_gc = saved_gc;
-    let scratch_cap = overflow
-        .as_ref()
-        .map_or(128, |ov| ov.words.len().saturating_add(128));
-    let mut scratch = RegionOwner::with_capacity(scratch_cap, 8);
-    let (s_res, s_ov) = scratch
-        .with_heap_mut(|hm| {
-            let mut sink = HeapMutSink::new(hm, atoms).with_shared_cold_table(resources);
-            val.encode_beam(&mut sink)
-        })
-        .ok_or(CoreEncodeError::SystemLimit)?;
-    let mut s_root = s_res?;
-    if let Some(ov) = s_ov {
-        let mut roots = [s_root];
-        scratch.collect_minor(&mut roots, Some(&ov));
-        s_root = roots[0];
-    }
-    Ok(DetachedTerm::from_owner(&mut scratch, s_root).materialize_into(heap))
-}
-
 /// Revocation and inspection handle for a [`Fun`].
 #[derive(Clone)]
 pub struct FunControl {
@@ -555,7 +513,7 @@ impl<Args, Out> BeamEncode for Fun<Args, Out> {
                 if shared.table_id() == cold_ref.table_id() {
                     cold_ref
                 } else {
-                    ErrCrossVmFallback::fallback(shared, &cold_ref)
+                    unavailable_in(shared, arity)
                 }
             },
         )?;
@@ -568,14 +526,13 @@ impl<Args, Out> BeamEncode for Fun<Args, Out> {
     }
 }
 
-struct ErrCrossVmFallback;
-impl ErrCrossVmFallback {
-    fn fallback(shared: &SharedColdResourceTable, _orig: &ColdRef) -> ColdRef {
-        shared.alloc_native_callable(Arc::new(UnavailableCallable {
-            arity: 0,
-            uniq: alloc_uniq128(shared.table_id()),
-        }))
-    }
+/// The stand-in for a fun encoded into another VM's table: same arity, raising
+/// `callback_unavailable` when called there.
+fn unavailable_in(shared: &SharedColdResourceTable, arity: u8) -> ColdRef {
+    shared.alloc_native_callable(Arc::new(UnavailableCallable {
+        arity,
+        uniq: alloc_uniq128(shared.table_id()),
+    }))
 }
 
 impl<'turn, Args: FunArgs, Out> BeamDecode<'turn> for Fun<Args, Out> {
@@ -930,7 +887,7 @@ where
         args: &[RawWord],
         heap: &mut RegionOwner,
         atoms: &AtomTable,
-        resources: &SharedColdResourceTable,
+        _resources: &SharedColdResourceTable,
     ) -> NativeCallableResult {
         if self.closed.load(Ordering::Acquire) {
             return NativeCallableResult::Closed;
@@ -953,14 +910,14 @@ where
             };
         };
         match catch_unwind(AssertUnwindSafe(|| (f_arc)(decoded).into_callback_result())) {
-            Ok(Ok(out)) => match encode_on_region_owner(&out, heap, atoms, resources) {
+            Ok(Ok(out)) => match self.inner.encode_on(&out, heap) {
                 Ok(w) => NativeCallableResult::Returned(w),
                 Err(_) => NativeCallableResult::Raised {
                     class_atom: ATOM_ERROR,
                     reason: RawWord::atom(atoms.intern("system_limit")),
                 },
             },
-            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, atoms, resources),
+            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, &self.inner),
             Err(panic_payload) => {
                 let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
                 let reason = det.materialize_into(heap);
@@ -1061,12 +1018,7 @@ where
                         match fut.await {
                             Ok(out_val) => {
                                 let mut temp = RegionOwner::with_capacity(64, 8);
-                                match encode_on_region_owner(
-                                    &out_val,
-                                    &mut temp,
-                                    &inner_arc.atoms,
-                                    &inner_arc.resources,
-                                ) {
+                                match inner_arc.encode_on(&out_val, &mut temp) {
                                     Ok(w) => AsyncFunOutcome::Returned(DetachedTerm::from_owner(
                                         &mut temp, w,
                                     )),
@@ -1160,7 +1112,7 @@ where
         args: &[RawWord],
         heap: &mut RegionOwner,
         atoms: &AtomTable,
-        resources: &SharedColdResourceTable,
+        _resources: &SharedColdResourceTable,
     ) -> NativeCallableResult {
         // A closed, poisoned, or running body refuses before argument decoding.
         // The scheduler turn never waits: a call made while the body runs, from
@@ -1229,14 +1181,14 @@ where
         }
 
         match run_res {
-            Ok(Ok(out)) => match encode_on_region_owner(&out, heap, atoms, resources) {
+            Ok(Ok(out)) => match self.inner.encode_on(&out, heap) {
                 Ok(w) => NativeCallableResult::Returned(w),
                 Err(_) => NativeCallableResult::Raised {
                     class_atom: ATOM_ERROR,
                     reason: RawWord::atom(atoms.intern("system_limit")),
                 },
             },
-            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, atoms, resources),
+            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, &self.inner),
             Err(panic_payload) => {
                 let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
                 let reason = det.materialize_into(heap);
@@ -1297,7 +1249,7 @@ where
         args: &[RawWord],
         heap: &mut RegionOwner,
         atoms: &AtomTable,
-        resources: &SharedColdResourceTable,
+        _resources: &SharedColdResourceTable,
     ) -> NativeCallableResult {
         // Arity was already checked in `exec_call_fun_impl`; now check `BeamDecode` BEFORE
         // claiming the `FnOnce` body! First verify it hasn't already been consumed/closed:
@@ -1337,14 +1289,14 @@ where
         };
 
         match catch_unwind(AssertUnwindSafe(|| f(decoded).into_callback_result())) {
-            Ok(Ok(out)) => match encode_on_region_owner(&out, heap, atoms, resources) {
+            Ok(Ok(out)) => match self.inner.encode_on(&out, heap) {
                 Ok(w) => NativeCallableResult::Returned(w),
                 Err(_) => NativeCallableResult::Raised {
                     class_atom: ATOM_ERROR,
                     reason: RawWord::atom(atoms.intern("system_limit")),
                 },
             },
-            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, atoms, resources),
+            Ok(Err(cb_err)) => cb_err.into_callable_result(heap, &self.inner),
             Err(panic_payload) => {
                 let det = rust_panic_exit_reason(heap, atoms, &*panic_payload);
                 let reason = det.materialize_into(heap);
@@ -1637,13 +1589,7 @@ impl NativeCallableObj for ScopedProxyCallable {
                                 dreamvm_nif::Bytes::from(msg.into_bytes()),
                             );
                             let mut temp = RegionOwner::with_capacity(64, 4);
-                            let reason = encode_on_region_owner(
-                                &tup,
-                                &mut temp,
-                                &inner_arc.atoms,
-                                &inner_arc.resources,
-                            )
-                            .map_or_else(
+                            let reason = inner_arc.encode_on(&tup, &mut temp).map_or_else(
                                 |_| DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)),
                                 |w| DetachedTerm::from_owner(&mut temp, w),
                             );

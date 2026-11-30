@@ -38,7 +38,8 @@ const FUN_PROBE_ERL: &str = r#"-module(fun_probe).
     call_scoped_f1/2,
     call_scoped_f2/2,
     test_t2b_roundtrip/1,
-    decode_and_call_caught/1
+    decode_and_call_caught/1,
+    pid_roundtrip/1
 ]).
 
 map_with_fun(F, List) ->
@@ -154,6 +155,10 @@ test_t2b_roundtrip(F) ->
     Bin = erlang:term_to_binary(F, [local]),
     FDecoded = erlang:binary_to_term(Bin),
     {FDecoded(10), Bin}.
+
+pid_roundtrip(F) ->
+    Self = self(),
+    F(Self) =:= Self.
 
 decode_and_call_caught(Bin) ->
     F = erlang:binary_to_term(Bin),
@@ -499,6 +504,26 @@ async fn all_five_captured_rust_fun_modes_gc_and_transport_rules_work() {
         (rem_tag.as_str(), rem_cls.as_str(), rem_rsn.as_str()),
         ("caught", "error", "callback_unavailable")
     );
+
+    // Encoding a fun into another VM keeps its arity for Rust as for BEAM.
+    let foreign_term = vm2
+        .node()
+        .encode_term(&live_foreign_fun)
+        .expect("encode into VM2");
+    let foreign_in_vm2: Fun<(i64,), i64> = foreign_term.decode().expect("decode in VM2");
+    assert_eq!(foreign_in_vm2.arity(), 1);
+
+    // A callback on a named node returns that node's own pids as local pids.
+    let echo_pid: Fun<(erly_symbols::Pid,), erly_symbols::Pid> = vm2
+        .node()
+        .fun(|(pid,): (erly_symbols::Pid,)| pid)
+        .expect("echo pid fun");
+    let same_pid: bool = vm2
+        .node()
+        .eval("fun_probe", "pid_roundtrip", vec![echo_pid], timeout)
+        .await
+        .expect("pid_roundtrip");
+    assert!(same_pid, "a returned local pid must equal the original");
 
     // Regression [P0]: Caller holds live SPACE_YOUNG terms in Y-stack, pdict, and unread mailbox
     // while a synchronous `node.fun` returns a > 4 KiB list (`1024` integers = `2048` words = `16 KiB`)
