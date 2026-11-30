@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use erly_symbols::Atom;
 
-use super::dedup::DedupEntry;
+use super::dedup::{DedupEntry, DedupKey};
 use super::storage::{
     BranchMeta, BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord,
     JournalTurnKind, ListKeysPage, LoadedGrainRecord, ReminderRecord, ReminderSchedule,
@@ -921,7 +921,8 @@ impl Encoder {
         self.push_bytes(&s.bytes);
         self.push_u32(s.dedup_entries.len() as u32);
         for d in &s.dedup_entries {
-            self.push_u128(d.request_id.0);
+            self.push_u8(d.key.kind() as u8);
+            self.push_u128(d.key.request_id().0);
             self.push_bytes(&d.reply_bytes);
         }
     }
@@ -1097,15 +1098,15 @@ impl<'a> Decoder<'a> {
         let schema = self.read_u32()?;
         let payload_kind = SnapshotPayloadKind::from_u8(self.read_u8()?)?;
         let bytes = self.read_bytes()?;
-        let dedup_len = self.read_count(16 + 4, "snapshot dedup entry")?;
+        let dedup_len = self.read_count(1 + 16 + 4, "snapshot dedup entry")?;
         let mut dedup_entries = Vec::with_capacity(dedup_len.min(4096));
         for _ in 0..dedup_len {
-            let request_id = RequestId(self.read_u128()?);
+            let kind = JournalTurnKind::from_u8(self.read_u8()?)?;
+            let key = DedupKey::for_turn(kind, RequestId(self.read_u128()?)).ok_or_else(|| {
+                StorageError::CorruptData("snapshot dedup entry for a cast".into())
+            })?;
             let reply_bytes: std::sync::Arc<[u8]> = self.read_bytes()?.into();
-            dedup_entries.push(DedupEntry {
-                request_id,
-                reply_bytes,
-            });
+            dedup_entries.push(DedupEntry { key, reply_bytes });
         }
         Ok(SnapshotRecord {
             epoch,

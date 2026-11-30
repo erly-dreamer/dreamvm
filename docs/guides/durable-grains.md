@@ -682,6 +682,7 @@ Running `dreamvm top --grains` without `--node` boots an ephemeral local VM
 instead of attaching to an existing daemon. `--grains` reports registered grain
 types, active resident and forwarder counts, total activations and
 passivations, active durable reminders, stale-epoch and quorum-lease fencing
-events, and hot grains ranked by turns, mailbox depth, reductions, and memory.
+events, and hot grains ranked by turns, mailbox depth, reductions, and memory
+(Rust grains report turns only; the other three are measured for BEAM grains).
 For storage layout, fast-lane transfer frames, and admission internals, see the
 [grains Rust SDK contract](../reference/rust-sdk/grains.md).

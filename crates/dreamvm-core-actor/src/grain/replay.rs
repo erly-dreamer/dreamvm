@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use super::dedup::RequestDedupRing;
+use super::dedup::{DedupKey, RequestDedupRing};
 use super::storage::{
     GrainStorageAdapter, JournalRecord, JournalTurnKind, LoadedGrainRecord, SnapshotPayloadKind,
     SnapshotRecord,
@@ -159,8 +159,11 @@ impl JournalReplayCursor {
                             ))
                         })?;
                     current.committed_reply = Some(reply_bytes.clone());
-                    if let Some(req_id) = current.request_id {
-                        dedup_ring.record(req_id, Arc::from(reply_bytes.as_slice()));
+                    if let Some(key) = current
+                        .request_id
+                        .and_then(|id| DedupKey::for_turn(current.kind, id))
+                    {
+                        dedup_ring.record(key, Arc::from(reply_bytes.as_slice()));
                     }
                 }
                 JournalRecord::TurnAbort {
@@ -176,8 +179,13 @@ impl JournalReplayCursor {
                                 "unexpected TurnAbort for turn {turn_seq}"
                             ))
                         })?;
-                    if let (Some(req_id), Some(reply)) = (aborted.request_id, reply_bytes) {
-                        dedup_ring.record(req_id, Arc::from(reply.as_slice()));
+                    if let (Some(key), Some(reply)) = (
+                        aborted
+                            .request_id
+                            .and_then(|id| DedupKey::for_turn(aborted.kind, id)),
+                        reply_bytes,
+                    ) {
+                        dedup_ring.record(key, Arc::from(reply.as_slice()));
                     }
                 }
             }

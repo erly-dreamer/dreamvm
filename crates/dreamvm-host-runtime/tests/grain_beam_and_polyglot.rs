@@ -3681,3 +3681,66 @@ fn beam_stored_reminders_start_or_fail_cleanly() {
     host.evict_without_passivate_blocking(&wide, Duration::from_secs(2));
     assert_eq!(due(&mut vm, "wide"), wide_due, "replayed");
 }
+
+const ACTIVATION_PROBE_ERL: &str = r#"
+-module(activation_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2]).
+-export([register/0, unreadable/0, arm_wide/0]).
+
+activate(_Id, fresh) -> {ok, none};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(arm_wide, _From, S) ->
+    {ok, _} = dreamvm_grain:schedule_reminder(wide, {one_shot, 1 bsl 63}, tick),
+    {ok, _} = dreamvm_grain:schedule_reminder(wide_repeat, {repeating, 1 bsl 63, 1000}, tick),
+    {reply, ok, S};
+handle_call(read, _From, S) -> {reply, S, S}.
+
+handle_reminder(_Reminder, S) -> {ok, S}.
+
+register() ->
+    dreamvm_grain:register_type(activation_probe, #{durability => journal}).
+
+unreadable() ->
+    {error, {storage_error, _}} = dreamvm_grain:call({activation_probe, <<"bad">>}, read),
+    ok.
+
+arm_wide() -> dreamvm_grain:call({activation_probe, <<"wide">>}, arm_wide).
+"#;
+
+/// An activation whose stored journal cannot be replayed fails without leaving its
+/// directory entry behind, and BEAM reminders accept due times above the signed 64-bit
+/// range like stored and Rust reminders do.
+#[test]
+fn beam_activation_failure_and_wide_reminder_due_times() {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("activation_probe", ACTIVATION_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    let bad = GrainKey::from_static("activation_probe", "bad");
+    let loaded = store.fence_bump_and_load(&bad, 0).expect("fence");
+    // A commit with no turn started: replay refuses it.
+    store
+        .append_journal(
+            &bad,
+            loaded.epoch,
+            &[JournalRecord::TurnCommit {
+                turn_seq: 1,
+                reply_bytes: Vec::new(),
+            }],
+        )
+        .expect("seed journal");
+    host.set_default_store(store);
+    assert_eval_ok(&mut vm, "activation_probe", "register");
+
+    assert_eval_ok(&mut vm, "activation_probe", "unreadable");
+    assert_eq!(host.directory().lookup(&bad), None);
+    assert_eval_ok(&mut vm, "activation_probe", "unreadable");
+
+    assert_eval_ok(&mut vm, "activation_probe", "arm_wide");
+    assert_eq!(host.info().active_reminders, 2);
+}

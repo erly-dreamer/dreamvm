@@ -19,8 +19,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-use dreamvm_core_actor::grain::DedupEntry;
 use dreamvm_core_actor::grain::{
     ActivationMode, BranchId, BranchRecord, ChainId, DEFAULT_DEDUP_CAPACITY, DEFAULT_DRAIN_WINDOW,
     DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DurabilityMode,
@@ -31,6 +29,8 @@ use dreamvm_core_actor::grain::{
     RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
     build_snapshot_record, filter_should_journal,
 };
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+use dreamvm_core_actor::grain::{DedupEntry, DedupKey};
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
 };
@@ -211,7 +211,7 @@ struct BeamTurnFrame {
     kind: JournalTurnKind,
     should_journal: bool,
     journal_req_id: Option<RequestId>,
-    dedup_req_id: Option<RequestId>,
+    dedup_key: Option<DedupKey>,
     caller: Option<PendingCaller>,
     reminder_ack: Option<(ReminderId, Option<ReplyResponder>)>,
     journal_mode: BeamTurnJournalMode,
@@ -1126,12 +1126,24 @@ fn deliver_env_signal_to_actor(
     let mut owner = RegionOwner::with_capacity(16, 0);
     let tag = RawWord::atom(atoms.intern("$dreamvm_grain_env"));
     let cid_w = RawWord::small(chain_guard_key(chain_id));
-    let eid_w = RawWord::small((env_id & ((1u64 << 59) - 1)) as i64);
+    let eid_w = seq_word(env_id);
     let tup = owner
         .try_alloc_tuple(&[tag, cid_w, eid_w])
         .expect("tuple fits reserved young");
     let det = DetachedTerm::from_owner(&mut owner, tup);
     deliver_detached_to_pid(dir, pid, det);
+}
+
+/// A host sequence value (actor token, envelope ID or completion token) as the small
+/// integer the actor hands back. The host counter starts at 1 and counts up by one, so it
+/// cannot reach the end of the small-integer range; the stored and the sent value are the
+/// same number.
+fn seq_word(seq: u64) -> RawWord {
+    assert!(
+        seq <= dreamvm_core_word::SMALL_MAX as u64,
+        "host sequence {seq} left the small-integer range"
+    );
+    RawWord::small(seq as i64)
 }
 
 #[inline]
@@ -1346,6 +1358,26 @@ fn spawn_beam_grain_actor_process(
     reserved_pid: Option<(u16, RawWord, u32)>,
     branch: Option<BranchId>,
 ) -> Result<Arc<BeamGrainActor>, GrainError> {
+    // Replay preparation is the only fallible step, so it runs before a PID is reserved;
+    // a reservation the caller made is released when it fails.
+    let empty_loaded = LoadedGrainRecord {
+        epoch: epoch.as_u64(),
+        snapshot: None,
+        journal: Vec::new(),
+        reminders: Vec::new(),
+    };
+    let (cursor, dedup_ring) = match JournalReplayCursor::from_loaded(
+        loaded.as_ref().unwrap_or(&empty_loaded),
+        beam_type.options.dedup_capacity.max(1),
+    ) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            if let Some((_, pid, _)) = reserved_pid {
+                dir.release_pid(pid);
+            }
+            return Err(err);
+        }
+    };
     let (sched_id, pid, slot_idx) = match reserved_pid {
         Some(r) => r,
         None => dir
@@ -1358,16 +1390,6 @@ fn spawn_beam_grain_actor_process(
         beam_type.options.activation,
         ActivationMode::StatelessWorker { .. }
     );
-    let empty_loaded = LoadedGrainRecord {
-        epoch: epoch.as_u64(),
-        snapshot: None,
-        journal: Vec::new(),
-        reminders: Vec::new(),
-    };
-    let (cursor, dedup_ring) = JournalReplayCursor::from_loaded(
-        loaded.as_ref().unwrap_or(&empty_loaded),
-        beam_type.options.dedup_capacity.max(1),
-    )?;
 
     let actor = Arc::new(BeamGrainActor {
         init_token,
@@ -1430,7 +1452,7 @@ fn spawn_beam_grain_actor_process(
     }
 
     let mut owner = RegionOwner::with_capacity(8, 0);
-    let tok_w = RawWord::small((init_token & ((1u64 << 59) - 1)) as i64);
+    let tok_w = seq_word(init_token);
     let arg_list = owner
         .try_alloc_cons(tok_w, RawWord::nil())
         .expect("cons fits");
@@ -1649,32 +1671,48 @@ impl GrainHost {
             }
         };
 
+        // This attempt published `act.residence`; until the actor exists, a failure retires
+        // it and the reserved PID.
+        let epoch = act.residence.epoch;
+        let retire = |err: GrainError| {
+            self.directory().invalidate_if_epoch_at_most(key, epoch);
+            err
+        };
         let mut branches = Vec::new();
         if beam_type.options.partition == PartitionPolicy::Availability
             && self.quorum().has_quorum()
         {
-            branches = beam_type.store.list_branches(key)?;
+            branches = match beam_type.store.list_branches(key) {
+                Ok(branches) => branches,
+                Err(err) => {
+                    dir.release_pid(pid);
+                    return Err(retire(err.into()));
+                }
+            };
             branches.sort_by_key(|b| b.branch_id);
         }
 
-        if let Some(loaded_ref) = &act.loaded {
-            for rem in &loaded_ref.reminders {
-                self.schedule_reminder_local_pub(key.clone(), act.residence.epoch, rem.clone());
-            }
-        }
-
+        let reminders = act
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.reminders.clone())
+            .unwrap_or_default();
         let actor = spawn_beam_grain_actor_process(
             self,
             &atoms,
             &dir,
             key.clone(),
-            act.residence.epoch,
+            epoch,
             &beam_type,
             act.loaded,
             branches,
             Some(reserved),
             None,
-        )?;
+        )
+        .map_err(retire)?;
+        for rem in reminders {
+            self.schedule_reminder_local_pub(key.clone(), epoch, rem);
+        }
         self.bump_total_activations();
         self.beam
             .stubs
@@ -1712,10 +1750,8 @@ impl GrainHost {
                 }
                 if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
-                    if let Ok(next_actor) = self.resolve_or_activate_beam(&actor.key)
-                        && next_actor.init_token != actor.init_token
-                    {
-                        self.enqueue_envelope_to_beam_actor(
+                    match self.next_beam_activation(actor) {
+                        Ok(next_actor) => self.enqueue_envelope_to_beam_actor(
                             &next_actor,
                             GrainEnvelope::Call {
                                 chain_id,
@@ -1723,9 +1759,8 @@ impl GrainHost {
                                 payload,
                                 reply,
                             },
-                        );
-                    } else {
-                        reply.resolve(Err(GrainError::GrainNotFound));
+                        ),
+                        Err(err) => reply.resolve(Err(err)),
                     }
                     return;
                 }
@@ -1759,9 +1794,7 @@ impl GrainHost {
                 }
                 if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
-                    if let Ok(next_actor) = self.resolve_or_activate_beam(&actor.key)
-                        && next_actor.init_token != actor.init_token
-                    {
+                    if let Ok(next_actor) = self.next_beam_activation(actor) {
                         self.enqueue_envelope_to_beam_actor(
                             &next_actor,
                             GrainEnvelope::Cast {
@@ -1797,13 +1830,16 @@ impl GrainHost {
                 }
                 if cell.forwarding.stub_reply().is_some() {
                     drop(cell);
-                    if let Ok(next_actor) = self.resolve_or_activate_beam(&actor.key)
-                        && next_actor.init_token != actor.init_token
-                    {
-                        self.enqueue_envelope_to_beam_actor(
+                    match self.next_beam_activation(actor) {
+                        Ok(next_actor) => self.enqueue_envelope_to_beam_actor(
                             &next_actor,
                             GrainEnvelope::Reminder { delivery, ack_tx },
-                        );
+                        ),
+                        Err(err) => {
+                            if let Some(ack) = ack_tx {
+                                ack.resolve(Err(err));
+                            }
+                        }
                     }
                     return;
                 }
@@ -1842,7 +1878,7 @@ impl GrainHost {
                 let p_atom = RawWord::atom(atoms.intern("passivate"));
                 let f_atom = RawWord::atom(atoms.intern(if force { "true" } else { "false" }));
                 let now_w = RawWord::small((now_mono_ms & ((1u64 << 59) - 1)) as i64);
-                let tok_w = RawWord::small((done_token & ((1u64 << 59) - 1)) as i64);
+                let tok_w = seq_word(done_token);
                 let tup = owner
                     .try_alloc_tuple(&[p_atom, f_atom, now_w, tok_w])
                     .expect("passivate tuple fits");
@@ -1866,6 +1902,20 @@ impl GrainHost {
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             GrainEnvelope::FreezeForHandoff { .. } => {}
         }
+    }
+
+    /// The activation that replaces `stub`, which passivated and now only forwards. A
+    /// failed activation keeps its own error; resolving `stub` itself again means no
+    /// replacement exists.
+    fn next_beam_activation(
+        self: &Arc<Self>,
+        stub: &BeamGrainActor,
+    ) -> Result<Arc<BeamGrainActor>, GrainError> {
+        let next = self.resolve_or_activate_beam(&stub.key)?;
+        if next.init_token == stub.init_token {
+            return Err(GrainError::GrainNotFound);
+        }
+        Ok(next)
     }
 
     /// Store an admitted call, cast or reminder in `cell` and return the chain and envelope
@@ -1945,7 +1995,7 @@ impl GrainHost {
         }
         let mut owner = RegionOwner::with_capacity(8, 0);
         let tag = RawWord::atom(atoms.intern("freeze_handoff"));
-        let tok_w = RawWord::small((h_tok & ((1u64 << 59) - 1)) as i64);
+        let tok_w = seq_word(h_tok);
         let tup = owner
             .try_alloc_tuple(&[tag, tok_w])
             .expect("freeze tuple fits");
@@ -1954,6 +2004,8 @@ impl GrainHost {
         Ok(rx)
     }
 
+    /// Start the BEAM actor for a grain teleported here. The caller publishes it as the
+    /// grain's resident once the transferred envelopes are queued ahead of new calls.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn install_teleported_beam_grain(
@@ -2001,11 +2053,6 @@ impl GrainHost {
             None,
         )?;
         self.bump_total_activations();
-        self.beam
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, Arc::clone(&actor));
         Ok(actor)
     }
 }
@@ -3358,32 +3405,27 @@ fn parse_reminder_schedule(
 ) -> Option<ReminderSchedule> {
     if let Some([tag, a]) = tuple2(env, raw) {
         let t = env.atom_str(tag)?;
-        let n = env.as_i64(a)?;
-        if n < 0 {
-            return None;
-        }
+        let n = env.as_u64(a)?;
         return match t.as_str() {
-            "one_shot" => Some(ReminderSchedule::OneShot {
-                due_epoch_ms: n as u64,
-            }),
+            "one_shot" => Some(ReminderSchedule::OneShot { due_epoch_ms: n }),
             "after_ms" => Some(ReminderSchedule::OneShot {
-                due_epoch_ms: now_ms.saturating_add(n as u64),
+                due_epoch_ms: now_ms.saturating_add(n),
             }),
             "every_ms" if n > 0 => Some(ReminderSchedule::Repeating {
-                next_due_epoch_ms: now_ms.saturating_add(n as u64),
-                interval_ms: n as u64,
+                next_due_epoch_ms: now_ms.saturating_add(n),
+                interval_ms: n,
             }),
             _ => None,
         };
     }
     if let Some([tag, a, b]) = tuple3(env, raw) {
         let t = env.atom_str(tag)?;
-        let first = env.as_i64(a)?;
-        let iv = env.as_i64(b)?;
-        if t == "repeating" && first >= 0 && iv > 0 {
+        let first = env.as_u64(a)?;
+        let iv = env.as_u64(b)?;
+        if t == "repeating" && iv > 0 {
             return Some(ReminderSchedule::Repeating {
-                next_due_epoch_ms: first as u64,
-                interval_ms: iv as u64,
+                next_due_epoch_ms: first,
+                interval_ms: iv,
             });
         }
     }
@@ -4956,7 +4998,10 @@ fn impl_actor_begin_replay_turn<'call>(
             journal_req_id: turn.request_id,
             // A resumed call or reminder deduplicates like a live one once it commits, so a
             // queued redelivery of the same reminder occurrence is acknowledged, not rerun.
-            dedup_req_id: resumed.then_some(turn.request_id).flatten(),
+            dedup_key: resumed
+                .then_some(turn.request_id)
+                .flatten()
+                .and_then(|id| DedupKey::for_turn(turn.kind, id)),
             caller: None,
             reminder_ack: None,
             journal_mode: if resumed {
@@ -5161,12 +5206,12 @@ fn impl_actor_finish_replay_turn<'call>(
     };
     match committed {
         Ok(_) => {
-            if let Some(req_id) = frame.dedup_req_id.filter(|_| cache_reply) {
+            if let Some(key) = frame.dedup_key.filter(|_| cache_reply) {
                 actor
                     .dedup_ring
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .record(req_id, Arc::from(reply_bytes.as_slice()));
+                    .record(key, Arc::from(reply_bytes.as_slice()));
             }
             env.ret_atom_str("ok")
         }
@@ -5211,15 +5256,12 @@ fn impl_actor_mark_ready<'call>(
 
 /// Deduplication key of one reminder occurrence. A repeating reminder keeps its ID across
 /// occurrences, so the key also carries the occurrence's due time: a redelivered occurrence
-/// whose turn already committed is skipped, and the next occurrence still runs. Calls share
-/// the deduplication ring under request IDs their callers choose, so the key is a hash
-/// tagged with the reminder kind rather than the reminder's own numbers.
+/// whose turn already committed is skipped, and the next occurrence still runs. The ring
+/// keeps reminder occurrences apart from calls ([`DedupKey::Reminder`]).
 fn reminder_occurrence_id(delivery: &ReminderDelivery) -> RequestId {
-    /// Kind tag that keeps reminder occurrence keys apart from call request IDs.
-    const REMINDER_KEY_TAG: u64 = u64::from_be_bytes(*b"reminder");
     let id = delivery.reminder_id.as_u128();
     RequestId(crate::grain_host::mint_128_token(
-        (id >> 64) as u64 ^ REMINDER_KEY_TAG,
+        (id >> 64) as u64,
         id as u64,
         delivery.due_epoch_ms,
     ))
@@ -5399,7 +5441,7 @@ fn impl_actor_begin_turn<'call>(
         chain_id,
         turn_kind,
         journal_req_id,
-        dedup_req_id,
+        dedup_key,
         payload_etf,
         from_w,
         caller_opt,
@@ -5420,7 +5462,7 @@ fn impl_actor_begin_turn<'call>(
                     .dedup_ring
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .lookup(req_id);
+                    .lookup(DedupKey::Call(req_id));
                 if let Some(cached) = cached_hit {
                     c.resolve_bytes(&host, &atoms, &dir, &nodes, Ok(cached.to_vec()));
                     return env.ret_atom_str("skip");
@@ -5451,7 +5493,7 @@ fn impl_actor_begin_turn<'call>(
                 chain_id,
                 JournalTurnKind::Call,
                 request_id,
-                request_id,
+                request_id.map(DedupKey::Call),
                 payload_etf,
                 fw,
                 caller,
@@ -5483,7 +5525,7 @@ fn impl_actor_begin_turn<'call>(
                 .dedup_ring
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .lookup(occurrence)
+                .lookup(DedupKey::Reminder(occurrence))
                 .is_some();
             if already_ran {
                 let acked = host.ack_reminder_pub(
@@ -5504,7 +5546,7 @@ fn impl_actor_begin_turn<'call>(
                 chain_id,
                 JournalTurnKind::Reminder,
                 Some(occurrence),
-                Some(occurrence),
+                Some(DedupKey::Reminder(occurrence)),
                 delivery.payload,
                 env.intern_atom("reminder").unwrap_or(RawWord::nil()),
                 None,
@@ -5531,7 +5573,7 @@ fn impl_actor_begin_turn<'call>(
             &atoms,
             &dir,
             &nodes,
-            dedup_req_id,
+            dedup_key,
             caller,
             Err(err),
         );
@@ -5676,7 +5718,7 @@ fn impl_actor_begin_turn<'call>(
             kind: turn_kind,
             should_journal,
             journal_req_id,
-            dedup_req_id,
+            dedup_key,
             caller: caller_opt,
             reminder_ack: rem_ack,
             journal_mode,
@@ -5855,11 +5897,12 @@ fn resolve_completed_callers(
     atoms: &AtomTable,
     dir: &PidSlotDirectory,
     nodes: &NodeIdentityTable,
-    dedup_req_id: Option<RequestId>,
+    dedup_key: Option<DedupKey>,
     primary_caller: Option<PendingCaller>,
     outcome: Result<Vec<u8>, GrainError>,
 ) {
-    if let Some(req_id) = dedup_req_id {
+    // Only calls coalesce retries; a reminder occurrence has no waiters.
+    if let Some(DedupKey::Call(req_id)) = dedup_key {
         let arc_out = outcome
             .as_ref()
             .map(|v| Arc::from(v.as_slice()))
@@ -5977,7 +6020,7 @@ fn impl_actor_commit_turn<'call>(
             &atoms,
             &dir,
             &nodes,
-            frame.dedup_req_id,
+            frame.dedup_key,
             frame.caller,
             Err(conflict),
         );
@@ -6027,7 +6070,7 @@ fn impl_actor_commit_turn<'call>(
             &atoms,
             &dir,
             &nodes,
-            frame.dedup_req_id,
+            frame.dedup_key,
             frame.caller,
             err_wrapped,
         );
@@ -6056,7 +6099,7 @@ fn impl_actor_commit_turn<'call>(
     let storage_res = (|| -> Result<(), GrainError> {
         match &frame.journal_mode {
             BeamTurnJournalMode::None => {
-                if let Some(req_id) = frame.dedup_req_id {
+                if let Some(req_id) = frame.dedup_key {
                     actor
                         .dedup_ring
                         .lock()
@@ -6078,7 +6121,7 @@ fn impl_actor_commit_turn<'call>(
                         &reply_bytes,
                     )
                     .inspect_err(|e| commit_too_large = is_too_large_error(e))?;
-                if let Some(req_id) = frame.dedup_req_id {
+                if let Some(req_id) = frame.dedup_key {
                     actor
                         .dedup_ring
                         .lock()
@@ -6157,7 +6200,7 @@ fn impl_actor_commit_turn<'call>(
                             commit_too_large = matches!(e, StorageError::RecordTooLarge { .. });
                         })?;
                 }
-                if let Some(req_id) = frame.dedup_req_id {
+                if let Some(req_id) = frame.dedup_key {
                     actor
                         .dedup_ring
                         .lock()
@@ -6265,7 +6308,7 @@ fn impl_actor_commit_turn<'call>(
             &atoms,
             &dir,
             &nodes,
-            frame.dedup_req_id,
+            frame.dedup_key,
             frame.caller,
             Ok(bounded),
         );
@@ -6313,7 +6356,7 @@ fn impl_actor_commit_turn<'call>(
                 &atoms,
                 &dir,
                 &nodes,
-                frame.dedup_req_id,
+                frame.dedup_key,
                 frame.caller,
                 Err(err.clone()),
             );
@@ -6326,7 +6369,7 @@ fn impl_actor_commit_turn<'call>(
             &atoms,
             &dir,
             &nodes,
-            frame.dedup_req_id,
+            frame.dedup_key,
             frame.caller,
             Err(err),
         );
@@ -6351,7 +6394,7 @@ fn impl_actor_commit_turn<'call>(
         &atoms,
         &dir,
         &nodes,
-        frame.dedup_req_id,
+        frame.dedup_key,
         frame.caller,
         Ok(reply_bytes),
     );
@@ -6471,7 +6514,7 @@ fn stop_on_failed_journal_write<'call>(
         atoms,
         dir,
         nodes,
-        frame.dedup_req_id,
+        frame.dedup_key,
         frame.caller,
         Err(err.clone()),
     );

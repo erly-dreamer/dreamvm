@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterShard, BranchId, BranchMeta, BranchRecord, ChainId, DedupAdmission,
-    DurabilityMode, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig,
+    DedupKey, DurabilityMode, FaultAction, FaultOp, ForwarderReply, ForwardingBuffer, FsWalConfig,
     FsWalGrainStore, GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions,
     GrainResidence, GrainStorageAdapter, HandoffTargetBuffer, InFlightDedup, InMemoryGrainStore,
     JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy,
@@ -291,8 +291,8 @@ fn fs_wal_torn_tail_recovery_and_compaction_on_prune() {
         .expect("append turn 3");
 
     let mut ring = RequestDedupRing::new(16);
-    ring.record(RequestId(1001), Arc::from(&b"ok-1"[..]));
-    ring.record(RequestId(1002), Arc::from(&b"ok-2"[..]));
+    ring.record(DedupKey::Call(RequestId(1001)), Arc::from(&b"ok-1"[..]));
+    ring.record(DedupKey::Call(RequestId(1002)), Arc::from(&b"ok-2"[..]));
     let snap = build_snapshot_record(
         GrainEpoch(2),
         2,
@@ -405,14 +405,16 @@ fn deterministic_effect_completion_replay_resumes_at_step_k_plus_1() {
         )
         .expect("commit resumed turn");
     if let Some(req_id) = turn.request_id {
-        dedup_ring.record(req_id, Arc::from(&b"checkout_done"[..]));
+        dedup_ring.record(DedupKey::Call(req_id), Arc::from(&b"checkout_done"[..]));
     }
 
     // Wake 3 sees turn 1 committed and RequestId(777) deduplicated!
     let loaded3 = store.fence_bump_and_load(&key, 0).expect("wake 3");
     let (_, dedup3) = JournalReplayCursor::from_loaded(&loaded3, 64).expect("wake 3 cursor");
     assert_eq!(
-        dedup3.peek(RequestId(777)).map(|a| a.as_ref()),
+        dedup3
+            .peek(DedupKey::Call(RequestId(777)))
+            .map(|a| a.as_ref()),
         Some(&b"checkout_done"[..])
     );
 
@@ -1847,7 +1849,7 @@ fn completion_without_a_primary_cannot_replace_a_dedup_reply() {
             .complete(&mut ring, id, &Ok(Arc::from(&b"late"[..])))
             .is_empty()
     );
-    assert_eq!(ring.peek(id).unwrap().as_ref(), b"first");
+    assert_eq!(ring.peek(DedupKey::Call(id)).unwrap().as_ref(), b"first");
 }
 
 #[cfg(target_os = "linux")]
@@ -1900,6 +1902,63 @@ fn fs_wal_rejects_a_frame_in_the_wrong_shard() {
 
 /// An aborted turn survives a WAL reopen, is not replayed, and leaves only its reply in the
 /// request dedup ring; a turn after it replays as usual.
+/// A recovered reminder turn and a call that share one request ID keep separate
+/// deduplication entries, through replay and through a stored snapshot.
+#[test]
+fn reminder_and_call_dedup_entries_do_not_alias() {
+    let dir = TempDirGuard::new("dedup_kinds");
+    let wal = FsWalGrainStore::open(&dir.0).unwrap();
+    let mem = InMemoryGrainStore::new();
+    let key = GrainKey::from_static("dedup_kinds", b"k");
+    let shared = RequestId(42);
+    let journal = [
+        JournalRecord::TurnStart {
+            turn_seq: 1,
+            schema: 1,
+            request_id: Some(shared),
+            kind: JournalTurnKind::Reminder,
+            payload: Vec::new(),
+        },
+        JournalRecord::TurnCommit {
+            turn_seq: 1,
+            reply_bytes: Vec::new(),
+        },
+    ];
+    for store in [&mem as &dyn GrainStorageAdapter, &wal] {
+        store.fence_bump_and_load(&key, 0).unwrap();
+        store.append_journal(&key, 1, &journal).unwrap();
+        let loaded = store.fence_bump_and_load(&key, 1).unwrap();
+        let (cursor, mut dedup) = JournalReplayCursor::from_loaded(&loaded, 4).unwrap();
+        assert!(dedup.lookup(DedupKey::Call(shared)).is_none());
+        assert!(dedup.lookup(DedupKey::Reminder(shared)).is_some());
+
+        dedup.record(DedupKey::Call(shared), Arc::from(&b"call"[..]));
+        let snap = build_snapshot_record(
+            GrainEpoch(2),
+            cursor.last_turn_seq(),
+            1,
+            SnapshotPayloadKind::PortableEtf,
+            Vec::new(),
+            &dedup,
+        );
+        store.put_snapshot(&key, 2, &snap, 1).unwrap();
+    }
+    drop(wal);
+    let wal = FsWalGrainStore::open(&dir.0).unwrap();
+    for store in [&mem as &dyn GrainStorageAdapter, &wal] {
+        let loaded = store.fence_bump_and_load(&key, 2).unwrap();
+        let (_, mut dedup) = JournalReplayCursor::from_loaded(&loaded, 4).unwrap();
+        assert_eq!(
+            dedup.lookup(DedupKey::Call(shared)).as_deref(),
+            Some(&b"call"[..])
+        );
+        assert_eq!(
+            dedup.lookup(DedupKey::Reminder(shared)).as_deref(),
+            Some(&b""[..])
+        );
+    }
+}
+
 #[test]
 fn aborted_turn_is_skipped_on_replay_and_keeps_its_reply() {
     let dir = TempDirGuard::new("turn_abort");
@@ -1941,8 +2000,11 @@ fn aborted_turn_is_skipped_on_replay_and_keeps_its_reply() {
         let loaded = store.fence_bump_and_load(&key, 1).unwrap();
         assert_eq!(loaded.journal, journal);
         let (mut cursor, mut dedup) = JournalReplayCursor::from_loaded(&loaded, 4).unwrap();
-        assert_eq!(dedup.lookup(RequestId(7)).as_deref(), Some(&b"refused"[..]));
-        assert!(dedup.lookup(RequestId(8)).is_none());
+        assert_eq!(
+            dedup.lookup(DedupKey::Call(RequestId(7))).as_deref(),
+            Some(&b"refused"[..])
+        );
+        assert!(dedup.lookup(DedupKey::Call(RequestId(8))).is_none());
         assert_eq!(cursor.last_turn_seq(), 3);
         let resumed = cursor.begin_next_replay_turn().expect("tail turn");
         assert_eq!((resumed.turn_seq, resumed.committed_reply), (3, None));

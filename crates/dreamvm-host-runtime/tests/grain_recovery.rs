@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
     BranchMeta, DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions,
-    GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy, ReminderSchedule,
+    GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy, ReminderSchedule, RequestId,
 };
 use dreamvm_core_word::AtomTable;
 use dreamvm_host_runtime::grain_host::{
@@ -80,6 +80,32 @@ fn reminder_replay_preserves_the_live_callback_fields() {
     assert_eq!(
         grain.call_blocking(true, timeout).expect("recovered state"),
         live
+    );
+}
+
+/// A recovered reminder turn leaves no cached reply for a call whose request ID is the
+/// reminder's ID: the call still runs.
+#[test]
+fn recovered_reminder_turn_does_not_answer_a_call_with_its_id() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<ReminderGrain>(store.clone())
+        .expect("register");
+    let grain = host
+        .sync_grain::<ReminderGrain>("shared_id")
+        .expect("grain reference");
+    grain.cast(true).expect("schedule");
+    assert_eq!(host.tick_due_reminders(1), 1);
+    let reminder_id = store.list_shard_reminders(0, 1).expect("list")[0]
+        .1
+        .reminder_id;
+    let timeout = Duration::from_secs(1);
+    let live = grain.call_blocking(true, timeout).expect("live state");
+    host.evict_without_passivate_blocking(grain.key(), timeout);
+    assert_eq!(
+        grain.call_blocking_with_id(RequestId(reminder_id.as_u128()), true, timeout),
+        Ok(live)
     );
 }
 
@@ -3453,5 +3479,139 @@ mod async_fenced_effects {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn interleaved_fenced_effect_does_not_run() {
         fenced_effect_does_not_run::<true>().await;
+    }
+}
+
+/// A standalone host first looked up outside a Tokio runtime starts its automatic reminder
+/// maintenance on the runtime of a later lookup.
+#[cfg(feature = "tokio")]
+#[test]
+fn standalone_host_runs_maintenance_on_a_later_runtime() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_sync_grain::<ReminderGrain>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host
+        .sync_grain::<ReminderGrain>("later_runtime")
+        .expect("grain reference");
+    grain
+        .cast(false)
+        .expect("schedule a reminder that is already due");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let _ = GrainHost::get_or_init_for_atoms(&atoms);
+    });
+    let timeout = Duration::from_secs(1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while grain
+        .call_blocking(true, timeout)
+        .expect("state")
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reminder never ran without an explicit tick"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(feature = "tokio")]
+mod async_lifecycle {
+    use std::sync::{Arc, LazyLock};
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+    use tokio::sync::Notify;
+
+    use super::standalone_host;
+
+    static HOOK_ENTERED: LazyLock<Notify> = LazyLock::new(Notify::new);
+    static HOOK_RELEASE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+    fn hook_error() -> GrainError {
+        GrainError::HandoffFailed("passivation hook failed".into())
+    }
+
+    /// A counter whose passivation hook waits for the test, then fails.
+    struct FailingPassivate;
+
+    impl GrainSpec for FailingPassivate {
+        const GRAIN_TYPE: &'static str = "async_failing_passivate";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            HOOK_ENTERED.notify_one();
+            HOOK_RELEASE.notified().await;
+            Err(hook_error())
+        }
+    }
+
+    /// A call queued while the passivation hook runs gets the hook's error when it fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_passivation_fails_queued_calls_with_its_error() {
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<FailingPassivate>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<FailingPassivate>("queued").expect("ref");
+        assert_eq!(grain.call(1).await, Ok(1));
+
+        let passivating = {
+            let host = Arc::clone(&host);
+            let key = grain.key().clone();
+            tokio::task::spawn_blocking(move || {
+                host.passivate_grain_blocking(&key, Duration::from_secs(5))
+            })
+        };
+        HOOK_ENTERED.notified().await;
+        let queued = {
+            let grain = grain.clone();
+            tokio::spawn(async move { grain.call(2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        HOOK_RELEASE.notify_one();
+
+        assert_eq!(passivating.await.expect("join"), Err(hook_error()));
+        assert_eq!(queued.await.expect("join"), Err(hook_error()));
+    }
+
+    /// Async grains report the turns they completed in the live hot-grain list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_grains_report_completed_turns() {
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<FailingPassivate>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<FailingPassivate>("turns").expect("ref");
+        assert_eq!(grain.call(1).await, Ok(1));
+        assert_eq!(grain.call(2).await, Ok(3));
+        let hot = host.top_hot_grains(16);
+        let row = hot
+            .iter()
+            .find(|row| &row.key == grain.key())
+            .expect("the grain is listed");
+        assert_eq!((row.kind, row.turns), ("rust_async", 2));
     }
 }

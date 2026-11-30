@@ -259,7 +259,9 @@ configurations without Tokio:
   `limit` active grains sorted by `(turns, mailbox_len, memory_bytes)`. Each
   `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
   `"rust_async"`, or `"rust_sync"`), `epoch: u64`, `mailbox_len: u64`,
-  `turns: u64`, `reductions: u64`, and `memory_bytes: u64`. BEAM code reads the
+  `turns: u64`, `reductions: u64`, and `memory_bytes: u64`. Every grain reports
+  its completed `turns`; `mailbox_len`, `reductions`, and `memory_bytes` are
+  measured for BEAM grains and are `0` for Rust grains. BEAM code reads the
   backing process of a BEAM grain from the `pid` field of
   `dreamvm_grain:info/0`'s `hot_grains` entries.
 - `call_dynamic_grain<K, Req, Resp>(self: &Arc<Self>, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`, `feature = "tokio"`),
@@ -305,10 +307,12 @@ configurations without Tokio:
 1. **`RequestId` coalescing and snapshot survival:** duplicate calls bearing a
    `RequestId` that is currently executing attach to the in-flight waiter rather
    than running `handle_call` twice, staying enrolled until the primary turn
-   completes or shuts down. Once committed, `(RequestId, reply_bytes)` is stored
-   in `RequestDedupRing` (`dedup_capacity`, retaining the full serialized reply)
-   and serialized inside `SnapshotRecord.dedup_entries` across WAL compaction,
-   passivation, and `migrate_to`.
+   completes or shuts down. Once committed, the reply is stored in
+   `RequestDedupRing` (`dedup_capacity`, retaining the full serialized reply)
+   under `DedupKey::Call(request_id)` and serialized inside
+   `SnapshotRecord.dedup_entries` across WAL compaction, passivation, and
+   `migrate_to`. Reminder occurrences that already ran are kept under
+   `DedupKey::Reminder`, so no call `RequestId` can match one.
 2. **Deterministic `Journal` recovery:** `TurnStart` is appended before running
    `handle_call`, `handle_cast`, or `on_reminder` (filtered by `JournalFilter`;
    a turn the filter leaves out journals none of its records).

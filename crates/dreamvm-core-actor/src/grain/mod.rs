@@ -19,7 +19,9 @@ pub use arbiter::{
     ActivationPermit, ActivationSemaphore, ArbiterActivationResult, ArbiterShard, QuorumLease,
     StatelessWorkerPool,
 };
-pub use dedup::{DedupAdmission, DedupEntry, InFlightDedup, RequestDedupRing, SyncDedupWaiter};
+pub use dedup::{
+    DedupAdmission, DedupEntry, DedupKey, InFlightDedup, RequestDedupRing, SyncDedupWaiter,
+};
 pub use directory::{DIRECTORY_SHARDS, GrainDirectory, GrainResidence};
 pub use handoff::{ForwarderReply, ForwardingBuffer, HandoffTargetBuffer, PassivationOutcome};
 pub use reentrancy::ReentrancyGate;

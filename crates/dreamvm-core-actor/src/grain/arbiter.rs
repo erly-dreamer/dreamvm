@@ -131,6 +131,13 @@ impl QuorumLease {
         state.live_voters = live_voters;
     }
 
+    /// The `(configured_voters, live_voters)` counts last published.
+    #[must_use]
+    pub fn voters(&self) -> (u32, u32) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.configured_voters, state.live_voters)
+    }
+
     /// Publish live voters and the renewal timestamp after confirmed majority contact.
     pub fn renew(&self, live_voters: u32, now_ms: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

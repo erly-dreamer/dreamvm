@@ -1,18 +1,58 @@
-//! Bounded `RequestId` deduplication ring and in-flight retry coalescing.
+//! Bounded deduplication ring and in-flight retry coalescing.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
+use super::storage::JournalTurnKind;
 use super::types::{DEFAULT_DEDUP_CAPACITY, GrainError, RequestId};
 
-/// One committed `RequestId` entry preserved across snapshots and journal pruning.
+/// A deduplication ring key. Calls are keyed by the [`RequestId`] their caller chose and
+/// reminder occurrences by an ID the host derives; each kind has its own key space, so a
+/// call never stands in for a reminder occurrence or the reverse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DedupKey {
+    Call(RequestId),
+    Reminder(RequestId),
+}
+
+impl DedupKey {
+    /// The key a committed turn of `kind` with `request_id` is recorded under. Casts are
+    /// not deduplicated.
+    #[must_use]
+    pub const fn for_turn(kind: JournalTurnKind, request_id: RequestId) -> Option<Self> {
+        match kind {
+            JournalTurnKind::Call => Some(Self::Call(request_id)),
+            JournalTurnKind::Reminder => Some(Self::Reminder(request_id)),
+            JournalTurnKind::Cast => None,
+        }
+    }
+
+    /// The turn kind this key belongs to.
+    #[must_use]
+    pub const fn kind(self) -> JournalTurnKind {
+        match self {
+            Self::Call(_) => JournalTurnKind::Call,
+            Self::Reminder(_) => JournalTurnKind::Reminder,
+        }
+    }
+
+    /// The request or occurrence ID within the key's kind.
+    #[must_use]
+    pub const fn request_id(self) -> RequestId {
+        match self {
+            Self::Call(id) | Self::Reminder(id) => id,
+        }
+    }
+}
+
+/// One committed entry preserved across snapshots and journal pruning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DedupEntry {
-    pub request_id: RequestId,
+    pub key: DedupKey,
     pub reply_bytes: Arc<[u8]>,
 }
 
-/// Entry-count-bounded LRU cache mapping committed [`RequestId`]s to replies.
+/// Entry-count-bounded LRU cache mapping committed [`DedupKey`]s to replies.
 /// It retains the full reply bytes for each entry.
 ///
 /// Embedded inside `SnapshotRecord` so journal pruning never drops recent
@@ -20,8 +60,8 @@ pub struct DedupEntry {
 #[derive(Clone, Debug)]
 pub struct RequestDedupRing {
     capacity: usize,
-    order: VecDeque<RequestId>,
-    entries: HashMap<RequestId, Arc<[u8]>>,
+    order: VecDeque<DedupKey>,
+    entries: HashMap<DedupKey, Arc<[u8]>>,
 }
 
 impl Default for RequestDedupRing {
@@ -60,31 +100,31 @@ impl RequestDedupRing {
     }
 
     /// Look up a previously committed reply and promote it to most-recently-used.
-    pub fn lookup(&mut self, request_id: RequestId) -> Option<Arc<[u8]>> {
-        let reply = self.entries.get(&request_id).cloned()?;
-        if let Some(pos) = self.order.iter().position(|&id| id == request_id) {
+    pub fn lookup(&mut self, key: DedupKey) -> Option<Arc<[u8]>> {
+        let reply = self.entries.get(&key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
             self.order.remove(pos);
-            self.order.push_back(request_id);
+            self.order.push_back(key);
         }
         Some(reply)
     }
 
     /// Peek without mutating LRU order.
     #[must_use]
-    pub fn peek(&self, request_id: RequestId) -> Option<&Arc<[u8]>> {
-        self.entries.get(&request_id)
+    pub fn peek(&self, key: DedupKey) -> Option<&Arc<[u8]>> {
+        self.entries.get(&key)
     }
 
-    /// Record a committed reply for `request_id`, evicting the oldest entry if full.
-    pub fn record(&mut self, request_id: RequestId, reply_bytes: Arc<[u8]>) {
+    /// Record a committed reply under `key`, evicting the oldest entry if full.
+    pub fn record(&mut self, key: DedupKey, reply_bytes: Arc<[u8]>) {
         if self.capacity == 0 {
             return;
         }
-        if let Some(existing) = self.entries.get_mut(&request_id) {
+        if let Some(existing) = self.entries.get_mut(&key) {
             *existing = reply_bytes;
-            if let Some(pos) = self.order.iter().position(|&id| id == request_id) {
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
                 self.order.remove(pos);
-                self.order.push_back(request_id);
+                self.order.push_back(key);
             }
             return;
         }
@@ -95,8 +135,8 @@ impl RequestDedupRing {
                 break;
             }
         }
-        self.order.push_back(request_id);
-        self.entries.insert(request_id, reply_bytes);
+        self.order.push_back(key);
+        self.entries.insert(key, reply_bytes);
     }
 
     /// Export entries oldest-to-newest for persistence in `SnapshotRecord`.
@@ -104,9 +144,9 @@ impl RequestDedupRing {
     pub fn snapshot_entries(&self) -> Vec<DedupEntry> {
         self.order
             .iter()
-            .filter_map(|id| {
-                self.entries.get(id).map(|reply_bytes| DedupEntry {
-                    request_id: *id,
+            .filter_map(|key| {
+                self.entries.get(key).map(|reply_bytes| DedupEntry {
+                    key: *key,
                     reply_bytes: Arc::clone(reply_bytes),
                 })
             })
@@ -118,7 +158,7 @@ impl RequestDedupRing {
     pub fn from_snapshot_entries(capacity: usize, entries: &[DedupEntry]) -> Self {
         let mut ring = Self::new(capacity);
         for entry in entries {
-            ring.record(entry.request_id, Arc::clone(&entry.reply_bytes));
+            ring.record(entry.key, Arc::clone(&entry.reply_bytes));
         }
         ring
     }
@@ -135,7 +175,7 @@ pub enum DedupAdmission {
     ExecutePrimary,
 }
 
-/// Coalesces concurrent retries carrying the same in-flight [`RequestId`] onto one turn.
+/// Coalesces concurrent call retries carrying the same in-flight [`RequestId`] onto one turn.
 /// Each enrolled waiter is retained until completion or drain, even if its
 /// caller stops waiting. The driver owns admission limits and shutdown drain.
 #[derive(Debug)]
@@ -171,7 +211,7 @@ impl<W> InFlightDedup<W> {
         request_id: RequestId,
         waiter: W,
     ) -> DedupAdmission {
-        if let Some(reply) = ring.lookup(request_id) {
+        if let Some(reply) = ring.lookup(DedupKey::Call(request_id)) {
             return DedupAdmission::CachedHit(reply);
         }
         if let Some(waiters) = self.active.get_mut(&request_id) {
@@ -194,7 +234,7 @@ impl<W> InFlightDedup<W> {
             return Vec::new();
         };
         if let Ok(reply_bytes) = outcome {
-            ring.record(request_id, Arc::clone(reply_bytes));
+            ring.record(DedupKey::Call(request_id), Arc::clone(reply_bytes));
         }
         waiters
     }
