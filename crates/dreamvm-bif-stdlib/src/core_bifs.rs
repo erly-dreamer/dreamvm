@@ -41,7 +41,7 @@ use crate::re::selected::{
 #[cfg(feature = "regex")]
 use crate::re::{
     BsrMode, CaptureKey, CaptureSpec, CaptureType, CompileFlags, CompiledRegex, NewlineConvention,
-    RunOptions, compile_engine,
+    RegexError, RunOptions, compile_engine, firstline_limit,
 };
 use crate::time_calendar::{calendar_to_posix, os_system_time_us, us_to_triple};
 use crate::zlib_deflate::{DeflateFlush, DeflateInitError, DeflateStepStatus, RawDeflate};
@@ -2792,18 +2792,17 @@ mod re_support {
         let Some(src_bytes) = read_re_bytes(env, pat_t.raw(), flags.unicode) else {
             return BifRet::err(BifErr::BadArg);
         };
-        if flags.unicode && std::str::from_utf8(&src_bytes).is_err() {
-            let Ok(msg) = env.alloc_charlist("UTF-8 error in pattern") else {
-                return BifRet::err(BifErr::SystemLimit);
-            };
-            let inner = env.ctx.heap.alloc_tuple2(msg, RawWord::small(0));
-            return env.ret_error_tuple(inner);
-        }
-        let Ok(text) = decode_pattern(&src_bytes, flags.unicode) else {
-            return BifRet::err(BifErr::BadArg);
+        let compiled = match std::str::from_utf8(&src_bytes) {
+            Err(error) if flags.unicode => Err(RegexError::Utf8(error.valid_up_to())),
+            _ => {
+                let Ok(text) = decode_pattern(&src_bytes, flags.unicode) else {
+                    return BifRet::err(BifErr::BadArg);
+                };
+                compile_engine(&text, &flags).map(|engine| (engine, text))
+            }
         };
-        match compile_engine(&text, &flags) {
-            Ok(engine) => {
+        match compiled {
+            Ok((engine, text)) => {
                 if flags.export {
                     let mut header = *b"re-PCRE2\0\0\0\0\0\0";
                     header[13] = u8::from(flags.unicode);
@@ -3013,7 +3012,7 @@ mod re_support {
                 return BifRet::err(BifErr::BadArg);
             }
         }
-        let (mut cflags, ropts) = if has_opts {
+        let (mut cflags, mut ropts) = if has_opts {
             let Some(opts_t) = args.get(2) else {
                 return BifRet::err(BifErr::BadArg);
             };
@@ -3060,18 +3059,21 @@ mod re_support {
                 let Some(pat_bytes) = read_re_bytes(env, pat_t.raw(), unicode_mode) else {
                     return BifRet::err(BifErr::BadArg);
                 };
-                if unicode_mode && std::str::from_utf8(&pat_bytes).is_err() {
-                    return BifRet::err(BifErr::BadArg);
-                }
-                let Ok(text) = decode_pattern(&pat_bytes, unicode_mode) else {
-                    return BifRet::err(BifErr::BadArg);
-                };
                 if !ropts.global {
                     cflags.notbol = ropts.notbol;
                     cflags.noteol = ropts.noteol;
                 }
-                match compile_engine(&text, &cflags) {
-                    Ok(engine) => {
+                let compiled = match std::str::from_utf8(&pat_bytes) {
+                    Err(error) if unicode_mode => Err(RegexError::Utf8(error.valid_up_to())),
+                    _ => {
+                        let Ok(text) = decode_pattern(&pat_bytes, unicode_mode) else {
+                            return BifRet::err(BifErr::BadArg);
+                        };
+                        compile_engine(&text, &cflags).map(|engine| (engine, text))
+                    }
+                };
+                match compiled {
+                    Ok((engine, text)) => {
                         count_cap = None;
                         compiled_program = CompiledRegex::new(engine, text, cflags);
                     }
@@ -3137,6 +3139,15 @@ mod re_support {
         // program whose tuple claims Unicode still matches bytes (`re_run` in
         // `erl_bif_re.c` reads `PCRE2_UTF` from the compiled pattern).
         let match_unicode = compiled_program.flags.unicode;
+        let flags = &compiled_program.flags;
+        if flags.firstline && !flags.anchored && !ropts.anchored {
+            ropts.firstline_limit = Some(firstline_limit(
+                &subject,
+                ropts.offset,
+                compiled_program.engine.newline(flags.newline),
+                compiled_program.engine.unicode(flags.unicode),
+            ));
+        }
         let subject_str = if match_unicode {
             let Ok(s) = std::str::from_utf8(&subject) else {
                 return BifRet::err(BifErr::BadArg);

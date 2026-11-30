@@ -33,7 +33,7 @@
 //!   property classes. DREAM ASCII-fies the classes unless `ucp` is set
 //!   (`translate_ascii_classes`), matching OTP.
 //! - **PCRE backreference spellings are translated**: `\g{name}`, `\k{name}`,
-//!   `\g{N}`, `\g{-N}` -> `fancy-regex`'s `\k<...>` / `\N`
+//!   `\g{N}`, `\g{-N}` -> `fancy-regex`'s delimited `\k<...>`
 //!   (`translate_backrefs`); `\g<name>` subroutine calls and `(?P=name)`
 //!   already round-trip.
 //! - **`\R` (any-newline) is native and matches OTP's default `bsr_unicode`**
@@ -66,8 +66,9 @@
 //! - **`\Q...\E` quoting is expanded** (`translate_quote_blocks`).
 //!   `fancy-regex` parse-errors on `\Q`; the quoted run is re-emitted as
 //!   escaped literals so OTP/PCRE quoting (`\Qa.+b\E` matches `a.+b`
-//!   literally) works. Runs first in the pipeline; recognises `\Q`
-//!   everywhere (PCRE quotes inside character classes too).
+//!   literally) works. Runs before every pass that reads pattern syntax
+//!   (only `extended` stripping, which copies quoted runs, runs earlier);
+//!   recognises `\Q` inside character classes too, but not inside comments.
 //!
 //! ## The `c-pcre2` feature (default OFF) closes the C-only tail
 //!
@@ -87,7 +88,7 @@
 //! `fancy-regex` covers most PCRE constructs OTP code exercises (lookaround,
 //! backreferences, named groups, conditionals, atomic groups, possessive
 //! quantifiers, `\K`, `\R`, POSIX classes, `\p{...}`, inline flags, comments,
-//! all verified against OTP 29.0.5 in `tests/oracles/re_oracle.toml`). The
+//! all verified against OTP 29.1.2 in `tests/oracles/re_oracle.toml`). The
 //! constructs it cannot do are surfaced as typed errors (`{error, _}` /
 //! `badarg`), never a silent mismatch:
 //!
@@ -153,7 +154,7 @@
 //! | `ungreedy`            | inline `(?U)` flag prefix (no builder setter)        |
 //! | `anchored`            | require the current search offset at match time    |
 //! | `no_auto_capture`     | rewrite unnamed `(` to `(?:` non-capturing form      |
-//! | `firstline`           | prepend `(?<![\s\S]*\n)` (start before first newline)|
+//! | `firstline`           | matcher bounds starts to the first line's newline    |
 //! | `{newline, lf}`       | default -- `\n` is the line terminator               |
 //! | `{newline, anycrlf}`  | `RegexBuilder::crlf(true)` -- `\r\n`, `\r`, `\n`    |
 //! | `{newline, crlf}`     | `RegexBuilder::crlf(true)` (approx; see module note) |
@@ -248,6 +249,16 @@ impl Engine {
             Self::Fancy(_) => Some(fallback),
             #[cfg(feature = "c-pcre2")]
             Self::Pcre2(program) => program.newline(),
+        }
+    }
+
+    /// Whether the program matches in UTF mode: `fallback` (the `unicode`
+    /// option) or, for a PCRE2 program, a leading `(*UTF)` too.
+    pub(crate) fn unicode(&self, fallback: bool) -> bool {
+        match self {
+            Self::Fancy(_) => fallback,
+            #[cfg(feature = "c-pcre2")]
+            Self::Pcre2(_) => fallback,
         }
     }
 
@@ -490,6 +501,49 @@ impl NewlineConvention {
     fn is_notsup(self) -> bool {
         matches!(self, Self::Cr | Self::Any)
     }
+
+    /// The byte length of the newline sequence this convention recognises at
+    /// the start of `rest`, if any (PCRE2's `IS_NEWLINE`). `utf8` says
+    /// whether NEL, LS and PS are UTF-8 sequences or NEL is the byte `0x85`.
+    fn len_at(self, rest: &[u8], utf8: bool) -> Option<usize> {
+        let first = *rest.first()?;
+        let crlf = rest.starts_with(b"\r\n").then_some(2);
+        let single = |set: &[u8]| set.contains(&first).then_some(1);
+        match self {
+            Self::Lf => single(b"\n"),
+            Self::Cr => single(b"\r"),
+            Self::CrLf => crlf,
+            Self::AnyCrLf => crlf.or_else(|| single(b"\r\n")),
+            Self::Any => crlf.or_else(|| single(b"\n\x0b\x0c\r")).or_else(|| {
+                if utf8 {
+                    [&b"\xc2\x85"[..], b"\xe2\x80\xa8", b"\xe2\x80\xa9"]
+                        .into_iter()
+                        .find(|sequence| rest.starts_with(sequence))
+                        .map(<[u8]>::len)
+                } else {
+                    single(b"\x85")
+                }
+            }),
+        }
+    }
+}
+
+/// The last byte offset a `firstline` match may start at: the start of the
+/// first newline at or after the search `offset`, or the subject's end. PCRE2
+/// bounds its candidate starts there (`pcre2_match.c`); the match itself may
+/// continue past it. `newline` is `None` for the `(*NUL)` convention.
+pub(crate) fn firstline_limit(
+    subject: &[u8],
+    offset: usize,
+    newline: Option<NewlineConvention>,
+    unicode: bool,
+) -> usize {
+    (offset..subject.len())
+        .find(|&at| match newline {
+            Some(newline) => newline.len_at(&subject[at..], unicode).is_some(),
+            None => subject[at] == 0,
+        })
+        .unwrap_or(subject.len())
 }
 
 /// `\R` (`BSR`) convention -- what the `\R` any-newline escape matches.
@@ -536,7 +590,9 @@ pub(crate) struct CompileFlags {
     pub(crate) anchored: bool,
     // Pattern rewrites (applied before handing the string to RegexBuilder)
     pub(crate) no_auto_capture: bool, // rewrite unnamed `(` to `(?:`
-    pub(crate) firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
+    // Retained match policy: the matcher bounds match starts to the first
+    // newline at or after the search offset (`firstline_limit`).
+    pub(crate) firstline: bool,
     /// `{newline, Type}` convention. Default is `Lf` (the OTP default).
     pub(crate) newline: NewlineConvention,
     /// `\R` (`BSR`) convention. Default is `Unicode` (the OTP default); set to
@@ -586,11 +642,8 @@ pub(crate) struct CompileFlags {
     pub(crate) notempty: bool,
 }
 
-/// Parse `re:compile/2` options into [`CompileFlags`].
-///
-/// Regex metacharacters that must be backslash-escaped when emitting a
-/// literal character inside a `\Q...\E` quotation block for the Rust
-/// `regex` crate (which does not support `\Q...\E` natively).
+/// Emit `c` as a literal for the `fancy-regex` engine (the literal side of a
+/// `\Q...\E` quotation block). Regex metacharacters are backslash-escaped.
 fn escape_regex_meta(c: char, out: &mut String) {
     // Rust `regex` metacharacters outside a character class.
     // Reference: https://docs.rs/regex/latest/regex/#syntax
@@ -606,6 +659,25 @@ fn escape_regex_meta(c: char, out: &mut String) {
     }
 }
 
+/// The pattern whitespace PCRE2's `extended` mode skips outside a class:
+/// the C-locale space characters plus NEL, LRM, RLM, LS and PS
+/// (`pcre2_compile.c`, "Skip over whitespace and # comments in extended mode").
+fn is_extended_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t'
+            | '\n'
+            | '\r'
+            | '\x0b'
+            | '\x0c'
+            | '\u{85}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
 /// Translate PCRE `\Q...\E` quotation blocks into the equivalent escaped
 /// literal run for the `fancy-regex` / `regex` engine, which does not support
 /// `\Q...\E` (it parse-errors on `\Q`).
@@ -616,107 +688,53 @@ fn escape_regex_meta(c: char, out: &mut String) {
 /// re-emitted with metacharacter escaping (`escape_regex_meta`). An
 /// unterminated `\Q` (no closing `\E`) quotes to end-of-pattern, matching PCRE.
 ///
-/// This must run FIRST in the rewrite pipeline so the later passes
+/// It runs before the passes that read pattern syntax
 /// (`translate_backrefs`, `translate_ascii_classes`, `translate_pcre_quirks`,
-/// `rewrite_no_auto_capture`) never see the raw quoted text and misread a
-/// quoted `[` / `\g{` / `(` as a real metaconstruct. PCRE recognises `\Q`
-/// EVERYWHERE, including inside a character class (probed OTP 29.0.5:
-/// `re:run("]","[\\Q]")` raises because the `\Q` quotes the `]`, leaving the
-/// class unterminated), so the walk does not track class state -- every `\Q`
-/// is a quote start. Each quoted char is emitted via `escape_regex_meta`,
-/// which keeps `]`/`[`/`(` literal in both class and non-class contexts.
+/// `rewrite_no_auto_capture`), so they never misread a quoted `[` / `\g{` /
+/// `(` as a real metaconstruct. Only [`translate_extended`] runs earlier, and
+/// it copies quotation blocks unchanged. PCRE recognises `\Q` inside a
+/// character class too (probed OTP 29.0.5: `re:run("]","[\\Q]")` raises
+/// because the `\Q` quotes the `]`, leaving the class unterminated), so quoted
+/// class items are expanded as well. A `(?#...)` comment is one lexeme, so a
+/// `\Q` inside it stays comment text.
 fn translate_quote_blocks<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains(r"\Q") {
         return Cow::Borrowed(pat);
     }
-    let mut out = String::with_capacity(pat.len());
-    let mut chars = pat.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' if chars.peek() == Some(&'Q') => {
-                chars.next(); // consume 'Q'
-                loop {
-                    match chars.next() {
-                        None => break, // unterminated \Q...\E -- quote to EOL
-                        Some('\\') if chars.peek() == Some(&'E') => {
-                            chars.next(); // consume 'E'
-                            break;
-                        }
-                        Some(c) => escape_regex_meta(c, &mut out),
-                    }
+    let expand = |quote: &str, out: &mut String| {
+        let body = &quote[2..];
+        let body = body.strip_suffix(r"\E").unwrap_or(body);
+        body.chars().for_each(|c| escape_regex_meta(c, out));
+    };
+    rewrite_lexemes(pat, None, |at, lexeme| {
+        if lexeme.starts_with(r"\Q") {
+            let mut out = String::with_capacity(lexeme.len() * 2);
+            expand(lexeme, &mut out);
+            Some(out)
+        } else if lexeme.starts_with('[') && lexeme.contains(r"\Q") {
+            let mut out = String::with_capacity(lexeme.len() * 2);
+            for (_, item, kind) in class_items(pat, at) {
+                match kind {
+                    ClassItem::Quote => expand(item, &mut out),
+                    _ => out.push_str(item),
                 }
             }
-            '\\' => {
-                // Any other escape: pass the backslash and its target verbatim.
-                out.push(ch);
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            _ => out.push(ch),
+            Some(out)
+        } else {
+            None
         }
-    }
-    Cow::Owned(out)
+    })
 }
 
+/// `no_auto_capture`: demote each bare capturing `(` to `(?:`. Named groups,
+/// other `(?...` forms and `(*...` verbs pass through. `\Q...\E` blocks are
+/// expanded earlier by [`translate_quote_blocks`], so they never reach here.
 fn rewrite_no_auto_capture(pattern: &str) -> String {
-    let mut out = String::with_capacity(pattern.len() + 8);
-    let mut chars = pattern.chars().peekable();
-    // F2: track nesting depth instead of a bool so that POSIX classes
-    // like `[[:alpha:]]` (which have a nested `[`) do not exit the outer
-    // class on the inner `]`.
-    let mut class_depth: usize = 0;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                // `\Q...\E` quotation blocks are expanded earlier by
-                // `translate_quote_blocks`, so they never reach here. Any
-                // escape is passed through with its target char verbatim.
-                out.push(ch);
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            '[' if class_depth == 0 => {
-                class_depth = 1;
-                out.push(ch);
-                // Handle `[^` and `[]` (bracket as first char) so they don't
-                // confuse the `]` detection.
-                if chars.peek() == Some(&'^') {
-                    out.push(chars.next().unwrap());
-                }
-                if chars.peek() == Some(&']') {
-                    out.push(chars.next().unwrap());
-                }
-            }
-            '[' if class_depth > 0 => {
-                // F2: nested `[` inside a class (e.g. POSIX `[[:alpha:]]`) --
-                // increment depth so the matching `]` does not exit the outer class.
-                class_depth += 1;
-                out.push(ch);
-            }
-            ']' if class_depth > 0 => {
-                class_depth -= 1;
-                out.push(ch);
-            }
-            '(' if class_depth == 0 => {
-                // Peek at the next character to decide if this is already a
-                // special group form `(?...`.
-                if chars.peek() == Some(&'?') {
-                    // Already a flag/non-capturing/named group -- pass through.
-                    out.push(ch);
-                } else {
-                    // Bare capturing group: demote to non-capturing.
-                    out.push('(');
-                    out.push('?');
-                    out.push(':');
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
+    let bytes = pattern.as_bytes();
+    rewrite_lexemes(pattern, None, |at, lexeme| {
+        (lexeme == "(" && !matches!(bytes.get(at + 1), Some(b'?' | b'*'))).then_some("(?:")
+    })
+    .into_owned()
 }
 
 /// Translate PCRE character-class quirks the Rust `regex` crate rejects.
@@ -724,105 +742,37 @@ fn rewrite_no_auto_capture(pattern: &str) -> String {
 /// Rust's `regex` engine is RE2-shaped and follows a stricter character-class
 /// grammar than PCRE2 in two specific places:
 ///
-/// 1. `]` immediately after `[` (or `[^`) is **literal** in PCRE -- it does
+/// 1. `]` immediately after `[` (or `[^`) is **literal** in PCRE: it does
 ///    not close the class. Rust `regex` rejects this; we escape it to `\]`.
-/// 2. `[` inside a character class is **always literal** in PCRE -- there is
+/// 2. `[` inside a character class is **always literal** in PCRE: there is
 ///    no nested-class syntax. Rust `regex` reads `[[` as the start of a
 ///    nested set ("character class set operations") and gets confused. We
-///    escape every bare `[` inside a class to `\[`.
+///    escape every bare `[` inside a class to `\[`. A POSIX class `[:name:]`
+///    (e.g. `[[:alpha:]]`) is supported natively by `fancy-regex` and passes
+///    through verbatim (probed OTP 29.0.5:
+///    `re:run("abc123","[[:alpha:]]+",...)` -> `{match,[{0,3}]}`).
 ///
 /// Without this translation, OTP's `prim_tty` ANSI_REGEXP (`[[\\]()#;?]*`,
-/// `kernel/src/prim_tty.erl:146`) fails to compile. The two transformations
-/// above are sufficient to handle every PCRE character-class quirk this
-/// pattern exercises.
-///
-/// Other PCRE-only constructs (lookahead, lookbehind, backreferences) are
-/// not handled here -- they still surface as compile errors. Patterns
-/// already in the Rust `regex` syntax (e.g. with `\[` / `\]` already escaped)
-/// pass through unchanged.
+/// `kernel/src/prim_tty.erl:146`) fails to compile. Classes are found with
+/// [`lexemes`], so a `[` inside a `(?#...)` comment never opens one.
 fn translate_pcre_quirks<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains('[') {
         return Cow::Borrowed(pat);
     }
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + 8);
-    let mut i = 0;
-    // Copy the full UTF-8 char starting at byte offset `i` (which is on a char
-    // boundary) and return its byte width. Every PCRE metacharacter this
-    // function inspects (`\`, `[`, `]`, `^`) is ASCII (< 0x80), so non-ASCII
-    // bytes are always interior to a multi-byte char and must be copied whole.
-    // A byte-at-a-time `b as char` would split a latin1-decoded high-byte
-    // pattern (e.g. `<<200>>` -> U+00C8 -> bytes C3 88) into two garbage chars.
-    let copy_char = |i: usize, out: &mut String| -> usize {
-        let ch = pat[i..].chars().next().expect("i is on a char boundary");
-        out.push(ch);
-        ch.len_utf8()
-    };
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            // Pass an escape sequence through verbatim: the backslash plus the
-            // full next char (which may be multi-byte).
-            out.push('\\');
-            i += 1;
-            i += copy_char(i, &mut out);
-            continue;
+    rewrite_lexemes(pat, None, |at, lexeme| {
+        if !lexeme.starts_with('[') {
+            return None;
         }
-        if b != b'[' {
-            i += copy_char(i, &mut out);
-            continue;
-        }
-        // Entering a character class.
-        out.push('[');
-        i += 1;
-        // Optional negation `^`.
-        if i < bytes.len() && bytes[i] == b'^' {
-            out.push('^');
-            i += 1;
-        }
-        // `]` immediately after `[` / `[^` is literal in PCRE.
-        if i < bytes.len() && bytes[i] == b']' {
-            out.push_str("\\]");
-            i += 1;
-        }
-        // Walk the class body until the real `]` closer.
-        while i < bytes.len() {
-            let c = bytes[i];
-            if c == b'\\' && i + 1 < bytes.len() {
-                out.push('\\');
-                i += 1;
-                i += copy_char(i, &mut out);
-                continue;
+        let mut out = String::with_capacity(lexeme.len() + 4);
+        for (_, item, kind) in class_items(pat, at) {
+            match (kind, item) {
+                (ClassItem::Char, "]") => out.push_str(r"\]"),
+                (ClassItem::Char, "[") => out.push_str(r"\["),
+                _ => out.push_str(item),
             }
-            if c == b']' {
-                out.push(']');
-                i += 1;
-                break;
-            }
-            if c == b'[' {
-                // A POSIX class `[:name:]` (e.g. `[[:alpha:]]`) is supported
-                // natively by `fancy-regex` and must pass through verbatim --
-                // escaping the inner `[` to `\[` would silently turn the POSIX
-                // class into a literal `[` plus `:name:`, so `[[:alpha:]]+`
-                // would `nomatch` where OTP matches (probed OTP 29.0.5:
-                // `re:run("abc123","[[:alpha:]]+",...)` -> `{match,[{0,3}]}`).
-                // Any other interior `[` (e.g. the `prim_tty` ANSI_REGEXP
-                // `[[\]()#;?]*`) is literal in PCRE and `fancy-regex` rejects
-                // it, so it still gets escaped to `\[`.
-                if let Some(end) = posix_class_end(bytes, i) {
-                    out.push_str(&pat[i..end]);
-                    i = end;
-                    continue;
-                }
-                // PCRE: a non-POSIX `[` is always literal inside a class.
-                out.push_str("\\[");
-                i += 1;
-                continue;
-            }
-            i += copy_char(i, &mut out);
         }
-    }
-    Cow::Owned(out)
+        Some(out)
+    })
 }
 
 /// If a POSIX character class `[:name:]` (optionally negated `[:^name:]`)
@@ -858,92 +808,225 @@ fn posix_class_end(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
+/// One item of a character class, as [`class_items`] yields it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassItem {
+    /// The opening `[` or `[^`.
+    Open,
+    /// An escape ([`escape_end`]).
+    Escape,
+    /// A `\Q...\E` quotation block.
+    Quote,
+    /// A POSIX `[:name:]` item.
+    Posix,
+    /// One literal character, including a leading `]` and an inner `[`.
+    Char,
+    /// The closing `]`.
+    Close,
+}
+
+impl ClassItem {
+    /// Whether this item stands for a set of characters, which PCRE2 refuses
+    /// as a range endpoint.
+    fn is_set(self, item: &str) -> bool {
+        match self {
+            Self::Posix => true,
+            Self::Escape => item
+                .as_bytes()
+                .get(1)
+                .is_some_and(|c| b"dDsSwWhHvVpP".contains(c)),
+            _ => false,
+        }
+    }
+}
+
+/// The items of the character class whose `[` is at `open`, with their byte
+/// offsets, following PCRE2's class grammar: a `]` straight after `[` or `[^`
+/// is a literal member, escapes and quotation blocks never close the class,
+/// and a POSIX `[:name:]` item is consumed whole. An unterminated class runs
+/// to the end of the pattern. Every pass that reads or rewrites class contents
+/// walks these items, so they all agree on where a class ends.
+fn class_items(pattern: &str, open: usize) -> impl Iterator<Item = (usize, &str, ClassItem)> {
+    let bytes = pattern.as_bytes();
+    let mut i = open;
+    let mut closed = false;
+    std::iter::from_fn(move || {
+        if closed {
+            return None;
+        }
+        let start = i;
+        let kind = if start == open {
+            i += 1 + usize::from(bytes.get(open + 1) == Some(&b'^'));
+            ClassItem::Open
+        } else {
+            let after_open = start == open + 1 + usize::from(bytes.get(open + 1) == Some(&b'^'));
+            match *bytes.get(start)? {
+                b']' if after_open => {
+                    i += 1;
+                    ClassItem::Char
+                }
+                b']' => {
+                    i += 1;
+                    closed = true;
+                    ClassItem::Close
+                }
+                b'\\' if bytes.get(start + 1) == Some(&b'Q') => {
+                    i = quote_end(pattern, start);
+                    ClassItem::Quote
+                }
+                b'\\' => {
+                    i = escape_end(pattern, start);
+                    ClassItem::Escape
+                }
+                b'[' if posix_class_end(bytes, start).is_some() => {
+                    i = posix_class_end(bytes, start).expect("checked POSIX item");
+                    ClassItem::Posix
+                }
+                _ => {
+                    i += pattern[start..].chars().next()?.len_utf8();
+                    ClassItem::Char
+                }
+            }
+        };
+        Some((start, &pattern[start..i], kind))
+    })
+}
+
+/// The byte offset just past the character class whose `[` is at `open`
+/// ([`class_items`]).
+fn class_end(pattern: &str, open: usize) -> usize {
+    class_items(pattern, open)
+        .last()
+        .map_or(pattern.len(), |(at, item, _)| at + item.len())
+}
+
+/// The byte offset just past the escape whose `\` is at `at`: the backslash
+/// and the whole (possibly multi-byte) character it escapes, plus a braced
+/// argument (`\g{..}`, `\k{..}`, `\x{..}`, `\o{..}`, `\p{..}`, `\N{..}`) or the
+/// one-letter property of `\pL` / `\PL`.
+fn escape_end(pattern: &str, at: usize) -> usize {
+    let Some(escaped) = pattern[at + 1..].chars().next() else {
+        return pattern.len();
+    };
+    let end = at + 1 + escaped.len_utf8();
+    let rest = &pattern[end..];
+    match escaped {
+        'g' | 'k' | 'x' | 'o' | 'p' | 'P' | 'N' if rest.starts_with('{') => {
+            rest.find('}').map_or(end, |close| end + close + 1)
+        }
+        'p' | 'P' => rest.chars().next().map_or(end, |c| end + c.len_utf8()),
+        _ => end,
+    }
+}
+
+/// The byte offset just past the `\Q...\E` quotation block whose `\Q` is at
+/// `at`; an unterminated block runs to the end of the pattern.
+fn quote_end(pattern: &str, at: usize) -> usize {
+    pattern[at + 2..]
+        .find(r"\E")
+        .map_or(pattern.len(), |close| at + 2 + close + 2)
+}
+
+/// Split `pattern` into lexemes with their byte offsets: an escape
+/// ([`escape_end`]), a `\Q...\E` quotation block, a whole character class
+/// ([`class_items`]), a `(?#...)` comment group (which PCRE2 ends at the first
+/// `)`), or one other character. With `extended` set to the compiled newline
+/// convention, a `#` comment through the next newline is one lexeme too.
+/// Passes that rewrite pattern syntax match on these, so an escaped, quoted,
+/// in-class or commented metacharacter never looks like a construct.
+fn lexemes(
+    pattern: &str,
+    extended: Option<NewlineConvention>,
+) -> impl Iterator<Item = (usize, &str)> {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let start = i;
+        let rest = &pattern[start..];
+        i = match *bytes.get(start)? {
+            b'\\' if rest.starts_with(r"\Q") => quote_end(pattern, start),
+            b'\\' => escape_end(pattern, start),
+            b'[' => class_end(pattern, start),
+            b'(' if rest.starts_with("(?#") => rest
+                .find(')')
+                .map_or(pattern.len(), |close| start + close + 1),
+            b'#' if extended.is_some() => {
+                let newline = extended.expect("checked extended mode");
+                let mut end = start + 1;
+                while end < bytes.len() {
+                    if let Some(len) = newline.len_at(&bytes[end..], true) {
+                        end += len;
+                        break;
+                    }
+                    end += pattern[end..].chars().next().map_or(1, char::len_utf8);
+                }
+                end
+            }
+            _ => start + rest.chars().next()?.len_utf8(),
+        };
+        Some((start, &pattern[start..i]))
+    })
+}
+
+/// Replace each lexeme of `pattern` for which `replace` returns a
+/// replacement, copying everything else; borrowed when nothing changes.
+fn rewrite_lexemes<'a, R: AsRef<str>>(
+    pattern: &'a str,
+    extended: Option<NewlineConvention>,
+    mut replace: impl FnMut(usize, &str) -> Option<R>,
+) -> Cow<'a, str> {
+    let mut out: Option<String> = None;
+    let mut copied = 0;
+    for (at, lexeme) in lexemes(pattern, extended) {
+        if let Some(replacement) = replace(at, lexeme) {
+            let out = out.get_or_insert_with(|| String::with_capacity(pattern.len() + 16));
+            out.push_str(&pattern[copied..at]);
+            out.push_str(replacement.as_ref());
+            copied = at + lexeme.len();
+        }
+    }
+    match out {
+        Some(mut out) => {
+            out.push_str(&pattern[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(pattern),
+    }
+}
+
 /// Apply PCRE2 `extended` (`/x`) whitespace + comment stripping, faithful to
 /// `PCRE2_EXTENDED`. DREAM does this itself instead of using the `regex`
 /// crate's `ignore_whitespace` flag, which diverges from PCRE in two ways: it
 /// drops an ESCAPED space (`a\ b` becomes `ab`) and it rejects literal
 /// whitespace inside a character class.
 ///
-/// PCRE `extended` rules (`pcre2pattern(3)`, "EXTENDED PATTERN SYNTAX"):
-/// - Unescaped whitespace (space, tab, `\n`, `\r`, `\f`, vertical tab) OUTSIDE
-///   a character class is removed.
-/// - `#` outside a class introduces a comment to the next newline (removed).
-/// - Whitespace and `#` INSIDE a character class `[...]` are literal (kept).
-/// - `\ ` -> literal space, `\#` -> literal `#` (the backslash is consumed and
-///   the character re-emitted via `escape_regex_meta` so the engine sees a
-///   plain literal, not whitespace it might itself ignore).
-/// - Other escapes (`\t`, `\d`, `\1`, ...) pass through verbatim.
+/// It runs first, on the caller's pattern, with [`lexemes`] reading PCRE2
+/// `extended` syntax (`pcre2pattern(3)`, "EXTENDED PATTERN SYNTAX"):
+/// - Unescaped pattern whitespace ([`is_extended_whitespace`]) outside a
+///   character class is removed.
+/// - A `#` comment, which ends after the next newline of the compiled
+///   convention, is removed. A `\Q` inside it is comment text.
+/// - Character classes, `\Q...\E` blocks and `(?#...)` comment groups are
+///   copied verbatim; whitespace and `#` inside them are literal.
+/// - `\ ` becomes the literal escape `\x20`; other escapes (`\#`, `\t`, `\d`,
+///   `\1`, ...) pass through verbatim.
 ///
-/// Probed OTP 29.0.5: `re:run("a b","a\\ b",[extended])` -> `{match,[{0,3}]}`;
+/// Probed OTP 29.1.2: `re:run("a b","a\\ b",[extended])` -> `{match,[{0,3}]}`;
 /// `re:run("a b","a[ ]b",[extended])` -> `{match,[{0,3}]}`;
-/// `re:run("ab","a # c\nb",[extended])` -> `{match,[{0,2}]}`.
-fn translate_extended(pat: &str) -> String {
-    let mut out = String::with_capacity(pat.len());
-    let mut chars = pat.chars().peekable();
-    let mut in_class = false;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next() {
-                // `\ ` / `\#`: PCRE makes these literal. Re-emit escaped so the
-                // engine treats them as plain characters (a bare ` ` could be
-                // re-stripped; a bare `#` is harmless but escaping is uniform).
-                Some(c @ (' ' | '#')) if !in_class => escape_regex_meta(c, &mut out),
-                // Any other escape: pass backslash + target verbatim.
-                Some(c) => {
-                    out.push('\\');
-                    out.push(c);
-                }
-                None => out.push('\\'),
-            },
-            '[' if !in_class => {
-                in_class = true;
-                out.push('[');
-            }
-            ']' if in_class => {
-                in_class = false;
-                out.push(']');
-            }
-            // Inside a class everything (incl. whitespace and `#`) is literal.
-            _ if in_class => out.push(ch),
-            // `(?#...)` comment group: NOT line-based -- it runs to the next
-            // unescaped `)`. Pass it through verbatim so the `#` inside is not
-            // mistaken for a line comment and the whole group stays intact for
-            // the engine (fancy-regex strips it). PCRE keeps `(?#...)` working
-            // under `extended` (probed OTP 29.0.5: `re:run("ab","a(?# c )b",
-            // [extended])` -> `{match,[{0,2}]}`).
-            '(' if chars.peek() == Some(&'?') => {
-                out.push('(');
-                // Look past `(` to see if this is a `(?#...)` comment.
-                let mut clone = chars.clone();
-                clone.next(); // the '?'
-                if clone.peek() == Some(&'#') {
-                    // Consume `?#`, then copy verbatim up to and including `)`.
-                    out.push(chars.next().unwrap()); // '?'
-                    out.push(chars.next().unwrap()); // '#'
-                    for c in chars.by_ref() {
-                        out.push(c);
-                        if c == ')' {
-                            break;
-                        }
-                    }
-                }
-                // Otherwise it is a normal `(?...)` group; the `?` and the rest
-                // are handled by subsequent loop iterations as usual.
-            }
-            // Outside a class: drop unescaped whitespace.
-            ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' => {}
-            // Outside a class: `#` starts a comment to end-of-line.
-            '#' => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-            }
-            _ => out.push(ch),
+/// `re:run("ab","a # c\nb",[extended])` -> `{match,[{0,2}]}`;
+/// `re:run("ab","a#c\rb",[extended,{newline,anycrlf}])` -> `{match,[{0,2}]}`.
+fn translate_extended(pat: &str, newline: NewlineConvention) -> Cow<'_, str> {
+    rewrite_lexemes(pat, Some(newline), |_, lexeme| {
+        let mut chars = lexeme.chars();
+        let first = chars.next()?;
+        if lexeme == r"\ " {
+            Some(r"\x20")
+        } else if first == '#' || (chars.next().is_none() && is_extended_whitespace(first)) {
+            Some("")
+        } else {
+            None
         }
-    }
-    out
+    })
 }
 
 /// Translate PCRE backreference syntaxes that `fancy-regex` does not read as
@@ -956,7 +1039,7 @@ fn translate_extended(pat: &str) -> String {
 /// |---------------|--------------------------|------------------|
 /// | `\g{name}`    | named backref            | `\k<name>`       |
 /// | `\k{name}`    | named backref            | `\k<name>`       |
-/// | `\g{N}`       | numbered backref         | `\N`             |
+/// | `\g{N}`       | numbered backref         | `\k<N>`          |
 /// | `\g{-N}`/`+N` | relative numbered backref| `\k<-N>`/`<+N>`  |
 ///
 /// `fancy-regex` natively reads `\k<name>`, `\k'name'`, numbered `\1`, and
@@ -965,97 +1048,43 @@ fn translate_extended(pat: &str) -> String {
 /// are subroutine calls in BOTH PCRE and fancy-regex, so they are left alone.
 /// `(?P=name)` is a backref both engines accept, so it too passes through.
 ///
-/// Only the brace-delimited `\g{...}` / `\k{...}` forms are rewritten; the
-/// walk skips character classes (a backref is never inside `[...]`) and
-/// honours `\\` escapes so a literal `\\g{` is untouched.
+/// Only the brace-delimited `\g{...}` / `\k{...}` escape lexemes are
+/// rewritten, so one inside a class or comment, or after `\\`, is untouched.
 fn translate_backrefs<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains(r"\g{") && !pat.contains(r"\k{") {
         return Cow::Borrowed(pat);
     }
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_class = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Escapes: `\X`. A `\g{` / `\k{` brace backref is rewritten; any other
-        // escape (incl. `\\`) is copied verbatim with its following char.
-        if b == b'\\' && i + 1 < bytes.len() {
-            let n = bytes[i + 1];
-            if !in_class && (n == b'g' || n == b'k') && bytes.get(i + 2) == Some(&b'{') {
-                // Parse `{...}`. `\g{...}` accepts a name OR a number; `\k{...}`
-                // accepts a NAME only (PCRE rejects `\k{N}` -- OTP raises
-                // badarg), so a numeric `\k{N}` body is left untranslated and
-                // surfaces as a compile error, matching OTP.
-                if let Some(close) = pat[i + 3..].find('}').map(|off| i + 3 + off) {
-                    let body = &pat[i + 3..close];
-                    let allow_numeric = n == b'g';
-                    if let Some(rewritten) = rewrite_brace_backref(body, allow_numeric) {
-                        out.push_str(&rewritten);
-                        i = close + 1;
-                        continue;
-                    }
-                }
-            }
-            // Verbatim escape pass-through.
-            out.push('\\');
-            let ch = pat[i + 1..].chars().next().expect("char boundary");
-            out.push(ch);
-            i += 1 + ch.len_utf8();
-            continue;
-        }
-        match b {
-            b'[' if !in_class => {
-                in_class = true;
-                out.push('[');
-                i += 1;
-            }
-            b']' if in_class => {
-                in_class = false;
-                out.push(']');
-                i += 1;
-            }
-            _ => {
-                let ch = pat[i..].chars().next().expect("char boundary");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Cow::Owned(out)
+    rewrite_lexemes(pat, None, |_, lexeme| {
+        // `\g{...}` accepts a name OR a number; `\k{...}` accepts a NAME only
+        // (PCRE rejects `\k{N}` and OTP raises badarg), so a numeric `\k{N}`
+        // body is left untranslated and surfaces as a compile error.
+        let (allow_numeric, body) = match lexeme.get(..3)? {
+            r"\g{" => (true, &lexeme[3..]),
+            r"\k{" => (false, &lexeme[3..]),
+            _ => return None,
+        };
+        rewrite_brace_backref(body.strip_suffix('}')?, allow_numeric)
+    })
 }
 
-/// Rewrite the inside of a `\g{...}` / `\k{...}` backref to a `fancy-regex`
-/// form. `name` -> `\k<name>`; `N` -> `\N`; `-N`/`+N` -> `\k<-N>`/`\k<+N>`.
+/// Rewrite the inside of a `\g{...}` / `\k{...}` backref to the delimited
+/// `fancy-regex` form `\k<body>`, which reads a name, a number `N`, or a
+/// relative `-N` / `+N`. The delimiters keep a following digit out of the
+/// reference: `\g{1}0` is group 1 then a literal `0`, never `\10`.
 /// `allow_numeric` is `false` for `\k{...}` (PCRE rejects a numeric `\k{N}`),
 /// so a numeric body returns `None` and the source is left to fail compile.
 /// Returns `None` for an unrecognised body (caller leaves the source as-is).
 fn rewrite_brace_backref(body: &str, allow_numeric: bool) -> Option<String> {
-    if body.is_empty() {
-        return None;
-    }
-    let is_signed_num = || {
-        let rest = body.strip_prefix(['-', '+']).unwrap_or(body);
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-    };
-    if body.bytes().all(|b| b.is_ascii_digit()) {
-        // Plain numbered backref `\g{N}` -> `\N`.
-        allow_numeric.then(|| format!("\\{body}"))
-    } else if is_signed_num() {
-        // Relative `\g{-N}` / `\g{+N}` -> `\k<-N>` / `\k<+N>`.
-        allow_numeric.then(|| format!("\\k<{body}>"))
-    } else if body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        // Named backref `\g{name}` / `\k{name}` -> `\k<name>`.
-        Some(format!("\\k<{body}>"))
-    } else {
-        None
-    }
+    let digits = body.strip_prefix(['-', '+']).unwrap_or(body);
+    let numeric = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    let name = !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    ((numeric && allow_numeric) || (name && !numeric)).then(|| format!("\\k<{body}>"))
 }
 
 /// ASCII-fy `\w` / `\d` / `\s` (and their negations) when `ucp` is NOT set.
 ///
-/// PCRE2/OTP keep `\w`, `\d`, `\s`, `\W`, `\D`, `\S` ASCII-only by DEFAULT --
-/// `\w` is `[0-9A-Za-z_]`, `\d` is `[0-9]`, `\s` is `[ \t\n\r\f\v]` -- even
+/// PCRE2/OTP keep `\w`, `\d`, `\s`, `\W`, `\D`, `\S` ASCII-only by DEFAULT:
+/// `\w` is `[0-9A-Za-z_]`, `\d` is `[0-9]`, `\s` is `[ \t\n\r\f\v]`, even
 /// under the `unicode` option. Only `ucp` widens them to Unicode-property
 /// classes. `fancy-regex`/`regex` default to the Unicode-aware versions, so to
 /// match OTP without `ucp` we expand each escape to its explicit ASCII set
@@ -1063,16 +1092,12 @@ fn rewrite_brace_backref(body: &str, allow_numeric: bool) -> Option<String> {
 /// `{match,[<<"caf">>]}`, not `café`; `re:run("１２３","\\d+",[unicode])` ->
 /// `nomatch`).
 ///
-/// The walk honours `\\` escapes (so a literal `\\w` is untouched) and tracks
-/// character-class nesting so a `\w` inside `[...]` becomes the bare set body
-/// (`0-9A-Za-z_`) rather than a nested `[...]`.
-///
-/// Limitation: a NEGATED class inside a character class (`[\W]`, `[\D]`,
-/// `[\S]`) cannot be expressed as a bare body, so it is left Unicode-aware
-/// (the `regex`-crate default). This is a rare construct; OTP code in the wild
-/// uses the standalone `\W`/`\D`/`\S` and the positive in-class forms, both of
-/// which are handled. Leaving it engine-default keeps the pattern compiling
-/// rather than silently mis-translating.
+/// Escapes are [`lexemes`], so a literal `\\w` is untouched. Inside a
+/// character class ([`class_items`]) each escape becomes its bare set body
+/// (`0-9A-Za-z_`) rather than a nested `[...]`; a negated escape there
+/// becomes the ranges of its ASCII complement, so `[\W]` still matches every
+/// non-ASCII character as PCRE2 does without `ucp`. [`check_pattern`] has
+/// already refused a set escape used as a range endpoint.
 fn translate_ascii_classes<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat
         .as_bytes()
@@ -1081,70 +1106,38 @@ fn translate_ascii_classes<'a>(pat: &'a str) -> Cow<'a, str> {
     {
         return Cow::Borrowed(pat);
     }
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + 8);
-    let mut i = 0;
-    let mut in_class = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            let n = bytes[i + 1];
-            let positive = matches!(n, b'w' | b'd' | b's');
-            let negative = matches!(n, b'W' | b'D' | b'S');
-            if (positive || negative) && !(in_class && negative) {
-                out.push_str(ascii_class_for(n, in_class));
-                i += 2;
-                continue;
-            }
-            // Verbatim escape (incl. negated class inside `[...]`).
-            out.push('\\');
-            let ch = pat[i + 1..].chars().next().expect("char boundary");
-            out.push(ch);
-            i += 1 + ch.len_utf8();
-            continue;
+    rewrite_lexemes(pat, None, |at, lexeme| {
+        if !lexeme.starts_with('[') {
+            return ascii_class_for(lexeme, false).map(Cow::Borrowed);
         }
-        match b {
-            b'[' if !in_class => {
-                in_class = true;
-                out.push('[');
-                i += 1;
-            }
-            b']' if in_class => {
-                in_class = false;
-                out.push(']');
-                i += 1;
-            }
-            _ => {
-                let ch = pat[i..].chars().next().expect("char boundary");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+        let mut out = String::with_capacity(lexeme.len() + 16);
+        for (_, item, _) in class_items(pat, at) {
+            out.push_str(ascii_class_for(item, true).unwrap_or(item));
         }
-    }
-    Cow::Owned(out)
+        Some(Cow::Owned(out))
+    })
 }
 
-/// The static ASCII expansion of a `\w`/`\d`/`\s` (or negation) escape.
-/// `in_class` selects the bare set body (for use inside `[...]`) vs the
-/// standalone bracketed form. A negated class with `in_class` is never
-/// requested (the caller leaves it engine-default).
-fn ascii_class_for(esc: u8, in_class: bool) -> &'static str {
-    let (body, standalone, negated) = match esc {
-        b'w' => ("0-9A-Za-z_", "[0-9A-Za-z_]", false),
-        b'W' => ("0-9A-Za-z_", "[^0-9A-Za-z_]", true),
-        b'd' => ("0-9", "[0-9]", false),
-        b'D' => ("0-9", "[^0-9]", true),
-        // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
-        b's' => (r" \t\n\x0b\x0c\r", r"[ \t\n\x0b\x0c\r]", false),
-        b'S' => (r" \t\n\x0b\x0c\r", r"[^ \t\n\x0b\x0c\r]", true),
-        _ => unreachable!("ascii_class_for called with non-class escape"),
-    };
-    if in_class {
-        debug_assert!(!negated, "negated class inside [...] not representable");
-        body
-    } else {
-        standalone
-    }
+/// The static ASCII expansion of a `\w`/`\d`/`\s` (or negated) escape, or
+/// `None` for any other lexeme. `in_class` selects the bare set body for use
+/// inside `[...]` over the standalone bracketed form.
+fn ascii_class_for(escape: &str, in_class: bool) -> Option<&'static str> {
+    // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
+    Some(match (escape, in_class) {
+        (r"\w", false) => "[0-9A-Za-z_]",
+        (r"\w", true) => "0-9A-Za-z_",
+        (r"\W", false) => "[^0-9A-Za-z_]",
+        (r"\W", true) => r"\x00-\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\x{10FFFF}",
+        (r"\d", false) => "[0-9]",
+        (r"\d", true) => "0-9",
+        (r"\D", false) => "[^0-9]",
+        (r"\D", true) => r"\x00-\x2F\x3A-\x{10FFFF}",
+        (r"\s", false) => r"[ \t\n\x0b\x0c\r]",
+        (r"\s", true) => r" \t\n\x0b\x0c\r",
+        (r"\S", false) => r"[^ \t\n\x0b\x0c\r]",
+        (r"\S", true) => r"\x00-\x08\x0E-\x1F\x21-\x{10FFFF}",
+        _ => return None,
+    })
 }
 
 /// A regex-compile failure: either a real `fancy-regex` error, or an
@@ -1156,8 +1149,13 @@ pub(crate) enum RegexError {
     #[cfg(feature = "c-pcre2")]
     Allocation,
     Fancy(fancy_regex::Error),
-    /// An unsupported PCRE2 construct: `(message, byte_offset_in_pattern)`.
+    /// A pattern DREAM refuses before compiling: an unsupported PCRE2
+    /// construct, or a PCRE2 syntax error it detects itself.
+    /// `(message, byte_offset_in_pattern)`.
     Unsupported(&'static str, usize),
+    /// A `unicode` pattern that is not valid UTF-8, with the byte offset of
+    /// the first invalid byte.
+    Utf8(usize),
     /// A genuine libpcre2 compile error `(message, byte_offset_in_pattern)`
     /// from the `c-pcre2` backend. Rendered as `{error, {Charlist, Position}}`
     /// like a fancy compile error; on the run path it raises `badarg`, as do
@@ -1182,66 +1180,69 @@ impl From<fancy_regex::Error> for RegexError {
     }
 }
 
-/// Reject PCRE2 constructs `fancy-regex` parses but matches WRONG, so that
-/// DREAM raises an honest compile error instead of silently returning a wrong
-/// match (a correctness/security bug). Returns the byte offset of the offending
-/// construct.
+/// Refuse, on the caller's pattern and at its byte offsets, the PCRE2
+/// constructs this backend must not compile.
 ///
-/// Whole-pattern recursion `(?R)` (and the equivalent `(?0)`) is the prime
-/// case: `fancy-regex` accepts `(?R)` as a token but does NOT recurse, so a
-/// balanced-paren pattern like `\((?:[^()]|(?R))*\)` matches the wrong span
-/// (probed OTP 29.0.5: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` ->
-/// `{match,[{0,7}]}`; fancy-regex yields `{2,3}` -- a silent wrong answer).
-/// `(?0)` already fails to compile in fancy-regex, but is rejected here too so
-/// the honest-error boundary is explicit rather than incidental.
+/// - Whole-pattern recursion `(?R)` (and the equivalent `(?0)`): `fancy-regex`
+///   accepts `(?R)` as a token but does NOT recurse, so a balanced-paren
+///   pattern like `\((?:[^()]|(?R))*\)` matches the wrong span (probed OTP
+///   29.0.5: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`;
+///   fancy-regex yields `{2,3}`, a silent wrong answer). `(?0)` already fails
+///   to compile in fancy-regex, but is rejected here too so the honest-error
+///   boundary is explicit rather than incidental. Subroutine calls (`(?1)`,
+///   `(?+1)`, `(?&name)`, `(?P>name)`) already fail to compile in fancy-regex,
+///   so they need no extra guard.
+/// - A set (`\d`, `\w`, `\s`, `\h`, `\v`, `\p{..}`, their negations, or a
+///   POSIX `[:name:]`) used as a class range endpoint, which PCRE2 refuses
+///   ("invalid range in character class"; probed OTP 29.1.2:
+///   `re:compile("[\\D-9]")` -> `{error,{_,4}}`). A `-` first, last or
+///   straight after a completed range is a literal.
 ///
-/// Subroutine calls (`(?1)`, `(?+1)`, `(?&name)`, `(?P>name)`) already fail to
-/// compile in fancy-regex (an honest `{error, _}`), so they need no extra
-/// guard -- they are a documented bounded gap, not a silent-mismatch risk.
-///
-/// The walk honours `\\` escapes and skips character classes (a `(?R)` inside
-/// `[...]` is literal text, not a group).
-fn reject_unsupported_pcre(pat: &str) -> Result<(), RegexError> {
-    let bytes = pat.as_bytes();
-    let mut i = 0;
-    let mut in_class = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => i += 2,
-            b'[' if !in_class => {
-                in_class = true;
-                i += 1;
-            }
-            b']' if in_class => {
-                in_class = false;
-                i += 1;
-            }
-            b'(' if !in_class && bytes.get(i + 1) == Some(&b'?') => {
-                // `(?R)` or `(?0)` -- whole-pattern recursion.
-                let tag = bytes.get(i + 2).copied();
-                if (tag == Some(b'R') || tag == Some(b'0')) && bytes.get(i + 3) == Some(&b')') {
+/// [`lexemes`] reads `extended` syntax when it is set, so a construct inside
+/// a quotation block, a comment or a class is not mistaken for one.
+fn check_pattern(pat: &str, extended: Option<NewlineConvention>) -> Result<(), RegexError> {
+    for (at, lexeme) in lexemes(pat, extended) {
+        if lexeme == "(" && ["(?R)", "(?0)"].iter().any(|r| pat[at..].starts_with(r)) {
+            return Err(RegexError::Unsupported(
+                "recursion (?R) is not supported by the DREAM regex engine",
+                at,
+            ));
+        }
+        if !lexeme.starts_with('[') {
+            continue;
+        }
+        let items: Vec<_> = class_items(pat, at).collect();
+        // `start` is the item a pending `-` would make a range from.
+        let mut start: Option<usize> = None;
+        let mut index = 1;
+        while index < items.len() {
+            let (_, item, kind) = items[index];
+            let next_closes = items
+                .get(index + 1)
+                .is_none_or(|&(_, _, next)| next == ClassItem::Close);
+            if let Some(from) = start
+                && (kind, item) == (ClassItem::Char, "-")
+                && !next_closes
+            {
+                let (to_at, to, to_kind) = items[index + 1];
+                let (_, from_item, from_kind) = items[from];
+                if from_kind.is_set(from_item) || to_kind.is_set(to) {
                     return Err(RegexError::Unsupported(
-                        "recursion (?R) is not supported by the DREAM regex engine",
-                        i,
+                        "invalid range in character class",
+                        to_at,
                     ));
                 }
-                i += 1;
+                start = None;
+                index += 2;
+                continue;
             }
-            _ => i += 1,
+            start = (kind != ClassItem::Close).then_some(index);
+            index += 1;
         }
     }
     Ok(())
 }
 
-/// Apply the [`CompileFlags`] pattern rewrites + `RegexBuilder` setters and
-/// build the regex. Shared by `re:compile/{1,2}` and the Path-B raw-pattern
-/// shape of `re:run/3`, `re:replace/4`, and `re:split/3` so that an inline
-/// string pattern carrying compile options (`caseless`, `multiline`, ...)
-/// behaves identically to a pre-compiled MP built from the same options.
-///
-/// OTP compiles a string pattern inside `re:run/replace/split` with the
-/// compile options present in the same options list (erl_bif_re.c run path),
-/// so the run-side Path B must honour them rather than compiling flag-free.
 /// Rewrite each `\R` (any-newline) escape to the `bsr_anycrlf`-restricted form
 /// `(?>\r\n|[\r\n])`: CR, LF, and the CRLF pair only (never VT/FF/NEL/LS/PS).
 ///
@@ -1258,36 +1259,9 @@ fn translate_bsr_anycrlf<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains(r"\R") {
         return Cow::Borrowed(pat);
     }
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_class = false;
-    let copy_char = |i: usize, out: &mut String| -> usize {
-        let ch = pat[i..].chars().next().expect("char boundary");
-        out.push(ch);
-        ch.len_utf8()
-    };
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'R' && !in_class {
-                out.push_str("(?>\\r\\n|[\\r\\n])");
-                i += 2;
-                continue;
-            }
-            out.push('\\');
-            i += 1;
-            i += copy_char(i, &mut out);
-            continue;
-        }
-        if b == b'[' && !in_class {
-            in_class = true;
-        } else if b == b']' && in_class {
-            in_class = false;
-        }
-        i += copy_char(i, &mut out);
-    }
-    Cow::Owned(out)
+    rewrite_lexemes(pat, None, |_, lexeme| {
+        (lexeme == r"\R").then_some(r"(?>\r\n|[\r\n])")
+    })
 }
 
 /// Does the pattern contain an inline flag group that toggles multiline (`m`)?
@@ -1299,32 +1273,15 @@ fn translate_bsr_anycrlf<'a>(pat: &'a str) -> Cow<'a, str> {
 /// rewrite in that (rare) case, preserving the engine's behaviour rather than
 /// risking a wrong anchor.
 fn has_inline_multiline_toggle(pat: &str) -> bool {
-    let bytes = pat.as_bytes();
-    let mut i = 0;
-    let mut in_class = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
-        }
-        if b == b'[' && !in_class {
-            in_class = true;
-        } else if b == b']' && in_class {
-            in_class = false;
-        } else if b == b'(' && !in_class && bytes.get(i + 1) == Some(&b'?') {
-            let mut j = i + 2;
-            while let Some(&c) = bytes.get(j) {
-                match c {
-                    b'm' => return true,
-                    b'i' | b's' | b'x' | b'U' | b'-' => j += 1,
-                    _ => break,
-                }
-            }
-        }
-        i += 1;
-    }
-    false
+    lexemes(pat, None).any(|(at, lexeme)| {
+        lexeme == "("
+            && pat[at + 1..].strip_prefix('?').is_some_and(|options| {
+                options
+                    .bytes()
+                    .take_while(|b| matches!(b, b'i' | b's' | b'x' | b'U' | b'-' | b'm'))
+                    .any(|b| b == b'm')
+            })
+    })
 }
 
 /// Rewrite the end-anchors `$` and `\Z` to PCRE2's default "end of subject, or
@@ -1354,40 +1311,11 @@ fn translate_dollar_anchors<'a>(
         return Cow::Borrowed(pat);
     }
     const END: &str = "(?=\\n?\\z)";
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + 8);
-    let mut i = 0;
-    let mut in_class = false;
-    let copy_char = |i: usize, out: &mut String| -> usize {
-        let ch = pat[i..].chars().next().expect("char boundary");
-        out.push(ch);
-        ch.len_utf8()
-    };
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'Z' && rewrite_bigz && !in_class {
-                out.push_str(END);
-                i += 2;
-                continue;
-            }
-            out.push('\\');
-            i += 1;
-            i += copy_char(i, &mut out);
-            continue;
-        }
-        if b == b'[' && !in_class {
-            in_class = true;
-        } else if b == b']' && in_class {
-            in_class = false;
-        } else if b == b'$' && rewrite_dollar && !in_class {
-            out.push_str(END);
-            i += 1;
-            continue;
-        }
-        i += copy_char(i, &mut out);
-    }
-    Cow::Owned(out)
+    rewrite_lexemes(pat, None, |_, lexeme| match lexeme {
+        r"\Z" if rewrite_bigz => Some(END),
+        "$" if rewrite_dollar => Some(END),
+        _ => None,
+    })
 }
 
 /// Rewrite `^` / `$` for the match-time `notbol` / `noteol` options.
@@ -1413,44 +1341,17 @@ fn translate_dollar_anchors<'a>(
 /// only `$` (never `\Z` or `\z`), so escaped anchors and the `\Z` rewrite in
 /// [`translate_dollar_anchors`] are untouched. `^` / `$` inside a character
 /// class or backslash-escaped are literal and left alone.
-fn translate_bol_eol(pat: &str, notbol: bool, noteol: bool, multiline: bool) -> String {
+fn translate_bol_eol(pat: &str, notbol: bool, noteol: bool, multiline: bool) -> Cow<'_, str> {
     const BOL: &str = r"(?:^(?<=[\s\S]))";
     const EOL_MULTILINE: &str = r"(?:$(?=[\s\S]))";
     const NEVER: &str = r"[^\s\S]";
-    let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(bytes.len() + 16);
-    let mut i = 0;
-    let mut in_class = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            out.push('\\');
-            i += 1;
-            let ch = pat[i..].chars().next().expect("char boundary");
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'[' && !in_class {
-            in_class = true;
-        } else if b == b']' && in_class {
-            in_class = false;
-        } else if !in_class && b == b'^' && notbol {
-            // A leading `^` inside a character class is negation rather than
-            // an anchor; `in_class` already excludes that case.
-            out.push_str(BOL);
-            i += 1;
-            continue;
-        } else if !in_class && b == b'$' && noteol {
-            out.push_str(if multiline { EOL_MULTILINE } else { NEVER });
-            i += 1;
-            continue;
-        }
-        let ch = pat[i..].chars().next().expect("char boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    // A leading `^` inside a character class is negation rather than an
+    // anchor; classes are single lexemes, so they never reach the match.
+    rewrite_lexemes(pat, None, |_, lexeme| match lexeme {
+        "^" if notbol => Some(BOL),
+        "$" if noteol => Some(if multiline { EOL_MULTILINE } else { NEVER }),
+        _ => None,
+    })
 }
 
 /// Whether two capturing groups in `pattern` carry the SAME name -- the
@@ -1464,33 +1365,40 @@ fn has_duplicate_group_name(pattern: &str) -> bool {
     names.windows(2).any(|w| w[0] == w[1])
 }
 
+/// Apply the [`CompileFlags`] pattern rewrites + `RegexBuilder` setters and
+/// build the regex. Shared by `re:compile/{1,2}` and the Path-B raw-pattern
+/// shape of `re:run/3`, `re:replace/4`, and `re:split/3` so that an inline
+/// string pattern carrying compile options (`caseless`, `multiline`, ...)
+/// behaves identically to a pre-compiled MP built from the same options.
+///
+/// OTP compiles a string pattern inside `re:run/replace/split` with the
+/// compile options present in the same options list (erl_bif_re.c run path),
+/// so the run-side Path B must honour them rather than compiling flag-free.
 fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Regex, RegexError> {
-    // `\Q...\E` quotation blocks are expanded first so later passes never
+    let extended = flags.ignore_whitespace.then_some(flags.newline);
+    // Honest-error guard, on the caller's pattern so its offsets are the
+    // caller's: refuse whole-pattern recursion `(?R)`, which fancy-regex would
+    // silently mismatch, and set escapes used as class range endpoints. A
+    // quoted `\Q(?R)\E` or a commented one is not a group ([`lexemes`]).
+    check_pattern(pattern_str, extended)?;
+    // `extended` (PCRE2 `PCRE2_EXTENDED`): strip unescaped whitespace and
+    // `#` comments outside character classes and quotation blocks. DREAM does
+    // this itself rather than via the engine's `ignore_whitespace` flag: the
+    // `regex`-crate flag drops even an ESCAPED space (`a\ b` -> `ab`, a silent
+    // mismatch) and rejects whitespace inside a class (`a[ ]b` -> compile
+    // error), neither of which is PCRE behaviour (probed OTP 29.1.2:
+    // `re:run("a b","a\\ b",[extended])` -> `{match,...}`;
+    // `re:run("a b","a[ ]b",[extended])` -> `{match,...}`). It runs before
+    // `\Q...\E` expansion, so a comment ends at its newline even after a `\Q`.
+    let extended_cow = match extended {
+        Some(newline) => translate_extended(pattern_str, newline),
+        None => Cow::Borrowed(pattern_str),
+    };
+    // `\Q...\E` quotation blocks are expanded next so later passes never
     // misread the quoted literal text as metaconstructs. OTP/PCRE support
     // `\Q...\E`; fancy-regex parse-errors on `\Q`.
-    let pattern_cow = translate_quote_blocks(pattern_str);
+    let pattern_cow = translate_quote_blocks(&extended_cow);
     let pattern_str = pattern_cow.as_ref();
-    // `extended` (PCRE2 `PCRE2_EXTENDED`): strip unescaped whitespace and
-    // `#`-to-EOL comments OUTSIDE character classes, and turn `\ ` into a
-    // literal space. DREAM does this itself rather than via the engine's
-    // `ignore_whitespace` flag: the `regex`-crate flag drops even an ESCAPED
-    // space (`a\ b` -> `ab`, a silent mismatch) and rejects whitespace inside a
-    // class (`a[ ]b` -> compile error), neither of which is PCRE behaviour
-    // (probed OTP 29.0.5: `re:run("a b","a\\ b",[extended])` -> `{match,...}`;
-    // `re:run("a b","a[ ]b",[extended])` -> `{match,...}`). Runs after `\Q...\E`
-    // expansion so quoted whitespace stays literal.
-    let extended_owned;
-    let pattern_str: &str = if flags.ignore_whitespace {
-        extended_owned = translate_extended(pattern_str);
-        &extended_owned
-    } else {
-        pattern_str
-    };
-    // Honest-error guard: reject PCRE2 constructs fancy-regex would silently
-    // mismatch (whole-pattern recursion `(?R)`). Run AFTER quote expansion so a
-    // quoted literal `\Q(?R)\E` (which OTP matches as the text `(?R)`) is not
-    // falsely rejected -- it is now escaped literals, not a real group.
-    reject_unsupported_pcre(pattern_str)?;
     // Duplicate subpattern names are a real ambiguity, which is why PCRE2 makes
     // the caller opt in with `dupnames` before it will resolve them
     // (`PCRE2_DUPNAMES`; without it the compile fails with "two named
@@ -1505,7 +1413,7 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         ));
     }
     // Pattern rewrites apply no_auto_capture to the original source, then
-    // line-anchor suppression, firstline, ungreedy and PCRE-quirks translation.
+    // line-anchor suppression, ungreedy and PCRE-quirks translation.
     // Inline and precompiled patterns share this order.
     let mut pat: Cow<'_, str> = if flags.no_auto_capture {
         Cow::Owned(rewrite_no_auto_capture(pattern_str))
@@ -1513,41 +1421,20 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
         Cow::Borrowed(pattern_str)
     };
     // Match-time `notbol` / `noteol` (PCRE2 applies these per match; DREAM
-    // expresses them in the pattern). Before the firstline lookbehind so
-    // the assertion it adds is never rewritten.
+    // expresses them in the pattern).
     if flags.notbol || flags.noteol {
-        pat = Cow::Owned(translate_bol_eol(
-            &pat,
-            flags.notbol,
-            flags.noteol,
-            flags.multi_line || has_inline_multiline_toggle(&pat),
-        ));
+        let multiline = flags.multi_line || has_inline_multiline_toggle(&pat);
+        if let Cow::Owned(s) = translate_bol_eol(&pat, flags.notbol, flags.noteol, multiline) {
+            pat = Cow::Owned(s);
+        }
     }
-    if flags.firstline && !flags.anchored {
-        // OTP 29.0.5 pcre2_match.c enables FIRSTLINE only for unanchored searches.
-        // PCRE2 `firstline` (OTP re.erl:197): "an unanchored pattern is
-        // required to match before or at the first newline in the subject
-        // string, though the matched text may continue over the newline."
-        // i.e. the match START must precede the first `\n`; the span may run
-        // past it. Probed OTP 29.0.5:
-        //   re:run("xyabcz\nq","abc",[firstline]) -> {match,[{2,3}]} (starts in
-        //     the first line, mid-line is fine),
-        //   re:run("xyz\nabc","abc",[firstline]) -> nomatch (start is on line 2),
-        //   re:run("xy\nz","y.z",[firstline,dotall]) -> {match,[{1,3}]} (spans
-        //     the newline but starts in the first line).
-        // A start-anchored `\A` is WRONG (it forbids a mid-first-line start);
-        // a `(?m)\A` is also wrong (it lets the match start on any line). The
-        // faithful translation is a zero-width negative lookbehind asserting no
-        // newline precedes the match start. fancy-regex's backtracking VM
-        // supports variable-length lookbehind, and being zero-width it leaves
-        // capture-group numbering untouched.
-        pat = Cow::Owned(format!(r"(?<![\s\S]*\n){pat}"));
-    }
+    // `firstline` bounds candidate start positions, not the pattern, so the
+    // matcher enforces it ([`firstline_limit`]).
     if flags.swap_greed {
         pat = Cow::Owned(format!("(?U){pat}"));
     }
     // PCRE backref spellings fancy-regex does not read as backrefs
-    // (`\g{name}`, `\k{name}`, `\g{N}`, `\g{-N}`) -> `\k<...>` / `\N`.
+    // (`\g{name}`, `\k{name}`, `\g{N}`, `\g{-N}`) -> `\k<...>`.
     match translate_backrefs(&pat) {
         Cow::Borrowed(_) => {}
         Cow::Owned(s) => pat = Cow::Owned(s),
@@ -1746,6 +1633,10 @@ fn find_match<'t>(
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RunOptions {
+    /// Under an unanchored `firstline` program, the last byte offset a match
+    /// may start at ([`firstline_limit`]). Set by the caller, which knows the
+    /// subject and the program's newline convention.
+    pub(crate) firstline_limit: Option<usize>,
     pub(crate) capture_spec: CaptureSpec,
     pub(crate) capture_type: CaptureType,
     pub(crate) global: bool,
@@ -1875,71 +1766,34 @@ fn participating_group_count(caps: &Captures<'_>) -> usize {
 ///
 /// Group-opening forms follow PCRE: a bare `(` captures, `(?<name>`,
 /// `(?'name'` and `(?P<name>` capture under a name, and every other `(?...`
-/// form -- including the `(?<=` / `(?<!` lookbehinds, which share a prefix with
-/// the named form -- does not capture. Escapes and character classes are
-/// skipped the same way [`rewrite_no_auto_capture`] skips them, including the
-/// nested `[` of a POSIX class.
+/// or `(*...` form does not capture, including the `(?<=` / `(?<!`
+/// lookbehinds, which share a prefix with the named form. Escapes, character
+/// classes and `(?#...)` comments are single [`lexemes`], so group-like text
+/// inside them is never counted.
 fn pattern_group_names(pattern: &str) -> Vec<Option<String>> {
     let mut names: Vec<Option<String>> = vec![None];
-    let mut chars = pattern.chars().peekable();
-    let mut class_depth: usize = 0;
-
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                let _ = chars.next();
+    let mut skip_to = 0;
+    for (at, lexeme) in lexemes(pattern, None) {
+        if at < skip_to || lexeme != "(" {
+            continue;
+        }
+        let rest = &pattern[at + 1..];
+        if !rest.starts_with(['?', '*']) {
+            names.push(None);
+            continue;
+        }
+        let named = ["?P<", "?<", "?'"].iter().find_map(|opener| {
+            let body = rest.strip_prefix(opener)?;
+            if opener.ends_with('<') && body.starts_with(['=', '!']) {
+                return None;
             }
-            '[' if class_depth == 0 => {
-                class_depth = 1;
-                if chars.peek() == Some(&'^') {
-                    let _ = chars.next();
-                }
-                if chars.peek() == Some(&']') {
-                    let _ = chars.next();
-                }
-            }
-            '[' if class_depth > 0 => class_depth += 1,
-            ']' if class_depth > 0 => class_depth -= 1,
-            '(' if class_depth == 0 => {
-                if chars.peek() != Some(&'?') {
-                    names.push(None);
-                    continue;
-                }
-                let _ = chars.next(); // consume '?'
-                let opener = match chars.peek() {
-                    // `(?P<name>` -- consume the `P` and fall through to `<`.
-                    Some('P') => {
-                        let _ = chars.next();
-                        chars.peek().copied()
-                    }
-                    other => other.copied(),
-                };
-                let terminator = match opener {
-                    // `(?<=` and `(?<!` are lookbehind, not a named group.
-                    Some('<') => {
-                        let _ = chars.next();
-                        match chars.peek() {
-                            Some('=' | '!') => continue,
-                            _ => '>',
-                        }
-                    }
-                    Some('\'') => {
-                        let _ = chars.next();
-                        '\''
-                    }
-                    // `(?:`, `(?=`, `(?!`, `(?#`, inline flags: non-capturing.
-                    _ => continue,
-                };
-                let mut name = String::new();
-                for next in chars.by_ref() {
-                    if next == terminator {
-                        break;
-                    }
-                    name.push(next);
-                }
-                names.push(Some(name));
-            }
-            _ => {}
+            let terminator = if opener.ends_with('\'') { '\'' } else { '>' };
+            let end = body.find(terminator).unwrap_or(body.len());
+            skip_to = at + 1 + opener.len() + end;
+            Some(body[..end].to_owned())
+        });
+        if let Some(name) = named {
+            names.push(Some(name));
         }
     }
     names
@@ -1982,8 +1836,9 @@ mod tests {
     // OTP: PCRE2 pcre2pattern(3) "Quoted substrings" section. The `\Q...\E`
     // expansion is an always-on pipeline pass (it must apply with or without
     // the `no_auto_capture` option), so it lives in `translate_quote_blocks`
-    // and runs FIRST -- ahead of `rewrite_no_auto_capture` and the other
-    // translations -- so a quoted metachar is never misread as a metaconstruct.
+    // and runs ahead of `rewrite_no_auto_capture` and the other translations
+    // (only `extended` stripping precedes it), so a quoted metachar is never
+    // misread as a metaconstruct.
     // -----------------------------------------------------------------------
 
     // \Qabc\E: plain literal span -- no metacharacters, passes through as-is.
@@ -2103,7 +1958,10 @@ mod tests {
     fn rewrite_brace_backref_unit() {
         // \g{...} accepts name + number; \k{...} accepts name only.
         assert_eq!(rewrite_brace_backref("w", true).as_deref(), Some(r"\k<w>"));
-        assert_eq!(rewrite_brace_backref("12", true).as_deref(), Some(r"\12"));
+        assert_eq!(
+            rewrite_brace_backref("12", true).as_deref(),
+            Some(r"\k<12>")
+        );
         assert_eq!(
             rewrite_brace_backref("-1", true).as_deref(),
             Some(r"\k<-1>")
@@ -2141,9 +1999,15 @@ mod tests {
         assert_eq!(translate_ascii_classes(r"[\dx]"), r"[0-9x]");
         // Escaped \\w (literal backslash + w) is untouched.
         assert_eq!(translate_ascii_classes(r"\\w"), r"\\w");
-        // Negated class INSIDE a class is left engine-default (rare; can't be
-        // expressed as a bare body).
-        assert_eq!(translate_ascii_classes(r"[\W]"), r"[\W]");
+        // A negated escape inside a class becomes its ASCII complement ranges.
+        assert_eq!(
+            translate_ascii_classes(r"[\D]"),
+            r"[\x00-\x2F\x3A-\x{10FFFF}]"
+        );
+        // The class ends where PCRE2 ends it: after a POSIX item and after a
+        // leading literal `]`, an escape is still inside the class.
+        assert_eq!(translate_ascii_classes(r"[[:alpha:]\d]"), r"[[:alpha:]0-9]");
+        assert_eq!(translate_ascii_classes(r"[]\d]\d"), r"[]0-9][0-9]");
     }
 
     // -- dupnames: duplicate named groups -------------------------------------
@@ -2181,6 +2045,52 @@ mod tests {
             pattern_group_names(r"\((?<d>y)"),
             vec![None, Some("d".to_owned())]
         );
+        // A `[` inside a class is a member, so the class still ends at `]`.
+        assert_eq!(
+            pattern_group_names(r"[[](?<e>x)"),
+            vec![None, Some("e".to_owned())]
+        );
+        // A comment group's body is not pattern syntax.
+        assert_eq!(
+            pattern_group_names(r"(?#(x)(?<f>y)"),
+            vec![None, Some("f".to_owned())]
+        );
+    }
+
+    #[test]
+    fn class_end_follows_pcre2_class_grammar() {
+        assert_eq!(class_end("[ab]c", 0), 4);
+        // A leading `]` (also after `^`) is a member.
+        assert_eq!(class_end("[]a]c", 0), 4);
+        assert_eq!(class_end("[^]a]c", 0), 5);
+        // A POSIX item's `]` does not close the class; a plain `[` is a member.
+        assert_eq!(class_end("[[:alpha:] ]c", 0), 12);
+        assert_eq!(class_end("[[]c", 0), 3);
+        // An escaped `]` is a member; an unterminated class runs to the end.
+        assert_eq!(class_end(r"[\]]c", 0), 4);
+        assert_eq!(class_end("[ab", 0), 3);
+    }
+
+    #[test]
+    fn translate_extended_follows_class_and_newline_grammar() {
+        let lf = NewlineConvention::Lf;
+        assert_eq!(translate_extended("[[:alpha:] ] a", lf), "[[:alpha:] ]a");
+        assert_eq!(translate_extended("[]a ] b", lf), "[]a ]b");
+        assert_eq!(translate_extended("a\u{85}b", lf), "ab");
+        assert_eq!(
+            translate_extended("a#c\rb", NewlineConvention::AnyCrLf),
+            "ab"
+        );
+        assert_eq!(
+            translate_extended("a#c\nb\r\nd", NewlineConvention::CrLf),
+            "ad"
+        );
+        // Quotation blocks and `(?#...)` groups are copied whole, and a `\Q`
+        // inside a `#` comment is comment text.
+        assert_eq!(translate_extended(r"\Qa b\E c", lf), r"\Qa b\Ec");
+        assert_eq!(translate_extended("a#\\Q\nb", lf), "ab");
+        assert_eq!(translate_extended("a (?# x ) b", lf), "a(?# x )b");
+        assert_eq!(translate_extended(r"a\ b", lf), r"a\x20b");
     }
 
     // -- helper unit tests ----------------------------------------------------
@@ -2214,25 +2124,42 @@ mod tests {
     }
 
     #[test]
-    fn reject_unsupported_pcre_only_rejects_recursion() {
+    fn check_pattern_rejects_recursion_and_set_ranges() {
         assert!(matches!(
-            reject_unsupported_pcre(r"(?R)"),
+            check_pattern(r"(?R)", None),
             Err(RegexError::Unsupported(_, 0))
         ));
         assert!(matches!(
-            reject_unsupported_pcre(r"\((?:[^()]|(?R))*\)"),
+            check_pattern(r"\((?:[^()]|(?R))*\)", None),
             Err(RegexError::Unsupported(_, _))
         ));
         // `(?0)` whole-pattern recursion is rejected too.
         assert!(matches!(
-            reject_unsupported_pcre(r"(?0)"),
+            check_pattern(r"(?0)", None),
             Err(RegexError::Unsupported(_, 0))
         ));
         // Ordinary patterns and lookarounds pass.
-        assert!(reject_unsupported_pcre(r"foo(?=bar)").is_ok());
-        assert!(reject_unsupported_pcre(r"(?<=foo)bar").is_ok());
-        assert!(reject_unsupported_pcre(r"(abc)\1").is_ok());
-        // `(?R)` as literal class text is not a recursion group.
-        assert!(reject_unsupported_pcre(r"[(?R)]").is_ok());
+        assert!(check_pattern(r"foo(?=bar)", None).is_ok());
+        assert!(check_pattern(r"(?<=foo)bar", None).is_ok());
+        assert!(check_pattern(r"(abc)\1", None).is_ok());
+        // `(?R)` as literal class text is not a recursion group, and nor is
+        // quoted or commented text.
+        assert!(check_pattern(r"[(?R)]", None).is_ok());
+        assert!(check_pattern(r"\Q(?R)\E(?#(?R))", None).is_ok());
+        let lf = Some(NewlineConvention::Lf);
+        assert!(check_pattern("# (?R)\na", lf).is_ok());
+        // The offset is the caller's, before `extended` strips whitespace.
+        assert!(matches!(
+            check_pattern("a  (?R)", lf),
+            Err(RegexError::Unsupported(_, 3))
+        ));
+        // A set used as a range endpoint is refused; a `-` first, last or
+        // straight after a range is a literal.
+        for invalid in [r"[\D-9]", r"[a-\d]", r"[[:alpha:]-z]", r"[\p{L}-z]"] {
+            assert!(check_pattern(invalid, None).is_err(), "{invalid}");
+        }
+        for valid in [r"[\d-]", r"[-\w]", r"[a-z-\d]", r"[\Q\d\E-9]"] {
+            assert!(check_pattern(valid, None).is_ok(), "{valid}");
+        }
     }
 }

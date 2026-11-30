@@ -94,6 +94,7 @@ pub(crate) fn error_message(error: &RegexError) -> (String, i64) {
         }
         RegexError::Fancy(error) => (error.to_string(), 0),
         RegexError::Unsupported(message, position) => ((*message).to_owned(), *position as i64),
+        RegexError::Utf8(position) => ("UTF-8 error in pattern".to_owned(), *position as i64),
         #[cfg(feature = "c-pcre2")]
         RegexError::Pcre2(message, position) => (message.clone(), *position as i64),
     }
@@ -305,6 +306,14 @@ fn run_fancy(
         });
     }
     let caps = match super::find_match(regex, nonempty, &subject.text, start, options) {
+        Ok(Some(caps))
+            if options.firstline_limit.is_some_and(|limit| {
+                caps.get(0)
+                    .is_some_and(|matched| subject.orig_offset(matched.start()) > limit)
+            }) =>
+        {
+            return Ok(RunResult::Nomatch);
+        }
         Ok(Some(caps)) => caps,
         Ok(None) => return Ok(RunResult::Nomatch),
         Err(fancy_regex::Error::RuntimeError(
