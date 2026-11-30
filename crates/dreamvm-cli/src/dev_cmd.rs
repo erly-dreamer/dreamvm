@@ -301,6 +301,19 @@ pub fn activate_implicit_mix_iex_dev_mode() {
     }
 }
 
+/// The native Rust crates of the project's dependencies (`deps/*`).
+fn dependency_leaf_crates(project_root: &Path) -> Result<Vec<DiscoveredLeafCrate>, String> {
+    let mut leaves = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(project_root.join("deps")) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                leaves.extend(discover_leaf_rust_crates(&entry.path())?);
+            }
+        }
+    }
+    Ok(leaves)
+}
+
 /// Removes the per-process directories of loaded native generations that
 /// processes which have since exited left in `generations`.
 fn remove_exited_generations(generations: &Path) {
@@ -431,17 +444,11 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
             }
 
             // 2. Discover `native/*/Cargo.toml` in project & `deps/*`!
-            let discovered = (|| {
-                let mut leaves = discover_leaf_rust_crates(&session.project_root)?;
-                if let Ok(entries) = std::fs::read_dir(session.project_root.join("deps")) {
-                    for entry in entries.flatten() {
-                        if entry.path().is_dir() {
-                            leaves.extend(discover_leaf_rust_crates(&entry.path())?);
-                        }
-                    }
-                }
-                Ok::<_, String>(leaves)
-            })();
+            let discovered =
+                discover_leaf_rust_crates(&session.project_root).and_then(|mut leaves| {
+                    leaves.extend(dependency_leaf_crates(&session.project_root)?);
+                    Ok(leaves)
+                });
             let leaves = match discovered {
                 Ok(leaves) => leaves,
                 Err(err) => {
@@ -2814,6 +2821,31 @@ fn run_beam_outer(
                 if args.once {
                     return ExitCode::FAILURE;
                 }
+            }
+        }
+    }
+
+    // A dependency's crate otherwise compiles when its NIF first loads, which
+    // blocks that load; with `--force-build`, build them now so the load finds
+    // an up-to-date build.
+    if FORCE_BUILD_PRECOMPILED.load(Ordering::Acquire) {
+        let dependencies = dependency_leaf_crates(root).unwrap_or_else(|err| {
+            eprintln!("dreamvm dev: {err}");
+            Vec::new()
+        });
+        for leaf in &dependencies {
+            eprintln!(
+                "[dreamvm dev] prebuilding dependency Rust crate `{}`...",
+                leaf.package_name
+            );
+            let built = build_dev_leaf_cdylib(
+                leaf,
+                &session.dream_crates_dir,
+                &session.work_dir,
+                &session.cargo_target_dir,
+            );
+            for d in built.err().iter().flatten() {
+                eprintln!("  {}:{}:{}: {}", d.file, d.line, d.column, d.message);
             }
         }
     }

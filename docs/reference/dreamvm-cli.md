@@ -150,8 +150,13 @@ $ dreamvm dev --once path/to/project
 | `--no-overlay` | Disable the loopback browser error overlay HTTP endpoint. |
 | `--overlay-port PORT` | Bind the browser error overlay on a specific `127.0.0.1` port (`0` picks an ephemeral port). |
 | `--open` | Open the application URL in the system browser once ready. |
-| `--force-build` | Force source compilation for `RustlerPrecompiled` dependencies in the current session. |
+| `--force-build` | Force source compilation for `RustlerPrecompiled` dependencies in the current session; their crates are built at startup. |
 | `--once` | Detect project topology, prebuild leaf Rust crates, verify dev hooks, and exit. |
+
+At startup `dreamvm dev` builds and loads the project's own Rust crates. A
+Rust crate that is first built when its module calls `:erlang.load_nif/2`,
+such as a dependency's crate without `--force-build`, compiles during that call,
+which holds the scheduler running it until the build finishes.
 
 Trailing arguments after `--` are passed to the outer runner (for example,
 `dreamvm dev -- phx.server`). See

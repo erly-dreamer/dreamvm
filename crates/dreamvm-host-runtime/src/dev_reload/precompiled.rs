@@ -28,7 +28,7 @@ pub enum ForeignNifClassification {
 /// Structured user-facing remediation message when a precompiled Rustler NIF is detected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecompiledNifDiagnostic {
-    /// Hex package name.
+    /// Hex package name, inferred from the attempted path.
     pub package: String,
     /// Path attempted by `:erlang.load_nif/2`.
     pub attempted_path: String,
@@ -55,8 +55,8 @@ impl fmt::Display for PrecompiledNifDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "dreamvm dev: precompiled Rustler NIF detected for `:{}` ({})",
-            self.package, self.attempted_path
+            "dreamvm dev: precompiled Rustler NIF detected at {} (package `:{}`, inferred from the path)",
+            self.attempted_path, self.package
         )?;
         writeln!(
             f,
