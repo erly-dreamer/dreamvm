@@ -228,9 +228,9 @@ fn a_raw_gen_server_never_receives_a_down_in_flight_at_demonitor() {
 static FORGED_VICTIM: std::sync::OnceLock<dreamvm_host_runtime::ProcessHandle> =
     std::sync::OnceLock::new();
 
-/// On `go`, monitors the victim, demonitors a reference that differs from the
-/// monitor's only in the high bits of its third number, and kills the victim;
-/// counts the `DOWN`s it then receives.
+/// On `go`, monitors the victim, demonitors references that differ from the
+/// monitor's only in the high bits of its third number, in creation, or in
+/// node, and kills the victim; counts the `DOWN`s it then receives.
 struct ForgedDemonitorWatcher;
 
 impl GenServer for ForgedDemonitorWatcher {
@@ -245,13 +245,19 @@ impl GenServer for ForgedDemonitorWatcher {
             let victim = FORGED_VICTIM.get().expect("victim set");
             let monitor = context.monitor(&victim.pid()).expect("monitor");
             let ids = monitor.ids();
-            let other = Ref::new(
-                monitor.node().clone(),
-                monitor.creation(),
-                &[ids[0], ids[1], ids[2] | (1 << 14)],
-            )
-            .expect("a three-number reference");
-            context.demonitor(&other).expect("demonitor");
+            let others = [
+                Ref::new(
+                    monitor.node().clone(),
+                    monitor.creation(),
+                    &[ids[0], ids[1], ids[2] | (1 << 14)],
+                ),
+                Ref::new(monitor.node().clone(), monitor.creation() + 1, ids),
+                Ref::new(Atom::known("peer@host"), monitor.creation(), ids),
+            ];
+            for other in others {
+                let other = other.expect("a three-number reference");
+                context.demonitor(&other).expect("demonitor");
+            }
             assert!(victim.exit("kill"), "the victim is alive");
             return call.reply(EtfTerm::Atom(Atom::known("ok")), downs);
         }
@@ -271,7 +277,7 @@ impl GenServer for ForgedDemonitorWatcher {
 }
 
 /// Demonitoring a reference the gen_server's monitor did not return leaves the
-/// monitor in place, even when the two share their first two numbers.
+/// monitor in place, even when the two share their numbers or most of them.
 #[test]
 fn a_raw_gen_server_demonitor_of_another_reference_keeps_the_monitor() {
     let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM boots");

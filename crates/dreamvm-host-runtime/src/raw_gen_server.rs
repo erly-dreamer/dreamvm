@@ -492,7 +492,7 @@ pub struct Context<'a> {
     raw_pid: RawWord,
     owner: &'a CoreResourceOwner,
     node: &'a Node,
-    monitors: &'a mut HashMap<u64, RawWord>,
+    monitors: &'a mut HashMap<u64, (Ref, RawWord)>,
     sent: &'a mut TurnSends,
     flushed_monitors: &'a mut Vec<u64>,
 }
@@ -695,7 +695,8 @@ impl Context<'_> {
         let monitor_ref = alloc_kernel_ref_id();
         let erly_ref =
             crate::core_host::homes::local_erl_ref(&inner.node_atom, inner.creation(), monitor_ref);
-        self.monitors.insert(monitor_ref, target_raw);
+        self.monitors
+            .insert(monitor_ref, (erly_ref.clone(), target_raw));
         if !inner.dir.send_signal(
             target_raw,
             dreamvm_core_actor::SignalEnvelope::Monitor {
@@ -726,7 +727,13 @@ impl Context<'_> {
     pub fn demonitor(&mut self, monitor: &Ref) -> Result<(), EffectError> {
         let inner = self.inner()?;
         let monitor_ref = crate::core_host::homes::local_erl_ref_id(monitor).unwrap_or(0);
-        if let Some(target) = self.monitors.remove(&monitor_ref) {
+        // Only the exact reference `monitor` returned names the monitor.
+        if self
+            .monitors
+            .get(&monitor_ref)
+            .is_some_and(|(minted, _)| minted == monitor)
+            && let Some((_, target)) = self.monitors.remove(&monitor_ref)
+        {
             // A `DOWN` still in flight never arrives, as in OTP.
             self.flushed_monitors.push(monitor_ref);
             let _ = inner.dir.send_signal(
@@ -1028,7 +1035,9 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     parent: RawWord,
     hibernate_after: HibernateAfter,
     last_activity: Instant,
-    monitors: HashMap<u64, RawWord>,
+    /// Active monitors by kernel reference id: the reference `monitor`
+    /// returned and the monitored process.
+    monitors: HashMap<u64, (Ref, RawWord)>,
     /// Monitors removed while active since the scheduler last took them.
     flushed_monitors: Vec<u64>,
     pending_apply: Option<PendingApply<G::State>>,
