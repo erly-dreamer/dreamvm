@@ -2489,7 +2489,8 @@ impl<G: GrainSpec> GrainRef<G> {
     ///
     /// The move completes once the grain has restored its state and finished `on_activate`
     /// on `target_node`. That wait counts toward the five-second limit on the target's
-    /// confirmation, so a slower `on_activate` fails the move.
+    /// confirmation, so a slower `on_activate` fails the move. The move runs to its outcome
+    /// even if this future is dropped.
     ///
     /// # Errors
     ///

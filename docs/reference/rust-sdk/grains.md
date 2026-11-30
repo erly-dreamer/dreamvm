@@ -219,6 +219,7 @@ per-message replies.
   Until the target installs the grain or the handoff fails, the source keeps
   ownership of the key: no second activation starts there, and calls and casts
   that reach it wait and then go, in arrival order, to wherever the grain runs.
+  The move runs to its outcome even if the returned future is dropped.
 
 ## Synchronous SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
 
