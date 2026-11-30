@@ -73,8 +73,37 @@ main(_) ->
     tcp_case(SrcSmall, whole),
     tcp_case(SrcSmall, partial),
     tcp_case(SrcBig, whole),
+    counters_case(SrcSmall),
     file:delete(SrcSmall), file:delete(SrcBig),
     halt(0).
+
+%% socket:info/1 lists the sendfile counters once a socket has tried a
+%% sendfile, and a sendfile counts only there: never in the write counters.
+%% A whole small file takes two sendfile(2) calls (its bytes, then end of
+%% file); a negative offset is one failing call; a closed file fails before
+%% any call.
+counters_case(Src) ->
+    {ok, L} = socket:open(inet, stream, tcp),
+    ok = socket:bind(L, #{family => inet, addr => {127,0,0,1}, port => 0}),
+    ok = socket:listen(L),
+    {ok, #{port := Port}} = socket:sockname(L),
+    {ok, C} = socket:open(inet, stream, tcp),
+    ok = socket:connect(C, #{family => inet, addr => {127,0,0,1}, port => Port}),
+    {ok, A} = socket:accept(L),
+    print_counters(before, none, C),
+    {ok, Fd} = file:open(Src, [read, raw, binary]),
+    print_counters(whole, socket:sendfile(C, Fd, 0, 0, 5000), C),
+    print_counters(negative_offset, socket:sendfile(C, Fd, -1, 10, 5000), C),
+    ok = file:close(Fd),
+    print_counters(closed_file, socket:sendfile(C, Fd, 0, 10, 5000), C),
+    [socket:close(S) || S <- [A, C, L]].
+
+print_counters(Step, Result, S) ->
+    #{counters := Counters} = socket:info(S),
+    Shown = lists:sort([KV || {K, _} = KV <- maps:to_list(Counters),
+                              lists:prefix("sendfile", atom_to_list(K))
+                                  orelse lists:prefix("write", atom_to_list(K))]),
+    io:format("counters_~p|~0p|~0p~n", [Step, Result, Shown]).
 
 %% Send a file over a modern TCP socket via socket:sendfile/5, checksum the
 %% bytes the peer receives.
@@ -178,6 +207,7 @@ main(_) ->
     %% hanging forever; it still fails the immediate-return bound and shape.
     spawn(fun() -> timer:sleep(1500), Receiver ! go end),
 
+    #{counters := #{write_waits := WriteWaits}} = socket:info(C),
     {ok, Fd} = file:open(Src, [read, raw, binary]),
     T0 = erlang:monotonic_time(millisecond),
     First = socket:sendfile(C, Fd, 0, FileSize, nowait),
@@ -195,6 +225,13 @@ main(_) ->
                 Receiver ! go,
                 {Other, result_bytes(Other), 0}
         end,
+    #{counters := Counters} = socket:info(C),
+    SendfileCounters =
+        {maps:get(sendfile_waits, Counters) =:= Selects,
+         maps:get(sendfile_byte, Counters) =:= TotalSent,
+         maps:get(sendfile_tries, Counters),
+         maps:get(sendfile_fails, Counters),
+         maps:get(write_waits, Counters) =:= WriteWaits},
     Recv = receive
         {received, N, Hash} ->
             {N =:= PrefixBytes + FileSize, Hash =:= erlang:phash2(FileBytes)}
@@ -213,6 +250,8 @@ main(_) ->
 
     io:format("nowait|first=~0p|elapsed_lt_1000=~p|sent=~p|selects_gt_1=~p|recv=~0p|fill_cancel=~p~n",
               [FirstShape, Elapsed < 1000, TotalSent, Selects > 1, Recv, FillCancel]),
+    %% Each select counts as one sendfile wait, and none as a write wait.
+    io:format("nowait_counters|~0p~n", [SendfileCounters]),
     io:format("invalid|tag=~p|offset_badarg=~p|count_badarg=~p|nostate=~0p~n",
               [BadTag, is_badarg(BadOffset), is_badarg(BadCount), normalize_nostate(NoState)]),
 
@@ -312,7 +351,8 @@ fn run_driver(
 /// `socket:sendfile/5` streams a file over a connected TCP socket with
 /// byte-identical results on DREAM (`dreamvm escript`) and the pinned OTP
 /// (`escript`): the same `{ok, BytesSent}` and the same bytes delivered to the
-/// peer, for whole-file, partial, and multi-chunk large transfers.
+/// peer, for whole-file, partial, and multi-chunk large transfers, and the
+/// same `socket:info/1` counters after a transfer and after failed ones.
 #[test]
 fn dream_socket_sendfile_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -328,9 +368,17 @@ fn dream_socket_sendfile_matches_otp() {
         OTP_LEG,
     );
     assert!(
-        otp_lines.len() >= 6,
+        otp_lines.len() >= 10,
         "sanity: pinned OTP sendfile driver emitted too few lines ({}); output:\n{}",
         otp_lines.len(),
+        otp_lines.join("\n")
+    );
+    assert!(
+        otp_lines
+            .iter()
+            .any(|l| l.starts_with("counters_whole|{ok,33}|[{sendfile,2},")
+                && l.contains("{write_byte,0}")),
+        "sanity: pinned OTP sendfile counters baseline changed:\n{}",
         otp_lines.join("\n")
     );
 
@@ -344,16 +392,16 @@ fn dream_socket_sendfile_matches_otp() {
     assert_eq!(
         dream_lines, otp_lines,
         "DREAM socket:sendfile/5 diverged from the pinned OTP (a divergence means the \
-         file-fd handoff, the sendfile(2) transfer, the byte count, or the bytes \
-         delivered to the peer did not match)"
+         file-fd handoff, the sendfile(2) transfer, the byte count, the bytes \
+         delivered to the peer, or the socket:info/1 counters did not match)"
     );
 }
 
 /// `socket:sendfile/5` in nowait mode returns a public sendfile select token
 /// immediately under backpressure, continues through `prim_socket:sendfile/4`
 /// across repeated readiness messages, and ultimately reports/delivers the
-/// same bytes as pinned OTP.  Public validation shapes are compared in the
-/// same real-BEAM run.
+/// same bytes as pinned OTP, counting each select as a sendfile wait.  Public
+/// validation shapes are compared in the same real-BEAM run.
 #[test]
 fn dream_socket_sendfile_nowait_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -369,7 +417,7 @@ fn dream_socket_sendfile_nowait_matches_otp() {
     );
     assert_eq!(
         otp_lines.len(),
-        2,
+        3,
         "sanity: pinned OTP nowait sendfile driver failed:\n{}",
         otp_lines.join("\n")
     );

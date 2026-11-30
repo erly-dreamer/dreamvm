@@ -114,8 +114,10 @@ pub enum CoreIoOp {
     Recv,
     /// `prim_socket:nif_recvfrom/4`, `nif_recvmsg/5`, and `nif_recvmmsg/6`
     RecvFrom,
-    /// `prim_socket:nif_send/4`, `nif_sendv/3`, and `nif_sendfile`
+    /// `prim_socket:nif_send/4` and `nif_sendv/3`
     Send,
+    /// `prim_socket:nif_sendfile/4,5`
+    SendFile,
     /// `prim_socket:nif_sendto/5`, `nif_sendmsg/5`, and `nif_sendmmsg/4`
     SendTo,
 }
@@ -208,6 +210,69 @@ pub struct CoreSocketCounters {
     acc_waits: AtomicU64,
     /// Bytes already sent for the send packet still in progress.
     write_pkg_partial: AtomicU64,
+    /// Present once the socket has tried a sendfile, which `socket:info/1`
+    /// then lists alongside the others. A sendfile counts only here.
+    sendfile: std::sync::OnceLock<SendfileCounters>,
+}
+
+/// The `sendfile*` counters of `socket:info/1`, counted where OTP's Unix
+/// backend counts them.
+#[derive(Debug, Default)]
+struct SendfileCounters {
+    /// Calls that transfer file data (`sendfile`).
+    calls: AtomicU64,
+    byte: AtomicU64,
+    fails: AtomicU64,
+    /// The most bytes one transfer has sent, across its continuations.
+    max: AtomicU64,
+    /// Calls that transferred at least one byte.
+    pkg: AtomicU64,
+    /// The most bytes one `nif_sendfile` call has sent.
+    pkg_max: AtomicU64,
+    /// Transfers started.
+    tries: AtomicU64,
+    /// Transfers that waited for the socket to become writable.
+    waits: AtomicU64,
+    /// Bytes the current transfer has sent so far.
+    transfer_bytes: AtomicU64,
+}
+
+impl SendfileCounters {
+    fn started(&self) {
+        bump(&self.tries);
+        self.transfer_bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// One transfer call that moved `bytes`, `call_bytes` of them so far in
+    /// this `nif_sendfile` call.
+    fn called(&self, bytes: usize, call_bytes: usize) {
+        bump(&self.calls);
+        if bytes == 0 {
+            return;
+        }
+        bump(&self.pkg);
+        self.byte.fetch_add(bytes as u64, Ordering::Relaxed);
+        raise_max(&self.pkg_max, call_bytes as u64);
+        let transfer = self
+            .transfer_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed)
+            + bytes as u64;
+        raise_max(&self.max, transfer);
+    }
+
+    fn snapshot(&self) -> SendfileCountersSnapshot {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        SendfileCountersSnapshot {
+            calls: load(&self.calls),
+            byte: load(&self.byte),
+            fails: load(&self.fails),
+            max: load(&self.max),
+            pkg: load(&self.pkg),
+            pkg_max: load(&self.pkg_max),
+            tries: load(&self.tries),
+            waits: load(&self.waits),
+        }
+    }
 }
 
 fn bump(counter: &AtomicU64) {
@@ -293,9 +358,21 @@ impl CoreSocketCounters {
     /// accept counts in `acc_waits` only when a woken accept finds no
     /// connection after all.
     fn waited(&self, op: CoreIoOp) {
-        if matches!(op, CoreIoOp::Send | CoreIoOp::SendTo) {
-            bump(&self.write_waits);
+        match op {
+            CoreIoOp::Send | CoreIoOp::SendTo => bump(&self.write_waits),
+            CoreIoOp::SendFile => bump(&self.sendfile().waits),
+            CoreIoOp::Accept | CoreIoOp::Connect | CoreIoOp::Recv | CoreIoOp::RecvFrom => {}
         }
+    }
+
+    /// The sendfile counters, which from now on `socket:info/1` lists.
+    fn sendfile(&self) -> &SendfileCounters {
+        self.sendfile.get_or_init(SendfileCounters::default)
+    }
+
+    /// A sendfile that failed, before or during its transfer.
+    fn sendfile_failed(&self) {
+        bump(&self.sendfile().fails);
     }
 
     fn accept_rewaited(&self) {
@@ -320,7 +397,38 @@ impl CoreSocketCounters {
             acc_fails: load(&self.acc_fails),
             acc_tries: load(&self.acc_tries),
             acc_waits: load(&self.acc_waits),
+            sendfile: self.sendfile.get().map(SendfileCounters::snapshot),
         }
+    }
+}
+
+/// A copy of the sendfile counters of [`CoreSocketCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SendfileCountersSnapshot {
+    calls: u64,
+    byte: u64,
+    fails: u64,
+    max: u64,
+    pkg: u64,
+    pkg_max: u64,
+    tries: u64,
+    waits: u64,
+}
+
+impl SendfileCountersSnapshot {
+    /// Each counter with its `socket:info/1` key.
+    #[must_use]
+    pub(crate) fn named(&self) -> [(&'static str, u64); 8] {
+        [
+            ("sendfile", self.calls),
+            ("sendfile_byte", self.byte),
+            ("sendfile_fails", self.fails),
+            ("sendfile_max", self.max),
+            ("sendfile_pkg", self.pkg),
+            ("sendfile_pkg_max", self.pkg_max),
+            ("sendfile_tries", self.tries),
+            ("sendfile_waits", self.waits),
+        ]
     }
 }
 
@@ -343,6 +451,8 @@ pub struct CoreSocketCountersSnapshot {
     pub(crate) acc_fails: u64,
     pub(crate) acc_tries: u64,
     pub(crate) acc_waits: u64,
+    /// The sendfile counters, once the socket has tried a sendfile.
+    pub(crate) sendfile: Option<SendfileCountersSnapshot>,
 }
 
 impl CoreSocketCountersSnapshot {
@@ -1284,7 +1394,7 @@ impl ClosedCoreSocketInfo {
 /// while retaining `ClosedCoreSocketInfo` only until GC sweeps the last BEAM `$socket` handle.
 enum CoreSocketSlotState {
     Open(Arc<CoreSocketResource>),
-    Closed(ClosedCoreSocketInfo),
+    Closed(Box<ClosedCoreSocketInfo>),
 }
 
 struct CoreSocketSlot {
@@ -2003,7 +2113,7 @@ impl CoreSocketRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match &*guard {
                     CoreSocketSlotState::Open(_) => None,
-                    CoreSocketSlotState::Closed(info) => Some(*info),
+                    CoreSocketSlotState::Closed(info) => Some(**info),
                 }
             })
             .flatten()
@@ -2024,7 +2134,10 @@ impl CoreSocketRegistry {
                 match &*guard {
                     CoreSocketSlotState::Open(_) => {
                         self.closed_count.fetch_add(1, Ordering::Relaxed);
-                        match core::mem::replace(&mut *guard, CoreSocketSlotState::Closed(info)) {
+                        match core::mem::replace(
+                            &mut *guard,
+                            CoreSocketSlotState::Closed(Box::new(info)),
+                        ) {
                             CoreSocketSlotState::Open(arc) => Some(arc),
                             CoreSocketSlotState::Closed(_) => None,
                         }
@@ -7357,12 +7470,21 @@ pub fn cbif_prim_socket_nif_info_1<'ctx, 'call, 'vm>(
         } else {
             return BifRet::err(BifErr::BadArg);
         };
-    let ctr_pairs = snap.named().map(|(name, value)| {
-        (
-            RawWord::atom(env.atoms.intern(name)),
-            alloc_u64_word(&mut env.ctx.heap, value),
+    let ctr_pairs: Vec<_> = snap
+        .named()
+        .into_iter()
+        .chain(
+            snap.sendfile
+                .iter()
+                .flat_map(SendfileCountersSnapshot::named),
         )
-    });
+        .map(|(name, value)| {
+            (
+                RawWord::atom(env.atoms.intern(name)),
+                alloc_u64_word(&mut env.ctx.heap, value),
+            )
+        })
+        .collect();
     let ctrs_w = alloc_map_from_raw_pairs(env.ctx, &ctr_pairs);
     let (domain_w, type_w) = (
         domain_term(env.atoms, domain),
@@ -7685,19 +7807,18 @@ fn cbif_prim_socket_nif_sendfile_5_now<'ctx, 'call, 'vm>(
         return alloc_error_invalid(env, "state");
     }
     let Some(file_id) = read_cold_handle_in_heap(&env.ctx.heap, file_v.raw()) else {
+        res.counters.sendfile_failed();
         return alloc_error_invalid(env, "efile");
     };
     let Some(source) = socket_registry_from_env(env).duplicate_sendfile_source(file_id) else {
+        res.counters.sendfile_failed();
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    if offset < 0 {
-        drop(source);
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
     *res.sendfile_source
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
-    send_file_now(env, &res, *ref_v, offset as u64, count)
+    res.counters.sendfile().started();
+    send_file_now(env, &res, *ref_v, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/4` (`(SRef, SendRef, Offset, Count)`): continue
@@ -7742,15 +7863,7 @@ fn cbif_prim_socket_nif_sendfile_4_now<'ctx, 'call, 'vm>(
         let state = RawWord::atom(env.atoms.intern("state"));
         return raise_cold_raw(ExcClass::Error, alloc_tuple2_raw(env.ctx, inv, state));
     }
-    if offset < 0 {
-        let _ = res
-            .sendfile_source
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
-    send_file_now(env, &res, *ref_v, offset as u64, count)
+    send_file_now(env, &res, *ref_v, offset, count)
 }
 
 /// `prim_socket:nif_sendfile/1`: close the duplicated file after an
@@ -7803,12 +7916,13 @@ fn alloc_error_invalid<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, what: &str) -
 /// Transfer until `count` bytes (or end of file when `count` is 0), stopping
 /// with `{select, Sent}` when the socket would block or when an immutable
 /// source exhausts its per-slot quantum. A finished or failed transfer closes
-/// the selected source. OTP: `essio_sendfile`.
+/// the selected source. Each transfer call counts in the sendfile counters,
+/// as each `sendfile(2)` does in OTP's `essio_sendfile`.
 fn send_file_now<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     res: &CoreSocketResource,
     ref_v: BifVal<'call>,
-    mut offset: u64,
+    offset: i64,
     mut remaining: usize,
 ) -> BifRet<'call> {
     const CHUNK: usize = 0x2000_0000;
@@ -7816,7 +7930,8 @@ fn send_file_now<'call>(
     const IMMUTABLE_ATTEMPTS: usize = 4;
     let whole_file = remaining == 0;
     let mut sent = 0usize;
-    let outcome = {
+    let counters = res.counters.sendfile();
+    let outcome = if let Ok(mut offset) = u64::try_from(offset) {
         let guard = res
             .inner
             .lock()
@@ -7838,11 +7953,13 @@ fn send_file_now<'call>(
                 } else {
                     remaining.min(CHUNK)
                 };
-                match sock.sendfile_chunk(fd, &mut offset, chunk) {
+                let result = sock.sendfile_chunk(fd, &mut offset, chunk);
+                let n = *result.as_ref().unwrap_or(&0);
+                sent += n;
+                counters.called(n, sent);
+                match result {
                     Ok(0) => break Ok(()),
                     Ok(n) => {
-                        sent += n;
-                        res.counters.write_partial(n);
                         if !whole_file {
                             remaining -= n;
                             if remaining == 0 {
@@ -7874,13 +7991,16 @@ fn send_file_now<'call>(
                     }
                     let step = (target_total - sent).min(IMMUTABLE_QUANTUM - sent);
                     let start = offset as usize;
-                    match sock.send_with_flags(&bytes[start..start + step], libc::MSG_NOSIGNAL) {
+                    let result =
+                        sock.send_with_flags(&bytes[start..start + step], libc::MSG_NOSIGNAL);
+                    let n = *result.as_ref().unwrap_or(&0);
+                    sent += n;
+                    counters.called(n, sent);
+                    match result {
                         Ok(0) => break Ok(()),
                         Ok(n) => {
                             attempts += 1;
                             offset += n as u64;
-                            sent += n;
-                            res.counters.write_partial(n);
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) => break Err(e),
@@ -7888,6 +8008,10 @@ fn send_file_now<'call>(
                 }
             }
         }
+    } else {
+        // `sendfile(2)` rejects a negative offset.
+        counters.called(0, 0);
+        Err(io::Error::from_raw_os_error(libc::EINVAL))
     };
     match outcome {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -7895,7 +8019,7 @@ fn send_file_now<'call>(
             let ret = handle_socket_would_block(
                 env,
                 res,
-                CoreIoOp::Send,
+                CoreIoOp::SendFile,
                 CoreIoInterest::Write,
                 select_ref,
             );
@@ -7917,12 +8041,11 @@ fn send_file_now<'call>(
                 .take();
             match result {
                 Ok(()) => {
-                    res.counters.write_done(0);
                     let sent_w = alloc_u64_word(&mut env.ctx.heap, sent as u64);
                     alloc_ok_tuple(env.ctx, sent_w)
                 }
                 Err(e) => {
-                    res.counters.write_failed();
+                    res.counters.sendfile_failed();
                     alloc_io_error(env.ctx, env.atoms, &e)
                 }
             }
