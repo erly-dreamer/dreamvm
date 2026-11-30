@@ -125,12 +125,12 @@ pub(crate) fn local_erl_ref(node: &Atom, creation: u32, id: u64) -> ErlRef {
 }
 
 /// The kernel reference id of a reference [`local_erl_ref`] minted, or `None`
-/// for a reference with other numbers. Missing trailing numbers read as zero,
-/// as OTP reads a short local reference; any number outside a minted id's
-/// image, or a fourth one, means another reference.
+/// for a reference with other numbers. Trailing zero numbers do not count, as
+/// OTP compares references; a number outside a minted id's image, or a
+/// nonzero fourth one, means another reference.
 pub(crate) fn local_erl_ref_id(reference: &ErlRef) -> Option<u64> {
     let ids = reference.ids();
-    if ids.len() > 3 {
+    if ids.iter().skip(3).any(|&number| number != 0) {
         return None;
     }
     let numbers = [
@@ -9946,7 +9946,8 @@ mod custody_unit_tests {
         let wrong_creation =
             ErlRef::new(local_node.clone(), 99, &[ids[0], ids[1], ids[2]]).unwrap();
         let wrong_high_word = ErlRef::new(local_node.clone(), 7, &[ids[0], ids[1], 1]).unwrap();
-        let equal_short = ErlRef::new(local_node, 7, &[ids[0], ids[1]]).unwrap();
+        let equal_short = ErlRef::new(local_node.clone(), 7, &[ids[0], ids[1]]).unwrap();
+        let equal_padded = ErlRef::new(local_node, 7, &[ids[0], ids[1], ids[2], 0]).unwrap();
 
         assert_eq!(svc.read_timer(&wrong_creation).unwrap(), None);
         assert_eq!(svc.read_timer(&wrong_high_word).unwrap(), None);
@@ -9954,7 +9955,8 @@ mod custody_unit_tests {
         assert_eq!(svc.cancel_timer(&wrong_high_word).unwrap(), None);
         // Equivalent zero-padded encoding still matches canonically.
         assert!(svc.read_timer(&equal_short).unwrap().is_some());
-        assert!(svc.cancel_timer(&tref).unwrap().is_some());
+        assert_eq!(equal_padded, tref, "trailing zeros keep a reference equal");
+        assert!(svc.cancel_timer(&equal_padded).unwrap().is_some());
         assert_eq!(svc.read_timer(&tref).unwrap(), None);
         svc.shutdown_and_join();
     }

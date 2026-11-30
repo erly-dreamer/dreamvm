@@ -721,6 +721,10 @@ impl Context<'_> {
 
     /// `erlang:demonitor(MonitorRef)`.
     ///
+    /// `monitor` names a monitor when it equals the reference [`Self::monitor`]
+    /// returned, as `=:=` compares references: the same node, creation, and
+    /// numbers, where trailing zero numbers do not count.
+    ///
     /// # Errors
     ///
     /// Returns [`EffectError::VmStopped`] if the VM stopped.

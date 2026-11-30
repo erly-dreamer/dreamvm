@@ -3385,8 +3385,8 @@ fn local_node_identity(nodes: &dreamvm_core_word::NodeIdentityTable) -> (String,
 }
 
 /// The VM term for host reference `r`, keeping every number it carries. A
-/// reference naming this VM's node and creation, of at most three numbers
-/// whose first is in OTP's local range, is a local reference term as OTP's
+/// reference naming this VM's node and creation, with no nonzero number past
+/// the third and a first number in OTP's local range, is a local reference term as OTP's
 /// decoder makes it; any other stays foreign, so no two distinct references
 /// import as the same term.
 fn ref_identity(
@@ -3398,7 +3398,7 @@ fn ref_identity(
 > {
     use dreamvm_core_word::erly_bridge::{erly_ref_to_external_identity, erly_ref_to_identity};
     let (node, creation) = local_node_identity(nodes);
-    if r.ids().len() <= 3
+    if r.ids().iter().skip(3).all(|&number| number == 0)
         && let Ok(local) = erly_ref_to_identity(nodes, &node, creation, r)
     {
         return Ok(local);
@@ -5432,6 +5432,7 @@ mod tests {
             reference("nonode@nohost", 0, &[4096, 16_385, 16_384]),
             reference("nonode@nohost", 0, &[1 << 18, 0, 0]),
             reference("nonode@nohost", 0, &[1, 2, 3, 4]),
+            reference("nonode@nohost", 0, &[1, 2, 3, 0]),
             reference("peer@host", 3, &[1, 0, 0]),
         ] {
             assert_eq!(round_trip(&term), term);

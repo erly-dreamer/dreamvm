@@ -155,7 +155,8 @@ static VICTIM: std::sync::OnceLock<dreamvm_host_runtime::ProcessHandle> =
     std::sync::OnceLock::new();
 
 /// Counts the `DOWN`s it receives after `go` monitors, kills, and demonitors
-/// the victim in one callback.
+/// the victim in one callback, demonitoring through an equal reference with a
+/// trailing zero number.
 struct InFlightWatcher;
 
 impl GenServer for InFlightWatcher {
@@ -170,7 +171,15 @@ impl GenServer for InFlightWatcher {
             let victim = VICTIM.get().expect("victim set");
             let monitor = context.monitor(&victim.pid()).expect("monitor");
             assert!(victim.exit("kill"), "the victim is alive");
-            context.demonitor(&monitor).expect("demonitor");
+            let ids = monitor.ids();
+            let padded = Ref::new(
+                monitor.node().clone(),
+                monitor.creation(),
+                &[ids[0], ids[1], ids[2], 0],
+            )
+            .expect("a four-number reference");
+            assert_eq!(padded, monitor, "trailing zeros keep a reference equal");
+            context.demonitor(&padded).expect("demonitor");
             return call.reply(EtfTerm::Atom(Atom::known("ok")), downs);
         }
         call.reply(
