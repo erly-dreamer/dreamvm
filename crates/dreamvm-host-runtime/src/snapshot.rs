@@ -1244,6 +1244,20 @@ impl PrevalidatedBootImage {
         let boot_init = cur.read_opt_u64()?.map(RawWord);
         let literal_area_collector = cur.read_opt_u64()?.map(RawWord);
         let system_logger = cur.read_u64()?;
+        // `erlang:system_flag(system_logger, _)` stores only the default (`0`), a
+        // local pid, `logger` or `undefined`; atom ids are 1-based in `atoms`.
+        let logger_word = RawWord(system_logger);
+        let logger_ok = system_logger == 0
+            || logger_word.as_pid().is_some()
+            || logger_word
+                .as_atom()
+                .and_then(|id| atoms.get((id as usize).checked_sub(1)?))
+                .is_some_and(|name| name == "logger" || name == "undefined");
+        if !logger_ok {
+            return Err(SnapshotDecodeError::CorruptPayload(format!(
+                "system_logger {system_logger:#x} is not a local pid, logger or undefined"
+            )));
+        }
 
         let ia_len = cur.read_len(8)?;
         let mut init_args = Vec::with_capacity(ia_len);
@@ -3016,6 +3030,40 @@ mod tests {
                 matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
                     if reason.contains("reference watermark")),
                 "watermark {watermark}: {result:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_a_system_logger_outside_the_flag_domain() {
+        let vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        let decode_with = |vm: &mut VmIsolate, setting: RawWord| {
+            vm.code_server()
+                .system_logger
+                .store(setting.0, core::sync::atomic::Ordering::Release);
+            let bytes = vm.capture_snapshot_before_listen().unwrap().to_bytes();
+            PrevalidatedBootImage::from_bytes(&bytes)
+        };
+        let mut vm = vm;
+        let logger = RawWord::atom(vm.atoms().intern("logger"));
+        for valid in [
+            RawWord(0),
+            logger,
+            RawWord::local_pid(0, 0, 3),
+            RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED),
+        ] {
+            assert!(decode_with(&mut vm, valid).is_ok(), "{valid:?}");
+        }
+        for invalid in [RawWord::small(5), RawWord::atom(dreamvm_core_word::ATOM_OK)] {
+            let result = decode_with(&mut vm, invalid);
+            assert!(
+                matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                    if reason.contains("system_logger")),
+                "{invalid:?}: {result:?}",
             );
         }
     }

@@ -8,7 +8,7 @@
          port_command_force_live_pid/0, exits/0,
          context_round_trip/0, arm_context_options/0, incident_lookup/0,
          system_logger_fallback/0, receive_trace_budget/0,
-         shared_tracer_budget/0]).
+         shared_tracer_budget/0, retire_system_logger/0, system_logger_retired/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -209,3 +209,15 @@ shared_tracer_budget() ->
     [D1, D2] = [element(2, erts_internal:trace_info(S, trace, dropped)) || S <- Sessions],
     1 = D1 + D2,
     true.
+
+%% Points `system_logger` at a process that has exited.
+retire_system_logger() ->
+    {Dead, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Dead, _} -> ok end,
+    _ = erlang:system_flag(system_logger, Dead),
+    true.
+
+%% The setting still names the exited process: no report was sent since.
+system_logger_retired() ->
+    Logger = erlang:system_info(system_logger),
+    is_pid(Logger) andalso not is_process_alive(Logger).

@@ -12187,13 +12187,6 @@ impl SchedulerShard {
         let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
             return;
         };
-        let Some(logger) = crate::emulator_log::system_logger_target(
-            &self.code_server,
-            &self.dir,
-            self.atoms.intern("logger"),
-        ) else {
-            return;
-        };
         let pid = actor.hot.pid;
         // A host that observes the exit, such as `Node::eval`'s runner, receives
         // the exception itself; for it the exception is caught, not uncaught.
@@ -12205,6 +12198,15 @@ impl SchedulerShard {
             return;
         }
         let Some(group_leader) = self.detached_group_leader(slot_idx) else {
+            return;
+        };
+        // Resolved only for a report that is sent: resolving replaces an
+        // exited logger with `logger`, as delivering to it does in OTP.
+        let Some(logger) = crate::emulator_log::system_logger_target(
+            &self.code_server,
+            &self.dir,
+            self.atoms.intern("logger"),
+        ) else {
             return;
         };
         let payload = crate::emulator_log::uncaught_exception_report(
@@ -12268,14 +12270,14 @@ impl SchedulerShard {
         let Some(setting) = cold.map(|c| c.max_heap).filter(|m| m.error_logger) else {
             return;
         };
+        let Some(group_leader) = self.detached_group_leader(slot_idx) else {
+            return;
+        };
         let Some(logger) = crate::emulator_log::system_logger_target(
             &self.code_server,
             &self.dir,
             self.atoms.intern("logger"),
         ) else {
-            return;
-        };
-        let Some(group_leader) = self.detached_group_leader(slot_idx) else {
             return;
         };
         let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {

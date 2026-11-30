@@ -165,6 +165,24 @@ fn shared_tracer_budget_counts_the_events_one_receive_builds() {
 }
 
 #[test]
+fn a_host_watched_crash_leaves_an_exited_system_logger_set() {
+    let mut sim = sim();
+    let setup = sim.spawn_beam_mfa(MODULE, "retire_system_logger", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, setup);
+    // The host observes this crash itself, so no emulator report is sent.
+    let watched = sim.spawn_beam_mfa(MODULE, "fault", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert!(
+        sim.completed_record(watched)
+            .is_some_and(|r| r.uncaught_exception.is_some())
+    );
+    let check = sim.spawn_beam_mfa(MODULE, "system_logger_retired", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, check);
+}
+
+#[test]
 fn debugger_text_limit_matches_for_binary_and_charlist() {
     let mut sim = sim();
     let pid = sim.spawn_beam_mfa(MODULE, "debug_labels", &[]);
