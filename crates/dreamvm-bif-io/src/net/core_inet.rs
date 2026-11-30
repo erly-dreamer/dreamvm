@@ -384,6 +384,18 @@ impl CoreSocketCountersSnapshot {
     }
 }
 
+/// What cancelling a pending operation did: `ok`, `select_sent`, or
+/// `not_found` in OTP's cancel NIF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoreCancel {
+    /// The operation stopped before its readiness message was sent.
+    Cancelled,
+    /// The caller's current operation had already been told it is ready.
+    SelectSent,
+    /// The caller has no such operation in progress.
+    NotFound,
+}
+
 /// Asynchronous OTP 29 `socket` message emitted strictly outside all socket/registry locks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreSocketNotification {
@@ -861,8 +873,10 @@ pub struct CoreSocketResource {
     from_fd: Option<CoreSocketFromFd>,
     /// The selected source of an ongoing `sendfile`, kept across selects.
     sendfile_source: Mutex<Option<dreamvm_resources::SendfileSource>>,
-    /// Per-socket counters.
-    pub counters: CoreSocketCounters,
+    /// The process and select handle of a `connect` waiting to complete,
+    /// which only that process can cancel (OTP's `connector`).
+    connector: Mutex<Option<(RawWord, u64)>>,
+    counters: CoreSocketCounters,
 }
 
 impl CoreSocketResource {
@@ -918,6 +932,7 @@ impl CoreSocketResource {
             otp_opts: Mutex::new(init.otp_opts),
             from_fd: init.from_fd,
             sendfile_source: Mutex::new(None),
+            connector: Mutex::new(None),
             counters: CoreSocketCounters::default(),
         }
     }
@@ -2140,7 +2155,7 @@ impl CoreSocketRegistry {
     /// Cancels a pending select registration by `select_ref`. Returns `true` if cancelled before
     /// readiness fired, or `false` if already sent / not pending.
     pub fn cancel_select(&self, id: ColdHandleId, select_ref: u64) -> bool {
-        self.cancel_scoped(id, select_ref, None)
+        self.cancel_scoped(id, select_ref, None) == CoreCancel::Cancelled
     }
 
     /// [`Self::cancel_select`] limited to one caller's request in one queue.
@@ -2149,9 +2164,9 @@ impl CoreSocketRegistry {
         id: ColdHandleId,
         select_ref: u64,
         scope: Option<(CoreRequestKind, RawWord)>,
-    ) -> bool {
+    ) -> CoreCancel {
         let Some(arc) = self.get_socket(id) else {
-            return false;
+            return CoreCancel::NotFound;
         };
         // Acquire `requests` before `selects` (canonical `requests -> selects -> armed` order)
         // so no concurrent `register_select` can interleave between removing `select_ref` and
@@ -2194,8 +2209,10 @@ impl CoreSocketRegistry {
         };
         drop(arc);
         let cancelled = match outcome {
-            CoreRequestCancel::NotFound | CoreRequestCancel::Current => changed,
-            CoreRequestCancel::Unqueued => true,
+            CoreRequestCancel::Unqueued => CoreCancel::Cancelled,
+            _ if changed => CoreCancel::Cancelled,
+            CoreRequestCancel::Current => CoreCancel::SelectSent,
+            CoreRequestCancel::NotFound => CoreCancel::NotFound,
         };
         self.wake_reactor();
         if let Some(w) = invalid_waiter {
@@ -4339,6 +4356,12 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
                 || e.raw_os_error() == Some(libc::EINPROGRESS) =>
         {
             res.set_write_state(ESOCK_STATE_CONNECTING);
+            if let Some(ref_id) = select_ref {
+                *res.connector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((env.self_pid, ref_id));
+            }
             handle_socket_would_block(
                 env,
                 &res,
@@ -4373,6 +4396,10 @@ pub fn cbif_prim_socket_nif_connect_1<'ctx, 'call, 'vm>(
         return alloc_error_atom(env.ctx, env.atoms, "closed");
     };
     res.clear_write_state(ESOCK_STATE_CONNECTING);
+    res.connector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     match sock.take_error() {
         Ok(None) => {
             res.set_write_state(ESOCK_STATE_CONNECTED);
@@ -7410,7 +7437,9 @@ pub fn cbif_prim_socket_nif_info_1<'ctx, 'call, 'vm>(
     BifRet::ok(env.ctx.brand_raw(info_w))
 }
 
-/// `prim_socket:nif_cancel/3` (`(SRef, Op, SelectRef) -> ok | select_sent | {error, Reason}`)
+/// `prim_socket:nif_cancel/3` (`(SRef, Op, SelectRef) -> ok | select_sent |
+/// not_found | {error, Reason}`). OTP: `nif_cancel`, `esock_cancel`, and the
+/// `essio_cancel_*` functions.
 pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -7418,34 +7447,47 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
     let [sock_v, op_v, ref_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
+    let op = atom_name_owned(env.atoms, op_v.raw());
+    let (Some(op), Some(ref_id)) = (op, parse_select_ref_id(&env.ctx.heap, ref_v.raw())) else {
+        return BifRet::err(BifErr::BadArg);
+    };
     let (id, res) = match resolve_socket_resource(env.ctx, env.atoms, sock_v.raw()) {
         Ok(p) => p,
         Err(ret) => return ret,
     };
-    // OTP: `esock_cancel_connect_select` leaves the descriptor unconnected.
-    if atom_eq(env.atoms, op_v.raw(), "connect") {
-        res.clear_write_state(ESOCK_STATE_CONNECTING);
-    }
-    if let Some(ref_id) = parse_select_ref_id(&env.ctx.heap, ref_v.raw()) {
-        let reg = socket_registry_from_env(env);
-        let kind = match atom_name_owned(env.atoms, op_v.raw()).as_deref() {
-            Some("recv" | "recvfrom" | "recvmsg" | "recvmmsg") => Some(CoreRequestKind::Reader),
-            Some("send" | "sendto" | "sendmsg" | "sendmmsg" | "sendv" | "sendfile") => {
-                Some(CoreRequestKind::Writer)
-            }
-            Some("accept") => Some(CoreRequestKind::Acceptor),
-            _ => None,
-        };
-        let scope = kind.map(|kind| (kind, env.self_pid));
-        if reg.cancel_scoped(id, ref_id, scope) {
-            return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
+    let reg = socket_registry_from_env(env);
+    let kind = match op.as_str() {
+        "recv" | "recvfrom" | "recvmsg" | "recvmmsg" => CoreRequestKind::Reader,
+        "send" | "sendto" | "sendmsg" | "sendmmsg" | "sendv" | "sendfile" => {
+            CoreRequestKind::Writer
         }
-        return BifRet::ok(
-            env.ctx
-                .brand_raw(RawWord::atom(env.atoms.intern("select_sent"))),
-        );
-    }
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+        "accept" => CoreRequestKind::Acceptor,
+        "connect" => {
+            // Only the process whose connect is pending can cancel it, and
+            // only then does the socket stop connecting.
+            let pending = res
+                .connector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_if(|connector| *connector == (env.self_pid, ref_id));
+            if pending.is_none() {
+                return alloc_error_atom(env.ctx, env.atoms, "not_found");
+            }
+            res.clear_write_state(ESOCK_STATE_CONNECTING);
+            let answer = match reg.cancel_scoped(id, ref_id, None) {
+                CoreCancel::Cancelled => ATOM_OK,
+                CoreCancel::SelectSent | CoreCancel::NotFound => env.atoms.intern("select_sent"),
+            };
+            return BifRet::ok(env.ctx.brand_raw(RawWord::atom(answer)));
+        }
+        _ => return BifRet::err(BifErr::BadArg),
+    };
+    let answer = match reg.cancel_scoped(id, ref_id, Some((kind, env.self_pid))) {
+        CoreCancel::Cancelled => ATOM_OK,
+        CoreCancel::SelectSent => env.atoms.intern("select_sent"),
+        CoreCancel::NotFound => env.atoms.intern("not_found"),
+    };
+    BifRet::ok(env.ctx.brand_raw(RawWord::atom(answer)))
 }
 
 /// `prim_socket:nif_supports/0` & `prim_socket:supports/0`
@@ -11293,6 +11335,95 @@ mod tests {
             assert_eq!(count(env, "num_ptcp"), Some(1));
             assert_eq!(count(env, "num_pip"), Some(1));
             assert_eq!(count(env, "num_dinet6"), Some(1));
+        });
+    }
+
+    #[test]
+    fn cancel_matches_the_callers_operation_and_rejects_unknown_operations() {
+        with_socket_env(|env, reg| {
+            let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let s = adopt(
+                env,
+                reg,
+                Socket::from(a),
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+            );
+            let (recv, bogus) = (atom(env, "recv"), atom(env, "bogus"));
+            let r = env.ctx.heap.alloc_local_ref(21);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, bogus, r]),
+                Err(BifErr::BadArg)
+            );
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_cancel_3,
+                    [s, recv, RawWord::small(21)]
+                ),
+                Err(BifErr::BadArg)
+            );
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, recv, r]),
+                Ok(atom(env, "not_found"))
+            );
+            let zero = RawWord::small(0);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_recv_4, [s, zero, zero, r]),
+                Ok(atom(env, "select"))
+            );
+            let other = env.ctx.heap.alloc_local_ref(22);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, recv, other]),
+                Ok(atom(env, "not_found"))
+            );
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, recv, r]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
+        });
+    }
+
+    #[test]
+    fn cancel_connect_stops_connecting_only_for_the_pending_connector() {
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let cold = reg.insert_socket(
+                sock,
+                libc::AF_INET,
+                libc::SOCK_STREAM,
+                libc::IPPROTO_TCP,
+                env.self_pid,
+            );
+            let res = reg.get_socket(cold.id()).unwrap();
+            let s = alloc_socket_handle_word(env.ctx, &cold);
+            res.set_write_state(ESOCK_STATE_CONNECTING);
+            *res.connector.lock().unwrap() = Some((env.self_pid, 31));
+            let connecting =
+                || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
+
+            let connect = atom(env, "connect");
+            let other = env.ctx.heap.alloc_local_ref(32);
+            let got = nif!(env, cbif_prim_socket_nif_cancel_3, [s, connect, other]).unwrap();
+            assert_eq!(
+                elems(env, got),
+                [atom(env, "error"), atom(env, "not_found")]
+            );
+            assert!(connecting());
+
+            // Its readiness message went out already: no select is pending.
+            let pending = env.ctx.heap.alloc_local_ref(31);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, connect, pending]),
+                Ok(atom(env, "select_sent"))
+            );
+            assert!(!connecting());
+            let got = nif!(env, cbif_prim_socket_nif_cancel_3, [s, connect, pending]).unwrap();
+            assert_eq!(
+                elems(env, got),
+                [atom(env, "error"), atom(env, "not_found")]
+            );
         });
     }
 }

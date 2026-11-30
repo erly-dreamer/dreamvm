@@ -853,7 +853,8 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             .unwrap()
             .0;
 
-        // Test `nif_cancel/3`: register + cancel returns `ok`, second cancel returns `select_sent`
+        // Test `nif_cancel/3`: register + cancel returns `ok`; the second cancel
+        // finds no current reader and returns `not_found`, as `essio_cancel_recv` does.
         let cancel_ref_id = 0xCA4C_0010_u64;
         let (_, r_sel1) = call_with_pid(
             &mut owner,
@@ -884,7 +885,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 vec![a_sock, RawWord::atom(atoms.intern("recv")), r]
             },
         );
-        assert_eq!(can2, RawWord::atom(atoms.intern("select_sent")));
+        assert_eq!(can2, RawWord::atom(atoms.intern("not_found")));
 
         // Register monitor + active recv select, then close `a_sock` -> emits `abort` + `'DOWN'`
         let mon_ref_id = 0xD004_0020_u64;
