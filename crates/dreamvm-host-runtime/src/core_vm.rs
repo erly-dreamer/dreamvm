@@ -5086,36 +5086,13 @@ impl CoreOsMonService {
                 {
                     let detailed = matches!(det_w, EtfTerm::Atom(a) if a.as_str() == "true");
                     let per_cpu = matches!(per_w, EtfTerm::Atom(a) if a.as_str() == "true");
-                    let mut opts_vec = Vec::new();
-                    if detailed {
-                        opts_vec.push(Self::atom_etf("detailed"));
-                    }
-                    if per_cpu {
-                        opts_vec.push(Self::atom_etf("per_cpu"));
-                    }
-                    let opts_etf = if opts_vec.is_empty() {
-                        EtfTerm::Nil
-                    } else {
-                        EtfTerm::List {
-                            elements: opts_vec,
-                            tail: Box::new(EtfTerm::Nil),
-                        }
-                    };
                     let mut unmonitored = Arc::from([]);
                     let prev = match self.cpu_baseline(self_pid, client_pid) {
                         Some(prev) => prev,
                         None => &mut unmonitored,
                     };
                     let reply =
-                        dreamvm_bif_io::os_mon::cpu_sup_util_for_process(Some(&opts_etf), prev)
-                            .unwrap_or_else(|_| {
-                                EtfTerm::Tuple(vec![
-                                    Self::atom_etf("all"),
-                                    EtfTerm::SmallInteger(0),
-                                    EtfTerm::SmallInteger(0),
-                                    EtfTerm::Nil,
-                                ])
-                            });
+                        dreamvm_bif_io::os_mon::cpu_sup_util_for_process(detailed, per_cpu, prev);
                     return (reply, None);
                 }
                 (Self::atom_etf("ok"), Some(self.atoms.intern("badarg")))

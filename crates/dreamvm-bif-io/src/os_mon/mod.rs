@@ -17,9 +17,9 @@ pub use proc::{
     read_meminfo, read_proc_stat, sunify,
 };
 pub use util::{
-    OsMonOptionError, OsMonitorEnv, UtilResult, UtilValue, config_from_env,
-    cpu_sup_util_for_process, disksup_disk_data, disksup_disk_data_from, disksup_disk_info,
-    disksup_disk_info_from, disksup_disk_info_path, disksup_disk_info_path_from,
-    memory_total_alloc_bytes, memsup_memory_data_tuple, memsup_system_memory_data,
-    sample_snapshot as sample_util_snapshot, util_rel,
+    OsMonitorEnv, UtilResult, UtilValue, config_from_env, cpu_sup_util_for_process,
+    disksup_disk_data, disksup_disk_data_from, disksup_disk_info, disksup_disk_info_from,
+    disksup_disk_info_path, disksup_disk_info_path_from, memory_total_alloc_bytes,
+    memsup_memory_data_tuple, memsup_system_memory_data, sample_snapshot as sample_util_snapshot,
+    util_rel,
 };

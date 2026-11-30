@@ -920,31 +920,6 @@ mod shapers {
         ])
     }
 
-    fn parse_util_opts(opts: &EtfTerm) -> Result<(bool, bool), OsMonOptionError> {
-        let mut detailed = false;
-        let mut per_cpu = false;
-        let items = match opts {
-            EtfTerm::Nil => return Ok((detailed, per_cpu)),
-            EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
-            _ => return Err(OsMonOptionError::Badarg),
-        };
-        for item in items {
-            match item {
-                EtfTerm::Atom(a) if a.as_str() == "detailed" => detailed = true,
-                EtfTerm::Atom(a) if a.as_str() == "per_cpu" => per_cpu = true,
-                _ => return Err(OsMonOptionError::Badarg),
-            }
-        }
-        Ok((detailed, per_cpu))
-    }
-
-    /// Invalid `cpu_sup:util/1` option list.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum OsMonOptionError {
-        /// The option list is improper or contains an unsupported value.
-        Badarg,
-    }
-
     fn util_result_term(r: &UtilResult) -> EtfTerm {
         match r {
             UtilResult::One(d) => util_desc_term(d),
@@ -952,30 +927,22 @@ mod shapers {
         }
     }
 
-    /// Run `cpu_sup:util/0,1` against a calling process's previous sample.
+    /// Answer the `cpu_sup` worker's `{util, Detailed, PerCpu}` request
+    /// against a calling process's previous sample. OTP's `cpu_sup:util/1`
+    /// validates the option list before the request reaches the worker.
     ///
     /// Where no sample can be taken (a non-Linux host, or an unreadable
-    /// `/proc/stat`), the result is OTP's documented unavailable value:
-    /// `0` for `util/0` and `{all, 0, 0, []}` for `util/1`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OsMonOptionError::Badarg`] if `opts` is not a proper list of
-    /// recognized `cpu_sup:util/1` option atoms (`detailed`, `per_cpu`).
+    /// `/proc/stat`), the result is OTP's documented unavailable value
+    /// `{all, 0, 0, []}`.
     #[doc(hidden)]
     pub fn cpu_sup_util_for_process(
-        opts: Option<&EtfTerm>,
+        detailed: bool,
+        per_cpu: bool,
         previous: &mut std::sync::Arc<[crate::os_mon::CpuStat]>,
-    ) -> Result<EtfTerm, OsMonOptionError> {
-        let (detailed, per_cpu) = match opts {
-            Some(opts) => parse_util_opts(opts)?,
-            None => (false, false),
-        };
+    ) -> EtfTerm {
         match util::sample_with_previous(previous, detailed, per_cpu) {
-            Some(UtilResult::One(d)) if opts.is_none() => Ok(util_value_term(&d.busy)),
-            Some(result) => Ok(util_result_term(&result)),
-            None if opts.is_none() => Ok(integer_term(0)),
-            None => Ok(util_dummy()),
+            Some(result) => util_result_term(&result),
+            None => util_dummy(),
         }
     }
 
@@ -1146,26 +1113,11 @@ mod shapers {
             assert_eq!(integer(&fields[1]), Some(BigInt::from(disk.total_kib)));
             assert_eq!(integer(&fields[2]), Some(BigInt::from(disk.available_kib)));
         }
-
-        #[test]
-        fn cpu_util_options_require_a_proper_known_list() {
-            let options = list_of(vec![atom("detailed"), atom("per_cpu")]);
-            assert_eq!(parse_util_opts(&options), Ok((true, true)));
-            assert_eq!(
-                parse_util_opts(&atom("unknown")),
-                Err(OsMonOptionError::Badarg)
-            );
-            let improper = EtfTerm::List {
-                elements: vec![atom("detailed")],
-                tail: Box::new(atom("tail")),
-            };
-            assert_eq!(parse_util_opts(&improper), Err(OsMonOptionError::Badarg));
-        }
     }
 }
 
 pub use shapers::{
-    OsMonOptionError, OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
+    OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
     disksup_disk_data_from, disksup_disk_info, disksup_disk_info_from, disksup_disk_info_path,
     disksup_disk_info_path_from, memory_total_alloc_bytes, memsup_memory_data_tuple,
     memsup_system_memory_data,
