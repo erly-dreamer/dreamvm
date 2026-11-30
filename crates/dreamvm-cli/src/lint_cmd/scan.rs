@@ -64,6 +64,20 @@ struct NameCollector {
     thread_locals: HashSet<String>,
     /// Fn names carrying an eval-backed `#[import]` (no `inline`) attribute (L032).
     import_fns: HashSet<String>,
+    /// `(module, fn)` for imports declared inside an inline `mod`, so the
+    /// qualified call form `module::fn(..)` is recognized (L032).
+    import_quals: HashSet<(String, String)>,
+    /// Enclosing inline-module names while collecting.
+    mods: Vec<String>,
+}
+
+impl NameCollector {
+    fn add_import(&mut self, name: String) {
+        if let Some(owner) = self.mods.last() {
+            self.import_quals.insert((owner.clone(), name.clone()));
+        }
+        self.import_fns.insert(name);
+    }
 }
 
 impl<'ast> Visit<'ast> for NameCollector {
@@ -87,21 +101,32 @@ impl<'ast> Visit<'ast> for NameCollector {
 
     fn visit_item_fn(&mut self, i: &'ast syn::ItemFn) {
         if is_eval_import(&i.attrs) {
-            self.import_fns.insert(i.sig.ident.to_string());
+            self.add_import(i.sig.ident.to_string());
         }
         visit::visit_item_fn(self, i);
     }
 
-    fn visit_impl_item_fn(&mut self, i: &'ast syn::ImplItemFn) {
-        if is_eval_import(&i.attrs) {
-            self.import_fns.insert(i.sig.ident.to_string());
+    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        self.mods.push(i.ident.to_string());
+        visit::visit_item_mod(self, i);
+        self.mods.pop();
+    }
+
+    /// `#[beam_module]` declarations are body-less (`fn f(..) -> T;`), which
+    /// syn parses as `Item::Verbatim` rather than `ItemFn`.
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        if let syn::Item::Verbatim(tokens) = i
+            && let Ok(decl) = syn::parse2::<syn::ForeignItemFn>(tokens.clone())
+            && is_eval_import(&decl.attrs)
+        {
+            self.add_import(decl.sig.ident.to_string());
         }
-        visit::visit_impl_item_fn(self, i);
+        visit::visit_item(self, i);
     }
 }
 
 /// True for `#[import]` / `#[import(..)]` WITHOUT `inline` -- the eval-backed
-/// Rung 0. `#[import(inline)]` (Rung 1, in-process apply) is not the smell.
+/// isolated call. `#[import(process)]` (runs as the calling process) is not the smell.
 fn is_eval_import(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         let is_import = a
@@ -112,8 +137,8 @@ fn is_eval_import(attrs: &[syn::Attribute]) -> bool {
         if !is_import {
             return false;
         }
-        // Reject the `inline` rung: scan the attribute tokens for the ident.
-        !attr_tokens_contain_ident(a, "inline")
+        // Reject the `process` mode: scan the attribute tokens for the ident.
+        !attr_tokens_contain_ident(a, "process")
     })
 }
 
@@ -300,37 +325,41 @@ impl<'ast> Visit<'ast> for Scanner {
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
         // Native process entries: the closure argument is process code. Fiber
         // bodies additionally carry the suspension-specific `in_fiber` scope.
-        // Marking the whole call is harmless: the sibling arguments cannot
-        // trip a process-scoped rule.
+        // Only closure arguments get the scope; the callee and any other
+        // argument keep the incoming one. The match is on the constructor's
+        // spelling (`fiber` / `thread`), not on a resolved `ProcessSpec`.
         if let syn::Expr::Path(p) = &*c.func {
             let last = p.path.segments.last();
             let has_closure = c.args.iter().any(|a| matches!(a, syn::Expr::Closure(_)));
             let is_fiber_spawn = last.is_some_and(|s| s.ident == "fiber") && has_closure;
             let is_thread_spawn = last.is_some_and(|s| s.ident == "thread") && has_closure;
             if is_fiber_spawn || is_thread_spawn {
-                self.in_process += 1;
-            }
-            if is_fiber_spawn {
-                self.in_fiber += 1;
-            }
-            if is_fiber_spawn || is_thread_spawn {
-                visit::visit_expr_call(self, c);
-                if is_fiber_spawn {
-                    self.in_fiber -= 1;
+                visit::visit_expr(self, &c.func);
+                for arg in &c.args {
+                    if matches!(arg, syn::Expr::Closure(_)) {
+                        self.in_process += 1;
+                        self.in_fiber += u32::from(is_fiber_spawn);
+                        visit::visit_expr(self, arg);
+                        self.in_fiber -= u32::from(is_fiber_spawn);
+                        self.in_process -= 1;
+                    } else {
+                        visit::visit_expr(self, arg);
+                    }
                 }
-                self.in_process -= 1;
                 return;
             }
 
             let segs = path_segments(&p.path);
             self.check_call_path(&segs, p.path.span());
         }
+        self.check_persistent_term_args(c.args.iter());
         visit::visit_expr_call(self, c);
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         let method = m.method.to_string();
         let span = m.method.span();
+        self.check_persistent_term_args(m.args.iter());
 
         // L001: `block_on` in a fiber body.
         if self.in_fiber > 0 && method == "block_on" {
@@ -360,7 +389,11 @@ impl<'ast> Visit<'ast> for Scanner {
     // -- Paths (thread-local access) ---------------------------------------
 
     fn visit_expr_path(&mut self, p: &'ast syn::ExprPath) {
+        // `NAME` or `self::NAME` only: any other qualified path names another item.
+        // Shadowing by a local binding is not tracked (syntax-only scan).
         if self.in_fiber > 0
+            && (p.path.segments.len() == 1
+                || (p.path.segments.len() == 2 && p.path.segments[0].ident == "self"))
             && let Some(last) = p.path.segments.last()
             && self.names.thread_locals.contains(&last.ident.to_string())
         {
@@ -385,17 +418,32 @@ impl<'ast> Visit<'ast> for Scanner {
         }
         visit::visit_macro(self, m);
     }
-
-    // -- String literals (persistent_term:put in a loop) -------------------
-
-    fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
-        if self.in_loop > 0 && s.value().contains("persistent_term:put") {
-            self.emit("DVM-L030", s.span(), "persistent_term:put");
-        }
-    }
 }
 
 impl Scanner {
+    /// L030: a string-literal argument of a call or method call inside a
+    /// loop that names `persistent_term:put` (the eval target). A literal in
+    /// any other position is not evaluated.
+    fn check_persistent_term_args<'a>(&mut self, args: impl Iterator<Item = &'a syn::Expr>) {
+        if self.in_loop == 0 {
+            return;
+        }
+        for arg in args {
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = arg
+                && s.value().contains("persistent_term:put")
+            {
+                self.emit(
+                    "DVM-L030",
+                    s.span(),
+                    "call argument names persistent_term:put",
+                );
+            }
+        }
+    }
+
     /// Path-call rules: blocking I/O in a fiber, process-exit, spawn, ambient
     /// clock, and eval-backed `#[import]` in a loop.
     fn check_call_path(&mut self, segs: &[String], span: Span) {
@@ -418,11 +466,25 @@ impl Scanner {
             self.emit("DVM-L021", span, refs.join("::"));
         }
         // L032 (advisory): a call to a same-file eval-backed `#[import]` fn in a loop.
+        // Bare `f(..)` or the qualified `module::f(..)` of a declared import.
         if self.in_loop > 0
-            && let [only] = refs.as_slice()
-            && self.names.import_fns.contains(*only)
+            && let [.., last] = refs.as_slice()
+            && match refs.as_slice() {
+                [only] => self.names.import_fns.contains(*only),
+                // `module::eval::f(..)`: the isolated route of a declared import.
+                // `module::apply::f` and `module::fiber::f` run under the caller's pid.
+                [.., module, "eval", name] => self
+                    .names
+                    .import_quals
+                    .contains(&((*module).to_string(), (*name).to_string())),
+                [.., owner, name] => self
+                    .names
+                    .import_quals
+                    .contains(&((*owner).to_string(), (*name).to_string())),
+                [] => false,
+            }
         {
-            self.emit("DVM-L032", span, format!("{only}()"));
+            self.emit("DVM-L032", span, format!("{last}()"));
         }
     }
 }
@@ -455,6 +517,8 @@ const BLOCKING_TWINS: &[&str] = &[
     "memory_stats_blocking",
     "process_summary_blocking",
     "send_blocking",
+    "cast_blocking",
+    "reply_blocking",
     "summary_blocking",
     "multi_call_blocking",
 ];
@@ -742,15 +806,15 @@ mod tests {
             fires(pos, "DVM-L032"),
             "eval #[import] call in a loop must fire (raw)"
         );
-        // Negative: #[import(inline)] is Rung 1, not eval-backed.
+        // Negative: #[import(process)] runs as the caller, not an isolated call.
         let neg_inline = r#"
-            #[import(inline)]
+            #[import(process)]
             fn lookup(k: u32) -> u32 { 0 }
             fn hot() { for k in 0..3u32 { let _ = lookup(k); } }
         "#;
         assert!(
             !fires(neg_inline, "DVM-L032"),
-            "#[import(inline)] must not fire"
+            "#[import(process)] must not fire"
         );
         // Negative: the import called outside a loop.
         let neg_flat = r#"
@@ -833,5 +897,83 @@ mod tests {
     fn a_parse_error_is_surfaced_not_swallowed() {
         let bad = "fn f( {"; // not valid Rust
         assert!(scan_file(Path::new("t.rs"), bad).is_err());
+    }
+
+    #[test]
+    fn process_scope_covers_only_closure_arguments() {
+        let neg = r#"fn go() { ProcessSpec::thread(|env| {}, std::process::exit(1)); }"#;
+        assert!(!fires(neg, "DVM-L011"), "a sibling argument is host code");
+        let pos = r#"fn go() { ProcessSpec::thread(|env| { std::process::exit(1) }); }"#;
+        assert!(fires(pos, "DVM-L011"), "the closure body is process code");
+    }
+
+    #[test]
+    fn l002_needs_an_unqualified_thread_local_name() {
+        let src = |reference: &str| {
+            format!(
+                "thread_local! {{ static COUNTER: u32 = 0; }}
+                 fn go() {{ ProcessSpec::fiber(|env| {{ let _ = {reference}; }}); }}"
+            )
+        };
+        assert!(fires(&src("COUNTER"), "DVM-L002"));
+        assert!(fires(&src("self::COUNTER"), "DVM-L002"));
+        assert!(!fires(&src("other::COUNTER"), "DVM-L002"));
+    }
+
+    #[test]
+    fn l030_needs_the_literal_as_a_call_argument() {
+        let neg = r#"fn f() { for _ in 0..3 { let _doc = "persistent_term:put(k, v)"; } }"#;
+        assert!(!fires(neg, "DVM-L030"), "a bare literal is not evaluated");
+        let pos = r#"fn f(env: E) { loop { eval(env, "persistent_term:put(k, v)"); } }"#;
+        assert!(fires(pos, "DVM-L030"), "a call argument is evaluated");
+    }
+
+    #[test]
+    fn l032_sees_bodyless_beam_module_imports_and_qualified_calls() {
+        let src = |call: &str| {
+            format!(
+                "#[beam_module(\"lists\")]
+                 mod catalog {{ #[import] pub fn lookup(k: u32) -> u32; }}
+                 fn hot() {{ for k in 0..3u32 {{ let _ = {call}; }} }}"
+            )
+        };
+        assert!(fires(&src("catalog::lookup(k)"), "DVM-L032"));
+        assert!(!fires(&src("other::lookup(k)"), "DVM-L032"));
+        let process = "#[beam_module(\"lists\")]
+             mod catalog { #[import(process)] pub fn lookup(k: u32) -> u32; }
+             fn hot() { for k in 0..3u32 { let _ = catalog::lookup(k); } }";
+        assert!(!fires(process, "DVM-L032"));
+    }
+
+    #[test]
+    fn l032_follows_the_generated_route_modules() {
+        let src = |call: &str| {
+            format!(
+                "#[beam_module(\"lists\")]
+                 mod catalog {{ #[import] pub fn lookup(k: u32) -> u32; }}
+                 fn hot() {{ for k in 0..3u32 {{ let _ = {call}; }} }}"
+            )
+        };
+        assert!(fires(
+            &src("catalog::eval::lookup(&node, k, t)"),
+            "DVM-L032"
+        ));
+        // The same-pid routes are not isolated calls.
+        assert!(!fires(
+            &src("catalog::apply::lookup(&mut ctx, k)"),
+            "DVM-L032"
+        ));
+        assert!(!fires(
+            &src("catalog::fiber::lookup(&mut f, k)"),
+            "DVM-L032"
+        ));
+    }
+
+    #[test]
+    fn l020_covers_the_messaging_blocking_twins() {
+        for twin in ["cast_blocking", "reply_blocking"] {
+            let src = format!("async fn f(n: N) {{ n.{twin}(a, b); }}");
+            assert!(fires(&src, "DVM-L020"), "{twin} in async must fire");
+        }
     }
 }

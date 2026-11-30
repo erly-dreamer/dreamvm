@@ -82,9 +82,9 @@ pages are reserved, but `dreamvm check --lint` does not emit them yet.
 | `DVM-L012` | `spawn-outside-the-model` | built in | A bare OS-thread or Tokio-runtime spawn inside native process code. |
 | `DVM-L020` | `blocking-twin-in-wrong-tier` | built in | A blocking facade method, including `compile_and_load_blocking`, from async or scheduler code. |
 | `DVM-L021` | `ambient-clock-in-process` | built in | Direct wall or monotonic clock reads where the process environment should supply time. |
-| `DVM-L030` | `persistent-term-put-in-loop` | built in | A `persistent_term:put` evaluation inside a loop. |
+| `DVM-L030` | `persistent-term-put-in-loop` | built in | A call inside a loop whose string argument names `persistent_term:put` (a string heuristic; it does not check that the call evaluates Erlang). |
 | `DVM-L031` | `big-parent-pinned` | catalog only, advisory | A small borrowed slice that keeps a large binary alive. |
-| `DVM-L032` | `hot-eval-import` | built in, advisory | An eval-backed `#[import]` call inside a loop. Enable with `--advisory`. |
+| `DVM-L032` | `hot-eval-import` | built in, advisory | An isolated `#[import]` call (`name(..)`, `module::name(..)` or `module::eval::name(..)`) inside a loop. `#[import(process)]` and the `apply`/`fiber` routes are not flagged. Enable with `--advisory`. |
 | `DVM-L040` | `resource-lock-across-suspend` | catalog only | A resource guard held while a process waits or offloads work. |
 | `DVM-L041` | `env-from-drop` | built in | Process effects reached from a `Drop` implementation. |
 | `DVM-L042` | `resource-in-exit-reason` | catalog only | A resource retained by an exit reason sent to links or monitors. |
@@ -99,7 +99,13 @@ default warnings.
 
 The built-in checks recognize local syntax and scopes such as `#[bif]`,
 `ProcessSpec::fiber`, `ProcessSpec::thread`, `Drop`, async functions, and loops.
-They do not resolve method types or follow calls into another function. A
+Scopes are recognized by spelling: a call whose last path segment is `fiber` or
+`thread` and that has a closure argument opens process scope for that closure,
+and the `*_blocking` and `Env` effect checks match method names without
+resolving the receiver type, so a same-named method on an unrelated type is
+reported too. Thread-local access is matched by unqualified name, so a local
+variable that reuses the name of a `thread_local!` static is reported. They do
+not follow calls into another function. A
 blocking helper called indirectly from a fiber may therefore require ordinary
 code review even when the linter is quiet.
 

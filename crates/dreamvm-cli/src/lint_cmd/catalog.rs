@@ -104,8 +104,9 @@ different carrier, and even a pinned one shares its carrier with peers. A\n\
 `thread_local!` read/written from a fiber body therefore reaches state that\n\
 belongs to the CARRIER, not the process -- the value another fiber left behind.\n\
 \n\
-Flagged: a reference to a `thread_local!` static (declared in the same file)\n\
-from inside a fiber closure.\n\
+Flagged: an unqualified reference by name to a `thread_local!` static\n\
+(declared in the same file) from inside a fiber closure. A local variable with\n\
+the same name is not told apart.\n\
 \n\
 Blessed: hold per-process state in locals and the `Env`. Pinning makes this\n\
 safe-but-pointless today; keeping the discipline is what keeps the mobility\n\
@@ -167,9 +168,10 @@ which is the whole DREAM node. That is not let-it-crash; it is node murder: a\n\
 single native process reaches out and kills every other process, scheduler,\n\
 and distribution link on the machine.\n\
 \n\
-Flagged: a call to process::exit / process::abort / libc::exit anywhere in the\n\
-scanned crate. (Tier A does not prove reachability from process code; the\n\
-presence of the call in a linked native crate is the smell.)\n\
+Flagged: a call to process::exit / process::abort / libc::exit lexically inside\n\
+a `ProcessSpec::fiber` / `ProcessSpec::thread` closure or a `#[bif]` fn. The\n\
+same call in ordinary host code is not flagged, and Tier A does not follow calls\n\
+into other functions, so an exit reached through a helper needs review.\n\
 \n\
 Blessed: return an `ExitReason` from the process. The supervisor decides what\n\
 happens next -- restart, escalate, or stop -- and the node lives.",
@@ -212,11 +214,12 @@ cannot select the async twin automatically because the same facade handles are\n
 also valid on ordinary OS threads.\n\
 \n\
 Flagged: `call_blocking`, `compile_and_load_blocking`, `eval_blocking`,\n\
-`send_blocking`, `multi_call_blocking`, and typed introspection's `_blocking`\n\
-twins called inside an `async fn` or a `#[bif]` fn.\n\
+`send_blocking`, `cast_blocking`, `reply_blocking`, `multi_call_blocking`,\n\
+and typed introspection's `_blocking` twins called inside an `async fn` or a `#[bif]` fn.\n\
 \n\
 Blessed: use the async twin (`call`, `compile_and_load`, `eval`, `send`,\n\
-`call_nb`) so the task or process can suspend. Use `spawn_blocking` when async\n\
+`call_nb`, `cast`) so the task or process can suspend. `reply_blocking` has no\n\
+async twin: call `reply`, which is already synchronous and safe here. Use `spawn_blocking` when async\n\
 code must compose a synchronous API. The runtime boundary is the backstop; this\n\
 lint catches the common shapes before they ship.",
     },
@@ -246,7 +249,7 @@ are mockable, so a test can freeze or advance time under the process.",
         slug: "persistent-term-put-in-loop",
         tier: Tier::A,
         default: DefaultLevel::Warn,
-        title: "persistent_term:put evaluated inside a loop",
+        title: "string naming persistent_term:put passed to a call inside a loop",
         blessed: "compute once, put once; persistent_term is a read-mostly store",
         doc: "terms-and-codec.md",
         explain: "\
@@ -254,8 +257,9 @@ are mockable, so a test can freeze or advance time under the process.",
 delete can trigger a global GC. Doing it in a loop turns a read-mostly store\n\
 into an O(n * table) hot path and periodic global pauses.\n\
 \n\
-Flagged: a string literal naming `persistent_term:put` (the eval target) inside\n\
-a `loop`/`for`/`while`.\n\
+Flagged (a string heuristic): a string literal naming `persistent_term:put`\n\
+passed as an argument to any call or method call inside a `loop`/`for`/`while`.\n\
+The scanner does not check that the call evaluates Erlang.\n\
 \n\
 Blessed: build the value once and `put` it once. If you are writing per-\n\
 iteration, you want an ETS table or process state, not persistent_term.",
@@ -287,19 +291,23 @@ sub-binary views.",
         tier: Tier::A,
         default: DefaultLevel::Advisory,
         title: "eval-backed #[import] call inside a loop",
-        blessed: "hoist the eval out of the loop, or promote it to #[import(inline)]",
+        blessed: "hoist the call out of the loop, or use #[import(process)] where a process context is available",
         doc: "imports.md",
         explain: "\
-A Rung-0 `#[import]` is eval-backed: every call re-enters the evaluator. Inside\n\
-a loop that is the Rung-0-on-a-hot-path smell -- the interpreter tax paid once\n\
+An isolated `#[import]` call runs in a fresh BEAM helper process: every call\n\
+pays process creation and the evaluator. Inside a loop that cost is paid once\n\
 per iteration.\n\
 \n\
 Flagged (advisory, opt in with --advisory): a call inside a loop to a function\n\
-declared `#[import]` (without `inline`) in the same file.\n\
+declared plain `#[import]` (not `#[import(process)]`) in the same file, as\n\
+`name(..)`, `module::name(..)` or `module::eval::name(..)`. The\n\
+`module::apply::` and `module::fiber::` routes run as the caller and are not\n\
+flagged.\n\
 \n\
 Advisory until the eval bench pins the crossover threshold. Blessed: hoist the\n\
-eval out of the loop when the result is loop-invariant, or promote the import\n\
-to `#[import(inline)]` (Rung 1, in-process apply).",
+call out of the loop when the result is loop-invariant, or declare the import\n\
+`#[import(process)]` and call it from an exclusive process context (it runs as\n\
+the calling process).",
     },
     // -- Resources (02, substrate 1.8) -------------------------------------
     LintDef {
@@ -545,5 +553,16 @@ mod tests {
         assert!(page.contains("default: warn"));
         assert!(page.contains("#[allow(dreamvm::l010)]"));
         assert!(page.contains("lifecycle.md"));
+    }
+
+    #[test]
+    fn explanations_state_the_real_replacements_and_heuristics() {
+        let l020 = render_explain(find("DVM-L020").unwrap());
+        assert!(l020.contains("call `reply`"), "reply_blocking advice");
+        let l030 = render_explain(find("DVM-L030").unwrap());
+        assert!(l030.contains("string heuristic"));
+        let l032 = render_explain(find("DVM-L032").unwrap());
+        assert!(!l032.contains("import(inline)"), "the macro rejects inline");
+        assert!(l032.contains("#[import(process)]"));
     }
 }
