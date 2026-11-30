@@ -1379,6 +1379,52 @@ fn nif_nonneg_int64<'call>(
     })
 }
 
+/// The `Offset, Length` pair of `allocate_nif` and `advise_nif`: a non-number
+/// in either place raises badarg before any `{error, einval}` for a float, an
+/// out-of-range integer, or a negative value, as `allocate_nif_impl` and
+/// `advise_nif_impl` check.
+fn nif_offset_and_length<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    off_w: RawWord,
+    len_w: RawWord,
+) -> Result<(u64, u64), BifRet<'call>> {
+    let off = nif_nonneg_int64(ctx, atoms, off_w);
+    let len = nif_nonneg_int64(ctx, atoms, len_w);
+    match (off, len) {
+        (Ok(off), Ok(len)) => Ok((off, len)),
+        (Err(badarg), _) if badarg.is_err() => Err(badarg),
+        (_, Err(badarg)) if badarg.is_err() => Err(badarg),
+        (Err(einval), _) | (_, Err(einval)) => Err(einval),
+    }
+}
+
+/// Preallocate `len` bytes at `off` as OTP's Unix `efile_allocate` does:
+/// `fallocate`, then `posix_fallocate` if that fails (the C library can
+/// emulate it where the filesystem cannot), each retried on `EINTR`.
+#[cfg(target_os = "linux")]
+fn allocate_host_file(file: &File, off: u64, len: u64) -> Result<(), rustix::io::Errno> {
+    let fallocate = loop {
+        match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), off, len) {
+            Err(rustix::io::Errno::INTR) => {}
+            done => break done,
+        }
+    };
+    fallocate.or_else(|_| {
+        let (Ok(off), Ok(len)) = (libc::off_t::try_from(off), libc::off_t::try_from(len)) else {
+            return Err(rustix::io::Errno::FBIG);
+        };
+        loop {
+            match nix::fcntl::posix_fallocate(file, off, len) {
+                Err(nix::errno::Errno::EINTR) => {}
+                done => {
+                    break done.map_err(|e| rustix::io::Errno::from_raw_os_error(e as i32));
+                }
+            }
+        }
+    })
+}
+
 fn read_int_i64(heap: &HeapMut<'_>, w: RawWord) -> Option<i64> {
     if is_immediate_word(w) {
         return w.as_small();
@@ -3374,7 +3420,6 @@ fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
         CoreFileBacking::MemFs {
             fs, inode, cursor, ..
         } => {
-            let len = fs.read_inode(inode)?.len() as i64;
             let base = match mark {
                 SeekFrom::Start(pos) => {
                     *cursor = pos;
@@ -3384,7 +3429,10 @@ fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
                     .ok()
                     .and_then(|c| c.checked_add(delta))
                     .ok_or(PosixError::Einval)?,
-                SeekFrom::End(delta) => len.checked_add(delta).ok_or(PosixError::Einval)?,
+                SeekFrom::End(delta) => i64::try_from(fs.read_inode(inode)?.len())
+                    .ok()
+                    .and_then(|len| len.checked_add(delta))
+                    .ok_or(PosixError::Einval)?,
             };
             let pos = u64::try_from(base).map_err(|_| PosixError::Einval)?;
             *cursor = pos;
@@ -3535,15 +3583,10 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let (off, len) = match nif_offset_and_length(env.ctx, env.atoms, off_v.raw(), len_v.raw()) {
+        Ok(pair) => pair,
+        Err(ret) => return ret,
     };
-    let Some(len) = read_int_i64(&env.ctx.heap, len_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    if off < 0 || len < 0 {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
     let guard = res
         .inner
         .lock()
@@ -3556,13 +3599,11 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
     };
     #[cfg(target_os = "linux")]
     {
-        match rustix::fs::fallocate(
-            file,
-            rustix::fs::FallocateFlags::empty(),
-            off as u64,
-            len as u64,
-        ) {
-            Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+        match allocate_host_file(file, off, len) {
+            Ok(()) => {
+                res.counters.write_ops.fetch_add(1, Ordering::Relaxed);
+                BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+            }
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
                 alloc_error_atom(env.ctx, env.atoms, reason.as_str())
@@ -3571,7 +3612,7 @@ pub fn cbif_prim_file_allocate_3<'ctx, 'call, 'vm>(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = file;
+        let _ = (file, off, len);
         alloc_error_atom(env.ctx, env.atoms, "enotsup")
     }
 }
@@ -3588,15 +3629,10 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let (off, len) = match nif_offset_and_length(env.ctx, env.atoms, off_v.raw(), len_v.raw()) {
+        Ok(pair) => pair,
+        Err(ret) => return ret,
     };
-    let Some(len) = read_int_i64(&env.ctx.heap, len_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    if off < 0 || len < 0 {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
     let Some(adv_name) = atom_name_owned(env.atoms, adv_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -3627,12 +3663,7 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
             "no_reuse" => rustix::fs::Advice::NoReuse,
             _ => unreachable!("advice validated above"),
         };
-        match rustix::fs::fadvise(
-            file,
-            off as u64,
-            std::num::NonZeroU64::new(len as u64),
-            advice,
-        ) {
+        match rustix::fs::fadvise(file, off, std::num::NonZeroU64::new(len), advice) {
             Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
             Err(errno) => {
                 let reason = crate::fs::errno::errno_to_atom(errno);
@@ -3642,7 +3673,7 @@ pub fn cbif_prim_file_advise_4<'ctx, 'call, 'vm>(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (file, adv_name);
+        let _ = (file, off, len, adv_name);
         BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
     }
 }
@@ -5658,6 +5689,15 @@ mod tests {
                 .0;
             assert_eq!(got_slice, &payload[16..96]);
 
+            // A successful allocate_nif is a write op too (`enotsup` off Linux).
+            // The range lies inside the file, so its size stays 128.
+            let al = call_file(&mut owner, "allocate_nif", 3, &|_| {
+                vec![handle, RawWord::small(0), RawWord::small(64)]
+            });
+            #[cfg(target_os = "linux")]
+            assert_eq!(al, RawWord::atom(ATOM_OK));
+            let allocated = u64::from(al == RawWord::atom(ATOM_OK));
+
             // Counters incremented per-instance
             let id = owner
                 .with_bif_ctx(|ctx| read_cold_handle_in_heap(&ctx.heap, handle).unwrap())
@@ -5666,7 +5706,7 @@ mod tests {
             let res_arc = reg.get_file(id).unwrap();
             let snap = res_arc.snapshot_counters();
             assert_eq!(snap.read_ops, 1);
-            assert_eq!(snap.write_ops, 1);
+            assert_eq!(snap.write_ops, 1 + allocated);
             assert_eq!(snap.bytes_read, 80);
             assert_eq!(snap.bytes_written, 128);
 

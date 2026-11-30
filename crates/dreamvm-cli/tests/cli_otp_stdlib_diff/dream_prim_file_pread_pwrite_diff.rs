@@ -1,4 +1,5 @@
-//! Positioned raw-file semantics match the pinned OTP in both compositions.
+//! Positioned raw-file semantics, including `allocate` and `advise` argument
+//! errors, match the pinned OTP in both compositions.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -29,6 +30,14 @@ main([Dir]) ->
     emit(pwrite_bad_offset, call(fun() -> prim_file:pwrite(Fd, nope, <<"x">>) end)),
     emit(pwrite_float, call(fun() -> prim_file:pwrite(Fd, 1.0, <<"x">>) end)),
     emit(pwrite_big, call(fun() -> prim_file:pwrite(Fd, 1 bsl 64, <<"x">>) end)),
+    emit(allocate_atom, call(fun() -> file:allocate(Fd, nope, 1) end)),
+    emit(allocate_float, call(fun() -> file:allocate(Fd, 1.0, 1) end)),
+    emit(allocate_float_atom, call(fun() -> file:allocate(Fd, 1.0, nope) end)),
+    emit(allocate_big, call(fun() -> file:allocate(Fd, 0, 1 bsl 64) end)),
+    emit(allocate_negative, call(fun() -> file:allocate(Fd, -1, 1) end)),
+    emit(advise_float, call(fun() -> file:advise(Fd, 1.0, 1, normal) end)),
+    emit(advise_big_bad_advice, call(fun() -> file:advise(Fd, 1 bsl 64, 1, bogus) end)),
+    emit(advise_atom_bad_advice, call(fun() -> file:advise(Fd, nope, 1, bogus) end)),
 
     Tag = setelement(1, Fd, wrong_descriptor),
     Module = setelement(2, Fd, wrong_module),
@@ -141,7 +150,7 @@ fn prim_file_pread_pwrite_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        34,
+        42,
         "OTP positioned-I/O oracle incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file positioned I/O");
