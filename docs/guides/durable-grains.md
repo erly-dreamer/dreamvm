@@ -273,7 +273,7 @@ dropped at once; see [failed BEAM turns](#failed-beam-turns).)
   the handler. Reminders belong to the main copy: a turn running on a branch
   (while its node is cut off) gets `GrainError::MinorityPartition` instead.
 - `ctx.deactivate_on_idle()`: requests clean passivation once the current turn
-  commits and no further messages are queued.
+  ends, whether it commits or fails, and no further messages are queued.
 - `upcast(from_schema, raw_bytes)` and `upcast_entry(from_schema, entry_bytes)`:
   migrate stored snapshot and pending turn payloads step by step from
   `from_schema` to `from_schema + 1` before replay.

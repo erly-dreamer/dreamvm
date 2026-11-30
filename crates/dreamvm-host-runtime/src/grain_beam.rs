@@ -6450,11 +6450,13 @@ fn impl_actor_commit_turn<'call>(
 }
 
 /// What a BEAM grain does once a turn ends, committed or failed: a retiring activation, or
-/// one whose turn asked to passivate, passivates once its outermost turn is done.
+/// one whose turn asked to passivate, passivates once its outermost turn is done. The
+/// request stays set until a passivation freezes the grain, so a busy grain tries again
+/// after its next turn.
 fn after_turn(actor: &BeamGrainActor, remaining_depth: usize) -> &'static str {
     if remaining_depth == 0
         && (actor.retiring.load(Ordering::Acquire)
-            || actor.deactivate_requested.swap(false, Ordering::AcqRel))
+            || actor.deactivate_requested.load(Ordering::Acquire))
     {
         "passivate_now"
     } else {
@@ -6620,6 +6622,8 @@ fn impl_actor_check_idle_passivate<'call>(
             }
             return env.ret_atom_str("not_idle");
         }
+        // This passivation answers a request from a turn.
+        actor.deactivate_requested.store(false, Ordering::Release);
         cell.forwarding.begin_freeze();
         // Passivation saves the main copy, never a branch state.
         cell.restore_main_state();

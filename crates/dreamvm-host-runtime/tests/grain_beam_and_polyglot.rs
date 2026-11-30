@@ -2337,6 +2337,62 @@ fn beam_passivation_callback_failure_keeps_the_grain() {
     );
 }
 
+/// A passivation request whose turn fails while more mail waits holds until the grain is
+/// idle: the queued turn runs, then the grain passivates.
+#[test]
+fn beam_passivation_request_waits_out_queued_mail() {
+    let source = r#"
+-module(busy_passivate).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, passivate/1, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({request_and_fail, Driver}, _From, _S) ->
+    ok = dreamvm_grain:passivate(),
+    Driver ! {holding, self()},
+    receive go -> ok end,
+    {error, boom};
+handle_call(get, _From, S) ->
+    {reply, S}.
+
+passivate(S) ->
+    persistent_term:put(busy_passivate_ran, true),
+    {ok, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(busy_passivate, #{durability => none}),
+    Self = self(),
+    Key = {busy_passivate, <<"k">>},
+    spawn(fun() -> Self ! {first, dreamvm_grain:call(Key, {request_and_fail, Self})} end),
+    Grain = receive {holding, G} -> G after 2000 -> erlang:error(no_hold) end,
+    Second = spawn(fun() -> Self ! {second, dreamvm_grain:call(Key, get)} end),
+    ok = wait_waiting(Second, 10000),
+    Grain ! go,
+    {error, boom} = receive {first, R1} -> R1 after 2000 -> erlang:error(no_first) end,
+    0 = receive {second, R2} -> R2 after 2000 -> erlang:error(no_second) end,
+    wait_passivated(100).
+
+wait_waiting(Pid, 0) -> erlang:error({not_waiting, erlang:process_info(Pid, status)});
+wait_waiting(Pid, N) ->
+    case erlang:process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_waiting(Pid, N - 1)
+    end.
+
+wait_passivated(0) -> not_passivated;
+wait_passivated(N) ->
+    case persistent_term:get(busy_passivate_ran, false) of
+        true -> ok;
+        false -> timer:sleep(10), wait_passivated(N - 1)
+    end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("busy_passivate", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "busy_passivate", "run");
+}
+
 /// A grain process whose activation was aborted while it booted is told to stop, not to
 /// enter its message loop.
 #[test]

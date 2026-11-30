@@ -2531,6 +2531,11 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                     .store(current_monotonic_ms(), Ordering::Release);
                 let res = self.execute_sync_reminder(delivery);
                 self.retire_if_fenced();
+                if self.alive.load(Ordering::Acquire)
+                    && self.ctx.deactivate_requested.swap(false, Ordering::AcqRel)
+                {
+                    let _ = self.passivate_now();
+                }
                 if let Some(ack) = ack_tx {
                     ack.resolve(res.map(|()| Vec::new()));
                 }

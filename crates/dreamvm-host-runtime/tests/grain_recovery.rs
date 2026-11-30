@@ -3651,3 +3651,61 @@ async fn blocking_reconcile_on_a_current_thread_runtime_is_refused() {
         other => panic!("expected a refusal, got {other:?}"),
     }
 }
+
+/// A grain whose reminder handler asks to passivate.
+struct PassivatingReminder;
+
+impl SyncGrainSpec for PassivatingReminder {
+    const GRAIN_TYPE: &'static str = "passivating_reminder";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+    type Key = String;
+    type State = u32;
+    type Call = ();
+    type Reply = u32;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> u32 {
+        0
+    }
+
+    fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<u32, GrainError> {
+        Ok(ctx.state(|n| *n))
+    }
+
+    fn handle_cast((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.schedule_reminder(
+            "sleep",
+            ReminderSchedule::OneShot { due_epoch_ms: 1 },
+            Vec::new(),
+        )?;
+        Ok(())
+    }
+
+    fn on_reminder(
+        _reminder: ReminderDelivery,
+        ctx: &SyncGrainCtx<Self>,
+    ) -> Result<(), GrainError> {
+        ctx.update(|n| *n += 1);
+        ctx.deactivate_on_idle();
+        Ok(())
+    }
+}
+
+#[test]
+fn a_reminder_turn_can_request_passivation() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let host = GrainHost::get_or_init_for_atoms(&atoms);
+    host.register_sync_grain::<PassivatingReminder>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host
+        .sync_grain::<PassivatingReminder>("k")
+        .expect("grain reference");
+    grain.cast(()).expect("schedule");
+    let passivations = host.info().total_passivations;
+    assert_eq!(host.tick_due_reminders(1), 1);
+    assert_eq!(host.info().total_passivations, passivations + 1);
+    assert_eq!(host.info().active_grains, 0);
+    // The passivation saved the reminder turn's state.
+    assert_eq!(grain.call_blocking((), Duration::from_secs(1)), Ok(1));
+}
