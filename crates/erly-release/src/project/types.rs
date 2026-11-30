@@ -79,12 +79,17 @@ pub enum DepSource {
     /// The default when a dep is declared with only a version requirement
     /// (`{:phoenix, "~> 1.7"}`, `{cowboy, "2.9.0"}`,
     /// `gleam_stdlib = ">= 0.34.0"`) or as a bare atom (`{deps, [cowboy]}`).
+    /// A rebar3 dependency declared under a hex alias
+    /// (`{dep, {pkg, hex_name}, "1.0"}`) is `Registry` too; the hex package
+    /// name is not recorded.
     Registry,
     /// A git-sourced dependency.
     ///
     /// `reference` is the pinned ref (tag / branch / commit / shorthand)
     /// when the manifest declares one, else `None` (the build tool then
-    /// resolves the default branch).
+    /// resolves the default branch). A rebar3 `git_subdir` dependency is
+    /// reported by its repository URL and ref; the subdirectory is not
+    /// part of this declared view.
     Git {
         /// Clone URL. For the Mix `github: "owner/repo"` shorthand this is
         /// the `owner/repo` slug verbatim, not an expanded `https://...`
@@ -105,6 +110,8 @@ pub enum DepSource {
     /// in detail. The string is the source-kind tag as it appeared in the
     /// manifest: an unrecognised rebar3 or Gleam source tag, or a Mix source
     /// option (`git`, `github`, `path`) whose value is not a string literal.
+    /// A rebar3 `git`, `git_subdir`, `hg` or `path` source tuple without a
+    /// string URL or path is `Unknown` with that tag.
     /// A Mix Git dependency that names more than one of `branch:`, `ref:`
     /// and `tag:`, or one whose value is not a string literal, is also
     /// `Unknown` with its source option key: Mix rejects it.

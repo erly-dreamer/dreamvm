@@ -24,13 +24,22 @@ pub enum ProjectError {
     #[error("failed to parse gleam.toml: {detail}")]
     GleamConfigParse { detail: String },
 
+    /// `rebar.config` is not a sequence of Erlang terms that
+    /// `file:consult/1` accepts; rebar3 refuses to read such a file too.
+    #[error("failed to parse `{path}`: {source}")]
+    Rebar3ConfigParse {
+        path: PathBuf,
+        #[source]
+        source: erly_etf::consult::ParseError,
+    },
+
     /// The `mix.exs` scan found no `app:` atom literal AND the root path has
     /// no UTF-8 final component (none at all, or a non-UTF-8 one), so the
     /// directory-name fallback failed.
     #[error("could not determine Mix app name at `{root}`")]
     MixAppNameUnknown { root: PathBuf },
 
-    /// No `.app.src` file was readable AND the directory name was
+    /// No `.app.src` file declares an application AND the directory name was
     /// non-UTF-8 (so neither the config nor the directory-name fallback can
     /// supply a name).
     #[error("could not determine rebar3 app name at `{root}`")]

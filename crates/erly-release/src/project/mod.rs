@@ -60,11 +60,13 @@
 //! Detection works on machines without `mix`, `rebar3`, or `gleam`
 //! installed.
 //!
-//! Detection is heuristic: build configuration files are read as text and
-//! scanned for known shapes. Config that computes values dynamically (a
-//! `mix.exs` whose `project/0` or `deps` list is built by function calls,
-//! a `rebar.config` that uses macros) is not evaluated; [`detect_mix`]
-//! documents exactly which `mix.exs` forms it reads. Callers that need
+//! Detection reads build configuration without running it. `rebar.config`
+//! and `.app.src` files are Erlang terms and are read as rebar3 reads them;
+//! `mix.exs` is Elixir code, scanned as text for known shapes. Config that
+//! computes values dynamically (a `mix.exs` whose `project/0` or `deps`
+//! list is built by function calls, a `rebar.config.script`) is not
+//! evaluated; [`detect_mix`] documents exactly which `mix.exs` forms it
+//! reads. Callers that need
 //! exact resolution of such configs should use [`crate::project_probe`].
 
 mod detect;
