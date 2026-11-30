@@ -60,11 +60,15 @@ Session = trace:session_create(bounded_trace, TracerPid, #{budget => {max_queue,
 {dropped, Dropped} = trace:info(Session, trace, dropped).
 ```
 
-The budget is checked when each event is produced, against the tracer's
-mailbox as last sampled plus the events already on their way to it, so
-events produced at the same moment on different schedulers can overshoot
-it by a few. It applies to session events for a tracer process; a tracer
-port or tracer module is not budgeted.
+The budget is a sampled admission check, not a hard bound. Each scheduler
+admits an event when the tracer's mailbox, as sampled during that
+scheduler's current turn, plus the events that turn has already produced
+for it, is below `max_queue`. Schedulers do not reserve room from each
+other, so each one running a traced process can deliver up to a full
+budget before the tracer reads anything. The check covers call, return,
+send, receive, spawn, and link events to a tracer process. Exit,
+scheduling, garbage-collection, port, and sequential trace events, and
+events for a tracer port or tracer module, are not counted or dropped.
 
 See [Profiling on DREAM](../reference/operations/profiling.md) for trace
 match-spec details and profiler recipes, and
@@ -159,6 +163,31 @@ exit reason, not in this map:
 ```erlang
 {ok, IncidentMap} = dreamvm:incident_info(1).
 ```
+
+An incident map has these keys: `incident_id`, `crashed_pid`, `reason` (the
+exit reason as a charlist), `recent_senders` (pids), `senders_verdict` (a
+charlist saying how complete that list is), `context_id` and
+`causal_ingress` (the causal context's integer id and route label, or
+`undefined`), `causal_hops_len`, and `lineage_len`.
+
+To follow one request across processes, tag it with a causal context.
+`dreamvm:context(Route)` tags the calling process and returns
+`{ok, ContextId}`; the processes it sends to and spawns inherit the
+context. `Route` is a label (an atom, charlist, or binary) or a map with an
+optional `route` label. `dreamvm:context_info/1` reads a context back by
+its id, by pid, as `self`, or as `all`:
+
+```erlang
+{ok, Id} = dreamvm:context(<<"checkout">>),
+{ok, #{context_id := Id, ingress_route := "checkout"}} = dreamvm:context_info(Id).
+```
+
+`dreamvm_debug:arm_context({Module, Function, Arity}, Options)` instead gives
+a process a fresh context whenever it calls that function, until the rule
+expires. `Options` is a route label or a map with an optional `route` label
+and an optional `ttl_ms` lifetime in milliseconds (a positive integer,
+`300000` by default). An option that is present with the wrong type raises
+`badarg` rather than falling back to its default.
 
 Export an incident bundle from the CLI with `dreamvm debug export` to share or
 replay outside the live node.

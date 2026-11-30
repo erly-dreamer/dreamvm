@@ -192,10 +192,13 @@ trace:function(Session, {my_module, work, 1}, true, [local]).
 
 Pass `#{budget => {max_queue, N}}` (or `[{budget, {max_queue, N}}]`) to
 `trace:session_create/3` to drop a session's trace events while its tracer
-process already holds `N` messages. Each event is admitted against the
-tracer's sampled mailbox length plus the events already queued for it, so
-events produced concurrently on several schedulers can exceed `N` slightly;
-tracer ports and tracer modules are not budgeted. Query
+process holds `N` messages. Each scheduler admits an event against the
+tracer's mailbox length sampled in its current turn plus the events that
+turn already produced for it, without reserving room from other
+schedulers, so the tracer can receive up to `N` per scheduler running
+traced processes before it reads. Call, return, send, receive, spawn, and
+link events are budgeted; exit, scheduling, garbage-collection, port, and
+sequential trace events, and tracer ports and tracer modules, are not. Query
 `trace:info(Session, trace, dropped)` or `trace:session_info(Session)` to
 inspect the dropped count and configured queue limit.
 
