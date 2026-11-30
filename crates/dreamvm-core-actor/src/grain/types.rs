@@ -3,7 +3,7 @@
 use core::fmt;
 use core::time::Duration;
 
-use erly_symbols::{Atom, AtomError};
+use erly_symbols::{Atom, AtomError, NodeName};
 
 /// Default bounded concurrent activations per node for `ActivationMode::Single`.
 pub const DEFAULT_MAX_CONCURRENT_ACTIVATIONS: u32 = 256;
@@ -541,6 +541,12 @@ pub enum GrainError {
     ReplayDiverged {
         turn_seq: u64,
     },
+    /// Cluster node `node` hosts the durable grain type `grain_type` with a different store
+    /// than this node, so an activation here could read state older than that node wrote.
+    StoreMismatch {
+        grain_type: Atom,
+        node: NodeName,
+    },
 }
 
 impl fmt::Display for GrainError {
@@ -587,6 +593,13 @@ impl fmt::Display for GrainError {
             Self::ReplayDiverged { turn_seq } => write!(
                 f,
                 "replayed journal turn {turn_seq} asked for different effects than it recorded"
+            ),
+            Self::StoreMismatch { grain_type, node } => write!(
+                f,
+                "node {node} hosts durable grain type {grain_type} with a different store; \
+                 every node that hosts it must register it with one shared store",
+                node = node.as_str(),
+                grain_type = grain_type.as_str()
             ),
             Self::ReconcileRefused(ReconcileRefusal::OwnTurn) => {
                 f.write_str("cannot reconcile a grain's branches from inside one of its own turns")

@@ -2335,6 +2335,10 @@ mod reconcile_commit {
     }
 
     impl GrainStorageAdapter for Interposed {
+        fn store_id(&self) -> dreamvm_core_actor::grain::StoreId {
+            self.inner.store_id()
+        }
+
         fn fence_bump_and_load(
             &self,
             key: &GrainKey,

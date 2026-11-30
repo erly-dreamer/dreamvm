@@ -32,9 +32,9 @@ pub use dreamvm_host_runtime::grain_host::{
     PartitionPolicy, PassivationOutcome, QuorumLease, ReconcileRefusal, ReentrancyGate,
     ReentrancyPolicy, ReminderDelivery, ReminderId, ReminderRecord, ReminderSchedule,
     ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
-    StaleEpoch, StatelessWorkerPool, StorageError, SyncGrainCtx, SyncGrainRef, SyncGrainSpec,
-    build_snapshot_record, decode_grain_bytes, encode_grain_bytes, filter_should_journal,
-    wake_with_schema_upcast,
+    StaleEpoch, StatelessWorkerPool, StorageError, StoreId, SyncGrainCtx, SyncGrainRef,
+    SyncGrainSpec, build_snapshot_record, decode_grain_bytes, encode_grain_bytes,
+    filter_should_journal, wake_with_schema_upcast,
 };
 #[cfg(feature = "tokio")]
 pub use dreamvm_host_runtime::grain_host::{GrainCall, GrainCtx, GrainRef, GrainSpec};
@@ -53,7 +53,10 @@ pub use dreamvm_host_runtime::grain_host::cluster_node_slot;
 ///
 /// Every node that can host a durable grain type must register it with one shared store:
 /// each activation reads the store of the node it starts on, so with a store per node a
-/// grain that later activates on another node reads that node's older state.
+/// grain that later activates on another node reads that node's older state. Lease
+/// heartbeats compare each durable type's [`StoreId`], and a node
+/// that finds a connected peer storing the type elsewhere refuses to activate its grains
+/// with [`GrainError::StoreMismatch`].
 ///
 /// # Errors
 ///

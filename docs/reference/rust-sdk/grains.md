@@ -18,7 +18,7 @@ rationale and workload selection, see
 
 | Cargo feature combination | Exposed `dreamvm::grain` surface |
 | --- | --- |
-| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `HotGrainSnapshot`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info`, `GrainHost::top_hot_grains`, `GrainHost::rewrite_grain_type` |
+| `grains` (including synchronous `--no-default-features --features beam-core,grains`) | `SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`, `GrainHost`, `GrainHostInfo`, `HotGrainSnapshot`, `GrainOptions`, `GrainKey`, `GrainId`, `GrainCodec`, `GrainStorageAdapter`, `StoreId`, `InMemoryGrainStore`, `FsWalGrainStore`, `FsWalConfig`, `ReminderSchedule`, `GrainError`, `StorageError`, `StaleEpoch`, `Node::register_sync_grain`, `Node::sync_grain`, `Node::grain_host`, `Node::grain_info`, `GrainHost::top_hot_grains`, `GrainHost::rewrite_grain_type` |
 | `grains` + `tokio` (included in `actors,grains` and `full`) | Adds async `GrainSpec`, `GrainCtx`, `GrainRef`, `GrainCall`, `Node::register_grain`, `Node::register_grain_blocking`, `Node::register_grain_in_memory`, `Node::grain`, `Node::grain_blocking`, `Node::call_dynamic_grain`, `Node::cast_dynamic_grain`, `GrainCtx::call_dynamic_grain`, `GrainCtx::cast_dynamic_grain`, `GrainHost::call_dynamic_grain`, `GrainHost::call_dynamic_grain_with_id`, `GrainHost::cast_dynamic_grain`, `GrainHost::reconcile_branches`, `GrainHost::reconcile_branches_blocking` |
 | `grains` + `cluster` + `tokio` (included in `actors,cluster,grains` and `full`) | Adds `enable_cluster_grains`, `GrainRef::migrate_to`, `ClusterGrainCoordinator`, `ClusterGrainResidence`, `ConsistentHashRing`, `RingMember`, `GrainCacheHint`, `TurnExecutionMode`, `cluster_node_slot` |
 
@@ -261,7 +261,12 @@ configurations without Tokio:
   enables distributed consistent-hash grain routing, residence caching, and live
   migration on `vm`. Every node that can host a durable grain type registers it
   with one shared store; with a store per node, a grain that later activates on
-  another node reads that node's older state.
+  another node reads that node's older state. Lease heartbeats carry each
+  node's `StoreId` per durable grain type, and a node that learns a connected
+  peer stores one of its durable types elsewhere refuses to activate grains of
+  that type with `GrainError::StoreMismatch`. Running grains keep serving; only
+  voters answer heartbeats, so nodes outside `configured_voters` are compared
+  only with voters, and types with `DurabilityMode::None` are never compared.
 
 ### On `GrainHost`, `GrainHostInfo`, and `HotGrainSnapshot`
 
@@ -387,6 +392,15 @@ configurations without Tokio:
 
 Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'static`):
 
+- `store_id(&self) -> StoreId`: names the records the adapter reads and
+  writes. Two adapters return the same ID exactly when they share those
+  records, and an adapter returns the same ID after a restart. Create a
+  `StoreId::random()` once, when the adapter first initializes its database,
+  persist it there (for example as a row), and return that stored ID from then
+  on. `InMemoryGrainStore` mints a random ID per store, so nodes share it only
+  by sharing the store; `FsWalGrainStore` keeps its ID in a `store.id` file in
+  its directory.
+
 - `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
   atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns
   `(epoch, snapshot, journal, reminders)`.
@@ -455,4 +469,5 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, a BEAM grain activation or `merge/3` that failed for a reason with no variant of its own (the message includes the reason), or a BEAM grain process that exited, for example killed by another process, while running the call (the call is not retried; calls it had not started get `GrainNotFound`, and sending one again activates the grain anew) |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
 | `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), or `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`) |
+| `StoreMismatch { grain_type, node }` | Cluster node `node` hosts the durable grain type `grain_type` with a different store than this node, so activating one of its grains here could read state older than that node wrote; register the type with one store shared by every node that hosts it |
 | `ReplayDiverged { turn_seq }` | Recovery replayed journal turn `turn_seq` of an Erlang or Elixir grain, and the callback asked for different effects than the turn recorded, or a recorded result could not be read back, so activation fails instead of running unrecorded effects |

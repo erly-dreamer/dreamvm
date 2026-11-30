@@ -13,10 +13,10 @@ use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, DEFAULT_LEASE_TTL,
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, GrainDirectory, GrainEpoch, GrainError,
     GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
-    PartitionPolicy, QuorumLease,
+    PartitionPolicy, QuorumLease, StoreId,
 };
 use dreamvm_core_word::RawWord;
-use erly_symbols::NodeName;
+use erly_symbols::{Atom, NodeName};
 
 use super::protocol::{
     ClusterGrainResidence, GrainCacheHint, GrainProbeReq, GrainProbeResp, HandoffFrame,
@@ -383,10 +383,15 @@ impl ClusterGrainCoordinator {
         epoch
     }
 
-    /// Build a [`LeaseHeartbeatReq`] to send to connected cluster voters at `now_ms`.
-    /// Use increasing send times to start new renewal rounds.
+    /// Build a [`LeaseHeartbeatReq`] to send to connected cluster voters at `now_ms`, naming
+    /// the store of each durable grain type this node hosts. Use increasing send times to
+    /// start new renewal rounds.
     #[must_use]
-    pub fn build_lease_heartbeat(&self, now_ms: u64) -> LeaseHeartbeatReq {
+    pub fn build_lease_heartbeat(
+        &self,
+        now_ms: u64,
+        durable_stores: Vec<(Atom, StoreId)>,
+    ) -> LeaseHeartbeatReq {
         let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         let epoch = ring.ring_view_epoch();
         let mut round = self
@@ -403,12 +408,18 @@ impl ClusterGrainCoordinator {
             from_creation: self.local_member.creation,
             ring_view_epoch: epoch,
             sent_at_ms: now_ms,
+            durable_stores,
         }
     }
 
-    /// Respond to an inbound [`LeaseHeartbeatReq`] if `local_member` is a configured voter.
+    /// Respond to an inbound [`LeaseHeartbeatReq`] if `local_member` is a configured voter,
+    /// naming the store of each durable grain type this node hosts.
     #[must_use]
-    pub fn handle_lease_heartbeat(&self, req: &LeaseHeartbeatReq) -> Option<LeaseHeartbeatAck> {
+    pub fn handle_lease_heartbeat(
+        &self,
+        req: &LeaseHeartbeatReq,
+        durable_stores: Vec<(Atom, StoreId)>,
+    ) -> Option<LeaseHeartbeatAck> {
         if !self.configured_voters.contains(&self.local_member.node) {
             return None;
         }
@@ -417,6 +428,7 @@ impl ClusterGrainCoordinator {
             voter_creation: self.local_member.creation,
             ring_view_epoch: self.ring_view_epoch(),
             echoed_sent_at_ms: req.sent_at_ms,
+            durable_stores,
         })
     }
 
@@ -663,7 +675,8 @@ impl ClusterGrainCoordinator {
         hint.apply_to_directory(&self.directory)
     }
 
-    /// Convert a [`ForwarderReply`] from a local [`ForwardingBuffer`] stub into a wire
+    /// Convert a [`ForwarderReply`] from a local
+    /// [`ForwardingBuffer`](dreamvm_core_actor::grain::ForwardingBuffer) stub into a wire
     /// [`GrainCacheHint`].
     #[must_use]
     pub fn hint_from_forwarder_reply(

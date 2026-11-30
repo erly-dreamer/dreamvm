@@ -5529,6 +5529,10 @@ mod info_reading_store {
     use super::InfoReadingStore;
 
     impl GrainStorageAdapter for InfoReadingStore {
+        fn store_id(&self) -> dreamvm_core_actor::grain::StoreId {
+            self.inner.store_id()
+        }
+
         fn fence_bump_and_load(
             &self,
             key: &GrainKey,

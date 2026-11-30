@@ -188,8 +188,38 @@ pub struct ListKeysPage {
     pub next_cursor: Option<u64>,
 }
 
+/// Names the stored records a [`GrainStorageAdapter`] reads and writes, so cluster nodes can
+/// tell whether they share them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StoreId(pub u128);
+
+impl StoreId {
+    /// A new random ID, for a store to persist the first time it initializes its records.
+    #[must_use]
+    pub fn random() -> Self {
+        use std::hash::{BuildHasher, Hasher};
+        // Each `RandomState` carries fresh random keys from the standard library.
+        let half = || {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u8(0);
+            hasher.finish()
+        };
+        Self((u128::from(half()) << 64) | u128::from(half()))
+    }
+}
+
 /// Epoch-fenced storage contract backing durable grains, reminders, and availability branches.
 pub trait GrainStorageAdapter: Send + Sync + 'static {
+    /// The ID of the records this adapter reads and writes. Two adapters return the same ID
+    /// exactly when they share those records, and an adapter returns the same ID after a
+    /// restart. Cluster nodes compare it for every durable grain type they both host and
+    /// refuse to activate a grain whose type another node stores elsewhere.
+    ///
+    /// A custom adapter creates a [`StoreId::random`] once, when it first initializes its
+    /// records, persists it with them (for example as a row in its database), and returns
+    /// that stored ID from then on.
+    fn store_id(&self) -> StoreId;
+
     /// Atomically bump `max_epoch = max(max_epoch + 1, min_next_epoch)` and load the
     /// latest snapshot, trailing journal entries, and active reminders.
     /// Returns an error when the fence cannot advance.

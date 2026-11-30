@@ -41,8 +41,8 @@ pub use dreamvm_core_actor::grain::{
     MemFaultInjector, PartitionPolicy, PassivationOutcome, QuorumLease, ReconcileRefusal,
     ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule,
     ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord,
-    StaleEpoch, StatelessWorkerPool, StorageError, build_snapshot_record, filter_should_journal,
-    wake_with_schema_upcast,
+    StaleEpoch, StatelessWorkerPool, StorageError, StoreId, build_snapshot_record,
+    filter_should_journal, wake_with_schema_upcast,
 };
 use dreamvm_core_word::{AtomTable, RawWord};
 use dreamvm_nif::Bytes;
@@ -299,6 +299,7 @@ mod effect_error {
     use dreamvm_core_actor::grain::{
         GrainError, ReconcileRefusal, ReminderId, StaleEpoch, StorageError,
     };
+    use erly_symbols::{Atom, NodeName};
 
     pub(super) fn encode(err: &GrainError, out: &mut Vec<u8>) {
         match err {
@@ -366,6 +367,11 @@ mod effect_error {
             GrainError::ReplayDiverged { turn_seq } => {
                 out.push(16);
                 ints(&[*turn_seq], out);
+            }
+            GrainError::StoreMismatch { grain_type, node } => {
+                out.push(17);
+                text(grain_type.as_str(), out);
+                text(node.as_str(), out);
             }
         }
     }
@@ -461,6 +467,10 @@ mod effect_error {
                 _ => return None,
             }),
             16 => GrainError::ReplayDiverged { turn_seq: r.u64()? },
+            17 => GrainError::StoreMismatch {
+                grain_type: Atom::from_utf8(r.text()?.as_bytes()).ok()?,
+                node: NodeName::parse(&r.text()?).ok()?,
+            },
             _ => return None,
         };
         r.0.is_empty().then_some(err)
@@ -6455,6 +6465,9 @@ struct ClusterHostState {
     /// Keys whose branches this node wrote, to merge into their running main copies once
     /// the node is back in the majority.
     heal_merges: Mutex<HealMerges>,
+    /// The durable grain types each connected peer hosts with a store other than this
+    /// node's, from that peer's last heartbeat. Activating one of them here is refused.
+    store_conflicts: Mutex<HashMap<NodeName, Vec<Atom>>>,
 }
 
 /// How many heal merges one node runs at a time.
@@ -8481,6 +8494,7 @@ impl GrainHost {
             )?;
             (GrainEpoch(1), driver)
         } else {
+            self.check_shared_store(key, options)?;
             let creation = self.local_creation();
             let seq = self.bump_seq() as u32;
             // No activation of `key` runs here, and the claim keeps another from starting,
@@ -8671,6 +8685,7 @@ impl GrainHost {
                     (0, self.local_creation())
                 }
             };
+            self.check_shared_store(key, options)?;
             let seq = self.bump_seq() as u32;
             // No activation of `key` runs here, and the claim keeps another from starting,
             // so a cached residence of this registry's activation is stale: clear it so the
@@ -9887,6 +9902,7 @@ impl GrainHost {
             handoff_hints: Mutex::new(HashMap::new()),
             lease_ticker_started: AtomicBool::new(false),
             heal_merges: Mutex::new(HealMerges::default()),
+            store_conflicts: Mutex::new(HashMap::new()),
         });
         *self
             .cluster_state
@@ -9987,11 +10003,17 @@ impl GrainHost {
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     async fn renew_cluster_lease_once(self: &Arc<Self>, cs: &Arc<ClusterHostState>) {
         let now_ms = current_epoch_ms();
-        let hb_req = cs.coord.build_lease_heartbeat(now_ms);
+        let hb_req = cs
+            .coord
+            .build_lease_heartbeat(now_ms, self.durable_store_ids());
         let Ok(wire_bytes) = GrainWireMessage::LeaseReq(hb_req).encode_etf() else {
             return;
         };
         let connected: HashSet<NodeName> = cs.core_node.cluster_members().into_iter().collect();
+        cs.store_conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|peer, _| connected.contains(peer));
         let ring = cs.coord.current_ring();
         let rpc_timeout = (self.effective_cluster_lease_ttl(cs) / 2)
             .min(Duration::from_millis(400))
@@ -10026,6 +10048,7 @@ impl GrainHost {
                     GrainWireMessage::decode_etf(resp_bytes.as_slice())
                 && ack.echoed_sent_at_ms == now_ms
             {
+                self.note_peer_stores(cs, &ack.voter_node, &ack.durable_stores);
                 acks.push(ack);
                 if !renewed_early && cs.coord.record_lease_acks(&acks, current_epoch_ms()) {
                     renewed_early = true;
@@ -10068,6 +10091,101 @@ impl GrainHost {
                     .finish(&key, &outcome);
             });
         }
+    }
+
+    /// The store of each durable grain type registered here, as heartbeats name them.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn durable_store_ids(&self) -> Vec<(Atom, StoreId)> {
+        let durable = |options: GrainOptions| options.durability != DurabilityMode::None;
+        let mut stores: Vec<(Atom, StoreId)> = self
+            .sync_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, f)| durable(f.options()))
+            .map(|(t, f)| (t.clone(), f.store().store_id()))
+            .collect();
+        stores.extend(
+            self.async_types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(_, f)| durable(f.options()))
+                .map(|(t, f)| (t.clone(), f.store().store_id())),
+        );
+        #[cfg(feature = "beam-core")]
+        stores.extend(
+            self.beam
+                .types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(_, t)| durable(t.options))
+                .map(|(name, t)| (name.clone(), t.store.store_id())),
+        );
+        stores
+    }
+
+    /// Record which of `peer`'s durable grain types use a store other than this node's.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn note_peer_stores(
+        &self,
+        cs: &ClusterHostState,
+        peer: &NodeName,
+        peer_stores: &[(Atom, StoreId)],
+    ) {
+        let local = self.durable_store_ids();
+        let conflicts: Vec<Atom> = peer_stores
+            .iter()
+            .filter(|(grain_type, id)| {
+                local
+                    .iter()
+                    .any(|(local_type, local_id)| local_type == grain_type && local_id != id)
+            })
+            .map(|(grain_type, _)| grain_type.clone())
+            .collect();
+        let mut recorded = cs
+            .store_conflicts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if conflicts.is_empty() {
+            recorded.remove(peer);
+        } else {
+            recorded.insert(peer.clone(), conflicts);
+        }
+    }
+
+    /// Refuse to activate a durable grain whose type a connected peer stores elsewhere: the
+    /// activation would read this node's copy of its state, which that peer does not write.
+    fn check_shared_store(&self, key: &GrainKey, options: GrainOptions) -> Result<(), GrainError> {
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        if options.durability != DurabilityMode::None
+            && let Some(cs) = self.cluster_host_state()
+            && let Some(node) = cs
+                .store_conflicts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|(_, types)| types.contains(&key.grain_type))
+                .map(|(node, _)| node.clone())
+        {
+            return Err(GrainError::StoreMismatch {
+                grain_type: key.grain_type.clone(),
+                node,
+            });
+        }
+        #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+        let _ = (key, options);
+        Ok(())
+    }
+
+    #[cfg(feature = "beam-core")]
+    pub(crate) fn check_shared_store_pub(
+        &self,
+        key: &GrainKey,
+        options: GrainOptions,
+    ) -> Result<(), GrainError> {
+        self.check_shared_store(key, options)
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -10298,7 +10416,11 @@ impl GrainHost {
                 }
             }
             Ok(GrainWireMessage::LeaseReq(hb)) => {
-                if let Some(ack) = cs.coord.handle_lease_heartbeat(&hb) {
+                self.note_peer_stores(cs, &hb.from_node, &hb.durable_stores);
+                if let Some(ack) = cs
+                    .coord
+                    .handle_lease_heartbeat(&hb, self.durable_store_ids())
+                {
                     match GrainWireMessage::LeaseAck(ack).encode_etf() {
                         Ok(b) => ClusterGrainRpcResp::Wire(Some(Bytes::from(b))),
                         Err(e) => ClusterGrainRpcResp::Err(e),
@@ -12561,6 +12683,10 @@ mod purge_tests {
     }
 
     impl GrainStorageAdapter for PurgeProbe {
+        fn store_id(&self) -> dreamvm_core_actor::grain::StoreId {
+            self.inner.store_id()
+        }
+
         fn fence_bump_and_load(
             &self,
             key: &GrainKey,

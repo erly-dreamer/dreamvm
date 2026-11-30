@@ -2993,4 +2993,92 @@ mod cluster_sdk_tests {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
         }
     }
+
+    /// A counter that keeps its state in snapshots, or none, as `DURABLE` says.
+    struct Tally<const DURABLE: bool>;
+
+    impl<const DURABLE: bool> GrainSpec for Tally<DURABLE> {
+        const GRAIN_TYPE: &'static str = if DURABLE {
+            "sdk_durable_tally"
+        } else {
+            "sdk_volatile_tally"
+        };
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(if DURABLE {
+            DurabilityMode::Snapshot
+        } else {
+            DurabilityMode::None
+        });
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// Nodes that host a durable grain type with different stores refuse to activate its
+    /// grains once their heartbeats meet, naming the other node, while a type that keeps no
+    /// state still runs with separate stores.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn separate_stores_for_a_durable_type_refuse_activation() {
+        let a = NodeName::parse("stores_a@127.0.0.1").unwrap();
+        let b = NodeName::parse("stores_b@127.0.0.1").unwrap();
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("grain-stores-cluster-cookie")
+                .node(a.clone(), VmConfig::new())
+                .node(b.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start 2-node VmCluster");
+        let voters = [a.clone(), b.clone()];
+        for member in cluster.members() {
+            let node = member.node();
+            node.register_grain::<Tally<true>>(Arc::new(InMemoryGrainStore::new()))
+                .expect("register durable");
+            node.register_grain::<Tally<false>>(Arc::new(InMemoryGrainStore::new()))
+                .expect("register volatile");
+            enable_cluster_grains(member, voters.iter().cloned())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        // One lease round on each node: every heartbeat names the sender's stores.
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+
+        for (member, other) in [(&a, &b), (&b, &a)] {
+            let node = cluster.member(member).unwrap().node();
+            for id in ["k1", "k2", "k3", "k4"] {
+                match node.grain::<Tally<true>>(id).call(1).await {
+                    Err(GrainError::StoreMismatch { grain_type, node }) => {
+                        assert_eq!(grain_type.as_str(), "sdk_durable_tally");
+                        assert!(node == *member || node == *other, "{node:?}");
+                    }
+                    other => panic!("expected StoreMismatch, got {other:?}"),
+                }
+                assert_eq!(
+                    node.grain::<Tally<false>>(id).call(1).await.map(|_| ()),
+                    Ok(())
+                );
+            }
+        }
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.unwrap(), ShutdownOutcome::Drained);
+        }
+    }
 }

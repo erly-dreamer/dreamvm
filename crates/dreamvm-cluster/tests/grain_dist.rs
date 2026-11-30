@@ -56,15 +56,17 @@ fn heartbeat_quorum_uses_only_acks_from_the_initiating_round_and_view() {
     let coordinator = ClusterGrainCoordinator::new(first.clone(), voters.clone(), 1);
     let peer = ClusterGrainCoordinator::new(second.clone(), voters, 1);
     coordinator.update_membership([first.clone(), second.clone()], 1);
-    let older = coordinator.build_lease_heartbeat(2);
-    let old_ack = peer.handle_lease_heartbeat(&older).unwrap();
-    let current = coordinator.build_lease_heartbeat(3);
-    let ack = peer.handle_lease_heartbeat(&current).unwrap();
+    let older = coordinator.build_lease_heartbeat(2, Vec::new());
+    let old_ack = peer.handle_lease_heartbeat(&older, Vec::new()).unwrap();
+    let current = coordinator.build_lease_heartbeat(3, Vec::new());
+    let ack = peer.handle_lease_heartbeat(&current, Vec::new()).unwrap();
     assert!(!coordinator.record_lease_acks(&[old_ack], 4));
     assert!(coordinator.record_lease_acks(std::slice::from_ref(&ack), 4));
     assert!(!coordinator.record_lease_acks(&[ack], 5));
-    let outstanding = coordinator.build_lease_heartbeat(5);
-    let late_ack = peer.handle_lease_heartbeat(&outstanding).unwrap();
+    let outstanding = coordinator.build_lease_heartbeat(5, Vec::new());
+    let late_ack = peer
+        .handle_lease_heartbeat(&outstanding, Vec::new())
+        .unwrap();
     coordinator.update_membership([first, second, third], 6);
     assert!(!coordinator.record_lease_acks(&[late_ack], 7));
 }
@@ -343,14 +345,16 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
     assert_eq!(c1.evicted_zombie_count(), 1);
 
     // Heartbeat renewal from n2 restores majority quorum (`2 of 3`) at `now_ms = 16_000`.
-    let hb = c1.build_lease_heartbeat(16_000);
+    let hb = c1.build_lease_heartbeat(16_000, Vec::new());
     let c2 = ClusterGrainCoordinator::new(
         n2.clone(),
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         16_000,
     );
     c2.update_membership([n1.clone(), n2.clone()], 16_000);
-    let ack = c2.handle_lease_heartbeat(&hb).expect("voter ack");
+    let ack = c2
+        .handle_lease_heartbeat(&hb, Vec::new())
+        .expect("voter ack");
     assert!(c1.record_lease_acks(&[ack], 16_000));
     assert_eq!(
         c1.check_turn_admission(&key, policy, 18_000),
@@ -685,14 +689,16 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
     );
 
     // Renewing majority quorum via heartbeat restores Primary admission.
-    let hb = c1.build_lease_heartbeat(1_200);
+    let hb = c1.build_lease_heartbeat(1_200, Vec::new());
     let c2 = ClusterGrainCoordinator::new(
         n2.clone(),
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
         1_200,
     );
     c2.update_membership([n1.clone(), n2.clone()], 1_200);
-    let ack = c2.handle_lease_heartbeat(&hb).expect("voter ack");
+    let ack = c2
+        .handle_lease_heartbeat(&hb, Vec::new())
+        .expect("voter ack");
     assert!(c1.record_lease_acks(&[ack], 1_200));
     assert_eq!(
         c1.check_turn_admission(&key, PartitionPolicy::Availability, 1_250),

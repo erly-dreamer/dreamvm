@@ -7,11 +7,12 @@
 use std::collections::BTreeMap;
 
 use dreamvm_core_actor::grain::{
-    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainResidence, SnapshotPayloadKind,
+    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainResidence, SnapshotPayloadKind, StoreId,
 };
 use dreamvm_core_word::RawWord;
 use erly_etf::{
-    Term, decode_with_prefix, encode_with_prefix, expect_atom, into_binary, into_tuple, term_to_u64,
+    Term, decode_with_prefix, encode_with_prefix, expect_atom, expect_list_ref, into_binary,
+    into_tuple, term_to_u64,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -98,6 +99,9 @@ pub struct LeaseHeartbeatReq {
     pub ring_view_epoch: u32,
     /// Sender timestamp in milliseconds.
     pub sent_at_ms: u64,
+    /// The store of each durable grain type the sender hosts, so the receiver can tell
+    /// whether the two nodes share it.
+    pub durable_stores: Vec<(Atom, StoreId)>,
 }
 
 /// Majority-quorum lease acknowledgment returned by a live voter.
@@ -111,6 +115,8 @@ pub struct LeaseHeartbeatAck {
     pub ring_view_epoch: u32,
     /// Echoed `sent_at_ms` from [`LeaseHeartbeatReq`] so the sender verifies round-trip freshness.
     pub echoed_sent_at_ms: u64,
+    /// The store of each durable grain type the voter hosts.
+    pub durable_stores: Vec<(Atom, StoreId)>,
 }
 
 /// Peer cache-invalidation and redirection hints emitted by forwarding stubs.
@@ -469,6 +475,44 @@ fn decode_u64_term(t: &Term) -> Result<u64, GrainError> {
     ))
 }
 
+/// `[{GrainType, <<StoreId:128>>}]`, one element per durable grain type.
+fn encode_stores_term(stores: Vec<(Atom, StoreId)>) -> Term {
+    if stores.is_empty() {
+        return Term::Nil;
+    }
+    let elements = stores
+        .into_iter()
+        .map(|(grain_type, id)| {
+            Term::Tuple(vec![
+                Term::Atom(grain_type),
+                Term::Binary(id.0.to_be_bytes().to_vec()),
+            ])
+        })
+        .collect();
+    Term::List {
+        elements,
+        tail: Box::new(Term::Nil),
+    }
+}
+
+fn decode_stores_term(t: &Term) -> Result<Vec<(Atom, StoreId)>, GrainError> {
+    let malformed = || GrainError::HandoffFailed("malformed durable store list".into());
+    expect_list_ref(t)
+        .map_err(|_| malformed())?
+        .iter()
+        .map(|entry| match entry {
+            Term::Tuple(pair) => match pair.as_slice() {
+                [Term::Atom(grain_type), Term::Binary(id)] => {
+                    let id: [u8; 16] = id.as_slice().try_into().map_err(|_| malformed())?;
+                    Ok((grain_type.clone(), StoreId(u128::from_be_bytes(id))))
+                }
+                _ => Err(malformed()),
+            },
+            _ => Err(malformed()),
+        })
+        .collect()
+}
+
 /// Decode a wire integer that must fit `T`: a peer's out-of-range value is refused, never
 /// truncated.
 fn decode_narrow_term<T: TryFrom<u64>>(t: &Term, field: &str) -> Result<T, GrainError> {
@@ -563,6 +607,7 @@ impl GrainWireMessage {
                 u64_term(u64::from(req.from_creation)),
                 u64_term(u64::from(req.ring_view_epoch)),
                 u64_term(req.sent_at_ms),
+                encode_stores_term(req.durable_stores),
             ]),
             Self::LeaseAck(ack) => Term::Tuple(vec![
                 atom_term("grain_lease_ack")?,
@@ -570,6 +615,7 @@ impl GrainWireMessage {
                 u64_term(u64::from(ack.voter_creation)),
                 u64_term(u64::from(ack.ring_view_epoch)),
                 u64_term(ack.echoed_sent_at_ms),
+                encode_stores_term(ack.durable_stores),
             ]),
             Self::CacheHint(GrainCacheHint::GrainPassivated { key, epoch }) => Term::Tuple(vec![
                 atom_term("grain_passivated")?,
@@ -714,17 +760,19 @@ impl GrainWireMessage {
                     residence,
                 }))
             }
-            "grain_lease_req" if elems.len() == 5 => Ok(Self::LeaseReq(LeaseHeartbeatReq {
+            "grain_lease_req" if elems.len() == 6 => Ok(Self::LeaseReq(LeaseHeartbeatReq {
                 from_node: decode_node_term(&elems[1])?,
                 from_creation: decode_narrow_term::<u32>(&elems[2], "from_creation")?,
                 ring_view_epoch: decode_narrow_term::<u32>(&elems[3], "ring_view_epoch")?,
                 sent_at_ms: decode_u64_term(&elems[4])?,
+                durable_stores: decode_stores_term(&elems[5])?,
             })),
-            "grain_lease_ack" if elems.len() == 5 => Ok(Self::LeaseAck(LeaseHeartbeatAck {
+            "grain_lease_ack" if elems.len() == 6 => Ok(Self::LeaseAck(LeaseHeartbeatAck {
                 voter_node: decode_node_term(&elems[1])?,
                 voter_creation: decode_narrow_term::<u32>(&elems[2], "voter_creation")?,
                 ring_view_epoch: decode_narrow_term::<u32>(&elems[3], "ring_view_epoch")?,
                 echoed_sent_at_ms: decode_u64_term(&elems[4])?,
+                durable_stores: decode_stores_term(&elems[5])?,
             })),
             "grain_passivated" if elems.len() == 3 => {
                 let epoch = GrainEpoch(decode_u64_term(&elems[2])?);
@@ -871,6 +919,43 @@ mod tests {
             reasm.finish_state(),
             Err(GrainError::CorruptSnapshot(_))
         ));
+    }
+
+    /// A heartbeat carries the sender's durable stores across the wire unchanged.
+    #[test]
+    fn heartbeats_carry_durable_store_ids() {
+        let stores = vec![
+            (Atom::from_static("cart"), StoreId(u128::MAX - 7)),
+            (Atom::from_static("wallet"), StoreId(42)),
+        ];
+        let req = LeaseHeartbeatReq {
+            from_node: NodeName::parse("a@host").unwrap(),
+            from_creation: 1,
+            ring_view_epoch: 2,
+            sent_at_ms: 3,
+            durable_stores: stores.clone(),
+        };
+        let wire = GrainWireMessage::LeaseReq(req.clone())
+            .encode_etf()
+            .unwrap();
+        assert_eq!(
+            GrainWireMessage::decode_etf(&wire).unwrap(),
+            GrainWireMessage::LeaseReq(req)
+        );
+        let ack = LeaseHeartbeatAck {
+            voter_node: NodeName::parse("b@host").unwrap(),
+            voter_creation: 1,
+            ring_view_epoch: 2,
+            echoed_sent_at_ms: 3,
+            durable_stores: Vec::new(),
+        };
+        let wire = GrainWireMessage::LeaseAck(ack.clone())
+            .encode_etf()
+            .unwrap();
+        assert_eq!(
+            GrainWireMessage::decode_etf(&wire).unwrap(),
+            GrainWireMessage::LeaseAck(ack)
+        );
     }
 
     /// A wire integer too wide for its field is refused instead of truncated.

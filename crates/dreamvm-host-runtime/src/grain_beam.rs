@@ -1248,6 +1248,12 @@ pub(crate) fn alloc_grain_error_term<'call>(
             let seq = env.alloc_u64(*turn_seq);
             env.alloc_tuple(&[tag, seq])?
         }
+        GrainError::StoreMismatch { grain_type, node } => {
+            let tag = env.intern_atom("store_mismatch")?;
+            let grain_type = env.intern_atom(grain_type.as_str())?;
+            let node = env.intern_atom(node.as_str())?;
+            env.alloc_tuple(&[tag, grain_type, node])?
+        }
     };
     env.alloc_tuple(&[err_atom, reason])
 }
@@ -1529,6 +1535,12 @@ fn alloc_error_on_heap_mut(
             let t = RawWord::atom(atoms.intern("replay_diverged"));
             let seq = from_u64(heap, *turn_seq);
             heap.alloc_tuple(&[t, seq])
+        }
+        GrainError::StoreMismatch { grain_type, node } => {
+            let t = RawWord::atom(atoms.intern("store_mismatch"));
+            let grain_type = RawWord::atom(atoms.intern(grain_type.as_str()));
+            let node = RawWord::atom(atoms.intern(node.as_str()));
+            heap.alloc_tuple(&[t, grain_type, node])
         }
     };
     Ok(heap.alloc_tuple(&[err_atom, reason]))
@@ -1942,6 +1954,7 @@ impl GrainHost {
             return Ok(actor);
         }
 
+        self.check_shared_store_pub(key, beam_type.options)?;
         let reserved = dir
             .try_reserve_pid_round_robin()
             .ok_or(GrainError::ActivationQueueFull)?;

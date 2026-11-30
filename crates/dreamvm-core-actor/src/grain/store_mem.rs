@@ -8,7 +8,7 @@ use erly_symbols::Atom;
 
 use super::storage::{
     BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord, ListKeysPage,
-    LoadedGrainRecord, ReminderRecord, SnapshotRecord,
+    LoadedGrainRecord, ReminderRecord, SnapshotRecord, StoreId,
 };
 use super::types::{GrainKey, ReminderId, StorageError};
 
@@ -122,6 +122,7 @@ struct MemShard {
 pub struct InMemoryGrainStore {
     shards: Box<[CachePadded<Mutex<MemShard>>]>,
     faults: MemFaultInjector,
+    id: StoreId,
 }
 
 impl Default for InMemoryGrainStore {
@@ -140,6 +141,7 @@ impl InMemoryGrainStore {
         Self {
             shards: shards.into_boxed_slice(),
             faults: MemFaultInjector::new(),
+            id: StoreId::random(),
         }
     }
 
@@ -174,6 +176,11 @@ impl InMemoryGrainStore {
 }
 
 impl GrainStorageAdapter for InMemoryGrainStore {
+    /// Each in-memory store has its own random ID: nodes share it only by sharing the store.
+    fn store_id(&self) -> StoreId {
+        self.id
+    }
+
     fn fence_bump_and_load(
         &self,
         key: &GrainKey,

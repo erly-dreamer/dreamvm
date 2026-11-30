@@ -33,6 +33,7 @@ pub use replay::{
 pub use storage::{
     BranchMeta, BranchRecord, GrainStorageAdapter, JournalRecord, JournalTurnKind, ListKeysPage,
     LoadedGrainRecord, ReminderRecord, ReminderSchedule, SnapshotPayloadKind, SnapshotRecord,
+    StoreId,
 };
 pub use store_fs_wal::{FS_WAL_SHARDS, FsWalConfig, FsWalGrainStore};
 pub use store_mem::{FaultAction, FaultOp, IN_MEMORY_SHARDS, InMemoryGrainStore, MemFaultInjector};

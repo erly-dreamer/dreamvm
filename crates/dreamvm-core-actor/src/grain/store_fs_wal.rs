@@ -12,7 +12,7 @@ use super::dedup::{DedupEntry, DedupKey};
 use super::storage::{
     BranchMeta, BranchRecord, GrainRecordState, GrainStorageAdapter, JournalRecord,
     JournalTurnKind, ListKeysPage, LoadedGrainRecord, ReminderRecord, ReminderSchedule,
-    SnapshotPayloadKind, SnapshotRecord,
+    SnapshotPayloadKind, SnapshotRecord, StoreId,
 };
 use super::store_mem::CachePadded;
 use super::types::{BranchId, GrainKey, ReminderId, RequestId, StorageError};
@@ -99,6 +99,7 @@ pub struct FsWalGrainStore {
     root: PathBuf,
     config: FsWalConfig,
     shards: Box<[CachePadded<Mutex<FsShardState>>]>,
+    id: StoreId,
     _root_lock: File,
 }
 
@@ -133,6 +134,8 @@ impl FsWalGrainStore {
             std::fs::TryLockError::Error(err) => io_err(err),
         })?;
 
+        let id = read_or_create_store_id(&root.join("store.id"), config.fsync_on_write)?;
+
         let mut shards = Vec::with_capacity(FS_WAL_SHARDS);
         for shard_idx in 0..FS_WAL_SHARDS {
             let shard_dir = root.join(format!("shard_{shard_idx:02}"));
@@ -165,6 +168,7 @@ impl FsWalGrainStore {
             root,
             config,
             shards: shards.into_boxed_slice(),
+            id,
             _root_lock: root_lock,
         })
     }
@@ -345,6 +349,11 @@ impl FsWalGrainStore {
 }
 
 impl GrainStorageAdapter for FsWalGrainStore {
+    /// The ID kept in the store directory's `store.id` file, created on the first open.
+    fn store_id(&self) -> StoreId {
+        self.id
+    }
+
     fn fence_bump_and_load(
         &self,
         key: &GrainKey,
@@ -645,6 +654,41 @@ impl GrainStorageAdapter for FsWalGrainStore {
             None
         };
         Ok(ListKeysPage { keys, next_cursor })
+    }
+}
+
+/// The store's ID from `path`, or a new random one written there when the store is new. The
+/// caller holds the store's directory lock, so no other open races this one.
+fn read_or_create_store_id(path: &Path, fsync: bool) -> Result<StoreId, StorageError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => u128::from_str_radix(text.trim(), 16)
+            .map(StoreId)
+            .map_err(|_| {
+                StorageError::CorruptData(format!("unreadable store ID in {}", path.display()))
+            }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let id = StoreId::random();
+            let tmp = path.with_extension("id.tmp");
+            let mut file = owner_only_options()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp)
+                .map_err(io_err)?;
+            file.write_all(format!("{:032x}\n", id.0).as_bytes())
+                .map_err(io_err)?;
+            if fsync {
+                file.sync_all().map_err(io_err)?;
+            }
+            drop(file);
+            std::fs::rename(&tmp, path).map_err(io_err)?;
+            set_owner_file_permissions(path);
+            if fsync && let Some(dir) = path.parent() {
+                sync_dir(dir)?;
+            }
+            Ok(id)
+        }
+        Err(err) => Err(io_err(err)),
     }
 }
 
