@@ -10,9 +10,11 @@
 //! On the *same* pinned OTP install, for the *same* `.beam` inputs and
 //! the *same* C-BEAM-built classic PLT:
 //!
-//! - a clean module -> exit `0`, `done (passed successfully)` (matching OTP);
+//! - a clean module -> exit `0` and the same normalized report as OTP (progress
+//!   lines such as `done (passed successfully)` are filtered out as timing
+//!   chrome, so they are not part of the comparison);
 //! - a module with a known spec/typing discrepancy -> exit `2`
-//!   (`?RET_DISCREPANCIES`, `dialyzer.hrl:35`) with byte-identical warning text.
+//!   (`?RET_DISCREPANCIES`, `dialyzer.hrl:35`) with byte-identical warning text on each stream.
 //!
 //! This exercises the full path: the launcher + boot + arg parse, the PLT read
 //! (`dialyzer_cplt`: `binary_to_term` + `erlang:md5` implementation-md5 check),
@@ -82,12 +84,37 @@ fn otp_compile(otp_root: &Path, dir: &Path, name: &str, src: &str) -> PathBuf {
     dir.join(format!("{name}.beam"))
 }
 
-/// Run a `dialyzer` binary (OTP's or DREAM's) on `subject`, returning
-/// `(stdout, exit_code)`. The `--no_indentation` flag pins the warning text to
-/// the single-line form on both VMs. DREAM emits operator INFO progress lines
-/// on stdout (tracing); they are stripped here the way the CB-1 erlc test
-/// strips daemon banner lines, leaving only the dialyzer-authored output.
-fn run_dialyzer(cmd: Command, subcommand: bool, subject: &Path, plt: &Path) -> (String, i32) {
+/// One analysis leg's output, with the two streams kept apart so a line moving
+/// between them is a difference. Each stream holds only dialyzer-authored lines,
+/// ANSI-stripped, with operator and progress chrome removed.
+#[derive(Debug, PartialEq, Eq)]
+struct Report {
+    stdout: String,
+    stderr: String,
+}
+
+impl Report {
+    fn contains(&self, needle: &str) -> bool {
+        self.stdout.contains(needle) || self.stderr.contains(needle)
+    }
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[stdout]\n{}[stderr]\n{}", self.stdout, self.stderr)
+    }
+}
+
+/// Wall-clock bound for one dialyzer analysis leg on either VM.
+const ANALYSIS_BOUND: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Run a `dialyzer` binary (OTP's or DREAM's) on `subject`, returning the
+/// normalized report and exit code. The `--no_indentation` flag pins the
+/// warning text to the single-line form on both VMs. DREAM emits operator INFO
+/// progress lines on stdout (tracing); they are stripped here the way the CB-1
+/// erlc test strips daemon banner lines, leaving only the dialyzer-authored
+/// output.
+fn run_dialyzer(cmd: Command, subcommand: bool, subject: &Path, plt: &Path) -> (Report, i32) {
     run_dialyzer_indent(cmd, subcommand, subject, plt, false)
 }
 
@@ -100,7 +127,7 @@ fn run_dialyzer_indent(
     subject: &Path,
     plt: &Path,
     default_indent: bool,
-) -> (String, i32) {
+) -> (Report, i32) {
     // DREAM is invoked as `dreamvm dialyzer ...` (the subcommand); OTP's own
     // `dialyzer` binary IS dialyzer, so it takes no leading subcommand arg.
     if subcommand {
@@ -109,24 +136,25 @@ fn run_dialyzer_indent(
     if !default_indent {
         cmd.arg("--no_indentation");
     }
-    let out = cmd
-        .arg("--plt")
-        .arg(plt)
-        .arg(subject)
-        .output()
-        .expect("spawn dialyzer");
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    cmd.arg("--plt").arg(plt).arg(subject);
+    let run = dreamvm_test::toolchain::spawn_bounded(&mut cmd).wait(ANALYSIS_BOUND);
+    assert!(
+        !run.timed_out,
+        "dialyzer did not exit within {ANALYSIS_BOUND:?}\nstdout:\n{}\nstderr:\n{}",
+        run.stdout, run.stderr
     );
-    let dialyzer_lines: String = combined
-        .lines()
-        .map(strip_ansi)
-        .filter(|l| !is_noise(l))
-        .map(|l| format!("{l}\n"))
-        .collect();
-    (dialyzer_lines, out.status.code().unwrap_or(-1))
+    let normalize = |text: &str| -> String {
+        text.lines()
+            .map(strip_ansi)
+            .filter(|l| !is_noise(l))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    let report = Report {
+        stdout: normalize(&run.stdout),
+        stderr: normalize(&run.stderr),
+    };
+    (report, run.status.code().unwrap_or(-1))
 }
 
 /// Strip ANSI SGR escape sequences (`ESC [ ... m`) from a line. DREAM's
