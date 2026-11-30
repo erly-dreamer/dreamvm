@@ -658,9 +658,8 @@ fn run_supervisor(args: InternalArgs) -> ExitCode {
         }
     };
     if let Err(error) = report_ready(&args.ready_path, Ok(())) {
+        // Dropping the supervisor stops and reaps the VM.
         let _ = writeln!(supervisor.status_log, "readiness report failed: {error}");
-        let _ = supervisor.child.kill();
-        let _ = supervisor.child.wait();
         return ExitCode::FAILURE;
     }
 
@@ -676,8 +675,6 @@ fn run_supervisor(args: InternalArgs) -> ExitCode {
         Err(error) => {
             let _ = writeln!(supervisor.status_log, "supervisor failed: {error}");
             eprintln!("{}\n{error}", error_log_prefix());
-            let _ = supervisor.child.kill();
-            let _ = supervisor.child.wait();
             ExitCode::FAILURE
         }
     }
@@ -1066,8 +1063,14 @@ fn open_log_generation(
     let _ = std::fs::remove_file(hole);
 
     let path = dir.join(format!("erlang.log.{generation}"));
+    // Opening without blocking keeps a FIFO at a log name from parking the
+    // supervisor before startup reports; only a regular file is a log.
     let mut options = OpenOptions::new();
-    options.create(true).write(true).mode(0o664);
+    options
+        .create(true)
+        .write(true)
+        .mode(0o664)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32);
     if append {
         options.append(true);
     } else {
@@ -1076,12 +1079,17 @@ fn open_log_generation(
     let mut file = options
         .open(&path)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot open {}: not a regular file",
+            path.display()
+        ));
+    }
     let mut size = if append {
-        file.metadata()
-            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?
-            .len()
-            .try_into()
-            .unwrap_or(usize::MAX)
+        metadata.len().try_into().unwrap_or(usize::MAX)
     } else {
         0
     };
@@ -1106,17 +1114,27 @@ fn next_generation(current: usize, generations: usize) -> usize {
     }
 }
 
-/// Allocate the supervisor's PTY master. It is close-on-exec so the VM child
-/// and anything it spawns hold only the slave, as run_erl's child closes its
-/// master copy (run_erl.c:408-421).
-fn open_pty_master() -> Result<OwnedFd, String> {
+/// Allocate the supervisor's PTY as `(master, slave)`. Both descriptors are
+/// close-on-exec: the VM receives the slave only as its duplicated standard
+/// streams, as run_erl's child closes its master and source slave
+/// (run_erl.c:408-421,458).
+fn open_pty() -> Result<(OwnedFd, OwnedFd), String> {
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)
         .map_err(|error| format!("cannot allocate PTY: {error}"))?;
     rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)
         .map_err(|error| format!("cannot configure PTY: {error}"))?;
     grantpt(&master).map_err(|error| format!("cannot grant PTY: {error}"))?;
     unlockpt(&master).map_err(|error| format!("cannot unlock PTY: {error}"))?;
-    Ok(master)
+    let slave_name = ptsname(&master, Vec::new())
+        .map_err(|error| format!("cannot resolve PTY slave: {error}"))?;
+    let slave =
+        open(&slave_name, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()).map_err(|error| {
+            format!(
+                "cannot open PTY slave {}: {error}",
+                slave_name.to_string_lossy()
+            )
+        })?;
+    Ok((master, slave))
 }
 
 /// Read everything already waiting on `fd` and return it, without blocking.
@@ -1143,14 +1161,14 @@ fn open_pty_master() -> Result<OwnedFd, String> {
 /// the `select` fd sets, so the exit starts a hard grace window and every later
 /// read still goes through `select`. OTP never issues an unguarded read on the
 /// master either.
-fn read_pending(fd: &OwnedFd) -> Result<Vec<u8>, String> {
+fn read_pending(fd: &OwnedFd, limit: usize) -> Result<Vec<u8>, String> {
     let mut buffer = [0_u8; 8192];
     let mut pending = Vec::new();
     // A grandchild that is still writing can keep the fd readable indefinitely.
     // This is a courtesy flush of what the exited VM left behind, not a
     // transfer, so cap it the way the client backlog is capped; OTP bounds the
     // same window with `alarm(5)`.
-    while pending.len() < MAX_CLIENT_BACKLOG {
+    while pending.len() < limit {
         let mut poll_fds = [PollFd::new(fd, PollFlags::IN)];
         match poll(&mut poll_fds, Some(&POLL_NOW)) {
             Ok(0) => break,
@@ -1161,7 +1179,7 @@ fn read_pending(fd: &OwnedFd) -> Result<Vec<u8>, String> {
         if !poll_fds[0].revents().contains(PollFlags::IN) {
             break;
         }
-        let room = buffer.len().min(MAX_CLIENT_BACKLOG - pending.len());
+        let room = buffer.len().min(limit - pending.len());
         match rustix::io::read(fd, &mut buffer[..room]) {
             Ok(0) => break,
             Ok(count) => pending.extend_from_slice(&buffer[..count]),
@@ -1241,15 +1259,7 @@ impl Supervisor {
         )
         .map_err(|error| format!("cannot open {}: {error}", pipe_write_path.display()))?;
 
-        let master = open_pty_master()?;
-        let slave_name = ptsname(&master, Vec::new())
-            .map_err(|error| format!("cannot resolve PTY slave: {error}"))?;
-        let slave = open(&slave_name, OFlags::RDWR, Mode::empty()).map_err(|error| {
-            format!(
-                "cannot open PTY slave {}: {error}",
-                slave_name.to_string_lossy()
-            )
-        })?;
+        let (master, slave) = open_pty()?;
 
         // run_erl.c:1096-1113: RUN_ERL_DISABLE_FLOWCNTRL (set to anything) clears
         // XON/XOFF flow control on the child's terminal, so Ctrl-S / Ctrl-Q reach
@@ -1325,14 +1335,6 @@ impl Supervisor {
     fn drive(&mut self) -> Result<SupervisorOutcome, String> {
         let mut buffer = [0_u8; 8192];
         let outcome = loop {
-            if self.output.is_none() {
-                self.output = open(
-                    &self.pipe_read_path,
-                    OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .ok();
-            }
             self.flush_output();
 
             let (master_ready, input_ready) = {
@@ -1396,7 +1398,7 @@ impl Supervisor {
                 .is_some()
             {
                 // Flush what the VM left behind before removing the FIFO pair.
-                let pending = read_pending(&self.master)?;
+                let pending = read_pending(&self.master, MAX_CLIENT_BACKLOG)?;
                 if !pending.is_empty() {
                     self.forward_output(&pending)?;
                 }
@@ -1450,19 +1452,17 @@ impl Supervisor {
     fn forward_output(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.log.write_chunk(bytes)?;
         if self.attached {
-            if self.output_offset > 0 {
-                self.output_pending.drain(..self.output_offset);
-                self.output_offset = 0;
-            }
-            self.output_pending.extend_from_slice(bytes);
-            if self.output_pending.len() > MAX_CLIENT_BACKLOG {
+            let unread = self.output_pending.len() - self.output_offset + bytes.len();
+            if unread > MAX_CLIENT_BACKLOG {
                 let _ = writeln!(
                     self.status_log,
-                    "detaching pipe client after {} bytes of unread output",
-                    self.output_pending.len()
+                    "detaching pipe client after {unread} bytes of unread output"
                 );
                 self.detach_client();
             } else {
+                self.output_pending.drain(..self.output_offset);
+                self.output_offset = 0;
+                self.output_pending.extend_from_slice(bytes);
                 self.flush_output();
             }
         }
@@ -1502,7 +1502,10 @@ impl Supervisor {
     fn accept_input(&mut self, bytes: &[u8]) -> Result<(), String> {
         for event in self.control.push(bytes) {
             match event {
-                ControlEvent::Attach => self.attach_client(),
+                // A refused attach discards the rest of that client's batch,
+                // so none of it reaches the VM.
+                ControlEvent::Attach if !self.attach_client() => break,
+                ControlEvent::Attach => {}
                 ControlEvent::Frame(payload) => self.apply_control(&payload),
                 ControlEvent::Input(plain) => self.forward_input(&plain)?,
                 ControlEvent::Overflow => {
@@ -1520,10 +1523,10 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Start a client session. A client that is not reading its output FIFO
-    /// is refused and logged while the VM keeps running, as run_erl does
-    /// (run_erl.c:707-722).
-    fn attach_client(&mut self) {
+    /// Start a client session and report whether it was accepted. A client
+    /// that is not reading its output FIFO is refused and logged while the VM
+    /// keeps running, as run_erl does (run_erl.c:707-722).
+    fn attach_client(&mut self) -> bool {
         if self.output.is_none() {
             match open(
                 &self.pipe_read_path,
@@ -1538,7 +1541,7 @@ impl Supervisor {
                         self.pipe_read_path.display()
                     );
                     self.detach_client();
-                    return;
+                    return false;
                 }
             }
         }
@@ -1547,6 +1550,7 @@ impl Supervisor {
         self.output_offset = 0;
         self.output_pending.extend_from_slice(b"[run_erl v1-0]\n");
         self.flush_output();
+        true
     }
 
     fn apply_control(&self, payload: &[u8]) {
@@ -1595,10 +1599,19 @@ fn is_run_erl_interrupt(bytes: &[u8]) -> bool {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        // `Child` remembers a reaped status, so this never signals a reused
-        // pid and is a no-op for a VM that has already exited.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // `ECHILD` means the kernel already reaped the VM (an inherited
+        // `SIGCHLD` disposition of `SIG_IGN` does that), so its pid may name
+        // another process and must not be signalled. Any other inspection
+        // failure still stops and reaps the VM this supervisor owns.
+        match self.child.try_wait() {
+            Ok(Some(_)) => {}
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::CHILD.raw_os_error()) => {
+            }
+            Ok(None) | Err(_) => {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
         let _ = std::fs::remove_file(&self.pipe_read_path);
         let _ = std::fs::remove_file(&self.pipe_write_path);
     }
@@ -1632,21 +1645,27 @@ fn create_named_pipe_pair(base: &Path) -> Result<(PathBuf, PathBuf), String> {
     let write = PathBuf::from(format!("{}.w", base.display()));
 
     let created_read = create_or_reuse_fifo(&read, "writing")?;
-    let refusal = if open(
-        &write,
-        OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .is_ok()
-    {
-        // run_erl.c:381 -- this exact sentence, on stderr, then exit 1.
-        Err(format!(
-            "Erlang already running on pipe {}.",
-            base.display()
-        ))
-    } else {
+    let refusal = (|| {
+        // Probe only a real FIFO: following another kind of entry could
+        // report or adopt a pipe that belongs to someone else.
+        if std::fs::symlink_metadata(&write).is_ok() {
+            require_fifo_entry(&write, "reading")?;
+        }
+        if open(
+            &write,
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .is_ok()
+        {
+            // run_erl.c:381 -- this exact sentence, on stderr, then exit 1.
+            return Err(format!(
+                "Erlang already running on pipe {}.",
+                base.display()
+            ));
+        }
         create_or_reuse_fifo(&write, "reading").map(|_| ())
-    };
+    })();
     if let Err(error) = refusal {
         // Retire only an endpoint this run created; a reused one may belong
         // to the live run_erl that refused us.
@@ -1659,25 +1678,30 @@ fn create_named_pipe_pair(base: &Path) -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Create the FIFO at `path`, or reuse an existing one as run_erl's
-/// `create_fifo` does. Returns whether this call created it. An existing entry
-/// that is not a FIFO is refused rather than adopted as a pipe endpoint.
+/// `create_fifo` does. Returns whether this call created it.
 fn create_or_reuse_fifo(path: &Path, direction: &str) -> Result<bool, String> {
     match mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR) {
         Ok(()) => Ok(true),
-        Err(rustix::io::Errno::EXIST) => {
-            use std::os::unix::fs::FileTypeExt as _;
-            match std::fs::metadata(path) {
-                Ok(metadata) if metadata.file_type().is_fifo() => Ok(false),
-                Ok(_) => Err(format!(
-                    "Cannot create FIFO {} for {direction}: it exists and is not a FIFO",
-                    path.display()
-                )),
-                Err(error) => Err(format!(
-                    "Cannot create FIFO {} for {direction}: {error}",
-                    path.display()
-                )),
-            }
-        }
+        Err(rustix::io::Errno::EXIST) => require_fifo_entry(path, direction).map(|()| false),
+        Err(error) => Err(format!(
+            "Cannot create FIFO {} for {direction}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Refuse an existing pipe endpoint unless the entry itself is a FIFO. A
+/// symlink is refused even when it points at one, since its target may be
+/// another session's pipe.
+fn require_fifo_entry(path: &Path, direction: &str) -> Result<(), String> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_fifo() => Ok(()),
+        Ok(_) => Err(format!(
+            "Cannot create FIFO {} for {direction}: it exists and is not a FIFO",
+            path.display()
+        )),
         Err(error) => Err(format!(
             "Cannot create FIFO {} for {direction}: {error}",
             path.display()
@@ -1990,7 +2014,7 @@ mod tests {
     fn read_pending_within(master: OwnedFd, budget: Duration) -> Result<Vec<u8>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(read_pending(&master));
+            let _ = tx.send(read_pending(&master, MAX_CLIENT_BACKLOG));
         });
         rx.recv_timeout(budget).unwrap_or_else(|_| {
             panic!(
@@ -2217,20 +2241,69 @@ mod tests {
     }
 
     #[test]
-    fn the_pty_master_is_not_inherited_by_the_vm() {
-        let master = open_pty_master().expect("allocate PTY");
-        let flags = rustix::io::fcntl_getfd(&master).expect("read descriptor flags");
-        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    fn pty_descriptors_are_not_inherited_by_the_vm() {
+        let (master, slave) = open_pty().expect("allocate PTY");
+        for fd in [&master, &slave] {
+            let flags = rustix::io::fcntl_getfd(fd).expect("read descriptor flags");
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+        }
+    }
+
+    #[test]
+    fn post_exit_drain_never_reads_past_its_limit() {
+        // Datagrams keep each read short, so the second read is offered more
+        // bytes than the limit leaves room for.
+        let (reader, writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        writer.send(&[b'a'; 100]).unwrap();
+        writer.send(&[b'b'; 100]).unwrap();
+        let pending = read_pending(&OwnedFd::from(reader), 150).unwrap();
+        assert_eq!(pending.len(), 150);
     }
 
     #[test]
     fn named_pipe_refuses_an_existing_endpoint_that_is_not_a_fifo() {
         let temp = tempfile::TempDir::new().unwrap();
         let base = temp.path().join("node");
-        std::fs::write(temp.path().join("node.r"), []).unwrap();
+        let read = temp.path().join("node.r");
+        let write = temp.path().join("node.w");
+        let elsewhere = temp.path().join("other.r");
+        mkfifoat(CWD, &elsewhere, Mode::RUSR | Mode::WUSR).unwrap();
 
+        // A regular file, and a symlink to another session's FIFO, at `.r`.
+        std::fs::write(&read, []).unwrap();
+        let error = create_pipe_pair(&PipeTarget::Named(base.clone())).unwrap_err();
+        assert!(error.contains("exists and is not a FIFO"), "{error}");
+        std::fs::remove_file(&read).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &read).unwrap();
+        let error = create_pipe_pair(&PipeTarget::Named(base.clone())).unwrap_err();
+        assert!(error.contains("exists and is not a FIFO"), "{error}");
+        std::fs::remove_file(&read).unwrap();
+
+        // A regular file at `.w` is refused before the occupancy probe, which
+        // would otherwise open it and report a running node.
+        std::fs::write(&write, []).unwrap();
         let error = create_pipe_pair(&PipeTarget::Named(base)).unwrap_err();
         assert!(error.contains("exists and is not a FIFO"), "{error}");
+    }
+
+    #[test]
+    fn a_fifo_at_a_log_name_is_refused_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        mkfifoat(
+            CWD,
+            temp.path().join("erlang.log.1"),
+            Mode::RUSR | Mode::WUSR,
+        )
+        .unwrap();
+        let config = LogConfig {
+            generations: 3,
+            max_size: 1000,
+        };
+
+        let Err(error) = RotatingLog::open(temp.path(), config, test_heartbeat("STAMP")) else {
+            panic!("a FIFO is not a log file");
+        };
+        assert!(error.contains("erlang.log.1"), "{error}");
     }
 
     #[test]

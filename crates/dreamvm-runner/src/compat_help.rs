@@ -460,10 +460,12 @@ ELIXIR_ERL_OPTIONS supplies additional runtime switches."#;
 
 const ELIXIR_LIMITATIONS: &str = r#"Detached mode:
   On Unix, --pipe-to starts the VM in a new session and returns after its FIFO
-  pair and first rotating log are ready. RUN_ERL_LOG_MAXSIZE and
-  RUN_ERL_LOG_GENERATIONS configure bounded output logs; RUN_ERL_LOG_ALIVE_MINUTES,
-  RUN_ERL_LOG_ACTIVITY_MINUTES, RUN_ERL_LOG_ALIVE_FORMAT and RUN_ERL_LOG_ALIVE_IN_UTC
-  control the log's alive/activity timestamping, and RUN_ERL_DISABLE_FLOWCNTRL
+  pair and first rotating log are ready. RUN_ERL_LOG_GENERATIONS sets how many
+  logs are kept and RUN_ERL_LOG_MAXSIZE their size: a log rotates when the next
+  write would pass it, and that write lands whole in the new file.
+  RUN_ERL_LOG_ALIVE_MINUTES, RUN_ERL_LOG_ACTIVITY_MINUTES,
+  RUN_ERL_LOG_ALIVE_FORMAT and RUN_ERL_LOG_ALIVE_IN_UTC control the log's
+  alive/activity timestamping, and RUN_ERL_DISABLE_FLOWCNTRL
   clears terminal XON/XOFF flow control, matching OTP's detached launcher.
   The FIFOs use the standard OTP pipe-client protocol and are removed when the
   VM exits. Other platforms reject the option clearly."#;

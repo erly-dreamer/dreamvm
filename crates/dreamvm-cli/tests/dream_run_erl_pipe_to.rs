@@ -596,14 +596,30 @@ mod raw_pipe {
 
     pub const BUDGET: Duration = Duration::from_secs(15);
 
+    /// A detached `run_erl` session. The supervisor leads its own session and
+    /// process group, which the VM shares, so dropping this kills both.
     pub struct Daemon {
-        pub _temp: tempfile::TempDir,
         pub pipe: PathBuf,
         pub log: PathBuf,
+        supervisor: rustix::process::Pid,
+        _temp: tempfile::TempDir,
         _compat: tempfile::TempDir,
     }
 
-    /// Start `run_erl -daemon PIPE/ LOG/ COMMAND` and wait for its FIFO pair.
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            // The supervisor removes its FIFO pair as it exits, so a missing
+            // pair means the group is gone and its id may already be reused.
+            if !self.pipe.join("erlang.pipe.1.w").exists() {
+                return;
+            }
+            let _ =
+                rustix::process::kill_process_group(self.supervisor, rustix::process::Signal::KILL);
+        }
+    }
+
+    /// Start `run_erl -daemon PIPE/ LOG/ COMMAND`; it returns once the FIFO
+    /// pair and log are ready.
     pub fn start(command: &str) -> Daemon {
         let temp = tempfile::TempDir::new().expect("create run_erl tempdir");
         let pipe = temp.path().join("pipe");
@@ -611,23 +627,32 @@ mod raw_pipe {
         std::fs::create_dir(&pipe).unwrap();
         std::fs::create_dir(&log).unwrap();
         let compat = super::compat_path_symlink_dir();
-        let launch = std::process::Command::new(compat.path().join("run_erl"))
-            .arg("-daemon")
-            .arg(format!("{}/", pipe.display()))
-            .arg(format!("{}/", log.display()))
-            .arg(command)
-            .env("RUN_ERL_LOG_MAXSIZE", "10000000")
-            .output()
-            .expect("spawn run_erl");
+        let launch = super::support::output_bounded(
+            std::process::Command::new(compat.path().join("run_erl"))
+                .arg("-daemon")
+                .arg(format!("{}/", pipe.display()))
+                .arg(format!("{}/", log.display()))
+                .arg(command)
+                .env("RUN_ERL_LOG_MAXSIZE", "10000000"),
+            BUDGET,
+        );
         assert!(
             launch.status.success(),
             "run_erl failed: {}",
             String::from_utf8_lossy(&launch.stderr)
         );
+        let status = std::fs::read_to_string(log.join("run_erl.log")).unwrap_or_default();
+        let supervisor = status
+            .split_once("dreamvm pipe supervisor [")
+            .and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(pid, _)| pid.parse().ok())
+            .and_then(rustix::process::Pid::from_raw)
+            .unwrap_or_else(|| panic!("run_erl.log does not name the supervisor:\n{status}"));
         Daemon {
-            _temp: temp,
             pipe,
             log,
+            supervisor,
+            _temp: temp,
             _compat: compat,
         }
     }
@@ -695,8 +720,9 @@ mod raw_pipe {
 }
 
 /// A process that sends the attach handshake while nobody reads the output
-/// FIFO is refused on its own. The VM keeps running and the next real client
-/// still attaches, as with OTP's run_erl.
+/// FIFO is refused on its own, together with the rest of that write, so its
+/// trailing Ctrl-C never interrupts the VM. The next real client still
+/// attaches, as with OTP's run_erl.
 #[cfg(unix)]
 #[test]
 fn run_erl_keeps_the_vm_when_an_attach_cannot_open_the_output_fifo() {
@@ -704,7 +730,7 @@ fn run_erl_keeps_the_vm_when_an_attach_cannot_open_the_output_fifo() {
 
     let daemon = start("exec sleep 30");
     let input = daemon.input();
-    write_all(&input, b"\x1bl");
+    write_all(&input, b"\x1bl\x03");
     let status = wait_for_text(
         &daemon.log.join("run_erl.log"),
         &["client expected on FIFO", "supervisor failed"],
@@ -723,8 +749,6 @@ fn run_erl_keeps_the_vm_when_an_attach_cannot_open_the_output_fifo() {
         String::from_utf8_lossy(&banner).contains("[run_erl v1-0]"),
         "a later client could not attach: {banner:?}"
     );
-    // Ctrl-C reaches the VM as SIGINT and ends the daemon.
-    write_all(&input, b"\x03");
 }
 
 /// Output queued for a slow client when the VM exits is still delivered
