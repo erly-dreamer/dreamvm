@@ -1,7 +1,8 @@
 #![deny(unsafe_code)]
 
-//! Generational dev `cdylib` registry (`DevReloadRegistry`), layout-hash diffing, and
-//! `< 200 µs` reload outcomes (`ADR 0066`).
+//! Generational dev `cdylib` registry ([`DevReloadRegistry`]): loads each new
+//! build of a dev crate and compares its resource and service layouts with the
+//! generation before it.
 
 #[cfg(all(
     unix,
@@ -91,7 +92,7 @@ impl fmt::Display for DevReloadError {
         match self {
             Self::DlopenDisabledInRelease => write!(
                 f,
-                "in-process dlopen reload is disabled in production `--release` artifacts (ADR 0066)"
+                "in-process dlopen reload is disabled in production `--release` artifacts"
             ),
             Self::Io(e) => write!(f, "failed to stage generation cdylib: {e}"),
             Self::Loader(msg) => write!(f, "{msg}"),
@@ -117,6 +118,7 @@ struct StagedCollector {
     native_children: Vec<&'static crate::CompiledNativeChildRegistration>,
 }
 
+#[derive(Default)]
 struct CrateHistory {
     current_gen: u32,
     retained_generations: u32,
@@ -163,13 +165,18 @@ struct RegistryInner {
     dynamic_imports: Vec<(String, String, u32)>,
 }
 
-/// Process- or VM-scoped coordinator managing `RTLD_NODELETE` `cdylib` generations (`ADR 0066`).
+/// Process- or VM-scoped coordinator managing `RTLD_NODELETE` `cdylib` generations.
+///
+/// Each load stages its library as a new file under
+/// `<generations_dir>/<process id>/`, so processes sharing a generations
+/// directory never write a file another one has mapped. A directory left by
+/// a process that has exited can be removed.
 pub struct DevReloadRegistry {
     inner: Mutex<RegistryInner>,
 }
 
 impl DevReloadRegistry {
-    /// Creates a new registry staging immutable `lib<crate>_gen<N>` files inside `generations_dir`.
+    /// Creates a new registry staging generation files under `generations_dir`.
     #[must_use]
     pub fn new(generations_dir: impl Into<PathBuf>) -> Self {
         Self::with_expected_stamp(generations_dir, AbiStamp::HOST)
@@ -274,14 +281,27 @@ impl DevReloadRegistry {
             .clone()
     }
 
-    /// Copies `built_cdylib` to an immutable generation file, verifies its `64 B` `.dreamvm_abi_stamp`
-    /// byte-for-byte, invokes `__dreamvm_dev_register`, atomically updates `CoreBifRegistry` and
-    /// resource/service layout tables, and returns a [`DevCrateReloadReport`].
+    /// Loads `built_cdylib` as the next generation of `crate_name` and
+    /// publishes what it registers.
+    ///
+    /// The library is copied to a new file of its own under
+    /// `<generations_dir>/<process id>/`, its `64 B` `.dreamvm_abi_stamp` is
+    /// checked byte for byte, and it is mapped and its
+    /// `__dreamvm_dev_register` called. Each BIF row, resource layout and
+    /// service layout it submitted is then published to its own table; a
+    /// row is replaced atomically, but a caller can observe some tables
+    /// updated before others. Loads into one registry run one at a time.
+    ///
+    /// `built_cdylib` must be a wrapper that `build_dev_leaf_cdylib` built
+    /// for this host: loading runs its native code, and the stamp check
+    /// guards against a mismatched build, not against other libraries.
     ///
     /// # Errors
     ///
-    /// Returns [`DevReloadError`] if staging fails, `.dreamvm_abi_stamp` mismatches, or registration
-    /// returns non-zero. On any error, generation `N` remains untouched!
+    /// Returns [`DevReloadError`] if staging fails, `.dreamvm_abi_stamp`
+    /// mismatches, or registration fails. On an error the staged file is
+    /// removed and the crate's current generation keeps serving; a library
+    /// that was already mapped stays mapped.
     pub fn load_crate_generation(
         &self,
         crate_name: &str,
@@ -304,49 +324,24 @@ impl DevReloadRegistry {
         ))]
         {
             let started = Instant::now();
-            let (
-                next_gen,
-                gen_dir,
-                expected_stamp,
-                rustler_dispatch_fn,
-                rustler_reg_mod_fn,
-                rustler_reg_res_fn,
-                rustler_cur_dom_fn,
-                rustler_alloc_erased_fn,
-            ) = {
-                let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                let prev_gen = guard.crates.get(crate_name).map_or(0, |h| h.current_gen);
-                (
-                    prev_gen + 1,
-                    guard.generations_dir.clone(),
-                    guard.expected_stamp,
-                    guard.rustler_dispatch_fn,
-                    guard.rustler_register_module_fn,
-                    guard.rustler_register_resource_fn,
-                    guard.rustler_current_domain_fn,
-                    guard.rustler_alloc_erased_fn,
-                )
-            };
+            // Held for the whole load: the generation number chosen here is
+            // the one committed below.
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let next_gen = guard.crates.get(crate_name).map_or(0, |h| h.current_gen) + 1;
+            let expected_stamp = guard.expected_stamp;
 
             let disk_bytes = std::fs::read(built_cdylib).map_err(DevReloadError::Io)?;
             expected_stamp
                 .verify_cdylib_bytes_before_dlopen(&disk_bytes)
                 .map_err(|e| DevReloadError::Loader(e.to_string()))?;
-
-            std::fs::create_dir_all(&gen_dir).map_err(DevReloadError::Io)?;
-            let ext = built_cdylib.extension().and_then(|e| e.to_str()).unwrap_or(
-                if cfg!(target_os = "macos") {
-                    "dylib"
-                } else {
-                    "so"
-                },
-            );
-            let sanitized: String = crate_name
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                .collect();
-            let pinned_path = gen_dir.join(format!("lib{sanitized}_gen{next_gen}.{ext}"));
-            std::fs::write(&pinned_path, &disk_bytes).map_err(DevReloadError::Io)?;
+            let pinned_path = stage_generation_file(
+                &guard.generations_dir,
+                crate_name,
+                next_gen,
+                built_cdylib,
+                &disk_bytes,
+            )
+            .map_err(DevReloadError::Io)?;
             let artifact_bytes = disk_bytes.len() as u64;
 
             let token_anchor = next_gen as usize;
@@ -366,11 +361,11 @@ impl DevReloadRegistry {
                 submit_beam_import: submit_beam_import_cb,
                 submit_liveview: submit_liveview_cb,
                 submit_native_child: submit_native_child_cb,
-                host_rustler_dispatch_fn: rustler_dispatch_fn,
-                host_rustler_register_module_fn: rustler_reg_mod_fn,
-                host_rustler_register_resource_fn: rustler_reg_res_fn,
-                host_rustler_current_domain_fn: rustler_cur_dom_fn,
-                host_rustler_alloc_erased_fn: rustler_alloc_erased_fn,
+                host_rustler_dispatch_fn: guard.rustler_dispatch_fn,
+                host_rustler_register_module_fn: guard.rustler_register_module_fn,
+                host_rustler_register_resource_fn: guard.rustler_register_resource_fn,
+                host_rustler_current_domain_fn: guard.rustler_current_domain_fn,
+                host_rustler_alloc_erased_fn: guard.rustler_alloc_erased_fn,
             };
 
             COLLECTOR_STAGE.with(|s| *s.borrow_mut() = StagedCollector::default());
@@ -382,7 +377,12 @@ impl DevReloadRegistry {
             );
             ACTIVE_COLLECTOR.with(|c| c.set(None));
             let staged = COLLECTOR_STAGE.with(|s| core::mem::take(&mut *s.borrow_mut()));
-            load_res.map_err(|e| DevReloadError::Loader(e.to_string()))?;
+            if let Err(e) = load_res {
+                // Unlinking leaves any mapping intact, and the next attempt
+                // stages a new path, which `dlopen` cannot mistake for this one.
+                let _ = std::fs::remove_file(&pinned_path);
+                return Err(DevReloadError::Loader(e.to_string()));
+            }
 
             let mut updated_bifs = Vec::with_capacity(staged.bifs.len());
             let mut touched_modules = Vec::new();
@@ -398,19 +398,7 @@ impl DevReloadRegistry {
                 }
             }
 
-            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            let history = guard
-                .crates
-                .entry(crate_name.to_owned())
-                .or_insert_with(|| CrateHistory {
-                    current_gen: 0,
-                    retained_generations: 0,
-                    total_pinned_bytes: 0,
-                    modules: Vec::new(),
-                    resource_hashes: HashMap::new(),
-                    service_hashes: HashMap::new(),
-                    liveview_fingerprints: HashMap::new(),
-                });
+            let history = guard.crates.entry(crate_name.to_owned()).or_default();
             history.current_gen = next_gen;
             history.retained_generations += 1;
             history.total_pinned_bytes = history.total_pinned_bytes.saturating_add(artifact_bytes);
@@ -536,18 +524,7 @@ impl DevReloadRegistry {
         services: &[(&str, u64, bool)],
     ) -> (u32, Vec<ResourceReloadAction>, Vec<ServiceReloadAction>) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let history = guard
-            .crates
-            .entry(crate_name.to_owned())
-            .or_insert_with(|| CrateHistory {
-                current_gen: 0,
-                retained_generations: 0,
-                total_pinned_bytes: 0,
-                modules: Vec::new(),
-                resource_hashes: HashMap::new(),
-                service_hashes: HashMap::new(),
-                liveview_fingerprints: HashMap::new(),
-            });
+        let history = guard.crates.entry(crate_name.to_owned()).or_default();
         let next_gen = history.current_gen + 1;
         history.current_gen = next_gen;
         history.retained_generations += 1;
@@ -781,4 +758,111 @@ extern "C" fn submit_liveview_cb(ctx: *mut c_void, view_name: DevStaticStr, fing
         return;
     };
     with_collector(ctx, |c| c.liveviews.push((v, fingerprint)));
+}
+
+/// Copies `bytes`, the library `built_cdylib`, to a file no earlier load in
+/// any process used: `<generations_dir>/<pid>/lib<crate>_gen<N>_<seq>.<ext>`,
+/// with `seq` unique within this process. A path is never reused because
+/// `dlopen` returns the library already mapped under the same path.
+#[cfg(all(
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+fn stage_generation_file(
+    generations_dir: &Path,
+    crate_name: &str,
+    generation: u32,
+    built_cdylib: &Path,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+
+    let dir = generations_dir.join(std::process::id().to_string());
+    std::fs::create_dir_all(&dir)?;
+    let ext =
+        built_cdylib
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or(if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            });
+    let name: String = crate_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let seq = STAGED.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("lib{name}_gen{generation}_{seq}.{ext}"));
+    // Only an exited process with this pid can have left a file here.
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .and_then(|mut file| file.write_all(bytes));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+#[cfg(all(
+    test,
+    unix,
+    feature = "dev-reload",
+    any(debug_assertions, feature = "force-dev-reload")
+))]
+mod tests {
+    use super::*;
+
+    fn staged_files(generations: &Path) -> Vec<PathBuf> {
+        let dir = generations.join(std::process::id().to_string());
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn every_staged_generation_gets_a_new_file_in_this_process_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let built = tmp.path().join("libleaf.so");
+        let first = stage_generation_file(tmp.path(), "my-leaf", 1, &built, b"one").unwrap();
+        let second = stage_generation_file(tmp.path(), "my_leaf", 1, &built, b"two").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second).unwrap(), b"two");
+        assert_eq!(
+            first.parent(),
+            Some(tmp.path().join(std::process::id().to_string()).as_path())
+        );
+    }
+
+    #[test]
+    fn a_library_that_fails_to_load_leaves_no_staged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let generations = tmp.path().join("generations");
+        // Carries the host stamp, so it passes the byte check, but is no library.
+        let mut bytes = b"not a shared library ".to_vec();
+        bytes.extend_from_slice(&AbiStamp::HOST.to_bytes());
+        let built = tmp.path().join("libbogus.so");
+        std::fs::write(&built, &bytes).unwrap();
+
+        let registry = DevReloadRegistry::new(&generations);
+        for _ in 0..2 {
+            let err = registry
+                .load_crate_generation("bogus", &built)
+                .expect_err("not a loadable library");
+            assert!(matches!(err, DevReloadError::Loader(_)), "{err}");
+            assert_eq!(staged_files(&generations), Vec::<PathBuf>::new());
+        }
+        assert!(registry.loaded_crates().is_empty());
+    }
 }

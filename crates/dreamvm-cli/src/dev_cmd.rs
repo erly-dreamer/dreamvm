@@ -301,6 +301,32 @@ pub fn activate_implicit_mix_iex_dev_mode() {
     }
 }
 
+/// Removes the per-process directories of loaded native generations that
+/// processes which have since exited left in `generations`.
+fn remove_exited_generations(generations: &Path) {
+    let Ok(entries) = std::fs::read_dir(generations) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+            .filter(|&pid| pid > 0)
+        else {
+            continue;
+        };
+        #[cfg(unix)]
+        let exited = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+            == Err(nix::errno::Errno::ESRCH);
+        #[cfg(not(unix))]
+        let exited = false;
+        if exited && pid != std::process::id() as i32 {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// The process-wide dev session. Its leaf builds use the Cargo configuration
 /// seen from `cargo_dir`, the directory of the project's Cargo manifest.
 fn ensure_global_dev_session(
@@ -318,9 +344,9 @@ fn ensure_global_dev_session(
         work_dir,
         dream_crates_dir,
     } = crate::project::LeafBuildDirs::for_cargo_dir(cargo_dir)?;
-    let registry = Arc::new(crate::project::new_leaf_registry(
-        &work_dir.join("generations"),
-    ));
+    let generations = work_dir.join("generations");
+    remove_exited_generations(&generations);
+    let registry = Arc::new(crate::project::new_leaf_registry(&generations));
     let session = Arc::new(GlobalDevSession {
         project_root: project_root.to_path_buf(),
         dream_crates_dir,
@@ -5688,6 +5714,26 @@ mod config_reload_baseline_tests {
 #[cfg(test)]
 mod watcher_and_project_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn generations_of_exited_processes_are_removed_and_live_ones_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let exited_pid = child.id();
+        child.wait().unwrap();
+        for dir in [
+            exited_pid.to_string(),
+            std::process::id().to_string(),
+            "notes".to_owned(),
+        ] {
+            write(&tmp.path().join(dir).join("libleaf_gen1_0.so"), "");
+        }
+        remove_exited_generations(tmp.path());
+        assert!(!tmp.path().join(exited_pid.to_string()).exists());
+        assert!(tmp.path().join(std::process::id().to_string()).is_dir());
+        assert!(tmp.path().join("notes").is_dir());
+    }
 
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

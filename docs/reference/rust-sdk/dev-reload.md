@@ -129,7 +129,11 @@ slot-recycling `ColdHandleId.generation`.
    `RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE` and remain mapped for the duration of
    the development session. Active async futures, dirty NIF closures, fiber
    frames, static string slices, and `Drop` vtables from prior generations stay
-   valid until process exit.
+   valid until process exit. Each load maps a fresh copy of the library from
+   a directory of its own process under the dev build's `generations`
+   directory, so a rebuild or a second `dreamvm dev` on the same project never
+   rewrites a file a running VM has mapped. `dreamvm dev` removes the copies
+   of processes that have exited when it starts.
 4. **Unified host allocator:** Leaf dev `cdylib`s route heap allocations and
    deallocations through the host's `DreamDevHostVtable`, preventing
    cross-allocator `free` mismatches when values cross threads or generations.
