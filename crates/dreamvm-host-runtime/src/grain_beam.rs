@@ -54,8 +54,8 @@ use erly_symbols::NodeName;
 use sha2::{Digest as _, Sha256};
 
 use crate::grain_host::{
-    GrainEnvelope, GrainHost, HotGrainSnapshot, LocalTurnMode, ReminderDelivery, ReplyResponder,
-    activation_turn_mode, current_epoch_ms, current_monotonic_ms, mint_128_token,
+    GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
+    ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms, mint_128_token,
 };
 
 const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
@@ -1631,7 +1631,7 @@ impl GrainHost {
             None
         };
         {
-            let mut residents = self.lock_unless_purging(&self.beam.residents, key);
+            let mut residents = self.lock_for_activation(&self.beam.residents, key);
             if self.is_stopped() {
                 return Err(GrainError::GrainNotFound);
             }
@@ -1648,7 +1648,7 @@ impl GrainHost {
         } else {
             Vec::new()
         };
-        let mut residents = self.lock_unless_purging(&self.beam.residents, key);
+        let mut residents = self.lock_for_activation(&self.beam.residents, key);
         if self.is_stopped() {
             return Err(GrainError::GrainNotFound);
         }
@@ -2462,6 +2462,12 @@ fn impl_bif_register_type<'call>(
     let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
         return env.ret_error_atom("notsup");
     };
+    if let Err(err) = host.claim_type_kind(&gt_atom, GrainKind::Beam) {
+        return match alloc_grain_error_term(env, &err) {
+            Ok(w) => env.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        };
+    }
 
     let store: Arc<dyn GrainStorageAdapter> = if let Some(dir_path) = storage_dir {
         match host.beam.open_filesystem_store(Path::new(&dir_path)) {

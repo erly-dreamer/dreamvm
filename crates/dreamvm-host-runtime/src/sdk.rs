@@ -8346,7 +8346,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or storage fails.
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or storage
+    /// fails, or `GrainError::HandoffFailed` if the active instance does not confirm it
+    /// stopped within the timeout; storage is then left as it was.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub async fn evict_and_purge_grain<G: crate::grain_host::GrainSpec>(
         &self,
@@ -8365,8 +8367,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or reminder
-    /// rehydration fails.
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or already
+    /// registered as another kind of grain, or reminder rehydration fails.
     #[cfg(feature = "grains")]
     pub fn register_sync_grain<G: crate::grain_host::SyncGrainSpec>(
         &self,
@@ -8393,8 +8395,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or reminder
-    /// rehydration fails.
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or already
+    /// registered as another kind of grain, or reminder rehydration fails.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub fn register_grain<G: crate::grain_host::GrainSpec>(
         &self,
@@ -8407,8 +8409,8 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or reminder
-    /// rehydration fails.
+    /// Returns [`crate::grain_host::GrainError`] if `G::GRAIN_TYPE` is invalid or already
+    /// registered as another kind of grain, or reminder rehydration fails.
     #[cfg(all(feature = "grains", feature = "tokio"))]
     pub fn register_grain_blocking<G: crate::grain_host::GrainSpec>(
         &self,

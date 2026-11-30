@@ -449,6 +449,8 @@ handle_cast(passivate_now, Count) ->
   storage). Erlang modules pass their options map explicitly to
   `register_type/2`; in Elixir, `use DreamVM.Grain` embeds the module's options
   and generates `MyGrain.register_grain/0` and `MyGrain.register_grain/1`.
+  A type name already registered as a Rust grain is refused with
+  `{error, {invalid_key, Reason}}`.
 - `call({GrainType, GrainId}, Request)` and `call({GrainType, GrainId}, Request, TimeoutOrOpts)`:
   invoke a grain by identity (accepting optional `request_id` for deduplication).
 - `cast({GrainType, GrainId}, Message)`: send an asynchronous cast, waking the

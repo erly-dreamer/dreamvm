@@ -14,11 +14,9 @@
 use core::fmt;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashMap;
-#[cfg(all(feature = "cluster", feature = "tokio"))]
-use std::collections::HashSet;
 #[cfg(feature = "tokio")]
 use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "tokio")]
 use std::future::Future;
 #[cfg(feature = "tokio")]
@@ -3690,6 +3688,76 @@ fn rewrite_stored_records_with_fns(
 // Async Actor Driver (`#[cfg(feature = "tokio")]` with `FuturesUnordered` Reentrancy)
 // ============================================================================
 
+/// The kinds of grain implementation a host activates, each from its own registry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrainKind {
+    Sync,
+    #[cfg(feature = "tokio")]
+    Async,
+    #[cfg(feature = "beam-core")]
+    Beam,
+}
+
+impl GrainKind {
+    const fn describe(self) -> &'static str {
+        match self {
+            Self::Sync => "a synchronous Rust grain",
+            #[cfg(feature = "tokio")]
+            Self::Async => "an async Rust grain",
+            #[cfg(feature = "beam-core")]
+            Self::Beam => "an Erlang or Elixir grain",
+        }
+    }
+}
+
+/// Keys held against activation.
+#[derive(Default)]
+struct KeyReservations {
+    /// Purges and evictions holding each key, counted.
+    purges: HashMap<GrainKey, usize>,
+    /// Keys whose activation runs with its registry unlocked.
+    activations: HashSet<GrainKey>,
+}
+
+impl KeyReservations {
+    fn holds(&self, key: &GrainKey) -> bool {
+        self.purges.contains_key(key) || self.activations.contains(key)
+    }
+}
+
+/// An activation of a key under way with its registry unlocked, so its storage adapter and
+/// activation callback may call back into the host. Other activations of the key, and
+/// purges and evictions, wait until it is dropped.
+struct ActivationClaim<'a> {
+    host: &'a GrainHost,
+    key: &'a GrainKey,
+}
+
+impl<'a> ActivationClaim<'a> {
+    /// Claim `key`. The caller holds the registry lock [`GrainHost::lock_for_activation`]
+    /// returned.
+    fn new(host: &'a GrainHost, key: &'a GrainKey) -> Self {
+        host.reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .activations
+            .insert(key.clone());
+        Self { host, key }
+    }
+}
+
+impl Drop for ActivationClaim<'_> {
+    fn drop(&mut self) {
+        self.host
+            .reservations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .activations
+            .remove(self.key);
+        self.host.reservations_changed.notify_all();
+    }
+}
+
 /// A resident removed from its activation registry, to be stopped without passivation.
 enum RemovedResident {
     #[cfg(feature = "tokio")]
@@ -6126,10 +6194,10 @@ pub struct GrainHost {
     arbiter: ArbiterShard,
     reminders: Mutex<ReminderScheduler>,
     local_branches: Mutex<HashMap<GrainKey, LocalBranch>>,
-    /// Keys reserved against activation, with the number of purges holding each;
-    /// `purge_done` wakes waiters.
-    purging: Mutex<HashMap<GrainKey, usize>>,
-    purge_done: Condvar,
+    /// Keys held against activation by purges, evictions, and activations under way;
+    /// `reservations_changed` wakes waiters.
+    reservations: Mutex<KeyReservations>,
+    reservations_changed: Condvar,
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     cluster_state: Mutex<Option<Arc<ClusterHostState>>>,
     /// Held while cluster routing is enabled, so concurrent callers share one coordinator.
@@ -6195,8 +6263,8 @@ impl GrainHost {
             arbiter,
             reminders: Mutex::new(ReminderScheduler::new()),
             local_branches: Mutex::new(HashMap::new()),
-            purging: Mutex::new(HashMap::new()),
-            purge_done: Condvar::new(),
+            reservations: Mutex::new(KeyReservations::default()),
+            reservations_changed: Condvar::new(),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             cluster_state: Mutex::new(None),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -6923,13 +6991,53 @@ impl GrainHost {
         out
     }
 
+    /// Refuse to register `grain_type` as a `kind` grain when it already names a grain of
+    /// another kind: each kind activates its keys on its own, so one key would get two
+    /// activations. Registering the same kind again replaces the type.
+    pub(crate) fn claim_type_kind(
+        &self,
+        grain_type: &Atom,
+        kind: GrainKind,
+    ) -> Result<(), GrainError> {
+        let registered = if self
+            .sync_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(grain_type)
+        {
+            Some(GrainKind::Sync)
+        } else {
+            None
+        };
+        #[cfg(feature = "tokio")]
+        let registered = registered.or_else(|| {
+            self.async_types
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(grain_type)
+                .then_some(GrainKind::Async)
+        });
+        #[cfg(feature = "beam-core")]
+        let registered =
+            registered.or_else(|| self.beam.get_type(grain_type).map(|_| GrainKind::Beam));
+        match registered {
+            Some(other) if other != kind => Err(GrainError::InvalidKey(format!(
+                "grain type `{}` is already registered as {}",
+                grain_type.as_str(),
+                other.describe()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// Register a synchronous [`SyncGrainSpec`] backed by `store`.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError::MissingMergeHandler`] if `PartitionPolicy::Availability` is
     /// configured without [`SyncGrainSpec::MERGE`], or [`GrainError::InvalidKey`] if
-    /// `G::GRAIN_TYPE` is not a valid atom.
+    /// `G::GRAIN_TYPE` is not a valid atom or already names a grain type of another kind
+    /// (synchronous Rust, async Rust, or Erlang/Elixir).
     pub fn register_sync_grain<G: SyncGrainSpec>(
         self: &Arc<Self>,
         store: Arc<dyn GrainStorageAdapter>,
@@ -6939,6 +7047,7 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
+        self.claim_type_kind(&type_atom, GrainKind::Sync)?;
         let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
         self.sync_types
             .lock()
@@ -6980,7 +7089,8 @@ impl GrainHost {
     ///
     /// Returns [`GrainError::MissingMergeHandler`] if `PartitionPolicy::Availability` is
     /// configured without [`GrainSpec::MERGE`], or [`GrainError::InvalidKey`] if
-    /// `G::GRAIN_TYPE` is not a valid atom.
+    /// `G::GRAIN_TYPE` is not a valid atom or already names a grain type of another kind
+    /// (synchronous Rust, async Rust, or Erlang/Elixir).
     #[cfg(feature = "tokio")]
     pub fn register_grain<G: GrainSpec>(
         self: &Arc<Self>,
@@ -6991,6 +7101,7 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
+        self.claim_type_kind(&type_atom, GrainKind::Async)?;
         let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
         self.async_types
             .lock()
@@ -7761,56 +7872,40 @@ impl GrainHost {
             return Ok(Arc::clone(&list[rr]));
         }
 
-        {
-            let residents = self.lock_unless_purging(&self.sync_residents, key);
-            if self.is_stopped() {
-                return Err(GrainError::GrainNotFound);
-            }
-            if let Some((_, existing)) = residents.get(key)
-                && !existing
-                    .branch()
-                    .is_some_and(|id| self.branch_outdated(key, options, id))
-            {
-                return Ok(Arc::clone(existing));
-            }
-        }
-        // Stored branches come from the grain's storage adapter, which may call back into
-        // this host, so they are read while the resident map is unlocked.
-        let stored_branches = if options.partition == PartitionPolicy::Availability {
-            factory.store().list_branches(key)?
-        } else {
-            Vec::new()
-        };
-
         // Declared before the lock so a retired activation, and any user state it owns, drops
         // only after the residents lock is released.
         let _retired: Option<SyncResidentEntry>;
-        let mut residents = self.lock_unless_purging(&self.sync_residents, key);
-        if self.is_stopped() {
-            return Err(GrainError::GrainNotFound);
-        }
-        if let Some((_, existing)) = residents.get(key) {
-            let Some(branch_id) = existing
-                .branch()
-                .filter(|&id| self.branch_outdated(key, options, id))
-            else {
-                return Ok(Arc::clone(existing));
-            };
-            // Back in the majority: new work goes to the main copy.
-            _retired = residents.remove(key);
-            self.clear_local_branch(key, branch_id);
-        } else {
-            _retired = None;
-        }
+        let claim = {
+            let mut residents = self.lock_for_activation(&self.sync_residents, key);
+            if self.is_stopped() {
+                return Err(GrainError::GrainNotFound);
+            }
+            if let Some((_, existing)) = residents.get(key) {
+                let Some(branch_id) = existing
+                    .branch()
+                    .filter(|&id| self.branch_outdated(key, options, id))
+                else {
+                    return Ok(Arc::clone(existing));
+                };
+                // Back in the majority: new work goes to the main copy.
+                _retired = residents.remove(key);
+                self.clear_local_branch(key, branch_id);
+            } else {
+                _retired = None;
+            }
+            ActivationClaim::new(self, key)
+        };
 
         let now_ms = current_epoch_ms();
-        if options.partition == PartitionPolicy::Availability
+        let (epoch, driver) = if options.partition == PartitionPolicy::Availability
             && let Ok(LocalTurnMode::MinorityBranch(branch_id)) =
                 self.check_local_turn_mode(key, options.partition, options.schema, now_ms)
         {
             // Minority-partition `Availability` activation: start from any existing local branch
             // without bumping the majority timeline's epoch fence!
-            let existing_branch = stored_branches
+            let existing_branch = factory
+                .store()
+                .list_branches(key)?
                 .into_iter()
                 .find(|b| b.branch_id == branch_id);
             let branch_loaded = existing_branch.map(|b| LoadedGrainRecord {
@@ -7826,42 +7921,45 @@ impl GrainHost {
                 branch_loaded,
                 Some(branch_id),
             )?;
-            self.total_activations.fetch_add(1, Ordering::AcqRel);
-            residents.insert(key.clone(), (GrainEpoch(1), Arc::clone(&driver)));
-            return Ok(driver);
-        }
-
-        let creation = self.local_creation();
-        let seq = self.bump_seq() as u32;
-        // No activation of `key` runs here, and the resident lock keeps another from
-        // starting, so a cached residence is stale: clear it so the arbiter mints anew.
-        self.directory.invalidate(key);
-        let act = self.arbiter.locate_or_activate(
-            key,
-            options,
-            factory.store().as_ref(),
-            now_ms,
-            |_ep| (RawWord::pid(seq, 0), 0, creation),
-        )?;
-        if act.was_existing {
-            return Err(GrainError::GrainNotFound);
-        }
-        let epoch = act.residence.epoch;
-        let driver = match factory.spawn_sync_instance(
-            Arc::clone(self),
-            key.clone(),
-            epoch,
-            act.loaded,
-            None,
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                self.directory.invalidate_if_epoch_at_most(key, epoch);
-                return Err(e);
+            (GrainEpoch(1), driver)
+        } else {
+            let creation = self.local_creation();
+            let seq = self.bump_seq() as u32;
+            // No activation of `key` runs here, and the claim keeps another from starting,
+            // so a cached residence of this registry's activation is stale: clear it so the
+            // arbiter mints anew.
+            self.directory.invalidate(key);
+            let act = self.arbiter.locate_or_activate(
+                key,
+                options,
+                factory.store().as_ref(),
+                now_ms,
+                |_ep| (RawWord::pid(seq, 0), 0, creation),
+            )?;
+            if act.was_existing {
+                return Err(GrainError::GrainNotFound);
+            }
+            let epoch = act.residence.epoch;
+            match factory.spawn_sync_instance(
+                Arc::clone(self),
+                key.clone(),
+                epoch,
+                act.loaded,
+                None,
+            ) {
+                Ok(d) => (epoch, d),
+                Err(e) => {
+                    self.directory.invalidate_if_epoch_at_most(key, epoch);
+                    return Err(e);
+                }
             }
         };
         self.total_activations.fetch_add(1, Ordering::AcqRel);
-        residents.insert(key.clone(), (epoch, Arc::clone(&driver)));
+        self.sync_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), (epoch, Arc::clone(&driver)));
+        drop(claim);
         Ok(driver)
     }
 
@@ -7946,55 +8044,38 @@ impl GrainHost {
             return Ok(handles[chosen_idx % handles.len()].clone());
         }
 
-        {
-            let residents = self.lock_unless_purging(&self.async_residents, key);
+        let claim = {
+            let mut residents = self.lock_for_activation(&self.async_residents, key);
             if self.stopped.load(Ordering::Acquire) {
                 return Err(GrainError::GrainNotFound);
             }
             if let Some(existing) = residents.get(key)
                 && !existing.tx.is_closed()
-                && !existing
-                    .branch
-                    .is_some_and(|id| self.branch_outdated(key, options, id))
             {
-                return Ok(existing.clone());
+                let Some(branch_id) = existing
+                    .branch
+                    .filter(|&id| self.branch_outdated(key, options, id))
+                else {
+                    return Ok(existing.clone());
+                };
+                // Back in the majority: the branch activation finishes the turns it accepted,
+                // and new work goes to the main copy.
+                self.clear_local_branch(key, branch_id);
             }
-        }
-        // Stored branches come from the grain's storage adapter, which may call back into
-        // this host, so they are read while the resident map is unlocked.
-        let stored_branches = if options.partition == PartitionPolicy::Availability {
-            factory.store().list_branches(key)?
-        } else {
-            Vec::new()
+            residents.remove(key);
+            ActivationClaim::new(self, key)
         };
 
-        let mut residents = self.lock_unless_purging(&self.async_residents, key);
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(GrainError::GrainNotFound);
-        }
-        if let Some(existing) = residents.get(key)
-            && !existing.tx.is_closed()
-        {
-            let Some(branch_id) = existing
-                .branch
-                .filter(|&id| self.branch_outdated(key, options, id))
-            else {
-                return Ok(existing.clone());
-            };
-            // Back in the majority: the branch activation finishes the turns it accepted,
-            // and new work goes to the main copy.
-            self.clear_local_branch(key, branch_id);
-        }
-        residents.remove(key);
-
         let now_ms = current_epoch_ms();
-        if options.partition == PartitionPolicy::Availability
+        let handle = if options.partition == PartitionPolicy::Availability
             && let Ok(LocalTurnMode::MinorityBranch(branch_id)) =
                 self.check_local_turn_mode(key, options.partition, options.schema, now_ms)
         {
             // Minority-partition `Availability` activation: start from any existing local branch
             // without bumping the majority timeline's epoch fence!
-            let existing_branch = stored_branches
+            let existing_branch = factory
+                .store()
+                .list_branches(key)?
                 .into_iter()
                 .find(|b| b.branch_id == branch_id);
             let branch_loaded = existing_branch.map(|b| LoadedGrainRecord {
@@ -8003,63 +8084,65 @@ impl GrainHost {
                 journal: b.journal_entries,
                 reminders: Vec::new(),
             });
-            let handle = factory.spawn_async_actor(
+            factory.spawn_async_actor(
                 Arc::clone(self),
                 key.clone(),
                 GrainEpoch(1),
                 branch_loaded,
                 Some(branch_id),
                 None,
-            );
-            self.total_activations.fetch_add(1, Ordering::AcqRel);
-            residents.insert(key.clone(), handle.clone());
-            return Ok(handle);
-        }
-
-        let (local_slot, creation) = {
-            #[cfg(feature = "cluster")]
-            {
-                if let Some(cs) = self
-                    .cluster_state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
+            )
+        } else {
+            let (local_slot, creation) = {
+                #[cfg(feature = "cluster")]
                 {
-                    let m = cs.coord.local_member();
-                    (m.node_slot, m.creation)
-                } else {
+                    if let Some(cs) = self
+                        .cluster_state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                    {
+                        let m = cs.coord.local_member();
+                        (m.node_slot, m.creation)
+                    } else {
+                        (0, self.local_creation())
+                    }
+                }
+                #[cfg(not(feature = "cluster"))]
+                {
                     (0, self.local_creation())
                 }
+            };
+            let seq = self.bump_seq() as u32;
+            // No activation of `key` runs here, and the claim keeps another from starting,
+            // so a cached residence of this registry's activation is stale: clear it so the
+            // arbiter mints anew.
+            self.directory.invalidate(key);
+            let act = self.arbiter.locate_or_activate(
+                key,
+                options,
+                factory.store().as_ref(),
+                now_ms,
+                |_ep| (RawWord::pid(seq, 0), local_slot, creation),
+            )?;
+            if act.was_existing {
+                return Err(GrainError::GrainNotFound);
             }
-            #[cfg(not(feature = "cluster"))]
-            {
-                (0, self.local_creation())
-            }
+            factory.spawn_async_actor(
+                Arc::clone(self),
+                key.clone(),
+                act.residence.epoch,
+                act.loaded,
+                None,
+                None,
+            )
         };
-        let seq = self.bump_seq() as u32;
-        // No activation of `key` runs here, and the resident lock keeps another from
-        // starting, so a cached residence is stale: clear it so the arbiter mints anew.
-        self.directory.invalidate(key);
-        let act = self.arbiter.locate_or_activate(
-            key,
-            options,
-            factory.store().as_ref(),
-            now_ms,
-            |_ep| (RawWord::pid(seq, 0), local_slot, creation),
-        )?;
-        if act.was_existing {
-            return Err(GrainError::GrainNotFound);
-        }
-        let handle = factory.spawn_async_actor(
-            Arc::clone(self),
-            key.clone(),
-            act.residence.epoch,
-            act.loaded,
-            None,
-            None,
-        );
         self.total_activations.fetch_add(1, Ordering::AcqRel);
-        residents.insert(key.clone(), handle.clone());
+        self.async_residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), handle.clone());
+        drop(claim);
         Ok(handle)
     }
 
@@ -8791,7 +8874,7 @@ impl GrainHost {
         // the two never serve at the same time.
         match self.reserve_and_remove_resident(key) {
             Some(removed) => {
-                self.evict_removed_blocking(removed, timeout, || self.release_reservation(key))
+                self.evict_removed_blocking(removed, timeout, |_| self.release_reservation(key))
             }
             None => {
                 self.release_reservation(key);
@@ -8802,13 +8885,14 @@ impl GrainHost {
 
     /// Stop a resident already removed from its registry without passivating it, and wait
     /// until it confirms. `fenced` runs once on every path, as soon as the activation can
-    /// serve nothing more: a Rust activation has then stopped, and a BEAM activation is
-    /// fenced while its process may still finish the callback it is running.
+    /// serve nothing more (a Rust activation has then stopped, and a BEAM activation is
+    /// fenced while its process may still finish the callback it is running), or once
+    /// waiting for that times out; its argument says which.
     fn evict_removed_blocking(
         self: &Arc<Self>,
         removed: RemovedResident,
         timeout: Duration,
-        fenced: impl FnOnce(),
+        fenced: impl FnOnce(bool),
     ) -> Result<(), GrainError> {
         let (done, slot) = ReplyResponder::new_sync();
         let done = Some(done);
@@ -8821,7 +8905,7 @@ impl GrainHost {
                     .send(GrainEnvelope::EvictWithoutPassivate { done })
                     .is_err()
                 {
-                    fenced();
+                    fenced(true);
                     return Ok(());
                 }
                 let stopped = if tokio::runtime::Handle::try_current().ok().is_some_and(|h| {
@@ -8831,7 +8915,7 @@ impl GrainHost {
                 } else {
                     wait_sync_reply(&slot, timeout)
                 };
-                fenced();
+                fenced(stopped.is_ok());
                 stopped.map(drop)
             }
             #[cfg(feature = "beam-core")]
@@ -8843,44 +8927,66 @@ impl GrainHost {
                     &actor,
                     GrainEnvelope::EvictWithoutPassivate { done },
                 );
-                fenced();
+                fenced(true);
                 wait_sync_reply(&slot, timeout)?;
                 self.beam.wait_for_actor_exit(&actor, deadline)
             }
             RemovedResident::Sync(driver) => {
                 driver.handle_envelope(GrainEnvelope::EvictWithoutPassivate { done });
-                fenced();
+                fenced(true);
                 wait_sync_reply(&slot, timeout).map(drop)
             }
         }
     }
 
-    /// Lock an activation registry once no purge holds `key` reserved.
-    pub(crate) fn lock_unless_purging<'a, T>(
+    /// Lock an activation registry once no purge, eviction, or other activation holds `key`.
+    pub(crate) fn lock_for_activation<'a, T>(
         &self,
         registry: &'a Mutex<T>,
         key: &GrainKey,
     ) -> MutexGuard<'a, T> {
+        self.lock_once_free(registry, |r| r.holds(key))
+    }
+
+    /// Lock `registry` once `held` is false. Reservations are taken while holding the
+    /// registry lock, so the check under it is exact.
+    fn lock_once_free<'a, T>(
+        &self,
+        registry: &'a Mutex<T>,
+        held: impl Fn(&KeyReservations) -> bool,
+    ) -> MutexGuard<'a, T> {
         loop {
-            let mut purging = self.purging.lock().unwrap_or_else(PoisonError::into_inner);
-            while purging.contains_key(key) {
-                purging = self
-                    .purge_done
-                    .wait(purging)
+            let mut reservations = self
+                .reservations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            while held(&reservations) {
+                reservations = self
+                    .reservations_changed
+                    .wait(reservations)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            drop(purging);
+            drop(reservations);
             let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
-            // A purge reserves while holding the registry lock, so this check is exact.
-            if !self
-                .purging
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(key)
-            {
+            if !held(
+                &self
+                    .reservations
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            ) {
                 return registry;
             }
         }
+    }
+
+    /// Lock an activation registry once no activation of `key` is under way, so a purge or
+    /// eviction removes the resident that activation publishes. Other purges do not wait.
+    fn lock_after_activation<'a, T>(
+        &self,
+        registry: &'a Mutex<T>,
+        key: &GrainKey,
+    ) -> MutexGuard<'a, T> {
+        self.lock_once_free(registry, |r| r.activations.contains(key))
     }
 
     /// Reserve `key` against activation and remove its resident, under the registry lock
@@ -8888,9 +8994,10 @@ impl GrainHost {
     fn reserve_and_remove_resident(&self, key: &GrainKey) -> Option<RemovedResident> {
         let reserve = || {
             *self
-                .purging
+                .reservations
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .purges
                 .entry(key.clone())
                 .or_insert(0) += 1;
             self.directory.invalidate(key);
@@ -8902,27 +9009,17 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&key.grain_type)
         {
-            let mut residents = self
-                .async_residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut residents = self.lock_after_activation(&self.async_residents, key);
             reserve();
             return residents.remove(key).map(RemovedResident::Async);
         }
         #[cfg(feature = "beam-core")]
         if self.beam.get_type(&key.grain_type).is_some() {
-            let mut residents = self
-                .beam
-                .residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut residents = self.lock_after_activation(&self.beam.residents, key);
             reserve();
             return residents.remove(key).map(RemovedResident::Beam);
         }
-        let mut residents = self
-            .sync_residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut residents = self.lock_after_activation(&self.sync_residents, key);
         reserve();
         residents
             .remove(key)
@@ -8948,15 +9045,18 @@ impl GrainHost {
     fn release_reservation(&self, key: &GrainKey) {
         {
             // A concurrent reservation of the same key keeps it reserved until it ends too.
-            let mut purging = self.purging.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(holders) = purging.get_mut(key) {
+            let mut reservations = self
+                .reservations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(holders) = reservations.purges.get_mut(key) {
                 *holders -= 1;
                 if *holders == 0 {
-                    purging.remove(key);
+                    reservations.purges.remove(key);
                 }
             }
         }
-        self.purge_done.notify_all();
+        self.reservations_changed.notify_all();
     }
 
     fn store_for_grain_type(&self, grain_type: &Atom) -> Arc<dyn GrainStorageAdapter> {
@@ -8992,7 +9092,9 @@ impl GrainHost {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if the backing storage purge fails.
+    /// Returns [`GrainError`] if the backing storage purge fails, or
+    /// [`GrainError::HandoffFailed`] if the activation does not confirm it stopped within
+    /// `timeout`; storage is then left as it was.
     pub fn evict_and_purge_grain_blocking(
         self: &Arc<Self>,
         key: &GrainKey,
@@ -9004,45 +9106,43 @@ impl GrainHost {
             return self.purge_reserved(key);
         };
         let mut purged = None;
-        let _ = self.evict_removed_blocking(removed, timeout, || {
-            purged = Some(self.purge_reserved(key));
+        let evicted = self.evict_removed_blocking(removed, timeout, |stopped| {
+            if stopped {
+                purged = Some(self.purge_reserved(key));
+            } else {
+                self.release_reservation(key);
+            }
         });
-        purged.unwrap_or_else(|| self.purge_reserved(key))
+        match purged {
+            Some(purged) => purged,
+            None => evicted.map(|()| false),
+        }
     }
 
     /// Async counterpart to [`Self::evict_and_purge_grain_blocking`] (`feature = "tokio"`).
     ///
+    /// The eviction and purge run on a blocking thread and finish even if this future is
+    /// dropped, so the key never stays held against activation.
+    ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] if the backing storage purge fails.
+    /// As [`Self::evict_and_purge_grain_blocking`].
     #[cfg(feature = "tokio")]
     pub async fn evict_and_purge_grain(
         self: &Arc<Self>,
         key: &GrainKey,
         timeout: Duration,
     ) -> Result<bool, GrainError> {
-        // Activation of `key` waits from the reservation until the resident removed here can
-        // serve nothing more and storage, reminders, and the cached branch are purged.
-        match self.reserve_and_remove_resident(key) {
-            Some(RemovedResident::Async(handle)) => {
-                let (done, rx) = ReplyResponder::new_async();
-                if handle
-                    .tx
-                    .send(GrainEnvelope::EvictWithoutPassivate { done: Some(done) })
-                    .is_ok()
-                {
-                    let _ = tokio::time::timeout(timeout, rx).await;
-                }
-                self.purge_reserved(key)
-            }
-            Some(removed) => {
-                let mut purged = None;
-                let _ = self.evict_removed_blocking(removed, timeout, || {
-                    purged = Some(self.purge_reserved(key));
-                });
-                purged.unwrap_or_else(|| self.purge_reserved(key))
-            }
-            None => self.purge_reserved(key),
+        let host = Arc::clone(self);
+        let key = key.clone();
+        let purge =
+            tokio::task::spawn_blocking(move || host.evict_and_purge_grain_blocking(&key, timeout));
+        match purge.await {
+            Ok(purged) => purged,
+            Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+            Err(_) => Err(GrainError::HandoffFailed(
+                "the runtime shut down during the purge".into(),
+            )),
         }
     }
 
@@ -11534,9 +11634,63 @@ mod purge_tests {
     use dreamvm_core_word::AtomTable;
     use erly_symbols::Atom;
 
-    use super::{GrainCtx, GrainHost, GrainSpec};
+    use super::{GrainCtx, GrainHost, GrainSpec, SyncGrainCtx, SyncGrainSpec};
 
     struct Counter;
+
+    struct SyncCounter;
+
+    impl SyncGrainSpec for SyncCounter {
+        const GRAIN_TYPE: &'static str = "purge_probe_sync_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            0
+        }
+
+        fn handle_call(delta: u64, ctx: &SyncGrainCtx<Self>) -> Result<u64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// The activation's request to hold its turn, taken by the turn that holds.
+    static HOLD: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+        std::sync::Mutex::new(None);
+    static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    struct Stalling;
+
+    impl GrainSpec for Stalling {
+        const GRAIN_TYPE: &'static str = "purge_probe_stalling";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = bool;
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call(hold: bool, _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            if hold {
+                // Blocks its worker, so the activation reads nothing else until released.
+                let release = HOLD.lock().expect("hold").take().expect("one hold");
+                HOLDING.store(true, std::sync::atomic::Ordering::Release);
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            Ok(())
+        }
+    }
 
     impl GrainSpec for Counter {
         const GRAIN_TYPE: &'static str = "purge_probe_counter";
@@ -11568,6 +11722,8 @@ mod purge_tests {
         activation_excluded: std::sync::Mutex<Vec<bool>>,
         /// Run once inside the next purge, while `key` is reserved.
         during_purge: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Ask the host for its info inside each fence, as an adapter may.
+        ask_host_on_fence: std::sync::atomic::AtomicBool,
     }
 
     impl GrainStorageAdapter for PurgeProbe {
@@ -11576,6 +11732,13 @@ mod purge_tests {
             key: &GrainKey,
             min_next_epoch: u64,
         ) -> Result<LoadedGrainRecord, StorageError> {
+            if self
+                .ask_host_on_fence
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let host = self.host.get().and_then(Weak::upgrade).expect("host");
+                let _ = host.info();
+            }
             self.inner.fence_bump_and_load(key, min_next_epoch)
         }
 
@@ -11665,7 +11828,12 @@ mod purge_tests {
             // back into the host.
             let host = self.host.get().and_then(Weak::upgrade).expect("host");
             let _ = host.info();
-            let excluded = host.purging.lock().expect("purging").contains_key(key)
+            let excluded = host
+                .reservations
+                .lock()
+                .expect("reservations")
+                .purges
+                .contains_key(key)
                 && host.async_residents.try_lock().is_ok();
             self.activation_excluded
                 .lock()
@@ -11771,9 +11939,10 @@ mod purge_tests {
             .join()
             .expect("second purge thread");
             let still_reserved = second_host
-                .purging
+                .reservations
                 .lock()
-                .expect("purging")
+                .expect("reservations")
+                .purges
                 .contains_key(&key);
             let _ = tx.send(still_reserved);
         }));
@@ -11786,12 +11955,127 @@ mod purge_tests {
         );
         assert!(
             !host
-                .purging
+                .reservations
                 .lock()
-                .expect("purging")
+                .expect("reservations")
+                .purges
                 .contains_key(grain.key())
         );
         assert_eq!(grain.call(1).await.expect("call after purges"), 1);
+    }
+
+    /// A purge whose caller stops waiting still finishes, so the key is not left held
+    /// against activation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_purge_still_releases_its_key() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_grain::<Stalling>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<Stalling>("k").expect("grain ref");
+        let (release, held) = std::sync::mpsc::channel();
+        *HOLD.lock().expect("hold") = Some(held);
+        let holder = {
+            let grain = grain.clone();
+            tokio::spawn(async move { grain.call(true).await })
+        };
+        while !HOLDING.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+
+        // The purge waits for the stalled activation to read its eviction; drop it there.
+        let purge = host.evict_and_purge_grain(grain.key(), Duration::from_secs(10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), purge)
+                .await
+                .is_err()
+        );
+        release.send(()).expect("release the held turn");
+        let _ = holder.await;
+
+        // A later call activates the grain once the purge has finished.
+        let (done, later) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(grain.call_blocking(false, Duration::from_secs(10)));
+        });
+        let called =
+            tokio::task::spawn_blocking(move || later.recv_timeout(Duration::from_secs(15)))
+                .await
+                .expect("join");
+        called
+            .expect("the later call finished")
+            .expect("the later call");
+    }
+
+    /// A storage adapter may call back into the host while it loads a grain for activation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activation_storage_may_call_back_into_the_host() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let probe = Arc::new(PurgeProbe::default());
+        probe.host.set(Arc::downgrade(&host)).expect("host once");
+        probe
+            .ask_host_on_fence
+            .store(true, std::sync::atomic::Ordering::Release);
+        host.register_grain::<Counter>(Arc::clone(&probe) as Arc<dyn GrainStorageAdapter>)
+            .expect("register");
+        host.register_sync_grain::<SyncCounter>(Arc::clone(&probe) as Arc<dyn GrainStorageAdapter>)
+            .expect("register sync");
+        let grain = host.grain::<Counter>("acct").expect("grain ref");
+        let sync_grain = host
+            .sync_grain::<SyncCounter>("acct")
+            .expect("sync grain ref");
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send((
+                grain.call_blocking(2, Duration::from_secs(5)),
+                sync_grain.call_blocking(3, Duration::from_secs(5)),
+            ));
+        });
+        let called =
+            tokio::task::spawn_blocking(move || finished.recv_timeout(Duration::from_secs(15)))
+                .await
+                .expect("join")
+                .expect("the activations finished instead of deadlocking on the resident map");
+        assert_eq!(called, (Ok(2), Ok(3)));
+    }
+
+    /// One grain type name names one kind of grain: registering it as another kind fails,
+    /// so a key never gets an activation of each kind.
+    #[test]
+    fn a_type_name_registers_as_one_kind_of_grain() {
+        struct SameName;
+
+        impl SyncGrainSpec for SameName {
+            const GRAIN_TYPE: &'static str = "purge_probe_counter";
+
+            type Key = String;
+            type State = u64;
+            type Call = u64;
+            type Reply = u64;
+            type Cast = ();
+
+            fn initial_state(_key: &String) -> u64 {
+                0
+            }
+
+            fn handle_call(_req: u64, _ctx: &SyncGrainCtx<Self>) -> Result<u64, GrainError> {
+                Ok(0)
+            }
+        }
+
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_grain::<Counter>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register async");
+        assert!(matches!(
+            host.register_sync_grain::<SameName>(Arc::new(InMemoryGrainStore::new())),
+            Err(GrainError::InvalidKey(_))
+        ));
+        // Registering the same kind again still replaces the type.
+        host.register_grain::<Counter>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register async again");
     }
 }
 
