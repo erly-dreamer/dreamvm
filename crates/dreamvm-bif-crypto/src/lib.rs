@@ -3,11 +3,10 @@
 //!
 //! Supply the native leaves behind OTP's `crypto` and `public_key` modules:
 //! hash functions and MACs, random generation, symmetric and AEAD ciphers, key
-//! derivation, public-key and post-quantum operations, DER conversion,
-//! and certificate helpers. The pure Erlang halves of
-//! OTP's `crypto` and `public_key` modules remain part of the implementation;
-//! this crate fills the native role those modules normally delegate to OpenSSL
-//! NIFs.
+//! derivation, and public-key and post-quantum operations. The pure Erlang
+//! halves of OTP's `crypto` and `public_key` modules remain part of the
+//! implementation, including all DER and certificate decoding; this crate
+//! fills the native role those modules normally delegate to OpenSSL NIFs.
 //!
 //! For example, loaded OTP code can call the ordinary BEAM wrapper:
 //!
@@ -36,8 +35,6 @@
 //!
 //! - The lexical BIF inventory supplies OTP's private `crypto:*` native leaves
 //!   to the VM when it loads `crypto.beam`.
-//! - `decode_otp_certificate_deep_etf`: render a deep OTP certificate
-//!   value from DER without a resident VM term.
 //!
 //! ## Related crates
 //!
@@ -81,14 +78,10 @@
 #[cfg(feature = "crypto")]
 mod backend;
 #[cfg(feature = "crypto")]
-mod certificate_result;
-#[cfg(feature = "crypto")]
 mod cipher_selected;
 #[cfg(feature = "crypto")]
 #[doc(hidden)]
 pub mod core_bifs;
-#[cfg(feature = "crypto")]
-mod der;
 #[cfg(feature = "crypto")]
 mod generate_key;
 #[cfg(feature = "crypto")]
@@ -106,8 +99,6 @@ mod pbkdf2;
 #[cfg(feature = "crypto")]
 mod pkey_selected;
 #[cfg(feature = "crypto")]
-mod pki_selected;
-#[cfg(feature = "crypto")]
 mod rand_selected;
 #[cfg(feature = "crypto")]
 mod rsa_crypt_selected;
@@ -120,9 +111,6 @@ mod supports;
 pub mod password;
 #[cfg(feature = "zstd")]
 pub mod zstd;
-
-#[cfg(feature = "crypto")]
-pub use pki_selected::decode_otp_certificate_deep_etf;
 
 #[cfg(feature = "password")]
 pub use password::{

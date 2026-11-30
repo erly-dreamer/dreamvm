@@ -5,9 +5,7 @@
 PEM key/cert fixtures used by DREAM's crypto differentials. Current readers:
 
 - `crates/dreamvm-cli/tests/cli_net_crypto_diff/dream_pubkey_ssh_csr_diff.rs`
-  (`rsa_private_2048.pem`, `ec_private_p256.pem`)
-- `crates/dreamvm-bif-crypto/tests/pki_deep_certificate_diff.rs`
-  (`cert_rsa.pem`)
+  (`rsa_private_2048.pem`, `ec_private_p256.pem`, `cert_rsa.pem`)
 
 They were generated for a scheduler-level differential sweep
 (`crates/dreamvm/tests/pubkey_crypto_diff.rs`, since removed) that ran OTP's

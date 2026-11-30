@@ -26,7 +26,6 @@ crypto = [
     "dep:des",
     "dep:digest",
     "dep:ed25519-dalek",
-    "dep:erly-etf",
     "dep:ghash",
     "dep:hmac",
     "dep:k256",
@@ -53,7 +52,6 @@ crypto = [
     "dep:sm4",
     "dep:x25519-dalek",
     "dep:x448",
-    "dep:x509-parser",
 ]
 password = [
     "dep:dreamvm-core-bif",
@@ -87,7 +85,6 @@ dreamvm-core-heap = { workspace = true, optional = true }
 dreamvm-core-word = { workspace = true, optional = true }
 dreamvm-resources = { path = "../dreamvm-resources", version = "0.1.0-dev", optional = true }
 erly-symbols = { workspace = true, optional = true }
-erly-etf = { workspace = true, optional = true }
 inventory = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 # MD5 -- ring 0.17 does not expose MD5 (dropped as too-weak-for-ring's threat model).
@@ -172,9 +169,6 @@ num-traits = { workspace = true, optional = true }
 rand = { version = "0.8", optional = true }
 sha1 = { workspace = true, optional = true }
 md4 = { workspace = true, optional = true }
-# Native public_key:der_decode/2 and certificate DER helpers.
-# x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
-x509-parser = { workspace = true, optional = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
 # crypto:encapsulate_key/2, crypto:decapsulate_key/3.
 ml-kem = { workspace = true, optional = true }
@@ -198,18 +192,10 @@ zstd = { workspace = true, optional = true }
 # upstream). See src/backend.rs.
 openssl = { version = "0.10", optional = true }
 
-[[test]]
-name = "pki_deep_certificate_diff"
-required-features = ["crypto"]
-
 [dev-dependencies]
-# Direct host certificate differential; resolve the pinned OTP without a VM facade.
+# Resolve the pinned OTP for direct differentials without a VM facade.
 dreamvm-test = { path = "../dreamvm-test", default-features = false }
 hex = "0.4"
-# Parse PEM fixtures for DER and entry unit tests. Production PEM scanning
-# belongs to OTP's pubkey_pem BEAM module.
-rustls-pemfile = { workspace = true }
-tempfile = { workspace = true }
 # `hazmat` enables deterministic encapsulation (encapsulate_deterministic) for
 # the byte-exact encapsulation KAT; only ever used in tests.
 ml-kem = { workspace = true, features = ["hazmat"] }
