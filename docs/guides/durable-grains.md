@@ -454,8 +454,9 @@ handle_cast(passivate_now, Count) ->
   idempotency key for external side effects in case a crash occurs before the
   journal commits). Recovery replays committed turns without running `Fun`,
   outbound `call/2,3`, `cast/2`, `persist`, or reminder changes again: each
-  returns the result the turn recorded, so a replayed `cast/2` returns the
-  outcome it had when it first ran. A replayed turn that asks for different
+  returns the result the turn recorded, errors included, so a replayed
+  `cast/2` or `schedule_reminder/3` returns the outcome it had when it first
+  ran. A replayed turn that asks for different
   effects than it recorded fails activation with
   `{error, {replay_diverged, TurnSeq}}`. A turn interrupted before it committed
   replays its recorded effects, runs the rest live, and commits once. If a live

@@ -2699,33 +2699,76 @@ fn impl_bif_dispatch_cast<'call>(
         }
         None => (None, ReplayStep::Live),
     };
-    match step {
-        ReplayStep::Recorded(bytes) => {
-            return match decode_etf_into_bif(env, &nodes, &node_name, creation, &bytes) {
-                Ok(w) => env.ret_raw(w),
-                Err(_) => BifRet::err(BifErr::BadArg),
-            };
-        }
-        ReplayStep::Diverged => return ret_replay_diverged(env),
-        ReplayStep::Live => {}
+    if let Some(replayed) = ret_replayed_outcome(env, &host, &nodes, step) {
+        return replayed;
     }
 
     let outcome = match send_grain_cast(&host, &atoms, &dir, &key, inherited_chain, msg_etf) {
         Ok(()) => env.intern_atom("ok"),
         Err(err) => alloc_grain_error_term(env, &err),
     };
+    match sender {
+        Some(actor) => ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome),
+        None => match outcome {
+            Ok(w) => env.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        },
+    }
+}
+
+/// The recorded outcome of a replayed effect, decoded from its journaled ETF, or `None`
+/// when the effect runs live.
+fn ret_replayed_outcome<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &GrainHost,
+    nodes: &NodeIdentityTable,
+    step: ReplayStep,
+) -> Option<BifRet<'call>> {
+    match step {
+        ReplayStep::Live => None,
+        ReplayStep::Diverged => Some(ret_replay_diverged(env)),
+        ReplayStep::Recorded(bytes) => Some(
+            match decode_etf_into_bif(
+                env,
+                nodes,
+                &host.node_name_str(),
+                host.local_creation(),
+                &bytes,
+            ) {
+                Ok(w) => env.ret_raw(w),
+                Err(_) => BifRet::err(BifErr::BadArg),
+            },
+        ),
+    }
+}
+
+/// Journal a live effect's complete outcome, errors included, so replay returns it as is,
+/// then return it. An outcome that cannot be journaled stops the activation.
+fn ret_journaled_outcome<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    host: &GrainHost,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    actor: &BeamGrainActor,
+    outcome: Result<RawWord, BifErr>,
+) -> BifRet<'call> {
     let outcome = match outcome {
         Ok(w) => w,
         Err(e) => return BifRet::err(e),
     };
-    if let Some(actor) = sender {
-        let recorded = encode_word_to_etf(env, &nodes, &node_name, creation, outcome)
-            .map_err(|_| GrainError::CorruptSnapshot("cast outcome encode failed".into()))
-            .and_then(|bytes| record_live_effect_bytes(&actor, bytes, false));
-        if let Err(err) = recorded {
-            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-            return return_zombie_killed_tuple(env, &err);
-        }
+    let recorded = encode_word_to_etf(
+        env,
+        nodes,
+        &host.node_name_str(),
+        host.local_creation(),
+        outcome,
+    )
+    .map_err(|_| GrainError::CorruptSnapshot("effect outcome encode failed".into()))
+    .and_then(|bytes| record_live_effect_bytes(actor, bytes, false));
+    if let Err(err) = recorded {
+        abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, &err);
+        return return_zombie_killed_tuple(env, &err);
     }
     env.ret_raw(outcome)
 }
@@ -3290,23 +3333,8 @@ fn impl_bif_schedule_reminder<'call>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .replay_step();
-    match step {
-        ReplayStep::Diverged => return ret_replay_diverged(env),
-        ReplayStep::Recorded(b) => {
-            let Ok(raw_id) = crate::grain_host::decode_grain_bytes::<u128>(&b) else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            let res = (|| -> Result<RawWord, BifErr> {
-                let ok_a = env.intern_atom("ok")?;
-                let id_w = alloc_u128_on_bif(env, raw_id)?;
-                env.alloc_tuple(&[ok_a, id_w])
-            })();
-            return match res {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            };
-        }
-        ReplayStep::Live => {}
+    if let Some(replayed) = ret_replayed_outcome(env, &host, &nodes, step) {
+        return replayed;
     }
 
     let now_ms = current_epoch_ms();
@@ -3336,33 +3364,19 @@ fn impl_bif_schedule_reminder<'call>(
             payload: payload_etf,
         },
     );
-    match reg_res {
-        Ok(()) => {
-            if let Ok(id_bytes) = crate::grain_host::encode_grain_bytes(&rem_id.as_u128())
-                && let Err(err) = record_live_effect_bytes(&actor, id_bytes, false)
-            {
-                abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-                return return_zombie_killed_tuple(env, &err);
-            }
-            let res = (|| -> Result<RawWord, BifErr> {
-                let ok_a = env.intern_atom("ok")?;
-                let id_w = alloc_u128_on_bif(env, rem_id.as_u128())?;
-                env.alloc_tuple(&[ok_a, id_w])
-            })();
-            match res {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            }
-        }
+    let outcome = match reg_res {
+        Ok(()) => (|| -> Result<RawWord, BifErr> {
+            let ok_a = env.intern_atom("ok")?;
+            let id_w = alloc_u128_on_bif(env, rem_id.as_u128())?;
+            env.alloc_tuple(&[ok_a, id_w])
+        })(),
         Err(err @ GrainError::StaleEpoch(_)) => {
             abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-            return_zombie_killed_tuple(env, &err)
+            return return_zombie_killed_tuple(env, &err);
         }
-        Err(err) => match alloc_grain_error_term(env, &err) {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        },
-    }
+        Err(err) => alloc_grain_error_term(env, &err),
+    };
+    ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome)
 }
 
 /// Cancel a durable `ReminderId` from inside a BEAM grain turn.
@@ -3390,55 +3404,28 @@ fn impl_bif_cancel_reminder<'call>(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .replay_step();
-    match step {
-        ReplayStep::Diverged => return ret_replay_diverged(env),
-        ReplayStep::Live => {}
-        ReplayStep::Recorded(b) => {
-            let removed = crate::grain_host::decode_grain_bytes::<bool>(&b).unwrap_or(false);
-            let res = (|| -> Result<RawWord, BifErr> {
-                let ok_a = env.intern_atom("ok")?;
-                let rm_a = env.intern_atom(if removed { "true" } else { "false" })?;
-                env.alloc_tuple(&[ok_a, rm_a])
-            })();
-            return match res {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            };
-        }
+    if let Some(replayed) = ret_replayed_outcome(env, &host, &nodes, step) {
+        return replayed;
     }
 
-    match host.cancel_reminder_pub(
+    let outcome = match host.cancel_reminder_pub(
         actor.store.as_ref(),
         &actor.key,
         actor.epoch,
         ReminderId(id_u128),
     ) {
-        Ok(removed) => {
-            if let Ok(b) = crate::grain_host::encode_grain_bytes(&removed)
-                && let Err(err) = record_live_effect_bytes(&actor, b, false)
-            {
-                abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-                return return_zombie_killed_tuple(env, &err);
-            }
-            let res = (|| -> Result<RawWord, BifErr> {
-                let ok_a = env.intern_atom("ok")?;
-                let rm_a = env.intern_atom(if removed { "true" } else { "false" })?;
-                env.alloc_tuple(&[ok_a, rm_a])
-            })();
-            match res {
-                Ok(w) => env.ret_raw(w),
-                Err(e) => BifRet::err(e),
-            }
-        }
+        Ok(removed) => (|| -> Result<RawWord, BifErr> {
+            let ok_a = env.intern_atom("ok")?;
+            let rm_a = env.intern_atom(if removed { "true" } else { "false" })?;
+            env.alloc_tuple(&[ok_a, rm_a])
+        })(),
         Err(err @ GrainError::StaleEpoch(_)) => {
             abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
-            return_zombie_killed_tuple(env, &err)
+            return return_zombie_killed_tuple(env, &err);
         }
-        Err(err) => match alloc_grain_error_term(env, &err) {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        },
-    }
+        Err(err) => alloc_grain_error_term(env, &err),
+    };
+    ret_journaled_outcome(env, &host, &atoms, &dir, &nodes, &actor, outcome)
 }
 
 /// Request cooperative passivation once the active BEAM grain turn completes.
@@ -4755,9 +4742,9 @@ fn impl_actor_begin_replay_turn<'call>(
             // An interrupted turn journals its live effects and its commit.
             should_journal: resumed,
             journal_req_id: turn.request_id,
-            dedup_req_id: (resumed && turn.kind == JournalTurnKind::Call)
-                .then_some(turn.request_id)
-                .flatten(),
+            // A resumed call or reminder deduplicates like a live one once it commits, so a
+            // queued redelivery of the same reminder occurrence is acknowledged, not rerun.
+            dedup_req_id: resumed.then_some(turn.request_id).flatten(),
             caller: None,
             reminder_ack: None,
             journal_mode: if resumed {

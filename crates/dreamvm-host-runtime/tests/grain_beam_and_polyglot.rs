@@ -2005,7 +2005,8 @@ fn beam_rewrite_replaces_snapshot_and_journal_together() {
 const REM_TWICE_ERL: &str = r#"
 -module(rem_twice).
 -behaviour(dreamvm_grain).
--export([activate/2, handle_call/3, handle_reminder/2, register/0, arm/0, hits/0]).
+-export([activate/2, handle_call/3, handle_reminder/2]).
+-export([register/0, arm/0, arm_crashing/0, crashed/0, hits/0]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, N}) -> {ok, N}.
@@ -2016,13 +2017,27 @@ handle_call(arm, _From, N) ->
     {reply, ok, N};
 handle_call(hits, _From, N) -> {reply, N}.
 
-handle_reminder(_Reminder, N) -> {ok, N + 1}.
+handle_reminder(_Reminder, N) ->
+    case persistent_term:get({?MODULE, crash_once}, false) of
+        true ->
+            persistent_term:put({?MODULE, crash_once}, false),
+            erlang:error(crashed_mid_turn);
+        false ->
+            {ok, N + 1}
+    end.
 
 register() -> dreamvm_grain:register_type(rem_twice, #{durability => journal}).
 
 arm() ->
     ok = register(),
     dreamvm_grain:call({rem_twice, <<"r">>}, arm).
+
+%% The first delivery in this VM stops after its turn started and before it commits.
+arm_crashing() ->
+    persistent_term:put({?MODULE, crash_once}, true),
+    arm().
+
+crashed() -> not persistent_term:get({?MODULE, crash_once}, false).
 
 hits() -> dreamvm_grain:call({rem_twice, <<"r">>}, hits).
 "#;
@@ -2093,6 +2108,63 @@ fn beam_repeating_reminder_runs_every_occurrence_once() {
         1,
         "redelivered occurrence"
     );
+
+    assert_eq!(host.tick_due_reminders(armed_at + 1_200), 1);
+    assert_eq!(
+        eval_int(&mut vm, "rem_twice", "hits"),
+        2,
+        "second occurrence"
+    );
+}
+
+/// A reminder turn interrupted before it committed resumes on the next activation, and the
+/// redelivery of that same occurrence is acknowledged instead of running it a second time.
+#[test]
+fn beam_resumed_reminder_turn_is_not_redelivered() {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord, JournalTurnKind};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("rem_twice", REM_TWICE_ERL)]);
+    let store = Arc::new(InMemoryGrainStore::new());
+    let start = |store: &Arc<InMemoryGrainStore>| {
+        let vm = new_core_vm_with_ebin(&ebin, None);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        host.set_default_store(store.clone());
+        (vm, host)
+    };
+
+    let (mut vm, host) = start(&store);
+    assert_eval_ok(&mut vm, "rem_twice", "arm_crashing");
+    let armed_at = now_epoch_ms();
+    host.tick_due_reminders(armed_at + 100);
+    // Wait until the delivery's turn started and stopped without committing.
+    let crashed = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        matches!(
+            vm.run_scheduled_etf("rem_twice", "crashed", &[]),
+            Ok(ExecOutcome::Value(Term::Atom(ref a))) if a.as_str() == "true"
+        )
+    });
+    assert!(crashed, "the reminder turn never ran");
+    drop(host);
+    drop(vm);
+    let key = GrainKey::from_static("rem_twice", "r");
+    let journal = store.fence_bump_and_load(&key, 1).expect("load").journal;
+    assert!(
+        matches!(
+            journal.last(),
+            Some(JournalRecord::TurnStart {
+                kind: JournalTurnKind::Reminder,
+                ..
+            })
+        ),
+        "{journal:?}"
+    );
+
+    let (mut vm, host) = start(&store);
+    assert_eval_ok(&mut vm, "rem_twice", "register");
+    assert_eq!(host.tick_due_reminders(armed_at + 200), 1);
+    assert_eq!(eval_int(&mut vm, "rem_twice", "hits"), 1, "resumed once");
 
     assert_eq!(host.tick_due_reminders(armed_at + 1_200), 1);
     assert_eq!(
@@ -2386,6 +2458,82 @@ fn beam_interrupted_turn_commits_when_it_resumes() {
         2,
         "ran again on reactivation"
     );
+}
+
+const OUTCOMES_PROBE_ERL: &str = r#"
+-module(outcomes_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+-export([register/0, run/0, get/0]).
+
+activate(_Id, fresh) -> {ok, #{}};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(remind, _From, S) ->
+    R = dreamvm_grain:schedule_reminder(r, {after_ms, 600000}, x),
+    {reply, R, S#{remind => R}};
+handle_call(cancel, _From, S) ->
+    {ok, Id} = dreamvm_grain:schedule_reminder(c, {after_ms, 600000}, x),
+    R = dreamvm_grain:cancel_reminder(Id),
+    {reply, R, S#{cancel => R}};
+handle_call(ask, _From, S) ->
+    R = dreamvm_grain:call({outcomes_sleepy, <<"z">>}, nap, 20),
+    {reply, R, S#{ask => R}};
+handle_call(nap, _From, S) ->
+    timer:sleep(300),
+    {reply, ok, S};
+handle_call(get, _From, S) -> {reply, S}.
+
+register() ->
+    ok = dreamvm_grain:register_type(outcomes_probe, #{durability => journal}),
+    dreamvm_grain:register_type(outcomes_sleepy, #{module => ?MODULE}).
+
+run() ->
+    {error, _} = dreamvm_grain:call({outcomes_probe, <<"o">>}, remind),
+    {error, _} = dreamvm_grain:call({outcomes_probe, <<"o">>}, cancel),
+    {error, timeout} = dreamvm_grain:call({outcomes_probe, <<"o">>}, ask),
+    ok.
+
+get() -> dreamvm_grain:call({outcomes_probe, <<"o">>}, get).
+"#;
+
+/// A handled error from scheduling or cancelling a reminder, or from an outbound call that
+/// timed out, is journaled with the turn, so replay returns the same error.
+#[test]
+fn beam_replay_returns_recorded_error_outcomes() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("outcomes_probe", OUTCOMES_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let key = GrainKey::from_static("outcomes_probe", "o");
+
+    assert_eval_ok(&mut vm, "outcomes_probe", "register");
+    store.faults().inject(
+        Some(FaultOp::PutReminder),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("reminder write failed".into()),
+    );
+    store.faults().inject(
+        Some(FaultOp::AckReminder),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("reminder delete failed".into()),
+    );
+    assert_eval_ok(&mut vm, "outcomes_probe", "run");
+    let live = vm
+        .run_scheduled_etf("outcomes_probe", "get", &[])
+        .expect("get");
+
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    let replayed = vm
+        .run_scheduled_etf("outcomes_probe", "get", &[])
+        .expect("get");
+    assert_eq!(replayed, live, "replay rebuilt a different state");
 }
 
 // ============================================================================

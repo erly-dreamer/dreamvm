@@ -272,7 +272,9 @@ configurations without Tokio:
   grains whose `idle_timeout` has elapsed.
 - `passivate_grain_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
   forces immediate clean passivation (invoking `on_passivate` and writing a
-  fenced snapshot when durable).
+  fenced snapshot when durable). Passivation needs the same admission as a
+  turn: a `PartitionPolicy::Consistency` grain without its quorum lease returns
+  the refusal, keeps its activation, and writes nothing.
 - `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration)`:
   drops the in-memory resident immediately without calling `on_passivate` or
   writing a snapshot (used to test ungraceful crash recovery).
