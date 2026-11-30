@@ -1753,3 +1753,13 @@ fn a_left_shift_past_the_largest_beam_integer_is_rejected() {
     let err = parse_type_expr(&huge).unwrap_err();
     assert!(matches!(err, ParseError::IntegerOverflow { .. }), "{err:?}");
 }
+
+#[test]
+fn a_unary_fold_past_the_largest_beam_integer_is_rejected() {
+    // bnot (2^4194240 - 1) is -2^4194240, one bit past the limit; pinned
+    // erl_eval:partial_eval leaves it unevaluated (system_limit).
+    let top = binary("bsl", integer_type(1, 1), integer_type(1, 4_194_239));
+    let all_ones = binary("+", binary("-", top.clone(), integer_type(1, 1)), top);
+    let err = parse_type_expr(&unary("bnot", all_ones)).unwrap_err();
+    assert!(matches!(err, ParseError::IntegerOverflow { .. }), "{err:?}");
+}

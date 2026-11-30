@@ -258,7 +258,10 @@ fn parse_type_op(term: &Term) -> Result<TypeExpr, ParseError> {
         };
         let operand_expr = parse_type_expr(&e[2])?;
         return match type_expr_as_bigint(&operand_expr) {
-            Some(value) => Ok(type_expr_from_bigint(fold(value), anno)),
+            Some(value) => Ok(type_expr_from_bigint(
+                within_integer_limit(fold(value))?,
+                anno,
+            )),
             None => Err(ParseError::UnknownTypeTag { tag: op_atom }),
         };
     }
@@ -419,12 +422,19 @@ fn fold_integer_op(op: &str, lv: NumBig, rv: NumBig) -> Result<NumBig, ParseErro
         // Unreachable: is_integer_op guards the call site.
         _ => unreachable!("fold_integer_op called with non-integer op: {op}"),
     }?;
-    if result.bits() > MAX_INTEGER_BITS {
+    within_integer_limit(result)
+}
+
+/// Reject a folded value wider than [`MAX_INTEGER_BITS`], where the BEAM
+/// raises `system_limit` and `erl_eval:partial_eval` leaves the expression
+/// unevaluated.
+fn within_integer_limit(value: NumBig) -> Result<NumBig, ParseError> {
+    if value.bits() > MAX_INTEGER_BITS {
         return Err(ParseError::IntegerOverflow {
             context: "type_op_system_limit",
         });
     }
-    Ok(result)
+    Ok(value)
 }
 
 /// Bit length of the BEAM's largest integer magnitude: `1 bsl 4194239`
