@@ -94,8 +94,8 @@ impl Default for OriginStats {
 /// Marker trait identifying a subsystem memory accounting bucket (`erlang:memory/0,1`).
 pub trait AllocCategory: Copy + Clone + Default + 'static {
     const NAME: &'static str;
-    /// Per-isolate quota bucket index (`usize::MAX` for uncategorized test buckets).
-    const QUOTA_CAT: usize = usize::MAX;
+    /// The isolate quota category these bytes count toward, if any.
+    const QUOTA_CAT: Option<crate::quota::QuotaCategory> = None;
     fn stats() -> &'static OriginStats;
 
     #[inline(always)]
@@ -126,7 +126,7 @@ macro_rules! define_alloc_category {
 
         impl AllocCategory for $name {
             const NAME: &'static str = $label;
-            $(const QUOTA_CAT: usize = $qcat;)?
+            $(const QUOTA_CAT: Option<crate::quota::QuotaCategory> = Some($qcat);)?
 
             #[inline(always)]
             fn stats() -> &'static OriginStats {
@@ -137,10 +137,10 @@ macro_rules! define_alloc_category {
     };
 }
 
-define_alloc_category!(pub struct Processes => "processes", quota = crate::quota::CAT_PROCESSES);
-define_alloc_category!(pub struct Ets => "ets", quota = crate::quota::CAT_ETS);
-define_alloc_category!(pub struct Code => "code", quota = crate::quota::CAT_CODE);
-define_alloc_category!(pub struct Binary => "binary", quota = crate::quota::CAT_BINARY);
+define_alloc_category!(pub struct Processes => "processes", quota = crate::quota::QuotaCategory::Processes);
+define_alloc_category!(pub struct Ets => "ets", quota = crate::quota::QuotaCategory::Ets);
+define_alloc_category!(pub struct Code => "code", quota = crate::quota::QuotaCategory::Code);
+define_alloc_category!(pub struct Binary => "binary", quota = crate::quota::QuotaCategory::Binary);
 
 /// Zero-sized `std::alloc::Allocator` tagging allocations to category `C`.
 ///
@@ -185,8 +185,8 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate(layout)?;
         C::stats().record_alloc(layout.size());
-        if C::QUOTA_CAT != usize::MAX {
-            crate::quota::record_thread_isolate_alloc(C::QUOTA_CAT, layout.size());
+        if let Some(cat) = C::QUOTA_CAT {
+            crate::quota::record_thread_isolate_alloc(cat, layout.size());
         }
         Ok(exact_slice(ptr, layout.size()))
     }
@@ -195,8 +195,8 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
     fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         let ptr = Global.allocate_zeroed(layout)?;
         C::stats().record_alloc(layout.size());
-        if C::QUOTA_CAT != usize::MAX {
-            crate::quota::record_thread_isolate_alloc(C::QUOTA_CAT, layout.size());
+        if let Some(cat) = C::QUOTA_CAT {
+            crate::quota::record_thread_isolate_alloc(cat, layout.size());
         }
         Ok(exact_slice(ptr, layout.size()))
     }
@@ -206,8 +206,8 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
         // SAFETY: Upheld by the `Allocator::deallocate` caller contract.
         unsafe { Global.deallocate(ptr, layout) };
         C::stats().record_dealloc(layout.size());
-        if C::QUOTA_CAT != usize::MAX {
-            crate::quota::record_thread_isolate_dealloc(C::QUOTA_CAT, layout.size());
+        if let Some(cat) = C::QUOTA_CAT {
+            crate::quota::record_thread_isolate_dealloc(cat, layout.size());
         }
     }
 
@@ -221,9 +221,9 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
         // SAFETY: Upheld by the `Allocator::grow` caller contract.
         let new_ptr = unsafe { Global.grow(ptr, old_layout, new_layout)? };
         C::stats().record_grow(old_layout.size(), new_layout.size());
-        if C::QUOTA_CAT != usize::MAX {
+        if let Some(cat) = C::QUOTA_CAT {
             crate::quota::record_thread_isolate_alloc(
-                C::QUOTA_CAT,
+                cat,
                 new_layout.size().saturating_sub(old_layout.size()),
             );
         }
@@ -240,9 +240,9 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
         // SAFETY: Upheld by the `Allocator::grow_zeroed` caller contract.
         let new_ptr = unsafe { Global.grow_zeroed(ptr, old_layout, new_layout)? };
         C::stats().record_grow(old_layout.size(), new_layout.size());
-        if C::QUOTA_CAT != usize::MAX {
+        if let Some(cat) = C::QUOTA_CAT {
             crate::quota::record_thread_isolate_alloc(
-                C::QUOTA_CAT,
+                cat,
                 new_layout.size().saturating_sub(old_layout.size()),
             );
         }
@@ -259,9 +259,9 @@ unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
         // SAFETY: Upheld by the `Allocator::shrink` caller contract.
         let new_ptr = unsafe { Global.shrink(ptr, old_layout, new_layout)? };
         C::stats().record_shrink(old_layout.size(), new_layout.size());
-        if C::QUOTA_CAT != usize::MAX {
+        if let Some(cat) = C::QUOTA_CAT {
             crate::quota::record_thread_isolate_dealloc(
-                C::QUOTA_CAT,
+                cat,
                 old_layout.size().saturating_sub(new_layout.size()),
             );
         }

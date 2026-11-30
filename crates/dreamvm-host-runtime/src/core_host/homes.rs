@@ -1323,7 +1323,10 @@ impl CoreNodeInner {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, cur_atom - prev_atom);
+                    q.record_cat_alloc(
+                        dreamvm_core_heap::quota::QuotaCategory::Atom,
+                        cur_atom - prev_atom,
+                    );
                     break;
                 }
                 Err(actual) => prev_atom = actual,
@@ -8997,8 +9000,11 @@ impl CoreVm {
         let initial_atom_bytes = if let Some(ref q) = vm_quota {
             let proc_table = dir.process_table_bytes().0;
             let atom_alloc = atoms.memory().allocated;
-            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_PROCESSES, proc_table);
-            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, atom_alloc);
+            q.record_cat_alloc(
+                dreamvm_core_heap::quota::QuotaCategory::Processes,
+                proc_table,
+            );
+            q.record_cat_alloc(dreamvm_core_heap::quota::QuotaCategory::Atom, atom_alloc);
             atom_alloc
         } else {
             0
@@ -9156,8 +9162,11 @@ impl CoreVm {
         let initial_atom_bytes = if let Some(ref q) = vm_quota {
             let proc_table = dir.process_table_bytes().0;
             let atom_alloc = atoms.memory().allocated;
-            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_PROCESSES, proc_table);
-            q.record_cat_alloc(dreamvm_core_heap::quota::CAT_ATOM, atom_alloc);
+            q.record_cat_alloc(
+                dreamvm_core_heap::quota::QuotaCategory::Processes,
+                proc_table,
+            );
+            q.record_cat_alloc(dreamvm_core_heap::quota::QuotaCategory::Atom, atom_alloc);
             atom_alloc
         } else {
             0

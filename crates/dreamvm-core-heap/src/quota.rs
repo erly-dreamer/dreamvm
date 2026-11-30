@@ -172,11 +172,15 @@ impl IsolateMemorySnapshot {
     }
 }
 
-pub const CAT_PROCESSES: usize = 0;
-pub const CAT_BINARY: usize = 1;
-pub const CAT_ETS: usize = 2;
-pub const CAT_CODE: usize = 3;
-pub const CAT_ATOM: usize = 4;
+/// The owned-byte categories an [`IsolateQuotaAccount`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaCategory {
+    Processes,
+    Binary,
+    Ets,
+    Code,
+    Atom,
+}
 const NUM_CATS: usize = 5;
 
 #[derive(Default)]
@@ -316,29 +320,29 @@ impl IsolateQuotaAccount {
     }
 
     #[inline]
-    pub fn record_cat_alloc(&self, cat: usize, bytes: usize) {
+    pub fn record_cat_alloc(&self, cat: QuotaCategory, bytes: usize) {
         if let Some(used_bytes) = self.charge_cat_alloc(cat, bytes) {
             self.emit_soft_watermark(used_bytes);
         }
     }
 
     #[inline]
-    fn charge_cat_alloc(&self, cat: usize, bytes: usize) -> Option<NonZeroUsize> {
-        if bytes == 0 || cat >= NUM_CATS {
+    fn charge_cat_alloc(&self, cat: QuotaCategory, bytes: usize) -> Option<NonZeroUsize> {
+        if bytes == 0 {
             return None;
         }
-        self.cats[cat].add(bytes);
+        self.cats[cat as usize].add(bytes);
         let prev_total = self.total_live.fetch_add(bytes, Ordering::Relaxed);
         let new_total = prev_total.saturating_add(bytes);
         self.crossed_soft_watermark(new_total)
     }
 
     #[inline]
-    pub fn record_cat_dealloc(&self, cat: usize, bytes: usize) {
-        if bytes == 0 || cat >= NUM_CATS {
+    pub fn record_cat_dealloc(&self, cat: QuotaCategory, bytes: usize) {
+        if bytes == 0 {
             return;
         }
-        self.cats[cat].sub_saturating(bytes);
+        self.cats[cat as usize].sub_saturating(bytes);
         let _ = self
             .total_live
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -421,14 +425,14 @@ impl IsolateQuotaAccount {
     #[inline(always)]
     #[must_use]
     pub fn binary_live_bytes(&self) -> usize {
-        self.cats[CAT_BINARY].live()
+        self.cats[QuotaCategory::Binary as usize].live()
     }
 
     /// Bytes attributed to ETS, including binary custody, for the ETS limit.
     #[inline(always)]
     #[must_use]
     pub fn ets_live_bytes(&self) -> usize {
-        self.cats[CAT_ETS]
+        self.cats[QuotaCategory::Ets as usize]
             .live()
             .saturating_add(self.ets_bin_retained.load(Ordering::Relaxed))
     }
@@ -553,7 +557,7 @@ impl IsolateQuotaAccount {
             );
             return false;
         }
-        self.record_cat_alloc(CAT_ATOM, extra_bytes);
+        self.record_cat_alloc(QuotaCategory::Atom, extra_bytes);
         true
     }
 
@@ -647,16 +651,16 @@ impl IsolateQuotaAccount {
     #[must_use]
     pub fn snapshot(&self) -> IsolateMemorySnapshot {
         IsolateMemorySnapshot {
-            processes_bytes: self.cats[CAT_PROCESSES].live(),
-            processes_peak_bytes: self.cats[CAT_PROCESSES].peak(),
-            binary_bytes: self.cats[CAT_BINARY].live(),
-            binary_peak_bytes: self.cats[CAT_BINARY].peak(),
-            ets_bytes: self.cats[CAT_ETS].live(),
-            ets_peak_bytes: self.cats[CAT_ETS].peak(),
-            code_bytes: self.cats[CAT_CODE].live(),
-            code_peak_bytes: self.cats[CAT_CODE].peak(),
-            atom_bytes: self.cats[CAT_ATOM].live(),
-            atom_peak_bytes: self.cats[CAT_ATOM].peak(),
+            processes_bytes: self.cats[QuotaCategory::Processes as usize].live(),
+            processes_peak_bytes: self.cats[QuotaCategory::Processes as usize].peak(),
+            binary_bytes: self.cats[QuotaCategory::Binary as usize].live(),
+            binary_peak_bytes: self.cats[QuotaCategory::Binary as usize].peak(),
+            ets_bytes: self.cats[QuotaCategory::Ets as usize].live(),
+            ets_peak_bytes: self.cats[QuotaCategory::Ets as usize].peak(),
+            code_bytes: self.cats[QuotaCategory::Code as usize].live(),
+            code_peak_bytes: self.cats[QuotaCategory::Code as usize].peak(),
+            atom_bytes: self.cats[QuotaCategory::Atom as usize].live(),
+            atom_peak_bytes: self.cats[QuotaCategory::Atom as usize].peak(),
             ets_tables: self.ets_tables.load(Ordering::Relaxed) as u32,
             processes: self.processes.load(Ordering::Relaxed) as u32,
         }
@@ -822,7 +826,7 @@ pub fn with_current_isolate_quota<R>(f: impl FnOnce(&Arc<IsolateQuotaAccount>) -
 }
 
 #[inline]
-pub(crate) fn record_thread_isolate_alloc(cat: usize, bytes: usize) {
+pub(crate) fn record_thread_isolate_alloc(cat: QuotaCategory, bytes: usize) {
     if !has_active_isolate_quota() || bytes == 0 {
         return;
     }
@@ -837,7 +841,7 @@ pub(crate) fn record_thread_isolate_alloc(cat: usize, bytes: usize) {
 }
 
 #[inline]
-pub(crate) fn record_thread_isolate_dealloc(cat: usize, bytes: usize) {
+pub(crate) fn record_thread_isolate_dealloc(cat: QuotaCategory, bytes: usize) {
     if !has_active_isolate_quota() || bytes == 0 {
         return;
     }
@@ -855,8 +859,8 @@ mod tests {
     #[test]
     fn quota_snapshot_counts_owned_binary_bytes_once() {
         let account = IsolateQuotaAccount::new(IsolateMemoryQuota::default());
-        account.record_cat_alloc(CAT_BINARY, 128);
-        account.record_cat_alloc(CAT_ETS, 32);
+        account.record_cat_alloc(QuotaCategory::Binary, 128);
+        account.record_cat_alloc(QuotaCategory::Ets, 32);
         account.record_ets_bin_retain(128);
         assert_eq!(account.ets_live_bytes(), 160);
         assert_eq!(account.snapshot().total_bytes(), account.total_live_bytes());
@@ -877,7 +881,7 @@ mod tests {
                 }
             })));
             for &bytes in steps {
-                account.record_cat_alloc(CAT_PROCESSES, bytes);
+                account.record_cat_alloc(QuotaCategory::Processes, bytes);
             }
             seen.lock().unwrap().clone()
         };
