@@ -170,6 +170,21 @@ slow-timeout = { period = "60s", terminate-after = 12 }
 filter = 'test(heart_watchdog_matches_otp)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
+# The two JIT parity tests below run every case against the pinned OTP in a
+# loop, each leg bounded at 10s (30s for elixirc, gleam and the link). Their
+# sequential worst case is the sum of those bounds over the actual calls: 260s
+# for the four-language test (18 OTP evaluations, two erlc runs, elixirc and
+# gleam) and 200s for the closed-world AOT test (nine evaluations, five erlc
+# runs, two links). They measure under 10s, so the legs stay tight; the cap only
+# has to sit above the worst case so a wedged leg reports its own deadline.
+[[profile.default.overrides]]
+filter = 'test(tier2_four_languages_zero_alloc_loops_struct_shapes_and_lying_spec_parity)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
+filter = 'test(closed_world_aot_emits_direct_call_relocations_and_inlines_pure_leaves)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # The two heavy Mix differentials each drive Mix's compile pipeline on DREAM's
 # interpreter, which is the workload with the widest build-and-load spread this
 # suite has: 3.0s release, 32-35s debug alone, 85s debug inside a saturated

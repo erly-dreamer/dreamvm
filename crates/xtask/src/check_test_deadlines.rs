@@ -179,6 +179,13 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
                     ));
                 }
             }
+            for name in helper_const_conflicts(files.iter().map(|(_, source)| source.as_str())) {
+                conflicts.push(format!(
+                    "  the helper modules under {}/tests declare const `{name}` more than once \
+                     with different values; rename one",
+                    crate_dir.path().display()
+                ));
+            }
             crates.push(files);
         }
     }
@@ -340,19 +347,17 @@ pub(crate) fn test_budgets(
 
 /// Opening minus closing square brackets on one attribute line.
 fn bracket_balance(line: &str) -> i32 {
-    line.bytes().fold(0, |depth, byte| match byte {
-        b'[' => depth + 1,
-        b']' => depth - 1,
-        _ => depth,
-    })
+    blank_lexemes(line, true, true)
+        .bytes()
+        .fold(0, |depth, byte| match byte {
+            b'[' => depth + 1,
+            b']' => depth - 1,
+            _ => depth,
+        })
 }
 
 /// The path an attribute names: `test` for `#[test]`, `tokio::test` for
 /// `#[tokio::test(flavor = "x")]`, `ignore` for `#[ignore = "why"]`.
-///
-/// A `cfg_attr(.., ignore)` names `cfg_attr`, so it is neither a test nor an
-/// ignore here. That errs toward charging a test the check could have
-/// skipped, which fails loudly rather than letting a budget go unread.
 fn attribute_path(attribute: &str) -> &str {
     let inner = attribute.strip_prefix("#[").unwrap_or(attribute);
     let end = inner
@@ -361,10 +366,52 @@ fn attribute_path(attribute: &str) -> &str {
     &inner[..end]
 }
 
+/// The attribute paths `attribute` can put on the item: its own, and for
+/// `cfg_attr(pred, a, b)` the paths of `a` and `b`.
+///
+/// A conditional `ignore` is not read as an ignore, which errs toward charging
+/// a test the check could have skipped. A conditional `test` is read as a test
+/// whatever its predicate, for the same reason.
+fn attribute_paths(attribute: &str) -> Vec<&str> {
+    let path = attribute_path(attribute);
+    if path != "cfg_attr" {
+        return vec![path];
+    }
+    let masked = blank_lexemes(attribute, true, true);
+    let Some(open) = masked.find('(') else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let mut depth = 0i32;
+    let mut piece = open + 1;
+    let mut first = true;
+    for (index, byte) in masked.bytes().enumerate().skip(open) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if (byte == b',' && depth == 1) || depth == 0 {
+            if !first {
+                paths.push(attribute_path(attribute[piece..index].trim_start()));
+            }
+            first = false;
+            piece = index + 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    paths
+}
+
 /// Whether `attribute` marks a test: `#[test]`, a path-qualified
-/// `#[tokio::test]`, or a parameterized `#[dreamvm::test(..)]`.
+/// `#[tokio::test]`, a parameterized `#[dreamvm::test(..)]`, or a conditional
+/// `#[cfg_attr(.., test)]`.
 fn is_test_attribute(attribute: &str) -> bool {
-    attribute_path(attribute).rsplit("::").next() == Some("test")
+    attribute_paths(attribute)
+        .iter()
+        .any(|path| path.rsplit("::").next() == Some("test"))
 }
 
 /// The text between the first `{` at or after `from` and its matching `}`.
@@ -496,11 +543,11 @@ fn lexeme_at(text: &str, at: usize) -> Option<(Lexeme, usize)> {
 }
 
 /// Whether the byte before `at` continues an identifier, so an `r` there is
-/// part of a name rather than a raw-string prefix. `br"..."` is a raw string
-/// whose `b` is the prefix.
+/// part of a name rather than a raw-string prefix. `br"..."` and `cr"..."` are raw strings
+/// whose `b` or `c` is the prefix.
 fn preceded_by_identifier(bytes: &[u8], at: usize) -> bool {
     match at.checked_sub(1).map(|index| bytes[index]) {
-        Some(b'b') => at >= 2 && is_ident_byte(bytes[at - 2]),
+        Some(b'b' | b'c') => at >= 2 && is_ident_byte(bytes[at - 2]),
         Some(byte) => is_ident_byte(byte),
         None => false,
     }
@@ -536,7 +583,11 @@ const DEBUG_TIMEOUT_SCALE: u64 = 10;
 /// The `const` durations declared anywhere in `source`, read from its code
 /// alone: a declaration inside a comment or a string supplies no bound.
 fn file_consts(source: &str) -> Declarations {
-    declarations(&blank_lexemes(source, true), "const", &BTreeMap::new())
+    declarations(
+        &blank_lexemes(source, true, true),
+        "const",
+        &BTreeMap::new(),
+    )
 }
 
 /// Constants `source` declares more than once with different values. The
@@ -602,7 +653,10 @@ fn declarations(text: &str, keyword: &str, known: &BTreeMap<String, Duration>) -
         if values.get(&name).is_some_and(|first| *first != value) {
             conflicts.push(name.clone());
         }
-        values.entry(name).or_insert(value);
+        // A later binding of the same name replaces the earlier one, which is
+        // how a shadowing `let` reads from its use onward. `conflicts` is only
+        // consulted for `const`, where a second meaning cannot be told apart.
+        values.insert(name, value);
         remaining.replace_range(start..end, &" ".repeat(end - start));
         cursor = end;
     }
@@ -916,7 +970,14 @@ fn call_resolved_bounded_millis(
 /// convention -- `run`, `dream`, `oracle` -- and a crate-wide entry for one
 /// would charge every unrelated call spelled the same.
 fn shared_spawner_budgets<'a>(sources: impl Iterator<Item = &'a str>) -> BTreeMap<String, u64> {
-    let helpers: String = sources
+    let helpers = helper_sources(sources);
+    let consts = file_consts(&helpers).values;
+    spawner_budgets(&helpers, &consts, &BTreeMap::new())
+}
+
+/// The helper modules among `sources` (those that declare no test) as one text.
+fn helper_sources<'a>(sources: impl Iterator<Item = &'a str>) -> String {
+    sources
         .filter(|source| {
             !source
                 .lines()
@@ -924,9 +985,13 @@ fn shared_spawner_budgets<'a>(sources: impl Iterator<Item = &'a str>) -> BTreeMa
                 .any(|line| line.starts_with("#[") && is_test_attribute(line))
         })
         .collect::<Vec<_>>()
-        .join("\n");
-    let consts = file_consts(&helpers).values;
-    spawner_budgets(&helpers, &consts, &BTreeMap::new())
+        .join("\n")
+}
+
+/// Constants the helper modules of one crate declare with different values.
+/// They share one table, so a second meaning would be charged as the last.
+pub(crate) fn helper_const_conflicts<'a>(sources: impl Iterator<Item = &'a str>) -> Vec<String> {
+    file_consts(&helper_sources(sources)).conflicts
 }
 
 /// Every function `source` can call that spends wall clock through a bounded
@@ -1106,6 +1171,9 @@ fn has_bounded_run(text: &str) -> bool {
 /// The byte range of the wall-clock operand of every bounded run called
 /// directly in `text`: the call's last top-level argument.
 fn bounded_walls(text: &str) -> Vec<(usize, usize)> {
+    // Commas and brackets inside comments and literals are not argument
+    // structure. Blanking keeps every offset.
+    let masked = blank_lexemes(text, true, true);
     let mut walls = Vec::new();
     for name in BOUNDED_RUNS {
         let mut cursor = 0usize;
@@ -1115,10 +1183,10 @@ fn bounded_walls(text: &str) -> Vec<(usize, usize)> {
                 break;
             };
             cursor = close + 1;
-            let arguments = &text[open + 1..close];
+            let arguments = &masked[open + 1..close];
             if let Some(comma) = last_top_level_comma(arguments) {
                 let wall = arguments[comma + 1..].trim_end();
-                let wall = wall.strip_suffix(',').unwrap_or(wall);
+                let wall = wall.strip_suffix(',').unwrap_or(wall).trim_end();
                 walls.push((open + 1 + comma + 1, open + 1 + comma + 1 + wall.len()));
             }
         }
@@ -1200,12 +1268,12 @@ fn lexeme_at_checked(text: &str, at: usize) -> Option<(Lexeme, usize)> {
 /// Blank Rust string and char literals, so code quoted inside one (an
 /// embedded driver program, a message) is not read as a budget.
 fn without_string_literals(text: &str) -> String {
-    blank_lexemes(text, false)
+    blank_lexemes(text, true, false)
 }
 
-/// `text` with every literal, and with `comments` every comment too, replaced
-/// by spaces of the same byte width.
-fn blank_lexemes(text: &str, comments: bool) -> String {
+/// `text` with every literal (`literals`) and every comment (`comments`)
+/// replaced by spaces of the same byte width.
+fn blank_lexemes(text: &str, literals: bool, comments: bool) -> String {
     let mut result = text.as_bytes().to_vec();
     let mut at = 0;
     while at < result.len() {
@@ -1213,7 +1281,7 @@ fn blank_lexemes(text: &str, comments: bool) -> String {
             at += 1;
             continue;
         };
-        if kind == Lexeme::Literal || comments {
+        if (kind == Lexeme::Literal && literals) || (kind == Lexeme::Comment && comments) {
             result[at..end].fill(b' ');
         }
         at = end;
@@ -1529,7 +1597,7 @@ fn test_predicates(filter: &str) -> Result<Vec<String>, String> {
         let close = rest[at..]
             .find(')')
             .ok_or_else(|| format!("unbalanced filter expression: {filter}"))?;
-        let argument = &rest[at + 1..at + close];
+        let argument = rest[at + 1..at + close].trim();
         match predicate {
             "test" => {
                 // `test(x)` is a substring match. Exact (`=`), regex (`/`) and
@@ -1542,7 +1610,17 @@ fn test_predicates(filter: &str) -> Result<Vec<String>, String> {
                          crates/xtask/src/check_test_deadlines.rs how to match it"
                     ));
                 }
-                names.push(argument.strip_prefix('~').unwrap_or(argument).to_owned());
+                let needle = argument.strip_prefix('~').unwrap_or(argument).trim();
+                // A qualified needle selects through the module path, which
+                // this check does not have: it knows a test by its bare name.
+                if needle.contains("::") {
+                    return Err(format!(
+                        "`{filter}` names a module-qualified test, which this check cannot \
+                         match against bare test names; teach `test_predicates` in \
+                         crates/xtask/src/check_test_deadlines.rs about module paths"
+                    ));
+                }
+                names.push(needle.to_owned());
             }
             other => {
                 return Err(format!(
@@ -2292,5 +2370,60 @@ fn sim_case(sim: &mut SimVm) {
         ] {
             assert!(test_predicates(filter).is_err(), "{filter}");
         }
+    }
+
+    #[test]
+    fn brackets_inside_attribute_literals_do_not_swallow_the_test() {
+        let source =
+            "#[test]\n#[doc = \"[\"]\nfn quoted() {\n    wait(Duration::from_secs(8));\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_conditional_test_attribute_marks_the_test() {
+        let source =
+            "#[cfg_attr(unix, test)]\nfn maybe() {\n    wait(Duration::from_secs(8));\n}\n";
+        assert_eq!(budgets_of(source).len(), 1);
+        let ignored = "#[cfg_attr(unix, derive(Debug))]\nfn plain() {\n    wait(Duration::from_secs(8));\n}\n";
+        assert!(budgets_of(ignored).is_empty());
+    }
+
+    #[test]
+    fn c_string_raw_literals_hide_braces() {
+        let source = "#[test]\nfn raw() {\n    let _ = cr#\"say \"}\" now\"#;\n    wait(Duration::from_secs(4));\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_comment_after_the_wall_does_not_replace_it() {
+        let source = "fn helper(cmd: Cmd) {\n    run_bounded(cmd, Duration::from_secs(200), // bound\n    );\n}\n\n#[test]\nfn caller() {\n    helper(cmd);\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(200));
+    }
+
+    #[test]
+    fn helper_modules_that_disagree_on_a_const_are_reported() {
+        let a = "const LIMIT: Duration = Duration::from_secs(1);\n";
+        let b = "const LIMIT: Duration = Duration::from_secs(200);\n";
+        assert_eq!(helper_const_conflicts([a, b].into_iter()), ["LIMIT"]);
+    }
+
+    #[test]
+    fn a_shadowing_let_keeps_the_latest_binding() {
+        let source = "#[test]\nfn shadow() {\n    let wait_for = Duration::from_secs(1);\n    wait(wait_for);\n    let wait_for = Duration::from_secs(200);\n    wait(wait_for);\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].budget >= Duration::from_secs(200));
+    }
+
+    #[test]
+    fn matcher_whitespace_and_qualified_needles_are_handled() {
+        assert_eq!(test_predicates("test( ~sample )").unwrap(), ["sample"]);
+        assert!(test_predicates("test( =module::sample)").is_err());
+        assert!(test_predicates("test(module::sample)").is_err());
     }
 }
