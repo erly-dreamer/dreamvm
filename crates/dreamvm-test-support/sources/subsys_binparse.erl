@@ -6,7 +6,7 @@
 %% commit path) and binary:matches/split over a recurring separator byte.
 %%
 %% The source binary is a repeated 0..255 seed, so binary:matches(<<0>>) finds
-%% exactly Bytes div 256 separators -- a stable, checkable count. Answer
+%% exactly (Bytes + 255) div 256 separators -- a stable, checkable count. Answer
 %% {Size, FieldSum, MatchCount, PartCount, PartBytes} is pure arithmetic over
 %% the bytes, identical on any conforming VM.
 -module(subsys_binparse).
@@ -32,9 +32,10 @@ walk(<<F:32, Rest/binary>>, Acc) ->
 walk(_Tail, Acc) ->
     Acc.
 
-%% A cheap deterministic binary: the 0..255 seed copied to length. One
+%% A cheap deterministic binary: the 0..255 seed repeated and cut to exactly
+%% Bytes. One
 %% binary:copy, so build cost stays negligible next to the Iters parse passes.
 mkbin(Bytes) ->
     Seed = list_to_binary(lists:seq(0, 255)),
-    Reps = Bytes div 256,
-    binary:copy(Seed, Reps).
+    Reps = (Bytes + 255) div 256,
+    binary:part(binary:copy(Seed, Reps), 0, Bytes).

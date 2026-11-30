@@ -37,7 +37,8 @@ run(Producers, PerProducer) when Producers > 0, PerProducer > 0 ->
     launch(Producers, PerProducer, Consumer),
     %% Drain exactly Total work messages, asserting per-sender FIFO via a map
     %% of last-seen sequence per producer id.
-    OrderOk = drain(Total, #{}),
+    Expected = maps:from_list([{Id, PerProducer + 1} || Id <- lists:seq(1, Producers)]),
+    OrderOk = drain(Total, Expected),
     %% Selective receive: post a sentinel behind nothing (mailbox now empty of
     %% work) and pull it by pattern -- exercises the match scan path.
     Consumer ! {sentinel, done},
@@ -58,23 +59,21 @@ producer(Id, Seq, Consumer) when Seq > 0 ->
     producer(Id, Seq - 1, Consumer).
 
 %% Drain Remaining work messages, tracking per-sender FIFO.  Producer Id sends
-%% Seq counting DOWN from PerProducer to 1, so within a sender the Seq values
-%% must arrive strictly DECREASING.  We track the last Seq seen per Id and flag
-%% any out-of-order arrival.
-drain(0, _LastSeen) ->
-    true;
+%% Seq counting DOWN from PerProducer to 1, so each sender's next message must
+%% be exactly one below the previous one.  LastSeen starts with every expected
+%% producer at PerProducer + 1; an unknown producer, a skipped or repeated Seq,
+%% or a producer that did not reach 0 when the count is met yields false.
+drain(0, LastSeen) ->
+    lists:all(fun(Last) -> Last =:= 1 end, maps:values(LastSeen));
 drain(Remaining, LastSeen) when Remaining > 0 ->
     receive
         {work, Id, Seq} ->
             case maps:get(Id, LastSeen, undefined) of
-                undefined ->
+                Prev when Seq =:= Prev - 1 ->
                     drain(Remaining - 1, maps:put(Id, Seq, LastSeen));
-                Prev when Seq < Prev ->
-                    %% strictly decreasing -> per-sender FIFO held so far
-                    drain(Remaining - 1, maps:put(Id, Seq, LastSeen));
-                _Prev ->
-                    %% out-of-order: FIFO violation.  Keep draining so the run
-                    %% terminates, but the result is now false.
+                _ ->
+                    %% FIFO violation or unexpected producer.  Keep draining so
+                    %% the run terminates, but the result is now false.
                     _ = drain(Remaining - 1, LastSeen),
                     false
             end

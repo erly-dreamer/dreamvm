@@ -15,11 +15,12 @@
 run(Workers, PerWorker) ->
     Ref = counters:new(1, [write_concurrency]),
     Self = self(),
-    _ = [spawn_link(fun() ->
-                        add_loop(Ref, PerWorker),
-                        Self ! {done, Ix}
-                    end) || Ix <- lists:seq(1, Workers)],
-    _ = [receive {done, _} -> ok end || _ <- lists:seq(1, Workers)],
+    Pids = [spawn_link(fun() ->
+                               add_loop(Ref, PerWorker),
+                               Self ! {done, self()}
+                           end) || _ <- lists:seq(1, Workers)],
+    %% One completion from each distinct worker.
+    _ = [receive {done, Pid} -> ok end || Pid <- Pids],
     Sum = counters:get(Ref, 1),
     {Workers, PerWorker, Sum}.
 

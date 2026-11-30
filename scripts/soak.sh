@@ -153,11 +153,14 @@ run_dream() {
   DREAM_RSS_KB=$peak
 }
 
-# run_otp MFA_CALL -> sets OTP_OUT
+# run_otp MFA_CALL -> sets OTP_OUT, OTP_RC (124 when RUN_TIMEOUT expires).
+# The fixtures go after the OTP libraries (-pz): the fixture set carries
+# modules such as `global` that would otherwise shadow kernel's own.
 run_otp() {
   local call="$1"
-  OTP_OUT=$(mise exec -- erl -noshell -pa "$FIXTURES" \
-    -eval "io:format(\"~p\", [$call]), halt()." 2>&1)
+  OTP_OUT=$(timeout -k 5 "$RUN_TIMEOUT" mise exec -- erl -noshell -pz "$FIXTURES" \
+    -eval "io:format(\"~p\", [$call]), halt()." 2>&1 </dev/null)
+  OTP_RC=$?
 }
 
 echo
@@ -180,6 +183,8 @@ echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
   note_fail "spawn churn: DREAM exited rc=$DREAM_RC (abort/crash) -- $DREAM_OUT"
+elif [ "$OTP_RC" -ne 0 ]; then
+  note_fail "spawn churn: reference OTP exited rc=$OTP_RC -- $OTP_OUT"
 elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
   note_pass "spawn churn: DOWN count + process-drift match OTP exactly ($DREAM_OUT)"
 else
@@ -198,6 +203,8 @@ echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
   note_fail "mailbox flood: DREAM exited rc=$DREAM_RC -- $DREAM_OUT"
+elif [ "$OTP_RC" -ne 0 ]; then
+  note_fail "mailbox flood: reference OTP exited rc=$OTP_RC -- $OTP_OUT"
 elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
   note_pass "mailbox flood: no message loss + FIFO held, matches OTP ($DREAM_OUT)"
 else
@@ -216,6 +223,8 @@ echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
   note_fail "ETS churn: DREAM exited rc=$DREAM_RC -- $DREAM_OUT"
+elif [ "$OTP_RC" -ne 0 ]; then
+  note_fail "ETS churn: reference OTP exited rc=$OTP_RC -- $OTP_OUT"
 elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
   note_pass "ETS churn: checksum + bounded residency match OTP ($DREAM_OUT)"
 else
@@ -241,6 +250,8 @@ OTP_CK=$(echo "$OTP_OUT"   | sed -nE 's/^\{ok,([0-9]+),([0-9-]+)\}$/\1/p')
 DREAM_GC=$(echo "$DREAM_OUT" | sed -nE 's/^\{ok,([0-9]+),([0-9-]+)\}$/\2/p')
 if [ "$DREAM_RC" -ne 0 ]; then
   note_fail "GC churn: DREAM exited rc=$DREAM_RC (arena UAF / abort?) -- $DREAM_OUT"
+elif [ "$OTP_RC" -ne 0 ]; then
+  note_fail "GC churn: reference OTP exited rc=$OTP_RC -- $OTP_OUT"
 elif [ -z "$DREAM_CK" ] || [ "$DREAM_CK" != "$OTP_CK" ]; then
   note_fail "GC churn: checksum mismatch (corruption across GC). DREAM=$DREAM_OUT OTP=$OTP_OUT"
 elif [ -z "$DREAM_GC" ] || [ "$DREAM_GC" -le 0 ] 2>/dev/null; then
@@ -265,6 +276,8 @@ echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
   note_fail "closure churn: DREAM exited rc=$DREAM_RC -- $DREAM_OUT"
+elif [ "$OTP_RC" -ne 0 ]; then
+  note_fail "closure churn: reference OTP exited rc=$OTP_RC -- $OTP_OUT"
 elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
   note_pass "closure churn: checksum matches OTP across the churn ($DREAM_OUT)"
 else
@@ -288,6 +301,8 @@ echo "    DREAM rc=$DREAM_RC peakRSS=${DREAM_RSS_KB}kB out=$DREAM_OUT"
 echo "    OTP   out=$OTP_OUT"
 if [ "$DREAM_RC" -ne 0 ]; then
   note_fail "ring: DREAM exited rc=$DREAM_RC (wedge / lost wakeup hang?) -- $DREAM_OUT"
+elif [ "$OTP_RC" -ne 0 ]; then
+  note_fail "ring: reference OTP exited rc=$OTP_RC -- $OTP_OUT"
 elif [ "$DREAM_OUT" = "$OTP_OUT" ]; then
   note_pass "ring: hop count matches OTP, no wedge ($DREAM_OUT)"
 else

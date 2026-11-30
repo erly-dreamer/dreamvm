@@ -35,9 +35,17 @@ churn(R, FunsPerRound, Acc) when R > 0 ->
     %% the child's heap -- the cross-process boxed-Fun sharing GAP-9 implicates)
     %% and reports its own sum back.  We wait for both the reply and the DOWN.
     Self = self(),
-    {_Pid, Ref} = spawn_monitor(fun() -> worker(Self, Funs) end),
-    RemoteSum = receive {sum, S} -> S end,
-    receive {'DOWN', Ref, process, _, _} -> ok end,
+    {Pid, Ref} = spawn_monitor(fun() -> worker(Self, Funs) end),
+    RemoteSum = receive
+                    {sum, Pid, S} ->
+                        receive
+                            {'DOWN', Ref, process, Pid, normal} -> S;
+                            {'DOWN', Ref, process, Pid, Reason} ->
+                                error({worker_abnormal_exit, Reason})
+                        end;
+                    {'DOWN', Ref, process, Pid, Reason} ->
+                        error({worker_down_before_sum, Reason})
+                end,
     %% Discard Funs (out of scope next recursion); carry only the scalar sum.
     churn(R - 1, FunsPerRound, Acc + LocalSum + RemoteSum).
 
@@ -58,4 +66,4 @@ invoke_all([F | Rest], Acc) ->
 %% process heap) and report the sum to the parent.
 worker(Parent, Funs) ->
     Sum = invoke_all(Funs, 0),
-    Parent ! {sum, Sum}.
+    Parent ! {sum, self(), Sum}.

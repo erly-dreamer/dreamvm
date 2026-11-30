@@ -39,30 +39,35 @@ run(Batches, PerBatch) when Batches > 0, PerBatch > 0 ->
 batches(0, _PerBatch, Acc) ->
     Acc;
 batches(B, PerBatch, Acc) when B > 0 ->
-    spawn_batch(PerBatch),
-    Got = collect_downs(PerBatch, 0),
+    Pending = spawn_batch(PerBatch, #{}),
+    Got = collect_downs(Pending, 0),
     batches(B - 1, PerBatch, Acc + Got).
 
 %% Spawn PerBatch monitored children.  Each child computes then exits normal,
 %% which delivers a {'DOWN', Ref, process, Pid, normal} to the coordinator.
 %% Uses the fun form `spawn_monitor/1` so the workload runs on the minimal
 %% headless `dream run` path (no OTP stdlib auto-load needed).
-spawn_batch(0) ->
-    ok;
-spawn_batch(N) when N > 0 ->
-    {_Pid, _Ref} = spawn_monitor(fun() -> child(N) end),
-    spawn_batch(N - 1).
+spawn_batch(0, Pending) ->
+    Pending;
+spawn_batch(N, Pending) when N > 0 ->
+    {Pid, Ref} = spawn_monitor(fun() -> child(N) end),
+    spawn_batch(N - 1, Pending#{Ref => Pid}).
 
-%% Block until exactly Want DOWN messages have arrived.  Selective receive on
-%% the DOWN tuple only -- proves DOWN delivery is intact and not reordered into
-%% loss.  A missing DOWN would hang here (the harness times the run, so a hang
-%% is itself a detected defect).
-collect_downs(Want, Want) ->
-    Want;
-collect_downs(Want, Got) when Got < Want ->
+%% Block until every monitor in Pending (Ref => Pid) has delivered exactly one
+%% DOWN naming its own child with reason normal.  A DOWN with another
+%% reference, pid or reason is an error.  A missing DOWN would hang here (the
+%% harness times the run, so a hang is itself a detected defect).
+collect_downs(Pending, Got) when map_size(Pending) =:= 0 ->
+    Got;
+collect_downs(Pending, Got) ->
     receive
-        {'DOWN', _Ref, process, _Pid, _Reason} ->
-            collect_downs(Want, Got + 1)
+        {'DOWN', Ref, process, Pid, Reason} ->
+            case Pending of
+                #{Ref := Pid} when Reason =:= normal ->
+                    collect_downs(maps:remove(Ref, Pending), Got + 1);
+                _ ->
+                    error({unexpected_down, Ref, Pid, Reason})
+            end
     end.
 
 %% Child body: a trivial bounded computation then normal exit.  The small
