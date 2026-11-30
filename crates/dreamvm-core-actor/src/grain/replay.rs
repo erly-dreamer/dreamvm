@@ -301,7 +301,8 @@ impl JournalReplayCursor {
     /// During replay, returns the recorded `result_bytes` without running `run_live`.
     /// When an incomplete tail turn exhausts recorded effects (`0..=k`), step `k + 1` flips
     /// `is_replaying()` to `false`, runs `run_live()`, and persists `EffectCompletion` to `store`.
-    /// Callback and append errors leave the ordinal unchanged. Retrying runs
+    /// A journaled live effect checks the store's fence first, so a fenced activation does
+    /// not run it. Callback and append errors leave the ordinal unchanged. Retrying runs
     /// the callback again, so the caller owns any external side effects of retries.
     pub fn run_or_replay_effect<F>(
         &mut self,
@@ -333,8 +334,13 @@ impl JournalReplayCursor {
                 active.turn_seq
             ))));
         }
+        let journaled = durability == DurabilityMode::Journal && active.journaled;
+        if journaled {
+            // An empty append checks the fence without writing anything.
+            store.append_journal(key, epoch.as_u64(), &[])?;
+        }
         let result_bytes = run_live()?;
-        if durability == DurabilityMode::Journal && active.journaled {
+        if journaled {
             store.append_journal(
                 key,
                 epoch.as_u64(),

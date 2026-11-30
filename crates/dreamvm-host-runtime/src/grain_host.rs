@@ -1200,8 +1200,9 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
 
     /// Execute external side-effect `op_fn` once when live and record its outcome, value or
     /// error, in `EffectCompletion`; during crash replay, returns the recorded outcome
-    /// without re-running `op_fn`. `op_fn` runs before its outcome is journaled, so its work
-    /// can happen even when the journal write then fails.
+    /// without re-running `op_fn`. In `DurabilityMode::Journal` a live effect first checks
+    /// that this activation still owns the grain. `op_fn` still runs before its outcome is
+    /// journaled, so its work can happen even when the journal write then fails.
     ///
     /// # Errors
     ///
@@ -1896,8 +1897,10 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
 
     /// Execute synchronous external side-effect `op_fn` once when live and record its
     /// outcome, value or error, in `EffectCompletion`; during crash replay, returns the
-    /// recorded outcome without re-running `op_fn`. `op_fn` runs before its outcome is
-    /// journaled, so its work can happen even when the journal write then fails.
+    /// recorded outcome without re-running `op_fn`. In `DurabilityMode::Journal` a live
+    /// effect first checks that this activation still owns the grain. `op_fn` still runs
+    /// before its outcome is journaled, so its work can happen even when the journal write
+    /// then fails.
     ///
     /// # Errors
     ///

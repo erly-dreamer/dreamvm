@@ -3303,3 +3303,133 @@ mod async_oversized_reply {
         assert_eq!(grain.call(false).await, Ok("ok".to_owned()));
     }
 }
+
+static SYNC_FENCED_EFFECT_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Lets a newer activation take the grain, then runs an effect.
+struct SyncFencedEffect;
+
+impl SyncGrainSpec for SyncFencedEffect {
+    const GRAIN_TYPE: &'static str = "sync_fenced_effect";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        let store = ctx.extension::<InMemoryGrainStore>().expect("store");
+        store
+            .fence_bump_and_load(ctx.key(), 0)
+            .expect("newer activation");
+        ctx.effect(|| {
+            SYNC_FENCED_EFFECT_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+/// A live effect checks the fence before it runs: an activation fenced mid-turn does not
+/// run it.
+#[test]
+fn sync_fenced_effect_does_not_run() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.insert_extension(Arc::clone(&store));
+    host.register_sync_grain::<SyncFencedEffect>(store)
+        .expect("register");
+    let grain = host.sync_grain::<SyncFencedEffect>("f").expect("ref");
+    assert!(matches!(
+        grain.call_blocking((), Duration::from_secs(1)),
+        Err(GrainError::StaleEpoch(_))
+    ));
+    assert_eq!(
+        SYNC_FENCED_EFFECT_RUNS.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[cfg(feature = "tokio")]
+mod async_fenced_effects {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
+        ReentrancyPolicy,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+
+    use super::standalone_host;
+
+    static RUNS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+    /// Lets a newer activation take the grain, then runs an effect. `INTERLEAVE` selects
+    /// interleaved turns, whose effects are journaled at commit, over serial ones.
+    struct FencedEffect<const INTERLEAVE: bool>;
+
+    impl<const INTERLEAVE: bool> GrainSpec for FencedEffect<INTERLEAVE> {
+        const GRAIN_TYPE: &'static str = if INTERLEAVE {
+            "async_fenced_effect_interleave"
+        } else {
+            "async_fenced_effect_serial"
+        };
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .reentrancy(if INTERLEAVE {
+                ReentrancyPolicy::Interleave
+            } else {
+                ReentrancyPolicy::None
+            });
+
+        type Key = String;
+        type State = ();
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            let store = ctx.extension::<InMemoryGrainStore>().expect("store");
+            store
+                .fence_bump_and_load(ctx.key(), 0)
+                .expect("newer activation");
+            ctx.effect(|| {
+                RUNS[usize::from(INTERLEAVE)].fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    async fn fenced_effect_does_not_run<const INTERLEAVE: bool>() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let (_atoms, host) = standalone_host();
+        host.insert_extension(Arc::clone(&store));
+        host.register_grain::<FencedEffect<INTERLEAVE>>(store)
+            .expect("register");
+        let grain = host.grain::<FencedEffect<INTERLEAVE>>("f").expect("ref");
+        assert!(matches!(
+            grain.call(()).await,
+            Err(GrainError::StaleEpoch(_))
+        ));
+        assert_eq!(RUNS[usize::from(INTERLEAVE)].load(Ordering::SeqCst), 0);
+    }
+
+    /// A serial turn's live effect checks the fence before it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serial_fenced_effect_does_not_run() {
+        fenced_effect_does_not_run::<false>().await;
+    }
+
+    /// An interleaved turn's live effect checks the fence before it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interleaved_fenced_effect_does_not_run() {
+        fenced_effect_does_not_run::<true>().await;
+    }
+}

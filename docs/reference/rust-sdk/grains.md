@@ -173,8 +173,10 @@ Available when `features = ["grains", "tokio"]` are active.
 - `effect<T: GrainCodec, F: FnOnce() -> Result<T, GrainError>>(&self, op_fn: F) -> Result<T, GrainError>`:
   executes `op_fn` once when live, logs its value or error as an
   `EffectCompletion` in `Journal` mode, and returns the logged outcome without
-  re-running `op_fn` during crash replay. `op_fn` runs before its outcome is
-  journaled, so its work can happen even when the journal write then fails.
+  re-running `op_fn` during crash replay. In `Journal` mode a live effect first
+  checks that the activation still owns the grain; `op_fn` still runs before its
+  outcome is journaled, so its work can happen even when the journal write then
+  fails.
 - `now_ms(&self) -> Result<u64, GrainError>`: reads epoch milliseconds via
   `self.effect(...)` so crash replay observes the original timestamp.
 - `persist(&self) -> Result<(), GrainError>`: does nothing in
