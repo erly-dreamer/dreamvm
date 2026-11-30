@@ -49,21 +49,31 @@ const DREAMVM_BOOT_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_boot.beam")
 const DREAMVM_DIST_AC_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_dist_ac.beam");
 const DREAMVM_NET_KERNEL_BEAM: &[u8] = include_bytes!("../fixtures/dreamvm_net_kernel.beam");
 
+/// The embedded boot-support modules [`VmIsolate::preload_boot_support_modules`]
+/// loads, in load order.
+const BOOT_SUPPORT_MODULES: &[(&str, &[u8])] = &[
+    ("dreamvm_user_io", DREAMVM_USER_IO_BEAM),
+    ("dreamvm_boot", DREAMVM_BOOT_BEAM),
+    #[cfg(feature = "logging")]
+    (
+        "dreamvm_log_handler",
+        crate::logging::DREAMVM_LOG_HANDLER_BEAM,
+    ),
+    ("dreamvm_dist_ac", DREAMVM_DIST_AC_BEAM),
+    ("dreamvm_net_kernel", DREAMVM_NET_KERNEL_BEAM),
+    (
+        "dreamvm_grain",
+        crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
+    ),
+];
+
 /// Returns a deterministic SHA-256 fingerprint over all embedded boot-support `.beam` blobs
 /// preloaded by [`VmIsolate::preload_boot_support_modules`].
 #[doc(hidden)]
 #[must_use]
 pub fn boot_support_modules_fingerprint() -> [u8; 32] {
     let mut hasher = Sha256::new();
-    for blob in [
-        DREAMVM_USER_IO_BEAM,
-        DREAMVM_BOOT_BEAM,
-        #[cfg(feature = "logging")]
-        crate::logging::DREAMVM_LOG_HANDLER_BEAM,
-        DREAMVM_DIST_AC_BEAM,
-        DREAMVM_NET_KERNEL_BEAM,
-        crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
-    ] {
+    for &(_, blob) in BOOT_SUPPORT_MODULES {
         hasher.update((blob.len() as u64).to_le_bytes());
         hasher.update(blob);
     }
@@ -190,7 +200,10 @@ impl SlicePolicy {
     }
 }
 
-/// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
+/// Thread-safe read-only view of a VM's live scheduler slice policy.
+///
+/// Change the policy through the VM's `set_slice_policy` or
+/// `set_slice_reductions`; every clone of the handle sees the update.
 #[derive(Clone, Debug)]
 pub struct SliceBudgetHandle {
     raw: Arc<AtomicU32>,
@@ -227,16 +240,11 @@ impl SliceBudgetHandle {
             .map_or(SlicePolicy::Cooperative, SlicePolicy::Preemptive)
     }
 
-    /// Updates the live slice policy.
+    /// Updates the live slice policy. Only the owning VM's `set_slice_policy`
+    /// calls this, because the schedulers also take the change from there.
     #[inline]
-    pub fn store_policy(&self, policy: SlicePolicy) {
+    pub(crate) fn store_policy(&self, policy: SlicePolicy) {
         self.raw.store(policy.as_encoded_u32(), Ordering::Relaxed);
-    }
-
-    /// Updates the live preemptive reduction budget.
-    #[inline]
-    pub fn set_reductions(&self, reds: NonZeroU32) {
-        self.raw.store(reds.get(), Ordering::Relaxed);
     }
 }
 
@@ -406,7 +414,8 @@ pub struct VmIsolateConfig {
     pub schedulers: usize,
     /// When `true` and `schedulers > 1`, spawns real OS worker threads (`MultiSchedulerPool`).
     pub multi_threaded: bool,
-    /// Hard turn bound per top-level invocation.
+    /// Turn limit for each top-level call, counted across all schedulers.
+    /// `usize::MAX` means no limit.
     pub max_turns: usize,
     /// Whether the standard I/O devices default to `unicode` encoding, which
     /// OTP derives from the locale ([`host_locale_is_utf8`]).
@@ -920,6 +929,9 @@ fn total_dir_reductions(dir: &dreamvm_core_actor::PidSlotDirectory) -> u64 {
         .fold(0u64, u64::wrapping_add)
 }
 
+/// How often a threaded call checks its turn limit while it waits.
+const MULTI_TURN_LIMIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn total_dir_turns(dir: &dreamvm_core_actor::PidSlotDirectory) -> u64 {
     dir.shards
         .iter()
@@ -992,7 +1004,7 @@ impl Drop for VmIsolate {
 /// Shutdown summary produced when [`VmIsolate::stop`] or [`VmIsolate::run`] tears down a [`VmIsolate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VmIsolateShutdownOutcome {
-    /// Scheduler pools and resource finalizers drained cleanly within budget.
+    /// The VM had not halted; teardown ran to completion.
     Drained,
     /// VM had already halted explicitly with `status` via `erlang:halt` or `init:stop`.
     Halted {
@@ -2037,8 +2049,11 @@ impl VmIsolate {
         Ok(mod_name)
     }
 
-    /// Gracefully stops any background scheduler worker pool, drains cold resource
-    /// finalizers, and fences native callables, returning [`VmIsolateShutdownOutcome`].
+    /// Stops the VM: joins any scheduler worker threads, closes ports, fences native
+    /// callables, and runs pending resource finalizers.
+    ///
+    /// The call is synchronous and has no time limit; it returns once every step
+    /// has finished. The outcome reports whether the VM had halted before it stopped.
     pub fn stop(mut self) -> VmIsolateShutdownOutcome {
         self.stop_in_place()
     }
@@ -2082,9 +2097,8 @@ impl VmIsolate {
         }
     }
 
-    /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, and guarantees
-    /// bounded graceful teardown on both `Ok` and early `?` `Err` returns,
-    /// surfacing `(R, VmIsolateShutdownOutcome)`.
+    /// Boots a [`VmIsolate`] from `config`, runs `body(&mut vm)`, then calls
+    /// [`Self::stop`] whatever `body` returned, and returns both results.
     pub fn run<F, R>(config: VmIsolateConfig, body: F) -> (R, VmIsolateShutdownOutcome)
     where
         F: FnOnce(&mut Self) -> R,
@@ -2193,50 +2207,21 @@ impl VmIsolate {
     }
 
     /// Preloads DREAM's embedded boot/kernel support `.beam` modules (`dreamvm_user_io`,
-    /// `dreamvm_boot`, `dreamvm_log_handler`, `dreamvm_dist_ac`, `dreamvm_net_kernel`)
-    /// and seeds `{dreamvm_user_io, encoding}` in `persistent_term`.
+    /// `dreamvm_boot`, `dreamvm_log_handler`, `dreamvm_dist_ac`, `dreamvm_net_kernel`,
+    /// `dreamvm_grain`), skipping any module already loaded, and seeds `{dreamvm_user_io, encoding}` in `persistent_term`.
     ///
     /// # Errors
     ///
     /// Returns [`IsolateBootError`] if any embedded `.beam` fails validation.
     pub fn preload_boot_support_modules(&mut self) -> Result<(), IsolateBootError> {
-        let needed: &[(&str, &[u8], &str)] = &[
-            (
-                "dreamvm_user_io",
-                DREAMVM_USER_IO_BEAM,
-                "dreamvm_user_io.beam",
-            ),
-            ("dreamvm_boot", DREAMVM_BOOT_BEAM, "dreamvm_boot.beam"),
-            #[cfg(feature = "logging")]
-            (
-                "dreamvm_log_handler",
-                crate::logging::DREAMVM_LOG_HANDLER_BEAM,
-                "dreamvm_log_handler.beam",
-            ),
-            (
-                "dreamvm_dist_ac",
-                DREAMVM_DIST_AC_BEAM,
-                "dreamvm_dist_ac.beam",
-            ),
-            (
-                "dreamvm_net_kernel",
-                DREAMVM_NET_KERNEL_BEAM,
-                "dreamvm_net_kernel.beam",
-            ),
-            (
-                "dreamvm_grain",
-                crate::support_modules::DREAMVM_GRAIN_MODULE_BEAM,
-                "dreamvm_grain.beam",
-            ),
-        ];
         // OTP's preloaded modules come first, as in the emulator, so the atoms they
         // introduce precede DREAM's own support modules' atoms.
         self.preload_otp_modules()?;
         let cs_now = self.code_server();
-        for &(mod_name, bytes, label) in needed {
+        for &(mod_name, bytes) in BOOT_SUPPORT_MODULES {
             let ma = self.atoms.intern(mod_name);
             if cs_now.active_id_of(ma).is_none() {
-                self.load_bytes(bytes, label)?;
+                self.load_bytes(bytes, &format!("{mod_name}.beam"))?;
             }
         }
         // OTP's own `net_kernel:start_link/1` starts `net_sup`'s `net_kernel` child
@@ -2446,7 +2431,8 @@ impl VmIsolate {
     ///
     /// # Errors
     ///
-    /// Returns [`IsolateBootError`] if loading or starting `dreamvm_user_io` fails.
+    /// Returns [`IsolateBootError`] if loading or starting `dreamvm_user_io` fails,
+    /// including when the VM halts before it is ready.
     pub fn ensure_kernel_io(&mut self) -> Result<(), IsolateBootError> {
         if self.kernel_io_ready {
             return Ok(());
@@ -2459,7 +2445,7 @@ impl VmIsolate {
         }
 
         match self.run_scheduled_etf("dreamvm_user_io", "ensure_kernel_io", &[])? {
-            ExecOutcome::Value(_) | ExecOutcome::Halted(_) => {
+            ExecOutcome::Value(_) => {
                 let fs2 = self.atoms.intern("file_server_2");
                 if self.dir.whereis_name(fs2).is_none()
                     && self.check_module_export("file_server", "start", 0).is_ok()
@@ -2481,6 +2467,10 @@ impl VmIsolate {
                 self.kernel_io_ready = true;
                 Ok(())
             }
+            ExecOutcome::Halted(status) => Err(IsolateBootError::BeamLoad {
+                label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
+                detail: format!("the VM halted with status {status} during startup"),
+            }),
             ExecOutcome::Exception { class, reason } => Err(IsolateBootError::BeamLoad {
                 label: "dreamvm_user_io:ensure_kernel_io/0".to_owned(),
                 detail: format!("{class}:{reason:?}"),
@@ -2553,9 +2543,12 @@ impl VmIsolate {
                 if let CoreClusterBackend::Single(sim) = &mut self.cluster {
                     sim.set_target_actor(Some(root_pid));
                 }
-                let turns = self.drive_cluster()?;
+                let driven = self.drive_cluster();
                 if let CoreClusterBackend::Single(sim2) = &mut self.cluster {
                     sim2.set_target_actor(None);
+                }
+                let turns = driven?;
+                if let CoreClusterBackend::Single(sim2) = &self.cluster {
                     if let Some(status) = sim2.halt_status() {
                         return Ok(ExecOutcome::Halted(status));
                     }
@@ -2571,29 +2564,34 @@ impl VmIsolate {
             CoreClusterBackend::Multi(pool) => {
                 pool.clear_halt_status();
                 let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
-                let finished = if let CoreClusterBackend::Multi(pool) = &self.cluster {
-                    if self.config.max_turns == usize::MAX {
-                        loop {
-                            if pool.wait_for_target_or_halt(
-                                root_pid,
-                                std::time::Duration::from_secs(5),
-                            ) || pool.halt_status().is_some()
-                            {
-                                break true;
-                            }
-                        }
-                    } else {
-                        pool.wait_for_target_or_halt(root_pid, std::time::Duration::from_secs(300))
+                // Scheduler threads run the call; wake on its completion or a halt,
+                // and between waits apply the turn limit to every scheduler's turns,
+                // as the single-threaded driver does.
+                let start_turns = total_dir_turns(&self.dir);
+                let finished = loop {
+                    let CoreClusterBackend::Multi(pool) = &self.cluster else {
+                        unreachable!("the scheduler backend does not change during a call");
+                    };
+                    if pool.wait_for_target_or_halt(root_pid, MULTI_TURN_LIMIT_POLL) {
+                        break true;
                     }
-                } else {
-                    false
+                    let turns = total_dir_turns(&self.dir).saturating_sub(start_turns);
+                    if turns >= self.config.max_turns as u64 {
+                        break false;
+                    }
                 };
+                if !finished {
+                    self.kill_and_reap_multi_runner(root_pid);
+                }
                 let halt_opt = match &self.cluster {
                     CoreClusterBackend::Multi(pool) => pool.halt_status(),
                     CoreClusterBackend::Single(sim) => sim.halt_status(),
                 };
                 self.drain_resource_finalizers();
                 if let Some(status) = halt_opt {
+                    if let CoreClusterBackend::Multi(pool) = &self.cluster {
+                        pool.discard_completed_record(root_pid);
+                    }
                     return Ok(ExecOutcome::Halted(status));
                 }
                 if !finished {

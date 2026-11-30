@@ -223,7 +223,10 @@ impl SlicePolicy {
 }
 
 #[cfg(not(feature = "beam-core"))]
-/// Thread-safe live handle governing scheduler preemption slice reductions (`0` = cooperative).
+/// Thread-safe read-only view of a VM's live scheduler slice policy.
+///
+/// Change the policy through the VM's `set_slice_policy` or
+/// `set_slice_reductions`; every clone of the handle sees the update.
 #[derive(Clone, Debug)]
 pub struct SliceBudgetHandle {
     raw: Arc<AtomicU32>,
@@ -262,16 +265,11 @@ impl SliceBudgetHandle {
             .map_or(SlicePolicy::Cooperative, SlicePolicy::Preemptive)
     }
 
-    /// Updates the live slice policy.
+    /// Updates the live slice policy. Only the owning VM's `set_slice_policy`
+    /// calls this, because the schedulers also take the change from there.
     #[inline]
-    pub fn store_policy(&self, policy: SlicePolicy) {
+    pub(crate) fn store_policy(&self, policy: SlicePolicy) {
         self.raw.store(policy.as_encoded_u32(), Ordering::Relaxed);
-    }
-
-    /// Updates the live preemptive reduction budget.
-    #[inline]
-    pub fn set_reductions(&self, reds: NonZeroU32) {
-        self.raw.store(reds.get(), Ordering::Relaxed);
     }
 }
 
