@@ -1002,10 +1002,15 @@ pub(crate) enum GrainEnvelope {
     EvictWithoutPassivate {
         done: Option<ReplyResponder>,
     },
-    /// Fold reconciled branch states into the live main copy and persist it.
+    /// Fold reconciled branch states into the live main copy and persist it. With
+    /// `activate` unset, only a running main copy merges: a request whose activation stops
+    /// or hands its grain on goes back to routing instead of starting a new activation.
     MergeBranches {
         branches: Vec<BranchState>,
         done: ReplyResponder,
+        // Only forwarding reads it, which needs BEAM grains or cluster routing.
+        #[cfg_attr(not(any(feature = "beam-core", feature = "cluster")), allow(dead_code))]
+        activate: bool,
     },
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     FreezeForHandoff {
@@ -2623,7 +2628,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                     d.resolve(Ok(Vec::new()));
                 }
             }
-            GrainEnvelope::MergeBranches { branches, done } => {
+            GrainEnvelope::MergeBranches { branches, done, .. } => {
                 done.resolve(self.merge_branches(branches));
             }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -3460,6 +3465,7 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
         driver.handle_envelope(GrainEnvelope::MergeBranches {
             branches: states,
             done,
+            activate,
         });
         match wait_sync_reply(&slot, Duration::from_secs(30)) {
             // The activation stopped before merging: resolve the grain again, or leave it
@@ -4130,6 +4136,7 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
         let _ = handle.tx.send(GrainEnvelope::MergeBranches {
             branches: states,
             done,
+            activate,
         });
         match merged.await.unwrap_or(Err(GrainError::GrainNotFound)) {
             // The activation stopped before merging: resolve the grain again, or leave it
@@ -5832,7 +5839,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         waiters.extend(done);
                         pending_passivate = Some((was_forced || force, now_mono_ms, waiters));
                     }
-                    GrainEnvelope::MergeBranches { branches, done } => {
+                    GrainEnvelope::MergeBranches { branches, done, .. } => {
                         pending_merges.push((branches, done));
                     }
                     GrainEnvelope::EvictWithoutPassivate { done } => {
@@ -5890,6 +5897,13 @@ enum ForwardedGrainEnv {
         chain_id: Option<u128>,
         payload: Bytes,
     },
+    /// A merge request, answered to `origin_node` like a call. `activate` is the routed
+    /// merge's flag.
+    Merge {
+        origin_node: String,
+        forward_id: u64,
+        activate: bool,
+    },
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -5916,6 +5930,18 @@ impl ForwardedGrainEnv {
             Self::Cast { chain_id, payload } => {
                 (1, String::new(), 0, 0, *chain_id, payload.clone())
             }
+            Self::Merge {
+                origin_node,
+                forward_id,
+                activate,
+            } => (
+                2,
+                origin_node.clone(),
+                *forward_id,
+                u128::from(*activate),
+                None,
+                Bytes::default(),
+            ),
         };
         encode_grain_bytes(&tup)
     }
@@ -5934,6 +5960,11 @@ impl ForwardedGrainEnv {
             1 => Ok(Self::Cast {
                 chain_id: opt_id,
                 payload,
+            }),
+            2 => Ok(Self::Merge {
+                origin_node,
+                forward_id,
+                activate: chain_id != 0,
             }),
             other => Err(GrainError::HandoffFailed(format!(
                 "unknown ForwardedGrainEnv tag {other}"
@@ -7556,46 +7587,63 @@ impl GrainHost {
     /// An Erlang or Elixir grain's main copy merges the stored branches between turns, like
     /// a call that runs after the turns admitted before it. One that is still starting merges
     /// once it has started, which merges the branches stored by then. Answers with the number
-    /// this request merged, or the error that stopped the main copy or failed the merge.
+    /// this request merged, or the error that stopped the main copy or failed the merge. A
+    /// main copy whose process has exited never answers, so its merges are withdrawn and,
+    /// when `activate` is set, the merge goes to a new activation.
     #[cfg(all(feature = "beam-core", feature = "tokio"))]
     async fn merge_beam_on_this_node(
         self: &Arc<Self>,
         key: &GrainKey,
         activate: bool,
     ) -> Result<Option<usize>, GrainError> {
+        /// How often a merge checks that the process it waits on is still running.
+        const EXIT_CHECK: Duration = Duration::from_millis(50);
+
         if !self.quorum.has_quorum() {
             return Err(GrainError::MinorityPartition);
         }
-        let resident = self
-            .beam
-            .residents
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)
-            .filter(|a| a.branch.is_none() && a.owns_grain())
-            .cloned();
-        let actor = match resident {
-            Some(actor) => actor,
-            None if activate => self.resolve_or_activate_beam(key)?,
-            None => return Ok(None),
-        };
-        if actor.branch.is_some() {
-            return Err(GrainError::MinorityPartition);
-        }
-        let (done, merged) = ReplyResponder::new_async();
-        self.enqueue_envelope_to_beam_actor(
-            &actor,
-            GrainEnvelope::MergeBranches {
-                branches: Vec::new(),
-                done,
-            },
-        );
-        match merged.await.unwrap_or(Err(GrainError::GrainNotFound)) {
-            // It stopped before it merged: leave the grain to the caller's routing.
-            Err(GrainError::GrainNotFound) if !activate => Ok(None),
-            reply => {
-                let merged: u64 = decode_grain_bytes(&reply?)?;
-                Ok(Some(merged as usize))
+        let mut attempt = 1;
+        loop {
+            let resident = self
+                .beam
+                .residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+                .filter(|a| a.branch.is_none() && a.owns_grain() && self.beam_actor_runs(a))
+                .cloned();
+            let actor = match resident {
+                Some(actor) => actor,
+                None if activate => self.resolve_or_activate_beam(key)?,
+                None => return Ok(None),
+            };
+            if actor.branch.is_some() {
+                return Err(GrainError::MinorityPartition);
+            }
+            let (done, mut merged) = ReplyResponder::new_async();
+            self.enqueue_envelope_to_beam_actor(
+                &actor,
+                GrainEnvelope::MergeBranches {
+                    branches: Vec::new(),
+                    done,
+                    activate,
+                },
+            );
+            let reply = loop {
+                tokio::select! {
+                    reply = &mut merged => break reply.unwrap_or(Err(GrainError::GrainNotFound)),
+                    () = tokio::time::sleep(EXIT_CHECK) => self.withdraw_exited_beam_merges(key, &actor),
+                }
+            };
+            match reply {
+                // It stopped before it merged: leave the grain to the caller's routing, or
+                // merge into the activation that replaces it.
+                Err(GrainError::GrainNotFound) if !activate => return Ok(None),
+                Err(GrainError::GrainNotFound) if attempt < RECONCILE_ATTEMPTS => attempt += 1,
+                reply => {
+                    let merged: u64 = decode_grain_bytes(&reply?)?;
+                    return Ok(Some(merged as usize));
+                }
             }
         }
     }
@@ -10504,51 +10552,39 @@ impl GrainHost {
                                     reply,
                                 },
                             );
-                            if let Some(th) = self.tokio_handle_opt() {
-                                let cs_reply = Arc::clone(cs);
-                                let local_node_str = m.node.as_str().to_owned();
-                                let node_slot = m.node_slot;
-                                let creation = m.creation;
-                                let pid_raw = pid.0;
-                                let ep_u64 = new_ep.as_u64();
-                                th.spawn(async move {
-                                    let resp = match rx.await {
-                                        Ok(Ok(rep)) => ClusterGrainRpcResp::CallOk {
-                                            reply: Bytes::from(rep),
-                                            node: local_node_str.clone(),
-                                            node_slot,
-                                            creation,
-                                            pid_raw,
-                                            epoch: ep_u64,
-                                            schema,
-                                        },
-                                        Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
-                                        Err(_) => {
-                                            ClusterGrainRpcResp::Err(GrainError::GrainNotFound)
-                                        }
-                                    };
-                                    if let Ok(origin) = NodeName::parse(&origin_node)
-                                        && let Ok(resp_bytes) = resp.encode_bytes()
-                                    {
-                                        let dest = crate::NodeDest::name_on_node(
-                                            Atom::known(GRAIN_DIST_PROC_NAME),
-                                            origin,
-                                        );
-                                        let _ = cs_reply
-                                            .sdk_node
-                                            .send(
-                                                dest,
-                                                (
-                                                    3_u8,
-                                                    forward_id,
-                                                    local_node_str,
-                                                    Bytes::from(resp_bytes),
-                                                ),
-                                            )
-                                            .await;
-                                    }
-                                });
-                            }
+                            self.answer_forwarded(
+                                cs,
+                                origin_node,
+                                forward_id,
+                                rx,
+                                pid,
+                                new_ep,
+                                schema,
+                            );
+                        }
+                        ForwardedGrainEnv::Merge {
+                            origin_node,
+                            forward_id,
+                            activate,
+                        } => {
+                            let (done, rx) = ReplyResponder::new_async();
+                            self.enqueue_envelope_to_beam_actor(
+                                &actor,
+                                GrainEnvelope::MergeBranches {
+                                    branches: Vec::new(),
+                                    done,
+                                    activate,
+                                },
+                            );
+                            self.answer_forwarded(
+                                cs,
+                                origin_node,
+                                forward_id,
+                                rx,
+                                pid,
+                                new_ep,
+                                schema,
+                            );
                         }
                     }
                 }
@@ -10625,6 +10661,7 @@ impl GrainHost {
         // Enqueue ALL pre-handoff `ordered_envelopes` in strict causal FIFO order BEFORE
         // publishing `handle` in `async_residents` or `directory` so zero external `Epoch N+1`
         // calls can overtake them!
+        let mut late_merges = Vec::new();
         for env_bytes in ordered_envelopes {
             if let Ok(fwd) = ForwardedGrainEnv::decode_bytes(&env_bytes) {
                 match fwd {
@@ -10648,49 +10685,18 @@ impl GrainHost {
                             payload: payload.into_vec(),
                             reply,
                         });
-                        if let Some(th) = self.tokio_handle_opt() {
-                            let cs_reply = Arc::clone(cs);
-                            let local_node_str = m.node.as_str().to_owned();
-                            let node_slot = m.node_slot;
-                            let creation = m.creation;
-                            let pid_raw = pid.0;
-                            let ep_u64 = new_ep.as_u64();
-                            th.spawn(async move {
-                                let resp = match rx.await {
-                                    Ok(Ok(rep)) => ClusterGrainRpcResp::CallOk {
-                                        reply: Bytes::from(rep),
-                                        node: local_node_str.clone(),
-                                        node_slot,
-                                        creation,
-                                        pid_raw,
-                                        epoch: ep_u64,
-                                        schema,
-                                    },
-                                    Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
-                                    Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
-                                };
-                                if let Ok(origin) = NodeName::parse(&origin_node)
-                                    && let Ok(resp_bytes) = resp.encode_bytes()
-                                {
-                                    let dest = crate::NodeDest::name_on_node(
-                                        Atom::known(GRAIN_DIST_PROC_NAME),
-                                        origin,
-                                    );
-                                    let _ = cs_reply
-                                        .sdk_node
-                                        .send(
-                                            dest,
-                                            (
-                                                3_u8,
-                                                forward_id,
-                                                local_node_str,
-                                                Bytes::from(resp_bytes),
-                                            ),
-                                        )
-                                        .await;
-                                }
-                            });
-                        }
+                        self.answer_forwarded(cs, origin_node, forward_id, rx, pid, new_ep, schema);
+                    }
+                    // A Rust grain folds its branches before a merge reaches its mailbox, so
+                    // the merge is routed again once the grain runs here.
+                    ForwardedGrainEnv::Merge {
+                        origin_node,
+                        forward_id,
+                        activate,
+                    } => {
+                        let (done, rx) = ReplyResponder::new_async();
+                        late_merges.push((done, activate));
+                        self.answer_forwarded(cs, origin_node, forward_id, rx, pid, new_ep, schema);
                     }
                 }
             }
@@ -10705,6 +10711,9 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(reassembled.key.clone(), handle);
+        for (done, activate) in late_merges {
+            self.reroute_merge(&reassembled.key, done, activate);
+        }
 
         let local_res = self.directory.insert_or_adopt(
             reassembled.key.clone(),
@@ -10732,6 +10741,55 @@ impl GrainHost {
             }
             outcome.map(|()| res)
         })))
+    }
+
+    /// Answer a call or merge that a live handoff forwarded from `origin_node` once `rx`
+    /// has its reply, naming the grain's new residence: `pid`, `epoch`, and `schema` here.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    #[allow(clippy::too_many_arguments)]
+    fn answer_forwarded(
+        &self,
+        cs: &Arc<ClusterHostState>,
+        origin_node: String,
+        forward_id: u64,
+        rx: tokio::sync::oneshot::Receiver<Result<Vec<u8>, GrainError>>,
+        pid: RawWord,
+        epoch: GrainEpoch,
+        schema: u32,
+    ) {
+        let Some(th) = self.tokio_handle_opt() else {
+            return;
+        };
+        let cs = Arc::clone(cs);
+        th.spawn(async move {
+            let m = cs.coord.local_member();
+            let local_node_str = m.node.as_str().to_owned();
+            let resp = match rx.await {
+                Ok(Ok(rep)) => ClusterGrainRpcResp::CallOk {
+                    reply: Bytes::from(rep),
+                    node: local_node_str.clone(),
+                    node_slot: m.node_slot,
+                    creation: m.creation,
+                    pid_raw: pid.0,
+                    epoch: epoch.as_u64(),
+                    schema,
+                },
+                Ok(Err(e)) => ClusterGrainRpcResp::Err(e),
+                Err(_) => ClusterGrainRpcResp::Err(GrainError::GrainNotFound),
+            };
+            if let Ok(origin) = NodeName::parse(&origin_node)
+                && let Ok(resp_bytes) = resp.encode_bytes()
+            {
+                let dest = crate::NodeDest::name_on_node(Atom::known(GRAIN_DIST_PROC_NAME), origin);
+                let _ = cs
+                    .sdk_node
+                    .send(
+                        dest,
+                        (3_u8, forward_id, local_node_str, Bytes::from(resp_bytes)),
+                    )
+                    .await;
+            }
+        });
     }
 
     fn lookup_type_and_store(
@@ -10899,31 +10957,44 @@ impl GrainHost {
 
     /// Routes a merge request that reached an activation handing its grain to another node,
     /// once the move's outcome is known, and answers `done` with the result. A grain that
-    /// moved is running on its new node; after a failed move the merge activates it again,
-    /// as a call would.
+    /// moved is running on its new node; after a failed move a merge with `activate` set
+    /// activates it again, as a call would, and any other merge finds no main copy.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    pub(crate) fn reroute_merge(self: &Arc<Self>, key: &GrainKey, done: ReplyResponder) {
-        let cs = self
-            .cluster_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        // Without cluster routing or a runtime `done` drops, which answers that the
-        // activation stopped.
-        if let (Some(cs), Some(th)) = (cs, self.tokio_handle_opt()) {
+    pub(crate) fn reroute_merge(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        done: ReplyResponder,
+        activate: bool,
+    ) {
+        // Without a runtime `done` drops, which answers that the activation stopped.
+        if let Some(th) = self.tokio_handle_opt() {
             let host = Arc::clone(self);
             let key = key.clone();
             th.spawn(async move {
-                done.resolve(
-                    host.dispatch_clustered_async_call(
-                        &cs,
-                        &key,
-                        RoutedOp::Merge { activate: true },
-                    )
-                    .await,
-                );
+                done.resolve(host.route_merge_again(&key, activate).await);
             });
         }
+    }
+
+    /// Routes a merge request again, as [`RoutedOp::Merge`] with `activate`, after the
+    /// activation it reached handed its grain on; without cluster routing, merges on this
+    /// node.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) async fn route_merge_again(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        activate: bool,
+    ) -> Result<Vec<u8>, GrainError> {
+        if let Some(cs) = self.cluster_host_state() {
+            return self
+                .dispatch_clustered_async_call(&cs, key, RoutedOp::Merge { activate })
+                .await;
+        }
+        let merged = self
+            .merge_on_this_node(key, activate)
+            .await?
+            .ok_or(GrainError::GrainNotFound)?;
+        encode_grain_bytes(&(merged as u64))
     }
 
     /// Runs `op` on this node, activating the grain here if it is not running: the routing
@@ -11465,7 +11536,7 @@ impl GrainHost {
         let mut registered_forward_ids: Vec<u64> = Vec::new();
         // Merge requests that reached the frozen grain, routed again once the move's outcome
         // is known.
-        let mut held_merges: Vec<ReplyResponder> = Vec::new();
+        let mut held_merges: Vec<(ReplyResponder, bool)> = Vec::new();
         // Set while the final frame is sent and unanswered: the target may still install the
         // grain, so a failure then leaves the outcome unknown.
         let mut flush_unanswered = false;
@@ -11609,7 +11680,9 @@ impl GrainHost {
                             d.resolve(Ok(Vec::new()));
                         }
                     }
-                    GrainEnvelope::MergeBranches { done, .. } => held_merges.push(done),
+                    GrainEnvelope::MergeBranches { done, activate, .. } => {
+                        held_merges.push((done, activate));
+                    }
                     other => {
                         abort_envelope(
                             other,
@@ -11716,13 +11789,13 @@ impl GrainHost {
                         w.resolve(Err(handoff_err.clone()));
                     }
                 }
-                for done in held_merges {
-                    self.reroute_merge(key, done);
+                for (done, activate) in held_merges {
+                    self.reroute_merge(key, done, activate);
                 }
                 while let Ok(env) = rx.try_recv() {
                     match (&restored, env) {
-                        (None, GrainEnvelope::MergeBranches { done, .. }) => {
-                            self.reroute_merge(key, done);
+                        (None, GrainEnvelope::MergeBranches { done, activate, .. }) => {
+                            self.reroute_merge(key, done, activate);
                         }
                         (Some(restored), env) => {
                             if let Err(tokio::sync::mpsc::error::SendError(env)) =
@@ -11768,8 +11841,8 @@ impl GrainHost {
             }
         }
 
-        for done in held_merges {
-            self.reroute_merge(key, done);
+        for (done, activate) in held_merges {
+            self.reroute_merge(key, done, activate);
         }
 
         // 5. Forward any ultra-late envelopes that entered `rx` during the `HandoffFlushed` RTT
@@ -11810,7 +11883,9 @@ impl GrainHost {
                         d.resolve(Ok(Vec::new()));
                     }
                 }
-                GrainEnvelope::MergeBranches { done, .. } => self.reroute_merge(key, done),
+                GrainEnvelope::MergeBranches { done, activate, .. } => {
+                    self.reroute_merge(key, done, activate);
+                }
                 other => {
                     abort_envelope(
                         other,
@@ -11983,6 +12058,22 @@ impl GrainHost {
                         if let Some(d) = done {
                             d.resolve(Ok(Vec::new()));
                         }
+                    }
+                    // A merge keeps its place among the moved calls and runs on the target.
+                    GrainEnvelope::MergeBranches { done, activate, .. } => {
+                        let fwd_id = self.bump_seq();
+                        cs.forwarded_call_waiters
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(fwd_id, done);
+                        registered_forward_ids.push(fwd_id);
+                        let encoded = ForwardedGrainEnv::Merge {
+                            origin_node: origin_node_str.clone(),
+                            forward_id: fwd_id,
+                            activate,
+                        }
+                        .encode_bytes()?;
+                        let _ = forwarder.route_incoming(encoded);
                     }
                     other => {
                         abort_envelope(
@@ -13003,6 +13094,7 @@ mod healed_branch_tests {
             main.handle_envelope(GrainEnvelope::MergeBranches {
                 branches: listed.clone(),
                 done,
+                activate: true,
             });
             let merged = wait_sync_reply(&slot, timeout).expect("merge");
             assert_eq!(merged, encode_grain_bytes(&expected).expect("encode"));
@@ -13156,6 +13248,7 @@ mod merge_order_tests {
             .send(GrainEnvelope::MergeBranches {
                 branches: vec![(encode_grain_bytes(&40_i64).expect("encode"), branch)],
                 done: merge_done,
+                activate: true,
             })
             .expect("merge");
         handle
@@ -13807,5 +13900,94 @@ mod heal_merge_tests {
         heal.note_branch(&key(4));
         heal.forget(&key(4));
         assert!(heal.start_batch().is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "beam-core", feature = "tokio"))]
+mod beam_resident_merge_tests {
+    use std::time::{Duration, Instant};
+
+    use dreamvm_core_actor::grain::GrainKey;
+    use erly_etf::Term;
+
+    use super::GrainHost;
+    use crate::core_vm::{ExecOutcome, VmIsolate};
+
+    const PROBE: &str = r#"
+-module(idle_merge_probe).
+-export([activate/2, handle_call/3, passivate/1, merge/3]).
+-export([run/0, sleep/0, passivating/0, release/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S};
+handle_call(sleep, _From, S) ->
+    ok = dreamvm_grain:passivate(),
+    {reply, ok, S}.
+passivate(S) ->
+    register(passivating_probe, self()),
+    receive go -> ok after 5000 -> ok end,
+    {ok, S}.
+merge(Main, Branch, _Meta) -> {ok, Main + Branch}.
+
+run() ->
+    ok = dreamvm_grain:register_type(idle_merge_probe, #{
+        durability => snapshot,
+        partition => availability
+    }),
+    0 = dreamvm_grain:call({idle_merge_probe, <<"k">>}, get),
+    ok.
+sleep() -> dreamvm_grain:call({idle_merge_probe, <<"k">>}, sleep).
+passivating() -> whereis(passivating_probe) =/= undefined.
+release() -> passivating_probe ! go, ok.
+"#;
+
+    fn run(vm: &mut VmIsolate, fun: &str) -> Term {
+        match vm.run_scheduled_etf("idle_merge_probe", fun, &[]) {
+            Ok(ExecOutcome::Value(term)) => term,
+            other => panic!("idle_merge_probe:{fun}/0 returned {other:?}"),
+        }
+    }
+
+    fn is_atom(term: &Term, name: &str) -> bool {
+        matches!(term, Term::Atom(a) if a.as_str() == name)
+    }
+
+    /// A merge that may not activate the grain, as a heal sends, reaches a grain while it
+    /// passivates: the grain passivates without starting again, and the merge goes back to
+    /// routing with nothing to merge into.
+    #[test]
+    fn a_resident_only_merge_never_wakes_a_passivating_grain() {
+        let mut vm = crate::grain_beam::test_vm::boot_probe("idle_merge_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let key = GrainKey::from_static("idle_merge_probe", "k");
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+        assert!(is_atom(&run(&mut vm, "sleep"), "ok"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !is_atom(&run(&mut vm, "passivating"), "true") {
+            assert!(Instant::now() < deadline, "passivate/1 never ran");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let activations = host.info().total_activations;
+        let merge = {
+            let host = std::sync::Arc::clone(&host);
+            let key = key.clone();
+            rt.spawn(async move { host.merge_on_this_node(&key, false).await })
+        };
+        // The merge waits in the frozen grain's buffer while `passivate/1` runs.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(is_atom(&run(&mut vm, "release"), "ok"));
+
+        let merged = rt
+            .block_on(async { tokio::time::timeout(Duration::from_secs(10), merge).await })
+            .expect("the merge was answered")
+            .expect("join");
+        assert_eq!(merged, Ok(None));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while host.info().active_grains > 0 {
+            assert!(Instant::now() < deadline, "the grain never passivated");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(host.info().total_activations, activations);
     }
 }

@@ -1971,6 +1971,250 @@ end
         assert_eq!(vm3_reborn.stop().await.unwrap(), ShutdownOutcome::Drained);
         drop(epmd_lease);
     }
+
+    /// A merge that reaches an Erlang grain while it is held for a live handoff keeps its
+    /// place among the moved calls: it runs on the target before the read queued after it,
+    /// so the read sees the merged state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_keeps_its_place_in_a_live_beam_handoff() {
+        use dreamvm_core_actor::grain::{
+            BranchId, BranchMeta, BranchRecord, JournalRecord, JournalTurnKind,
+        };
+        use dreamvm_host_runtime::grain_host::encode_grain_bytes;
+
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let counter_erl = r#"
+-module(handoff_merge_counter).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, merge/3]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(get, _From, S) -> {reply, S};
+handle_call(hold, _From, S) ->
+    register(held_turn, self()),
+    receive go -> ok after 5000 -> ok end,
+    unregister(held_turn),
+    {reply, S}.
+
+merge(Main, Branch, _Meta) -> {ok, Main + Branch}.
+"#;
+        let driver_erl = r#"
+-module(handoff_merge_driver).
+-export([register/0, holding/0, release/0]).
+
+register() ->
+    dreamvm_grain:register_type(handoff_merge_counter, #{
+        durability => snapshot,
+        partition => availability
+    }).
+holding() -> whereis(held_turn) =/= undefined.
+release() -> held_turn ! go, ok.
+"#;
+        let ebin = compile_erl_batch(
+            tmp.path(),
+            &[
+                ("handoff_merge_counter", counter_erl),
+                ("handoff_merge_driver", driver_erl),
+            ],
+        );
+        let config = || {
+            let mut cfg = VmConfig::new()
+                .library_dir(otp.root().join("lib"))
+                .library_dir(&ebin);
+            for name in ["handoff_merge_counter", "handoff_merge_driver"] {
+                cfg = cfg.with_beam_bytes(fs::read(ebin.join(format!("{name}.beam"))).unwrap());
+            }
+            cfg
+        };
+
+        let epmd_lease = EpmdLease::start(
+            EpmdStrategy::Private,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .expect("isolated EPMD");
+        let epmd_addr = epmd_lease.address();
+        let cookie = "handoff-merge-cookie";
+        let n1 = NodeName::parse("handoff_merge_n1@127.0.0.1").unwrap();
+        let n2 = NodeName::parse("handoff_merge_n2@127.0.0.1").unwrap();
+        let voters = [n1.clone(), n2.clone()];
+        let vm1 = NamedVm::start(
+            config(),
+            NamedNodeConfig::new(n1.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm1");
+        let vm2 = NamedVm::start(
+            config(),
+            NamedNodeConfig::new(n2.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm2");
+        assert!(vm1.connect(&n2).await.unwrap());
+
+        let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let timeout = Duration::from_secs(10);
+        for m in [&vm1, &vm2] {
+            m.node().grain_host().set_default_store(Arc::clone(&store));
+            let registered: Atom = m
+                .node()
+                .eval(
+                    "handoff_merge_driver",
+                    "register",
+                    Vec::<i64>::new(),
+                    timeout,
+                )
+                .await
+                .expect("register on member");
+            assert_eq!(registered.as_str(), "ok");
+            m.node()
+                .enable_grain_cluster(Arc::clone(m.core_node()), voters.iter().cloned())
+                .await
+                .expect("enable_grain_cluster");
+        }
+        for m in [&vm1, &vm2] {
+            let _ = m.node().grain_host().refresh_connected_ring_members().await;
+        }
+        let ring = vm1
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..600)
+            .map(|i| format!("handoff-merge-{i}"))
+            .find(|cand| {
+                ring.owner_for(&GrainKey::from_static("handoff_merge_counter", cand))
+                    .unwrap()
+                    .node
+                    == n1
+            })
+            .unwrap();
+        let key = GrainKey::from_static("handoff_merge_counter", &id);
+        let host1 = vm1.node().grain_host();
+        let add = |n: i64| (Atom::known("add"), n);
+        let started: i64 = host1
+            .call_dynamic_grain::<String, _, _>("handoff_merge_counter", &id, &add(100))
+            .await
+            .expect("the main copy starts on n1");
+        assert_eq!(started, 100);
+
+        // A branch that recorded one `{add, 40}` call.
+        let branch_id = BranchId(41);
+        store
+            .put_branch(
+                &key,
+                &BranchRecord {
+                    branch_id,
+                    schema: 1,
+                    snapshot: None,
+                    journal_entries: vec![
+                        JournalRecord::TurnStart {
+                            turn_seq: 1,
+                            schema: 1,
+                            request_id: None,
+                            kind: JournalTurnKind::Call,
+                            payload: encode_grain_bytes(&add(40)).unwrap(),
+                        },
+                        JournalRecord::TurnCommit {
+                            turn_seq: 1,
+                            reply_bytes: encode_grain_bytes(&40_i64).unwrap(),
+                        },
+                    ],
+                    meta: BranchMeta {
+                        branch_id,
+                        created_epoch_ms: 1,
+                        node_name: "cut@127.0.0.1".into(),
+                        creation: 1,
+                    },
+                },
+            )
+            .expect("branch");
+
+        // A held turn keeps the grain from freezing for the move until it is released.
+        let held = {
+            let host = Arc::clone(&host1);
+            let id = id.clone();
+            tokio::spawn(async move {
+                host.call_dynamic_grain::<String, _, i64>(
+                    "handoff_merge_counter",
+                    &id,
+                    &Atom::known("hold"),
+                )
+                .await
+            })
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let holding: Atom = vm1
+                .node()
+                .eval(
+                    "handoff_merge_driver",
+                    "holding",
+                    Vec::<i64>::new(),
+                    timeout,
+                )
+                .await
+                .expect("holding");
+            if holding.as_str() == "true" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the turn never held");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let migration = {
+            let host = Arc::clone(&host1);
+            let key = key.clone();
+            let n2 = n2.clone();
+            tokio::spawn(async move { host.migrate_grain_to(&key, &n2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let merge = {
+            let host = Arc::clone(&host1);
+            let key = key.clone();
+            tokio::spawn(async move { host.reconcile_branches(&key).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let read = {
+            let host = Arc::clone(&host1);
+            let id = id.clone();
+            tokio::spawn(async move {
+                host.call_dynamic_grain::<String, _, i64>(
+                    "handoff_merge_counter",
+                    &id,
+                    &Atom::known("get"),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let released: Atom = vm1
+            .node()
+            .eval(
+                "handoff_merge_driver",
+                "release",
+                Vec::<i64>::new(),
+                timeout,
+            )
+            .await
+            .expect("release");
+        assert_eq!(released.as_str(), "ok");
+
+        assert_eq!(held.await.unwrap(), Ok(100));
+        let moved = migration.await.unwrap().expect("the grain moved");
+        assert_eq!(moved.node, n2);
+        assert_eq!(merge.await.unwrap(), Ok(1), "the merge ran on the target");
+        assert_eq!(read.await.unwrap(), Ok(140), "the read ran after the merge");
+        assert!(store.list_branches(&key).expect("branches").is_empty());
+
+        assert_eq!(vm1.stop().await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(vm2.stop().await.unwrap(), ShutdownOutcome::Drained);
+        drop(epmd_lease);
+    }
 }
 
 #[test]
@@ -3470,6 +3714,129 @@ register() ->
     );
     assert_eq!(merger.join().expect("merger"), Ok(1));
     assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(107));
+}
+
+/// Reconciling an Erlang grain whose process has died, whether before the merge arrives or
+/// while `merge/3` runs, merges into a new activation instead of waiting on the dead one.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_reconcile_survives_a_killed_main_copy() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("killed_merge_counter").replace(
+        "merge(Main, Branch, _Meta) -> {ok, Main + Branch}.",
+        r"merge(Main, Branch, _Meta) ->
+    case persistent_term:get(block_merge, false) of
+        true ->
+            persistent_term:put(block_merge, false),
+            register(merging_grain, self()),
+            receive go -> ok after 5000 -> ok end;
+        false ->
+            ok
+    end,
+    {ok, Main + Branch}.",
+    );
+    assert!(counter_erl.contains("merging_grain"));
+    let control_erl = r#"
+-module(merge_control).
+-export([block_next/0, merging/0, kill_grain/0, kill_merging/0]).
+
+block_next() -> persistent_term:put(block_merge, true), ok.
+merging() -> whereis(merging_grain) =/= undefined.
+kill_grain() ->
+    kill(maps:get(pid, dreamvm_grain:info({killed_merge_counter, <<"api">>}))).
+kill_merging() -> kill(whereis(merging_grain)).
+
+kill(Pid) ->
+    Ref = erlang:monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 2000 -> still_running end.
+"#;
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("killed_merge_counter", &counter_erl),
+            ("merge_control", control_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "killed_merge_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known(grain_type)),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+    let control = |vm: &mut VmIsolate, fun: &str| match vm
+        .run_scheduled_etf("merge_control", fun, &[])
+        .expect("merge_control")
+    {
+        ExecOutcome::Value(Term::Atom(ref a)) => a.as_str().to_owned(),
+        other => panic!("merge_control:{fun}/0 returned {other:?}"),
+    };
+    let reconcile = |host: &Arc<dreamvm_host_runtime::grain_host::GrainHost>| {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), host.reconcile_branches(&key)).await
+        })
+        .expect("the reconciliation returned")
+    };
+    let store = host.default_store();
+
+    // The main copy's process is killed before the merge arrives.
+    host.quorum().set_voters(3, 2);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 100), Ok(100));
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 7), Ok(7), "branch");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(control(&mut vm, "kill_grain"), "ok");
+    assert_eq!(reconcile(&host), Ok(0), "the new activation merges it");
+    assert!(store.list_branches(&key).expect("branches").is_empty());
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(7));
+
+    // The process is killed while `merge/3` runs.
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 5), Ok(5), "branch");
+    host.quorum().set_voters(3, 2);
+    assert_eq!(control(&mut vm, "block_next"), "ok");
+    let merging = {
+        let host = Arc::clone(&host);
+        let key = key.clone();
+        std::thread::spawn(move || {
+            tokio::runtime::Runtime::new()
+                .expect("tokio runtime")
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), host.reconcile_branches(&key))
+                        .await
+                })
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while control(&mut vm, "merging") != "true" {
+        assert!(std::time::Instant::now() < deadline, "merge/3 never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(control(&mut vm, "kill_merging"), "ok");
+    assert_eq!(
+        merging
+            .join()
+            .expect("reconciling thread")
+            .expect("the reconciliation returned"),
+        Ok(0),
+        "the new activation merges it"
+    );
+    assert!(store.list_branches(&key).expect("branches").is_empty());
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 0), Ok(12));
 }
 
 /// A running Erlang grain's `merge/3` that fails answers the reconciliation with the error,
