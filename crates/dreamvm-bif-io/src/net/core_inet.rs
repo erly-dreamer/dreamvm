@@ -3775,12 +3775,23 @@ pub fn cbif_prim_socket_nif_open_4<'ctx, 'call, 'vm>(
                     }
                 }
             }
+            // OTP `essio_open4`: a default protocol is read back from the
+            // kernel, so an inet stream reports `tcp`; a local socket keeps 0.
+            let mut protocol = proto_raw;
+            if protocol == 0 {
+                let mut buf = [0u8; 4];
+                if let Ok(4) =
+                    raw_getsockopt_into(sock.as_fd(), libc::SOL_SOCKET, libc::SO_PROTOCOL, &mut buf)
+                {
+                    protocol = i32::from_ne_bytes(buf);
+                }
+            }
             let cold = reg.insert_socket_with_init(
                 CoreSocketBacking::Owned(sock),
                 CoreSocketInit {
                     domain: dom_raw,
                     socktype: typ_raw,
-                    protocol: proto_raw,
+                    protocol,
                     owner_pid: env.self_pid,
                     from_fd: None,
                     otp_opts: CoreSocketOtpOpts {
@@ -6749,16 +6760,15 @@ fn execute_getopt_target<'call>(
             alloc_ok_tuple(env.ctx, RawWord::atom(env.atoms.intern(t)))
         }
         ResolvedOptTarget::SocketProtocol => {
-            // OTP: `esock_getopt_sock_protocol` names AF_LOCAL's zero `default`.
-            let p = match res.protocol {
-                0 if res.domain == libc::AF_UNIX => "default",
-                libc::IPPROTO_TCP => "tcp",
-                libc::IPPROTO_UDP => "udp",
-                libc::IPPROTO_ICMP => "icmp",
-                libc::IPPROTO_ICMPV6 => "icmpv6",
-                _ => "ip",
+            // OTP `esock_getopt_sock_protocol` answers the number, or
+            // `default` for AF_LOCAL's zero; `prim_socket` names the number
+            // from its protocols table.
+            let protocol = if res.protocol == 0 && res.domain == libc::AF_UNIX {
+                RawWord::atom(env.atoms.intern("default"))
+            } else {
+                RawWord::small(i64::from(res.protocol))
             };
-            alloc_ok_tuple(env.ctx, RawWord::atom(env.atoms.intern(p)))
+            alloc_ok_tuple(env.ctx, protocol)
         }
         ResolvedOptTarget::SocketLinger => {
             let mut buf = [0u8; 8];
@@ -7124,7 +7134,6 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
     let mut num_sockets = 0u64;
     let mut num_dinet = 0u64;
     let mut num_dinet6 = 0u64;
-    let num_dlocal = 0u64;
     let mut num_tstreams = 0u64;
     let mut num_tdgrams = 0u64;
     let mut num_tseqpkgs = 0u64;
@@ -7140,7 +7149,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
             match res.domain {
                 libc::AF_INET => num_dinet += 1,
                 // OTP's `esock_inc_socket` counts AF_LOCAL under numDomainInet6,
-                // so `num_dlocal` stays zero (OTP 29 `prim_socket_nif.c` bug).
+                // so `num_dlocal` stays zero (an OTP 29.1.2 `prim_socket_nif.c` bug).
                 libc::AF_INET6 | libc::AF_UNIX => num_dinet6 += 1,
                 _ => {}
             }
@@ -7150,17 +7159,18 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
                 libc::SOCK_SEQPACKET => num_tseqpkgs += 1,
                 _ => {}
             }
+            // OTP `esock_inc_socket` classifies by protocol alone, so a
+            // local socket's zero counts as IP, and MPTCP as TCP.
             match res.protocol {
+                libc::IPPROTO_IP => num_pip += 1,
                 libc::IPPROTO_TCP => num_ptcp += 1,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                libc::IPPROTO_MPTCP => num_ptcp += 1,
                 libc::IPPROTO_UDP => num_pudp += 1,
                 crate::net::sctp_sys::IPPROTO_SCTP => num_psctp += 1,
-                libc::IPPROTO_IP if res.domain != libc::AF_UNIX => num_pip += 1,
                 _ => {}
             }
         }
-    }
-    if num_sockets == 0 {
-        num_sockets = reg.open_socket_count();
     }
     let counter_pairs = [
         (
@@ -7177,7 +7187,7 @@ pub fn cbif_prim_socket_nif_info_0<'ctx, 'call, 'vm>(
         ),
         (
             RawWord::atom(env.atoms.intern("num_dlocal")),
-            alloc_u64_word(&mut env.ctx.heap, num_dlocal),
+            RawWord::small(0),
         ),
         (
             RawWord::atom(env.atoms.intern("num_pip")),
@@ -11235,6 +11245,54 @@ mod tests {
             )
             .unwrap();
             assert!(invalid(env, got));
+        });
+    }
+
+    #[test]
+    fn default_protocol_reads_back_from_the_kernel_and_counts_by_protocol() {
+        with_socket_env(|env, _reg| {
+            let open = |env: &mut CoreBifEnv<'_, '_, '_>, domain: &str| {
+                let (d, t, p) = (atom(env, domain), atom(env, "stream"), atom(env, "default"));
+                let opened =
+                    nif!(env, cbif_prim_socket_nif_open_4, [d, t, p, RawWord::NIL]).unwrap();
+                elems(env, opened)[1]
+            };
+            let inet = open(env, "inet");
+            let local = open(env, "local");
+            let socket = atom(env, "socket");
+            let so_protocol = RawWord::small(i64::from(libc::SO_PROTOCOL));
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_getopt_3,
+                [inet, socket, so_protocol]
+            )
+            .unwrap();
+            assert_eq!(
+                elems(env, got)[1],
+                RawWord::small(i64::from(libc::IPPROTO_TCP))
+            );
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_getopt_3,
+                [local, socket, so_protocol]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[1], atom(env, "default"));
+            let info = nif!(env, cbif_prim_socket_nif_info_1, [inet]).unwrap();
+            assert_eq!(
+                map_field(env, info, "protocol"),
+                Some(RawWord::small(i64::from(libc::IPPROTO_TCP)))
+            );
+
+            let global = nif!(env, cbif_prim_socket_nif_info_0, []).unwrap();
+            let counters = map_field(env, global, "counters").unwrap();
+            let count = |env: &CoreBifEnv<'_, '_, '_>, key: &str| {
+                map_field(env, counters, key).and_then(RawWord::as_small)
+            };
+            assert_eq!(count(env, "num_sockets"), Some(2));
+            assert_eq!(count(env, "num_ptcp"), Some(1));
+            assert_eq!(count(env, "num_pip"), Some(1));
+            assert_eq!(count(env, "num_dinet6"), Some(1));
         });
     }
 }
