@@ -1208,15 +1208,16 @@ async fn session_resumption_1rtt_0rtt_and_nat_port_rebind_survival() {
     server_conn2.close().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
+/// A connected pair whose client queues at most 512 bytes before reporting
+/// backpressure, with both sides using `net_ticktime` and four tick windows.
+async fn tick_pair(net_ticktime: Duration) -> (QuicDistConnection, QuicDistConnection) {
     let pki = TempPki::generate();
     let mut accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
-    accept_opts.net_ticktime = Duration::from_millis(120);
+    accept_opts.net_ticktime = net_ticktime;
     accept_opts.tick_intensity = 4;
 
     let mut connect_opts = QuicConnectOptions::from_dist_tls(&pki.client_dist_tls()).unwrap();
-    connect_opts.net_ticktime = Duration::from_millis(120);
+    connect_opts.net_ticktime = net_ticktime;
     connect_opts.tick_intensity = 4;
     connect_opts.max_pending_writes_bytes = 512;
 
@@ -1234,7 +1235,7 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
     let addr = listener.local_addr();
 
     let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
-    let mut client_conn = connect_at(
+    let client_conn = connect_at(
         addr,
         &client_id,
         &server_id.node_name,
@@ -1243,7 +1244,16 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
     )
     .await
     .unwrap();
-    let mut server_conn = accept_task.await.unwrap();
+    let server_conn = accept_task.await.unwrap();
+    (client_conn, server_conn)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream0_ticks_then_a_silent_peer_hits_the_net_tick_timeout() {
+    // 400 ms leaves the 45 ms polls of the tick phase well inside the dead-peer
+    // window (a tighter one expires spuriously while both sides are still being
+    // polled); the silent phase below still ends within the 2 s deadline.
+    let (mut client_conn, mut server_conn) = tick_pair(Duration::from_millis(400)).await;
 
     // 1. Idle polling exchanges Stream Class 0 keepalive ticks.
     for _ in 0..4 {
@@ -1255,31 +1265,8 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
     assert!(client_conn.stats().inner.ticks_sent >= 1);
     assert!(server_conn.stats().inner.ticks_received >= 1);
 
-    // 2. Watermark check: enqueueing > 512 B then a second message while queued
-    //    surfaces non-fatal `EnqueueError::BufferFull` and returns the message intact.
-    let to = Pid::new(Atom::from_static("n1@127.0.0.1"), 9, 0, 1);
-    client_conn
-        .enqueue(DistMessage::Send {
-            to: to.clone(),
-            message: Term::Binary(vec![1u8; 2048]),
-            trace_token: None,
-        })
-        .unwrap();
-    if client_conn.pending_write_bytes() >= 512 {
-        let res = client_conn.enqueue(DistMessage::Send {
-            to: to.clone(),
-            message: Term::Atom(Atom::from_static("held_back")),
-            trace_token: None,
-        });
-        if let Err(EnqueueError::BufferFull { msg, .. }) = res {
-            assert!(matches!(*msg, DistMessage::Send { .. }));
-        }
-    }
-
-    // 3. Stop driving server_conn completely (drop UDP traffic by rebinding
-    //    client to an unroutable blackhole / non-peer port? Rebinding changes
-    //    client's source port which server follows; instead freeze server by
-    //    NOT sending ticks while client's `not_responding_at` expires!).
+    // 2. Stop driving server_conn completely: it sends no ticks, so the
+    //    client's `not_responding_at` expires.
     let mut saw_timeout = false;
     let deadline = Instant::now() + Duration::from_secs(2);
     while !saw_timeout && Instant::now() < deadline {
@@ -1309,6 +1296,49 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
             .is_err(),
         "post-Closed poll must return Err(QuicDistError::Closed)"
     );
+}
+
+/// Enqueueing past the write watermark surfaces non-fatal
+/// `EnqueueError::BufferFull` and returns the message intact. It runs on its own
+/// connection with the default net tick window, so a loaded host cannot expire
+/// a short dead-peer window between the two synchronous enqueues.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backpressure_watermark_returns_the_held_back_message() {
+    let (mut client_conn, _server_conn) = tick_pair(Duration::from_secs(60)).await;
+
+    let to = Pid::new(Atom::from_static("n1@127.0.0.1"), 9, 0, 1);
+    client_conn
+        .enqueue(DistMessage::Send {
+            to: to.clone(),
+            // Far beyond the stream's flow-control window: `_server_conn` never
+            // reads, so the writer task cannot drain it and the queue stays
+            // above the watermark however fast the host runs.
+            message: Term::Binary(vec![1u8; 16 * 1024 * 1024]),
+            trace_token: None,
+        })
+        .unwrap();
+    let queued = client_conn.pending_write_bytes();
+    assert!(
+        queued >= 512,
+        "an undrainable 16 MiB message must sit above the 512 B watermark, got {queued}"
+    );
+
+    match client_conn.enqueue(DistMessage::Send {
+        to: to.clone(),
+        message: Term::Atom(Atom::from_static("held_back")),
+        trace_token: None,
+    }) {
+        Err(EnqueueError::BufferFull { msg, pending_bytes }) => {
+            assert!(
+                matches!(&*msg, DistMessage::Send { message: Term::Atom(a), .. }
+                    if *a == Atom::from_static("held_back")),
+                "the refused message must come back intact"
+            );
+            assert_eq!(pending_bytes, queued);
+        }
+        Err(other) => panic!("expected the non-fatal BufferFull, got {other:?}"),
+        Ok(()) => panic!("a second enqueue above the watermark must be refused"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
