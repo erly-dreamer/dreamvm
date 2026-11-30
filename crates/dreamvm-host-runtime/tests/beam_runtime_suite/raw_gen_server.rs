@@ -327,3 +327,195 @@ fn sys_terminate_answers_ok_and_stops_the_raw_server() {
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Records every info message; `log` answers them in arrival order.
+struct Recorder;
+
+impl GenServer for Recorder {
+    type State = Vec<EtfTerm>;
+
+    fn init(_args: EtfTerm) -> Result<Vec<EtfTerm>, EtfTerm> {
+        Ok(Vec::new())
+    }
+
+    fn handle_call(
+        log: Vec<EtfTerm>,
+        call: Call,
+        _context: &mut Context<'_>,
+    ) -> CallReply<Vec<EtfTerm>> {
+        let reply = EtfTerm::List {
+            elements: log.clone(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        call.reply(reply, log)
+    }
+
+    fn handle_cast(
+        log: Vec<EtfTerm>,
+        _message: EtfTerm,
+        _context: &mut Context<'_>,
+    ) -> Action<Vec<EtfTerm>> {
+        Action::Continue { state: log }
+    }
+
+    fn handle_info(
+        mut log: Vec<EtfTerm>,
+        message: EtfTerm,
+        _context: &mut Context<'_>,
+    ) -> Action<Vec<EtfTerm>> {
+        log.push(message);
+        Action::Continue { state: log }
+    }
+}
+
+/// Mail that arrives while a raw server is suspended is handled after
+/// `sys:resume/1`, in arrival order and ahead of later mail, as OTP's
+/// suspended loop leaves it in the mailbox.
+#[test]
+fn a_resumed_raw_server_handles_deferred_mail_first_in_order() {
+    let vm = boot();
+    let node = vm.node();
+    let recorder = node
+        .spawn_service_blocking(ServiceSpec::gen_server::<Recorder>(EtfTerm::Nil).named("recorder"))
+        .expect("raw service starts");
+    let sys = |function: &str| {
+        let ok: Atom = node
+            .eval_blocking("sys", function, &[atom("recorder")], Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("sys:{function} answers: {e}"));
+        assert_eq!(ok, atom("ok"));
+    };
+    sys("suspend");
+    for name in ["one", "two", "three"] {
+        recorder.send_blocking(atom(name)).expect("send");
+    }
+    sys("resume");
+    // No other mail arrives: the server wakes itself for each deferred message.
+    let log: Vec<Atom> = node
+        .eval_blocking(
+            "gen_server",
+            "call",
+            &[atom("recorder"), atom("log")],
+            Duration::from_secs(5),
+        )
+        .expect("the resumed server answers");
+    assert_eq!(log, [atom("one"), atom("two"), atom("three")]);
+    recorder.send_blocking(atom("four")).expect("send");
+    let log: Vec<Atom> = node
+        .eval_blocking(
+            "gen_server",
+            "call",
+            &[atom("recorder"), atom("log")],
+            Duration::from_secs(5),
+        )
+        .expect("the server answers");
+    assert_eq!(log, [atom("one"), atom("two"), atom("three"), atom("four")]);
+    drop(recorder);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[dreamvm_nif::beam_module("lists")]
+mod lists {
+    #[import(process)]
+    pub fn seq(from: i64, to: i64) -> Vec<i64>;
+}
+
+/// Tells the test that the starting server is registered, then waits for it.
+static INIT_REGISTERED: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+    std::sync::Mutex::new(None);
+static INIT_PROCEED: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
+/// A [`Recorder`] whose startup continuation runs a same-pid import.
+struct ImportingStart;
+
+impl GenServer for ImportingStart {
+    type State = Vec<EtfTerm>;
+
+    fn init(_args: EtfTerm) -> Result<Vec<EtfTerm>, EtfTerm> {
+        let registered = INIT_REGISTERED.lock().unwrap().take().expect("test sender");
+        let proceed = INIT_PROCEED.lock().unwrap().take().expect("test receiver");
+        registered.send(()).expect("test waits");
+        proceed.recv().expect("test lets init finish");
+        Ok(Vec::new())
+    }
+
+    fn init_continue(_log: &Vec<EtfTerm>) -> Option<EtfTerm> {
+        Some(term_atom("warm"))
+    }
+
+    fn handle_continue(
+        log: Vec<EtfTerm>,
+        _continue_term: EtfTerm,
+        context: &mut Context<'_>,
+    ) -> Action<Vec<EtfTerm>> {
+        let import = lists::seq_prepare(context, 1, 2).expect("lists:seq/2 prepares");
+        Action::import(log, import, |log, _seq, _context| Action::Continue {
+            state: log,
+        })
+    }
+
+    fn handle_call(
+        log: Vec<EtfTerm>,
+        call: Call,
+        context: &mut Context<'_>,
+    ) -> CallReply<Vec<EtfTerm>> {
+        Recorder::handle_call(log, call, context)
+    }
+
+    fn handle_cast(
+        log: Vec<EtfTerm>,
+        message: EtfTerm,
+        context: &mut Context<'_>,
+    ) -> Action<Vec<EtfTerm>> {
+        Recorder::handle_cast(log, message, context)
+    }
+
+    fn handle_info(
+        log: Vec<EtfTerm>,
+        message: EtfTerm,
+        context: &mut Context<'_>,
+    ) -> Action<Vec<EtfTerm>> {
+        Recorder::handle_info(log, message, context)
+    }
+}
+
+/// Mail that reaches a registered server before its startup continuation
+/// runs survives a continuation that runs a same-pid import.
+#[test]
+fn mail_sent_during_raw_startup_survives_an_importing_continuation() {
+    let (registered_tx, registered) = std::sync::mpsc::channel();
+    let (proceed, proceed_rx) = std::sync::mpsc::channel();
+    *INIT_REGISTERED.lock().unwrap() = Some(registered_tx);
+    *INIT_PROCEED.lock().unwrap() = Some(proceed_rx);
+    let vm = boot();
+    let starter = {
+        let node = vm.node().clone();
+        std::thread::spawn(move || {
+            node.spawn_service_blocking(
+                ServiceSpec::gen_server::<ImportingStart>(EtfTerm::Nil).named("early_mail"),
+            )
+        })
+    };
+    registered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("init runs");
+    vm.node()
+        .send_blocking("early_mail", atom("early"))
+        .expect("the name is registered before init");
+    proceed.send(()).expect("init waits");
+    starter
+        .join()
+        .expect("starter")
+        .expect("raw service starts");
+    let log: Vec<Atom> = vm
+        .node()
+        .eval_blocking(
+            "gen_server",
+            "call",
+            &[atom("early_mail"), atom("log")],
+            Duration::from_secs(5),
+        )
+        .expect("the server answers");
+    assert_eq!(log, [atom("early")]);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

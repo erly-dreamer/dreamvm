@@ -842,3 +842,93 @@ fn hibernating_service_spec_is_repeatable_and_once_spawns_work_directly() {
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// `log`: the info messages a [`TypedRecorder`] handled, in arrival order.
+struct Log;
+
+impl BeamEncode for Log {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("log").encode_beam(sink)
+    }
+}
+
+impl<'a> BeamDecode<'a> for Log {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match Atom::decode_beam(dec, word)? {
+            name if name.as_str() == "log" => Ok(Self),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "log",
+                actual: "atom",
+            }),
+        }
+    }
+}
+
+impl Request for Log {
+    type Reply = Vec<Atom>;
+}
+
+/// Records every atom info message.
+struct TypedRecorder(Vec<Atom>);
+
+impl TypedGenServer for TypedRecorder {
+    type Calls = Log;
+    type Cast = NoMessage;
+    type Info = Atom;
+
+    fn handle_info(
+        &mut self,
+        message: Atom,
+        _context: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        self.0.push(message);
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+impl HandleCall<Log> for TypedRecorder {
+    fn handle_call(
+        &mut self,
+        _: Log,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Vec<Atom>, Self> {
+        TypedCallReply::Reply(self.0.clone())
+    }
+}
+
+/// Mail that arrives while a typed service is suspended is handled after
+/// `sys:resume/1`, in arrival order and ahead of later mail, as OTP's
+/// suspended loop leaves it in the mailbox.
+#[test]
+fn a_resumed_typed_service_handles_deferred_mail_first_in_order() {
+    let vm = boot();
+    let node = vm.node();
+    let recorder = node
+        .spawn_service_blocking(
+            ServiceSpec::typed(|| TypedRecorder(Vec::new())).named("typed_recorder"),
+        )
+        .expect("typed service starts");
+    let name = OwnedTerm::from_atom(atom("typed_recorder"));
+    let ok: Atom = sys(node, "suspend", std::slice::from_ref(&name));
+    assert_eq!(ok, atom("ok"));
+    for message in ["one", "two", "three"] {
+        recorder.send_blocking(atom(message)).expect("send");
+    }
+    let ok: Atom = sys(node, "resume", std::slice::from_ref(&name));
+    assert_eq!(ok, atom("ok"));
+    // No other mail arrives: the service wakes itself for each deferred message.
+    let log = recorder
+        .call_blocking(Log, Duration::from_secs(5))
+        .expect("log");
+    assert_eq!(log, [atom("one"), atom("two"), atom("three")]);
+    recorder.send_blocking(atom("four")).expect("send");
+    let log = recorder
+        .call_blocking(Log, Duration::from_secs(5))
+        .expect("log");
+    assert_eq!(log, [atom("one"), atom("two"), atom("three"), atom("four")]);
+    drop(recorder);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

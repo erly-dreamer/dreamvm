@@ -3026,8 +3026,11 @@ struct TypedGenServerHome<S: TypedGenServer> {
     suspended: bool,
     /// What [`TypedGenServer::trap_exit`] answered once at start.
     trap_exit: bool,
-    /// Messages that arrived while suspended, in arrival order.
+    /// Mail that arrived while suspended, then mail that arrived before it was
+    /// all handled after the resume, in arrival order.
     deferred: VecDeque<DetachedTerm>,
+    /// Whether a resume marker is on its way to this process.
+    resume_tick_sent: bool,
     /// The callback continuation waiting on a same-pid import.
     pending_import: Option<PendingTypedImport<S>>,
     /// The message that callback handles, for a stop's report.
@@ -3244,6 +3247,17 @@ fn reply_message(heap: &mut RegionOwner, tag: RawWord, reply: RawWord) -> Detach
 }
 
 impl<S: TypedGenServer> TypedGenServerHome<S> {
+    /// Once resumed with deferred mail left, wakes this process for the next
+    /// deferred message (`sys.erl` leaves it in the mailbox in order).
+    fn wake_for_deferred(&mut self) {
+        if !self.suspended && !self.deferred.is_empty() && !self.resume_tick_sent {
+            self.resume_tick_sent = true;
+            let inner = &self.node.core.inner;
+            let tick = RawWord::atom(inner.atoms.intern(crate::raw_gen_server::RESUME_TICK));
+            let _ = inner.send_detached(self.raw_pid, DetachedTerm::immediate(tick));
+        }
+    }
+
     /// Arms the receive timeout: its tick arrives after `after` unless a
     /// message comes first and cancels it.
     fn arm_timeout(&mut self, after: Duration) -> Result<(), String> {
@@ -4049,15 +4063,37 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     ) -> ServiceTurnStep {
         let owner = self.owner.clone();
         dreamvm_resources::core_resource::with_core_resource_owner(owner, || {
-            let mut step = self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap);
-            // After `sys:resume`, messages that arrived while suspended run in order.
-            while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
-                let Some(deferred) = self.deferred.pop_front() else {
-                    break;
-                };
-                let deferred = deferred.materialize_into(heap);
-                step = self.step_one(self_pid, deferred, atom_gen_call, atom_gen_cast, heap);
+            let resume_tick = msg.as_atom()
+                == Some(
+                    self.node
+                        .core
+                        .inner
+                        .atoms
+                        .intern(crate::raw_gen_server::RESUME_TICK),
+                );
+            if resume_tick {
+                self.resume_tick_sent = false;
             }
+            // After `sys:resume`, mail deferred while suspended runs first, one
+            // message per step, ahead of mail that arrived since.
+            let step = if self.suspended || self.deferred.is_empty() {
+                if resume_tick {
+                    ServiceTurnStep::YieldMore
+                } else {
+                    self.step_one(self_pid, msg, atom_gen_call, atom_gen_cast, heap)
+                }
+            } else {
+                if !resume_tick {
+                    self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
+                }
+                let oldest = self
+                    .deferred
+                    .pop_front()
+                    .expect("deferred mail is not empty")
+                    .materialize_into(heap);
+                self.step_one(self_pid, oldest, atom_gen_call, atom_gen_cast, heap)
+            };
+            self.wake_for_deferred();
             self.sent.flush(outbound, alias_outbound);
             step
         })
@@ -4153,6 +4189,7 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
             Handled::Detached,
         );
         let step = self.finish_turn(service, result, heap, self_pid, &handled);
+        self.wake_for_deferred();
         self.sent.flush(outbound, alias_outbound);
         step
     }
@@ -4581,6 +4618,7 @@ where
             suspended: false,
             trap_exit: S::trap_exit(),
             deferred: VecDeque::new(),
+            resume_tick_sent: false,
             sent: crate::raw_gen_server::TurnSends::default(),
             sensitive_hint: false,
             inspect_fn,

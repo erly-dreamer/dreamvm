@@ -926,6 +926,9 @@ const HIBERNATE_TICK: &str = "$dreamvm_gen_hibernate";
 const TIMEOUT_TICK: &str = "$dreamvm_gen_timeout";
 /// Internal message that runs `init_continue` before the first real message.
 const CONTINUE_TICK: &str = "$dreamvm_gen_continue";
+/// The marker a resumed service sends itself while mail it deferred during
+/// `sys:suspend` remains, so it handles one deferred message per step.
+pub(crate) const RESUME_TICK: &str = "$dreamvm_gen_resume";
 
 enum Slot<S, D> {
     Active(S),
@@ -973,7 +976,11 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     /// timeout is superseded or cleared.
     timeout_timer: Option<Ref>,
     suspended: bool,
+    /// Mail that arrived while suspended, then mail that arrived before it was
+    /// all handled after the resume, in arrival order.
     deferred: VecDeque<DetachedTerm>,
+    /// Whether a [`RESUME_TICK`] is on its way to this process.
+    resume_tick_sent: bool,
     /// What [`GenServer::trap_exit`] answered once at start.
     trap_exit: bool,
     /// Replies this step sent, which the scheduler delivers as this process's sends.
@@ -1014,6 +1021,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             timeout_timer: None,
             suspended: false,
             deferred: VecDeque::new(),
+            resume_tick_sent: false,
             trap_exit: G::trap_exit(),
             sent: TurnSends::default(),
             _marker: PhantomData,
@@ -1530,21 +1538,43 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 
     /// Handles deferred messages after `sys:resume`, in arrival order.
-    fn drain_deferred(
+    /// Handles `msg`, or, while deferred mail remains after a resume, queues
+    /// `msg` behind it and handles the oldest deferred message instead.
+    fn handle_next(
         &mut self,
         heap: &mut RegionOwner,
+        msg: RawWord,
         gen_call: u32,
-        step: ServiceTurnStep,
     ) -> ServiceTurnStep {
-        let mut step = step;
-        while matches!(step, ServiceTurnStep::YieldMore) && !self.suspended {
-            let Some(deferred) = self.deferred.pop_front() else {
-                break;
-            };
-            let msg = deferred.materialize_into(heap);
-            step = self.handle(heap, msg, gen_call);
+        let resume_tick = msg.as_atom() == Some(self.inner().atoms.intern(RESUME_TICK));
+        if resume_tick {
+            self.resume_tick_sent = false;
         }
-        step
+        if self.suspended || self.deferred.is_empty() {
+            return if resume_tick {
+                ServiceTurnStep::YieldMore
+            } else {
+                self.handle(heap, msg, gen_call)
+            };
+        }
+        if !resume_tick {
+            self.deferred.push_back(DetachedTerm::from_owner(heap, msg));
+        }
+        let oldest = self
+            .deferred
+            .pop_front()
+            .expect("deferred mail is not empty")
+            .materialize_into(heap);
+        self.handle(heap, oldest, gen_call)
+    }
+
+    /// Once resumed with deferred mail left, wakes this process for the next
+    /// deferred message (`sys.erl` leaves it in the mailbox in order).
+    fn wake_for_deferred(&mut self) {
+        if !self.suspended && !self.deferred.is_empty() && !self.resume_tick_sent {
+            self.resume_tick_sent = true;
+            self.send_internal(&EtfTerm::Atom(Atom::known(RESUME_TICK)));
+        }
     }
 
     fn handle(&mut self, heap: &mut RegionOwner, msg: RawWord, gen_call: u32) -> ServiceTurnStep {
@@ -1585,16 +1615,21 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
         alias_outbound: &mut Vec<(u64, DetachedTerm)>,
     ) -> ServiceTurnStep {
         let step = if let Some(step) = self.run_init_continue() {
-            // The wake-up message itself is the internal continue tick.
             if matches!(step, ServiceTurnStep::YieldMore) {
-                self.handle(heap, msg, atom_gen_call)
+                self.handle_next(heap, msg, atom_gen_call)
             } else {
+                // Mail can precede the continue tick; it waits for the apply.
+                let continue_tick = msg.as_atom() == Some(self.inner().atoms.intern(CONTINUE_TICK));
+                if !continue_tick {
+                    self.deferred
+                        .push_front(DetachedTerm::from_owner(heap, msg));
+                }
                 step
             }
         } else {
-            self.handle(heap, msg, atom_gen_call)
+            self.handle_next(heap, msg, atom_gen_call)
         };
-        let step = self.drain_deferred(heap, atom_gen_call, step);
+        self.wake_for_deferred();
         let step = self.finish_step(heap, step);
         self.sent.flush(outbound, alias_outbound);
         step
@@ -1635,8 +1670,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> ServiceHomeObj for RawGenServer
                 }
             }
         };
-        let gen_call = inner.atoms.intern("$gen_call");
-        let step = self.drain_deferred(heap, gen_call, step);
+        self.wake_for_deferred();
         let step = self.finish_step(heap, step);
         self.sent.flush(outbound, alias_outbound);
         step
