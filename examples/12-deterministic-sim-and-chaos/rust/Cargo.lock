@@ -1160,6 +1160,7 @@ dependencies = [
 name = "dreamvm-test-macro"
 version = "0.1.0-dev"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
