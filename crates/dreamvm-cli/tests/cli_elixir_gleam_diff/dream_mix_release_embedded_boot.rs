@@ -59,6 +59,21 @@ struct Release {
     root: PathBuf,
     /// `<rel>/releases/<vsn>`.
     vsn_dir: PathBuf,
+    /// The ERTS version the release was assembled for, from `start_erl.data`.
+    erts_vsn: String,
+}
+
+impl Release {
+    /// `<rel>/erts-<erts_vsn>`, where a release that bundles ERTS keeps it.
+    fn bundled_erts(&self) -> PathBuf {
+        self.root.join(format!("erts-{}", self.erts_vsn))
+    }
+}
+
+/// `PATH` led by `dir`, followed by the entries of `rest`.
+fn path_led_by(dir: &Path, rest: &str) -> std::ffi::OsString {
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(rest)))
+        .expect("join PATH entries")
 }
 
 /// Build the fixture into a `mix release` (embedded mode) in `work`.
@@ -81,61 +96,57 @@ fn build_release_with_erts(
     support::copy_tree(&fixture_root(), &proj, &["_build", "deps"]);
     if !include_erts {
         let manifest = proj.join("mix.exs");
-        let source = std::fs::read_to_string(&manifest).expect("read release fixture manifest");
-        let source = source.replace(
+        let original = std::fs::read_to_string(&manifest).expect("read release fixture manifest");
+        let edited = original.replace(
             "relprobe: [\n          include_executables_for:",
             "relprobe: [\n          include_erts: false,\n          include_executables_for:",
         );
-        assert!(
-            source.contains("include_erts: false"),
-            "release fixture manifest insertion point drifted"
+        assert_ne!(
+            edited, original,
+            "release fixture manifest insertion point drifted: the release block was not edited"
         );
-        std::fs::write(&manifest, source).expect("select target-PATH ERTS mode");
+        std::fs::write(&manifest, edited).expect("select target-PATH ERTS mode");
     }
 
-    let mut path = String::new();
-    path.push_str(&otp_root.join("bin").to_string_lossy());
-    path.push(':');
-    path.push_str(&elixir_root.join("bin").to_string_lossy());
-    if let Ok(existing) = std::env::var("PATH") {
-        path.push(':');
-        path.push_str(&existing);
-    }
-
-    let out = Command::new(elixir_root.join("bin").join("mix"))
+    let mut command = Command::new(elixir_root.join("bin").join("mix"));
+    command
         .arg("release")
         .arg("--overwrite")
         .current_dir(&proj)
-        .env("PATH", &path)
+        .env("PATH", support::toolchains_path(&[otp_root, elixir_root]))
         .env("MIX_ENV", "prod")
         // The fixture is pure UTF-8 ASCII; silence the latin1 locale warning so
         // it never pollutes the build's stderr diagnostics.
-        .env("ELIXIR_ERL_OPTIONS", "+fnu")
-        .output()
-        .expect("spawn mix release");
+        .env("ELIXIR_ERL_OPTIONS", "+fnu");
+    let out = support::run_bounded(command, Duration::from_secs(600));
     assert!(
-        out.status.success(),
-        "mix release failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+        !out.timed_out && out.status.success(),
+        "mix release failed (timed out: {}):\nstdout:\n{}\nstderr:\n{}",
+        out.timed_out,
+        out.stdout,
+        out.stderr,
     );
 
     let root = proj.join("_build/prod/rel/relprobe");
     let releases = root.join("releases");
-    // start_erl.data is "<erts-vsn> <rel-vsn>"; the rel-vsn names the active dir.
+    // start_erl.data is exactly "<erts-vsn> <rel-vsn>"; the rel-vsn names the
+    // active dir.
     let start_erl =
         std::fs::read_to_string(releases.join("start_erl.data")).expect("read start_erl.data");
-    let vsn = start_erl
-        .split_whitespace()
-        .nth(1)
-        .expect("rel vsn in start_erl.data")
-        .to_string();
-    let vsn_dir = releases.join(&vsn);
+    let fields: Vec<&str> = start_erl.split_whitespace().collect();
+    let [erts_vsn, vsn] = fields[..] else {
+        panic!("start_erl.data must hold `<erts-vsn> <rel-vsn>`, got {start_erl:?}");
+    };
+    let vsn_dir = releases.join(vsn);
     assert!(
         vsn_dir.join("start.boot").is_file(),
         "release missing start.boot at {vsn_dir:?}"
     );
-    Release { root, vsn_dir }
+    Release {
+        root,
+        vsn_dir,
+        erts_vsn: erts_vsn.to_owned(),
+    }
 }
 
 /// A generated Mix launcher with `include_erts: false` resolves `erl` from the
@@ -157,9 +168,14 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
 
     let work = support::tempdir("mix-release-bin-script");
     let rel = build_release_with_erts(&work, &otp_root, &elixir_root, false);
+    let bundled: Vec<_> = std::fs::read_dir(&rel.root)
+        .expect("list the release root")
+        .map(|entry| entry.expect("read a release root entry").file_name())
+        .filter(|name| name.to_string_lossy().starts_with("erts-"))
+        .collect();
     assert!(
-        !rel.root.join("erts-17.1.1").exists(),
-        "include_erts:false must leave runtime selection to the target PATH"
+        bundled.is_empty(),
+        "include_erts:false must leave runtime selection to the target PATH, found {bundled:?}"
     );
 
     let dream_path = work.join("dream-path");
@@ -172,10 +188,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
 
     let mut otp = Command::new(&wrapper);
     otp.arg("start")
-        .env(
-            "PATH",
-            format!("{}:{system_path}", otp_root.join("bin").display()),
-        )
+        .env("PATH", path_led_by(&otp_root.join("bin"), system_path))
         .env("RELEASE_DISTRIBUTION", "none")
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
     let otp_output = String::from_utf8_lossy(&run_bounded(otp, "OTP release wrapper")).into_owned();
@@ -183,7 +196,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
     let mut dream = Command::new(&wrapper);
     dream
         .arg("start")
-        .env("PATH", format!("{}:{system_path}", dream_path.display()))
+        .env("PATH", path_led_by(&dream_path, system_path))
         .env("RELEASE_DISTRIBUTION", "none")
         .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
@@ -210,7 +223,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
     let mut daemon = Command::new(&wrapper);
     daemon
         .arg("daemon")
-        .env("PATH", format!("{}:{system_path}", dream_path.display()))
+        .env("PATH", path_led_by(&dream_path, system_path))
         .env("RELEASE_DISTRIBUTION", "none")
         .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
@@ -260,7 +273,7 @@ fn bundled_erts_release_runs_on_dream_through_the_link_overlay() {
 
     let work = support::tempdir("mix-release-erts-overlay");
     let rel = build_release(&work, &otp_root, &elixir_root);
-    let erts_bin = rel.root.join("erts-17.1.1").join("bin");
+    let erts_bin = rel.bundled_erts().join("bin");
     assert!(
         erts_bin.join("erl").is_file(),
         "the default release shape must bundle ERTS at {}",
