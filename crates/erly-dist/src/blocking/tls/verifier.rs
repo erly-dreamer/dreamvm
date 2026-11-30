@@ -195,8 +195,8 @@ impl ServerCertVerifier for CatchUnwindServerVerifier {
         // Step 2: OCSP staple requirement check.
         // rustls 0.23 passes the server's stapled CertificateStatus bytes
         // (empty slice when not stapled) as `ocsp_response` here.
-        // Rejection returns `rustls::Error::General` which the adapter maps to
-        // `TlsDistBlockingError::TlsCertVerification` via the existing path.
+        // Rejection returns `rustls::Error::General`, which the handshake
+        // driver surfaces as `TlsDistBlockingError::TlsHandshakeIo`.
         if self.require_ocsp_staple && ocsp_response.is_empty() {
             return Err(Error::General(
                 "server did not staple an OCSP response (require_ocsp_staple = true)".to_owned(),

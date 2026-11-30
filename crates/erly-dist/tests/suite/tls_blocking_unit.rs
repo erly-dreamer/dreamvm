@@ -1242,11 +1242,25 @@ fn tls_config_server_auth_from_pem_bytes_builds_server_auth_config() {
     let result = tls_config_server_auth_from_pem_bytes(&ca_bytes);
     assert!(result.is_ok(), "expected Ok from server_auth bytes helper");
     let cfg = result.unwrap();
-    assert!(
-        matches!(cfg.mode, TlsClientMode::ServerAuth { .. }),
-        "expected ServerAuth mode"
-    );
+    match &cfg.mode {
+        TlsClientMode::ServerAuth {
+            root_store,
+            additional_verifier,
+        } => {
+            assert_eq!(
+                root_store.roots.len(),
+                1,
+                "one trust anchor from the CA PEM"
+            );
+            assert!(additional_verifier.is_none());
+        }
+        _ => panic!("expected ServerAuth mode"),
+    }
     assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2
+    );
     assert!(cfg.server_name_override.is_none());
     assert!(!cfg.require_ocsp_staple);
 }
@@ -1271,11 +1285,32 @@ fn tls_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
     let result = tls_config_mutual_auth_from_pem_bytes(&ca_bytes, &cert_bytes, &key_bytes);
     assert!(result.is_ok(), "expected Ok from mutual_auth bytes helper");
     let cfg = result.unwrap();
-    assert!(
-        matches!(cfg.mode, TlsClientMode::MutualAuth { .. }),
-        "expected MutualAuth mode"
-    );
+    match &cfg.mode {
+        TlsClientMode::MutualAuth {
+            root_store,
+            client_cert_chain,
+            additional_verifier,
+            ..
+        } => {
+            assert_eq!(
+                root_store.roots.len(),
+                1,
+                "one trust anchor from the CA PEM"
+            );
+            assert_eq!(
+                client_cert_chain.as_slice(),
+                [CertificateDer::from(certs.client_cert_der.clone())]
+            );
+            assert!(additional_verifier.is_none());
+        }
+        _ => panic!("expected MutualAuth mode"),
+    }
     assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2
+    );
+    assert!(cfg.server_name_override.is_none());
     assert!(!cfg.require_ocsp_staple);
 }
 
@@ -1295,7 +1330,15 @@ fn tls_server_config_server_auth_from_pem_bytes_builds_server_auth_config() {
         matches!(cfg.mode, TlsServerMode::ServerAuth),
         "expected ServerAuth mode"
     );
+    assert_eq!(
+        cfg.server_cert_chain.as_slice(),
+        [CertificateDer::from(certs.server_cert_der.clone())]
+    );
     assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2
+    );
     assert!(cfg.ocsp_response.is_none());
 }
 
@@ -1314,16 +1357,30 @@ fn tls_server_config_mutual_auth_from_pem_bytes_builds_mutual_auth_config() {
         "expected Ok from server mutual_auth bytes helper"
     );
     let cfg = result.unwrap();
-    assert!(
-        matches!(cfg.mode, TlsServerMode::MutualAuth { .. }),
-        "expected MutualAuth mode"
+    match &cfg.mode {
+        TlsServerMode::MutualAuth {
+            client_cert_store, ..
+        } => assert_eq!(
+            client_cert_store.roots.len(),
+            1,
+            "one client trust anchor from the CA PEM"
+        ),
+        _ => panic!("expected MutualAuth mode"),
+    }
+    assert_eq!(
+        cfg.server_cert_chain.as_slice(),
+        [CertificateDer::from(certs.server_cert_der.clone())]
     );
     assert_eq!(cfg.allowed_versions.len(), 1);
+    assert_eq!(
+        cfg.allowed_versions[0].version,
+        rustls::ProtocolVersion::TLSv1_2
+    );
     assert!(cfg.ocsp_response.is_none());
 }
 
-/// The bytes helpers produce configs that work in a real in-process TLS
-/// handshake, confirming they are equivalent to the file-based helpers.
+/// One client and one server bytes helper produce configs that work in a real
+/// in-process server-auth TLS handshake.
 #[test]
 fn pem_bytes_helpers_produce_usable_configs() {
     let certs = generate_test_certs();
@@ -1410,102 +1467,15 @@ fn server_config_with_ocsp_staple_builds_rustls_config() {
         .expect("TlsListener::bind with OCSP staple should succeed");
 }
 
-/// Confirm that `TlsConfig::require_ocsp_staple` is carried through to the
-/// config and is `false` by default from the helper constructors.
-#[test]
-fn tls_config_require_ocsp_staple_field_plumbs_through() {
-    let certs = generate_test_certs();
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store
-        .add(CertificateDer::from(certs.ca_cert_der.clone()))
-        .expect("add CA cert");
-
-    let cfg_default = TlsConfig {
-        mode: TlsClientMode::ServerAuth {
-            root_store: Arc::new(root_store.clone()),
-            additional_verifier: None,
-        },
-        server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
-        require_ocsp_staple: false,
-    };
-    assert!(!cfg_default.require_ocsp_staple);
-
-    let cfg_required = TlsConfig {
-        mode: TlsClientMode::ServerAuth {
-            root_store: Arc::new(root_store),
-            additional_verifier: None,
-        },
-        server_name_override: None,
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
-        require_ocsp_staple: true,
-    };
-    assert!(cfg_required.require_ocsp_staple);
-}
-
-/// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
-/// response, the handshake must fail with a TLS error. In this in-process
-/// harness the test server does not attach an OCSP response, so the client
-/// sees an empty slice in `verify_server_cert` and must reject it.
-#[test]
-fn require_ocsp_staple_rejects_server_without_staple() {
-    let certs = generate_test_certs();
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store
-        .add(CertificateDer::from(certs.ca_cert_der.clone()))
-        .expect("add CA cert");
-
-    // Client requires OCSP stapling; server does not staple (ocsp_response = None).
-    let client_tls = TlsConfig {
-        mode: TlsClientMode::ServerAuth {
-            root_store: Arc::new(root_store),
-            additional_verifier: None,
-        },
-        server_name_override: Some(
-            rustls::pki_types::ServerName::try_from("localhost".to_owned()).expect("valid SNI"),
-        ),
-        allowed_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
-        require_ocsp_staple: true,
-    };
-
-    let port = free_port();
-    let addr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
-    let server_tls = server_auth_server_config(&certs); // ocsp_response: None
-    let opts = accept_opts(server_tls);
-    let acceptor_id = acceptor_identity("server@127.0.0.1");
-    let mut listener = TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("bind");
-    let _server_handle = thread::spawn(move || {
-        let _ = listener.accept();
-    });
-
-    let (local_id, _) = local_identity("client@127.0.0.1");
-    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
-    let connect_opts = erly_dist::blocking::tls::TlsConnectOptions {
-        epmd: Default::default(),
-        connect_timeout: Duration::from_secs(5),
-        address_family: erly_dist::blocking::tls::AddressFamily::V4,
-        address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-        tick: Default::default(),
-        tls: client_tls,
-    };
-
-    let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
-    assert!(
-        result.is_err(),
-        "expected connect to fail when server does not staple OCSP response"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Dist-framing sans-io round trip
 // ---------------------------------------------------------------------------
 
 /// Exercise the sans-io dist-framing layer that both the plaintext and TLS
-/// adapters drive. This is not a true cross-adapter wire comparison (which
-/// would require an in-process plaintext+TLS pair); it confirms the
-/// shared `Connection` state machine round-trips a `RegSend` correctly,
-/// which is the framing layer the TLS adapter relies on being transport-
-/// agnostic.
+/// adapters drive. Two shared `Connection` codecs exchange bytes directly:
+/// no TLS record I/O is involved, so this is not a cross-adapter wire
+/// comparison. It confirms the codec round-trips a whole `RegSend` envelope,
+/// the framing the TLS adapter relies on being transport-agnostic.
 #[test]
 fn dist_framing_regsend_roundtrip_via_shared_connection() {
     use erly_dist::{Connection, DFlags, DistEvent, DistMessage};
@@ -1531,23 +1501,15 @@ fn dist_framing_regsend_roundtrip_via_shared_connection() {
         trace_token: None,
     };
 
-    let encoded = conn_a.send(msg).expect("encode");
+    let encoded = conn_a.send(msg.clone()).expect("encode");
 
-    // Feed into the peer side and verify the message decodes correctly.
+    // Feed into the peer side and verify the whole envelope decodes.
     let events = conn_b.feed_bytes(&encoded);
-    let mut found = false;
-    for event in events {
-        if let DistEvent::Message(decoded_msg) = event
-            && let DistMessage::RegSend {
-                message: Term::Atom(a),
-                ..
-            } = &*decoded_msg
-        {
-            assert_eq!(a.as_str(), test_atom.as_str());
-            found = true;
-        }
+    assert_eq!(events.len(), 1, "expected exactly one event: {events:?}");
+    match &events[0] {
+        DistEvent::Message(decoded) => assert_eq!(**decoded, msg),
+        other => panic!("expected a decoded message, got {other:?}"),
     }
-    assert!(found, "expected to decode RegSend from encoded bytes");
 }
 
 /// Round-trip a `Send` (PID-addressed) frame through the same shared
@@ -1574,21 +1536,13 @@ fn dist_framing_send_roundtrip_via_shared_connection() {
         trace_token: None,
     };
 
-    let encoded = conn_a.send(msg).expect("encode");
+    let encoded = conn_a.send(msg.clone()).expect("encode");
     let events = conn_b.feed_bytes(&encoded);
-    let mut found = false;
-    for event in events {
-        if let DistEvent::Message(decoded) = event
-            && let DistMessage::Send {
-                message: Term::Atom(a),
-                ..
-            } = &*decoded
-        {
-            assert_eq!(a.as_str(), payload.as_str());
-            found = true;
-        }
+    assert_eq!(events.len(), 1, "expected exactly one event: {events:?}");
+    match &events[0] {
+        DistEvent::Message(decoded) => assert_eq!(**decoded, msg),
+        other => panic!("expected a decoded message, got {other:?}"),
     }
-    assert!(found, "expected to decode Send from encoded bytes");
 }
 
 // ---------------------------------------------------------------------------
@@ -1617,13 +1571,24 @@ fn lifecycle_events_contain_handshake_complete() {
 #[test]
 fn stats_tls_fields_populated() {
     let certs = generate_test_certs();
-    let (client_conn, _server_conn) =
+    let (client_conn, server_conn) =
         connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
 
-    let stats = client_conn.stats();
-    // Cipher suite should be one of the ring-supported suites.
-    let suite_str = format!("{:?}", stats.cipher_suite);
-    assert!(!suite_str.is_empty());
+    let client = client_conn.stats();
+    let server = server_conn.stats();
+
+    // Both ends of one connection report the same negotiated parameters.
+    assert_eq!(client.tls_version, server.tls_version);
+    assert_eq!(client.cipher_suite.suite(), server.cipher_suite.suite());
+
+    // The version is one the configs allow, and the suite belongs to it.
+    assert!(
+        client.tls_version == rustls::ProtocolVersion::TLSv1_3
+            || client.tls_version == rustls::ProtocolVersion::TLSv1_2,
+        "unexpected negotiated version {:?}",
+        client.tls_version
+    );
+    assert_eq!(client.cipher_suite.version().version, client.tls_version);
 }
 
 // ---------------------------------------------------------------------------
@@ -1653,11 +1618,15 @@ fn connect_at_invalid_tick_config_returns_error() {
         tls: insecure_tls_config(),
     };
 
+    // Nothing listens on `addr`: validation must fail before any dial, or the
+    // error would be a connection failure instead.
     let result = connect_at(addr, &local_id, &peer, COOKIE, &opts);
-    assert!(matches!(
-        result,
-        Err(TlsDistBlockingError::InvalidTickConfig { .. })
-    ));
+    match result {
+        Err(TlsDistBlockingError::InvalidTickConfig { reason }) => {
+            assert_eq!(reason, "tick_intensity must be in 4..=1000");
+        }
+        other => panic!("expected InvalidTickConfig for tick_intensity, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1788,13 +1757,18 @@ fn send_blocking_timeout_when_peer_never_reads() {
 
     // The watermark is decided against the bytes already queued, so priming
     // has to make the socket stop accepting: the server never polls, so its
-    // receive window closes and our queue starts growing. `send` refusing is
-    // the signal that the queue has reached the cap.
+    // receive window closes and our queue starts growing. `send` refusing
+    // with `WriteBufferFull` is the signal that the queue has reached the cap;
+    // any other error is a failure of the fixture, not backpressure.
     let mut filled = false;
     for _ in 0..512 {
-        if client_conn.send(make_msg()).is_err() {
-            filled = true;
-            break;
+        match client_conn.send(make_msg()) {
+            Ok(()) => {}
+            Err(TlsDistBlockingError::WriteBufferFull { .. }) => {
+                filled = true;
+                break;
+            }
+            Err(other) => panic!("priming send failed with {other:?}, not WriteBufferFull"),
         }
     }
     assert!(
@@ -1807,10 +1781,9 @@ fn send_blocking_timeout_when_peer_never_reads() {
         Err(TlsDistBlockingError::Timeout {
             stage: erly_dist::blocking::tls::TimeoutStage::Write,
         }) => {}
-        Err(TlsDistBlockingError::WriteBufferFull { .. }) => {
-            // Acceptable: buffer was already full before send_blocking ran.
-        }
-        other => panic!("expected Timeout(Write) or WriteBufferFull, got: {other:?}"),
+        // `send_blocking` treats a full buffer as backpressure and never
+        // returns `WriteBufferFull`, so the deadline is the only valid outcome.
+        other => panic!("expected Timeout(Write), got: {other:?}"),
     }
 }
 
@@ -1818,49 +1791,41 @@ fn send_blocking_timeout_when_peer_never_reads() {
 // graceful close / close_notify drain
 // ---------------------------------------------------------------------------
 
-/// `close()` on both sides drains the peer's `close_notify` within the
-/// 500 ms bounded drain and completes without hanging.
+/// `close()` on both sides drains the peer's `close_notify` and completes
+/// cleanly.
 ///
-/// This test exercises the drain loop added to `shutdown_write`: both
-/// connections call `close()` and both must return within a short wall-clock
-/// deadline (well under 500 ms for an in-process pair). If the drain loop
-/// were missing or blocked, the test would hang.
+/// This test exercises the drain loop in `shutdown_write`: both connections
+/// call `close()` concurrently and both must return `Ok`. If the drain loop
+/// were missing or blocked, a close would not complete and the bounded wait
+/// would fail the test.
 #[test]
 fn graceful_close_drains_peer_close_notify_and_completes() {
     let certs = generate_test_certs();
     let (client_conn, server_conn) =
         connect_and_accept(insecure_tls_config(), insecure_server_config(&certs));
 
-    // Close server-side first; client's drain loop will receive the server's
-    // close_notify and exit. Both closes must complete without hanging.
-    let start = std::time::Instant::now();
+    // Both sides close concurrently (each drains the other's close_notify), so
+    // each close runs on its own thread. Results come back over a channel and
+    // are awaited with a generous bound: a hung drain fails the test instead
+    // of blocking a join forever, and no tight wall-clock budget is asserted.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx_server = tx.clone();
+    thread::spawn(move || {
+        let _ = tx_server.send(("server", server_conn.close()));
+    });
+    thread::spawn(move || {
+        let _ = tx.send(("client", client_conn.close()));
+    });
 
-    // Move both into threads so they can close concurrently without deadlocking
-    // (each side drains the other's close_notify).
-    let server_handle = thread::spawn(move || server_conn.close());
-    let client_handle = thread::spawn(move || client_conn.close());
-
-    let server_result = server_handle.join().expect("server close thread panicked");
-    let client_result = client_handle.join().expect("client close thread panicked");
-
-    let elapsed = start.elapsed();
-
-    // Both closes must complete; neither should return an error on a clean in-process pair.
-    assert!(
-        server_result.is_ok() || matches!(server_result, Err(TlsDistBlockingError::Write { .. })),
-        "server close: unexpected error: {server_result:?}"
-    );
-    assert!(
-        client_result.is_ok() || matches!(client_result, Err(TlsDistBlockingError::Write { .. })),
-        "client close: unexpected error: {client_result:?}"
-    );
-
-    // Drain must complete well within the 500 ms bound; an in-process pair
-    // should finish in milliseconds.
-    assert!(
-        elapsed < Duration::from_millis(400),
-        "graceful close took too long ({elapsed:?}); drain loop may be blocking"
-    );
+    for _ in 0..2 {
+        let (side, result) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("both closes must complete; the close_notify drain appears to hang");
+        assert!(
+            result.is_ok(),
+            "{side} close on a clean in-process pair must succeed: {result:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,6 +1840,10 @@ fn graceful_close_drains_peer_close_notify_and_completes() {
 /// the `accept` path correctly.
 #[test]
 fn check_ip_true_allows_same_subnet_loopback_peer() {
+    // Scope: with the filter enabled, a same-subnet (loopback) peer is
+    // accepted on both ends. This positive case does not show the filter was
+    // consulted; subnet matching itself is tested next to the helper in
+    // `check_ip.rs`.
     let certs = generate_test_certs();
     let port = free_port();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
@@ -1972,12 +1941,21 @@ fn accept_with_timeout_times_out_when_no_peer_connects() {
         TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
 
     use erly_dist::blocking::tls::TimeoutStage;
-    match listener.accept_with_timeout(Duration::from_millis(50)) {
+    let wait = Duration::from_millis(50);
+    let start = std::time::Instant::now();
+    match listener.accept_with_timeout(wait) {
         Err(TlsDistBlockingError::Timeout {
             stage: TimeoutStage::AcceptHandshakeRead,
         }) => {}
         other => panic!("expected Timeout(AcceptHandshakeRead), got: {other:?}"),
     }
+    // The accept wait never returns before its deadline (a guaranteed lower
+    // bound; no upper bound is asserted because the host may be loaded).
+    assert!(
+        start.elapsed() >= wait,
+        "accept returned after {:?}, before the {wait:?} deadline",
+        start.elapsed()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2279,21 +2257,12 @@ fn try_extract_verify_error_downcast_chain_survives_rustls_wrap() {
 // ---------------------------------------------------------------------------
 
 /// When `require_ocsp_staple = true` and the server does NOT staple an OCSP
-/// response, the handshake must fail with a cert verification error, not
-/// a timeout or connection-refused. The failure is rooted in the verifier
-/// rejecting the missing staple, so the error chain must lead to a
-/// `TlsDistBlockingError` that carries verification-failure semantics:
-/// `TlsCertVerification` (if our shim intercepts it) or
-/// `TlsHandshakeIo` wrapping a rustls `InvalidCertificate`-family error.
-///
-/// This narrows the previous `is_err()` assertion to confirm that OCSP
-/// enforcement is the cause, not a connectivity or timeout issue. A regression
-/// that silently bypasses OCSP enforcement would produce `Ok(...)` and fail
-/// this test immediately.
+/// response, the handshake fails with `TlsHandshakeIo` carrying the
+/// verifier's typed rejection (`rustls::Error::General` naming the missing
+/// staple), not a timeout or connection-refused. A regression that silently
+/// bypasses OCSP enforcement would produce `Ok(...)`.
 #[test]
 fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
-    use std::error::Error as StdError;
-
     let certs = generate_test_certs();
     let mut root_store = rustls::RootCertStore::empty();
     root_store
@@ -2342,52 +2311,24 @@ fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
          Ok means OCSP enforcement was silently bypassed",
     );
 
-    // The error must be rooted in a verification failure, not a connectivity
-    // or timeout issue. Walk the chain:
-    // - TlsCertVerification: our shim caught a VerifyError (require_ocsp_staple path).
-    // - TlsHandshakeIo: rustls rejected the cert at the protocol layer; the
-    //   source chain must carry a rustls::Error -- no plain socket error is expected.
+    // The verifier shim rejects the missing staple with a rustls general
+    // error, which the handshake driver surfaces as `TlsHandshakeIo`; a
+    // connectivity or timeout failure would carry a different source.
     match &err {
-        TlsDistBlockingError::TlsCertVerification { source } => {
-            // Our CatchUnwindServerVerifier rejected the missing staple.
-            // Confirm the reason string mentions OCSP.
-            assert!(
-                source.reason.to_lowercase().contains("ocsp"),
-                "TlsCertVerification reason must mention OCSP; got: {:?}",
-                source.reason
-            );
-        }
         TlsDistBlockingError::TlsHandshakeIo { source } => {
-            // rustls surfaced a protocol-level rejection. The source chain
-            // must contain a rustls::Error (not a plain socket error).
-            let has_rustls_err = source
+            let rustls_err = source
                 .get_ref()
                 .and_then(|r| r.downcast_ref::<rustls::Error>())
-                .is_some();
-            assert!(
-                has_rustls_err,
-                "TlsHandshakeIo source must carry a rustls::Error for OCSP rejection; \
-                 a plain socket error would indicate a different failure path. \
-                 Full error: {err:?}"
-            );
-            // Walk the source chain for diagnostic information.
-            let mut cursor: Option<&dyn StdError> = err.source();
-            let mut chain = Vec::new();
-            while let Some(e) = cursor {
-                chain.push(e.to_string());
-                cursor = e.source();
-            }
-            // Assert the chain is non-trivial (chain validation error present).
-            assert!(
-                !chain.is_empty(),
-                "expected a non-empty error source chain for OCSP rejection"
+                .unwrap_or_else(|| panic!("source must carry a rustls::Error; got {source:?}"));
+            assert_eq!(
+                rustls_err,
+                &rustls::Error::General(
+                    "server did not staple an OCSP response (require_ocsp_staple = true)"
+                        .to_owned()
+                )
             );
         }
-        other => panic!(
-            "expected TlsCertVerification or TlsHandshakeIo(rustls) for OCSP rejection; \
-             got: {other:?}. This indicates OCSP enforcement is broken or the error is \
-             misclassified (e.g. timeout, connection-refused)."
-        ),
+        other => panic!("expected TlsHandshakeIo carrying the OCSP rejection; got: {other:?}"),
     }
 }
 
