@@ -1088,12 +1088,13 @@ impl ScriptSandbox {
                     return Ok(ret);
                 }
 
+                // With no raise recorded, an exit signal ended the process.
                 let (cls_atom, rsn_det) = rec.uncaught_exception.take().unwrap_or_else(|| {
                     let reason = core::mem::replace(
                         &mut rec.exit_reason,
                         DetachedTerm::immediate(RawWord::nil()),
                     );
-                    (ATOM_ERROR, reason)
+                    (ATOM_EXIT, reason)
                 });
                 let class = atoms
                     .resolve(cls_atom)

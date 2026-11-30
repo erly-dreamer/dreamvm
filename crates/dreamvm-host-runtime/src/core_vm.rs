@@ -22,7 +22,8 @@ use dreamvm_core_code::{CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::binary::{
-    alloc_binary_raw, read_binary, read_bits_be_u64, sub_bitstring_slice_raw,
+    alloc_binary_raw, read_binary, read_binary_bytes_any_offset, read_bits_be_u64,
+    sub_bitstring_slice_raw,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
@@ -35,10 +36,10 @@ use dreamvm_core_word::erly_bridge::{
     local_raw_word_to_erly_port,
 };
 use dreamvm_core_word::{
-    ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
-    HeaderWord, RawWord, SMALL_MAX, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as EtfPid};
@@ -3142,11 +3143,12 @@ impl VmIsolate {
             let reason = detached_to_etf_with_code(rsn_det, atoms, lits, cs);
             ExecOutcome::Exception { class, reason }
         } else {
+            // No raise: an exit signal ended the process.
             let reason = detached_to_etf_with_code(&rec.exit_reason, atoms, lits, cs);
-            let class = atoms
-                .resolve(ATOM_ERROR)
-                .unwrap_or_else(|| "error".to_owned());
-            ExecOutcome::Exception { class, reason }
+            ExecOutcome::Exception {
+                class: "exit".to_owned(),
+                reason,
+            }
         };
         self.release_in_scope(rec);
         outcome
@@ -3381,20 +3383,15 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             let uniq_bin = alloc_binary_raw(heap, &nf.uniq);
             // The creator imports as any other pid does, keeping its node.
             let cpid = alloc_etf_in_heap(heap, atoms, &EtfTerm::Pid(nf.pid.clone()));
-            let mut fvs = Vec::with_capacity(nf.free_vars.len());
-            for fv in &nf.free_vars {
-                fvs.push(alloc_etf_in_heap(heap, atoms, fv));
-            }
             let packed = (u64::from(nf.index) << 32) | u64::from(m);
             let meta0 =
                 RawWord::small((i64::from(nf.arity) << 32) | i64::from(nf.old_index as u32));
             let meta1 = RawWord::small(i64::from(nf.old_uniq));
-            let mut payload = Vec::with_capacity(4 + fvs.len());
-            payload.push(meta0);
-            payload.push(meta1);
-            payload.push(uniq_bin);
-            payload.push(cpid);
-            payload.extend_from_slice(&fvs);
+            let mut payload = Vec::with_capacity(4 + nf.free_vars.len());
+            payload.extend([meta0, meta1, uniq_bin, cpid]);
+            for fv in &nf.free_vars {
+                payload.push(alloc_etf_in_heap(heap, atoms, fv));
+            }
             heap.alloc_closure(CLOSURE_FLAG_WIRE_FUN, packed, &payload)
         }
         EtfTerm::NativeRecord(rec) => {
@@ -3689,8 +3686,9 @@ pub(crate) fn raw_word_to_etf_with_code(
                 }
             }
             HDR_SUB_BIN => {
-                if let Some(bv) = read_binary(read, read.brand(w)) {
-                    return EtfTerm::Binary(bv.as_slice().to_vec());
+                // Whole bytes at any bit offset are a binary.
+                if let Some(bytes) = read_binary_bytes_any_offset(read, read.brand(w)) {
+                    return EtfTerm::Binary(bytes);
                 }
                 let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr.0);
                 let byte_len = s[idx + 3].0 as usize;
@@ -3703,11 +3701,13 @@ pub(crate) fn raw_word_to_etf_with_code(
                     pos += 8;
                 }
                 let rem = (total_bits - pos) as u8;
-                let last =
-                    read_bits_be_u64(read, read.brand(w), pos, usize::from(rem)).unwrap_or(0) as u8;
-                bytes.push(last << (8 - rem));
-                if let Ok(bb) = BitBinary::new(bytes, rem) {
-                    return EtfTerm::BitBinary(bb);
+                if rem > 0 {
+                    let last = read_bits_be_u64(read, read.brand(w), pos, usize::from(rem))
+                        .unwrap_or(0) as u8;
+                    bytes.push(last << (8 - rem));
+                    if let Ok(bb) = BitBinary::new(bytes, rem) {
+                        return EtfTerm::BitBinary(bb);
+                    }
                 }
             }
             HDR_FLATMAP | HDR_HAMT_NODE => {
@@ -3834,21 +3834,18 @@ pub(crate) fn raw_word_to_etf_with_code(
                 let packed = s[idx + 1].0;
                 let m_str = atoms.resolve((packed >> 32) as u32).unwrap_or_default();
                 let n_str = atoms.resolve(packed as u32).unwrap_or_default();
-                let kt_w = s[idx + 2];
-                let mut fields = Vec::with_capacity(arity);
-                if kt_w.tag() == TAG_BOXED {
-                    let ks = read.space_slice(kt_w.0);
-                    let kidx = kt_w.ptr_index();
-                    for i in 0..arity {
-                        let fa = ks[kidx + 1 + i].as_atom().unwrap_or(0);
-                        let fname = atoms.resolve(fa).unwrap_or_default();
-                        let fval = raw_word_to_etf_with_code(read, atoms, cs, s[idx + 3 + i]);
-                        if let Ok(fatom) = Atom::from_utf8(fname.as_bytes()) {
-                            fields.push((fatom, fval));
-                        }
-                    }
-                }
-                if let (Ok(module), Ok(name)) = (
+                // The field names are a tuple of atoms, one per value.
+                let keys = read.brand(s[idx + 2]);
+                let fields: Option<Vec<_>> = (0..arity)
+                    .map(|i| {
+                        let key = read.tuple_element_1based(keys, i + 1)?.raw().as_atom()?;
+                        let key = Atom::from_utf8(atoms.resolve(key)?.as_bytes()).ok()?;
+                        let value = raw_word_to_etf_with_code(read, atoms, cs, s[idx + 3 + i]);
+                        Some((key, value))
+                    })
+                    .collect();
+                if let (Some(fields), Ok(module), Ok(name)) = (
+                    fields,
                     Atom::from_utf8(m_str.as_bytes()),
                     Atom::from_utf8(n_str.as_bytes()),
                 ) {

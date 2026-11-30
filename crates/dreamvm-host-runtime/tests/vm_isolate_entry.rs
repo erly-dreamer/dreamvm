@@ -294,3 +294,97 @@ fn a_call_whose_drive_fails_never_runs_later() {
         ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("false")))
     );
 }
+
+const HOST_VALUE_ERL: &str = r"
+-module(host_value_probe).
+-export([id/1, middle/1, die/0]).
+
+id(X) -> X.
+
+%% The whole bytes of `B` that start four bits in.
+middle(B) ->
+    <<_:4, M:(byte_size(B) - 1)/binary, _:4>> = B,
+    M.
+
+%% Another process's exit signal ends the call; it raises nothing itself.
+die() ->
+    Self = self(),
+    spawn(fun() -> exit(Self, boom) end),
+    receive after infinity -> ok end.
+";
+
+fn host_value_vm() -> VmIsolate {
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 1,
+        multi_threaded: false,
+        ..VmIsolateConfig::default()
+    });
+    vm.load_bytes(&compile(HOST_VALUE_ERL), "host_value_probe.beam")
+        .expect("load probe");
+    vm
+}
+
+#[test]
+fn a_binary_starting_mid_byte_returns_as_its_whole_bytes() {
+    let mut vm = host_value_vm();
+    let input: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(37)).collect();
+    let expected: Vec<u8> = input
+        .windows(2)
+        .map(|w| (w[0] << 4) | (w[1] >> 4))
+        .collect();
+    assert_eq!(
+        vm.run_scheduled_etf("host_value_probe", "middle", &[Term::Binary(input)])
+            .expect("call"),
+        ExecOutcome::Value(Term::Binary(expected))
+    );
+}
+
+#[test]
+fn a_native_record_round_trips_with_its_fields() {
+    let mut vm = host_value_vm();
+    let record = Term::native_record(erly_etf::NativeRecord {
+        module: erly_symbols::Atom::known("host_value_probe"),
+        name: erly_symbols::Atom::known("point"),
+        is_exported: true,
+        fields: vec![
+            (erly_symbols::Atom::known("x"), Term::SmallInteger(1)),
+            (erly_symbols::Atom::known("y"), Term::SmallInteger(2)),
+        ],
+    });
+    assert_eq!(
+        vm.run_scheduled_etf("host_value_probe", "id", std::slice::from_ref(&record))
+            .expect("call"),
+        ExecOutcome::Value(record)
+    );
+}
+
+#[test]
+fn a_call_ended_by_an_exit_signal_reports_the_exit_class() {
+    let mut vm = host_value_vm();
+    assert_eq!(
+        vm.run_scheduled_etf("host_value_probe", "die", &[])
+            .expect("call"),
+        ExecOutcome::Exception {
+            class: "exit".to_owned(),
+            reason: Term::Atom(erly_symbols::Atom::known("boom")),
+        }
+    );
+}
+
+#[test]
+fn a_sandboxed_call_ended_by_an_exit_signal_reports_the_exit_class() {
+    use dreamvm_host_runtime::script_sandbox::{SandboxSurface, ScriptEvalError, ScriptSandbox};
+
+    let mut sandbox = ScriptSandbox::builder()
+        .with_surface(SandboxSurface::SupervisedActors)
+        .with_beam_module(compile(HOST_VALUE_ERL))
+        .build()
+        .expect("sandbox builds");
+    match sandbox.eval_call_raw("host_value_probe", "die", &[], 1_000_000) {
+        Err(ScriptEvalError::Exception { class, reason }) => {
+            assert_eq!(class, "exit", "{reason:?}");
+            assert_eq!(reason.as_atom(), Some(erly_symbols::Atom::known("boom")));
+        }
+        other => panic!("expected an exit, got {other:?}"),
+    }
+}
