@@ -974,6 +974,7 @@ handle_call(get_val, _From, S) ->
 -export([
     seed_v1/0,
     upgrade_and_rewrite_v2/0,
+    wake_strict_v2/0,
     arm_reminders/0,
     verify_reminders_fired_and_cancel/0,
     verify_reminders_stopped/0,
@@ -1016,7 +1017,9 @@ upgrade_and_rewrite_v2() ->
 
     %% Background rewrite compacts non-resident `a2`, `a3`, and journal-only `a4_journal_only` (`{ok, 3}`)!
     {ok, 3} = dreamvm_grain:rewrite(mig_acct),
+    ok.
 
+wake_strict_v2() ->
     %% Re-register with `mig_acct_v2_strict` (which exports NO `upcast/2` and NO `upcast_entry/2`!)
     %% proving `rewrite/1` persisted schema-2 snapshots + journals so cold wake needs zero v1 upcasts!
     ok = dreamvm_grain:register_type(mig_acct, #{
@@ -1100,28 +1103,43 @@ verify_storm_after_sweep() ->
         )
         .expect("evict");
     }
-    assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "upgrade_and_rewrite_v2");
-    // Verify `a2` and `a4_journal_only` records in storage now carry `schema == 2` across snapshot and journal!
-    // The load fences each key, so the activations the strict driver started stop first.
-    for id in ["a2", "a4_journal_only"] {
-        let key = GrainKey::from_static("mig_acct", id);
-        host.evict_without_passivate_blocking(&key, Duration::from_secs(2))
-            .expect("evict");
-        let loaded = host.default_store().fence_bump_and_load(&key, 1).unwrap();
-        assert_eq!(loaded.snapshot.unwrap().schema, 2);
-        let turn_schemas: Vec<u32> = loaded
+    // The seeded `a2` and `a4_journal_only` journal turns, as `(turn_seq, schema)`. The keys
+    // are cold, so loading them fences no activation.
+    let stored_turns = |id: &str| {
+        let loaded = host
+            .default_store()
+            .fence_bump_and_load(&GrainKey::from_static("mig_acct", id), 1)
+            .unwrap();
+        let turns: Vec<(u64, u32)> = loaded
             .journal
             .iter()
             .filter_map(|rec| match rec {
-                dreamvm_core_actor::grain::JournalRecord::TurnStart { schema, .. } => Some(*schema),
+                dreamvm_core_actor::grain::JournalRecord::TurnStart {
+                    turn_seq, schema, ..
+                } => Some((*turn_seq, *schema)),
                 _ => None,
             })
             .collect();
-        assert!(
-            !turn_schemas.is_empty() && turn_schemas.iter().all(|&schema| schema == 2),
-            "expected rewritten schema-2 journal turns for {id}, got {turn_schemas:?}"
-        );
+        (loaded.snapshot.map(|snap| snap.schema), turns)
+    };
+    let seeded: Vec<_> = ["a2", "a4_journal_only"]
+        .into_iter()
+        .map(|id| {
+            let (_, turns) = stored_turns(id);
+            assert!(
+                !turns.is_empty() && turns.iter().all(|&(_, schema)| schema == 1),
+                "seeded schema-1 journal turns for {id}, got {turns:?}"
+            );
+            (id, turns)
+        })
+        .collect();
+    assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "upgrade_and_rewrite_v2");
+    // The rewrite kept exactly the seeded turns, now at schema 2, beside a schema-2 snapshot.
+    for (id, turns) in seeded {
+        let rewritten: Vec<(u64, u32)> = turns.iter().map(|&(seq, _)| (seq, 2)).collect();
+        assert_eq!(stored_turns(id), (Some(2), rewritten), "rewritten {id}");
     }
+    assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "wake_strict_v2");
 
     // 2. Durable `ReminderId` (`one_shot` & `repeating`) firing across passivation + `cancel_reminder/1`:
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "arm_reminders");
