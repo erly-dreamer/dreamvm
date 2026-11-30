@@ -177,6 +177,9 @@ defmodule DreamVM.Grain do
 
   @doc """
   Compacts stored snapshots and journals for `grain_type` to the active schema version.
+
+  On `{:error, reason}`, keys rewritten before the error stay rewritten and a rerun
+  skips them, so retry once the cause is fixed.
   """
   @spec rewrite(atom()) :: {:ok, non_neg_integer()} | {:error, term()}
   def rewrite(grain_type), do: :dreamvm_grain.rewrite(grain_type)

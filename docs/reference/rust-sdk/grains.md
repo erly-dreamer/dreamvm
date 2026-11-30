@@ -256,7 +256,8 @@ configurations without Tokio:
   `fast_lane_restores` (wakes restored via fast-lane binary snapshots), and
   `etf_fallback_restores` (wakes restored via portable ETF v131).
 - `top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot>`: returns up to
-  `limit` active grains sorted by `(turns, mailbox_len, memory_bytes)`. Each
+  `limit` active grains sorted by `(turns, mailbox_len, memory_bytes,
+  reductions)`, each descending. Each
   `HotGrainSnapshot` reports `key: GrainKey`, `kind: &'static str` (`"beam"`,
   `"rust_async"`, or `"rust_sync"`), `epoch: u64`, `mailbox_len: u64`,
   `turns: u64`, `reductions: u64`, and `memory_bytes: u64`. Every grain reports
@@ -271,7 +272,9 @@ configurations without Tokio:
   `dreamvm_grain`, and Elixir `DreamVM.Grain` types.
 - `rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError>`:
   compacts stored old-schema snapshots and journals for a registered grain type
-  to its current code schema, returning the number of rewritten grain keys.
+  to its current code schema, returning the number of rewritten grain keys. On
+  an error, keys rewritten before it stay rewritten and a rerun skips them, so
+  retry once the cause is fixed.
 - `directory(&self) -> &Arc<GrainDirectory>`, `quorum(&self) -> &Arc<QuorumLease>`,
   and `semaphore(&self) -> &Arc<ActivationSemaphore>`. Activation admission
   checks total in-flight arbiter wakes on the node against the grain type's

@@ -2436,12 +2436,15 @@ fn impl_bif_register_type<'call>(
         host.default_store()
     };
 
-    if let Err(err) = host.rehydrate_store_reminders_pub(&gt_atom, store.as_ref()) {
-        return match alloc_grain_error_term(env, &err) {
-            Ok(w) => env.ret_raw(w),
-            Err(e) => BifRet::err(e),
-        };
-    }
+    let reminders = match GrainHost::stored_reminders(&gt_atom, store.as_ref()) {
+        Ok(reminders) => reminders,
+        Err(err) => {
+            return match alloc_grain_error_term(env, &err) {
+                Ok(w) => env.ret_raw(w),
+                Err(e) => BifRet::err(e),
+            };
+        }
+    };
 
     host.beam
         .types
@@ -2455,6 +2458,7 @@ fn impl_bif_register_type<'call>(
                 store,
             },
         );
+    host.schedule_stored_reminders(reminders);
     host.sync_cluster_lease_ttl();
     env.ret_atom_str("ok")
 }

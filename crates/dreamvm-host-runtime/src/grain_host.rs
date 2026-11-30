@@ -6837,7 +6837,8 @@ impl GrainHost {
         }
     }
 
-    /// Snapshot top `limit` currently active grains sorted by `(turns, mailbox_len, memory_bytes)`.
+    /// Snapshot top `limit` currently active grains sorted by
+    /// `(turns, mailbox_len, memory_bytes, reductions)`, each descending.
     #[must_use]
     pub fn top_hot_grains(&self, limit: usize) -> Vec<HotGrainSnapshot> {
         let mut out = Vec::new();
@@ -6916,7 +6917,7 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-        self.rehydrate_store_reminders(&type_atom, store.as_ref())?;
+        let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
         self.sync_types
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6927,6 +6928,7 @@ impl GrainHost {
                     _marker: PhantomData,
                 }),
             );
+        self.schedule_stored_reminders(reminders);
         self.sync_cluster_lease_ttl();
         Ok(())
     }
@@ -6967,7 +6969,7 @@ impl GrainHost {
         }
         let type_atom = Atom::from_utf8(G::GRAIN_TYPE.as_bytes())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
-        self.rehydrate_store_reminders(&type_atom, store.as_ref())?;
+        let reminders = Self::stored_reminders(&type_atom, store.as_ref())?;
         self.async_types
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6978,6 +6980,7 @@ impl GrainHost {
                     _marker: PhantomData,
                 }),
             );
+        self.schedule_stored_reminders(reminders);
         self.sync_cluster_lease_ttl();
         Ok(())
     }
@@ -7457,31 +7460,25 @@ impl GrainHost {
         })
     }
 
-    fn rehydrate_store_reminders(
-        &self,
+    /// The reminders `store` holds for `grain_type`. Registration reads them before it
+    /// publishes the type and schedules them after, so a due reminder always finds its type.
+    pub(crate) fn stored_reminders(
         grain_type: &Atom,
         store: &dyn GrainStorageAdapter,
-    ) -> Result<(), GrainError> {
+    ) -> Result<Vec<(GrainKey, ReminderRecord)>, GrainError> {
+        let mut items = store.list_shard_reminders(0, 1)?;
+        items.retain(|(key, _)| &key.grain_type == grain_type);
+        Ok(items)
+    }
+
+    pub(crate) fn schedule_stored_reminders(&self, reminders: Vec<(GrainKey, ReminderRecord)>) {
         let mut sched = self
             .reminders
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let items = store.list_shard_reminders(0, 1)?;
-        for (key, rem) in items {
-            if &key.grain_type == grain_type {
-                sched.schedule_local(key, GrainEpoch(1), rem);
-            }
+        for (key, rem) in reminders {
+            sched.schedule_local(key, GrainEpoch(1), rem);
         }
-        Ok(())
-    }
-
-    #[cfg(feature = "beam-core")]
-    pub(crate) fn rehydrate_store_reminders_pub(
-        &self,
-        grain_type: &Atom,
-        store: &dyn GrainStorageAdapter,
-    ) -> Result<(), GrainError> {
-        self.rehydrate_store_reminders(grain_type, store)
     }
 
     fn register_reminder(
@@ -8073,6 +8070,8 @@ impl GrainHost {
     /// # Errors
     ///
     /// Returns [`GrainError`] if `grain_type` is invalid, unregistered, or an upcast callback fails.
+    /// Keys rewritten before the error stay rewritten and a rerun skips them, so retry once the
+    /// cause is fixed.
     pub fn rewrite_grain_type(&self, grain_type: &str) -> Result<usize, GrainError> {
         let gt_atom = Atom::from_utf8(grain_type.as_bytes())
             .map_err(|_| GrainError::InvalidKey(grain_type.to_owned()))?;
