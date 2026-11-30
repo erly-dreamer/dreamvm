@@ -3440,8 +3440,8 @@ const REPLAY_PROBE_ERL: &str = r#"
 -module(replay_probe).
 -behaviour(dreamvm_grain).
 -export([activate/2, handle_call/3, handle_cast/2]).
--export([register/0, work/0, get/0, boom/0, guarded/0, nested/0, nested_state/0, pings/0,
-         runs/1]).
+-export([register/0, work/0, get/0, boom/0, guarded/0, carry_on/0, nested/0,
+         nested_state/0, pings/0, runs/1]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
@@ -3466,6 +3466,10 @@ handle_call(guarded, _From, _S) ->
         catch _:_ -> caught
         end,
     {reply, R, R};
+handle_call(carry_on, _From, _S) ->
+    _ = dreamvm_grain:effect(first, fun() -> bump(carry_first), 7 end),
+    B = dreamvm_grain:effect(second, fun() -> bump(carry_second), 8 end),
+    {reply, B, B};
 handle_call(get, _From, S) -> {reply, S}.
 
 handle_cast(ping, N) -> {noreply, N + 1}.
@@ -3481,6 +3485,7 @@ work() -> dreamvm_grain:call({replay_probe, <<"w">>}, get).
 get() -> dreamvm_grain:call({replay_probe, <<"n">>}, get).
 boom() -> dreamvm_grain:call({replay_probe, <<"b">>}, get).
 guarded() -> dreamvm_grain:call({replay_probe, <<"g">>}, get).
+carry_on() -> dreamvm_grain:call({replay_probe, <<"c">>}, get).
 nested() -> dreamvm_grain:call({replay_probe, <<"x">>}, nested).
 nested_state() -> dreamvm_grain:call({replay_probe, <<"x">>}, get).
 pings() -> dreamvm_grain:call({replay_probe, <<"pings">>}, get).
@@ -3649,6 +3654,20 @@ fn beam_unreadable_recorded_effect_fails_the_replay() {
         0,
         "the effect ran live in place of its recorded result"
     );
+
+    // An interrupted turn whose callback ignores the divergence result runs no later
+    // effect live either.
+    seed_replay_probe_turn(&store, "c", "carry_on", &[vec![131]], false);
+    let outcome = vm
+        .run_scheduled_etf("replay_probe", "carry_on", &[])
+        .expect("carry_on");
+    assert_eq!(
+        replay_probe_runs(&mut vm, "carry_second"),
+        0,
+        "an effect after the divergence ran live"
+    );
+    assert_eq!(replay_probe_runs(&mut vm, "carry_first"), 0);
+    assert_error(outcome);
 }
 
 /// An effect is one journal boundary: a cast inside its fun runs with the fun, and replay

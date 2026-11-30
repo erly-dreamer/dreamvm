@@ -277,6 +277,11 @@ enum ReplayStep {
 
 impl BeamActorCell {
     fn replay_step(&mut self) -> ReplayStep {
+        // Once a replayed turn diverged, none of its later effects runs live, even when its
+        // callback carries on past the divergence result it got.
+        if self.replay_diverged.is_some() {
+            return ReplayStep::Diverged;
+        }
         if self.effect_depth > 0 {
             return ReplayStep::Live;
         }

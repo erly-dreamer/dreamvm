@@ -476,8 +476,10 @@ handle_cast(passivate_now, Count) ->
   returns the result the turn recorded, errors included, so a replayed
   `cast/2` or `schedule_reminder/3` returns the outcome it had when it first
   ran. A replayed turn that asks for different
-  effects than it recorded fails activation with
-  `{error, {replay_diverged, TurnSeq}}`. A turn interrupted before it committed
+  effects than it recorded, or whose recorded result can no longer be read
+  back, fails activation with `{error, {replay_diverged, TurnSeq}}`; from that
+  point its effects return `{error, replay_diverged}` and none runs live. A
+  turn interrupted before it committed
   replays its recorded effects, runs the rest live, and commits once, or fails
   like any other turn. If a live effect's result, or the turn's commit, cannot
   be journaled, the activation stops before the turn commits, and the next
