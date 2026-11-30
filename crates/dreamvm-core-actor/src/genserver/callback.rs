@@ -194,7 +194,10 @@ pub enum SysReply<S> {
         /// The next state.
         state: S,
     },
-    /// Drop the sys message silently. The peer's `sys:` call times out.
+    /// Leave the sys message to the driver. This module's event dispatch
+    /// drops it, so the peer's `sys:` call times out; a driver with built-in
+    /// `sys` handling, such as a host raw gen_server, answers with that
+    /// default instead.
     Ignore {
         /// The unchanged state.
         state: S,

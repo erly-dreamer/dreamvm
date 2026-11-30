@@ -1365,7 +1365,11 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                     self.reply(from, &status);
                 }
             }
-            SystemMessage::Terminate { reason } if answered.is_some() => {
+            // `sys.erl` answers `ok` before `system_terminate`, whoever gives the answer.
+            SystemMessage::Terminate { reason } => {
+                if let Some(from) = answered {
+                    self.reply(from, &EtfTerm::Atom(Atom::known("ok")));
+                }
                 return self.stop(&reason, state);
             }
             _ => {}

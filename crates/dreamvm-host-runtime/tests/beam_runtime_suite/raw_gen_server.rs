@@ -254,3 +254,76 @@ fn an_idle_raw_server_hibernates_and_resumes_on_the_next_message() {
     drop(sleepy);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Answers `sys:terminate/2` with its own `ok`, and takes the default
+/// answer for every other `sys` request.
+struct CustomTerminateAck;
+
+impl GenServer for CustomTerminateAck {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<(), EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: (), call: Call, _context: &mut Context<'_>) -> CallReply<()> {
+        call.reply(term_atom("ok"), state)
+    }
+
+    fn handle_cast(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+
+    fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+
+    fn handle_sys(
+        state: (),
+        message: &dreamvm_host_runtime::raw_gen_server::SystemMessage,
+        _context: &mut Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::SysReply<()> {
+        match message {
+            dreamvm_host_runtime::raw_gen_server::SystemMessage::Terminate { .. } => {
+                dreamvm_host_runtime::raw_gen_server::SysReply::Reply {
+                    reply_term: term_atom("ok"),
+                    state,
+                }
+            }
+            _ => dreamvm_host_runtime::raw_gen_server::SysReply::Ignore { state },
+        }
+    }
+}
+
+/// `sys:terminate/2` answers `ok` and then stops the server, whether the
+/// driver or the callback gives the answer (`sys.erl` `handle_system_msg/8`).
+#[test]
+fn sys_terminate_answers_ok_and_stops_the_raw_server() {
+    let vm = boot();
+    let node = vm.node();
+    node.spawn_service_blocking(
+        ServiceSpec::gen_server::<CounterServer>(EtfTerm::SmallInteger(0)).named("default_ack"),
+    )
+    .expect("raw service starts");
+    node.spawn_service_blocking(
+        ServiceSpec::gen_server::<CustomTerminateAck>(EtfTerm::Nil).named("custom_ack"),
+    )
+    .expect("raw service starts");
+    for name in ["default_ack", "custom_ack"] {
+        let answer: Atom = node
+            .eval_blocking(
+                "sys",
+                "terminate",
+                &[atom(name), atom("normal")],
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("sys:terminate({name}) answers: {e}"));
+        assert_eq!(answer, atom("ok"), "{name}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while node.whereis(name).is_some() {
+            assert!(std::time::Instant::now() < deadline, "{name} stops");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
