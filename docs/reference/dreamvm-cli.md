@@ -486,7 +486,7 @@ in both runtimes and may not appear.
 | `-man PAGE` | On Unix, opens installed OTP manual pages from the `man/` tree beside DREAM's installation via host `man`. |
 | `-make`, `-compile FILE...`, `-S MOD FUN [ARGS...]` | `-make` compiles from `Emakefile` (ignoring trailing args); `-compile` compiles explicit files; `-S` calls one terminal MFA passing remaining tokens as strings. |
 | Interactive TTY and `-remsh` | Local `dreamvm erl` and `dreamvm iex` run OTP `user_drv`/`group` over native `prim_tty` (Ctrl-C BREAK menu, `SIGWINCH`, `SIGTSTP`/`SIGCONT`). `-noshell`, `-noinput`, `run`, and `escript` use the same stack without a terminal; an explicit `-user` option replaces the `user` server. Remote shells (`-remsh`/`--remsh`) work as client or target, including OTP 23+ dynamic hidden client names when `-name`/`-sname` is omitted. |
-| `--pipe-to PIPE_DIR LOG_DIR` | On Unix, runs Elixir/IEx behind an OTP-compatible detached FIFO pipe and rotating `erlang.log.N` logs (default 5 generations, 100,000 bytes; tune with `RUN_ERL_LOG_GENERATIONS` and `RUN_ERL_LOG_MAXSIZE`). |
+| `--pipe-to PIPE_DIR LOG_DIR` | On Unix, runs Elixir/IEx behind an OTP-compatible detached FIFO pipe and rotating `erlang.log.N` logs (default 5 generations, 100,000 bytes; tune with `RUN_ERL_LOG_GENERATIONS` and `RUN_ERL_LOG_MAXSIZE`). As with OTP's `run_erl`, a log rotates when the next write would pass the size, and that write lands whole in the new file. |
 
 ```console
 $ dreamvm erl -make

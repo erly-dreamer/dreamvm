@@ -579,8 +579,179 @@ fn pipe_to_rejects_invalid_log_rotation_bounds_before_starting_the_vm() {
         .stderr(predicate::str::contains(
             "RUN_ERL_LOG_MAXSIZE must be between 1000 and 1073741824",
         ));
-    assert!(!pipe_dir.join("erlang.pipe.1.r").exists());
-    assert!(!pipe_dir.join("erlang.pipe.1.w").exists());
+    assert!(
+        !pipe_dir.exists() && !log_dir.exists(),
+        "a refused setting must not create the pipe or log directory"
+    );
+}
+
+/// Small raw-FIFO client for the standalone `run_erl` tests below. It speaks
+/// the `to_erl` protocol directly so a test can attach, stall, or misbehave.
+#[cfg(unix)]
+mod raw_pipe {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::fd::OwnedFd;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    pub const BUDGET: Duration = Duration::from_secs(15);
+
+    pub struct Daemon {
+        pub _temp: tempfile::TempDir,
+        pub pipe: PathBuf,
+        pub log: PathBuf,
+        _compat: tempfile::TempDir,
+    }
+
+    /// Start `run_erl -daemon PIPE/ LOG/ COMMAND` and wait for its FIFO pair.
+    pub fn start(command: &str) -> Daemon {
+        let temp = tempfile::TempDir::new().expect("create run_erl tempdir");
+        let pipe = temp.path().join("pipe");
+        let log = temp.path().join("log");
+        std::fs::create_dir(&pipe).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let compat = super::compat_path_symlink_dir();
+        let launch = std::process::Command::new(compat.path().join("run_erl"))
+            .arg("-daemon")
+            .arg(format!("{}/", pipe.display()))
+            .arg(format!("{}/", log.display()))
+            .arg(command)
+            .env("RUN_ERL_LOG_MAXSIZE", "10000000")
+            .output()
+            .expect("spawn run_erl");
+        assert!(
+            launch.status.success(),
+            "run_erl failed: {}",
+            String::from_utf8_lossy(&launch.stderr)
+        );
+        Daemon {
+            _temp: temp,
+            pipe,
+            log,
+            _compat: compat,
+        }
+    }
+
+    impl Daemon {
+        pub fn input(&self) -> OwnedFd {
+            open(
+                self.pipe.join("erlang.pipe.1.w"),
+                OFlags::WRONLY | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .expect("open run_erl input FIFO")
+        }
+
+        pub fn output(&self) -> OwnedFd {
+            open(
+                self.pipe.join("erlang.pipe.1.r"),
+                OFlags::RDONLY | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .expect("open run_erl output FIFO")
+        }
+    }
+
+    pub fn write_all(fd: &OwnedFd, bytes: &[u8]) {
+        assert_eq!(rustix::io::write(fd, bytes), Ok(bytes.len()));
+    }
+
+    /// Read until `done` accepts the received bytes or the writer closes.
+    pub fn read_while(fd: &OwnedFd, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        let deadline = Instant::now() + BUDGET;
+        let mut received = Vec::new();
+        let mut buffer = [0_u8; 65536];
+        while !done(&received) {
+            match rustix::io::read(fd, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) => received.extend_from_slice(&buffer[..count]),
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("read run_erl output FIFO: {error}"),
+            }
+            assert!(Instant::now() < deadline, "run_erl output stalled");
+        }
+        received
+    }
+
+    pub fn wait_for_text(path: &Path, needles: &[&str]) -> String {
+        let deadline = Instant::now() + BUDGET;
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if needles.iter().any(|needle| text.contains(needle)) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} never contained any of {needles:?}:\n{text}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A process that sends the attach handshake while nobody reads the output
+/// FIFO is refused on its own. The VM keeps running and the next real client
+/// still attaches, as with OTP's run_erl.
+#[cfg(unix)]
+#[test]
+fn run_erl_keeps_the_vm_when_an_attach_cannot_open_the_output_fifo() {
+    use raw_pipe::*;
+
+    let daemon = start("exec sleep 30");
+    let input = daemon.input();
+    write_all(&input, b"\x1bl");
+    let status = wait_for_text(
+        &daemon.log.join("run_erl.log"),
+        &["client expected on FIFO", "supervisor failed"],
+    );
+    assert!(
+        status.contains("client expected on FIFO"),
+        "the refused attach stopped the supervisor:\n{status}"
+    );
+
+    let output = daemon.output();
+    write_all(&input, b"\x1bl");
+    let banner = read_while(&output, |seen| {
+        seen.windows(14).any(|window| window == b"[run_erl v1-0]")
+    });
+    assert!(
+        String::from_utf8_lossy(&banner).contains("[run_erl v1-0]"),
+        "a later client could not attach: {banner:?}"
+    );
+    // Ctrl-C reaches the VM as SIGINT and ends the daemon.
+    write_all(&input, b"\x03");
+}
+
+/// Output queued for a slow client when the VM exits is still delivered
+/// within run_erl's post-exit grace period instead of being dropped.
+#[cfg(unix)]
+#[test]
+fn run_erl_delivers_queued_client_output_after_the_vm_exits() {
+    use raw_pipe::*;
+
+    let daemon = start("sleep 1; head -c 300000 /dev/zero | tr '\\0' x; echo; echo FINAL_MARKER");
+    let output = daemon.output();
+    let input = daemon.input();
+    write_all(&input, b"\x1bl");
+    read_while(&output, |seen| {
+        seen.windows(14).any(|window| window == b"[run_erl v1-0]")
+    });
+
+    // Stop reading until the VM has written everything and exited, so more
+    // output is queued than the FIFO holds.
+    wait_for_text(&daemon.log.join("erlang.log.1"), &["FINAL_MARKER"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    let rest = read_while(&output, |_| false);
+    let text = String::from_utf8_lossy(&rest);
+    assert!(
+        text.contains("FINAL_MARKER"),
+        "queued output was dropped at VM exit; received {} bytes",
+        rest.len()
+    );
 }
 
 /// Differential: DREAM's detached launcher must timestamp its rotating log the
