@@ -67,6 +67,10 @@ pub struct DevCrateReloadReport {
     /// Entries an earlier generation registered and this one omits; calls
     /// to them now reach their module's Erlang definition.
     pub retired_bifs: Vec<(String, String, u32)>,
+    /// Entries this generation omits that keep their earlier code: a loaded
+    /// module's function was replaced with the entry, leaving no Erlang
+    /// definition to return to. They stay until the process restarts.
+    pub kept_bifs: Vec<(String, String, u32)>,
     /// Per-resource layout survival / quarantine decisions.
     pub resource_actions: Vec<ResourceReloadAction>,
     /// Per-service layout survival / migration / restart decisions.
@@ -389,11 +393,19 @@ impl DevReloadRegistry {
                 }
             }
 
-            let retired_bifs: Vec<(String, String, u32)> =
-                CoreBifRegistry::retire_dev_bifs(crate_name, next_gen)
-                    .into_iter()
+            let retirement = CoreBifRegistry::retire_dev_bifs(crate_name, next_gen);
+            let owned = |rows: Vec<(&str, &str, u8)>| -> Vec<(String, String, u32)> {
+                rows.into_iter()
                     .map(|(m, f, a)| (m.to_owned(), f.to_owned(), u32::from(a)))
-                    .collect();
+                    .collect()
+            };
+            let retired_bifs = owned(retirement.retired);
+            let kept_bifs = owned(retirement.kept);
+            for (m, _, _) in &kept_bifs {
+                if !touched_modules.contains(m) {
+                    touched_modules.push(m.clone());
+                }
+            }
 
             let history = guard.crates.entry(crate_name.to_owned()).or_default();
             history.current_gen = next_gen;
@@ -497,6 +509,7 @@ impl DevReloadRegistry {
                 artifact_bytes,
                 updated_bifs,
                 retired_bifs,
+                kept_bifs,
                 resource_actions,
                 service_actions,
                 beam_imports,

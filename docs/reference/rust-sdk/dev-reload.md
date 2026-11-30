@@ -106,8 +106,11 @@ Each generation replaces the native functions its crate registered. A function
 an earlier generation registered and the new one omits is removed: calls to it,
 including from call sites that already ran it, continue in the module's Erlang
 definition, as when a reloaded NIF library leaves a function to its Erlang
-fallback. `dreamvm:code_info/0` lists only the modules and `#[beam_module]`
-imports of each crate's current generation.
+fallback. A public `#[bif]` that was already registered when its module's
+`.beam` loaded replaces that function's Erlang code, so there is no fallback
+to return to: such a function keeps its last native code until `dreamvm dev`
+restarts, and the reload banner names it. `dreamvm:code_info/0` lists only the
+modules and `#[beam_module]` imports of each crate's current generation.
 
 Each resource slot in `ColdResourceTable` stores `ResourceLayoutMeta { type_name,
 layout_hash, dylib_gen }` alongside, and strictly separate from, the table's

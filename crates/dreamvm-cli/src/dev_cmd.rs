@@ -568,6 +568,12 @@ pub fn format_reload_report_banner(report: &DevCrateReloadReport) -> String {
             report.retired_bifs.len()
         ));
     }
+    for (m, f, a) in &report.kept_bifs {
+        details.push(format!(
+            "`{m}:{f}/{a}` was removed from Rust but keeps running until restart, since \
+             loaded code calls it in place of its Erlang definition"
+        ));
+    }
     for r in &report.resource_actions {
         match r {
             ResourceReloadAction::Preserved { label, .. } => {

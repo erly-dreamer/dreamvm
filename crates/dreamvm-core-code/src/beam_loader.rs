@@ -1018,7 +1018,7 @@ impl<'a> LowerCtx<'a> {
                 if on_load_entry_pc != Some(fd.entry_pc)
                     && !declines
                     && (kernel_bif
-                        || dreamvm_core_bif::CoreBifRegistry::resolve_atoms(
+                        || dreamvm_core_bif::CoreBifRegistry::resolve_atoms_for_entry_patch(
                             self.atoms,
                             mod_atom,
                             fd.fun_atom,

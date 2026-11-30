@@ -368,12 +368,86 @@ gone() -> 10.
     assert_eq!(call(), 777);
 
     // Generation 2 of the crate registers nothing.
-    assert_eq!(
-        CoreBifRegistry::retire_dev_bifs("retire_crate", 2),
-        [("retire_probe", "gone", 0)]
+    let outcome = CoreBifRegistry::retire_dev_bifs("retire_crate", 2);
+    assert_eq!(outcome.retired, [("retire_probe", "gone", 0)]);
+    assert!(outcome.kept.is_empty());
+    assert_eq!(call(), 10);
+    assert_eq!(call(), 10);
+
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn a_dev_bif_a_loaded_module_was_patched_with_is_kept_rather_than_retired() {
+    use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration, CoreBifRegistry};
+    use dreamvm_core_bif::{BifRet, BifVal};
+    use dreamvm_core_word::RawWord;
+
+    let otp = match OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(e) if e.is_absent() => return,
+        Err(e) => panic!("OTP discovery failed: {e}"),
+    };
+
+    fn native_gone<'ctx, 'call, 'vm>(
+        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+        _args: &[BifVal<'call>],
+    ) -> BifRet<'call> {
+        BifRet::ok(env.ctx.brand_raw(RawWord::small(777)))
+    }
+    static GONE: CoreBifRegistration = CoreBifRegistration {
+        module: "retire_loaded_probe",
+        function: "gone",
+        arity: 0,
+        base_cost: 1,
+        capability: None,
+        is_public: true,
+        wants_process: false,
+        func: native_gone,
+        native_impl: "retire_loaded_crate",
+        origin: "code_info_and_dev_reload",
+    };
+    // Registered before the module loads, as a prebuilt crate's rows are.
+    CoreBifRegistry::upsert_dev_bif(&GONE, "retire_loaded_crate", 1).expect("dev row");
+
+    let beam = compile_erl_bytes(
+        &otp,
+        "retire_loaded_probe",
+        r#"
+-module(retire_loaded_probe).
+-export([entry/0, local/0, gone/0]).
+entry() -> ?MODULE:gone().
+local() -> gone().
+gone() -> 10.
+"#,
     );
-    assert_eq!(call(), 10);
-    assert_eq!(call(), 10);
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .enable_dev_reload()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(beam),
+    )
+    .expect("start dev VM");
+    let node = vm.node();
+    let call = |function: &str| -> i64 {
+        node.eval_blocking(
+            "retire_loaded_probe",
+            function,
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("call {function}: {e:?}"))
+    };
+    assert_eq!(call("entry"), 777);
+    assert_eq!(call("local"), 777);
+
+    // The loader replaced `gone/0`'s entry with the row, so no Erlang
+    // definition is left to return to: the row is kept and keeps serving.
+    let outcome = CoreBifRegistry::retire_dev_bifs("retire_loaded_crate", 2);
+    assert_eq!(outcome.kept, [("retire_loaded_probe", "gone", 0)]);
+    assert!(outcome.retired.is_empty());
+    assert_eq!(call("entry"), 777);
+    assert_eq!(call("local"), 777);
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
