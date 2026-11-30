@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! Generational dev `cdylib` registry (`DevReloadRegistry`), layout-hash diffing, and
 //! `< 200 µs` reload outcomes (`ADR 0066`).
@@ -206,7 +206,20 @@ impl DevReloadRegistry {
     }
 
     /// Attaches the host's `rustler` NIF dispatch and module/resource registration function pointers.
-    pub fn set_rustler_host_hooks(
+    ///
+    /// A `dlopen`ed leaf crate calls each nonzero address through the function
+    /// type its generated glue expects. `rustler::__private::dev_reload_registry`
+    /// builds a registry with this build's own entry points.
+    ///
+    /// # Safety
+    ///
+    /// Each address is zero or the address of the matching `rustler::__private`
+    /// host entry point of this executable: `host_dispatch_boxed_core_nif`,
+    /// `register_dev_rustler_module_init`, `register_dev_rustler_resource_init`,
+    /// `host_current_core_resource_domain`, and `host_alloc_erased_resource`, in
+    /// that order. Those functions live for the whole process.
+    #[allow(unsafe_code)]
+    pub unsafe fn set_rustler_host_hooks(
         &self,
         dispatch_fn_addr: usize,
         register_module_fn_addr: usize,

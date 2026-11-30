@@ -275,6 +275,29 @@ pub fn host_alloc_erased_resource(
     )
 }
 
+/// A dev-reload registry wired to this executable's Rustler host entry points,
+/// staging `cdylib` generations in `generations_dir`.
+#[doc(hidden)]
+#[must_use]
+pub fn dev_reload_registry(
+    generations_dir: impl Into<std::path::PathBuf>,
+) -> dev_reload::DevReloadRegistry {
+    let registry = dev_reload::DevReloadRegistry::new(generations_dir);
+    // SAFETY: these are this executable's host entry points, in the order and
+    // with the signatures `set_rustler_host_hooks` documents.
+    #[allow(unsafe_code)]
+    unsafe {
+        registry.set_rustler_host_hooks(
+            host_dispatch_boxed_core_nif as *const () as usize,
+            register_dev_rustler_module_init as *const () as usize,
+            register_dev_rustler_resource_init as *const () as usize,
+            host_current_core_resource_domain as *const () as usize,
+            host_alloc_erased_resource as *const () as usize,
+        );
+    }
+    registry
+}
+
 /// Registers or updates a `rustler::init!` module entry from a `dreamvm dev` `cdylib` generation.
 #[doc(hidden)]
 pub fn register_dev_rustler_module_init(

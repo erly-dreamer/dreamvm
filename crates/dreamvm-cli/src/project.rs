@@ -789,15 +789,7 @@ fn resolve_dream_crates_dir(work_dir: &Path) -> Result<PathBuf, String> {
 /// A dev-reload registry wired to the Rustler host entry points linked into
 /// this executable.
 pub(crate) fn new_leaf_registry(generations_dir: &Path) -> DevReloadRegistry {
-    let registry = DevReloadRegistry::new(generations_dir);
-    registry.set_rustler_host_hooks(
-        dreamvm_rustler_shim::__private::host_dispatch_boxed_core_nif as *const () as usize,
-        dreamvm_rustler_shim::__private::register_dev_rustler_module_init as *const () as usize,
-        dreamvm_rustler_shim::__private::register_dev_rustler_resource_init as *const () as usize,
-        dreamvm_rustler_shim::__private::host_current_core_resource_domain as *const () as usize,
-        dreamvm_rustler_shim::__private::host_alloc_erased_resource as *const () as usize,
-    );
-    registry
+    dreamvm_rustler_shim::__private::dev_reload_registry(generations_dir)
 }
 
 /// Load the leaf `cdylib`s named by `DREAMVM_PRELOAD_CDYLIBS` so their BIFs,

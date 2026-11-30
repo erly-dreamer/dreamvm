@@ -303,14 +303,7 @@ fn compute<'ctx, 'call, 'vm>(
 
     let work_dir = cache_root.join("dev-probe-leaf-workspace/work");
     let target_dir = cache_root.join("dev-probe-leaf-cache");
-    let registry = DevReloadRegistry::new(tmp.path().join("generations"));
-    registry.set_rustler_host_hooks(
-        rustler::__private::host_dispatch_boxed_core_nif as *const () as usize,
-        rustler::__private::register_dev_rustler_module_init as *const () as usize,
-        rustler::__private::register_dev_rustler_resource_init as *const () as usize,
-        rustler::__private::host_current_core_resource_domain as *const () as usize,
-        rustler::__private::host_alloc_erased_resource as *const () as usize,
-    );
+    let registry = rustler::__private::dev_reload_registry(tmp.path().join("generations"));
 
     // Pre-`dlopen` check: a corrupted or non-stamped `.so` on disk is rejected BEFORE `dlopen`!
     let corrupt_so = tmp.path().join("corrupt_unstamped.so");
