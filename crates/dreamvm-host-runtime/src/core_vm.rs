@@ -4751,6 +4751,7 @@ pub const OS_MON_NATIVE_CHILD_TYPES: [&str; 3] = [
 pub fn os_mon_native_child(
     type_name: &str,
     atoms: &Arc<AtomTable>,
+    dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
 ) -> Option<Box<dyn dreamvm_core_actor::ServiceHomeObj>> {
     #[cfg(feature = "os-mon")]
     {
@@ -4760,11 +4761,15 @@ pub fn os_mon_native_child(
             "dreamvm_os_mon_disksup" => CoreOsMonKind::Disk,
             _ => return None,
         };
-        Some(Box::new(CoreOsMonService::new(kind, Arc::clone(atoms))))
+        Some(Box::new(CoreOsMonService::new(
+            kind,
+            Arc::clone(atoms),
+            Arc::downgrade(dir),
+        )))
     }
     #[cfg(not(feature = "os-mon"))]
     {
-        let _ = (type_name, atoms);
+        let _ = (type_name, atoms, dir);
         None
     }
 }
@@ -4781,17 +4786,58 @@ enum CoreOsMonKind {
 struct CoreOsMonService {
     kind: CoreOsMonKind,
     atoms: Arc<AtomTable>,
+    /// Where this worker monitors its `cpu_sup:util` callers. Weak, because the
+    /// directory owns this service's process.
+    dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    /// Each monitored local caller's previous CPU sample, dropped on its `DOWN`
+    /// as `cpu_sup` does (`handle_info({'DOWN', ...})`).
     cpu_clients: std::collections::HashMap<u64, Arc<[dreamvm_bif_io::os_mon::CpuStat]>>,
 }
 
 #[cfg(feature = "os-mon")]
 impl CoreOsMonService {
-    fn new(kind: CoreOsMonKind, atoms: Arc<AtomTable>) -> Self {
+    fn new(
+        kind: CoreOsMonKind,
+        atoms: Arc<AtomTable>,
+        dir: std::sync::Weak<dreamvm_core_actor::PidSlotDirectory>,
+    ) -> Self {
         Self {
             kind,
             atoms,
+            dir,
             cpu_clients: std::collections::HashMap::new(),
         }
+    }
+
+    /// The previous CPU sample of local caller `client`, monitoring it on its
+    /// first call so its entry goes with it; `None` when it cannot be
+    /// monitored, and its utilization then starts from an empty sample.
+    fn cpu_baseline(
+        &mut self,
+        self_pid: RawWord,
+        client: RawWord,
+    ) -> Option<&mut Arc<[dreamvm_bif_io::os_mon::CpuStat]>> {
+        if client.as_pid().is_some() && !self.cpu_clients.contains_key(&client.0) {
+            let monitored = self.dir.upgrade().is_some_and(|dir| {
+                dir.send_signal(
+                    client,
+                    dreamvm_core_actor::SignalEnvelope::Monitor {
+                        observer: self_pid,
+                        monitor_ref: dreamvm_core_actor::alloc_kernel_ref_id(),
+                        named_target_atom: 0,
+                    },
+                )
+            });
+            if monitored {
+                self.cpu_clients.insert(client.0, Arc::from([]));
+            }
+        }
+        self.cpu_clients.get_mut(&client.0)
+    }
+
+    /// Drops the CPU sample of a caller whose monitor reported `DOWN`.
+    fn forget_client(&mut self, client: RawWord) {
+        self.cpu_clients.remove(&client.0);
     }
 
     fn atom_etf(name: &str) -> EtfTerm {
@@ -4864,7 +4910,12 @@ impl CoreOsMonService {
             .filter(|&v| v > 0)
     }
 
-    fn handle_call(&mut self, client_pid: RawWord, request: EtfTerm) -> (EtfTerm, Option<u32>) {
+    fn handle_call(
+        &mut self,
+        self_pid: RawWord,
+        client_pid: RawWord,
+        request: EtfTerm,
+    ) -> (EtfTerm, Option<u32>) {
         match self.kind {
             CoreOsMonKind::Cpu => {
                 if let Ok(cmd) = erly_etf::decode_string(&request) {
@@ -4915,10 +4966,11 @@ impl CoreOsMonService {
                             tail: Box::new(EtfTerm::Nil),
                         }
                     };
-                    let prev = self
-                        .cpu_clients
-                        .entry(client_pid.0)
-                        .or_insert_with(|| Arc::from([]));
+                    let mut unmonitored = Arc::from([]);
+                    let prev = match self.cpu_baseline(self_pid, client_pid) {
+                        Some(prev) => prev,
+                        None => &mut unmonitored,
+                    };
                     let reply =
                         dreamvm_bif_io::os_mon::cpu_sup_util_for_process(Some(&opts_etf), prev)
                             .unwrap_or_else(|_| {
@@ -5144,11 +5196,28 @@ fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Opt
     None
 }
 
+/// The pid in a process monitor's `{'DOWN', Ref, process, Pid, Reason}`.
+#[cfg(feature = "os-mon")]
+fn monitored_down_pid(heap: &RegionOwner, msg: RawWord, atom_down: u32) -> Option<RawWord> {
+    if msg.tag() != TAG_TUPLE {
+        return None;
+    }
+    heap.with_turn_read(msg, |read, _| {
+        let s = read.space_slice(msg.0);
+        let idx = msg.ptr_index();
+        let five = RawWord::header_payload(s.get(idx)?.0) == 5;
+        let pid = *s.get(idx + 4)?;
+        (five && s.get(idx + 1)?.as_atom() == Some(atom_down) && pid.as_pid().is_some())
+            .then_some(pid)
+    })
+    .flatten()
+}
+
 #[cfg(feature = "os-mon")]
 impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     fn step_message(
         &mut self,
-        _self_pid: RawWord,
+        self_pid: RawWord,
         msg: RawWord,
         atom_gen_call: u32,
         _atom_gen_cast: u32,
@@ -5158,6 +5227,10 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     ) -> dreamvm_core_actor::homes::ServiceTurnStep {
         use dreamvm_core_actor::homes::ServiceTurnStep;
 
+        if let Some(client) = monitored_down_pid(heap, msg, self.atoms.intern("DOWN")) {
+            self.forget_client(client);
+            return ServiceTurnStep::YieldMore;
+        }
         let atom_system = self.atoms.intern("system");
         let parsed = heap.with_turn_read(msg, |read, bw| {
             if msg.tag() != TAG_TUPLE {
@@ -5196,7 +5269,7 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
         let (reply_etf, stop_reason) = if is_system {
             (EtfTerm::Nil, None)
         } else {
-            self.handle_call(client_pid, req_etf)
+            self.handle_call(self_pid, client_pid, req_etf)
         };
 
         let reply_w = etf_to_raw_word_on_owner(heap, &self.atoms, &reply_etf);
@@ -5745,3 +5818,97 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
 pub use crate::isolate::*;
 pub use crate::snapshot::*;
 pub use dreamvm_core_code::CodePath;
+
+#[cfg(all(test, feature = "os-mon"))]
+mod os_mon_caller_tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::core_host::{CoreProcessSpec, CoreVm, CoreVmConfig};
+    use dreamvm_core_actor::homes::ServiceHomeObj as _;
+
+    /// `cpu_sup:util/0`'s request from `client`.
+    fn util_call(heap: &mut RegionOwner, atoms: &AtomTable, client: RawWord) -> RawWord {
+        let atom = |name: &str| RawWord::atom(atoms.intern(name));
+        let u = etf_to_raw_word_on_owner(
+            heap,
+            atoms,
+            &EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(b'u')],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        );
+        heap.reserve_young(4 + 3 + 4);
+        let request = heap
+            .try_alloc_tuple(&[u, atom("false"), atom("false")])
+            .expect("reserved");
+        let from = heap
+            .try_alloc_tuple2(client, RawWord::small(1))
+            .expect("reserved");
+        heap.try_alloc_tuple(&[atom("$gen_call"), from, request])
+            .expect("reserved")
+    }
+
+    /// A `cpu_sup` caller's sample lives until the caller's monitor reports it
+    /// down, as `cpu_sup` drops a client on `DOWN`.
+    #[test]
+    fn the_cpu_worker_forgets_a_caller_when_it_exits() {
+        let vm = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let inner = &vm.node().inner;
+        let (down_tx, down_rx) = mpsc::channel();
+        // Stands in for the worker's process: its mailbox gets the monitor's DOWN.
+        let (observer, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(move |ctx| async move {
+                let _ = down_tx.send(ctx.recv_raw().await);
+            }))
+            .unwrap();
+        let (client, _) = vm
+            .node()
+            .spawn_process_monitored(CoreProcessSpec::async_fn(|ctx| async move {
+                let _ = ctx.recv_raw().await;
+            }))
+            .unwrap();
+
+        let mut service = CoreOsMonService::new(
+            CoreOsMonKind::Cpu,
+            Arc::clone(&inner.atoms),
+            Arc::downgrade(&inner.dir),
+        );
+        let mut heap = RegionOwner::with_capacity(256, 16);
+        let (mut outbound, mut alias_outbound) = (Vec::new(), Vec::new());
+        let gen_call = inner.atoms.intern("$gen_call");
+        for _ in 0..2 {
+            let call = util_call(&mut heap, &inner.atoms, client.raw_pid());
+            let _ = service.step_message(
+                observer.raw_pid(),
+                call,
+                gen_call,
+                0,
+                &mut heap,
+                &mut outbound,
+                &mut alias_outbound,
+            );
+        }
+        assert_eq!(outbound.len(), 2, "both calls are answered");
+        assert_eq!(service.cpu_clients.len(), 1, "one entry per caller");
+
+        let _ = vm.node().exit_raw(client.raw_pid(), "kill");
+        let down = down_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the monitor reports the caller down");
+        let down = down.materialize_into(&mut heap);
+        let _ = service.step_message(
+            observer.raw_pid(),
+            down,
+            gen_call,
+            0,
+            &mut heap,
+            &mut outbound,
+            &mut alias_outbound,
+        );
+        assert!(service.cpu_clients.is_empty(), "the caller's entry is gone");
+        let _ = vm.stop();
+    }
+}

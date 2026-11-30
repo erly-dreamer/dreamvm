@@ -34,7 +34,9 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 
-use dreamvm_core_actor::{PendingSpawn, ServiceHomeObj, SignalEnvelope, SpawnMemOpts, SpawnTarget};
+use dreamvm_core_actor::{
+    PendingSpawn, PidSlotDirectory, ServiceHomeObj, SignalEnvelope, SpawnMemOpts, SpawnTarget,
+};
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
@@ -172,7 +174,10 @@ fn registration(name: &str) -> Option<&'static CompiledNativeChildRegistration> 
 }
 
 /// Builds the service home for a VM-provided type, or `None` for another type.
-pub type VmNativeChildStart = fn(&str, &Arc<AtomTable>) -> Option<Box<dyn ServiceHomeObj>>;
+///
+/// It receives the type name, the VM's atom table, and its process directory.
+pub type VmNativeChildStart =
+    fn(&str, &Arc<AtomTable>, &Arc<PidSlotDirectory>) -> Option<Box<dyn ServiceHomeObj>>;
 
 /// Rust children that a VM runtime itself provides to `dreamvm_native:spawn_link/2,3`.
 #[derive(Clone, Copy)]
@@ -533,7 +538,7 @@ fn start_native_child<'call>(
 
     if let Some(home) = host
         .vm_children
-        .and_then(|vm_children| (vm_children.start)(&type_name, &inner.atoms))
+        .and_then(|vm_children| (vm_children.start)(&type_name, &inner.atoms, &inner.dir))
     {
         // The process limit is reported like every other native-child limit.
         let Some((sched_id, child, slot_idx)) = inner.dir.try_reserve_pid_round_robin() else {
