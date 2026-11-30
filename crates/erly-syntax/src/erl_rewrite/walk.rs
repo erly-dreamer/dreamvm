@@ -45,6 +45,9 @@ enum FilterMode {
     /// pass guard-test filters through unchanged. Used by the boolean-op
     /// desugaring walk, matching OTP `expand_qualifiers`.
     SkipGuardTests,
+    /// Like [`FilterMode::Descend`], and additionally visit clause guard
+    /// sequences. Used by read-only scans that must see guard calls.
+    IncludeGuards,
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +73,25 @@ pub fn walk_module_bodies_no_guards(
         .forms
         .into_iter()
         .map(|form| walk_form(form, f, FilterMode::SkipGuardTests))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Module {
+        name: module.name,
+        forms,
+    })
+}
+
+/// Walk every `Expr` in `module` like [`walk_module_bodies_no_guards`], but
+/// also visit clause guard sequences and guard-test comprehension filters.
+/// For read-only scans: a pass that rewrites through this walker would change
+/// guard semantics.
+pub(crate) fn walk_module_exprs_and_guards(
+    module: Module,
+    f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+) -> Result<Module, RewriteError> {
+    let forms = module
+        .forms
+        .into_iter()
+        .map(|form| walk_form(form, f, FilterMode::IncludeGuards))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Module {
         name: module.name,
@@ -131,7 +153,7 @@ fn walk_clause(
 ) -> Result<Clause, RewriteError> {
     // Walk patterns (pattern positions accept the same grammar as exprs
     // in OTP's absform; our Expr enum covers both). Guard sequences are
-    // left intact -- they sit in a guard context that bans the call shape
+    // left intact unless the mode asks to visit them -- they sit in a guard context that bans the call shape
     // a body-position rewrite would emit, and desugaring there would
     // change silent failure into a raised exception.
     let patterns = clause
@@ -146,9 +168,24 @@ fn walk_clause(
         .map(|e| walk_expr(e, f, mode))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let guards = if mode == FilterMode::IncludeGuards {
+        clause
+            .guards
+            .into_iter()
+            .map(|alternative| {
+                alternative
+                    .into_iter()
+                    .map(|e| walk_expr(e, f, mode))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        clause.guards
+    };
+
     Ok(Clause {
         patterns,
-        guards: clause.guards,
+        guards,
         body,
         anno: clause.anno,
     })
@@ -497,7 +534,7 @@ fn walk_map_entries(
         .collect()
 }
 
-/// Walk every clause; each clause's guards are left intact regardless of mode.
+/// Walk every clause; guards are left intact except in [`FilterMode::IncludeGuards`].
 fn walk_clauses(
     clauses: Vec<Clause>,
     f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
@@ -569,7 +606,9 @@ fn walk_qualifier(
             let expr = match mode {
                 // Exhaustive walk: descend into the filter expression, matching
                 // OTP munge_qs (filter munged via munge_expr).
-                FilterMode::Descend => Box::new(walk_expr(*expr, f, mode)?),
+                FilterMode::Descend | FilterMode::IncludeGuards => {
+                    Box::new(walk_expr(*expr, f, mode)?)
+                }
                 // Boolean-op desugaring: a filter that IS a guard test stays a
                 // guard test -- desugaring `andalso`/`orelse` there would turn a
                 // silent guard failure (element excluded from the comprehension)

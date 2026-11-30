@@ -26,6 +26,7 @@
 //     - composed with DesugarBooleanOps, `true andalso X` folds to X;
 //     - fold is idempotent.
 
+use erly_etf::Term;
 use erly_symbols::Atom;
 use erly_syntax::erl_ast::{Anno, BinOpKind, Clause, Expr, Form, FunRef, Module, SpecTarget};
 use erly_syntax::erl_rewrite::{
@@ -538,6 +539,129 @@ fn rename_to_imported_function_with_unqualified_call_is_refused() {
         ),
         "renaming to a called imported function must surface RenameConflict, got {err:?}"
     );
+}
+
+fn rename_foo_to(to: &str, forms: Vec<Form>) -> Result<Module, RewriteError> {
+    RenameFunction {
+        from: FunRef {
+            name: atom("foo"),
+            arity: 1,
+        },
+        to: atom(to),
+    }
+    .run(Module {
+        name: atom("m"),
+        forms,
+    })
+}
+
+fn assert_rename_conflict(result: Result<Module, RewriteError>, what: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(RewriteError::RenameConflict {
+                pass: "RenameFunction",
+                ..
+            })
+        ),
+        "{what} must surface RenameConflict, got {result:?}"
+    );
+}
+
+#[test]
+fn rename_to_explicitly_imported_name_is_refused_without_a_call() {
+    let import = Form::Import {
+        module: atom("lists"),
+        entries: vec![FunRef {
+            name: atom("flatten"),
+            arity: 1,
+        }],
+        anno: Anno::new(1),
+    };
+    assert_rename_conflict(
+        rename_foo_to(
+            "flatten",
+            vec![import, function_form("foo", 1, vec![atom_expr("ok")])],
+        ),
+        "renaming onto an explicit import",
+    );
+}
+
+#[test]
+fn rename_to_called_bif_through_a_fun_reference_is_refused() {
+    assert_rename_conflict(
+        rename_foo_to(
+            "length",
+            vec![function_form("foo", 1, vec![fun_ref(None, "length", 1)])],
+        ),
+        "renaming onto a BIF referenced as `fun length/1`",
+    );
+}
+
+#[test]
+fn rename_to_bif_called_in_a_guard_is_refused() {
+    let guarded = Form::Function {
+        name: atom("foo"),
+        arity: 1,
+        clauses: vec![Clause {
+            patterns: vec![var_expr("L")],
+            guards: vec![vec![local_call("length", vec![var_expr("L")])]],
+            body: vec![atom_expr("ok")],
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    };
+    assert_rename_conflict(
+        rename_foo_to("length", vec![guarded]),
+        "renaming onto a BIF called in a guard",
+    );
+}
+
+#[test]
+fn rename_function_updates_on_load_and_only_self_qualified_specs() {
+    let on_load = |name: &str| Form::WildAttribute {
+        name: atom("on_load"),
+        value: Term::Tuple(vec![Term::Atom(atom(name)), Term::SmallInteger(0)]),
+        anno: Anno::new(1),
+    };
+    let spec = |target| Form::Spec {
+        target,
+        name: atom("foo"),
+        arity: 0,
+        clauses: vec![],
+        anno: Anno::new(1),
+    };
+    let rename = |forms| {
+        RenameFunction {
+            from: FunRef {
+                name: atom("foo"),
+                arity: 0,
+            },
+            to: atom("bar"),
+        }
+        .run(Module {
+            name: atom("m"),
+            forms,
+        })
+        .unwrap()
+    };
+    let out = rename(vec![
+        on_load("foo"),
+        spec(SpecTarget::Remote { module: atom("m") }),
+        spec(SpecTarget::Remote {
+            module: atom("other"),
+        }),
+        function_form("foo", 0, vec![atom_expr("ok")]),
+    ]);
+    assert_eq!(out.forms[0], on_load("bar"));
+    let Form::Spec { name, .. } = &out.forms[1] else {
+        panic!("expected spec");
+    };
+    assert_eq!(*name, atom("bar"), "self-qualified spec is renamed");
+    let Form::Spec { name, .. } = &out.forms[2] else {
+        panic!("expected spec");
+    };
+    assert_eq!(*name, atom("foo"), "another module's spec is left alone");
 }
 
 #[test]

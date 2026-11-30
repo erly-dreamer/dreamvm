@@ -2,8 +2,8 @@
 //!
 //! Renames a locally-defined function `from.name/from.arity` to
 //! `to`/`from.arity`, updating every intra-module reference: the
-//! definition form, the `-export` entry, a local `-spec` (and a
-//! self-qualified remote spec), unqualified local calls
+//! definition form, the `-export` entry, the `-on_load` target, a local
+//! `-spec` (and a self-qualified remote spec), unqualified local calls
 //! (`from.name(...)`), self-qualified calls (`ThisModule:from.name(...)`),
 //! and fun references (`fun from.name/A` and `fun ThisModule:from.name/A`).
 //!
@@ -27,12 +27,16 @@
 //!   `to`/`from.arity`, the rename would produce two definitions of the
 //!   same function -- a name capture. The pass refuses with
 //!   [`RewriteError::RenameConflict`] rather than merging them.
-//! - **No capture (non-local).** If `to`/`from.arity` is *not* locally
-//!   defined but resolves to a non-local binding the module actually
-//!   calls unqualified -- an auto-imported `erlang` BIF, or a function
-//!   brought in by `-import(M, [to/from.arity])` -- then introducing a
-//!   local `to`/`from.arity` via the rename would silently redirect
-//!   those call sites from the BIF / import to the renamed function. The
+//! - **No capture (import).** If the module has
+//!   `-import(M, [to/from.arity])`, the rename would define an imported
+//!   function locally, which the Erlang linter rejects whether or not
+//!   anything calls it. The pass refuses with
+//!   [`RewriteError::RenameConflict`].
+//! - **No capture (BIF).** If `to`/`from.arity` is an auto-imported
+//!   `erlang` BIF that the module actually uses unqualified -- as a call
+//!   (including in a guard) or a `fun to/A` reference -- then introducing
+//!   a local `to`/`from.arity` via the rename would silently redirect
+//!   those uses from the BIF to the renamed function. The
 //!   pass refuses with [`RewriteError::RenameConflict`] rather than
 //!   silently recapturing them. The auto-import set is transcribed from
 //!   OTP's `erl_internal:bif/2` (see [`crate::erl_rewrite::bif`]).
@@ -45,11 +49,12 @@
 //! `ThisModule:from.name/A` are not visible here.
 
 use crate::erl_ast::{Expr, Form, FunRef, Module, SpecTarget};
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 use crate::erl_rewrite::error::RewriteError;
 use crate::erl_rewrite::pass::Pass;
-use crate::erl_rewrite::walk::walk_module_bodies_no_guards;
+use crate::erl_rewrite::walk::{walk_module_bodies_no_guards, walk_module_exprs_and_guards};
 
 /// Renames a local function's name, preserving arity and updating every
 /// intra-module reference.
@@ -95,22 +100,35 @@ impl Pass for RenameFunction {
             });
         }
 
-        // Refuse a rename whose target `To/A` would recapture unqualified
-        // call sites that currently resolve to a *non-local* binding: an
-        // auto-imported `erlang` BIF, or a function brought in by
-        // `-import(M, [To/A])`. Introducing a local `To/A` via the rename
-        // would silently redirect `To(...)` calls from that binding to the
-        // renamed function -- a silent miscompile. (If `To/A` were locally
-        // defined the collision check above would already have fired, so
-        // here `To/A` is necessarily non-local.)
+        // An explicit `-import(M, [To/A])` cannot coexist with a local
+        // definition of `To/A` whether or not anything calls it
+        // (`erl_lint` reports `define_import`), so refuse outright.
+        let imports_target = module.forms.iter().any(|f| {
+            matches!(
+                f,
+                Form::Import { entries, .. }
+                    if entries.iter().any(|e| e.name == self.to && e.arity == self.from.arity)
+            )
+        });
+        if imports_target {
+            return Err(RewriteError::RenameConflict {
+                pass: "RenameFunction",
+                reason: format!(
+                    "module imports {}/{}; renaming {}/{} to it would define an imported \
+                     function locally",
+                    self.to, self.from.arity, self.from.name, self.from.arity
+                ),
+            });
+        }
+
+        // Refuse a rename whose target `To/A` is an auto-imported `erlang`
+        // BIF the module actually calls unqualified (in a body, a fun
+        // reference, or a guard): introducing a local `To/A` would silently
+        // redirect those uses from the BIF to the renamed function. (If
+        // `To/A` were locally defined the collision check above would
+        // already have fired, so here `To/A` is necessarily non-local.)
         let to_resolves_nonlocal =
-            module.forms.iter().any(|f| {
-                matches!(
-                    f,
-                    Form::Import { entries, .. }
-                        if entries.iter().any(|e| e.name == self.to && e.arity == self.from.arity)
-                )
-            }) || crate::erl_rewrite::bif::is_auto_imported_bif(&self.to, self.from.arity);
+            crate::erl_rewrite::bif::is_auto_imported_bif(&self.to, self.from.arity);
 
         self.apply_rename(module, to_resolves_nonlocal)
     }
@@ -134,32 +152,52 @@ impl RenameFunction {
         let forms = module
             .forms
             .into_iter()
-            .map(|form| self.rename_form(form))
+            .map(|form| self.rename_form(form, &self_name))
             .collect::<Vec<_>>();
         let module = Module {
             name: module.name,
             forms,
         };
 
+        // Guard sequences are not rewritten, but a guard call of the target
+        // would also be recaptured (`erl_lint` rejects a local function that
+        // clashes with a guard BIF), so scan them without changing them.
+        let module = if reject_nonlocal_capture {
+            walk_module_exprs_and_guards(module, &mut |expr| {
+                if self.is_unqualified_target_use(&expr) {
+                    return Err(self.nonlocal_capture_error());
+                }
+                Ok(expr)
+            })?
+        } else {
+            module
+        };
+
         // Expression-level rename of call and fun-reference sites.
-        walk_module_bodies_no_guards(module, &mut |expr| {
-            if reject_nonlocal_capture && self.is_unqualified_target_call(&expr) {
-                return Err(self.nonlocal_capture_error());
-            }
-            Ok(self.rename_expr(expr, &self_name))
-        })
+        walk_module_bodies_no_guards(module, &mut |expr| Ok(self.rename_expr(expr, &self_name)))
     }
 
-    fn is_unqualified_target_call(&self, expr: &Expr) -> bool {
-        matches!(
-            expr,
-            Expr::Call { callee, args, .. }
-                if args.len() as u32 == self.from.arity
+    /// An unqualified call or `fun To/A` reference that resolves to the
+    /// non-local binding of the target name.
+    fn is_unqualified_target_use(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Call { callee, args, .. } => {
+                args.len() as u32 == self.from.arity && Self::is_atom(callee, &self.to)
+            }
+            Expr::LocalFun {
+                module: None,
+                name,
+                arity,
+                ..
+            } => {
+                Self::is_atom(name, &self.to)
                     && matches!(
-                        callee.as_ref(),
-                        Expr::Atom { value, .. } if *value == self.to
+                        arity.as_ref(),
+                        Expr::Integer { value, .. } if *value == self.from.arity as i64
                     )
-        )
+            }
+            _ => false,
+        }
     }
 
     fn nonlocal_capture_error(&self) -> RewriteError {
@@ -183,7 +221,7 @@ impl RenameFunction {
         )
     }
 
-    fn rename_form(&self, form: Form) -> Form {
+    fn rename_form(&self, form: Form, self_name: &Atom) -> Form {
         match form {
             Form::Function {
                 name,
@@ -211,7 +249,11 @@ impl RenameFunction {
                 anno,
             } if name == self.from.name
                 && arity == self.from.arity
-                && matches!(target, SpecTarget::Local | SpecTarget::Remote { .. }) =>
+                && match &target {
+                    SpecTarget::Local => true,
+                    SpecTarget::Remote { module } => module == self_name,
+                    SpecTarget::Callback => false,
+                } =>
             {
                 Form::Spec {
                     target,
@@ -220,6 +262,23 @@ impl RenameFunction {
                     clauses,
                     anno,
                 }
+            }
+            // `-on_load(from/0)`: the attribute value is `{Name, 0}`.
+            Form::WildAttribute { name, value, anno }
+                if name.as_str() == "on_load" && self.from.arity == 0 =>
+            {
+                let names_from = matches!(
+                    &value,
+                    Term::Tuple(items)
+                        if matches!(items.as_slice(),
+                            [Term::Atom(a), Term::SmallInteger(0)] if *a == self.from.name)
+                );
+                let value = if names_from {
+                    Term::Tuple(vec![Term::Atom(self.to.clone()), Term::SmallInteger(0)])
+                } else {
+                    value
+                };
+                Form::WildAttribute { name, value, anno }
             }
             other => other,
         }
