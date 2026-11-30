@@ -242,6 +242,12 @@ boundary costs, and profiling workflows, see
 [Profiling](operations/profiling.md). Do not use an old milestone ratio or a
 microbenchmark as a general workload claim.
 
+File I/O runs on the scheduler of the process that asks for it. This covers
+`file` reads and writes and `socket:sendfile/2,3,4,5` from a disk file. OTP
+runs these on its dirty I/O schedulers instead. On a slow filesystem, a read
+that waits on the disk can delay the other processes on that scheduler until
+it returns.
+
 ## Not currently supported
 
 - General C NIF ABI compatibility.
