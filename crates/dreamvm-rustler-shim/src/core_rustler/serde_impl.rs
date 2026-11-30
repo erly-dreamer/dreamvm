@@ -657,6 +657,14 @@ impl<const N: usize> RawWordBuf<N> {
             Self::Heap(v) => v.as_slice(),
         }
     }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [RawWord] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
 }
 
 /// Sequence / Tuple / Record serializer state backed by a stack-inline buffer (`<= 16` items).
@@ -781,7 +789,8 @@ fn build_map_bulk<'a>(
 /// Map / Elixir Struct serializer state backed by stack-inline buffers (`<= 32` entries).
 pub struct CoreMapSerializer<'a> {
     ser: Serializer<'a>,
-    is_struct: bool,
+    /// The `__struct__` key and the struct name a struct adds after its fields.
+    struct_marker: Option<(RawWord, RawWord)>,
     keys: RawWordBuf<INLINE_MAP_CAP>,
     vals: RawWordBuf<INLINE_MAP_CAP>,
 }
@@ -791,27 +800,23 @@ impl<'a> MapSerializer<'a> {
     #[inline]
     fn new(ser: Serializer<'a>, len: Option<usize>, struct_name: Option<Term<'a>>) -> Self {
         let cap = len.unwrap_or(0) + usize::from(struct_name.is_some());
-        let mut keys = RawWordBuf::with_capacity(cap);
-        let mut vals = RawWordBuf::with_capacity(cap);
-        let is_struct = if let Some(name) = struct_name {
-            let struct_key_raw = ser
+        // Interned up front so a field spelled `__struct__` encodes to the
+        // same atom key, as it does in any VM that has Elixir loaded.
+        let struct_marker = struct_name.map(|name| {
+            let key = ser
                 .env
                 .0
                 .bridge
                 .intern_atom("__struct__")
                 .map(RawWord::atom)
                 .unwrap_or_else(|_| atoms::__struct__().to_term(ser.env).raw);
-            keys.push(struct_key_raw);
-            vals.push(name.raw);
-            true
-        } else {
-            false
-        };
+            (key, name.raw)
+        });
         Self {
             ser,
-            is_struct,
-            keys,
-            vals,
+            struct_marker,
+            keys: RawWordBuf::with_capacity(cap),
+            vals: RawWordBuf::with_capacity(cap),
         }
     }
 
@@ -819,9 +824,20 @@ impl<'a> MapSerializer<'a> {
         build_map_bulk(self.ser.env, &self.keys, &self.vals, Error::InvalidMap)
     }
 
-    fn finish_struct(self) -> Result<Term<'a>, Error> {
-        if !self.is_struct {
-            return Err(Error::ExpectedStructName);
+    /// Adds the `__struct__` marker after the fields, as Rustler's `map_put`
+    /// does: it replaces one field with the same key. Two such fields stay
+    /// duplicate keys, which refuse the map.
+    fn finish_struct(mut self) -> Result<Term<'a>, Error> {
+        let (marker, name) = self.struct_marker.ok_or(Error::ExpectedStructName)?;
+        if self.keys.len() != self.vals.len() {
+            return Err(Error::InvalidStruct);
+        }
+        match self.keys.as_slice().iter().position(|&k| k == marker) {
+            Some(pos) => self.vals.as_mut_slice()[pos] = name,
+            None => {
+                self.keys.push(marker);
+                self.vals.push(name);
+            }
         }
         build_map_bulk(self.ser.env, &self.keys, &self.vals, Error::InvalidStruct)
     }
@@ -861,15 +877,14 @@ impl<'a> ser::SerializeStruct for MapSerializer<'a> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Error> {
-        let key_term = atoms::str_to_term(&self.ser.env, key).or(Err(Error::InvalidStructKey))?;
-        let val = value.serialize(self.ser)?;
-        // Rustler adds the struct marker after the fields, so the marker
-        // replaces a field that encodes to the same key.
-        if self.is_struct && self.keys.as_slice().first() == Some(&key_term.raw) {
-            return Ok(());
+        // A field whose value failed leaves its key unpaired, and the struct
+        // cannot complete.
+        if self.keys.len() != self.vals.len() {
+            return Err(Error::InvalidStruct);
         }
+        let key_term = atoms::str_to_term(&self.ser.env, key).or(Err(Error::InvalidStructKey))?;
         self.keys.push(key_term.raw);
-        self.vals.push(val.raw);
+        self.vals.push(value.serialize(self.ser)?.raw);
         Ok(())
     }
 
@@ -2106,25 +2121,82 @@ mod tests {
     }
 
     #[test]
-    fn struct_field_whose_value_fails_does_not_shift_later_fields() {
-        struct SkipsFailedField;
+    fn struct_with_a_failed_field_does_not_complete() {
+        struct ContinuesAfterFailure {
+            next_field_refused: core::cell::Cell<bool>,
+        }
 
-        impl Serialize for SkipsFailedField {
+        impl Serialize for ContinuesAfterFailure {
             fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
                 use ser::SerializeStruct as _;
-                let mut st = s.serialize_struct("SkipsFailedField", 2)?;
+                let mut st = s.serialize_struct("ContinuesAfterFailure", 2)?;
                 let _ = st.serialize_field("dropped", &FailingValue);
-                st.serialize_field("kept", &2_i64)?;
+                let next = st.serialize_field("kept", &2_i64);
+                self.next_field_refused.set(next.is_err());
+                st.end()
+            }
+        }
+
+        struct EndsAfterFailure;
+
+        impl Serialize for EndsAfterFailure {
+            fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use ser::SerializeStruct as _;
+                let mut st = s.serialize_struct("EndsAfterFailure", 1)?;
+                let _ = st.serialize_field("dropped", &FailingValue);
                 st.end()
             }
         }
 
         with_serde_env(|env| {
-            let term = to_term(env, SkipsFailedField).expect("struct encodes");
-            let kept = str_to_term_or_bin(&env, "kept").unwrap();
-            let dropped = str_to_term_or_bin(&env, "dropped").unwrap();
-            assert_eq!(term.map_get(kept).unwrap().decode::<i64>().unwrap(), 2);
-            assert!(term.map_get(dropped).is_err());
+            // Rustler leaves the failed field's key pending, so the struct
+            // never completes; the shim reports that instead of panicking.
+            let continues = ContinuesAfterFailure {
+                next_field_refused: core::cell::Cell::new(false),
+            };
+            assert_eq!(to_term(env, &continues).err(), Some(Error::InvalidStruct));
+            assert!(continues.next_field_refused.get());
+            assert_eq!(
+                to_term(env, EndsAfterFailure).err(),
+                Some(Error::InvalidStruct)
+            );
+        });
+    }
+
+    #[test]
+    fn two_fields_named_like_the_marker_are_duplicate_keys() {
+        struct TwoMarkers;
+
+        impl Serialize for TwoMarkers {
+            fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use ser::SerializeStruct as _;
+                let mut st = s.serialize_struct("Elixir.TwoMarkers", 2)?;
+                st.serialize_field("__struct__", "Elixir.A")?;
+                st.serialize_field("__struct__", "Elixir.B")?;
+                st.end()
+            }
+        }
+
+        with_serde_env(|env| {
+            assert_eq!(to_term(env, TwoMarkers).err(), Some(Error::InvalidStruct));
+        });
+    }
+
+    #[test]
+    fn map_with_a_key_but_no_value_does_not_complete() {
+        struct KeyOnly;
+
+        impl Serialize for KeyOnly {
+            fn serialize<S: ser::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use ser::SerializeMap as _;
+                let mut map = s.serialize_map(Some(1))?;
+                map.serialize_key(&1_i64)?;
+                map.end()
+            }
+        }
+
+        with_serde_env(|env| {
+            assert_eq!(to_term(env, KeyOnly).err(), Some(Error::InvalidMap));
         });
     }
 }
