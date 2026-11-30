@@ -2522,6 +2522,10 @@ impl VmIsolate {
     /// Spawns `module:function(args...)` on the cluster and drives it
     /// until completion or VM halt.
     ///
+    /// References keep their identity across this boundary in both
+    /// directions: one naming this VM's node and creation is a local
+    /// reference, any other stays foreign, and every number is preserved.
+    ///
     /// # Errors
     ///
     /// Returns [`IsolateBootError`] if native compilation fails or `max_turns` is exceeded.
@@ -3372,11 +3376,19 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
     }
 }
 
+/// This VM's node name and creation as its node table records them, or
+/// `nonode@nohost` with creation `0` before the VM is named.
+fn local_node_identity(nodes: &dreamvm_core_word::NodeIdentityTable) -> (String, u32) {
+    nodes
+        .local()
+        .unwrap_or_else(|| ("nonode@nohost".to_owned(), 0))
+}
+
 /// The VM term for host reference `r`, keeping every number it carries. A
-/// `nonode@nohost` reference (this converter's local node, as for pids) of at
-/// most three numbers, whose first is in OTP's local range, is a local
-/// reference term as OTP's decoder makes it; any other stays foreign, so no
-/// two distinct references import as the same term.
+/// reference naming this VM's node and creation, of at most three numbers
+/// whose first is in OTP's local range, is a local reference term as OTP's
+/// decoder makes it; any other stays foreign, so no two distinct references
+/// import as the same term.
 fn ref_identity(
     nodes: &dreamvm_core_word::NodeIdentityTable,
     r: &erly_symbols::Ref,
@@ -3385,8 +3397,9 @@ fn ref_identity(
     dreamvm_core_word::erly_bridge::BridgeError,
 > {
     use dreamvm_core_word::erly_bridge::{erly_ref_to_external_identity, erly_ref_to_identity};
+    let (node, creation) = local_node_identity(nodes);
     if r.ids().len() <= 3
-        && let Ok(local) = erly_ref_to_identity(nodes, "nonode@nohost", 0, r)
+        && let Ok(local) = erly_ref_to_identity(nodes, &node, creation, r)
     {
         return Ok(local);
     }
@@ -3634,14 +3647,15 @@ pub(crate) fn raw_word_to_etf_with_code(
             HDR_LOCAL_REF | HDR_EXTERNAL_ID => {
                 if let Some(nodes) = atoms.node_table()
                     && let Some(words) = s.get(idx..)
-                    && let Ok(r) = dreamvm_core_word::erly_bridge::identity_to_erly_ref(
-                        nodes,
-                        &Atom::known("nonode@nohost"),
-                        0,
-                        words,
-                    )
                 {
-                    return EtfTerm::Reference(r);
+                    let (node, creation) = local_node_identity(nodes);
+                    if let Ok(node) = Atom::from_utf8(node.as_bytes())
+                        && let Ok(r) = dreamvm_core_word::erly_bridge::identity_to_erly_ref(
+                            nodes, &node, creation, words,
+                        )
+                    {
+                        return EtfTerm::Reference(r);
+                    }
                 }
             }
             HDR_CLOSURE => {
@@ -5426,6 +5440,55 @@ mod tests {
             round_trip(&reference("nonode@nohost", 0, &[7])),
             reference("nonode@nohost", 0, &[7, 0, 0])
         );
+    }
+
+    /// On a named VM, a reference naming that node and creation imports as a
+    /// local reference term and a local reference term exports with that
+    /// identity, while a `nonode@nohost` reference stays foreign.
+    #[test]
+    fn named_vm_references_carry_its_node_identity() {
+        let cs = CodeServer::new();
+        let atoms = AtomTable::with_bootstrap();
+        atoms.attach_node_table(Arc::clone(&cs.nodes));
+        cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
+            &atoms, "vm@host", 7,
+        ));
+        let lits = cs.global_literals();
+        let reference = |node: &'static str, creation: u32, ids: &[u32]| {
+            EtfTerm::Reference(EtfRef::new(Atom::known(node), creation, ids).expect("ref"))
+        };
+        let subtag = |term: &EtfTerm| {
+            let mut owner = RegionOwner::with_literals(256, 64, lits.clone());
+            let w = etf_to_raw_word_in_fresh_owner(&mut owner, &atoms, term);
+            owner
+                .with_turn_read(w, |read, _| {
+                    HeaderWord(read.space_slice(w.0)[w.ptr_index()].0).subtag_raw()
+                })
+                .expect("turn read")
+        };
+        let round_trip = |term: &EtfTerm| {
+            detached_to_etf_with_code(&etf_to_detached(&atoms, &lits, term), &atoms, &lits, None)
+        };
+
+        let own = reference("vm@host", 7, &[5, 0, 16_384]);
+        assert_eq!(
+            subtag(&own),
+            HDR_LOCAL_REF,
+            "this node's reference is local"
+        );
+        assert_eq!(
+            round_trip(&own),
+            own,
+            "a local reference exports as vm@host/7"
+        );
+
+        let unnamed = reference("nonode@nohost", 0, &[5, 0, 16_384]);
+        assert_eq!(
+            subtag(&unnamed),
+            HDR_EXTERNAL_ID,
+            "another identity stays foreign"
+        );
+        assert_eq!(round_trip(&unnamed), unnamed);
     }
 
     fn otp_code_path() -> CodePath {
