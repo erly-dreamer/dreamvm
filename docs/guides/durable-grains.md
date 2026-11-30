@@ -452,10 +452,17 @@ handle_cast(passivate_now, Count) ->
 - `effect(Label, Fun)`: run `Fun`, journal its return value, and replay the
   recorded result during `journal` crash recovery (pass a deterministic
   idempotency key for external side effects in case a crash occurs before the
-  journal commits).
+  journal commits). Recovery replays committed turns without running `Fun`,
+  outbound `call/2,3`, `cast/2`, `persist`, or reminder changes again; a
+  replayed turn that asks for different effects than it recorded fails
+  activation with `{error, {replay_diverged, TurnSeq}}`. A turn interrupted before it
+  committed replays its recorded effects, runs the rest live, and commits once.
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
   manage durable timers from inside a grain turn.
 - `passivate()`: request cooperative passivation after the current turn commits.
+  If the passivation snapshot cannot be written, the grain keeps running with
+  its unsaved state and a blocking passivation request returns the storage
+  error.
 - `drain(TargetNode)`: migrate active local grains smoothly to `TargetNode`
   without dropping queued calls or casts.
 - `rewrite(GrainType)`: compact stored old-schema snapshots and journals to the

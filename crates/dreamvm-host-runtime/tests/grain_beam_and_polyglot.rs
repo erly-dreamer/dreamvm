@@ -1999,6 +1999,297 @@ fn beam_rewrite_replaces_snapshot_and_journal_together() {
 }
 
 // ============================================================================
+// Durable BEAM grain turns: reminder occurrences, failed passivation, replay
+// ============================================================================
+
+const REM_TWICE_ERL: &str = r#"
+-module(rem_twice).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2, arm/0, hits/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, N}) -> {ok, N}.
+
+handle_call(arm, _From, N) ->
+    Now = erlang:system_time(millisecond),
+    {ok, _} = dreamvm_grain:schedule_reminder(tick, {repeating, Now, 1000}, tick),
+    {reply, ok, N};
+handle_call(hits, _From, N) -> {reply, N}.
+
+handle_reminder(_Reminder, N) -> {ok, N + 1}.
+
+arm() ->
+    ok = dreamvm_grain:register_type(rem_twice, #{durability => snapshot}),
+    dreamvm_grain:call({rem_twice, <<"r">>}, arm).
+
+hits() -> dreamvm_grain:call({rem_twice, <<"r">>}, hits).
+"#;
+
+fn term_int(term: &Term) -> Option<i64> {
+    match term {
+        Term::SmallInteger(n) => Some(i64::from(*n)),
+        Term::Integer(n) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+fn eval_int(vm: &mut VmIsolate, module: &str, func: &str) -> i64 {
+    match vm
+        .run_scheduled_etf(module, func, &[])
+        .unwrap_or_else(|e| panic!("{module}:{func}/0 VM error: {e}"))
+    {
+        ExecOutcome::Value(ref term) if term_int(term).is_some() => term_int(term).unwrap(),
+        other => panic!("expected an integer from {module}:{func}/0, got {other:?}"),
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Each occurrence of a repeating reminder runs its callback.
+#[test]
+fn beam_repeating_reminder_runs_every_occurrence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("rem_twice", REM_TWICE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+
+    assert_eval_ok(&mut vm, "rem_twice", "arm");
+    let armed_at = now_epoch_ms();
+    assert_eq!(host.tick_due_reminders(armed_at + 100), 1);
+    assert_eq!(eval_int(&mut vm, "rem_twice", "hits"), 1);
+    assert_eq!(host.tick_due_reminders(armed_at + 1_200), 1);
+    assert_eq!(
+        eval_int(&mut vm, "rem_twice", "hits"),
+        2,
+        "second occurrence"
+    );
+}
+
+const SNAP_KEEPER_ERL: &str = r#"
+-module(snap_keeper).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, seed/0, get/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, N}) -> {ok, N}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(get, _From, S) -> {reply, S}.
+
+seed() ->
+    ok = dreamvm_grain:register_type(snap_keeper, #{durability => snapshot}),
+    5 = dreamvm_grain:call({snap_keeper, <<"k">>}, {add, 5}),
+    ok.
+
+get() -> dreamvm_grain:call({snap_keeper, <<"k">>}, get).
+"#;
+
+/// A passivation whose snapshot write fails reports the failure and keeps the grain, with
+/// its unsaved state, running.
+#[test]
+fn beam_passivation_keeps_the_grain_when_its_snapshot_write_fails() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("snap_keeper", SNAP_KEEPER_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let key = GrainKey::from_static("snap_keeper", "k");
+    let timeout = Duration::from_secs(2);
+
+    assert_eval_ok(&mut vm, "snap_keeper", "seed");
+    store.faults().inject(
+        Some(FaultOp::PutSnapshot),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("snapshot write failed".into()),
+    );
+    assert!(host.passivate_grain_blocking(&key, timeout).is_err());
+    assert_eq!(eval_int(&mut vm, "snap_keeper", "get"), 5, "still running");
+
+    host.passivate_grain_blocking(&key, timeout)
+        .expect("passivate after the store recovers");
+    assert_eq!(eval_int(&mut vm, "snap_keeper", "get"), 5, "restored");
+}
+
+const REPLAY_PROBE_ERL: &str = r#"
+-module(replay_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_cast/2]).
+-export([register/0, work/0, get/0, pings/0, runs/1]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(work, _From, S) ->
+    A = dreamvm_grain:effect(first, fun() -> bump(first), 7 end),
+    B = dreamvm_grain:effect(second, fun() -> bump(second), 8 end),
+    {reply, {A, B}, {A, B}};
+handle_call(notify, _From, S) ->
+    ok = dreamvm_grain:cast({replay_probe, <<"pings">>}, ping),
+    {reply, ok, S};
+handle_call(get, _From, S) -> {reply, S}.
+
+handle_cast(ping, N) -> {noreply, N + 1}.
+
+bump(Name) ->
+    Key = {?MODULE, Name},
+    persistent_term:put(Key, persistent_term:get(Key, 0) + 1).
+
+register() ->
+    dreamvm_grain:register_type(replay_probe, #{durability => journal}).
+
+work() -> dreamvm_grain:call({replay_probe, <<"w">>}, get).
+get() -> dreamvm_grain:call({replay_probe, <<"n">>}, get).
+pings() -> dreamvm_grain:call({replay_probe, <<"pings">>}, get).
+runs(Name) -> persistent_term:get({?MODULE, Name}, 0).
+"#;
+
+/// Seed one journaled `turn` for `id` straight into `store`, as a crash would leave it.
+fn seed_replay_probe_turn(
+    store: &InMemoryGrainStore,
+    id: &str,
+    request: &str,
+    effects: &[i64],
+    committed: bool,
+) {
+    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord, JournalTurnKind};
+    use dreamvm_host_runtime::grain_host::encode_grain_bytes;
+
+    let key = GrainKey::from_static("replay_probe", id);
+    let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+    let mut records = vec![JournalRecord::TurnStart {
+        turn_seq: 1,
+        schema: 1,
+        request_id: None,
+        kind: JournalTurnKind::Call,
+        payload: encode_grain_bytes(&Atom::known(request)).unwrap(),
+    }];
+    for (idx, value) in effects.iter().enumerate() {
+        records.push(JournalRecord::EffectCompletion {
+            turn_seq: 1,
+            effect_idx: idx as u32,
+            result_bytes: encode_grain_bytes(value).unwrap(),
+        });
+    }
+    if committed {
+        records.push(JournalRecord::TurnCommit {
+            turn_seq: 1,
+            reply_bytes: Vec::new(),
+        });
+    }
+    store
+        .append_journal(&key, epoch, &records)
+        .expect("seed journal");
+}
+
+fn replay_probe_runs(vm: &mut VmIsolate, effect: &str) -> i64 {
+    match vm
+        .run_scheduled_etf("replay_probe", "runs", &[Term::Atom(Atom::known(effect))])
+        .expect("runs")
+    {
+        ExecOutcome::Value(ref term) if term_int(term).is_some() => term_int(term).unwrap(),
+        other => panic!("expected a run count, got {other:?}"),
+    }
+}
+
+fn replay_probe_vm(tmp: &Path) -> (VmIsolate, Arc<GrainHost>, Arc<InMemoryGrainStore>) {
+    let ebin = compile_erl_batch(tmp, &[("replay_probe", REPLAY_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    assert_eval_ok(&mut vm, "replay_probe", "register");
+    (vm, host, store)
+}
+
+/// Replaying a committed turn runs none of its effects: a cast is not sent again, and an
+/// effect the turn never recorded fails the activation instead of running.
+#[test]
+fn beam_committed_replay_runs_no_live_effects() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut vm, _host, store) = replay_probe_vm(tmp.path());
+
+    seed_replay_probe_turn(&store, "n", "notify", &[], true);
+    assert_eq!(eval_int(&mut vm, "replay_probe", "get"), 0);
+    assert_eq!(
+        eval_int(&mut vm, "replay_probe", "pings"),
+        0,
+        "cast sent again"
+    );
+
+    seed_replay_probe_turn(&store, "w", "work", &[7], true);
+    match vm
+        .run_scheduled_etf("replay_probe", "work", &[])
+        .expect("work")
+    {
+        ExecOutcome::Value(Term::Tuple(ref items)) if matches!(items.first(), Some(Term::Atom(a)) if a.as_str() == "error") =>
+            {}
+        other => panic!("expected the diverged replay to fail activation, got {other:?}"),
+    }
+    assert_eq!(
+        replay_probe_runs(&mut vm, "second"),
+        0,
+        "unrecorded effect ran"
+    );
+}
+
+/// The interrupted last turn resumes once: recorded effects replay, later effects run
+/// live and are journaled with the turn's commit, so the next activation runs none.
+#[test]
+fn beam_interrupted_turn_commits_when_it_resumes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut vm, host, store) = replay_probe_vm(tmp.path());
+    let key = GrainKey::from_static("replay_probe", "w");
+
+    seed_replay_probe_turn(&store, "w", "work", &[7], false);
+    match vm
+        .run_scheduled_etf("replay_probe", "work", &[])
+        .expect("work")
+    {
+        ExecOutcome::Value(Term::Tuple(ref items)) => {
+            assert_eq!(
+                items.iter().map(term_int).collect::<Vec<_>>(),
+                [Some(7), Some(8)]
+            );
+        }
+        other => panic!("expected the resumed turn's state, got {other:?}"),
+    }
+    assert_eq!(
+        replay_probe_runs(&mut vm, "first"),
+        0,
+        "recorded effect ran"
+    );
+    assert_eq!(replay_probe_runs(&mut vm, "second"), 1);
+
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    match vm
+        .run_scheduled_etf("replay_probe", "work", &[])
+        .expect("work")
+    {
+        ExecOutcome::Value(Term::Tuple(ref items)) => {
+            assert_eq!(
+                items.iter().map(term_int).collect::<Vec<_>>(),
+                [Some(7), Some(8)]
+            );
+        }
+        other => panic!("expected the committed turn's state, got {other:?}"),
+    }
+    assert_eq!(
+        replay_probe_runs(&mut vm, "second"),
+        1,
+        "ran again on reactivation"
+    );
+}
+
+// ============================================================================
 // `Availability` branch activation on a node that is back in the majority
 // ============================================================================
 

@@ -51,8 +51,8 @@
     '__actor_set_branch_replay__'/2,
     '__actor_commit_merged_branches__'/3,
     '__actor_init_state__'/2,
-    '__actor_begin_replay_turn__'/3,
-    '__actor_finish_replay_turn__'/3,
+    '__actor_begin_replay_turn__'/2,
+    '__actor_finish_replay_turn__'/4,
     '__actor_mark_ready__'/1,
     '__actor_begin_turn__'/2,
     '__actor_commit_turn__'/5,
@@ -701,36 +701,29 @@ replay_committed_turns(
     InitToken,
     Module,
     TargetSchema,
-    [{TurnSeq, EntrySchema, KindAtom, RawPayload, Effects} | Rest]
+    [{TurnSeq, EntrySchema, KindAtom, RawPayload, _Effects} | Rest]
 ) ->
     case upcast_entry_chain(Module, EntrySchema, TargetSchema, RawPayload) of
         {error, _} = Err ->
             Err;
         {ok, Payload} ->
-            {ok, CurState} = '__actor_begin_replay_turn__'(InitToken, TurnSeq, Effects),
-            case invoke_turn_callback(Module, KindAtom, Payload, replay, CurState) of
-                {reply_with_state, _Rep, NewState} ->
-                    case '__actor_finish_replay_turn__'(InitToken, with_state, NewState) of
-                        ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
-                        {error, _} = E -> E
-                    end;
-                {noreply_with_state, NewState} ->
-                    case '__actor_finish_replay_turn__'(InitToken, with_state, NewState) of
-                        ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
-                        {error, _} = E -> E
-                    end;
-                {reply_keep_state, _Rep} ->
-                    case '__actor_finish_replay_turn__'(InitToken, keep_state, none) of
-                        ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
-                        {error, _} = E -> E
-                    end;
-                noreply_keep_state ->
-                    case '__actor_finish_replay_turn__'(InitToken, keep_state, none) of
-                        ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
-                        {error, _} = E -> E
-                    end;
-                {turn_error, Reason} ->
-                    {error, Reason}
+            {ok, CurState} = '__actor_begin_replay_turn__'(InitToken, TurnSeq),
+            Finished =
+                case invoke_turn_callback(Module, KindAtom, Payload, replay, CurState) of
+                    {reply_with_state, Rep, NewState} ->
+                        '__actor_finish_replay_turn__'(InitToken, with_state, NewState, {reply, Rep});
+                    {noreply_with_state, NewState} ->
+                        '__actor_finish_replay_turn__'(InitToken, with_state, NewState, noreply);
+                    {reply_keep_state, Rep} ->
+                        '__actor_finish_replay_turn__'(InitToken, keep_state, none, {reply, Rep});
+                    noreply_keep_state ->
+                        '__actor_finish_replay_turn__'(InitToken, keep_state, none, noreply);
+                    {turn_error, Reason} ->
+                        {error, Reason}
+                end,
+            case Finished of
+                ok -> replay_committed_turns(InitToken, Module, TargetSchema, Rest);
+                {error, _} = E -> E
             end
     end.
 
@@ -858,8 +851,11 @@ try_run_passivate(InitToken, Module, Force, NowMonoMs, DoneToken) ->
                         CurState
                 end,
             DrainedEnvIds = drain_mailbox_envs([]),
-            _ = '__actor_finalize_passivate__'(InitToken, FinalState, DrainedEnvIds, DoneToken),
-            stop
+            case '__actor_finalize_passivate__'(InitToken, FinalState, DrainedEnvIds, DoneToken) of
+                %% The snapshot write failed: the grain keeps serving its unsaved state.
+                keep_running -> continue;
+                _ -> stop
+            end
     end.
 
 drain_mailbox_envs(Acc) ->
@@ -897,8 +893,8 @@ drain_mailbox_envs(Acc) ->
 '__actor_set_branch_replay__'(_InitToken, _Effects) -> erlang:nif_error(undef).
 '__actor_commit_merged_branches__'(_InitToken, _Winner, _BranchIds) -> erlang:nif_error(undef).
 '__actor_init_state__'(_InitToken, _State) -> erlang:nif_error(undef).
-'__actor_begin_replay_turn__'(_InitToken, _TurnSeq, _Effects) -> erlang:nif_error(undef).
-'__actor_finish_replay_turn__'(_InitToken, _Tag, _MaybeState) -> erlang:nif_error(undef).
+'__actor_begin_replay_turn__'(_InitToken, _TurnSeq) -> erlang:nif_error(undef).
+'__actor_finish_replay_turn__'(_InitToken, _Tag, _MaybeState, _Reply) -> erlang:nif_error(undef).
 '__actor_mark_ready__'(_InitToken) -> erlang:nif_error(undef).
 '__actor_begin_turn__'(_InitToken, _EnvId) -> erlang:nif_error(undef).
 '__actor_commit_turn__'(_InitToken, _EnvId, _Kind, _Reply, _MaybeState) ->

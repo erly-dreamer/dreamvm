@@ -156,6 +156,18 @@ impl<E> ForwardingBuffer<E> {
         }
     }
 
+    /// Cancel a passivation freeze whose snapshot write failed: switch back to `Active` and
+    /// return the envelopes buffered during the freeze, in arrival order, for local delivery.
+    /// Outside `Freezing`, leaves the buffer unchanged and returns an empty batch.
+    pub fn abort_freeze(&mut self) -> Vec<E> {
+        let ForwarderState::Freezing { buffered } = &mut self.state else {
+            return Vec::new();
+        };
+        let drained = core::mem::take(buffered).into();
+        self.state = ForwarderState::Active;
+        drained
+    }
+
     /// Complete planned live handoff snapshot write, transitioning to `LiveHandoffStub`
     /// and returning pre-handoff FIFO envelopes to stream prior to `HandoffFlushed`.
     /// Outside `Freezing`, leaves the buffer unchanged and returns an empty batch.

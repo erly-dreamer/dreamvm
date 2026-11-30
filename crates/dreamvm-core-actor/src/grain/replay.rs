@@ -234,6 +234,21 @@ impl JournalReplayCursor {
         Some(turn)
     }
 
+    /// Take the active turn's remaining recorded effects for a caller that replays them
+    /// itself. An interrupted turn's later effects then run live at the following ordinals.
+    pub fn take_recorded_effects(&mut self) -> Vec<Vec<u8>> {
+        let Some(active) = self.active.as_mut() else {
+            return Vec::new();
+        };
+        let taken: Vec<Vec<u8>> = active
+            .remaining_effects
+            .drain(..)
+            .map(|effect| effect.result_bytes)
+            .collect();
+        active.next_effect_idx += taken.len() as u32;
+        taken
+    }
+
     /// Allocate the next `turn_seq` for a live turn, discarding any prior active
     /// turn. Retry any recoverable effects or commit before starting another turn.
     pub fn begin_live_turn(&mut self) -> u64 {
