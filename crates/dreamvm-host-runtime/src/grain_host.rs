@@ -5605,6 +5605,10 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             current_epoch: epoch.as_u64().saturating_add(1),
                         });
                         abort_actor_waiters(&evict_err, &mut rx, &mut handed_back, &mut in_flight_turns);
+                        // Passivation requests waiting for quiescence end with the activation.
+                        for waiter in pending_passivate.take().map(|(_, _, w)| w).unwrap_or_default() {
+                            waiter.resolve(Err(evict_err.clone()));
+                        }
                         if let Some(d) = done {
                             d.resolve(Ok(Vec::new()));
                         }
@@ -12252,7 +12256,7 @@ mod pending_passivation_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore};
+    use dreamvm_core_actor::grain::{GrainError, GrainOptions, InMemoryGrainStore, StaleEpoch};
     use dreamvm_core_word::AtomTable;
     use tokio::sync::Notify;
 
@@ -12325,6 +12329,43 @@ mod pending_passivation_tests {
         assert_eq!(held.await.expect("join"), Ok(7));
         assert_eq!(forced.await.expect("forced reply"), Ok(Vec::new()));
         assert!(!host.async_residents.lock().unwrap().contains_key(&key));
+
+        // An eviction while a forced request waits on a held turn ends the request with
+        // the eviction's error for this activation.
+        HOLDING.store(false, Ordering::SeqCst);
+        let held = tokio::spawn({
+            let grain = Arc::clone(&grain);
+            async move { grain.call(8).await }
+        });
+        while !HOLDING.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "turn never started");
+            tokio::task::yield_now().await;
+        }
+        let handle = host.resolve_or_activate_async(&key).expect("resident");
+        let epoch = handle.epoch.as_u64();
+        let (forced_done, forced) = ReplyResponder::new_async();
+        let (evict_done, evicted) = ReplyResponder::new_async();
+        for envelope in [
+            GrainEnvelope::PassivateIfIdle {
+                force: true,
+                now_mono_ms: 0,
+                done: Some(forced_done),
+            },
+            GrainEnvelope::EvictWithoutPassivate {
+                done: Some(evict_done),
+            },
+        ] {
+            handle.tx.send(envelope).expect("send");
+        }
+        assert_eq!(evicted.await.expect("evict reply"), Ok(Vec::new()));
+        assert_eq!(
+            forced.await.expect("forced reply"),
+            Err(GrainError::StaleEpoch(StaleEpoch {
+                attempted_epoch: epoch,
+                current_epoch: epoch + 1,
+            }))
+        );
+        assert!(held.await.expect("join").is_err());
     }
 }
 
