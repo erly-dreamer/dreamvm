@@ -221,6 +221,274 @@ where
         .map_err(|e| GrainError::CorruptSnapshot(format!("grain typed decode failed: {e}")))
 }
 
+/// First byte of a recorded failed effect. A recorded value is ETF, which always starts with
+/// `131`, so the two cannot be confused.
+const FAILED_EFFECT_TAG: u8 = 0;
+
+/// Journal bytes for an effect's outcome: the value's ETF bytes, or the error behind
+/// [`FAILED_EFFECT_TAG`], so replay returns the same `Result` without running the effect.
+fn effect_record(outcome: Result<Vec<u8>, GrainError>) -> Vec<u8> {
+    match outcome {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let mut out = vec![FAILED_EFFECT_TAG];
+            effect_error::encode(&err, &mut out);
+            out
+        }
+    }
+}
+
+/// Whether `err` says this activation no longer owns the grain's main copy, so it must stop.
+const fn is_fence_error(err: &GrainError) -> bool {
+    matches!(
+        err,
+        GrainError::StaleEpoch(_) | GrainError::MinorityPartition | GrainError::LeaseExpired
+    )
+}
+
+/// The outcome held by an [`effect_record`].
+fn effect_outcome(record: Vec<u8>) -> Result<Vec<u8>, GrainError> {
+    match record.split_first() {
+        Some((&FAILED_EFFECT_TAG, error)) => {
+            Err(effect_error::decode(error).unwrap_or_else(|| {
+                GrainError::CorruptSnapshot("unreadable recorded effect error".into())
+            }))
+        }
+        _ => Ok(record),
+    }
+}
+
+/// The byte form of a recorded effect's [`GrainError`]: a variant tag followed by its
+/// fields, integers little-endian and text length-prefixed.
+mod effect_error {
+    use dreamvm_core_actor::grain::{
+        GrainError, ReconcileRefusal, ReminderId, StaleEpoch, StorageError,
+    };
+
+    pub(super) fn encode(err: &GrainError, out: &mut Vec<u8>) {
+        match err {
+            GrainError::StaleEpoch(s) => {
+                out.push(0);
+                stale(s, out);
+            }
+            GrainError::Storage(se) => {
+                out.push(1);
+                storage(se, out);
+            }
+            GrainError::MinorityPartition => out.push(2),
+            GrainError::LeaseExpired => out.push(3),
+            GrainError::ReentrantStateConflict {
+                start_rev,
+                current_rev,
+            } => {
+                out.push(4);
+                ints(&[*start_rev, *current_rev], out);
+            }
+            GrainError::NewerSchema { stored, code } => {
+                out.push(5);
+                ints(&[u64::from(*stored), u64::from(*code)], out);
+            }
+            GrainError::MissingUpcast {
+                from_schema,
+                target_schema,
+            } => {
+                out.push(6);
+                ints(&[u64::from(*from_schema), u64::from(*target_schema)], out);
+            }
+            GrainError::MissingJournalUpcast {
+                from_schema,
+                target_schema,
+            } => {
+                out.push(7);
+                ints(&[u64::from(*from_schema), u64::from(*target_schema)], out);
+            }
+            GrainError::MissingMergeHandler => out.push(8),
+            GrainError::CorruptSnapshot(msg) => {
+                out.push(9);
+                text(msg, out);
+            }
+            GrainError::ActivationQueueFull => out.push(10),
+            GrainError::GrainNotFound => out.push(11),
+            GrainError::ReminderNotFound(id) => {
+                out.push(12);
+                out.extend_from_slice(&id.as_u128().to_le_bytes());
+            }
+            GrainError::HandoffFailed(msg) => {
+                out.push(13);
+                text(msg, out);
+            }
+            GrainError::InvalidKey(msg) => {
+                out.push(14);
+                text(msg, out);
+            }
+            GrainError::ReconcileRefused(why) => {
+                out.push(15);
+                out.push(match why {
+                    ReconcileRefusal::OwnTurn => 0,
+                    ReconcileRefusal::MainCopyNotLocal => 1,
+                });
+            }
+            GrainError::ReplayDiverged { turn_seq } => {
+                out.push(16);
+                ints(&[*turn_seq], out);
+            }
+        }
+    }
+
+    fn storage(err: &StorageError, out: &mut Vec<u8>) {
+        match err {
+            StorageError::StaleEpoch(s) => {
+                out.push(0);
+                stale(s, out);
+            }
+            StorageError::NonMonotonicJournal {
+                last_seq,
+                last_step,
+                attempted_seq,
+                attempted_step,
+            } => {
+                out.push(1);
+                let steps = [u64::from(*last_step), u64::from(*attempted_step)];
+                ints(&[*last_seq, steps[0], *attempted_seq, steps[1]], out);
+            }
+            StorageError::CorruptData(msg) => {
+                out.push(2);
+                text(msg, out);
+            }
+            StorageError::Io(msg) => {
+                out.push(3);
+                text(msg, out);
+            }
+            StorageError::NotFound => out.push(4),
+            StorageError::InjectedFault(msg) => {
+                out.push(5);
+                text(msg, out);
+            }
+            StorageError::BranchChanged => out.push(6),
+            StorageError::BranchSealed => out.push(7),
+            StorageError::RecordTooLarge { len, max } => {
+                out.push(8);
+                ints(&[*len, *max], out);
+            }
+        }
+    }
+
+    fn stale(s: &StaleEpoch, out: &mut Vec<u8>) {
+        ints(&[s.attempted_epoch, s.current_epoch], out);
+    }
+
+    fn ints(values: &[u64], out: &mut Vec<u8>) {
+        for v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn text(s: &str, out: &mut Vec<u8>) {
+        ints(&[s.len() as u64], out);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Option<GrainError> {
+        let mut r = Reader(bytes);
+        let err = match r.byte()? {
+            0 => GrainError::StaleEpoch(r.stale()?),
+            1 => GrainError::Storage(r.storage()?),
+            2 => GrainError::MinorityPartition,
+            3 => GrainError::LeaseExpired,
+            4 => GrainError::ReentrantStateConflict {
+                start_rev: r.u64()?,
+                current_rev: r.u64()?,
+            },
+            5 => GrainError::NewerSchema {
+                stored: r.u32()?,
+                code: r.u32()?,
+            },
+            6 => GrainError::MissingUpcast {
+                from_schema: r.u32()?,
+                target_schema: r.u32()?,
+            },
+            7 => GrainError::MissingJournalUpcast {
+                from_schema: r.u32()?,
+                target_schema: r.u32()?,
+            },
+            8 => GrainError::MissingMergeHandler,
+            9 => GrainError::CorruptSnapshot(r.text()?),
+            10 => GrainError::ActivationQueueFull,
+            11 => GrainError::GrainNotFound,
+            12 => GrainError::ReminderNotFound(ReminderId(u128::from_le_bytes(
+                r.take(16)?.try_into().ok()?,
+            ))),
+            13 => GrainError::HandoffFailed(r.text()?),
+            14 => GrainError::InvalidKey(r.text()?),
+            15 => GrainError::ReconcileRefused(match r.byte()? {
+                0 => ReconcileRefusal::OwnTurn,
+                1 => ReconcileRefusal::MainCopyNotLocal,
+                _ => return None,
+            }),
+            16 => GrainError::ReplayDiverged { turn_seq: r.u64()? },
+            _ => return None,
+        };
+        r.0.is_empty().then_some(err)
+    }
+
+    struct Reader<'a>(&'a [u8]);
+
+    impl Reader<'_> {
+        fn take(&mut self, n: usize) -> Option<&[u8]> {
+            let (head, rest) = self.0.split_at_checked(n)?;
+            self.0 = rest;
+            Some(head)
+        }
+
+        fn byte(&mut self) -> Option<u8> {
+            self.take(1).map(|b| b[0])
+        }
+
+        fn u64(&mut self) -> Option<u64> {
+            Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+        }
+
+        fn u32(&mut self) -> Option<u32> {
+            u32::try_from(self.u64()?).ok()
+        }
+
+        fn text(&mut self) -> Option<String> {
+            let len = usize::try_from(self.u64()?).ok()?;
+            String::from_utf8(self.take(len)?.to_vec()).ok()
+        }
+
+        fn stale(&mut self) -> Option<StaleEpoch> {
+            Some(StaleEpoch {
+                attempted_epoch: self.u64()?,
+                current_epoch: self.u64()?,
+            })
+        }
+
+        fn storage(&mut self) -> Option<StorageError> {
+            Some(match self.byte()? {
+                0 => StorageError::StaleEpoch(self.stale()?),
+                1 => StorageError::NonMonotonicJournal {
+                    last_seq: self.u64()?,
+                    last_step: self.u32()?,
+                    attempted_seq: self.u64()?,
+                    attempted_step: self.u32()?,
+                },
+                2 => StorageError::CorruptData(self.text()?),
+                3 => StorageError::Io(self.text()?),
+                4 => StorageError::NotFound,
+                5 => StorageError::InjectedFault(self.text()?),
+                6 => StorageError::BranchChanged,
+                7 => StorageError::BranchSealed,
+                8 => StorageError::RecordTooLarge {
+                    len: self.u64()?,
+                    max: self.u64()?,
+                },
+                _ => return None,
+            })
+        }
+    }
+}
+
 /// Trait bound automatically satisfied by every `Send + 'static` Rust type implementing
 /// [`BeamEncode`] and [`BeamDecode`].
 pub trait GrainCodec: BeamEncode + for<'de> BeamDecode<'de> + Send + 'static {}
@@ -853,6 +1121,10 @@ pub struct SyncGrainCtx<G: SyncGrainSpec + ?Sized> {
     branch_effects: Mutex<Vec<Vec<u8>>>,
     snapshot_on_commit: AtomicBool,
     deactivate_requested: AtomicBool,
+    /// Set when one of this activation's own main-copy writes or admissions hits a fence;
+    /// the activation retires after the turn. An error a handler returns from elsewhere,
+    /// such as another grain, does not set it.
+    fenced: AtomicBool,
 }
 
 impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
@@ -926,47 +1198,73 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
         self.effect(|| Ok(current_epoch_ms()))
     }
 
-    /// Execute external side-effect `op_fn` once when live and record its serialized result in
-    /// `EffectCompletion`; during crash replay, returns the recorded result without re-running `op_fn`.
+    /// Execute external side-effect `op_fn` once when live and record its outcome, value or
+    /// error, in `EffectCompletion`; during crash replay, returns the recorded outcome
+    /// without re-running `op_fn`. `op_fn` runs before its outcome is journaled, so its work
+    /// can happen even when the journal write then fails.
     ///
     /// # Errors
     ///
-    /// Propagates errors from `op_fn` or fenced journal storage.
+    /// Returns the error of `op_fn`, live or replayed, or of fenced journal storage.
     pub fn effect<T, F>(&self, op_fn: F) -> Result<T, GrainError>
     where
         T: GrainCodec,
         F: FnOnce() -> Result<T, GrainError>,
     {
+        let run = || op_fn().and_then(|val| encode_grain_bytes(&val));
         let mode = *self
             .turn_mode
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if matches!(mode, LocalTurnMode::MinorityBranch(_)) {
-            let val = op_fn()?;
-            let bytes = encode_grain_bytes(&val)?;
+            let outcome = run();
             if self.options.durability == DurabilityMode::Journal {
                 self.branch_effects
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(bytes.clone());
+                    .push(effect_record(outcome.clone()));
             }
-            return decode_grain_bytes(&bytes);
+            return decode_grain_bytes(&outcome?);
         }
-        let mut cursor = self.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-        let bytes = cursor.run_or_replay_effect(
-            &self.key,
-            self.epoch,
-            self.options.durability,
-            self.store.as_ref(),
-            || {
-                let val = op_fn()?;
-                encode_grain_bytes(&val)
-            },
-        )?;
-        decode_grain_bytes(&bytes)
+        let recorded = self
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .run_or_replay_effect(
+                &self.key,
+                self.epoch,
+                self.options.durability,
+                self.store.as_ref(),
+                || Ok(effect_record(run())),
+            )
+            .inspect_err(|e| self.note_local_error(e))?;
+        decode_grain_bytes(&effect_outcome(recorded)?)
     }
 
-    /// Explicitly persist a fenced snapshot of the current state mid-turn.
+    /// Note an error from one of this activation's own main-copy writes: a fence error
+    /// retires the activation after the turn. A branch turn never writes the main copy.
+    fn note_local_error(&self, err: &GrainError) {
+        let branch_turn = matches!(
+            *self
+                .turn_mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            LocalTurnMode::MinorityBranch(_)
+        );
+        if !branch_turn && is_fence_error(err) {
+            self.fenced.store(true, Ordering::Release);
+        }
+    }
+
+    /// Save the current state mid-turn, as the grain's durability mode allows:
+    ///
+    /// - [`DurabilityMode::None`]: does nothing.
+    /// - [`DurabilityMode::Snapshot`]: writes a fenced snapshot now.
+    /// - [`DurabilityMode::Journal`]: records the step as an effect and writes a snapshot,
+    ///   compacting the journal, when the turn commits.
+    ///
+    /// In a branch turn (while the grain's node is cut off) it writes the state to the
+    /// branch instead.
     ///
     /// # Errors
     ///
@@ -1024,8 +1322,9 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
                 );
                 drop(dedup);
                 self.store
-                    .put_snapshot(&self.key, self.epoch.as_u64(), &snap, last_seq)?;
-                Ok(())
+                    .put_snapshot(&self.key, self.epoch.as_u64(), &snap, last_seq)
+                    .map_err(GrainError::from)
+                    .inspect_err(|e| self.note_local_error(e))
             }
             DurabilityMode::Journal => {
                 self.effect(|| Ok(()))?;
@@ -1049,21 +1348,28 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     ) -> Result<ReminderId, GrainError> {
         self.refuse_branch_reminder_write()?;
         let name = name.into();
-        let raw_id = self.effect(|| {
-            let id = self.host.mint_reminder_id(&self.key);
-            self.host.register_reminder(
-                self.store.as_ref(),
-                self.key.clone(),
-                self.epoch,
-                ReminderRecord {
-                    reminder_id: id,
-                    name,
-                    schedule,
-                    payload,
-                },
-            )?;
-            Ok(id.as_u128())
-        })?;
+        let live = !self.is_replaying();
+        let raw_id = self
+            .effect(|| {
+                let id = self.host.mint_reminder_id(&self.key);
+                self.host.register_reminder(
+                    self.store.as_ref(),
+                    self.key.clone(),
+                    self.epoch,
+                    ReminderRecord {
+                        reminder_id: id,
+                        name,
+                        schedule,
+                        payload,
+                    },
+                )?;
+                Ok(id.as_u128())
+            })
+            .inspect_err(|e| {
+                if live {
+                    self.note_local_error(e);
+                }
+            })?;
         Ok(ReminderId(raw_id))
     }
 
@@ -1075,9 +1381,15 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
     /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
     pub fn cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError> {
         self.refuse_branch_reminder_write()?;
+        let live = !self.is_replaying();
         self.effect(|| {
             self.host
                 .cancel_reminder(self.store.as_ref(), &self.key, self.epoch, id)
+        })
+        .inspect_err(|e| {
+            if live {
+                self.note_local_error(e);
+            }
         })
     }
 
@@ -1468,17 +1780,11 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         self.host.extension::<T>()
     }
 
-    /// Stops the activation after a fence or admission failure. A branch turn never writes
-    /// the fenced main copy, so its errors are only that turn's result.
-    fn inspect_error(&self, err: &GrainError) {
-        if !matches!(self.journal, TurnJournalMode::MinorityBranch { .. })
-            && matches!(
-                err,
-                GrainError::StaleEpoch(_)
-                    | GrainError::MinorityPartition
-                    | GrainError::LeaseExpired
-            )
-        {
+    /// Note an error from one of this activation's own main-copy writes: a fence error
+    /// stops the activation. A branch turn never writes the fenced main copy, and an error
+    /// from elsewhere, such as another grain, is only the turn's result.
+    fn note_local_error(&self, err: &GrainError) {
+        if !matches!(self.journal, TurnJournalMode::MinorityBranch { .. }) && is_fence_error(err) {
             *self
                 .zombie_error
                 .lock()
@@ -1486,6 +1792,75 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             self.zombie_killed.store(true, Ordering::Release);
             self.host.record_stale_epoch_kill(&self.key, self.epoch);
         }
+    }
+
+    /// Refuse outbound work once this activation has been fenced.
+    fn ensure_not_fenced(&self) -> Result<(), GrainError> {
+        if !self.zombie_killed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(self
+            .zombie_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| {
+                GrainError::StaleEpoch(StaleEpoch {
+                    attempted_epoch: self.epoch.as_u64(),
+                    current_epoch: self.epoch.as_u64().saturating_add(1),
+                })
+            }))
+    }
+
+    /// Record an outbound call's outcome, success or failure, so replay returns it.
+    fn record_call_outcome(&self, outcome: Result<Vec<u8>, GrainError>) -> Result<(), GrainError> {
+        let recorded = match &self.journal {
+            TurnJournalMode::Cursor(cursor) => cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .run_or_replay_effect(
+                    &self.key,
+                    self.epoch,
+                    self.options.durability,
+                    self.store.as_ref(),
+                    || Ok(effect_record(outcome)),
+                )
+                .map(drop),
+            TurnJournalMode::ConcurrentLive { effects, .. }
+            | TurnJournalMode::MinorityBranch { effects, .. } => {
+                if self.options.durability == DurabilityMode::Journal {
+                    effects
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(effect_record(outcome));
+                }
+                Ok(())
+            }
+        };
+        recorded.inspect_err(|e| self.note_local_error(e))
+    }
+
+    /// The recorded outcome of an outbound call during committed replay, or `None` live.
+    fn replayed_call_outcome(&self) -> Option<Result<Vec<u8>, GrainError>> {
+        let TurnJournalMode::Cursor(cursor) = &self.journal else {
+            return None;
+        };
+        let mut guard = cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.is_replaying() {
+            return None;
+        }
+        let recorded = guard.run_or_replay_effect(
+            &self.key,
+            self.epoch,
+            self.options.durability,
+            self.store.as_ref(),
+            || {
+                Err(GrainError::CorruptSnapshot(
+                    "non-deterministic extra grain call during committed replay".into(),
+                ))
+            },
+        );
+        Some(recorded.and_then(effect_outcome))
     }
 
     /// Read current epoch milliseconds, journaled as an `EffectCompletion` in `Journal` mode
@@ -1498,70 +1873,74 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         self.effect(|| Ok(current_epoch_ms()))
     }
 
-    /// Execute synchronous external side-effect `op_fn` when live and record its serialized
-    /// result in `EffectCompletion`; during crash replay, returns the recorded result without
-    /// re-running `op_fn`.
+    /// Execute synchronous external side-effect `op_fn` once when live and record its
+    /// outcome, value or error, in `EffectCompletion`; during crash replay, returns the
+    /// recorded outcome without re-running `op_fn`. `op_fn` runs before its outcome is
+    /// journaled, so its work can happen even when the journal write then fails.
     ///
     /// # Errors
     ///
-    /// Propagates errors from `op_fn` or fenced journal storage.
+    /// Returns the error of `op_fn`, live or replayed, or of fenced journal storage.
     pub fn effect<T, F>(&self, op_fn: F) -> Result<T, GrainError>
     where
         T: GrainCodec,
         F: FnOnce() -> Result<T, GrainError>,
     {
-        let res: Result<Vec<u8>, GrainError> = match &self.journal {
-            TurnJournalMode::Cursor(cursor) => {
-                let mut guard = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.run_or_replay_effect(
+        let run = || op_fn().and_then(|val| encode_grain_bytes(&val));
+        let recorded: Result<Vec<u8>, GrainError> = match &self.journal {
+            TurnJournalMode::Cursor(cursor) => cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .run_or_replay_effect(
                     &self.key,
                     self.epoch,
                     self.options.durability,
                     self.store.as_ref(),
-                    || {
-                        let val = op_fn()?;
-                        encode_grain_bytes(&val)
-                    },
-                )
+                    || Ok(effect_record(run())),
+                ),
+            TurnJournalMode::ConcurrentLive { effects, .. }
+                if self.options.durability == DurabilityMode::Journal =>
+            {
+                // The turn's effects are journaled when it commits; an empty append checks
+                // the fence before the effect runs.
+                self.store
+                    .append_journal(&self.key, self.epoch.as_u64(), &[])
+                    .map_err(GrainError::from)
+                    .map(|()| {
+                        let record = effect_record(run());
+                        effects
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(record.clone());
+                        record
+                    })
             }
-            TurnJournalMode::ConcurrentLive { effects, .. } => (|| {
-                let val = op_fn()?;
-                let bytes = encode_grain_bytes(&val)?;
-                if self.options.durability == DurabilityMode::Journal {
-                    self.store
-                        .append_journal(&self.key, self.epoch.as_u64(), &[])?;
-                    effects
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(bytes.clone());
-                }
-                Ok(bytes)
-            })(),
-            TurnJournalMode::MinorityBranch { effects, .. } => (|| {
-                let val = op_fn()?;
-                let bytes = encode_grain_bytes(&val)?;
+            TurnJournalMode::ConcurrentLive { .. } => Ok(effect_record(run())),
+            TurnJournalMode::MinorityBranch { effects, .. } => {
+                let record = effect_record(run());
                 if self.options.durability == DurabilityMode::Journal {
                     effects
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .push(bytes.clone());
+                        .push(record.clone());
                 }
-                Ok(bytes)
-            })(),
+                Ok(record)
+            }
         };
-        if let Err(ref e) = res {
-            self.inspect_error(e);
-        }
-        decode_grain_bytes(&res?)
+        let recorded = recorded.inspect_err(|e| self.note_local_error(e))?;
+        decode_grain_bytes(&effect_outcome(recorded)?)
     }
 
     /// Call another grain, propagating [`Self::chain_id`] for deadlock-free `CallChain`
-    /// reentrancy, minting a deterministic [`RequestId`] for deduplication, and recording
-    /// `EffectCompletion` in `DurabilityMode::Journal`.
+    /// reentrancy, with a [`RequestId`] unique to this call for deduplication. In
+    /// `DurabilityMode::Journal` the reply or error is recorded in `EffectCompletion`, and
+    /// replay returns it without calling the target again.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on target error, `StaleEpoch`, or codec failure.
+    /// Returns the target's error, live or replayed, [`GrainError::StaleEpoch`] once this
+    /// activation has been fenced, or a codec failure. A target's error does not fence this
+    /// activation.
     pub async fn call_grain<Target, Req>(
         &self,
         target_key: &<Target::Key as GrainId>::Ref<'_>,
@@ -1571,26 +1950,12 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         Target: GrainSpec,
         Req: GrainCall<Target>,
     {
-        // Fast replay path: if this step was already logged in `EffectCompletion`, return the
-        // recorded bytes immediately without touching the network or target grain!
-        if let TurnJournalMode::Cursor(cursor) = &self.journal {
-            let mut guard = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.is_replaying() {
-                let recorded = guard.run_or_replay_effect(
-                    &self.key,
-                    self.epoch,
-                    self.options.durability,
-                    self.store.as_ref(),
-                    || {
-                        Err(GrainError::CorruptSnapshot(
-                            "non-deterministic extra call_grain during committed replay".into(),
-                        ))
-                    },
-                )?;
-                let target_reply: Target::Reply = decode_grain_bytes(&recorded)?;
-                return Req::from_grain_reply(target_reply);
-            }
+        // A replayed call returns its recorded outcome without contacting the target.
+        if let Some(recorded) = self.replayed_call_outcome() {
+            let target_reply: Target::Reply = decode_grain_bytes(&recorded?)?;
+            return Req::from_grain_reply(target_reply);
         }
+        self.ensure_not_fenced()?;
 
         let owned_target_id = <Target::Key as GrainId>::from_lookup(target_key);
         let dest_key =
@@ -1631,52 +1996,24 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
                 .await
         };
 
-        let reply_bytes = match live_reply_bytes {
-            Ok(b) => b,
-            Err(e) => {
-                self.inspect_error(&e);
-                return Err(e);
-            }
-        };
-
-        // Record `EffectCompletion` in `Journal` mode.
-        match &self.journal {
-            TurnJournalMode::Cursor(cursor) => {
-                let mut guard = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let append_res = guard.run_or_replay_effect(
-                    &self.key,
-                    self.epoch,
-                    self.options.durability,
-                    self.store.as_ref(),
-                    || Ok(reply_bytes.clone()),
-                );
-                if let Err(e) = append_res {
-                    self.inspect_error(&e);
-                    return Err(e);
-                }
-            }
-            TurnJournalMode::ConcurrentLive { effects, .. }
-            | TurnJournalMode::MinorityBranch { effects, .. } => {
-                if self.options.durability == DurabilityMode::Journal {
-                    effects
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(reply_bytes.clone());
-                }
-            }
-        }
-
-        let target_reply: Target::Reply = decode_grain_bytes(&reply_bytes)?;
+        // The target's outcome, success or error, is recorded for replay. A target error
+        // is only this call's result: it does not fence this activation.
+        self.record_call_outcome(live_reply_bytes.clone())?;
+        let target_reply: Target::Reply = decode_grain_bytes(&live_reply_bytes?)?;
         Req::from_grain_reply(target_reply)
     }
 
     /// Invoke a dynamically-typed or BEAM-implemented (`dreamvm_grain` / `DreamVM.Grain`) grain
-    /// while propagating this turn's causal [`ChainId`], [`ReentrancyPolicy::CallChain`]
-    /// suspension, and deterministic `EffectCompletion` journal replay.
+    /// while propagating this turn's causal [`ChainId`] and [`ReentrancyPolicy::CallChain`]
+    /// suspension, with a [`RequestId`] unique to this call. In `DurabilityMode::Journal`
+    /// the reply or error is recorded in `EffectCompletion`, and replay returns it without
+    /// calling the target again.
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on invalid key, codec error, or target failure.
+    /// Returns [`GrainError`] on invalid key, codec error, target failure (live or
+    /// replayed), or once this activation has been fenced. A target's error does not fence
+    /// this activation.
     pub async fn call_dynamic_grain<K, Req, Resp>(
         &self,
         grain_type: &str,
@@ -1688,39 +2025,11 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         Req: GrainCodec,
         Resp: GrainCodec,
     {
-        if self.zombie_killed.load(Ordering::Acquire) {
-            let err = self
-                .zombie_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-                .unwrap_or_else(|| {
-                    GrainError::StaleEpoch(StaleEpoch {
-                        attempted_epoch: self.epoch.as_u64(),
-                        current_epoch: self.epoch.as_u64().saturating_add(1),
-                    })
-                });
-            return Err(err);
+        // A replayed call returns its recorded outcome without contacting the target.
+        if let Some(recorded) = self.replayed_call_outcome() {
+            return decode_grain_bytes(&recorded?);
         }
-
-        if let TurnJournalMode::Cursor(cursor) = &self.journal {
-            let mut guard = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.is_replaying() {
-                let recorded = guard.run_or_replay_effect(
-                    &self.key,
-                    self.epoch,
-                    self.options.durability,
-                    self.store.as_ref(),
-                    || {
-                        Err(GrainError::CorruptSnapshot(
-                            "non-deterministic extra call_dynamic_grain during committed replay"
-                                .into(),
-                        ))
-                    },
-                )?;
-                return decode_grain_bytes(&recorded);
-            }
-        }
+        self.ensure_not_fenced()?;
 
         let owned_id = K::from_lookup(id);
         let dest_key = GrainKey::from_type_str(grain_type, owned_id.encode_grain_id())
@@ -1763,41 +2072,10 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
                 .await
         };
 
-        let reply_bytes = match live_reply_bytes {
-            Ok(b) => b,
-            Err(e) => {
-                self.inspect_error(&e);
-                return Err(e);
-            }
-        };
-
-        match &self.journal {
-            TurnJournalMode::Cursor(cursor) => {
-                let mut guard = cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let append_res = guard.run_or_replay_effect(
-                    &self.key,
-                    self.epoch,
-                    self.options.durability,
-                    self.store.as_ref(),
-                    || Ok(reply_bytes.clone()),
-                );
-                if let Err(e) = append_res {
-                    self.inspect_error(&e);
-                    return Err(e);
-                }
-            }
-            TurnJournalMode::ConcurrentLive { effects, .. }
-            | TurnJournalMode::MinorityBranch { effects, .. } => {
-                if self.options.durability == DurabilityMode::Journal {
-                    effects
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(reply_bytes.clone());
-                }
-            }
-        }
-
-        decode_grain_bytes(&reply_bytes)
+        // The target's outcome, success or error, is recorded for replay. A target error
+        // is only this call's result: it does not fence this activation.
+        self.record_call_outcome(live_reply_bytes.clone())?;
+        decode_grain_bytes(&live_reply_bytes?)
     }
 
     /// Send a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain while
@@ -1805,7 +2083,8 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ///
     /// # Errors
     ///
-    /// Returns [`GrainError`] on invalid key or codec error.
+    /// Returns [`GrainError`] on invalid key or codec error, or once this activation has
+    /// been fenced.
     pub fn cast_dynamic_grain<K, Msg>(
         &self,
         grain_type: &str,
@@ -1816,6 +2095,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         K: GrainId,
         Msg: GrainCodec,
     {
+        self.ensure_not_fenced()?;
         let owned_id = K::from_lookup(id);
         let dest_key = GrainKey::from_type_str(grain_type, owned_id.encode_grain_id())
             .map_err(|e| GrainError::InvalidKey(e.to_string()))?;
@@ -1824,7 +2104,15 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             .dispatch_polyglot_cast(&dest_key, Some(self.chain_id), payload)
     }
 
-    /// Explicitly flush a fenced snapshot of the current state mid-turn.
+    /// Save the current state mid-turn, as the grain's durability mode allows:
+    ///
+    /// - [`DurabilityMode::None`]: does nothing.
+    /// - [`DurabilityMode::Snapshot`]: writes a fenced snapshot now.
+    /// - [`DurabilityMode::Journal`]: records the step as an effect and writes a snapshot,
+    ///   compacting the journal, when the turn commits.
+    ///
+    /// In a branch turn (while the grain's node is cut off) it writes the state to the
+    /// branch instead.
     ///
     /// # Errors
     ///
@@ -1884,8 +2172,8 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
                 );
                 drop(dedup);
                 self.store
-                    .put_snapshot(&self.key, self.epoch.as_u64(), &snap, last_seq)?;
-                Ok(())
+                    .put_snapshot(&self.key, self.epoch.as_u64(), &snap, last_seq)
+                    .map_err(GrainError::from)
             }
             DurabilityMode::Journal => match &self.journal {
                 TurnJournalMode::Cursor(_) => {
@@ -1909,7 +2197,7 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
             },
         };
         if let Err(ref e) = res {
-            self.inspect_error(e);
+            self.note_local_error(e);
         }
         res
     }
@@ -1928,21 +2216,28 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     ) -> Result<ReminderId, GrainError> {
         self.refuse_branch_reminder_write()?;
         let name = name.into();
-        let raw_id = self.effect(|| {
-            let id = self.host.mint_reminder_id(&self.key);
-            self.host.register_reminder(
-                self.store.as_ref(),
-                self.key.clone(),
-                self.epoch,
-                ReminderRecord {
-                    reminder_id: id,
-                    name,
-                    schedule,
-                    payload,
-                },
-            )?;
-            Ok(id.as_u128())
-        })?;
+        let live = !self.is_replaying();
+        let raw_id = self
+            .effect(|| {
+                let id = self.host.mint_reminder_id(&self.key);
+                self.host.register_reminder(
+                    self.store.as_ref(),
+                    self.key.clone(),
+                    self.epoch,
+                    ReminderRecord {
+                        reminder_id: id,
+                        name,
+                        schedule,
+                        payload,
+                    },
+                )?;
+                Ok(id.as_u128())
+            })
+            .inspect_err(|e| {
+                if live {
+                    self.note_local_error(e);
+                }
+            })?;
         Ok(ReminderId(raw_id))
     }
 
@@ -1954,9 +2249,15 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
     /// [`GrainError::MinorityPartition`] in a branch turn: reminders belong to the main copy.
     pub fn cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError> {
         self.refuse_branch_reminder_write()?;
+        let live = !self.is_replaying();
         self.effect(|| {
             self.host
                 .cancel_reminder(self.store.as_ref(), &self.key, self.epoch, id)
+        })
+        .inspect_err(|e| {
+            if live {
+                self.note_local_error(e);
+            }
         })
     }
 
@@ -2208,35 +2509,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                 if res.is_ok() {
                     self.turns_completed.fetch_add(1, Ordering::Relaxed);
                 }
-                // A branch turn never writes the fenced main copy, so its errors are only
-                // that turn's result.
-                let branch_turn = matches!(
-                    *self
-                        .ctx
-                        .turn_mode
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner),
-                    LocalTurnMode::MinorityBranch(_)
-                );
-                if let Err(ref e) = res
-                    && !branch_turn
-                    && matches!(
-                        e,
-                        GrainError::StaleEpoch(_)
-                            | GrainError::MinorityPartition
-                            | GrainError::LeaseExpired
-                    )
-                {
-                    self.alive.store(false, Ordering::Release);
-                    self.ctx
-                        .host
-                        .record_stale_epoch_kill(&self.ctx.key, self.ctx.epoch);
-                    self.ctx.host.remove_sync_resident(
-                        &self.ctx.key,
-                        self.ctx.epoch,
-                        self.identity(),
-                    );
-                }
+                self.retire_if_fenced();
                 if self.alive.load(Ordering::Acquire)
                     && self.ctx.deactivate_requested.swap(false, Ordering::AcqRel)
                 {
@@ -2257,6 +2530,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                 if self.execute_sync_cast(&payload).is_ok() {
                     self.turns_completed.fetch_add(1, Ordering::Relaxed);
                 }
+                self.retire_if_fenced();
                 if self.alive.load(Ordering::Acquire)
                     && self.ctx.deactivate_requested.swap(false, Ordering::AcqRel)
                 {
@@ -2267,6 +2541,7 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
                 self.last_active_mono_ms
                     .store(current_monotonic_ms(), Ordering::Release);
                 let res = self.execute_sync_reminder(delivery);
+                self.retire_if_fenced();
                 if let Some(ack) = ack_tx {
                     ack.resolve(res.map(|()| Vec::new()));
                 }
@@ -2435,6 +2710,28 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         committed.map(drop)
     }
 
+    /// Pass on the result of one of this activation's own steps, noting a fence error so the
+    /// activation retires after the turn.
+    fn local<T>(&self, res: Result<T, GrainError>) -> Result<T, GrainError> {
+        if let Err(err) = &res {
+            self.ctx.note_local_error(err);
+        }
+        res
+    }
+
+    /// Retire this activation if the turn that just ran hit a fence on its own writes.
+    fn retire_if_fenced(&self) {
+        if self.ctx.fenced.swap(false, Ordering::AcqRel) {
+            self.alive.store(false, Ordering::Release);
+            self.ctx
+                .host
+                .record_stale_epoch_kill(&self.ctx.key, self.ctx.epoch);
+            self.ctx
+                .host
+                .remove_sync_resident(&self.ctx.key, self.ctx.epoch, self.identity());
+        }
+    }
+
     /// Close the live main-copy turn whose handler failed with `err`, journaling the abort
     /// so recovery skips the turn. Returns the turn's error, or the storage error when the
     /// abort cannot be written; the activation then stops and the next one resumes the turn.
@@ -2531,7 +2828,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         payload: &[u8],
     ) -> Result<Vec<u8>, GrainError> {
         let now_ms = current_epoch_ms();
-        let turn_mode = self.turn_mode(now_ms)?;
+        let turn_mode = self.local(self.turn_mode(now_ms))?;
         *self
             .ctx
             .turn_mode
@@ -2604,16 +2901,21 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .unwrap_or_else(PoisonError::into_inner)
             .begin_live_turn(should_journal);
         if should_journal {
-            self.ctx.store.append_journal(
-                &self.ctx.key,
-                self.ctx.epoch.as_u64(),
-                &[JournalRecord::TurnStart {
-                    turn_seq,
-                    schema: self.ctx.options.schema,
-                    request_id,
-                    kind: JournalTurnKind::Call,
-                    payload: payload.to_vec(),
-                }],
+            self.local(
+                self.ctx
+                    .store
+                    .append_journal(
+                        &self.ctx.key,
+                        self.ctx.epoch.as_u64(),
+                        &[JournalRecord::TurnStart {
+                            turn_seq,
+                            schema: self.ctx.options.schema,
+                            request_id,
+                            kind: JournalTurnKind::Call,
+                            payload: payload.to_vec(),
+                        }],
+                    )
+                    .map_err(GrainError::from),
             )?;
         }
         let handled = decode_grain_bytes(payload)
@@ -2623,7 +2925,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             Ok(bytes) => bytes,
             Err(err) => return Err(self.abort_live_turn(err)),
         };
-        self.commit_live_turn(&reply_bytes)?;
+        self.local(self.commit_live_turn(&reply_bytes))?;
         if let Some(req_id) = request_id {
             self.ctx
                 .dedup_ring
@@ -2631,13 +2933,13 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .record(req_id, Arc::from(reply_bytes.as_slice()));
         }
-        self.compact_primary_snapshot_if_requested()?;
+        self.local(self.compact_primary_snapshot_if_requested())?;
         Ok(reply_bytes)
     }
 
     fn execute_sync_cast(&self, payload: &[u8]) -> Result<(), GrainError> {
         let now_ms = current_epoch_ms();
-        let turn_mode = self.turn_mode(now_ms)?;
+        let turn_mode = self.local(self.turn_mode(now_ms))?;
         *self
             .ctx
             .turn_mode
@@ -2702,30 +3004,35 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .unwrap_or_else(PoisonError::into_inner)
             .begin_live_turn(should_journal);
         if should_journal {
-            self.ctx.store.append_journal(
-                &self.ctx.key,
-                self.ctx.epoch.as_u64(),
-                &[JournalRecord::TurnStart {
-                    turn_seq,
-                    schema: self.ctx.options.schema,
-                    request_id: None,
-                    kind: JournalTurnKind::Cast,
-                    payload: payload.to_vec(),
-                }],
+            self.local(
+                self.ctx
+                    .store
+                    .append_journal(
+                        &self.ctx.key,
+                        self.ctx.epoch.as_u64(),
+                        &[JournalRecord::TurnStart {
+                            turn_seq,
+                            schema: self.ctx.options.schema,
+                            request_id: None,
+                            kind: JournalTurnKind::Cast,
+                            payload: payload.to_vec(),
+                        }],
+                    )
+                    .map_err(GrainError::from),
             )?;
         }
         let handled = decode_grain_bytes(payload).and_then(|msg| G::handle_cast(msg, &self.ctx));
         if let Err(err) = handled {
             return Err(self.abort_live_turn(err));
         }
-        self.commit_live_turn(&[])?;
-        self.compact_primary_snapshot_if_requested()?;
+        self.local(self.commit_live_turn(&[]))?;
+        self.local(self.compact_primary_snapshot_if_requested())?;
         Ok(())
     }
 
     fn execute_sync_reminder(&self, delivery: ReminderDelivery) -> Result<(), GrainError> {
         let now_ms = current_epoch_ms();
-        let turn_mode = self.turn_mode(now_ms)?;
+        let turn_mode = self.local(self.turn_mode(now_ms))?;
         *self
             .ctx
             .turn_mode
@@ -2795,30 +3102,35 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .unwrap_or_else(PoisonError::into_inner)
             .begin_live_turn(should_journal);
         if should_journal {
-            self.ctx.store.append_journal(
-                &self.ctx.key,
-                self.ctx.epoch.as_u64(),
-                &[JournalRecord::TurnStart {
-                    turn_seq,
-                    schema: self.ctx.options.schema,
-                    request_id: Some(RequestId(reminder_id.as_u128())),
-                    kind: JournalTurnKind::Reminder,
-                    payload: rem_payload,
-                }],
+            self.local(
+                self.ctx
+                    .store
+                    .append_journal(
+                        &self.ctx.key,
+                        self.ctx.epoch.as_u64(),
+                        &[JournalRecord::TurnStart {
+                            turn_seq,
+                            schema: self.ctx.options.schema,
+                            request_id: Some(RequestId(reminder_id.as_u128())),
+                            kind: JournalTurnKind::Reminder,
+                            payload: rem_payload,
+                        }],
+                    )
+                    .map_err(GrainError::from),
             )?;
         }
         if let Err(err) = G::on_reminder(delivery, &self.ctx) {
             return Err(self.abort_live_turn(err));
         }
-        self.commit_live_turn(&[])?;
+        self.local(self.commit_live_turn(&[]))?;
         let acknowledged = self.ctx.host.ack_reminder(
             self.ctx.store.as_ref(),
             &self.ctx.key,
             self.ctx.epoch,
             reminder_id,
         );
-        self.compact_primary_snapshot_if_requested()?;
-        acknowledged
+        self.local(self.compact_primary_snapshot_if_requested())?;
+        self.local(acknowledged)
     }
 
     fn passivate_now(&self) -> Result<(), GrainError> {
@@ -2969,6 +3281,7 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
         branch_effects: Mutex::new(Vec::new()),
         snapshot_on_commit: AtomicBool::new(false),
         deactivate_requested: AtomicBool::new(false),
+        fenced: AtomicBool::new(false),
     };
 
     loop {
@@ -3167,6 +3480,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             branch_effects: Mutex::new(Vec::new()),
             snapshot_on_commit: AtomicBool::new(false),
             deactivate_requested: AtomicBool::new(false),
+            fenced: AtomicBool::new(false),
         };
 
         // Replay any trailing committed or interrupted journal turns deterministically!
@@ -4521,17 +4835,20 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .begin_live_turn(should_journal);
                             if should_journal {
-                                store.append_journal(
-                                    &key,
-                                    epoch.as_u64(),
-                                    &[JournalRecord::TurnStart {
-                                        turn_seq,
-                                        schema: options.schema,
-                                        request_id,
-                                        kind: JournalTurnKind::Call,
-                                        payload: payload.clone(),
-                                    }],
-                                )?;
+                                store
+                                    .append_journal(
+                                        &key,
+                                        epoch.as_u64(),
+                                        &[JournalRecord::TurnStart {
+                                            turn_seq,
+                                            schema: options.schema,
+                                            request_id,
+                                            kind: JournalTurnKind::Call,
+                                            payload: payload.clone(),
+                                        }],
+                                    )
+                                    .map_err(GrainError::from)
+                                    .inspect_err(|e| ctx.note_local_error(e))?;
                             }
                         }
                         let handled = async {
@@ -4552,13 +4869,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             request_id,
                             payload,
                             &rep_bytes,
-                        )?;
+                        )
+                        .inspect_err(|e| ctx.note_local_error(e))?;
                         Ok(rep_bytes)
                     }
                     .await;
-                    if let Err(ref e) = outcome {
-                        ctx.inspect_error(e);
-                    }
                     TurnCompletion {
                         request_id,
                         primary_reply,
@@ -4615,17 +4930,20 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .begin_live_turn(should_journal);
                             if should_journal {
-                                store.append_journal(
-                                    &key,
-                                    epoch.as_u64(),
-                                    &[JournalRecord::TurnStart {
-                                        turn_seq,
-                                        schema: options.schema,
-                                        request_id: None,
-                                        kind: JournalTurnKind::Cast,
-                                        payload: payload.clone(),
-                                    }],
-                                )?;
+                                store
+                                    .append_journal(
+                                        &key,
+                                        epoch.as_u64(),
+                                        &[JournalRecord::TurnStart {
+                                            turn_seq,
+                                            schema: options.schema,
+                                            request_id: None,
+                                            kind: JournalTurnKind::Cast,
+                                            payload: payload.clone(),
+                                        }],
+                                    )
+                                    .map_err(GrainError::from)
+                                    .inspect_err(|e| ctx.note_local_error(e))?;
                             }
                         }
                         let handled = async {
@@ -4644,13 +4962,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             None,
                             payload,
                             &[],
-                        )?;
+                        )
+                        .inspect_err(|e| ctx.note_local_error(e))?;
                         Ok(Vec::new())
                     }
                     .await;
-                    if let Err(ref e) = outcome {
-                        ctx.inspect_error(e);
-                    }
                     TurnCompletion {
                         request_id: None,
                         primary_reply: None,
@@ -4713,17 +5029,20 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .begin_live_turn(should_journal);
                             if should_journal {
-                                store.append_journal(
-                                    &key,
-                                    epoch.as_u64(),
-                                    &[JournalRecord::TurnStart {
-                                        turn_seq,
-                                        schema: options.schema,
-                                        request_id: Some(RequestId(reminder_id.as_u128())),
-                                        kind: JournalTurnKind::Reminder,
-                                        payload: rem_payload.clone(),
-                                    }],
-                                )?;
+                                store
+                                    .append_journal(
+                                        &key,
+                                        epoch.as_u64(),
+                                        &[JournalRecord::TurnStart {
+                                            turn_seq,
+                                            schema: options.schema,
+                                            request_id: Some(RequestId(reminder_id.as_u128())),
+                                            kind: JournalTurnKind::Reminder,
+                                            payload: rem_payload.clone(),
+                                        }],
+                                    )
+                                    .map_err(GrainError::from)
+                                    .inspect_err(|e| ctx.note_local_error(e))?;
                             }
                         }
                         G::on_reminder(delivery, &ctx)
@@ -4739,13 +5058,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             None,
                             rem_payload,
                             &[],
-                        )?;
+                        )
+                        .inspect_err(|e| ctx.note_local_error(e))?;
                         Ok(Vec::new())
                     }
                     .await;
-                    if let Err(ref e) = outcome {
-                        ctx.inspect_error(e);
-                    }
                     TurnCompletion {
                         request_id: None,
                         primary_reply: ack_tx,
@@ -11615,5 +11932,82 @@ mod merge_order_tests {
         assert_eq!(decode_grain_bytes::<u64>(&merged), Ok(1));
         let read = read.await.expect("read reply").expect("read");
         assert_eq!(decode_grain_bytes::<i64>(&read), Ok(41));
+    }
+}
+
+#[cfg(test)]
+mod effect_record_tests {
+    use dreamvm_core_actor::grain::{
+        GrainError, ReconcileRefusal, ReminderId, StaleEpoch, StorageError,
+    };
+
+    use super::{effect_outcome, effect_record, encode_grain_bytes};
+
+    #[test]
+    fn every_recorded_outcome_comes_back_unchanged() {
+        let stale = StaleEpoch {
+            attempted_epoch: 3,
+            current_epoch: u64::MAX,
+        };
+        let storage = [
+            StorageError::StaleEpoch(stale.clone()),
+            StorageError::NonMonotonicJournal {
+                last_seq: 9,
+                last_step: 2,
+                attempted_seq: 8,
+                attempted_step: u32::MAX,
+            },
+            StorageError::CorruptData("bad".into()),
+            StorageError::Io("disk gone".into()),
+            StorageError::NotFound,
+            StorageError::InjectedFault("é".into()),
+            StorageError::BranchChanged,
+            StorageError::BranchSealed,
+            StorageError::RecordTooLarge { len: 10, max: 5 },
+        ];
+        let mut errors = vec![
+            GrainError::StaleEpoch(stale),
+            GrainError::MinorityPartition,
+            GrainError::LeaseExpired,
+            GrainError::ReentrantStateConflict {
+                start_rev: 1,
+                current_rev: 2,
+            },
+            GrainError::NewerSchema { stored: 4, code: 3 },
+            GrainError::MissingUpcast {
+                from_schema: 1,
+                target_schema: 2,
+            },
+            GrainError::MissingJournalUpcast {
+                from_schema: 2,
+                target_schema: u32::MAX,
+            },
+            GrainError::MissingMergeHandler,
+            GrainError::CorruptSnapshot(String::new()),
+            GrainError::ActivationQueueFull,
+            GrainError::GrainNotFound,
+            GrainError::ReminderNotFound(ReminderId(u128::MAX)),
+            GrainError::HandoffFailed("timed out".into()),
+            GrainError::InvalidKey("k".into()),
+            GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn),
+            GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal),
+            GrainError::ReplayDiverged { turn_seq: 7 },
+        ];
+        errors.extend(storage.into_iter().map(GrainError::Storage));
+        for err in errors {
+            assert_eq!(effect_outcome(effect_record(Err(err.clone()))), Err(err));
+        }
+        let value = encode_grain_bytes(&0_u8).expect("encode");
+        assert_eq!(effect_outcome(effect_record(Ok(value.clone()))), Ok(value));
+    }
+
+    #[test]
+    fn a_truncated_error_record_is_corrupt() {
+        let mut record = effect_record(Err(GrainError::HandoffFailed("boom".into())));
+        record.pop();
+        assert!(matches!(
+            effect_outcome(record),
+            Err(GrainError::CorruptSnapshot(_))
+        ));
     }
 }

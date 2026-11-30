@@ -156,26 +156,33 @@ Available when `features = ["grains", "tokio"]` are active.
 - `update<R>(&self, f: impl FnOnce(&mut G::State) -> R) -> R`: synchronous
   mutable borrow of actor state; increments `state_rev`.
 - `call_grain<Target, Req>(&self, target_key: &<Target::Key as GrainId>::Ref<'_>, req: Req) -> Result<Req::Reply, GrainError>` (`async`):
-  calls `Target` propagating `chain_id`, minting a deterministic `RequestId`, and
-  logging `EffectCompletion` in `DurabilityMode::Journal`. During committed
-  crash replay, returns the logged reply directly without contacting `Target`.
+  calls `Target` propagating `chain_id`, with a `RequestId` unique to the call,
+  and logs the reply or error as an `EffectCompletion` in
+  `DurabilityMode::Journal`. During committed crash replay, returns the logged
+  reply or error directly without contacting `Target`. A target's error,
+  including `StaleEpoch` or `MinorityPartition`, is only the call's result: it
+  does not stop the calling activation.
 - `call_dynamic_grain<K: GrainId, Req: GrainCodec, Resp: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, req: &Req) -> Result<Resp, GrainError>` (`async`):
   invokes a dynamically-typed or BEAM-implemented (`dreamvm_grain` /
   `DreamVM.Grain`) grain by `(grain_type, id)`, propagating `chain_id`,
-  `ReentrancyPolicy::CallChain` suspension, deterministic `RequestId` minting,
-  and `EffectCompletion` journal replay.
+  `ReentrancyPolicy::CallChain` suspension, a `RequestId` unique to the call,
+  and `EffectCompletion` journal replay of the reply or error.
 - `cast_dynamic_grain<K: GrainId, Msg: GrainCodec>(&self, grain_type: &str, id: &K::Ref<'_>, msg: &Msg) -> Result<(), GrainError>`:
   sends a fire-and-forget cast to a dynamically-typed or BEAM-implemented grain
   while propagating `chain_id`.
 - `effect<T: GrainCodec, F: FnOnce() -> Result<T, GrainError>>(&self, op_fn: F) -> Result<T, GrainError>`:
-  executes `op_fn` once when live, logs `EffectCompletion` in `Journal` mode, and
-  returns the logged result without re-running `op_fn` during crash replay.
+  executes `op_fn` once when live, logs its value or error as an
+  `EffectCompletion` in `Journal` mode, and returns the logged outcome without
+  re-running `op_fn` during crash replay. `op_fn` runs before its outcome is
+  journaled, so its work can happen even when the journal write then fails.
 - `now_ms(&self) -> Result<u64, GrainError>`: reads epoch milliseconds via
   `self.effect(...)` so crash replay observes the original timestamp.
-- `persist(&self) -> Result<(), GrainError>`: writes an immediate fenced snapshot
-  in `DurabilityMode::Snapshot`, or logs an effect step and schedules snapshot +
+- `persist(&self) -> Result<(), GrainError>`: does nothing in
+  `DurabilityMode::None`, writes an immediate fenced snapshot in
+  `DurabilityMode::Snapshot`, or logs an effect step and schedules snapshot +
   WAL compaction at turn commit in `DurabilityMode::Journal` (preventing
-  double-application if a crash occurs mid-turn after `persist()`).
+  double-application if a crash occurs mid-turn after `persist()`). In a branch
+  turn it writes the state to the branch instead.
 - `schedule_reminder(&self, name: impl Into<String>, schedule: ReminderSchedule, payload: Vec<u8>) -> Result<ReminderId, GrainError>`:
   persists and arms a durable reminder via `self.effect(...)`.
 - `cancel_reminder(&self, id: ReminderId) -> Result<bool, GrainError>`: cancels

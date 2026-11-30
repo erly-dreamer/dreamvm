@@ -251,12 +251,13 @@ dropped at once; see [failed BEAM turns](#failed-beam-turns).)
   reading and mutating state safely without holding a borrow across `.await`.
 - `ctx.call_grain::<Target, _>(&id, req).await`: calls another grain while
   forwarding the active call chain for deadlock-free `A -> B -> A` reentrancy,
-  minting a deterministic `RequestId`, and recording the reply in `Journal`
-  mode.
+  with a `RequestId` unique to the call, and recording the reply or error in
+  `Journal` mode. An error from the target, even `StaleEpoch` or
+  `MinorityPartition`, is only that call's result; it does not stop the caller.
 - `ctx.effect(|| -> Result<T, GrainError> { ... })` and `ctx.now_ms()`: run a
   synchronous external side effect or read epoch milliseconds, persist the
-  returned value in the journal, and replay that recorded value verbatim across
-  subsequent wakes and crash recoveries. If the process or host crashes before
+  returned value or error in the journal, and replay that recorded outcome
+  verbatim across subsequent wakes and crash recoveries. If the process or host crashes before
   the journal write commits, the callback runs again on recovery, so external
   side effects (such as charging a card or issuing a payment) should carry a
   deterministic idempotency key. If a turn diverges from recorded effects

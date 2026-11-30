@@ -2761,3 +2761,338 @@ mod async_branch_reminders {
         assert!(store.list_shard_reminders(0, 1).expect("list").is_empty());
     }
 }
+
+/// A grain whose every call fails with `MinorityPartition`, as a target in a minority does.
+struct SyncCutOffTarget;
+
+impl SyncGrainSpec for SyncCutOffTarget {
+    const GRAIN_TYPE: &'static str = "sync_cut_off_target";
+    const OPTIONS: GrainOptions = GrainOptions::single();
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn handle_call((): (), _ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        Err(GrainError::MinorityPartition)
+    }
+}
+
+/// A sync grain that forwards its call to [`SyncCutOffTarget`] and returns its error.
+struct SyncForwarder;
+
+impl SyncGrainSpec for SyncForwarder {
+    const GRAIN_TYPE: &'static str = "sync_forwarder";
+    const OPTIONS: GrainOptions = GrainOptions::single();
+
+    type Key = String;
+    type State = ();
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn handle_call((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        let target = ctx
+            .extension::<dreamvm_host_runtime::grain_host::SyncGrainRef<SyncCutOffTarget>>()
+            .expect("target extension");
+        target.call_blocking((), Duration::from_secs(1))
+    }
+}
+
+/// Another grain's fence error is only a sync handler's result: the handler's own
+/// activation keeps running.
+#[test]
+fn sync_target_fence_error_does_not_retire_the_caller() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<SyncCutOffTarget>(store.clone())
+        .expect("register target");
+    host.register_sync_grain::<SyncForwarder>(store)
+        .expect("register forwarder");
+    host.insert_extension(Arc::new(
+        host.sync_grain::<SyncCutOffTarget>("t")
+            .expect("target ref"),
+    ));
+    let forwarder = host.sync_grain::<SyncForwarder>("f").expect("ref");
+    assert_eq!(
+        forwarder.call_blocking((), Duration::from_secs(1)),
+        Err(GrainError::MinorityPartition)
+    );
+    assert_eq!(host.info().stale_epoch_kills, 0);
+}
+
+#[cfg(feature = "tokio")]
+mod async_outbound_outcomes {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, GrainError, GrainKey, GrainOptions, InMemoryGrainStore,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+
+    use super::standalone_host;
+
+    /// A grain whose every call fails with `MinorityPartition`, as a target in a minority
+    /// does.
+    struct CutOffTarget;
+
+    impl GrainSpec for CutOffTarget {
+        const GRAIN_TYPE: &'static str = "async_cut_off_target";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call((): (), _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            Err(GrainError::MinorityPartition)
+        }
+    }
+
+    /// Call `1` forwards to [`CutOffTarget`] and returns its error. Call `2` handles a
+    /// failed effect and a failed call, then a later effect, and keeps what it saw. Call
+    /// `3` returns the state.
+    struct Caller;
+
+    impl GrainSpec for Caller {
+        const GRAIN_TYPE: &'static str = "async_outbound_caller";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = String;
+        type Call = i64;
+        type Reply = String;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> String {
+            String::new()
+        }
+
+        async fn handle_call(op: i64, ctx: &GrainCtx<Self>) -> Result<String, GrainError> {
+            match op {
+                1 => {
+                    ctx.call_grain::<CutOffTarget, _>("t", ()).await?;
+                    return Ok(String::new());
+                }
+                3 => return Ok(ctx.state(Clone::clone)),
+                _ => {}
+            }
+            let failed_effect =
+                ctx.effect(|| Err::<u64, _>(GrainError::HandoffFailed("boom".into())));
+            let failed_call = ctx.call_grain::<CutOffTarget, _>("t", ()).await;
+            let later = ctx.effect(|| Ok(7_u64))?;
+            let seen = format!("{failed_effect:?} {failed_call:?} {later}");
+            ctx.update(|s| s.clone_from(&seen));
+            Ok(seen)
+        }
+    }
+
+    /// A snapshot grain that persists in every turn.
+    struct Persister;
+
+    impl GrainSpec for Persister {
+        const GRAIN_TYPE: &'static str = "async_persister";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = i64;
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.update(|n| *n += 1);
+            // Even when the handler ignores it, a fenced write stops the activation.
+            let _ = ctx.persist();
+            Ok(())
+        }
+    }
+
+    /// A snapshot write that finds a newer activation fences this one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fenced_snapshot_write_fences_the_activation() {
+        use dreamvm_core_actor::grain::GrainStorageAdapter;
+
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<Persister>(store.clone())
+            .expect("register");
+        let grain = host.grain::<Persister>("p").expect("ref");
+        assert_eq!(grain.call(()).await, Ok(()));
+        store
+            .fence_bump_and_load(grain.key(), 0)
+            .expect("newer activation");
+        let _ = grain.call(()).await;
+        assert_eq!(host.info().stale_epoch_kills, 1);
+    }
+
+    static TARGET_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Counts the calls it runs.
+    struct CountingTarget;
+
+    impl GrainSpec for CountingTarget {
+        const GRAIN_TYPE: &'static str = "async_counting_target";
+        const OPTIONS: GrainOptions = GrainOptions::single();
+
+        type Key = String;
+        type State = ();
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call((): (), _ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            TARGET_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Persists, ignoring the result, then calls [`CountingTarget`].
+    struct PersistThenCall;
+
+    impl GrainSpec for PersistThenCall {
+        const GRAIN_TYPE: &'static str = "async_persist_then_call";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = ();
+        type Call = ();
+        type Reply = ();
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            let _ = ctx.persist();
+            ctx.call_grain::<CountingTarget, _>("t", ()).await
+        }
+    }
+
+    /// Once a write has fenced the activation, its typed outbound calls are refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fenced_activation_makes_no_outbound_calls() {
+        use dreamvm_core_actor::grain::GrainStorageAdapter;
+
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<CountingTarget>(store.clone())
+            .expect("register target");
+        host.register_grain::<PersistThenCall>(store.clone())
+            .expect("register caller");
+        let caller = host.grain::<PersistThenCall>("p").expect("ref");
+        assert_eq!(caller.call(()).await, Ok(()));
+        assert_eq!(TARGET_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        store
+            .fence_bump_and_load(caller.key(), 0)
+            .expect("newer activation");
+        assert!(matches!(
+            caller.call(()).await,
+            Err(GrainError::StaleEpoch(_))
+        ));
+        assert_eq!(TARGET_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Another grain's fence error is only the caller's call result: the caller keeps
+    /// running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn target_fence_error_does_not_fence_the_caller() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<CutOffTarget>(store.clone())
+            .expect("register target");
+        host.register_grain::<Caller>(store)
+            .expect("register caller");
+        let caller = host.grain::<Caller>("c").expect("ref");
+        assert_eq!(caller.call(1).await, Err(GrainError::MinorityPartition));
+        assert_eq!(host.info().stale_epoch_kills, 0);
+    }
+
+    /// A committed turn that handled a failed effect and a failed call replays both
+    /// failures, so recovery rebuilds the same state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handled_failures_replay_as_they_happened() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<CutOffTarget>(store.clone())
+            .expect("register target");
+        host.register_grain::<Caller>(store)
+            .expect("register caller");
+        let caller = host.grain::<Caller>("c").expect("ref");
+        let seen = caller.call(2).await.expect("live turn");
+        assert_eq!(
+            seen, "Err(HandoffFailed(\"boom\")) Err(MinorityPartition) 7",
+            "live outcomes"
+        );
+
+        host.evict_without_passivate_blocking(
+            &GrainKey::from_static("async_outbound_caller", "c"),
+            Duration::from_secs(2),
+        );
+        // A fresh activation replays the committed turn before it serves this call.
+        let replayed = caller.call(3).await.expect("replayed turn");
+        assert_eq!(replayed, seen);
+    }
+}
+
+/// A sync snapshot grain whose casts and calls persist mid-turn.
+struct SyncPersister;
+
+impl SyncGrainSpec for SyncPersister {
+    const GRAIN_TYPE: &'static str = "sync_persister";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+    type Key = String;
+    type State = i64;
+    type Call = ();
+    type Reply = ();
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call((): (), _ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        Ok(())
+    }
+
+    fn handle_cast((): (), ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        ctx.update(|n| *n += 1);
+        ctx.persist()
+    }
+}
+
+/// A cast whose own write finds a newer activation retires the sync activation, as a call
+/// does.
+#[test]
+fn sync_fenced_cast_retires_the_activation() {
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<SyncPersister>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<SyncPersister>("p").expect("ref");
+    grain
+        .call_blocking((), Duration::from_secs(1))
+        .expect("activate");
+    store
+        .fence_bump_and_load(grain.key(), 0)
+        .expect("newer activation");
+    grain.cast(()).expect("cast");
+    assert_eq!(host.info().stale_epoch_kills, 1);
+}
