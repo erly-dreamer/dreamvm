@@ -245,7 +245,9 @@ fn yielded_shifted_subject_search_reuses_the_realigned_bytes_across_slices() {
                     CoreYieldStep::Complete { result, .. } => break result,
                     CoreYieldStep::BudgetExhausted { .. } | CoreYieldStep::Yielded { .. } => {}
                     CoreYieldStep::Failed { .. } => panic!("yielding search failed"),
-                    CoreYieldStep::Exception { .. } | CoreYieldStep::GiveUp { .. } => {
+                    CoreYieldStep::Exception { .. }
+                    | CoreYieldStep::GiveUp { .. }
+                    | CoreYieldStep::Decline { .. } => {
                         panic!("yielding search aborted")
                     }
                 }

@@ -5112,6 +5112,74 @@ fn exec_call_fun_impl<'code>(
     Ok(Some(lam.entry_pc as usize))
 }
 
+/// Calls the Erlang definition of `mfa` at its export entry, with its
+/// arguments in the x registers; `None` when no loaded module exports it. A
+/// BIF that declines to Erlang code leaves that entry unpatched, so the call
+/// runs the Erlang code rather than the BIF.
+fn enter_erlang_definition<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    pc: usize,
+    reds: &mut u32,
+    mfa: (u32, u32, u8),
+    is_tail: bool,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Option<Result<Option<usize>, TurnOutcome>> {
+    let (mod_atom, fun_atom, arity) = mfa;
+    let resolved = if let Some(cs) = env.code_server {
+        match cs.resolve_export_for_caller(env.self_pid, mod_atom, fun_atom, arity) {
+            ExportLookup::Resolved { mod_id, entry_pc } => cs
+                .get_by_id(mod_id)
+                .filter(|m| {
+                    // Reject `erts/preloaded` self-recursive BIF stubs (`f(X) -> erlang:f(X)`),
+                    // which compile to `BCallOnly(entry_pc)` and would otherwise loop forever!
+                    !m.insns.get(entry_pc as usize).is_some_and(|i| {
+                        i.op_byte() == Opcode::BCallOnly as u8 && i.imm_u32() == entry_pc
+                    })
+                })
+                .map(|m| (mod_id, m, entry_pc)),
+            ExportLookup::ParkOnLoadPending => {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Some(Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_on_load_trap_payload(mod_atom),
+                }));
+            }
+            ExportLookup::Undef => None,
+        }
+    } else if mod_atom == env.module.name_atom {
+        env.module
+            .find_export(fun_atom, arity)
+            .map(|epc| (*env.active_mod_id, env.module, epc))
+    } else {
+        None
+    };
+    let (target_mod_id, target_mod, entry_pc) = resolved?;
+    if !is_tail {
+        env.call_frames.push(CallFrame {
+            caller_mod_id: *env.active_mod_id,
+            ret_pc: (pc + 1) as u32,
+            saved_base: env.saved_words.len() as u32,
+            ret_dst: CALL_FRAME_BEAM_MARKER,
+            saved_count: 0,
+        });
+    }
+    if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
+        let depth = env.call_frames.len() as u32;
+        let hit =
+            crate::trace_ops::on_call_breakpoints(env, kctx.as_deref_mut(), mfa, true, depth, None);
+        if hit == crate::trace_ops::CallBreak::Reroute {
+            return Some(enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx));
+        }
+    }
+    if target_mod_id != *env.active_mod_id {
+        env.enter_module(target_mod);
+        *env.active_mod_id = target_mod_id;
+    }
+    *reds = reds.saturating_sub(1);
+    Some(Ok(Some(entry_pc as usize)))
+}
+
 /// How a yielding BIF's slices ended.
 enum YieldedSlices {
     Done(Result<RawWord, CoreBifFailure>),
@@ -5122,6 +5190,11 @@ enum YieldedSlices {
     ///
     /// [`CoreYieldStep::GiveUp`]: dreamvm_core_bif::yielding::CoreYieldStep::GiveUp
     GaveUp,
+    /// The BIF handed the call to its module's Erlang definition
+    /// ([`CoreYieldStep::Decline`]).
+    ///
+    /// [`CoreYieldStep::Decline`]: dreamvm_core_bif::yielding::CoreYieldStep::Decline
+    Declined,
 }
 
 /// Runs `bif`'s slices against `reds`, the turn's remaining reductions, until
@@ -5180,6 +5253,7 @@ fn run_yielding_slices(
             roots,
         } = bif;
         let mut gave_up = false;
+        let mut declined = false;
         let slice = env.heap.with_bif_ctx(|ctx| {
             let mut resources = dreamvm_core_heap::cold_resources::ColdResourceTable::new();
             match work.step_with_exports(ctx, atoms, &mut resources, roots, budget, live) {
@@ -5187,6 +5261,10 @@ fn run_yielding_slices(
                 | CoreYieldStep::BudgetExhausted { reductions } => (reductions, None),
                 CoreYieldStep::GiveUp { reductions } => {
                     gave_up = true;
+                    (reductions, None)
+                }
+                CoreYieldStep::Decline { reductions } => {
+                    declined = true;
                     (reductions, None)
                 }
                 CoreYieldStep::Complete { result, reductions } => (reductions, Some(Ok(result))),
@@ -5225,6 +5303,9 @@ fn run_yielding_slices(
         if let Some(done) = done {
             return YieldedSlices::Done(done);
         }
+        if declined {
+            return YieldedSlices::Declined;
+        }
         if gave_up {
             return YieldedSlices::GaveUp;
         }
@@ -5242,8 +5323,14 @@ fn finish_yielding_inline(
     };
     loop {
         let mut budget = u32::MAX;
-        if let YieldedSlices::Done(done) = run_yielding_slices(env, &mut bif, &mut budget) {
-            return done;
+        match run_yielding_slices(env, &mut bif, &mut budget) {
+            YieldedSlices::Done(done) => return done,
+            // Such a caller cannot run Erlang code in the call's place, so
+            // the BIF's own failure stands in for the definition's.
+            YieldedSlices::Declined => {
+                return Err(CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()));
+            }
+            YieldedSlices::Unfinished | YieldedSlices::GaveUp => {}
         }
     }
 }
@@ -5336,6 +5423,25 @@ fn park_or_finish_yielding_bif(
                 pc,
                 *reds,
                 failure,
+                mfa.0,
+                mfa.1,
+                args.as_mut_slice(),
+                arity,
+            )
+        }
+        YieldedSlices::Declined => {
+            let YieldingBif { mut args, .. } = *bif;
+            env.reserve_x_regs(args.len());
+            env.regs[..args.len()].copy_from_slice(&args);
+            if let Some(entered) = enter_erlang_definition(env, pc, reds, mfa, is_tail, kctx) {
+                return entered;
+            }
+            let arity = args.len();
+            raise_core_bif_failure(
+                env,
+                pc,
+                *reds,
+                CoreBifFailure::Fast(BifErr::BadArg, RawWord::nil()),
                 mfa.0,
                 mfa.1,
                 args.as_mut_slice(),
@@ -7280,67 +7386,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         }
     }
 
-    let resolved = if let Some(cs) = env.code_server {
-        match cs.resolve_export_for_caller(env.self_pid, mod_atom, fun_atom, arity) {
-            ExportLookup::Resolved { mod_id, entry_pc } => cs
-                .get_by_id(mod_id)
-                .filter(|m| {
-                    // Reject `erts/preloaded` self-recursive BIF stubs (`f(X) -> erlang:f(X)`),
-                    // which compile to `BCallOnly(entry_pc)` and would otherwise loop forever!
-                    !m.insns.get(entry_pc as usize).is_some_and(|i| {
-                        i.op_byte() == Opcode::BCallOnly as u8 && i.imm_u32() == entry_pc
-                    })
-                })
-                .map(|m| (mod_id, m, entry_pc)),
-            ExportLookup::ParkOnLoadPending => {
-                *env.pc = pc as u32;
-                *env.reductions_left = 0;
-                return Err(TurnOutcome {
-                    kind: dreamvm_core_actor::TurnKind::Trap,
-                    payload: dreamvm_core_code::pack_on_load_trap_payload(mod_atom),
-                });
-            }
-            ExportLookup::Undef => None,
-        }
-    } else if mod_atom == env.module.name_atom {
-        env.module
-            .find_export(fun_atom, arity)
-            .map(|epc| (*env.active_mod_id, env.module, epc))
-    } else {
-        None
-    };
-
-    if let Some((target_mod_id, target_mod, entry_pc)) = resolved {
-        if !is_tail {
-            env.call_frames.push(CallFrame {
-                caller_mod_id: *env.active_mod_id,
-                ret_pc: (pc + 1) as u32,
-                saved_base: env.saved_words.len() as u32,
-                ret_dst: CALL_FRAME_BEAM_MARKER,
-                saved_count: 0,
-            });
-        }
-        if crate::trace_ops::breakpoints_armed(env, kctx.as_deref()) {
-            let depth = env.call_frames.len() as u32;
-            let mfa = (mod_atom, fun_atom, arity);
-            let hit = crate::trace_ops::on_call_breakpoints(
-                env,
-                kctx.as_deref_mut(),
-                mfa,
-                true,
-                depth,
-                None,
-            );
-            if hit == crate::trace_ops::CallBreak::Reroute {
-                return enter_breakpoint_handler(env, pc, reds, mfa, !is_tail, kctx);
-            }
-        }
-        if target_mod_id != *env.active_mod_id {
-            env.enter_module(target_mod);
-            *env.active_mod_id = target_mod_id;
-        }
-        *reds = reds.saturating_sub(1);
-        return Ok(Some(entry_pc as usize));
+    if let Some(entered) = enter_erlang_definition(
+        env,
+        pc,
+        reds,
+        (mod_atom, fun_atom, arity),
+        is_tail,
+        kctx.as_deref_mut(),
+    ) {
+        return entered;
     }
 
     if let Some(cs) = env.code_server

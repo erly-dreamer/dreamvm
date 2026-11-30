@@ -117,7 +117,9 @@ fn yielding_merge_keeps_one_association_for_equal_funs_across_generations() {
                     CoreYieldStep::Complete { result, .. } => break result,
                     CoreYieldStep::BudgetExhausted { .. } | CoreYieldStep::Yielded { .. } => {}
                     CoreYieldStep::Failed { .. } => panic!("yielding merge failed"),
-                    CoreYieldStep::Exception { .. } | CoreYieldStep::GiveUp { .. } => {
+                    CoreYieldStep::Exception { .. }
+                    | CoreYieldStep::GiveUp { .. }
+                    | CoreYieldStep::Decline { .. } => {
                         panic!("yielding merge aborted")
                     }
                 }

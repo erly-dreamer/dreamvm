@@ -1513,6 +1513,7 @@ impl CoreBifRegistry {
                 | ("lists", "reverse", 1)
                 | ("counters", "add" | "sub" | "put", 3)
                 | ("counters", "get", 2)
+                | ("unicode", "characters_to_binary", 3)
         )
     }
 

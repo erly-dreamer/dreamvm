@@ -234,6 +234,18 @@ pub(super) fn boot_cache_key(
     hasher.update(std::env::consts::ARCH.as_bytes());
     hasher.update([0]);
     hasher.update(runner_support_modules_fingerprint());
+    // The image holds modules as loaded, with the Erlang functions a native
+    // BIF replaces patched to call it, so another BIF set must not reuse it.
+    let registry = dreamvm_core_bif::CoreBifRegistry::static_slot_count();
+    for slot in 0..registry {
+        if let Some((m, f, arity)) = dreamvm_core_bif::CoreBifRegistry::slot_mfa(slot) {
+            let declines = dreamvm_core_bif::CoreBifRegistry::declines_to_erlang(m, f, arity);
+            hasher.update(m.as_bytes());
+            hasher.update([0]);
+            hasher.update(f.as_bytes());
+            hasher.update([0, arity, u8::from(declines)]);
+        }
+    }
     hasher.update(otp.sha256().as_bytes());
     hasher.update([0]);
     if let Some(es) = elixir_sha {

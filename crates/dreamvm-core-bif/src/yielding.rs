@@ -55,6 +55,14 @@ pub enum CoreYieldStep {
     GiveUp {
         reductions: u32,
     },
+    /// The call continues in its module's Erlang definition, as
+    /// [`decline_call`] makes it before any work: the BIF met input that the
+    /// Erlang code rejects with a stacktrace of its own. Only a BIF that
+    /// `CoreBifRegistry::declines_to_erlang` lists may decline, since its
+    /// module keeps that definition's entry.
+    Decline {
+        reductions: u32,
+    },
     Complete {
         result: RawWord,
         reductions: u32,

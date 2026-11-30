@@ -3860,6 +3860,8 @@ enum UniAdvance {
     Paused,
     Done(RawWord),
     BadArg,
+    /// The call is left to its Erlang definition, which raises `badarg`.
+    Decline,
 }
 
 /// `unicode:characters_to_binary`. A sole binary (or `[Binary]`) of valid
@@ -3868,15 +3870,26 @@ enum UniAdvance {
 struct CharactersToBinary {
     walk: UniWalk,
     reuse: bool,
+    /// `characters_to_binary/3`, which OTP implements in `unicode.erl`: its
+    /// `badarg` is left to that Erlang definition, whose stacktrace frame
+    /// carries its source location.
+    erlang_raises: bool,
 }
 
 impl CharactersToBinary {
-    fn new(heap: &HeapMut<'_>, data_w: RawWord, in_enc: UniEnc, out_enc: UniEnc) -> Self {
+    fn new(
+        heap: &HeapMut<'_>,
+        data_w: RawWord,
+        in_enc: UniEnc,
+        out_enc: UniEnc,
+        erlang_raises: bool,
+    ) -> Self {
         Self {
             walk: UniWalk::new(in_enc, out_enc),
             reuse: in_enc == UniEnc::Utf8
                 && out_enc == UniEnc::Utf8
                 && sole_binary_word(heap, data_w).is_some(),
+            erlang_raises,
         }
     }
 
@@ -3941,6 +3954,7 @@ impl CharactersToBinary {
         let processed = processed + walked;
         let advance = match step {
             WalkStep::Paused => UniAdvance::Paused,
+            WalkStep::BadArg if self.erlang_raises => UniAdvance::Decline,
             WalkStep::BadArg => UniAdvance::BadArg,
             WalkStep::Done => UniAdvance::Done(alloc_converted(heap, &mut self.walk.out)),
             WalkStep::Error(rest) => {
@@ -4093,6 +4107,7 @@ where
     match step {
         UniAdvance::Done(result) => BifRet::ok(BifVal::from_raw_unchecked_call(result)),
         UniAdvance::BadArg => BifRet::err(BifErr::BadArg),
+        UniAdvance::Decline => dreamvm_core_bif::yielding::decline_call(),
         UniAdvance::Paused => dreamvm_core_bif::yielding::yield_core_bif(Box::new(work), roots),
     }
 }
@@ -4127,6 +4142,7 @@ fn step_unicode_conversion<W>(
             culprit: RawWord::nil(),
             reductions: reductions.max(1),
         },
+        UniAdvance::Decline => CoreYieldStep::Decline { reductions },
     }
 }
 
@@ -4160,7 +4176,7 @@ fn cbif_unicode_characters_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    characters_to_binary_streamed(env, args[0].raw(), UniEnc::Utf8, UniEnc::Utf8)
+    characters_to_binary_streamed(env, args[0].raw(), UniEnc::Utf8, UniEnc::Utf8, false)
 }
 
 fn cbif_unicode_characters_to_binary_2<'call>(
@@ -4170,7 +4186,7 @@ fn cbif_unicode_characters_to_binary_2<'call>(
     let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    characters_to_binary_streamed(env, args[0].raw(), in_enc, UniEnc::Utf8)
+    characters_to_binary_streamed(env, args[0].raw(), in_enc, UniEnc::Utf8, false)
 }
 
 /// `unicode:characters_to_binary` in one pass: completes inline up to
@@ -4181,8 +4197,9 @@ fn characters_to_binary_streamed<'call>(
     data_w: RawWord,
     in_enc: UniEnc,
     out_enc: UniEnc,
+    erlang_raises: bool,
 ) -> BifRet<'call> {
-    let work = CharactersToBinary::new(&env.ctx.heap, data_w, in_enc, out_enc);
+    let work = CharactersToBinary::new(&env.ctx.heap, data_w, in_enc, out_enc, erlang_raises);
     // `unicode_characters_to_binary_2` converts `[Bitstring]` as that
     // bitstring, so an error's remainder is not wrapped in a list.
     let data_w = match sole_binary_word(&env.ctx.heap, data_w) {
@@ -4197,17 +4214,20 @@ fn characters_to_binary_streamed<'call>(
     run_unicode_conversion(env, data_w, work, CharactersToBinary::advance)
 }
 
+/// `unicode:characters_to_binary/3`, an Erlang function in OTP: any `badarg`
+/// is left to that definition, which raises it with its own stacktrace frame.
 fn cbif_unicode_characters_to_binary_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let Some(in_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[1].raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let heap = &env.ctx.heap;
+    let (Some(in_enc), Some(out_enc)) = (
+        parse_uni_enc(heap, env.atoms, args[1].raw()),
+        parse_uni_enc(heap, env.atoms, args[2].raw()),
+    ) else {
+        return dreamvm_core_bif::yielding::decline_call();
     };
-    let Some(out_enc) = parse_uni_enc(&env.ctx.heap, env.atoms, args[2].raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    characters_to_binary_streamed(env, args[0].raw(), in_enc, out_enc)
+    characters_to_binary_streamed(env, args[0].raw(), in_enc, out_enc, true)
 }
 
 fn characters_to_list_impl<'call>(
