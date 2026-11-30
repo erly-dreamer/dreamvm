@@ -55,7 +55,8 @@
 #   SCALE      quick | full (default full).
 #   DREAMVM_BIN  path to a release dreamvm binary (default: build it).
 #   FIXTURES   dir holding the committed `.beam` fixtures.
-#   RUN_TIMEOUT maximum seconds for one DREAM invocation (default 300).
+#   RUN_TIMEOUT maximum seconds for the erl startup probe and for each DREAM
+#               or reference OTP invocation (default 300).
 #
 # EXIT STATUS
 #   0   all workloads passed (correct output, clean exit, no leak signal).
@@ -73,7 +74,6 @@ RUN_TIMEOUT="${RUN_TIMEOUT:-300}"
 fail() { echo "soak: $*" >&2; exit 1; }
 
 command -v mise >/dev/null 2>&1 || fail "mise not found on PATH (needed for the pinned erl)"
-mise exec -- erl -version >/dev/null 2>&1 || fail "mise erl not runnable; run 'mise install'"
 [ -d "$FIXTURES" ] || fail "fixtures dir not found: $FIXTURES"
 [ -f /proc/self/status ] || fail "/proc/self/status not readable -- harness requires Linux"
 [[ "$RUN_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || fail "RUN_TIMEOUT must be a positive integer"
@@ -95,8 +95,10 @@ else
   [ -x "$DREAMVM_BIN" ] || fail "built binary not found at $DREAMVM_BIN"
 fi
 
-OTP_REL="$(mise exec -- erl -noshell -eval \
-  'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null)"
+# One bounded startup probe: proves the pinned erl runs and reports its release.
+OTP_REL="$(timeout -k 5 "$RUN_TIMEOUT" mise exec -- erl -noshell -eval \
+  'io:format("~s",[erlang:system_info(otp_release)]), halt().' 2>/dev/null </dev/null)" \
+  || fail "mise erl not runnable within ${RUN_TIMEOUT}s; run 'mise install'"
 
 # Scale parameters.  `full` is sized to push real churn (millions of spawns,
 # hundreds of thousands of messages) while staying within a few minutes and a

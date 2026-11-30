@@ -31,8 +31,13 @@
 run(Batches, PerBatch) when Batches > 0, PerBatch > 0 ->
     PcStart = erlang:system_info(process_count),
     TotalDowns = batches(Batches, PerBatch, 0),
-    %% Give any still-exiting children a brief moment, then read drift.
-    receive after 50 -> ok end,
+    %% Give any still-exiting children a brief moment, then read drift.  A
+    %% process DOWN arriving now is a duplicate or stray terminal.
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            error({unexpected_down, Ref, Pid, Reason})
+    after 50 -> ok
+    end,
     PcEnd = erlang:system_info(process_count),
     {ok, TotalDowns, PcEnd - PcStart}.
 
