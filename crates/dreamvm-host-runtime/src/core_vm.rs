@@ -4893,10 +4893,15 @@ impl CoreOsMonService {
             .map(|entry| &mut entry.previous)
     }
 
-    /// Drops the CPU sample of the caller whose monitor `monitor_ref` reported `DOWN`.
-    fn forget_monitor(&mut self, monitor_ref: u64) {
-        self.cpu_clients
-            .retain(|_, entry| entry.monitor_ref != monitor_ref);
+    /// Drops the CPU sample of `client` when its monitor `monitor_ref` reported `DOWN`.
+    fn forget_monitor(&mut self, client: RawWord, monitor_ref: u64) {
+        if self
+            .cpu_clients
+            .get(&client.0)
+            .is_some_and(|entry| entry.monitor_ref == monitor_ref)
+        {
+            self.cpu_clients.remove(&client.0);
+        }
     }
 
     fn atom_etf(name: &str) -> EtfTerm {
@@ -5255,23 +5260,23 @@ fn extract_gen_reply_alias_ref(read: &TurnRead<'_, '_>, raw_tag: RawWord) -> Opt
     None
 }
 
-/// The monitor in a process monitor's `{'DOWN', Ref, process, Pid, Reason}`.
+/// The pid and monitor in a process monitor's `{'DOWN', Ref, process, Pid, Reason}`.
 #[cfg(feature = "os-mon")]
-fn process_down_ref(heap: &RegionOwner, msg: RawWord) -> Option<u64> {
+fn process_down(heap: &RegionOwner, msg: RawWord) -> Option<(RawWord, u64)> {
     if msg.tag() != TAG_TUPLE {
         return None;
     }
-    let reference = heap
+    let (reference, pid) = heap
         .with_turn_read(msg, |read, _| {
             let s = read.space_slice(msg.0);
             let idx = msg.ptr_index();
             (RawWord::header_payload(s.get(idx)?.0) == 5
                 && *s.get(idx + 1)? == RawWord::atom(dreamvm_core_word::ATOM_DOWN)
                 && *s.get(idx + 3)? == RawWord::atom(dreamvm_core_word::ATOM_PROCESS))
-            .then_some(*s.get(idx + 2)?)
+            .then_some((*s.get(idx + 2)?, *s.get(idx + 4)?))
         })
         .flatten()?;
-    dreamvm_core_actor::read_local_ref_id(heap, reference)
+    Some((pid, dreamvm_core_actor::read_local_ref_id(heap, reference)?))
 }
 
 #[cfg(feature = "os-mon")]
@@ -5288,8 +5293,8 @@ impl dreamvm_core_actor::homes::ServiceHomeObj for CoreOsMonService {
     ) -> dreamvm_core_actor::homes::ServiceTurnStep {
         use dreamvm_core_actor::homes::ServiceTurnStep;
 
-        if let Some(monitor_ref) = process_down_ref(heap, msg) {
-            self.forget_monitor(monitor_ref);
+        if let Some((client, monitor_ref)) = process_down(heap, msg) {
+            self.forget_monitor(client, monitor_ref);
             return ServiceTurnStep::YieldMore;
         }
         let atom_system = self.atoms.intern("system");
