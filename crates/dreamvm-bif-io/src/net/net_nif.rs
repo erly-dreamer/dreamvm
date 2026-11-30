@@ -95,6 +95,57 @@ pub(crate) fn getaddrinfo_blocking(
     Ok(out)
 }
 
+/// Why `getnameinfo(3)` found no names: OTP's reason atom, or for
+/// `EAI_SYSTEM` the errno.
+pub(crate) enum NameInfoError {
+    Reason(&'static str),
+    Errno(std::io::Error),
+}
+
+/// `getnameinfo(3)` for `addr` with `NI_*` `flags`, returning the host and
+/// service names. Reasons follow OTP's `enet_getnameinfo`.
+pub(crate) fn getnameinfo_blocking(
+    addr: &socket2::SockAddr,
+    flags: i32,
+) -> Result<(Vec<u8>, Vec<u8>), NameInfoError> {
+    // OTP: `HOSTNAME_LEN` and `SERVICE_LEN` in `prim_net_nif.c`.
+    let mut host = [0u8; 256];
+    let mut serv = [0u8; 256];
+    // SAFETY: `addr` points at `addr.len()` initialized sockaddr bytes, and
+    // each output buffer is writable for the length passed with it.
+    // `getnameinfo` NUL-terminates what it writes within those lengths.
+    let rc = unsafe {
+        libc::getnameinfo(
+            addr.as_ptr().cast(),
+            addr.len(),
+            host.as_mut_ptr().cast(),
+            host.len() as libc::socklen_t,
+            serv.as_mut_ptr().cast(),
+            serv.len() as libc::socklen_t,
+            flags,
+        )
+    };
+    let reason = match rc {
+        0 => {
+            let text = |buf: &[u8]| {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                buf[..end].to_vec()
+            };
+            return Ok((text(&host), text(&serv)));
+        }
+        libc::EAI_AGAIN => "eagain",
+        libc::EAI_BADFLAGS => "ebadflags",
+        libc::EAI_FAIL => "efail",
+        libc::EAI_FAMILY => "efamily",
+        libc::EAI_MEMORY => "emem",
+        libc::EAI_NONAME => "enoname",
+        libc::EAI_OVERFLOW => "eoverflow",
+        libc::EAI_SYSTEM => return Err(NameInfoError::Errno(std::io::Error::last_os_error())),
+        _ => "einval",
+    };
+    Err(NameInfoError::Reason(reason))
+}
+
 unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
     let family = unsafe { (*sa).sa_family } as i32;
     match family {

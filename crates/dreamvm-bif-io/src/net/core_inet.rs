@@ -44,10 +44,11 @@ use dreamvm_core_word::{
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use crate::net::net_nif::{
-    AddrInfoOwned, SelectedIfNamesHost, SelectedIfaddr, SelectedIfaddrsHost, SockAddrOwned,
-    eai_reason, errno_name, getaddrinfo_blocking, host_if_index2name, host_if_name2index,
-    hostname_bytes, inet_drv_getservbyname, inet_drv_getservbyport, selected_getifaddrs_host,
-    selected_hatype_name, selected_if_names_host, selected_pkttype_name,
+    AddrInfoOwned, NameInfoError, SelectedIfNamesHost, SelectedIfaddr, SelectedIfaddrsHost,
+    SockAddrOwned, eai_reason, errno_name, getaddrinfo_blocking, getnameinfo_blocking,
+    host_if_index2name, host_if_name2index, hostname_bytes, inet_drv_getservbyname,
+    inet_drv_getservbyport, selected_getifaddrs_host, selected_hatype_name, selected_if_names_host,
+    selected_pkttype_name,
 };
 use crate::net::raw_sockopt::{raw_getsockopt_into, raw_setsockopt, write_linger_ordinal};
 use crate::net::socket_nif::capability::{
@@ -8245,28 +8246,54 @@ pub fn cbif_prim_net_getaddrinfo_2<'ctx, 'call, 'vm>(
     cbif_prim_net_getaddrinfo_common(env, host_v.raw(), serv_v.raw())
 }
 
-/// `prim_net:nif_getnameinfo/2` & `prim_net:getnameinfo/2`
+/// OTP `decode_nameinfo_flags`: `undefined`, or a proper list of flag names.
+fn decode_nameinfo_flags(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32> {
+    if atom_eq(env.atoms, w, "undefined") {
+        return Some(0);
+    }
+    let mut flags = 0;
+    let mut cur = w;
+    while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
+        flags |= match atom_name_owned(env.atoms, hd.raw())?.as_str() {
+            "namereqd" => libc::NI_NAMEREQD,
+            "dgram" => libc::NI_DGRAM,
+            "nofqdn" => libc::NI_NOFQDN,
+            "numerichost" => libc::NI_NUMERICHOST,
+            "numericserv" => libc::NI_NUMERICSERV,
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            "idn" => libc::NI_IDN,
+            _ => return None,
+        };
+        cur = tl.raw();
+    }
+    (cur == RawWord::NIL).then_some(flags)
+}
+
+/// `prim_net:nif_getnameinfo/2` & `prim_net:getnameinfo/2`: the host's
+/// resolver names an address and port, as OTP's `nif_getnameinfo` does.
 pub fn cbif_prim_net_getnameinfo_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [sa_v, _flags_v] = args else {
+    let [sa_v, flags_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let sa = match decode_sockaddr(env.ctx, env.atoms, sa_v.raw()) {
-        Ok(s) => s,
-        Err(e) => return BifRet::err(e),
+    let Ok(sa) = decode_sockaddr(env.ctx, env.atoms, sa_v.raw()) else {
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    let (host_str, serv_str) = match sa.as_socket() {
-        Some(SocketAddr::V4(v4)) => (v4.ip().to_string(), v4.port().to_string()),
-        Some(SocketAddr::V6(v6)) => (v6.ip().to_string(), v6.port().to_string()),
-        None => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+    let Some(flags) = decode_nameinfo_flags(env, flags_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let h_cl = match alloc_charlist(env.ctx, host_str.as_bytes()) {
+    let (host, service) = match getnameinfo_blocking(&sa, flags) {
+        Ok(names) => names,
+        Err(NameInfoError::Reason(reason)) => return alloc_error_atom(env.ctx, env.atoms, reason),
+        Err(NameInfoError::Errno(e)) => return alloc_io_error(env.ctx, env.atoms, &e),
+    };
+    let h_cl = match alloc_charlist(env.ctx, &host) {
         Ok(w) => w,
         Err(e) => return BifRet::err(e),
     };
-    let s_cl = match alloc_charlist(env.ctx, serv_str.as_bytes()) {
+    let s_cl = match alloc_charlist(env.ctx, &service) {
         Ok(w) => w,
         Err(e) => return BifRet::err(e),
     };
@@ -11424,6 +11451,48 @@ mod tests {
                 elems(env, got),
                 [atom(env, "error"), atom(env, "not_found")]
             );
+        });
+    }
+
+    #[test]
+    fn getnameinfo_honours_flags_and_rejects_bad_ones_without_dns() {
+        with_socket_env(|env, _reg| {
+            let addr = {
+                let pairs = [
+                    (atom(env, "addr"), atom(env, "loopback")),
+                    (atom(env, "family"), atom(env, "inet")),
+                    (atom(env, "port"), RawWord::small(7)),
+                ];
+                alloc_map_from_raw_pairs(env.ctx, &pairs)
+            };
+            let names = |env: &mut CoreBifEnv<'_, '_, '_>, flags: &[&str]| {
+                let flags: Vec<RawWord> = flags.iter().map(|f| atom(env, f)).collect();
+                let flags = alloc_list_words(env.ctx, &flags);
+                let got = nif!(env, cbif_prim_net_getnameinfo_2, [addr, flags])?;
+                let info = elems(env, got)[1];
+                let text = |key| {
+                    read_string_bytes(env.ctx, map_field(env, info, key).unwrap(), 256).unwrap()
+                };
+                Ok::<_, BifErr>((text("host"), text("service")))
+            };
+            assert_eq!(
+                names(env, &["numerichost", "numericserv"]),
+                Ok((b"127.0.0.1".to_vec(), b"7".to_vec()))
+            );
+            // The services table names port 7 without a host lookup.
+            assert_eq!(
+                names(env, &["numerichost", "dgram"]),
+                Ok((b"127.0.0.1".to_vec(), b"echo".to_vec()))
+            );
+            assert_eq!(names(env, &["numerichost", "bogus"]), Err(BifErr::BadArg));
+            let undefined = atom(env, "undefined");
+            let got = nif!(
+                env,
+                cbif_prim_net_getnameinfo_2,
+                [RawWord::small(1), undefined]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "einval")]);
         });
     }
 }
