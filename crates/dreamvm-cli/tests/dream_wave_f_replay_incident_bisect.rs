@@ -328,7 +328,7 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     for branch in branches {
         // Neither mutation removes the crash, so each branch still fails and
         // names why.
-        assert_eq!(branch["invariant_still_fails"], true, "{branch}");
+        assert_eq!(branch["failure_observed"], true, "{branch}");
         assert!(
             branch["failure_reason"]
                 .as_str()
@@ -1213,7 +1213,10 @@ build_churn(N, Acc) -> build_churn(N - 1, [{N, N + 1, N + 2} | Acc]).
     let mut bin_cfg = ReplayScenarioConfig::new(bin_art, vec![beam_bytes]);
     bin_cfg.checkpoint_interval = 2;
     let mut bin_engine = SimReplayEngine::new(bin_cfg).expect("init bin engine");
-    let root_pid = bin_engine.inspect_turn(None).focus_pid;
+    let root_pid = bin_engine
+        .inspect_turn(None)
+        .expect("inspect the initial turn")
+        .focus_pid;
     let _ = bin_engine.goto_turn(6).expect("advance to turn 6");
     let rewound = bin_engine.step_back(3).expect("step back 3 to turn 3");
     assert_eq!(rewound, 3);
