@@ -1719,10 +1719,16 @@ fn eval_core_bif_slot(
         }
         Err(CoreBifFailure::Trap(mut trap)) => {
             if let Some(ov) = overflow {
+                // The trap's arguments and the call's own arguments both survive the
+                // collection: a refusal raises from the latter.
                 let base = env.saved_words.len();
+                let trap_len = trap.args.len();
                 env.saved_words.extend_from_slice(&trap.args);
+                env.saved_words.extend_from_slice(args_raw);
                 gc_turn_roots(env, Some(&ov), 0);
-                trap.args.copy_from_slice(&env.saved_words[base..]);
+                trap.args
+                    .copy_from_slice(&env.saved_words[base..base + trap_len]);
+                args_raw.copy_from_slice(&env.saved_words[base + trap_len..]);
                 env.saved_words.truncate(base);
                 if crate::interp::take_isolate_quota_refusal(env) {
                     return Some(Err(CoreBifFailure::Fast(

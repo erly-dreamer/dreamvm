@@ -1387,6 +1387,27 @@ fn sim_replay_rejects_unreachable_seek_and_unknown_focus() {
     assert!(engine.step_forward(2_000) > 0);
 
     assert!(engine.goto_flight_seq(u64::MAX, 50).is_err());
+    // A zero continuation budget runs nothing, and a seek never leaves its turn bound.
+    let none = engine
+        .fork_counterfactual(
+            dreamvm_core_exec::sim_replay::CounterfactualMutation::HealNetwork,
+            0,
+        )
+        .expect("fork");
+    assert_eq!(none.turns_executed, 0);
+    let first_seq = engine
+        .recorded_turns()
+        .iter()
+        .find(|r| r.flight_seq_min > 0)
+        .map(|r| (r.turn, r.flight_seq_max))
+        .expect("a recorded turn wrote flight events");
+    if first_seq.0 > 1 {
+        assert!(
+            engine
+                .goto_flight_seq(first_seq.1, first_seq.0 - 1)
+                .is_err()
+        );
+    }
     assert!(engine.set_focus(99, root).is_err());
     assert!(engine.inspect_turn(Some((99, root))).is_err());
     // A receiver that never received anything has no cause; another actor's is not used.

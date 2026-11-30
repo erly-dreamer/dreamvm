@@ -145,13 +145,13 @@ pub(crate) enum DebugSubcommand {
         /// Fast-forward deterministically to exact scheduler turn `N`.
         #[arg(long)]
         turn: Option<usize>,
-        /// Fast-forward deterministically to exact `FlightEvent` sequence `SEQ`.
+        /// Fast-forward to the first turn whose flight rings reach event sequence `SEQ`.
         #[arg(long)]
         flight_seq: Option<u64>,
         /// Reverse `K` turns (`step-back`) after seeking.
         #[arg(long)]
         step_back: Option<usize>,
-        /// Jump backward along the causal happens-before message edge (`step-cause`).
+        /// Jump backward to the sampled send a received message is linked to (`step-cause`).
         #[arg(long)]
         step_cause: bool,
         /// Scheduler turns between saved replay checkpoints; a smaller interval makes

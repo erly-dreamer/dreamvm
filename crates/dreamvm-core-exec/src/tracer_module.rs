@@ -122,6 +122,8 @@ fn call(
     );
     // A tracer module's sends are not the tracee's signals; they leave at once.
     crate::beam_ops::take_turn_signals(None);
+    // Nor is its work the tracee's: a charge left pending would bill the next BIF call.
+    let _ = crate::beam_ops::take_bif_extra_reductions();
     match outcome {
         crate::beam_ops::FastJitBifOutcome::Ok(word) => Some(word),
         crate::beam_ops::FastJitBifOutcome::Collect(mut word, heap_start, ov) => {

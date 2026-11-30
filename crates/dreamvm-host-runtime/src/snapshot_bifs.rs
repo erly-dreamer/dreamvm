@@ -282,7 +282,7 @@ fn impl_dreamvm_native_resource_info_1<'call>(
 ///
 /// Options map keys (all optional):
 /// - `tier => summary | section | full`
-/// - `sections => [processes | schedulers | memory | modules | flight_ring | wait_profiles | incidents | native_actors]`
+/// - `sections => [processes | schedulers | memory | modules | flight_ring | wait_profiles | incidents | shadow_stacks | native_actors]`
 /// - `max_procs => pos_integer()`
 /// - `max_flight_events => pos_integer()`
 /// - `max_bytes => pos_integer()`

@@ -655,6 +655,15 @@ All ten `dreamvm debug` subcommands:
 | `debug export` | Reproduce a crash incident from a zero-arity entry point (`--dump`, `--pa`, optional `--module`/`--function`, `--out`) and write a minimized `.sim.cbor` scenario. |
 | `debug bisect` | Binary-search git commits (`--scenario`, `--good`, `--bad`, optional `--command CMD` custom probe) inside a temporary git worktree (exporting `DREAMVM_BISECT_SCENARIO`, `DREAMVM_BISECT_COMMIT`, `DREAMVM_BISECT_SEED`, and `DREAMVM_BISECT_WORKTREE`). The probe's exit status is the verdict: `0` good, `125` skip (also used when the probe is killed by a signal), `126` scenario surface divergence (exits `2` naming the divergence commit), anything else bad. The range between `--good` and `--bad` must be linear: a range containing a merge commit is refused, so choose both endpoints on one branch. `--good` must pass and `--bad` must fail when tested. With `--json`, skipped commits before the first testable bad commit report `status: found_with_skips`, a null `first_bad_commit`, and `first_testable_bad_commit`. |
 
+`debug replay` reports what the recording supports. `--flight-seq` seeks to the
+first turn whose flight rings reach that sequence and fails when no replayed
+turn does. `--step-cause` follows a sampled link from a receive to a send,
+matched by a digest of the message's first bytes; a receive that several sends
+could explain stays unlinked. A counterfactual branch reports
+`failure_observed`: whether an uncaught root exception, an error-headed root
+result or a recorded incident appears after the mutation, not whether it is the
+failure seen before the branch. An out-of-range focus node is an error.
+
 The `debug dap` session reports what it observed. A request needs a numeric
 `seq` and a `command`, or it fails without running. `launch` arguments must be
 an array of integers in the small-integer range, and any other entry fails the

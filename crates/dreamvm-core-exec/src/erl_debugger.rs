@@ -14,7 +14,7 @@
 
 use core::ops::Range;
 
-use dreamvm_core_actor::{DetachedTerm, TurnOutcome};
+use dreamvm_core_actor::{DetachedTerm, SignalEnvelope, TurnOutcome};
 use dreamvm_core_code::{CodeModule, Insn, Opcode, TypeTestKind};
 use dreamvm_core_word::{
     ATOM_ERLANG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, TAG_TUPLE,
@@ -24,7 +24,7 @@ use crate::beam_ops::{
     alloc_cons_gc, alloc_flatmap_gc, alloc_tuple_gc, eval_is_function2, eval_type_test,
     raise_bif_error_with_frame,
 };
-use crate::cluster::{KernelTurnCtx, emit_beam_send};
+use crate::cluster::KernelTurnCtx;
 use crate::interp::InterpTurnEnv;
 
 type BifResult = Result<RawWord, Result<usize, TurnOutcome>>;
@@ -451,10 +451,21 @@ fn notify_breakpoint_hit(
             event,
         ],
     );
-    if emit_beam_send(env, Some(kctx), debugger, msg).is_err() {
-        return Ok(RawWord::atom(atoms.intern("noproc")));
-    }
-    Ok(RawWord::atom(ATOM_OK))
+    // Like OTP, enqueue directly and answer `ok` only once the debugger's queue took the
+    // message: the caller waits for a resume only a delivered notification can produce.
+    let payload = DetachedTerm::from_owner(env.heap, msg);
+    let admitted = kctx.dir.send_signal(
+        debugger,
+        SignalEnvelope::Message {
+            from: env.self_pid,
+            payload,
+        },
+    );
+    Ok(RawWord::atom(if admitted {
+        ATOM_OK
+    } else {
+        atoms.intern("noproc")
+    }))
 }
 
 fn tuple3_elements(
@@ -756,15 +767,18 @@ impl Stop {
         let hibernated = env.cold_suspended.as_ref().is_some_and(|c| c.hibernated)
             && env.call_frames.is_empty()
             && entered.is_some();
-        let mut frames = vec![Frame {
+        let normal_exit = Frame {
             site: Site::NormalExit,
             slots: 0..0,
-        }];
+        };
         if let Some(f) = entered.filter(|_| hibernated) {
-            frames.push(Frame {
-                site: Site::Hibernate,
-                slots: 0..0,
-            });
+            let frames = vec![
+                normal_exit,
+                Frame {
+                    site: Site::Hibernate,
+                    slots: 0..0,
+                },
+            ];
             // Waking in `erlang:apply/3` (a BIF or missing function) keeps `M, F, Args`.
             let applies = env.module.name_atom == ATOM_ERLANG
                 && f.arity == 3
@@ -791,6 +805,7 @@ impl Stop {
                 catches: Vec::new(),
             };
         }
+        let mut frames = vec![normal_exit];
         let top = env.saved_words.len();
         let mut base = 0;
         for cf in env.call_frames.iter() {
@@ -1054,10 +1069,6 @@ fn code_address(site: Site) -> i64 {
     match site {
         Site::NormalExit => 1,
         Site::Hibernate => 2,
-        // Module ids count loaded modules, far below the 2^28 that would leave a small.
-        Site::Code { mod_id, pc, .. } => {
-            debug_assert!(mod_id < 1 << 27);
-            ((i64::from(mod_id) + 1) << 32) | i64::from(pc)
-        }
+        Site::Code { mod_id, pc, .. } => ((i64::from(mod_id) + 1) << 32) | i64::from(pc),
     }
 }

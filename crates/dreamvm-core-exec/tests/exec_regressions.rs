@@ -897,7 +897,7 @@ fn summary_wait_profile_selection_reports_no_process_cap_marker() {
 }
 
 #[test]
-fn snapshot_flight_trimming_and_sender_status_stay_truthful() {
+fn snapshot_flight_trimming_is_counted_in_the_truncation_marker() {
     let mut sim = sim();
     sim.spawn_beam_mfa(MODULE, "fault", &[]);
     sim.run_until_quiescent(1_000, 100);
@@ -918,11 +918,120 @@ fn snapshot_flight_trimming_and_sender_status_stay_truthful() {
         "{:?}",
         dump.truncations
     );
-    for incident in &dump.incidents {
-        assert!(
-            incident.recent_senders.iter().all(|s| s.starts_with("<0.")),
-            "{:?}",
-            incident.recent_senders
-        );
+}
+
+/// A crash whose sender history ran out keeps the verdict in an annotation, leaves the
+/// sender list for pids, and exposes its dropped shadow frames through `shadow_stacks`
+/// whether or not incidents are selected.
+#[test]
+fn snapshot_incident_with_exhausted_senders_and_dropped_shadow_frames() {
+    use dreamvm_core_actor::{ActorWaitProfile, FlightRing, ShadowFrameSnapshot};
+
+    let sim = sim();
+    let pid = RawWord::pid(5, 0);
+    let snapshot = FlightRing::extract_incident_with_window(Vec::new(), pid, true, 9, 4);
+    sim.dir.incidents.record_incident_ext(
+        1,
+        pid,
+        0,
+        "boom".into(),
+        0,
+        snapshot,
+        ActorWaitProfile::default(),
+        None,
+        None,
+        Vec::new(),
+        vec![ShadowFrameSnapshot {
+            mfa: "m:f/1".into(),
+            file: None,
+            line: 0,
+            repeats: 1,
+        }],
+        3,
+    );
+    let capture = |sections: &[&str]| {
+        capture_live_crashdump(
+            &sim.dir,
+            Some(&sim.code_server),
+            &sim.atoms,
+            &SnapshotOptions {
+                sections: sections.iter().map(|s| (*s).to_owned()).collect(),
+                ..SnapshotOptions::default()
+            },
+        )
+    };
+
+    let full = capture(&["incidents"]);
+    let incident = &full.incidents[0];
+    assert!(incident.recent_senders.is_empty());
+    assert!(
+        incident
+            .annotations
+            .iter()
+            .any(|a| a.principal == "dreamvm:senders_verdict"),
+        "{:?}",
+        incident.annotations
+    );
+    assert_eq!(incident.shadow_dropped, 3);
+    assert!(full.shadow_stacks.is_empty());
+
+    let shadow_only = capture(&["shadow_stacks"]);
+    assert!(shadow_only.incidents.is_empty());
+    assert_eq!(shadow_only.shadow_stacks.len(), 1);
+    assert_eq!(shadow_only.shadow_stacks[0].elided_gap, 3);
+}
+
+/// More than 32 functions make the breakpoint enumeration a trie; the map it returns
+/// survives a collection that moves it.
+#[test]
+fn breakpoint_enumeration_of_a_large_module_survives_collection() {
+    let dir = scratch().join("many_breakpoints");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut source = String::from("-module(many_breakpoints).\n-compile(export_all).\n");
+    for n in 0..40 {
+        source.push_str(&format!("f{n}(X) ->\n    Y = X + {n},\n    Y.\n"));
     }
+    source.push_str(
+        "probe() ->\n    {ok, Map} = erl_debugger:breakpoints(?MODULE),\n    \
+         _ = lists:seq(1, 50000),\n    \
+         true = map_size(Map) > 32,\n    \
+         Lines = maps:get({f7, 1}, Map),\n    \
+         true = is_map(Lines),\n    \
+         true = is_map(maps:get({f39, 1}, Map)).\n",
+    );
+    let erl = dir.join("many_breakpoints.erl");
+    std::fs::write(&erl, source).unwrap();
+    let output = output_bounded(
+        Command::new("mise")
+            .current_dir(CRATE_DIR)
+            .args([
+                "exec",
+                "--",
+                "erlc",
+                "+deterministic",
+                "+nowarn_export_all",
+                "+beam_debug_info",
+                "-o",
+            ])
+            .arg(&dir)
+            .arg(&erl)
+            .env("ERL_CRASH_DUMP", "/dev/null"),
+        Duration::from_secs(5),
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let mut sim = sim();
+    sim.code_server.debugger.enable();
+    for shard in &sim.shards {
+        shard.code_server.debugger.enable();
+    }
+    let module = load_beam_module(
+        &std::fs::read(dir.join("many_breakpoints.beam")).unwrap(),
+        &sim.atoms,
+    )
+    .unwrap();
+    sim.load_beam_module(module, 100, 100).unwrap();
+    let pid = sim.spawn_beam_mfa("many_breakpoints", "probe", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
 }

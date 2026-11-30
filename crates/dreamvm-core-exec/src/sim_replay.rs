@@ -643,7 +643,15 @@ impl SimReplayEngine {
                                             && let Some(pos) =
                                                 q.iter().position(|cand| cand.msg_fp32 == recv_fp32)
                                         {
-                                            q.remove(pos)
+                                            // Several sends with one sampled digest cannot be told
+                                            // apart: consume the oldest but claim no sender.
+                                            let ambiguous = q
+                                                .iter()
+                                                .filter(|cand| cand.msg_fp32 == recv_fp32)
+                                                .count()
+                                                > 1;
+                                            let edge = q.remove(pos);
+                                            edge.filter(|_| !ambiguous)
                                         } else if recv_fp32 == 0 {
                                             q.pop_front()
                                         } else {
@@ -775,6 +783,7 @@ impl SimReplayEngine {
         let find = |records: &[ReplayTurnRecord]| {
             records
                 .iter()
+                .take(max_turns)
                 .find(|r| r.flight_seq_max >= target_seq && r.flight_seq_min > 0)
                 .map(|r| r.turn)
         };
@@ -797,9 +806,11 @@ impl SimReplayEngine {
         self.goto_turn(target)
     }
 
-    /// Causal happens-before reverse step (`step-cause`): jumps backward from the message
-    /// received by `target_pid` (or the currently focused actor) at `<= cursor_turn` directly
-    /// to the exact `send_turn` and `sender_pid` that sent it (across schedulers and nodes!).
+    /// Causal reverse step (`step-cause`): jumps backward from a message received by
+    /// `target_pid` (or the focused actor) at or before the cursor to the turn of the send it
+    /// is linked to. Links are sampled candidates, not proofs: a receive is matched to a send
+    /// by a digest of the message's first bytes and by flight-ring events, and a receive that
+    /// several recorded sends could explain is left unlinked.
     pub fn step_cause(
         &mut self,
         target_pid: Option<RawWord>,
@@ -847,7 +858,7 @@ impl SimReplayEngine {
     }
 
     /// Forks an isolated counterfactual replay at the current `cursor_turn`, injects `mutation`,
-    /// runs up to `remaining_max_turns` (at least one), and reports whether any failure is observed afterwards
+    /// runs up to `remaining_max_turns`, and reports whether any failure is observed afterwards
     /// (leaving `self`'s paused state untouched!).
     pub fn fork_counterfactual(
         &self,
@@ -914,7 +925,7 @@ impl SimReplayEngine {
         };
 
         let mut executed = 0usize;
-        let cap = remaining_max_turns.max(1);
+        let cap = remaining_max_turns;
         for step_i in 0..cap {
             if !forked.step_one_internal(permute_first && step_i == 0) {
                 break;
