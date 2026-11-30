@@ -291,9 +291,11 @@ configurations without Tokio:
   fenced snapshot when durable). Passivation needs the same admission as a
   turn: a `PartitionPolicy::Consistency` grain without its quorum lease returns
   the refusal, keeps its activation, and writes nothing.
-- `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration)`:
+- `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
   drops the in-memory resident immediately without calling `on_passivate` or
-  writing a snapshot (used to test ungraceful crash recovery).
+  writing a snapshot (used to test ungraceful crash recovery), and returns once
+  the activation has stopped, or `GrainError::HandoffFailed` if it does not
+  confirm within `timeout`.
 - `reconcile_branches(&self, key: &GrainKey) -> Result<usize, GrainError>` (`async`),
   `reconcile_branches_blocking`, and `reconcile_sync_branches`: run on the node
   that hosts the main copy. Replay each stored minority branch, fold it with

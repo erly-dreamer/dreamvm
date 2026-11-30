@@ -100,7 +100,7 @@ async fn step_3_rebuild_from_wal(
 ) -> Result<(usize, LedgerState, u32)> {
     let awake_before = node.grain_info().active_grains;
     node.grain_host()
-        .evict_without_passivate_blocking(bob.key(), TIMEOUT);
+        .evict_without_passivate_blocking(bob.key(), TIMEOUT)?;
     let awake_after = node.grain_info().active_grains;
     let state = inspect(bob).await?;
     let gateway_calls = audit_gateway::calls_for("acct-alice-transfer-1");
@@ -155,7 +155,7 @@ async fn step_5_upgrade_v1_account(wal_dir: &Path) -> Result<LedgerState> {
     old_vip.call(LedgerCallV1::Deposit(5_000)).await?;
     old_node
         .grain_host()
-        .evict_without_passivate_blocking(old_vip.key(), TIMEOUT);
+        .evict_without_passivate_blocking(old_vip.key(), TIMEOUT)?;
     old_vm.stop().await?;
 
     let vm = start_ledger_vm(wal_dir).await?;

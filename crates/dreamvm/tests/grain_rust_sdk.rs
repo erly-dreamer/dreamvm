@@ -596,7 +596,8 @@ mod async_sdk_tests {
 
         // Ungraceful crash (no snapshot written!).
         node.grain_host()
-            .evict_without_passivate_blocking(wf1.key(), Duration::from_secs(2));
+            .evict_without_passivate_blocking(wf1.key(), Duration::from_secs(2))
+            .expect("evict");
         assert_eq!(node.grain_info().active_grains, 0);
 
         // Wake and inspect: Turn 1 replays from `FsWalGrainStore` WITHOUT re-running side-effects!
@@ -889,7 +890,8 @@ mod async_sdk_tests {
         // the exact post-reentrant state (`26`)!
         let a_recover = node.grain::<ReentrantGrain>("A");
         node.grain_host()
-            .evict_without_passivate_blocking(a_recover.key(), Duration::from_secs(2));
+            .evict_without_passivate_blocking(a_recover.key(), Duration::from_secs(2))
+            .expect("evict");
         let recovered = a_recover
             .call(ReentrantCall::ReadState)
             .await
@@ -1891,7 +1893,8 @@ mod async_sdk_tests {
 
         // Crash/evict without `on_passivate` (WAL was pruned through turn 2 by `ConcurrentLive` compaction!):
         node.grain_host()
-            .evict_without_passivate_blocking(gi2.key(), Duration::from_secs(2));
+            .evict_without_passivate_blocking(gi2.key(), Duration::from_secs(2))
+            .expect("evict");
 
         // Duplicate retries of BOTH `req_fast` AND `req_slow` after wake MUST return cached replies
         // from `SnapshotRecord.dedup_entries` without re-executing `handle_call`!
@@ -1920,7 +1923,8 @@ mod async_sdk_tests {
         // `EffectCompletion(persist)`, and `EffectCompletion(25)` with NO `TurnCommit`.
         // Replay MUST apply `+100` + `+25` = `125` ONCE (never `225`!) and run `0` extra effects!
         node.grain_host()
-            .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2));
+            .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2))
+            .expect("evict");
         assert_eq!(gm.call(0).await.unwrap(), 125);
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 1);
 
@@ -1929,7 +1933,8 @@ mod async_sdk_tests {
         assert_eq!(gm.call(100).await.unwrap(), 250);
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 2);
         node.grain_host()
-            .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2));
+            .evict_without_passivate_blocking(gm.key(), Duration::from_secs(2))
+            .expect("evict");
         assert_eq!(gm.call(0).await.unwrap(), 250);
         assert_eq!(MID_PERSIST_EFFECTS.load(Ordering::SeqCst), 2);
 
