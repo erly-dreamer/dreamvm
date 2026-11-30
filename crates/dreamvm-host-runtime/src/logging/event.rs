@@ -130,7 +130,9 @@ pub fn render_report(report: &EtfTerm) -> String {
             }
             out
         }
-        EtfTerm::List { elements, .. } => {
+        // OTP's `logger:format_report/1` formats a report it cannot flatten,
+        // such as an improper list, as the whole term.
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => {
             let mut out = String::new();
             for (i, item) in elements.iter().enumerate() {
                 if i > 0 {
@@ -162,9 +164,35 @@ fn render_chardata(value: &EtfTerm) -> String {
         EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         EtfTerm::Atom(atom) => atom.as_str().to_owned(),
         EtfTerm::Nil => String::new(),
-        EtfTerm::List { .. } => char_code_list(value).unwrap_or_else(|| write_unicode(value)),
+        EtfTerm::List { .. } => chardata_list(value).unwrap_or_else(|| write_unicode(value)),
         _ => write_unicode(value),
     }
+}
+
+/// Flatten `unicode:chardata()`: a possibly nested list of code points and
+/// UTF-8 binaries whose tail may be a binary. `None` when the term is not
+/// valid chardata, so the caller can render it as a term instead.
+fn chardata_list(value: &EtfTerm) -> Option<String> {
+    let mut text = String::new();
+    // Each entry is a term and whether it sits in a tail position, where a
+    // code point is not allowed.
+    let mut pending = vec![(value, false)];
+    while let Some((term, is_tail)) = pending.pop() {
+        match term {
+            EtfTerm::Nil => {}
+            EtfTerm::Binary(bytes) => text.push_str(std::str::from_utf8(bytes).ok()?),
+            EtfTerm::List { elements, tail } => {
+                pending.push((tail, true));
+                pending.extend(elements.iter().rev().map(|element| (element, false)));
+            }
+            EtfTerm::SmallInteger(code) if !is_tail => text.push(char::from(*code)),
+            EtfTerm::Integer(code) if !is_tail => {
+                text.push(char::from_u32(u32::try_from(*code).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(text)
 }
 
 fn char_code_list(value: &EtfTerm) -> Option<String> {
@@ -240,6 +268,56 @@ mod tests {
         assert_eq!(event.level, Level::Error);
         assert_eq!(event.message, "hello");
         assert!(event.meta.is_empty());
+    }
+
+    fn chars(text: &str) -> Vec<EtfTerm> {
+        text.chars()
+            .map(|c| match u8::try_from(u32::from(c)) {
+                Ok(byte) => EtfTerm::SmallInteger(byte),
+                Err(_) => EtfTerm::Integer(i32::try_from(u32::from(c)).unwrap()),
+            })
+            .collect()
+    }
+
+    fn list(elements: Vec<EtfTerm>, tail: EtfTerm) -> EtfTerm {
+        EtfTerm::List {
+            elements,
+            tail: Box::new(tail),
+        }
+    }
+
+    #[test]
+    fn string_message_renders_nested_unicode_chardata_as_text() {
+        // `logger:log(info, {string, ["ħello ", <<"wörld">>, [$!] | <<"?">>]})`
+        // prints `ħello wörld!?` through OTP's `~ts` directive.
+        let chardata = list(
+            vec![
+                list(chars("\u{127}ello "), EtfTerm::Nil),
+                EtfTerm::Binary("w\u{f6}rld".as_bytes().to_vec()),
+                list(chars("!"), EtfTerm::Nil),
+            ],
+            EtfTerm::Binary(b"?".to_vec()),
+        );
+        let msg = EtfTerm::Tuple(vec![EtfTerm::Atom(Atom::known("string")), chardata]);
+        assert_eq!(render_msg(&msg), "\u{127}ello w\u{f6}rld!?");
+    }
+
+    #[test]
+    fn string_message_that_is_not_chardata_renders_as_a_term() {
+        // A code point in tail position is not chardata.
+        let improper = list(chars("ab"), EtfTerm::SmallInteger(b'c'));
+        let msg = EtfTerm::Tuple(vec![EtfTerm::Atom(Atom::known("string")), improper]);
+        assert_eq!(render_msg(&msg), "[97,98|99]");
+    }
+
+    #[test]
+    fn improper_report_list_renders_as_the_whole_term() {
+        let pair = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(Atom::known("key")),
+            EtfTerm::SmallInteger(1),
+        ]);
+        let report = list(vec![pair], EtfTerm::Atom(Atom::known("tail")));
+        assert_eq!(render_report(&report), "[{key,1}|tail]");
     }
 
     #[test]
