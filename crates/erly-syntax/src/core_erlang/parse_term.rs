@@ -147,7 +147,7 @@ fn decode_fname_from_var_name(term: &Term) -> Result<FunctionName> {
 
     let arity = term_to_u32(&tuple[1]).ok_or_else(|| CoreErlangError::BadShape {
         node: "c_fname",
-        detail: "arity must be a non-negative integer".to_string(),
+        detail: format!("arity must be an integer in 0..={}", u32::MAX),
     })?;
 
     Ok(FunctionName { name, arity })
@@ -321,6 +321,31 @@ fn is_literal(node: &Cerl) -> bool {
     matches!(node, Cerl::Literal(_))
 }
 
+fn is_var(node: &Cerl) -> bool {
+    matches!(node, Cerl::Var(_))
+}
+
+fn is_var_or_literal(node: &Cerl) -> bool {
+    is_var(node) || is_literal(node)
+}
+
+fn is_map_pair(node: &Cerl) -> bool {
+    matches!(node, Cerl::MapPair(_))
+}
+
+fn is_record_pair(node: &Cerl) -> bool {
+    matches!(node, Cerl::RecordPair(_))
+}
+
+/// `assoc` or `exact`, the two operators `core_parse.hrl` allows on a map pair.
+fn is_map_pair_op(node: &Cerl) -> bool {
+    matches!(
+        node,
+        Cerl::Literal(CLiteral { val: Term::Atom(a), .. })
+            if matches!(a.as_str(), "assoc" | "exact")
+    )
+}
+
 /// Decode a proper list of `c_clause` nodes (the clauses of a `case` or
 /// `receive`).
 fn decode_clause_list(term: &Term, field: &'static str) -> Result<Vec<Cerl>> {
@@ -442,7 +467,7 @@ fn decode_c_cons(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_fun{anno, vars, body}` -> 4-tuple {c_fun, Anno, Vars, Body}
 fn decode_c_fun(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_fun", 4)?;
-    let vars = decode_cerl_list(&tuple[2], "c_fun.vars")?;
+    let vars = decode_role_list(&tuple[2], "c_fun.vars", "c_var", is_var)?;
     let body = decode_cerl(&tuple[3]).map(Box::new)?;
     Ok(Cerl::Fun(CFun { anno, vars, body }))
 }
@@ -450,7 +475,7 @@ fn decode_c_fun(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_let{anno, vars, arg, body}` -> 5-tuple {c_let, Anno, Vars, Arg, Body}
 fn decode_c_let(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_let", 5)?;
-    let vars = decode_cerl_list(&tuple[2], "c_let.vars")?;
+    let vars = decode_role_list(&tuple[2], "c_let.vars", "c_var", is_var)?;
     let arg = decode_cerl(&tuple[3]).map(Box::new)?;
     let body = decode_cerl(&tuple[4]).map(Box::new)?;
     Ok(Cerl::Let(CLet {
@@ -479,8 +504,14 @@ fn decode_c_literal(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_map{anno, arg, es, is_pat}` -> 5-tuple {c_map, Anno, Arg, Es, IsPat}
 fn decode_c_map(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_map", 5)?;
-    let arg = decode_cerl(&tuple[2]).map(Box::new)?;
-    let es = decode_cerl_list(&tuple[3], "c_map.es")?;
+    let arg = decode_role(
+        &tuple[2],
+        "c_map.arg",
+        "c_var or c_literal",
+        is_var_or_literal,
+    )
+    .map(Box::new)?;
+    let es = decode_role_list(&tuple[3], "c_map.es", "c_map_pair", is_map_pair)?;
     let is_pat = decode_bool(&tuple[4], "is_pat")?;
     Ok(Cerl::Map(CMap {
         anno,
@@ -493,7 +524,13 @@ fn decode_c_map(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_map_pair{anno, op, key, val}` -> 5-tuple {c_map_pair, Anno, Op, Key, Val}
 fn decode_c_map_pair(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_map_pair", 5)?;
-    let op = decode_cerl(&tuple[2]).map(Box::new)?;
+    let op = decode_role(
+        &tuple[2],
+        "c_map_pair.op",
+        "c_literal 'assoc' or 'exact'",
+        is_map_pair_op,
+    )
+    .map(Box::new)?;
     let key = decode_cerl(&tuple[3]).map(Box::new)?;
     let val = decode_cerl(&tuple[4]).map(Box::new)?;
     Ok(Cerl::MapPair(CMapPair { anno, op, key, val }))
@@ -531,9 +568,15 @@ fn decode_c_receive(tuple: &[Term]) -> Result<Cerl> {
 /// `#c_record{anno, arg, id, es}` -> 5-tuple {c_record, Anno, Arg, Id, Es}
 fn decode_c_record(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_record", 5)?;
-    let arg = decode_cerl(&tuple[2]).map(Box::new)?;
+    let arg = decode_role(
+        &tuple[2],
+        "c_record.arg",
+        "c_var or c_literal",
+        is_var_or_literal,
+    )
+    .map(Box::new)?;
     let id = decode_role(&tuple[3], "c_record.id", "c_literal", is_literal).map(Box::new)?;
-    let es = decode_cerl_list(&tuple[4], "c_record.es")?;
+    let es = decode_role_list(&tuple[4], "c_record.es", "c_record_pair", is_record_pair)?;
     Ok(Cerl::Record(CRecord { anno, arg, id, es }))
 }
 
@@ -557,9 +600,16 @@ fn decode_c_seq(tuple: &[Term]) -> Result<Cerl> {
 fn decode_c_try(tuple: &[Term]) -> Result<Cerl> {
     let anno = check_and_anno(tuple, "c_try", 7)?;
     let arg = decode_cerl(&tuple[2]).map(Box::new)?;
-    let vars = decode_cerl_list(&tuple[3], "c_try.vars")?;
+    let vars = decode_role_list(&tuple[3], "c_try.vars", "c_var", is_var)?;
     let body = decode_cerl(&tuple[4]).map(Box::new)?;
-    let evars = decode_cerl_list(&tuple[5], "c_try.evars")?;
+    let evars = decode_role_list(&tuple[5], "c_try.evars", "c_var", is_var)?;
+    // core_lint requires exactly the class, reason and stacktrace binders.
+    if evars.len() != 3 {
+        return Err(CoreErlangError::BadShape {
+            node: "c_try.evars",
+            detail: format!("expected 3 exception variables, got {}", evars.len()),
+        });
+    }
     let handler = decode_cerl(&tuple[6]).map(Box::new)?;
     Ok(Cerl::Try(CTry {
         anno,
@@ -601,7 +651,11 @@ fn decode_var_name(term: &Term) -> Result<VarName> {
         Term::Atom(a) => Ok(VarName::Atom(a.clone())),
         Term::SmallInteger(n) => Ok(VarName::Integer(i64::from(*n))),
         Term::Integer(n) => Ok(VarName::Integer(i64::from(*n))),
-        Term::BigInt(b) => Ok(VarName::BigInt(b.clone())),
+        // `VarName::Integer` is the one spelling of every id that fits i64.
+        Term::BigInt(b) => Ok(match bigint_to_i64(b) {
+            Some(n) => VarName::Integer(n),
+            None => VarName::BigInt(b.clone()),
+        }),
         Term::Tuple(elems) if elems.len() == 2 => {
             // {Atom, Integer} -- c_fname shape.
             let fname = decode_fname_from_var_name(term)?;
@@ -650,6 +704,23 @@ fn decode_cerl_list(term: &Term, field: &'static str) -> Result<Vec<Cerl>> {
         detail: "expected a proper list".to_string(),
     })?;
     items.into_iter().map(decode_cerl).collect()
+}
+
+/// Decode a proper list whose every element must satisfy `is_role`.
+fn decode_role_list(
+    term: &Term,
+    field: &'static str,
+    expected: &str,
+    is_role: fn(&Cerl) -> bool,
+) -> Result<Vec<Cerl>> {
+    let items = as_proper_list(term).ok_or_else(|| CoreErlangError::BadShape {
+        node: field,
+        detail: "expected a proper list".to_string(),
+    })?;
+    items
+        .into_iter()
+        .map(|item| decode_role(item, field, expected, is_role))
+        .collect()
 }
 
 /// Decode a proper list of c_bitstr records.
@@ -724,7 +795,26 @@ fn term_to_u32(term: &Term) -> Option<u32> {
     match term {
         Term::SmallInteger(n) => Some(u32::from(*n)),
         Term::Integer(n) => u32::try_from(*n).ok(),
+        Term::BigInt(b) => bigint_to_i64(b).and_then(|n| u32::try_from(n).ok()),
         _ => None,
+    }
+}
+
+/// The value of a `BigInt` that fits in `i64`.
+fn bigint_to_i64(big: &erly_etf::BigInt) -> Option<i64> {
+    // Little-endian base-256 magnitude; bytes past the eighth must be zero.
+    if big.digits.iter().skip(8).any(|&d| d != 0) {
+        return None;
+    }
+    let magnitude = big
+        .digits
+        .iter()
+        .take(8)
+        .rev()
+        .fold(0u64, |acc, &d| (acc << 8) | u64::from(d));
+    match big.sign {
+        erly_etf::Sign::Positive => i64::try_from(magnitude).ok(),
+        erly_etf::Sign::Negative => i64::try_from(-i128::from(magnitude)).ok(),
     }
 }
 

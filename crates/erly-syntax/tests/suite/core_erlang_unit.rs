@@ -181,13 +181,12 @@ fn render_rejects_unspellable_map_forms() {
             atom_term("false"),
         ])
     };
-    for (body, expected) in [
-        (
-            map(c_var_atom("Base"), proper_list(vec![pair])),
-            "c_map_pair",
-        ),
-        (map(c_var_atom("Base"), nil()), "c_map"),
-    ] {
+    // An unknown pair operator is rejected when decoding, before rendering.
+    assert_bad_shape(
+        &module_with_body("m", "f", map(c_var_atom("Base"), proper_list(vec![pair]))),
+        "c_map_pair.op",
+    );
+    for (body, expected) in [(map(c_var_atom("Base"), nil()), "c_map")] {
         let module = from_term(&module_with_body("m", "f", body)).unwrap();
         assert!(matches!(
             render(&module), Err(CoreErlangError::BadShape { node, .. }) if node == expected
@@ -1339,4 +1338,171 @@ fn nesting_up_to_the_limit_decodes_and_past_it_is_an_error() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Structural role enforcement (core_parse.hrl / core_lint.erl)
+// ---------------------------------------------------------------------------
+
+fn c_map_with(arg: Term, es: Vec<Term>) -> Term {
+    Term::Tuple(vec![
+        atom_term("c_map"),
+        nil(),
+        arg,
+        proper_list(es),
+        atom_term("false"),
+    ])
+}
+
+fn map_pair_with_op(op: Term) -> Term {
+    Term::Tuple(vec![
+        atom_term("c_map_pair"),
+        nil(),
+        op,
+        c_literal_atom("k"),
+        c_literal_atom("v"),
+    ])
+}
+
+fn empty_map_literal() -> Term {
+    Term::Tuple(vec![atom_term("c_literal"), nil(), Term::Map(vec![])])
+}
+
+fn assert_body_bad_shape(body: Term, expected_node: &str) {
+    assert_bad_shape(&module_with_body("m", "f", body), expected_node);
+}
+
+#[test]
+fn map_base_and_pair_roles_are_enforced() {
+    let pair = map_pair_with_op(c_literal_atom("assoc"));
+    // A base that is neither a variable nor a literal.
+    let call = Term::Tuple(vec![atom_term("c_tuple"), nil(), nil()]);
+    assert_body_bad_shape(c_map_with(call, vec![pair.clone()]), "c_map.arg");
+    // An entry that is not a c_map_pair.
+    assert_body_bad_shape(
+        c_map_with(empty_map_literal(), vec![c_literal_atom("x")]),
+        "c_map.es",
+    );
+    // A pair operator other than assoc / exact.
+    assert_body_bad_shape(
+        c_map_with(
+            empty_map_literal(),
+            vec![map_pair_with_op(c_literal_atom("other"))],
+        ),
+        "c_map_pair.op",
+    );
+    assert_body_bad_shape(
+        c_map_with(
+            empty_map_literal(),
+            vec![map_pair_with_op(c_var_atom("Op"))],
+        ),
+        "c_map_pair.op",
+    );
+    // `exact` stays accepted.
+    let ok = c_map_with(
+        c_var_atom("Base"),
+        vec![map_pair_with_op(c_literal_atom("exact"))],
+    );
+    from_term(&module_with_body("m", "f", ok)).expect("exact pair decodes");
+}
+
+#[test]
+fn record_base_and_entry_roles_are_enforced() {
+    let c_record = |arg: Term, es: Vec<Term>| {
+        Term::Tuple(vec![
+            atom_term("c_record"),
+            nil(),
+            arg,
+            c_literal_atom("rec"),
+            proper_list(es),
+        ])
+    };
+    let tuple_node = Term::Tuple(vec![atom_term("c_tuple"), nil(), nil()]);
+    assert_body_bad_shape(c_record(tuple_node, vec![]), "c_record.arg");
+    assert_body_bad_shape(
+        c_record(c_literal_atom("ok"), vec![c_literal_atom("x")]),
+        "c_record.es",
+    );
+}
+
+#[test]
+fn binder_lists_must_hold_variables() {
+    let fun = Term::Tuple(vec![
+        atom_term("c_fun"),
+        nil(),
+        proper_list(vec![c_literal_atom("x")]),
+        c_literal_atom("ok"),
+    ]);
+    assert_body_bad_shape(fun, "c_fun.vars");
+
+    let let_node = Term::Tuple(vec![
+        atom_term("c_let"),
+        nil(),
+        proper_list(vec![c_literal_atom("x")]),
+        c_literal_atom("a"),
+        c_literal_atom("b"),
+    ]);
+    assert_body_bad_shape(let_node, "c_let.vars");
+
+    let try_with = |vars: Vec<Term>, evars: Vec<Term>| {
+        Term::Tuple(vec![
+            atom_term("c_try"),
+            nil(),
+            c_literal_atom("a"),
+            proper_list(vars),
+            c_var_atom("X"),
+            proper_list(evars),
+            c_literal_atom("h"),
+        ])
+    };
+    let three = || vec![c_var_atom("C"), c_var_atom("R"), c_var_atom("S")];
+    assert_body_bad_shape(try_with(vec![c_literal_atom("x")], three()), "c_try.vars");
+    assert_body_bad_shape(
+        try_with(vec![c_var_atom("X")], vec![c_literal_atom("x"); 3]),
+        "c_try.evars",
+    );
+    assert_body_bad_shape(
+        try_with(
+            vec![c_var_atom("X")],
+            vec![c_var_atom("C"), c_var_atom("R")],
+        ),
+        "c_try.evars",
+    );
+}
+
+#[test]
+fn bigint_variable_ids_that_fit_i64_decode_as_integers() {
+    use erly_etf::{BigInt, Sign};
+    use erly_syntax::core_erlang::VarName;
+
+    // 2^40 does not fit Term::Integer (i32) but fits i64.
+    let big = |sign, digits: Vec<u8>| {
+        Term::Tuple(vec![
+            atom_term("c_var"),
+            nil(),
+            Term::BigInt(BigInt { sign, digits }),
+        ])
+    };
+    let name_of = |term: Term| {
+        let module = from_term(&module_with_body("m", "f", term)).unwrap();
+        let Cerl::Fun(fun) = &module.defs[0].1 else {
+            panic!("expected fun")
+        };
+        let Cerl::Var(var) = fun.body.as_ref() else {
+            panic!("expected var")
+        };
+        var.name.clone()
+    };
+    assert_eq!(
+        name_of(big(Sign::Positive, vec![0, 0, 0, 0, 0, 1])),
+        VarName::Integer(1 << 40)
+    );
+    assert_eq!(
+        name_of(big(Sign::Negative, vec![0, 0, 0, 0, 0, 0, 0, 128])),
+        VarName::Integer(i64::MIN)
+    );
+    assert!(matches!(
+        name_of(big(Sign::Positive, vec![0, 0, 0, 0, 0, 0, 0, 128])),
+        VarName::BigInt(_)
+    ));
 }
