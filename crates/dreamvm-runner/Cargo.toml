@@ -32,7 +32,6 @@ beam-core = [
     "dep:erly-epmd",
     "dep:erly-etf",
     "dep:erly-syntax",
-    "dep:flate2",
     "dep:sha2",
 ]
 aot = [
@@ -136,7 +135,6 @@ erly-etf = { workspace = true, features = ["consult"], optional = true }
 erly-release = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
 erly-syntax = { workspace = true, default-features = false, optional = true }
-flate2 = { workspace = true, optional = true }
 inventory = { workspace = true }
 mimalloc = { version = "0.1", optional = true }
 rustix = { workspace = true }
