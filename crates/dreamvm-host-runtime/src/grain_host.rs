@@ -9535,10 +9535,10 @@ impl GrainHost {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .get(&key)
-                            // An activation that no longer takes turns would hand the call
-                            // to its successor, whose identity this reply cannot name.
+                            // An activation that does not run turns now may hand the call to
+                            // its successor, whose identity this reply cannot name.
                             .and_then(|a| {
-                                (a.epoch.as_u64() >= expected_epoch && a.takes_turns())
+                                (a.epoch.as_u64() >= expected_epoch && a.runs_turns_now())
                                     .then_some(Arc::clone(a))
                             });
                         if let Some(actor) = local_beam {

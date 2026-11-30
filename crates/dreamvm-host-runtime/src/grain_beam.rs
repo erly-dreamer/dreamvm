@@ -385,9 +385,20 @@ pub(crate) struct BeamGrainActor {
 }
 
 impl BeamGrainActor {
-    /// Whether this activation still runs turns itself, rather than having stopped or
-    /// passed its mail on to a later activation.
-    pub(crate) fn takes_turns(&self) -> bool {
+    /// Whether this activation still owns its grain, rather than having stopped or passed
+    /// its mail on to a later activation. A passivation freeze still owns it: it buffers
+    /// mail and then either resumes or hands the mail on.
+    pub(crate) fn owns_grain(&self) -> bool {
+        if self.zombie_killed.load(Ordering::Acquire) {
+            return false;
+        }
+        let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.boot_abort_err.is_none() && cell.forwarding.stub_reply().is_none()
+    }
+
+    /// Whether this activation runs turns itself right now: it owns its grain and is not
+    /// frozen for a passivation that may hand its mail on.
+    pub(crate) fn runs_turns_now(&self) -> bool {
         if self.zombie_killed.load(Ordering::Acquire) {
             return false;
         }
@@ -1605,7 +1616,7 @@ impl GrainHost {
         // The live resident, after retiring one that can no longer take turns.
         let live_resident = |residents: &mut HashMap<GrainKey, Arc<BeamGrainActor>>| {
             let existing = residents.get(key)?;
-            if dir.is_alive(existing.pid) && existing.takes_turns() {
+            if dir.is_alive(existing.pid) && existing.owns_grain() {
                 return Some(Arc::clone(existing));
             }
             residents.remove(key);
@@ -5420,11 +5431,12 @@ fn impl_actor_begin_turn<'call>(
         {
             Ok(m) => m,
             Err(err) => {
-                fail_inbound(&host, &atoms, &dir, &nodes, inbound, err.clone());
                 if matches!(err, GrainError::LeaseExpired | GrainError::StaleEpoch(_)) {
                     abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+                    fail_inbound(&host, &atoms, &dir, &nodes, inbound, err);
                     return env.ret_atom_str("stop_zombie");
                 }
+                fail_inbound(&host, &atoms, &dir, &nodes, inbound, err);
                 return env.ret_atom_str("skip");
             }
         }
@@ -5751,8 +5763,10 @@ fn impl_actor_begin_turn<'call>(
                 ) {
                     drop(cur);
                     let gerr = GrainError::from(se);
-                    fail_unstarted(caller_opt, gerr.clone());
+                    // Deregister first, so a retry after the caller hears reaches a fresh
+                    // activation rather than failing with this one.
                     abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &gerr);
+                    fail_unstarted(caller_opt, gerr);
                     return env.ret_atom_str("stop_zombie");
                 }
                 BeamTurnJournalMode::Cursor
@@ -6419,6 +6433,7 @@ fn impl_actor_commit_turn<'call>(
             );
         fail_reminder_ack(frame.reminder_ack, &err);
         if unterminated || failed_branch_activation || matches!(err, GrainError::StaleEpoch(_)) {
+            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
             resolve_completed_callers(
                 &host,
                 &actor,
@@ -6427,9 +6442,8 @@ fn impl_actor_commit_turn<'call>(
                 &nodes,
                 frame.dedup_key,
                 frame.caller,
-                Err(err.clone()),
+                Err(err),
             );
-            abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
             return env.ret_atom_str("stop_zombie");
         }
         resolve_completed_callers(
@@ -6585,6 +6599,9 @@ fn stop_on_failed_journal_write<'call>(
     frame: BeamTurnFrame,
     err: GrainError,
 ) -> BifRet<'call> {
+    // Deregister first, so a retry after the caller hears reaches a fresh activation
+    // rather than failing with this one.
+    abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, &err);
     fail_reminder_ack(frame.reminder_ack, &err);
     resolve_completed_callers(
         host,
@@ -6594,9 +6611,8 @@ fn stop_on_failed_journal_write<'call>(
         nodes,
         frame.dedup_key,
         frame.caller,
-        Err(err.clone()),
+        Err(err),
     );
-    abort_beam_actor_as_zombie(host, actor, atoms, dir, nodes, &err);
     env.ret_atom_str("stop_zombie")
 }
 

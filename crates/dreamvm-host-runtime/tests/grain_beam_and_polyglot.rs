@@ -341,6 +341,12 @@ run_base() ->
         erlang:error(missing_calling_during_freeze)
     end,
     ok = wait_until_waiting(CallerPid, 10000),
+    %% The freezing activation still owns the grain: no other activation serves the call.
+    receive
+        {freeze_call_reply, GateRef, Early} -> erlang:error({served_during_freeze, Early})
+    after 200 ->
+        ok
+    end,
     FreezingPid ! {release_passivate, GateRef},
     {ok, 130, Pid3} =
         receive
