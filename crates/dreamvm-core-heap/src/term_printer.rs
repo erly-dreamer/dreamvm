@@ -341,7 +341,8 @@ impl<'a, S: TermSource<'a>> Printer<'_, S> {
         match self.src.ptr_tag(term) {
             Some(TAG_CONS) => self.list(term),
             Some(TAG_TUPLE) => {
-                let arity = RawWord::header_payload(self.object(term, TAG_TUPLE)?[0].0);
+                let header = self.object(term, TAG_TUPLE)?.first().ok_or(Unprintable)?;
+                let arity = RawWord::header_payload(header.0);
                 self.out.push(b'{');
                 self.stack.push(Work::TupleFields(term, 0, arity));
                 Ok(Flow::Continue)
@@ -735,9 +736,9 @@ fn format_float_e6(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_float_e6, quoted_atom, render_term};
+    use super::{Unprintable, format_float_e6, quoted_atom, render_term};
     use crate::{RegionOwner, bigint::from_sign_and_limbs, binary::alloc_binary_raw};
-    use dreamvm_core_word::AtomTable;
+    use dreamvm_core_word::{AtomTable, RawWord, SPACE_YOUNG, TAG_TUPLE};
 
     #[test]
     fn diagnostic_rendering_bounds_large_binary_and_bigint_work() {
@@ -767,6 +768,21 @@ mod tests {
                 assert_eq!(
                     render_term(&*heap, &atoms, None, list, i64::MAX, Some(7)).unwrap(),
                     b"\"aaaaaa"
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn tuple_pointer_past_the_heap_top_is_unprintable() {
+        let atoms = AtomTable::new();
+        let mut owner = RegionOwner::with_capacity(64, 0);
+        owner
+            .with_heap_mut(|heap| {
+                let past_top = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, heap.young_top);
+                assert_eq!(
+                    render_term(&*heap, &atoms, None, past_top, i64::MAX, None),
+                    Err(Unprintable)
                 );
             })
             .unwrap();
