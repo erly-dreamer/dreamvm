@@ -26,10 +26,10 @@ pub mod turn_signals;
 pub mod yielding;
 pub use declaration::BifDeclaration;
 pub use registry::{
-    AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration,
-    CoreBifRegistry, CoreBifTableContribution, CoreYieldingHooks, EtfZlibCodec,
-    FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED,
-    WARMUP_STAGE_WARMED, register_core_yielding_hooks, register_etf_zlib_codec,
+    AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifParksCaller,
+    CoreBifRegistration, CoreBifRegistry, CoreBifTableContribution, CoreYieldingHooks,
+    EtfZlibCodec, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS,
+    TARGET_NS_PER_RED, WARMUP_STAGE_WARMED, register_core_yielding_hooks, register_etf_zlib_codec,
     term_to_binary_with_fun_resolver,
 };
 pub use sandbox::{

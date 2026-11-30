@@ -2899,21 +2899,6 @@ fn parse_time_format_opts(
 // Handle operations implementation
 // ---------------------------------------------------------------------------
 
-/// A duplicate of a host handle's descriptor, for a dirty job to use without
-/// the handle's lock. It shares the open file description, so the file
-/// position and append mode carry over. `None` for in-memory backings, which
-/// never wait and run inline, and when the duplicate cannot be made.
-fn host_dup(res: &CoreFileResource) -> Option<File> {
-    let guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.as_ref() {
-        Some(CoreFileBacking::Host(file)) => file.try_clone().ok(),
-        _ => None,
-    }
-}
-
 /// A host transfer tried on the scheduler without waiting on the disk.
 enum Cached<T, Back = T> {
     /// Finished (or failed) from what the kernel had at hand.
@@ -3724,30 +3709,41 @@ pub fn cbif_prim_file_sync_nif_2<'ctx, 'call, 'vm>(
     let Some(data_only) = read_int_i64(&env.ctx.heap, data_only_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    if res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_none()
-    {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
-    let Some(file) = host_dup(&res) else {
-        // In-memory backings have nothing to flush.
-        return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
+    let sync = move |file: &File| {
+        let synced = if data_only == 0 {
+            file.sync_all()
+        } else {
+            file.sync_data()
+        };
+        synced.map_err(|e| io_error_to_posix(&e))
+    };
+    let dup = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_ref() {
+            None => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+            // In-memory backings have nothing to flush.
+            Some(CoreFileBacking::Immutable(_) | CoreFileBacking::MemFs { .. }) => {
+                return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
+            }
+            Some(CoreFileBacking::Host(file)) => match file.try_clone() {
+                Ok(dup) => dup,
+                // Without a duplicate the sync runs here, waiting if it must.
+                Err(_) => {
+                    let synced = sync(file);
+                    drop(guard);
+                    return reply_write(env, synced);
+                }
+            },
+        }
     };
     run_dirty_job(
         env,
         args,
         TypedDirtySchedule::Io,
-        move || {
-            let synced = if data_only == 0 {
-                file.sync_all()
-            } else {
-                file.sync_data()
-            };
-            synced.map_err(|e| io_error_to_posix(&e))
-        },
+        move || sync(&dup),
         finish_host_call,
     )
 }
@@ -5599,6 +5595,45 @@ macro_rules! declare_core_file_bifs {
     };
 }
 
+// These start a dirty I/O job for a host file, so they run only through
+// synchronized dispatch.
+macro_rules! parks_caller {
+    ($(($name:expr, $arity:expr)),* $(,)?) => {
+        $(
+            inventory::submit! {
+                dreamvm_core_bif::CoreBifParksCaller {
+                    module: "prim_file",
+                    function: $name,
+                    arity: $arity,
+                }
+            }
+        )*
+    };
+}
+
+parks_caller!(
+    ("open_nif", 2),
+    ("close_nif", 1),
+    ("delayed_close_nif", 1),
+    ("read_nif", 2),
+    ("write_nif", 2),
+    ("pread_nif", 3),
+    ("pwrite_nif", 3),
+    ("sync_nif", 2),
+    ("truncate_nif", 1),
+    ("read_info_nif", 2),
+    ("list_dir_nif", 1),
+    ("read_file_nif", 1),
+    ("ipread_s32bu_p32bu_nif", 3),
+    ("list_dir", 1),
+    ("list_dir_all", 1),
+    ("read_file", 1),
+    ("read_file_info", 1),
+    ("read_file_info", 2),
+    ("read_link_info", 1),
+    ("read_link_info", 2),
+);
+
 declare_core_file_bifs!(
     // Private OTP 29 prim_file NIFs
     (
@@ -6059,6 +6094,72 @@ mod tests {
     use dreamvm_core_heap::ets::EtsRegistry;
     use dreamvm_core_heap::region::RegionOwner;
     use dreamvm_core_word::HDR_REFC_BIN;
+
+    /// `file:sync/1` on a FIFO answers the host's `einval` even when no
+    /// descriptor is left to hand the sync to a dirty job.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sync_without_a_spare_descriptor_still_reports_the_host_error() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        // Opened for reading and writing, a FIFO's open does not wait.
+        let fifo = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let reg = Arc::new(CoreFileRegistry::new());
+        let cold = reg.insert_backing(CoreFileBacking::Host(fifo), RawWord::NIL, true, true);
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(1024, 128);
+
+        // Use up every descriptor below a lowered limit.
+        let limit = getrlimit(Resource::Nofile);
+        let mut lowered = limit.clone();
+        lowered.current = Some(256);
+        setrlimit(Resource::Nofile, lowered).unwrap();
+        let mut spare = Vec::new();
+        while let Ok(f) = File::open("/dev/null") {
+            spare.push(f);
+        }
+
+        let reply = with_core_file_registry(Arc::clone(&reg), || {
+            let slot = CoreFileBifRegistry::resolve_by_names("prim_file", "sync_nif", 2).unwrap();
+            owner
+                .with_bif_ctx(|ctx| {
+                    let handle = alloc_cold_handle_in_heap(&mut ctx.heap, &cold);
+                    let args = [ctx.brand_raw(handle), ctx.brand_raw(RawWord::small(0))];
+                    let mut cenv = CoreBifEnv::with_defaults(ctx, RawWord::NIL, &atoms, &ets);
+                    let reply = CoreFileBifRegistry::call(slot, &mut cenv, &args)
+                        .into_result()
+                        .unwrap()
+                        .raw();
+                    read_tuple(&cenv.ctx.heap, reply).map(<[RawWord]>::to_vec)
+                })
+                .unwrap()
+                .0
+        });
+        drop(spare);
+        setrlimit(Resource::Nofile, limit).unwrap();
+
+        assert_eq!(
+            reply,
+            Some(vec![
+                RawWord::atom(atoms.intern("error")),
+                RawWord::atom(atoms.intern("einval")),
+            ]),
+            "a sync that cannot be handed off must still report the host's answer"
+        );
+    }
 
     #[test]
     fn core_file_lifecycle_pread_info_list_rename_delete_and_bare_write() {

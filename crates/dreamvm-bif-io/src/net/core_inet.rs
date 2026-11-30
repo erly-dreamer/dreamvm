@@ -8636,6 +8636,21 @@ macro_rules! declare_core_inet_bifs {
     };
 }
 
+// These can start a dirty I/O job (a transfer from an OS file, or a
+// namespace open), so they run only through synchronized dispatch.
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller { module: "prim_socket", function: "nif_open", arity: 4 }
+}
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller { module: "prim_socket", function: "nif_sendfile", arity: 4 }
+}
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller { module: "prim_socket", function: "nif_sendfile", arity: 5 }
+}
+inventory::submit! {
+    dreamvm_core_bif::CoreBifParksCaller { module: "prim_net", function: "nif_getifaddrs", arity: 1 }
+}
+
 declare_core_inet_bifs!(
     inventory: [
     (

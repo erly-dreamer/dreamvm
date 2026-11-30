@@ -604,28 +604,25 @@ struct DirtyPoolState {
     ready: Condvar,
     /// Jobs queued, readable without the lock by a worker that spins.
     queued: AtomicUsize,
-    /// Workers polling `queued`; a submit then wakes no sleeping worker,
-    /// since a spinner checks the queue under the lock before it sleeps.
-    spinning: AtomicUsize,
+    /// How long a worker polls for the next job after one before it sleeps.
+    spin: core::time::Duration,
     max_pending: usize,
 }
 
 /// How long a worker that just finished a job polls for the next one before
-/// it sleeps. A caller that parks on a job and then submits another, as a
-/// read loop does, finds the worker awake instead of paying a thread wakeup.
+/// it sleeps, so a caller that submits jobs one after another usually finds
+/// it awake.
 const DIRTY_WORKER_SPIN: core::time::Duration = core::time::Duration::from_micros(50);
 
 impl DirtyPoolState {
-    /// Takes the next job, polling for up to [`DIRTY_WORKER_SPIN`] after a
-    /// job and sleeping after that; `None` once the pool shuts down.
+    /// Takes the next job, polling for up to `spin` after a job and sleeping
+    /// after that; `None` once the pool shuts down.
     fn next_job(&self, spin: bool) -> Option<DirtyJob> {
         if spin {
-            self.spinning.fetch_add(1, Ordering::AcqRel);
-            let until = std::time::Instant::now() + DIRTY_WORKER_SPIN;
+            let until = std::time::Instant::now() + self.spin;
             while self.queued.load(Ordering::Acquire) == 0 && std::time::Instant::now() < until {
                 core::hint::spin_loop();
             }
-            self.spinning.fetch_sub(1, Ordering::AcqRel);
         }
         let mut q = self
             .queue
@@ -676,12 +673,17 @@ impl Drop for DirtyPool {
 }
 
 impl DirtyPool {
-    fn new(prefix: &'static str, workers: usize, max_pending: usize) -> Self {
+    fn new(
+        prefix: &'static str,
+        workers: usize,
+        max_pending: usize,
+        spin: core::time::Duration,
+    ) -> Self {
         let state = Arc::new(DirtyPoolState {
             queue: Mutex::new(DirtyPoolQueue::default()),
             ready: Condvar::new(),
             queued: AtomicUsize::new(0),
-            spinning: AtomicUsize::new(0),
+            spin,
             max_pending,
         });
         // Startup owns its workers until the whole pool is established, so a
@@ -736,7 +738,9 @@ impl DirtyPool {
         }
         q.jobs.push_back(job);
         self.state.queued.fetch_add(1, Ordering::Release);
-        let wake = q.sleeping > 0 && self.state.spinning.load(Ordering::Acquire) == 0;
+        // A polling worker may take the job, but it can take only one, and
+        // a job it is busy with can wait on the host for any time.
+        let wake = q.sleeping > 0;
         drop(q);
         if wake {
             self.state.ready.notify_one();
@@ -755,10 +759,21 @@ fn pool_for(schedule: TypedDirtySchedule) -> &'static DirtyPool {
                 .map(core::num::NonZeroUsize::get)
                 .unwrap_or(4)
                 .clamp(1, 64);
-            DirtyPool::new("dream-typed-dirty-cpu", n, MAX_DIRTY_POOL_PENDING)
+            DirtyPool::new(
+                "dream-typed-dirty-cpu",
+                n,
+                MAX_DIRTY_POOL_PENDING,
+                DIRTY_WORKER_SPIN,
+            )
         }),
-        TypedDirtySchedule::Io => TYPED_DIRTY_IO
-            .get_or_init(|| DirtyPool::new("dream-typed-dirty-io", 16, MAX_DIRTY_POOL_PENDING)),
+        TypedDirtySchedule::Io => TYPED_DIRTY_IO.get_or_init(|| {
+            DirtyPool::new(
+                "dream-typed-dirty-io",
+                16,
+                MAX_DIRTY_POOL_PENDING,
+                DIRTY_WORKER_SPIN,
+            )
+        }),
     }
 }
 
@@ -1522,7 +1537,7 @@ mod tests {
 
     #[test]
     fn dirty_pool_refuses_pending_overflow_with_system_limit_on_both_paths() {
-        let pool = DirtyPool::new("test-dirty-bound", 1, 1);
+        let pool = DirtyPool::new("test-dirty-bound", 1, 1, DIRTY_WORKER_SPIN);
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Arc::new(Mutex::new(release_rx));
@@ -2013,5 +2028,43 @@ mod tests {
             })
             .expect("bif ctx");
         assert_eq!(out, Some(RawWord::small(7)));
+    }
+
+    #[test]
+    fn a_job_queued_behind_a_polling_worker_still_runs() {
+        // A long poll keeps the first worker polling while both jobs queue.
+        let pool = DirtyPool::new("test-dirty-poll", 2, 8, Duration::from_secs(1));
+        let (done_tx, done_rx) = mpsc::channel();
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = done_tx.send(());
+            }))
+            .is_ok()
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first job ran");
+        // The polling worker takes the first of these and blocks in it; the
+        // second must wake the sleeping worker.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (second_tx, second_rx) = mpsc::channel();
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            }))
+            .is_ok()
+        );
+        assert!(
+            pool.try_submit(Box::new(move || {
+                let _ = second_tx.send(());
+            }))
+            .is_ok()
+        );
+        let second = second_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        assert!(
+            second.is_ok(),
+            "a queued job waited behind a blocked worker"
+        );
     }
 }

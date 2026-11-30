@@ -1850,7 +1850,9 @@ pub fn try_eval_jit_core_bif_fast(
     if dreamvm_core_heap::quota::has_active_isolate_quota() {
         return FastJitBifOutcome::Skip;
     }
-    if args_raw.len() > 6 {
+    // A function that parks its caller changes state before its trap, which
+    // a probe would discard and run again.
+    if args_raw.len() > 6 || CoreBifRegistry::parks_caller(slot) {
         return FastJitBifOutcome::Skip;
     }
     if args_raw.len() == 1 && read_mctx_fields(heap, args_raw[0]).is_some() {
@@ -1936,7 +1938,8 @@ pub fn try_eval_jit_core_bif_fast(
                         );
                     }
                     // The general call path reruns it and can park or trap
-                    // it; such a BIF starts its work without side effects.
+                    // it; such a BIF starts its work without side effects,
+                    // and one that parks its caller is never probed.
                     BifColdOutcome::Yield { .. } | BifColdOutcome::Trap { .. } => {
                         return (None, 1);
                     }

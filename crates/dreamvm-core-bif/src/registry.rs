@@ -190,6 +190,33 @@ pub struct CoreBifTableContribution {
 
 inventory::collect!(CoreBifTableContribution);
 
+/// Marks a native function whose body can start a job off the scheduler and
+/// park its caller. Starting the job changes state before the function traps
+/// to its park, so it runs only through synchronized dispatch, never through
+/// a fast probe that may discard the trap and run the body again.
+#[derive(Clone, Copy)]
+pub struct CoreBifParksCaller {
+    /// BEAM module name.
+    pub module: &'static str,
+    /// BEAM function name.
+    pub function: &'static str,
+    /// BEAM arity.
+    pub arity: u8,
+}
+
+inventory::collect!(CoreBifParksCaller);
+
+/// Per static slot: whether a [`CoreBifParksCaller`] names it.
+static PARKING_SLOTS: LazyLock<Box<[bool]>> = LazyLock::new(|| {
+    let mut parks = vec![false; CoreBifRegistry::static_slot_count()].into_boxed_slice();
+    for mark in inventory::iter::<CoreBifParksCaller> {
+        for slot in CoreBifRegistry::matching_static_slots(mark.module, mark.function, mark.arity) {
+            parks[slot] = true;
+        }
+    }
+    parks
+});
+
 /// Compression callback signature for [`EtfZlibCodec`].
 pub type EtfZlibCompressFn = fn(input: &[u8], level: u8) -> Option<Vec<u8>>;
 /// Decompression callback signature for [`EtfZlibCodec`].
@@ -1442,6 +1469,13 @@ impl CoreBifRegistry {
             }
         }
         out
+    }
+
+    /// Whether `slot`'s function can start a job off the scheduler and park
+    /// its caller ([`CoreBifParksCaller`]), so it must not be probed.
+    #[must_use]
+    pub fn parks_caller(slot: usize) -> bool {
+        PARKING_SLOTS.get(slot).copied().unwrap_or(false)
     }
 
     /// Resolves `(module, function, arity)` metadata for `slot`.
