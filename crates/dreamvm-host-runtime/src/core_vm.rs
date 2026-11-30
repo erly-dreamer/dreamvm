@@ -29,6 +29,11 @@ use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
+use dreamvm_core_word::erly_bridge::{
+    EXT_ID_KIND_PID, EXT_ID_KIND_PORT, erly_pid_to_identity, erly_port_to_identity,
+    identity_to_erly_pid, identity_to_erly_port, identity_to_erly_ref, local_raw_word_to_erly_pid,
+    local_raw_word_to_erly_port,
+};
 use dreamvm_core_word::{
     ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
     EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
@@ -36,7 +41,7 @@ use dreamvm_core_word::{
     HeaderWord, RawWord, SMALL_MAX, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
-use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort};
+use erly_symbols::{Atom, Pid as EtfPid};
 
 use dreamvm_core_exec::DREAMVM_USER_IO_BEAM;
 use sha2::{Digest as _, Sha256};
@@ -3278,31 +3283,24 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             }
             acc
         }
-        // The serial packs `sched_home << 14 | generation`, the inverse of the
-        // `RawWord`-to-`EtfTerm` direction.
-        EtfTerm::Pid(p) => RawWord::local_pid(
-            ((p.serial() >> 14) & 0x3FF) as u16,
-            (p.serial() & 0x3FFF) as u16,
-            p.id(),
-        ),
-        EtfTerm::Port(p) => RawWord::port(p.id() as u32, (p.creation() & 0x3FFF) as u16),
-        EtfTerm::Reference(r) => match atoms.node_table().map(|nodes| ref_identity(nodes, r)) {
-            Some(Ok(identity)) => {
-                let words = identity.as_words();
-                let top = heap.young_top;
-                if let Some(end) = top.checked_add(words.len())
-                    && let Some(dst) = heap.young.get_mut(top..end)
-                {
-                    dst.copy_from_slice(words);
-                    heap.young_top = end;
-                    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-                } else {
-                    let ov = heap.overflow_mut();
-                    let idx = ov.words.len();
-                    ov.words.extend_from_slice(words);
-                    RawWord::overflow_ref(TAG_BOXED, idx)
-                }
+        // A pid or port naming this VM's node and creation is local; any other
+        // stays foreign, so a remote identity never aliases a local one.
+        EtfTerm::Pid(p) => match atoms.node_table() {
+            Some(nodes) => {
+                let (node, creation) = local_node_identity(nodes);
+                alloc_identity_in_heap(heap, erly_pid_to_identity(nodes, &node, creation, p))
             }
+            None => RawWord::atom(atoms.intern("undefined")),
+        },
+        EtfTerm::Port(p) => match atoms.node_table() {
+            Some(nodes) => {
+                let (node, creation) = local_node_identity(nodes);
+                alloc_identity_in_heap(heap, erly_port_to_identity(nodes, &node, creation, p))
+            }
+            None => RawWord::atom(atoms.intern("undefined")),
+        },
+        EtfTerm::Reference(r) => match atoms.node_table().map(|nodes| ref_identity(nodes, r)) {
+            Some(Ok(identity)) => alloc_identity_in_heap(heap, identity),
             _ => RawWord::atom(atoms.intern("undefined")),
         },
         EtfTerm::Export(exp) => {
@@ -3382,6 +3380,41 @@ fn local_node_identity(nodes: &dreamvm_core_word::NodeIdentityTable) -> (String,
     nodes
         .local()
         .unwrap_or_else(|| ("nonode@nohost".to_owned(), 0))
+}
+
+/// [`local_node_identity`] as the node atom an exported identity carries,
+/// `nonode@nohost` with creation `0` when no node table is attached.
+fn local_node_atom(atoms: &AtomTable) -> (Atom, u32) {
+    let (node, creation) = atoms
+        .node_table()
+        .map_or_else(|| ("nonode@nohost".to_owned(), 0), local_node_identity);
+    let node = Atom::from_utf8(node.as_bytes()).unwrap_or_else(|_| Atom::known("nonode@nohost"));
+    (node, creation)
+}
+
+/// The VM term for `identity`: its immediate word, or its boxed words copied
+/// onto `heap`.
+fn alloc_identity_in_heap(
+    heap: &mut HeapMut<'_>,
+    identity: dreamvm_core_word::erly_bridge::EncodedIdentity,
+) -> RawWord {
+    if let Some(word) = identity.as_immediate() {
+        return word;
+    }
+    let words = identity.as_words();
+    let top = heap.young_top;
+    if let Some(end) = top.checked_add(words.len())
+        && let Some(dst) = heap.young.get_mut(top..end)
+    {
+        dst.copy_from_slice(words);
+        heap.young_top = end;
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+    } else {
+        let ov = heap.overflow_mut();
+        let idx = ov.words.len();
+        ov.words.extend_from_slice(words);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
 }
 
 /// The VM term for host reference `r`, keeping every number it carries. A
@@ -3536,20 +3569,14 @@ pub(crate) fn raw_word_to_etf_with_code(
             Atom::from_utf8(s.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")),
         );
     }
-    if let Some((sched, r#gen, id)) = w.as_pid() {
-        return EtfTerm::Pid(EtfPid::new(
-            Atom::known("nonode@nohost"),
-            id,
-            (u32::from(sched) << 14) | u32::from(r#gen),
-            0,
-        ));
-    }
-    if let Some((id, r#gen)) = w.as_port() {
-        return EtfTerm::Port(EtfPort::new(
-            Atom::known("nonode@nohost"),
-            u64::from(id),
-            u32::from(r#gen),
-        ));
+    if w.as_pid().is_some() || w.as_port().is_some() {
+        let (node, creation) = local_node_atom(atoms);
+        if let Ok(pid) = local_raw_word_to_erly_pid(w, &node, creation) {
+            return EtfTerm::Pid(pid);
+        }
+        if let Ok(port) = local_raw_word_to_erly_port(w, &node, creation) {
+            return EtfTerm::Port(port);
+        }
     }
     if w.tag() == TAG_CONS {
         let mut elems = Vec::new();
@@ -3648,13 +3675,19 @@ pub(crate) fn raw_word_to_etf_with_code(
                 if let Some(nodes) = atoms.node_table()
                     && let Some(words) = s.get(idx..)
                 {
-                    let (node, creation) = local_node_identity(nodes);
-                    if let Ok(node) = Atom::from_utf8(node.as_bytes())
-                        && let Ok(r) = dreamvm_core_word::erly_bridge::identity_to_erly_ref(
-                            nodes, &node, creation, words,
-                        )
-                    {
-                        return EtfTerm::Reference(r);
+                    let (node, creation) = local_node_atom(atoms);
+                    let term = match (hdr.subtag_raw(), hdr.flags()) {
+                        (HDR_EXTERNAL_ID, EXT_ID_KIND_PID) => {
+                            identity_to_erly_pid(nodes, &node, creation, words).map(EtfTerm::Pid)
+                        }
+                        (HDR_EXTERNAL_ID, EXT_ID_KIND_PORT) => {
+                            identity_to_erly_port(nodes, &node, creation, words).map(EtfTerm::Port)
+                        }
+                        _ => identity_to_erly_ref(nodes, &node, creation, words)
+                            .map(EtfTerm::Reference),
+                    };
+                    if let Ok(term) = term {
+                        return term;
                     }
                 }
             }
@@ -4523,14 +4556,11 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
                 tail: Box::new(EtfTerm::Nil),
             }
         };
+        let (local_node, local_creation) = local_node_atom(atoms);
         let pid_etf = |p: RawWord| -> Option<EtfTerm> {
-            let (home, generation, id) = p.as_pid()?;
-            Some(EtfTerm::Pid(EtfPid::new(
-                Atom::known("nonode@nohost"),
-                id,
-                (u32::from(home) << 14) | u32::from(generation),
-                0,
-            )))
+            local_raw_word_to_erly_pid(p, &local_node, local_creation)
+                .ok()
+                .map(EtfTerm::Pid)
         };
         let links_etf: Vec<EtfTerm> = info.links.iter().filter_map(|&p| pid_etf(p)).collect();
         let monitored_by_etf: Vec<EtfTerm> = info
@@ -5168,8 +5198,9 @@ impl CoreOsMonService {
                     let worst = if sys_only {
                         Self::atom_etf("undefined")
                     } else {
+                        let (node, creation) = local_node_atom(&self.atoms);
                         EtfTerm::Tuple(vec![
-                            EtfTerm::Pid(EtfPid::new(Atom::known("nonode@nohost"), 0, 0, 0)),
+                            EtfTerm::Pid(EtfPid::new(node, 0, 0, creation)),
                             Self::uint_etf(Processes::live_bytes() as u64),
                         ])
                     };
@@ -5490,6 +5521,66 @@ mod tests {
             "another identity stays foreign"
         );
         assert_eq!(round_trip(&unnamed), unnamed);
+    }
+
+    /// On a named VM, a pid or port naming that node and creation imports as
+    /// this VM's immediate and exports with that identity, while one naming
+    /// any other node or creation stays foreign, so equal numbers on two
+    /// nodes never become the same VM term.
+    #[test]
+    fn named_vm_pids_and_ports_carry_its_node_identity() {
+        let cs = CodeServer::new();
+        let atoms = AtomTable::with_bootstrap();
+        atoms.attach_node_table(Arc::clone(&cs.nodes));
+        cs.set_local_vm_identity(dreamvm_core_heap::etf_wire::VmIdentity::new(
+            &atoms, "vm@host", 7,
+        ));
+        let lits = cs.global_literals();
+        let import = |term: &EtfTerm| {
+            let mut owner = RegionOwner::with_literals(256, 64, lits.clone());
+            let w = etf_to_raw_word_in_fresh_owner(&mut owner, &atoms, term);
+            let foreign = w.tag() == TAG_BOXED
+                && owner
+                    .with_turn_read(w, |read, _| {
+                        HeaderWord(read.space_slice(w.0)[w.ptr_index()].0).subtag_raw()
+                    })
+                    .expect("turn read")
+                    == HDR_EXTERNAL_ID;
+            (w.as_pid().is_some() || w.as_port().is_some(), foreign)
+        };
+        let round_trip = |term: &EtfTerm| {
+            detached_to_etf_with_code(&etf_to_detached(&atoms, &lits, term), &atoms, &lits, None)
+        };
+        let pid = |node: &'static str, creation: u32| {
+            EtfTerm::Pid(EtfPid::new(Atom::known(node), 5, 3 << 14 | 2, creation))
+        };
+        let port = |node: &'static str, creation: u32| {
+            EtfTerm::Port(erly_symbols::Port::new(
+                Atom::known(node),
+                2 << 32 | 5,
+                creation,
+            ))
+        };
+
+        for own in [pid("vm@host", 7), port("vm@host", 7)] {
+            assert_eq!(import(&own), (true, false), "{own:?} is local");
+            assert_eq!(
+                round_trip(&own),
+                own,
+                "a local identity exports as vm@host/7"
+            );
+        }
+        for other in [
+            pid("nonode@nohost", 0),
+            pid("vm@host", 8),
+            pid("peer@host", 7),
+            port("nonode@nohost", 0),
+            port("vm@host", 8),
+            port("peer@host", 7),
+        ] {
+            assert_eq!(import(&other), (false, true), "{other:?} stays foreign");
+            assert_eq!(round_trip(&other), other);
+        }
     }
 
     fn otp_code_path() -> CodePath {
