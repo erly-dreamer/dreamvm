@@ -143,6 +143,7 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+DynamicSupervisor.which_children/1 returns the two children in the opposite order to C BEAM,
+so the test's positional match on the second child fails. The order comes from the supervisor's
+map of children keyed by pid, which OTP leaves unspecified.
 """

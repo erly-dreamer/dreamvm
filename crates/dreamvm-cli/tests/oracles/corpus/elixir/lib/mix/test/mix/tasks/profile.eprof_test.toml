@@ -149,8 +149,9 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+eprof asks the internal module `__dreamvm_dirty_typed_park` for `module_info/1` while collecting
+traced modules, and it is not loadable, so the profiling call raises UndefinedFunctionError.
+C BEAM has no such module.
 """
 
 [[suite.divergence]]

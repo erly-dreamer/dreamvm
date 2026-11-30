@@ -87,8 +87,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -97,8 +99,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -107,8 +111,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -117,8 +123,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -127,8 +135,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -137,8 +147,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -147,8 +159,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -157,8 +171,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -167,8 +183,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -177,8 +195,10 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """
 
 [[suite.divergence]]
@@ -187,6 +207,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 """

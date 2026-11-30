@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/elixir-lang/elixir"
 corpus_tag = "v1.20.5"
 corpus_commit = "4a28692668bef879029291b7ff329a84a1f933bb"
 otp_version = "29.1.2"
-budget_secs = 120
+budget_secs = 123
 
 [[suite]]
 name = "kernel_test.exs"

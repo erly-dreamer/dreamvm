@@ -457,8 +457,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+`mix release` under DREAM raises UndefinedFunctionError for EEx.Engine.fetch_assign/2 because
+the EEx.Engine module is not available in the embedded Elixir runtime.
 """
 
 [[suite.divergence]]
@@ -467,8 +467,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+`mix release` under DREAM raises UndefinedFunctionError for EEx.Engine.fetch_assign/2 because
+the EEx.Engine module is not available in the embedded Elixir runtime.
 """
 
 [[suite.divergence]]

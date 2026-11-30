@@ -81,8 +81,8 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+`mix source --open` is given the compile source path `/__dream_embedded_elixir__/lib/elixir/lib/enum.ex`
+of the embedded Elixir and raises Mix.Error because that file does not exist on disk.
 """
 
 [[suite.divergence]]
@@ -91,6 +91,6 @@ otp = "ok"
 dream = "failed"
 classification = "ADDRESS"
 note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+`mix source --open` is given the compile source path `/__dream_embedded_elixir__/lib/elixir/lib/enum.ex`
+of the embedded Elixir and raises Mix.Error because that file does not exist on disk.
 """

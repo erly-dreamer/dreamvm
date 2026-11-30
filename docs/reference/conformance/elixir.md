@@ -21,7 +21,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8632 cases. **8600 actually compared**, of which 8522 agree with C BEAM. 166 suites are fully compared and fully agreeing.
+191 suites, 8870 cases. **8838 actually compared**, of which 8762 agree with C BEAM. 168 suites are fully compared and fully agreeing.
 
 **32 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -129,9 +129,9 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `range_test.exs` | `lib/elixir/test/elixir/range_test.exs` | 55 | 55 | 55 | 0 | 0 |
 | `record_test.exs` | `lib/elixir/test/elixir/record_test.exs` | 26 | 26 | 26 | 0 | 0 |
 | `regex_test.exs` | `lib/elixir/test/elixir/regex_test.exs` | 80 | 80 | 77 | 3 | 0 |
-| `duplicate_test.exs` | `lib/elixir/test/elixir/registry/duplicate_test.exs` | 36 | 36 | 35 | 1 | 0 |
-| `unique_test.exs` | `lib/elixir/test/elixir/registry/unique_test.exs` | 36 | 36 | 35 | 1 | 0 |
-| `registry_test.exs` | `lib/elixir/test/elixir/registry_test.exs` | 30 | 30 | 30 | 0 | 0 |
+| `duplicate_test.exs` | `lib/elixir/test/elixir/registry/duplicate_test.exs` | 216 | 216 | 216 | 0 | 0 |
+| `unique_test.exs` | `lib/elixir/test/elixir/registry/unique_test.exs` | 72 | 72 | 72 | 0 | 0 |
+| `registry_test.exs` | `lib/elixir/test/elixir/registry_test.exs` | 52 | 52 | 52 | 0 | 0 |
 | `stream_test.exs` | `lib/elixir/test/elixir/stream_test.exs` | 186 | 186 | 186 | 0 | 0 |
 | `chars_test.exs` | `lib/elixir/test/elixir/string/chars_test.exs` | 21 | 21 | 20 | 1 | 0 |
 | `string_io_test.exs` | `lib/elixir/test/elixir/string_io_test.exs` | 60 | 60 | 60 | 0 | 0 |
@@ -230,8 +230,9 @@ still needs proof either way.
 
 `lib/elixir/test/elixir/dynamic_supervisor_test.exs`
 
-- **`DynamicSupervisorTest: test start_child/2 child is restarted with different values`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+- **`DynamicSupervisorTest: test start_child/2 child is restarted with different values`** - ADDRESS. DynamicSupervisor.which_children/1 returns the two children in the opposite order to C BEAM,
+so the test's positional match on the second child fails. The order comes from the supervisor's
+map of children keyed by pid, which OTP leaves unspecified.
 
 ### `errors_test.exs`
 
@@ -339,44 +340,6 @@ linear time without PCRE2 backtracking and currently ignores `{match_limit, N}`
 and `report_errors` runtime match-limit reporting, returning `:nomatch` (`nil`).
 Tracked alongside `re_SUITE` `match_limit` and `re_infinite_loop`.
 
-### `duplicate_test.exs`
-
-`lib/elixir/test/elixir/registry/duplicate_test.exs`
-
-- **`test links and unlinks on register/unregister`** - ADDRESS. The caller marks its link inactive before `unlink/1` returns. Its
-`process_info(_, links)` answer now excludes that unlinking node while the
-internal relationship and exact acknowledgement identity remain retained,
-matching OTP's `unlink_1` and `collect_one_link` authorities.
-
-The focused real-BEAM differential covers immediate caller visibility on the
-same and sibling scheduler homes, ordered target observations, duplicate
-unlink, relinking and final cleanup. The existing relink unit also observes
-an explicitly pending acknowledgement and rejects the stale acknowledgement
-after relinking.
-
-The historical Registry failure and classification remain recorded here.
-The complete upstream Registry case has not been rerun against this
-correction, so this focused boundary does not establish its full result.
-
-### `unique_test.exs`
-
-`lib/elixir/test/elixir/registry/unique_test.exs`
-
-- **`test links and unlinks on register/unregister`** - ADDRESS. The caller marks its link inactive before `unlink/1` returns. Its
-`process_info(_, links)` answer now excludes that unlinking node while the
-internal relationship and exact acknowledgement identity remain retained,
-matching OTP's `unlink_1` and `collect_one_link` authorities.
-
-The focused real-BEAM differential covers immediate caller visibility on the
-same and sibling scheduler homes, ordered target observations, duplicate
-unlink, relinking and final cleanup. The existing relink unit also observes
-an explicitly pending acknowledgement and rejects the stale acknowledgement
-after relinking.
-
-The historical Registry failure and classification remain recorded here.
-The complete upstream Registry case has not been rerun against this
-correction, so this focused boundary does not establish its full result.
-
 ### `chars_test.exs`
 
 `lib/elixir/test/elixir/string/chars_test.exs`
@@ -435,28 +398,50 @@ assertion that fails is `File.exists?(<release_lib>/runtime_tools-2.4/priv)`.
 
 `lib/mix/test/mix/tasks/archive_test.exs`
 
-- **`Mix.Tasks.ArchiveTest: test archive build`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive build with include-dot-files`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive check`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive checksum`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive install`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive install --force`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive install rejects entries outside the archive root`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive install rejects parent directory entries`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive install, update, and uninstall life cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive uninstall without version`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ArchiveTest: test archive.install from Git`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+- **`Mix.Tasks.ArchiveTest: test archive build`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive build with include-dot-files`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive check`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive checksum`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive install`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive install --force`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive install rejects entries outside the archive root`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive install rejects parent directory entries`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive install, update, and uninstall life cycle`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive uninstall without version`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
+- **`Mix.Tasks.ArchiveTest: test archive.install from Git`** - ADDRESS. The archive build test finds no archive-0.1.0.ez in the working directory after
+`mix archive.build` under DREAM. Separately, when the C BEAM leg has already left a directory
+containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
+test setup of every case in the suite.
 
 ### `profile.cprof_test.exs`
 
@@ -509,8 +494,9 @@ call raises UndefinedFunctionError. C BEAM has no such module.
 - **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
 `module_info/1` while collecting traced modules, and it is not loadable, so the profiling
 call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. eprof asks the internal module `__dreamvm_dirty_typed_park` for `module_info/1` while collecting
+traced modules, and it is not loadable, so the profiling call raises UndefinedFunctionError.
+C BEAM has no such module.
 - **`Mix.Tasks.Profile.EprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
 `module_info/1` while collecting traced modules, and it is not loadable, so the profiling
 call raises UndefinedFunctionError. C BEAM has no such module.
@@ -805,10 +791,10 @@ they share one cause and one fix. That fix has two parts the register already
 separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
-- **`Mix.Tasks.ReleaseTest: test tar without ERTS and custom path`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.ReleaseTest: test tar without ERTS when a previous build included ERTS`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+- **`Mix.Tasks.ReleaseTest: test tar without ERTS and custom path`** - ADDRESS. `mix release` under DREAM raises UndefinedFunctionError for EEx.Engine.fetch_assign/2 because
+the EEx.Engine module is not available in the embedded Elixir runtime.
+- **`Mix.Tasks.ReleaseTest: test tar without ERTS when a previous build included ERTS`** - ADDRESS. `mix release` under DREAM raises UndefinedFunctionError for EEx.Engine.fetch_assign/2 because
+the EEx.Engine module is not available in the embedded Elixir runtime.
 - **`Mix.Tasks.ReleaseTest: test validates compile_env`** - ADDRESS. `mix release` with `include_erts` copies out of a tree that does not exist on
 disk:
 
@@ -868,10 +854,10 @@ cannot serve `include_erts`.
 
 `lib/mix/test/mix/tasks/source_test.exs`
 
-- **`Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.SourceTest: test source --open without editor`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
+- **`Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__`** - ADDRESS. `mix source --open` is given the compile source path `/__dream_embedded_elixir__/lib/elixir/lib/enum.ex`
+of the embedded Elixir and raises Mix.Error because that file does not exist on disk.
+- **`Mix.Tasks.SourceTest: test source --open without editor`** - ADDRESS. `mix source --open` is given the compile source path `/__dream_embedded_elixir__/lib/elixir/lib/enum.ex`
+of the embedded Elixir and raises Mix.Error because that file does not exist on disk.
 
 ### `umbrella_test.exs`
 
