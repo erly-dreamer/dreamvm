@@ -5130,7 +5130,7 @@ fn impl_actor_finish_replay_turn<'call>(
         }
         aborted
     } else {
-        actor
+        let finished = actor
             .cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -5141,7 +5141,28 @@ fn impl_actor_finish_replay_turn<'call>(
                 actor.store.as_ref(),
                 &reply_bytes,
             )
-            .map(drop)
+            .map(drop);
+        if is_record_too_large(&finished) && frame.kind == JournalTurnKind::Call {
+            // The reply is too large to store: the resumed call fails with one that fits,
+            // and its state changes are dropped.
+            {
+                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                cell.state = frame.undo_state.clone();
+                cell.state_rev = cell.state_rev.saturating_add(1);
+            }
+            reply_bytes = match reply_too_large_etf(
+                env,
+                &nodes,
+                &host.node_name_str(),
+                host.local_creation(),
+            ) {
+                Ok(b) => b,
+                Err(e) => return BifRet::err(e),
+            };
+            abort(&reply_bytes)
+        } else {
+            finished
+        }
     };
     match committed {
         Ok(_) => {
@@ -6026,6 +6047,8 @@ fn impl_actor_commit_turn<'call>(
 
     // 4. Commit durable journal / minority branch / snapshot!
     let mut journal_write_failed = false;
+    // The turn's commit record, which holds its reply, exceeds the store's record limit.
+    let mut commit_too_large = false;
     let storage_res = (|| -> Result<(), GrainError> {
         match &frame.journal_mode {
             BeamTurnJournalMode::None => {
@@ -6049,7 +6072,8 @@ fn impl_actor_commit_turn<'call>(
                         actor.options.durability,
                         actor.store.as_ref(),
                         &reply_bytes,
-                    )?;
+                    )
+                    .inspect_err(|e| commit_too_large = is_too_large_error(e))?;
                 if let Some(req_id) = frame.dedup_req_id {
                     actor
                         .dedup_ring
@@ -6124,7 +6148,10 @@ fn impl_actor_commit_turn<'call>(
                     actor
                         .store
                         .append_journal(&actor.key, actor.epoch.as_u64(), &records)
-                        .inspect_err(|_| journal_write_failed = true)?;
+                        .inspect_err(|e| {
+                            journal_write_failed = true;
+                            commit_too_large = matches!(e, StorageError::RecordTooLarge { .. });
+                        })?;
                 }
                 if let Some(req_id) = frame.dedup_req_id {
                     actor
@@ -6206,6 +6233,40 @@ fn impl_actor_commit_turn<'call>(
             }
         }
     })();
+
+    // A call whose reply is too large to journal fails instead of staying open, which would
+    // make every reactivation resume it and fail the same way: its state changes are
+    // dropped, and the caller and any retry get `{error, reply_too_large}`.
+    if commit_too_large && frame.kind == JournalTurnKind::Call {
+        {
+            let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            let own_writes = frame.own_writes + u64::from(with_state);
+            if own_writes > 0 && cell.state_rev == frame.undo_rev + own_writes {
+                cell.state = frame.undo_state.clone();
+                cell.state_rev = cell.state_rev.saturating_add(1);
+            }
+        }
+        let bounded = match reply_too_large_etf(env, &nodes, &node_name, creation) {
+            Ok(b) => b,
+            Err(e) => return BifRet::err(e),
+        };
+        if let Err(err) = abort_journaled_turn(&actor, &frame, Some(&bounded)) {
+            return stop_on_failed_journal_write(
+                env, &host, &actor, &atoms, &dir, &nodes, frame, err,
+            );
+        }
+        resolve_completed_callers(
+            &host,
+            &actor,
+            &atoms,
+            &dir,
+            &nodes,
+            frame.dedup_req_id,
+            frame.caller,
+            Ok(bounded),
+        );
+        return env.ret_atom_str("continue");
+    }
 
     if let Err(err) = storage_res {
         // A main copy drops the failed turn's branch state: its next branch turn starts
@@ -6361,14 +6422,18 @@ fn abort_journaled_turn(
 
 /// Whether a journal write failed only because the record exceeds the store's size limit.
 const fn is_record_too_large(res: &Result<(), GrainError>) -> bool {
+    matches!(res, Err(err) if is_too_large_error(err))
+}
+
+const fn is_too_large_error(err: &GrainError) -> bool {
     matches!(
-        res,
-        Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
+        err,
+        GrainError::Storage(StorageError::RecordTooLarge { .. })
     )
 }
 
-/// `{error, reply_too_large}`: the reply of a failed turn whose own error reply is too large
-/// to store.
+/// `{error, reply_too_large}`: the reply of a call whose own reply, or error reply, is too
+/// large to store.
 fn reply_too_large_etf(
     env: &mut CoreBifEnv<'_, '_, '_>,
     nodes: &NodeIdentityTable,

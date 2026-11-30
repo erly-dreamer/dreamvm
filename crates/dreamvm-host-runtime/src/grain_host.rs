@@ -2704,10 +2704,18 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 ctx.store.as_ref(),
                 reply_bytes,
             );
-        if committed.is_err() {
-            self.stop_activation();
+        match committed {
+            Ok(_) => Ok(()),
+            // A reply too large to journal fails the turn instead of leaving it open, which
+            // would make every reactivation resume it and fail the same way.
+            Err(err @ GrainError::Storage(StorageError::RecordTooLarge { .. })) => {
+                Err(self.abort_live_turn(err))
+            }
+            Err(err) => {
+                self.stop_activation();
+                Err(err)
+            }
         }
-        committed.map(drop)
     }
 
     /// Pass on the result of one of this activation's own steps, noting a fence error so the
@@ -4623,7 +4631,19 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 store.as_ref(),
                                 reply_bytes,
                             );
-                        let committed_seq = committed.inspect_err(stop_on_open_turn)?;
+                        let committed_seq = match committed {
+                            Ok(seq) => seq,
+                            // A reply too large to journal fails the turn instead of leaving
+                            // it open, which would make every reactivation resume it and fail
+                            // the same way.
+                            Err(err @ GrainError::Storage(StorageError::RecordTooLarge { .. })) => {
+                                return Err(abort_failed_turn(journal_mode, err));
+                            }
+                            Err(err) => {
+                                stop_on_open_turn(&err);
+                                return Err(err);
+                            }
+                        };
                         if let Some(req_id) = dedup_req_id {
                             dedup_ring
                                 .lock()

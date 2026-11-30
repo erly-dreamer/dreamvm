@@ -3096,3 +3096,112 @@ fn sync_fenced_cast_retires_the_activation() {
     grain.cast(()).expect("cast");
     assert_eq!(host.info().stale_epoch_kills, 1);
 }
+
+/// Larger than one record of the filesystem grain store.
+const OVERSIZED_REPLY_LEN: usize = 64 * 1024 * 1024 + 1024;
+
+/// Replies to `true` with a reply too large to journal, and to `false` with a short one.
+struct SyncOversizedReply;
+
+impl SyncGrainSpec for SyncOversizedReply {
+    const GRAIN_TYPE: &'static str = "sync_oversized_reply";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = ();
+    type Call = bool;
+    type Reply = String;
+    type Cast = ();
+
+    fn initial_state(_key: &String) {}
+
+    fn handle_call(huge: bool, _ctx: &SyncGrainCtx<Self>) -> Result<String, GrainError> {
+        Ok(if huge {
+            "x".repeat(OVERSIZED_REPLY_LEN)
+        } else {
+            "ok".into()
+        })
+    }
+}
+
+/// A sync call whose reply is too large to journal fails, and the grain still activates
+/// afterwards instead of resuming the call again.
+#[test]
+fn sync_oversized_reply_fails_its_call() {
+    use dreamvm_core_actor::grain::{FsWalGrainStore, StorageError};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FsWalGrainStore::open(dir.path()).expect("open store"));
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<SyncOversizedReply>(store)
+        .expect("register");
+    let grain = host.sync_grain::<SyncOversizedReply>("g").expect("ref");
+    let timeout = Duration::from_secs(30);
+    assert!(matches!(
+        grain.call_blocking(true, timeout),
+        Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
+    ));
+    host.evict_without_passivate_blocking(grain.key(), Duration::from_secs(2));
+    assert_eq!(grain.call_blocking(false, timeout), Ok("ok".to_owned()));
+}
+
+#[cfg(feature = "tokio")]
+mod async_oversized_reply {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, FsWalGrainStore, GrainError, GrainOptions, StorageError,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+
+    use super::{OVERSIZED_REPLY_LEN, standalone_host};
+
+    /// The async twin of [`super::SyncOversizedReply`].
+    struct OversizedReply;
+
+    impl GrainSpec for OversizedReply {
+        const GRAIN_TYPE: &'static str = "async_oversized_reply";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = ();
+        type Call = bool;
+        type Reply = String;
+        type Cast = ();
+
+        fn initial_state(_key: &String) {}
+
+        async fn handle_call(huge: bool, _ctx: &GrainCtx<Self>) -> Result<String, GrainError> {
+            Ok(if huge {
+                "x".repeat(OVERSIZED_REPLY_LEN)
+            } else {
+                "ok".into()
+            })
+        }
+    }
+
+    /// An async call whose reply is too large to journal fails, and the grain still
+    /// activates afterwards instead of resuming the call again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_oversized_reply_fails_its_call() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(FsWalGrainStore::open(dir.path()).expect("open store"));
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<OversizedReply>(store)
+            .expect("register");
+        let grain = host.grain::<OversizedReply>("g").expect("ref");
+        assert!(matches!(
+            grain.call(true).await,
+            Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
+        ));
+        let evict_host = Arc::clone(&host);
+        let key = grain.key().clone();
+        tokio::task::spawn_blocking(move || {
+            evict_host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+        })
+        .await
+        .expect("evict");
+        assert_eq!(grain.call(false).await, Ok("ok".to_owned()));
+    }
+}

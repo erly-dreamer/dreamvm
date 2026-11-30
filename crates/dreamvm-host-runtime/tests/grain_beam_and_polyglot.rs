@@ -3162,18 +3162,22 @@ const HUGE_PROBE_ERL: &str = r#"
 -module(huge_probe).
 -behaviour(dreamvm_grain).
 -export([activate/2, handle_call/3]).
--export([register/1, huge/0, get/0]).
+-export([register/1, huge/0, huge_ok/0, get/0]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
 
 handle_call(huge, _From, _S) -> {error, binary:copy(<<1>>, 64 * 1024 * 1024)};
+handle_call(huge_ok, _From, S) -> {reply, binary:copy(<<1>>, 64 * 1024 * 1024), S + 1};
 handle_call(get, _From, S) -> {reply, S}.
 
 register(Dir) ->
     dreamvm_grain:register_type(huge_probe, #{durability => journal, storage_dir => Dir}).
 
 huge() -> dreamvm_grain:call({huge_probe, <<"h">>}, huge, #{request_id => 77, timeout => 60000}).
+
+huge_ok() ->
+    dreamvm_grain:call({huge_probe, <<"h">>}, huge_ok, #{request_id => 78, timeout => 60000}).
 
 get() -> dreamvm_grain:call({huge_probe, <<"h">>}, get).
 "#;
@@ -3220,6 +3224,55 @@ fn beam_oversized_error_reply_is_replaced_by_one_that_fits() {
     assert_eq!(eval_int(&mut vm, "huge_probe", "get"), 0, "reactivates");
     assert_eq!(
         vm.run_scheduled_etf("huge_probe", "huge", &[])
+            .expect("retry"),
+        too_large(),
+        "the retry gets the stored reply"
+    );
+}
+
+/// A call whose successful reply is too large for the journal fails with
+/// `{error, reply_too_large}` and drops its state change, instead of leaving an open turn
+/// that every reactivation would resume and fail again.
+#[test]
+fn beam_oversized_reply_fails_its_call() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("huge_probe", HUGE_PROBE_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let wal_dir = tmp.path().join("wal");
+    let registered = vm
+        .run_scheduled_etf(
+            "huge_probe",
+            "register",
+            &[Term::Binary(
+                wal_dir.to_str().expect("utf-8").as_bytes().to_vec(),
+            )],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+    let too_large = || {
+        ExecOutcome::Value(Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("reply_too_large")),
+        ]))
+    };
+
+    assert_eq!(
+        vm.run_scheduled_etf("huge_probe", "huge_ok", &[])
+            .expect("huge_ok"),
+        too_large()
+    );
+    assert_eq!(eval_int(&mut vm, "huge_probe", "get"), 0, "state dropped");
+    host.evict_without_passivate_blocking(
+        &GrainKey::from_static("huge_probe", "h"),
+        Duration::from_secs(2),
+    );
+    assert_eq!(eval_int(&mut vm, "huge_probe", "get"), 0, "reactivates");
+    assert_eq!(
+        vm.run_scheduled_etf("huge_probe", "huge_ok", &[])
             .expect("retry"),
         too_large(),
         "the retry gets the stored reply"
