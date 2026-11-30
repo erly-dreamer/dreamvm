@@ -139,7 +139,10 @@ rustler::init!("Elixir.MyApp.Native", load = load);
 DREAM stages automatic `#[resource_impl]` types first, then runs `load(env, load_info)` outside the code-server
 lock. Returning `false`, panicking, or conflicting type names rolls back staged
 registrations and fails `load_nif/2` (repeated registration of the same Rust
-type and name is idempotent). Do not call `ResourceArc::new` inside `load`:
+type and name is idempotent). `load_info` is the term the caller passed to
+`load_nif/2`; if DREAM cannot copy it into the load `Env`, for example at a
+system limit, `load_nif/2` returns `{error, {load, ...}}` without running
+`load`. Do not call `ResourceArc::new` inside `load`:
 ERTS forbids `enif_alloc_resource` during load/upgrade, and DREAM contains the
 constructor panic as a sticky load veto even if caught. See
 [Keep Rustler resources](rustler-resources.md) for ownership, `make_binary`,

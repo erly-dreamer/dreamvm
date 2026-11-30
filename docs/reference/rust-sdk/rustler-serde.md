@@ -123,6 +123,14 @@ Use `String` or `Vec<u8>` when the value must be retained. A `Vec<u8>` uses
 Serde's sequence representation unless a byte-oriented Serde adapter asks for
 bytes explicitly.
 
+Names are not borrowed. As in Rustler, an atom decoded as text, an enum
+variant name, and a struct field name reach a Serde visitor as an owned
+`String` through `visit_string`. Serde forwards that event to `visit_str` by
+default, so derived types and visitors that implement `visit_str` work
+unchanged; a hand-written visitor that only overrides `visit_borrowed_str`
+does not see names. A `deserialize_identifier` request accepts a binary or an
+integer, and an atom there returns `rustler::serde::Error::ExpectedBinary`.
+
 ## Error surface
 
 The direct functions preserve the detailed Rustler 0.37.4 error enum:
