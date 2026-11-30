@@ -1568,6 +1568,45 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_file_that_cannot_be_written_stops_the_build_before_cargo() {
+        let dir = tempfile::tempdir().unwrap();
+        let crate_dir = dir.path().join("native/leaf");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(crate_dir.join("src/lib.rs"), "").unwrap();
+        let leaf = DiscoveredLeafCrate {
+            package_name: "leaf".to_owned(),
+            crate_ident: "leaf".to_owned(),
+            manifest_path: crate_dir.join("Cargo.toml"),
+            lib_root: crate_dir.join("src/lib.rs"),
+            crate_dir,
+            uses_rustler: false,
+            uses_dream_sdk: false,
+            crate_type_without_rlib: None,
+            sdk_path_deps: Vec::new(),
+        };
+        let work = dir.path().join("work");
+        // A directory where the generated `src/lib.rs` goes.
+        let blocked = work.join(wrapper_package_name(&leaf)).join("src/lib.rs");
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let diags = build_dev_leaf_cdylib(
+            &leaf,
+            &dir.path().join("checkout/crates"),
+            &work,
+            &dir.path().join("target"),
+        )
+        .unwrap_err();
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].file, blocked.display().to_string());
+        assert!(
+            diags[0]
+                .message
+                .contains("failed to write the dev build wrapper"),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn a_module_the_scan_cannot_parse_is_reported_with_its_location() {
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("lib.rs");

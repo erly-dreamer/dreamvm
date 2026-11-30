@@ -431,7 +431,8 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                         let diag = PrecompiledNifDiagnostic::new(&package, nif_path);
                         eprintln!("\n{diag}");
                         let msg = format!(
-                            "precompiled C-ABI NIF `{package}` requires source build (`{}`)",
+                            "{}; build it from source with `{}`",
+                            diag.summary(),
                             diag.config_snippet
                         );
                         return Some(Err(alloc_load_nif_error_tuple(

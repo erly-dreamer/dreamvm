@@ -136,6 +136,14 @@ fn rustler_precompiled_binary_diagnostic_prints_exact_force_build_line() {
 
     let diag = PrecompiledNifDiagnostic::new("explorer", base_path.display().to_string());
     let rendered = diag.to_string();
+    // The terminal message and the `load_nif/2` reason share this line.
+    let summary = diag.summary();
+    assert!(
+        summary.contains(&base_path.display().to_string())
+            && summary.contains("`:explorer`, inferred from the path"),
+        "{summary}"
+    );
+    assert!(rendered.contains(&summary), "{rendered}");
     assert!(
         rendered.contains("config :rustler_precompiled, :force_build, explorer: true"),
         "expected exact force_build snippet, got:\n{rendered}"
@@ -583,6 +591,26 @@ fn compute<'ctx, 'call, 'vm>(
     assert_eq!(info[0].current_gen, 3);
     assert_eq!(info[0].retained_generations, 3);
     assert!(info[0].total_pinned_bytes > 0);
+
+    // Two loads of one crate at once on one registry take distinct
+    // generations, and history ends at the later one.
+    let mut concurrent: Vec<u32> = std::thread::scope(|scope| {
+        let loads: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    registry
+                        .load_crate_generation("dev_probe_leaf", &cdylib_g3)
+                        .expect("concurrent load")
+                        .dylib_gen
+                })
+            })
+            .collect();
+        loads.into_iter().map(|load| load.join().unwrap()).collect()
+    });
+    concurrent.sort_unstable();
+    assert_eq!(concurrent, [4, 5]);
+    let info = registry.loaded_crates();
+    assert_eq!((info[0].current_gen, info[0].retained_generations), (5, 5));
 }
 
 #[test]

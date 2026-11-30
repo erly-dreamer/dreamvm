@@ -51,13 +51,21 @@ impl PrecompiledNifDiagnostic {
     }
 }
 
+impl PrecompiledNifDiagnostic {
+    /// One line naming the attempted path and the package inferred from it,
+    /// shared by the terminal message and the `load_nif/2` error reason.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "precompiled Rustler NIF detected at {} (package `:{}`, inferred from the path)",
+            self.attempted_path, self.package
+        )
+    }
+}
+
 impl fmt::Display for PrecompiledNifDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "dreamvm dev: precompiled Rustler NIF detected at {} (package `:{}`, inferred from the path)",
-            self.attempted_path, self.package
-        )?;
+        writeln!(f, "dreamvm dev: {}", self.summary())?;
         writeln!(
             f,
             "  DREAM runs Rustler crates natively from Rust source instead of loading C `erl_nif` `.so` binaries."
