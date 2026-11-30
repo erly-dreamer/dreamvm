@@ -779,6 +779,10 @@ pub struct CoreFileResource {
     handle_id: OnceLock<ColdHandleId>,
     read_access: bool,
     write_access: bool,
+    /// Set once the kernel refuses a transfer that must not wait (a
+    /// filesystem or device without `RWF_NOWAIT`), so later transfers go
+    /// straight to the dirty I/O pool.
+    waits_always: AtomicBool,
     /// Per-instance I/O statistics.
     pub counters: CoreFileCounters,
 }
@@ -801,6 +805,7 @@ impl CoreFileResource {
             handle_id: OnceLock::new(),
             read_access,
             write_access,
+            waits_always: AtomicBool::new(false),
             counters: CoreFileCounters::default(),
         }
     }
@@ -2909,6 +2914,174 @@ fn host_dup(res: &CoreFileResource) -> Option<File> {
     }
 }
 
+/// A host transfer tried on the scheduler without waiting on the disk.
+enum Cached<T, Back = T> {
+    /// Finished (or failed) from what the kernel had at hand.
+    Done(Result<T, PosixError>),
+    /// The rest would wait; this job moves it over a duplicate descriptor.
+    Wait(Box<dyn FnOnce() -> Result<T, PosixError> + Send>),
+    /// Not a host file; in-memory backings never wait. Hands the
+    /// transfer's input back.
+    NotHost(Back),
+}
+
+/// Moves what a host transfer can without waiting on the disk, in `step`s
+/// that answer `Ok(true)` once the transfer is complete, then hands what is
+/// left to `rest`, run by a dirty job over a duplicate of the descriptor.
+///
+/// Each `step` asks for `RWF_NOWAIT`, under which the kernel answers `EAGAIN`
+/// rather than wait on the disk, or `EOPNOTSUPP` where the filesystem or
+/// device cannot tell, which then sends every later transfer on the handle
+/// straight to `rest`. Without a duplicate, `rest` runs here.
+fn transfer_cached<T: Send + 'static>(
+    res: &CoreFileResource,
+    mut acc: T,
+    mut step: impl FnMut(&File, &mut T) -> std::io::Result<bool>,
+    rest: impl FnOnce(&File, T) -> Result<T, PosixError> + Send + 'static,
+) -> Cached<T> {
+    let guard = res
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(CoreFileBacking::Host(file)) = guard.as_ref() else {
+        return Cached::NotHost(acc);
+    };
+    if !res.waits_always.load(Ordering::Relaxed) {
+        loop {
+            match step(file, &mut acc) {
+                Ok(true) => return Cached::Done(Ok(acc)),
+                Ok(false) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                    res.waits_always.store(true, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) => return Cached::Done(Err(io_error_to_posix(&e))),
+            }
+        }
+    }
+    match file.try_clone() {
+        Ok(dup) => Cached::Wait(Box::new(move || rest(&dup, acc))),
+        Err(_) => Cached::Done(rest(file, acc)),
+    }
+}
+
+/// The offset `preadv2` and `pwritev2` read as "at the file position".
+#[cfg(target_os = "linux")]
+const AT_POSITION: u64 = u64::MAX;
+
+/// One step of a read of `size` bytes into `buf` from `offset` (the file
+/// position when `None`) that must not wait on the disk.
+fn read_step(
+    file: &File,
+    offset: Option<u64>,
+    size: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let got = buf.len();
+        let want = (size - got).min(got.max(64 * 1024));
+        buf.resize(got + want, 0);
+        let at = offset.map_or(AT_POSITION, |off| off.saturating_add(got as u64));
+        let read = rustix::io::preadv2(
+            file,
+            &mut [std::io::IoSliceMut::new(&mut buf[got..])],
+            at,
+            rustix::io::ReadWriteFlags::NOWAIT,
+        );
+        let n = read.unwrap_or(0);
+        buf.truncate(got + n);
+        read?;
+        Ok(n == 0 || buf.len() == size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, size, buf);
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+}
+
+/// One step of a write of `data` at `offset` (the file position when
+/// `None`) that must not wait on the disk; `written` counts what moved.
+fn write_step(
+    file: &File,
+    offset: Option<u64>,
+    data: &[u8],
+    written: &mut usize,
+) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if *written == data.len() {
+            return Ok(true);
+        }
+        let at = offset.map_or(AT_POSITION, |off| off.saturating_add(*written as u64));
+        let n = rustix::io::pwritev2(
+            file,
+            &[std::io::IoSlice::new(&data[*written..])],
+            at,
+            rustix::io::ReadWriteFlags::NOWAIT,
+        )?;
+        if n == 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        }
+        *written += n;
+        Ok(*written == data.len())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, offset, data, written);
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+}
+
+/// A read of `size` bytes from `offset` (the file position when `None`),
+/// tried without waiting on the disk first.
+fn read_cached(res: &CoreFileResource, offset: Option<u64>, size: usize) -> Cached<Vec<u8>> {
+    transfer_cached(
+        res,
+        Vec::with_capacity(size.min(64 * 1024)),
+        move |file, buf| read_step(file, offset, size, buf),
+        move |file, mut buf| {
+            let left = size - buf.len();
+            let rest = match offset {
+                None => read_host(file, left)?,
+                Some(off) => pread_host(file, off.saturating_add(buf.len() as u64), left)?,
+            };
+            buf.extend_from_slice(&rest);
+            Ok(buf)
+        },
+    )
+}
+
+/// A write of `data` at `offset` (the file position when `None`), tried
+/// without waiting on the disk first; the result counts the bytes written.
+fn write_cached(
+    res: &CoreFileResource,
+    offset: Option<u64>,
+    data: Vec<u8>,
+) -> Cached<usize, Vec<u8>> {
+    let attempt = transfer_cached(
+        res,
+        (data, 0usize),
+        move |file, (data, written)| write_step(file, offset, data, written),
+        move |file, (data, written)| {
+            let left = &data[written..];
+            let moved = match offset {
+                None => write_host(file, left)?,
+                Some(off) => pwrite_host(file, off.saturating_add(written as u64), left)?,
+            };
+            Ok((data, written + moved))
+        },
+    );
+    match attempt {
+        Cached::Done(result) => Cached::Done(result.map(|(_, written)| written)),
+        Cached::Wait(job) => Cached::Wait(Box::new(move || job().map(|(_, written)| written))),
+        Cached::NotHost((data, _)) => Cached::NotHost(data),
+    }
+}
+
 /// Counts one completed read of `n` bytes.
 fn count_read(res: &CoreFileResource, n: usize) {
     res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
@@ -3170,8 +3343,20 @@ fn finish_host_read<'call>(
     args: &[BifVal<'call>],
     result: Result<Vec<u8>, PosixError>,
 ) -> BifRet<'call> {
-    if let (Ok(bytes), Some(res)) = (&result, finished_handle(env, args[0])) {
-        count_read(&res, bytes.len());
+    match finished_handle(env, args[0]) {
+        Some(res) => reply_host_read(env, &res, result),
+        None => reply_read(env, result.map(nonempty)),
+    }
+}
+
+/// Counts a host read on its handle and replies.
+fn reply_host_read<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreFileResource,
+    result: Result<Vec<u8>, PosixError>,
+) -> BifRet<'call> {
+    if let Ok(bytes) = &result {
+        count_read(res, bytes.len());
     }
     reply_read(env, result.map(nonempty))
 }
@@ -3183,8 +3368,20 @@ fn finish_host_write<'call>(
     args: &[BifVal<'call>],
     result: Result<usize, PosixError>,
 ) -> BifRet<'call> {
-    if let (Ok(written), Some(res)) = (&result, finished_handle(env, args[0])) {
-        count_write(&res, *written);
+    match finished_handle(env, args[0]) {
+        Some(res) => reply_host_write(env, &res, result),
+        None => reply_write(env, result.map(drop)),
+    }
+}
+
+/// Counts a host write on its handle and replies.
+fn reply_host_write<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreFileResource,
+    result: Result<usize, PosixError>,
+) -> BifRet<'call> {
+    if let Ok(written) = &result {
+        count_write(res, *written);
     }
     reply_write(env, result.map(drop))
 }
@@ -3324,18 +3521,12 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
         Ok(s) => s as usize,
         Err(ret) => return ret,
     };
-    match (size > 0 && res.read_access)
-        .then(|| host_dup(&res))
-        .flatten()
-    {
-        Some(file) => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || read_host(&file, size),
-            finish_host_read,
-        ),
-        None => {
+    match (size > 0 && res.read_access).then(|| read_cached(&res, None, size)) {
+        Some(Cached::Done(result)) => reply_host_read(env, &res, result),
+        Some(Cached::Wait(job)) => {
+            run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_read)
+        }
+        Some(Cached::NotHost(_)) | None => {
             let result = do_read_handle(&res, size);
             reply_read(env, result)
         }
@@ -3358,15 +3549,12 @@ pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
         Ok(d) => d,
         Err(e) => return BifRet::err(e),
     };
-    match host_dup(&res) {
-        Some(file) => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || write_host(&file, &data),
-            finish_host_write,
-        ),
-        None => {
+    match write_cached(&res, None, data) {
+        Cached::Done(result) => reply_host_write(env, &res, result),
+        Cached::Wait(job) => {
+            run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_write)
+        }
+        Cached::NotHost(data) => {
             let result = do_write_handle(&res, &data);
             reply_write(env, result)
         }
@@ -3397,15 +3585,12 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
         (Err(a), Err(b)) => return if b.is_err() { b } else { a },
         (Err(ret), _) | (_, Err(ret)) => return ret,
     };
-    match (size > 0).then(|| host_dup(&res)).flatten() {
-        Some(file) => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || pread_host(&file, off, size),
-            finish_host_read,
-        ),
-        None => {
+    match (size > 0).then(|| read_cached(&res, Some(off), size)) {
+        Some(Cached::Done(result)) => reply_host_read(env, &res, result),
+        Some(Cached::Wait(job)) => {
+            run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_read)
+        }
+        Some(Cached::NotHost(_)) | None => {
             let result = do_pread_handle(&res, off, size);
             reply_read(env, result)
         }
@@ -3438,15 +3623,12 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
         Ok(off) => off,
         Err(ret) => return ret,
     };
-    match host_dup(&res) {
-        Some(file) => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || pwrite_host(&file, off, &data),
-            finish_host_write,
-        ),
-        None => {
+    match write_cached(&res, Some(off), data) {
+        Cached::Done(result) => reply_host_write(env, &res, result),
+        Cached::Wait(job) => {
+            run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_write)
+        }
+        Cached::NotHost(data) => {
             let result = do_pwrite_handle(&res, off, &data);
             reply_write(env, result)
         }
@@ -3913,23 +4095,58 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
             _ => return ret,
         },
     };
-    match host_dup(&res) {
-        Some(file) => run_dirty_job(
-            env,
-            args,
-            TypedDirtySchedule::Io,
-            move || {
-                let mut reads = Vec::with_capacity(2);
-                let result = ipread(off, max_sz, |offset, size| {
-                    let bytes = pread_host(&file, offset, size)?;
-                    reads.push(bytes.len());
-                    Ok(nonempty(bytes))
-                });
-                (reads, result)
-            },
-            finish_host_ipread,
-        ),
-        None => {
+    // Both reads are positional, so a record that would wait is read again
+    // whole on the dirty I/O pool.
+    let attempt = transfer_cached(
+        &res,
+        (Vec::new(), None),
+        move |file, (reads, out): &mut IpreadDone| {
+            reads.clear();
+            let mut waits = None;
+            let result = ipread(off, max_sz, |offset, size| {
+                let mut buf = Vec::with_capacity(size.min(64 * 1024));
+                loop {
+                    match read_step(file, Some(offset), size, &mut buf) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.raw_os_error() == Some(libc::EOPNOTSUPP) =>
+                        {
+                            waits = Some(e);
+                            return Err(PosixError::Eagain);
+                        }
+                        Err(e) => return Err(io_error_to_posix(&e)),
+                    }
+                }
+                reads.push(buf.len());
+                Ok(nonempty(buf))
+            });
+            match waits {
+                Some(e) => Err(e),
+                None => {
+                    *out = Some(result);
+                    Ok(true)
+                }
+            }
+        },
+        move |file, _| {
+            let mut reads = Vec::with_capacity(2);
+            let result = ipread(off, max_sz, |offset, size| {
+                let bytes = pread_host(file, offset, size)?;
+                reads.push(bytes.len());
+                Ok(nonempty(bytes))
+            });
+            Ok((reads, Some(result)))
+        },
+    );
+    match attempt {
+        Cached::Done(done) => reply_host_ipread(env, &res, done),
+        Cached::Wait(job) => {
+            run_dirty_job(env, args, TypedDirtySchedule::Io, job, finish_host_ipread)
+        }
+        Cached::NotHost(_) => {
             let result = ipread(off, max_sz, |offset, size| {
                 do_pread_handle(&res, offset, size)
             });
@@ -3937,6 +4154,10 @@ pub fn cbif_prim_file_ipread_s32bu_p32bu_nif_3<'ctx, 'call, 'vm>(
         }
     }
 }
+
+/// The reads an `ipread_s32bu_p32bu` made (bytes each) and its result, once
+/// it has one.
+type IpreadDone = (Vec<usize>, Option<Result<Option<IpreadRecord>, PosixError>>);
 
 /// An `ipread_s32bu_p32bu` record: the payload size and position read from
 /// the big-endian header at the offset, and the payload (`None` when no
@@ -3992,13 +4213,26 @@ fn reply_ipread<'call>(
 fn finish_host_ipread<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
-    (reads, result): (Vec<usize>, Result<Option<IpreadRecord>, PosixError>),
+    done: Result<IpreadDone, PosixError>,
 ) -> BifRet<'call> {
-    if let Some(res) = finished_handle(env, args[0]) {
-        for n in reads {
-            count_read(&res, n);
-        }
+    match finished_handle(env, args[0]) {
+        Some(res) => reply_host_ipread(env, &res, done),
+        None => reply_ipread(env, done.and_then(|(_, result)| result.unwrap_or(Ok(None)))),
     }
+}
+
+/// Counts a host `ipread_s32bu_p32bu`'s reads on its handle and replies.
+fn reply_host_ipread<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreFileResource,
+    done: Result<IpreadDone, PosixError>,
+) -> BifRet<'call> {
+    let result = done.and_then(|(reads, result)| {
+        for n in reads {
+            count_read(res, n);
+        }
+        result.unwrap_or(Ok(None))
+    });
     reply_ipread(env, result)
 }
 
