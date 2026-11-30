@@ -120,6 +120,16 @@ fn companion_writes_are_all_or_nothing_and_packaging_refuses_conflicts() {
         0,
         "a rejected companion set must not publish any stub"
     );
+    fs::create_dir(ebin.join("second.beam")).expect("directory in a stub's place");
+    let blocked = write_companion_stubs_to_ebin(&ebin, &[companion("first"), companion("second")]);
+    assert!(
+        matches!(blocked, Err(CompanionBuildError::Io(_))),
+        "a directory in a stub's place must be refused, got {blocked:?}"
+    );
+    assert!(
+        !ebin.join("first.beam").exists(),
+        "a refused destination must not publish the other stubs"
+    );
 
     let app_root = tmp.path().join("demo_app");
     let app_ebin = app_root.join("ebin");
@@ -158,6 +168,23 @@ fn companion_writes_are_all_or_nothing_and_packaging_refuses_conflicts() {
             ),
             "a symlink must be refused as by pack_application, got {:?}",
             linked.as_ref().map(Vec::len)
+        );
+
+        fs::remove_dir_all(app_root.join("priv")).expect("remove priv");
+        let real_priv = tmp.path().join("elsewhere");
+        fs::create_dir_all(&real_priv).expect("create linked directory");
+        std::os::unix::fs::symlink(&real_priv, app_root.join("priv")).expect("symlink priv");
+        let linked_priv =
+            pack_application_with_companions("demo_app", "0.1.0", &app_root, &[companion("owned")]);
+        assert!(
+            matches!(
+                linked_priv,
+                Err(CompanionBuildError::Pack(
+                    dreamvm_build::PackApplicationError::UnsupportedFileType(_)
+                ))
+            ),
+            "a symlinked priv directory must be refused as by pack_application, got {:?}",
+            linked_priv.as_ref().map(Vec::len)
         );
     }
 }

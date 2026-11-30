@@ -54,7 +54,9 @@ How `dreamvm build` resolves a `dreamvm.toml` project:
    safe-Rust Rustler compatibility shim; the BEAM wrapper's `load_nif/2`
    call activates those linked callbacks for its exact loaded module version.
    List pure-Rust `#[bif]` module names under `[rust] companion_modules` to
-   synthesize discoverable `.beam` stubs.
+   synthesize discoverable `.beam` stubs. Each name must be unique and must not
+   match a module the application already ships; `dreamvm build` stops and
+   names the conflict instead of replacing a `.beam` file.
 3. **`--locked`** enforces committed `Cargo.lock` and BEAM lockfiles
    (`mix.lock`, `rebar.lock`, `manifest.toml`) in CI so builds stay
    reproducible.

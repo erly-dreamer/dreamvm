@@ -18,7 +18,8 @@ use erly_release::app_resource::{
 use erly_symbols::Atom;
 
 use crate::archive::{
-    ArchiveValidationError, PackApplicationError, pack_application, validate_beam_bytes,
+    ArchiveValidationError, PackApplicationError, optional_directory, pack_application,
+    require_directory, validate_beam_bytes,
 };
 
 pub use erly_beam::stub_synth::{is_spec_verified, stamp_spec_verified};
@@ -135,16 +136,20 @@ pub fn synthesize_companion_beam(
 /// Materializes companion `.beam` stubs into `ebin_dir`, updating any present
 /// `*.app` resource's `{modules, [...]}` list if the module is not yet listed.
 ///
-/// Every stub is synthesized and every `.app` resource parsed before the first
-/// write, so an invalid module or descriptor leaves `ebin_dir` untouched. Uses
-/// write-if-changed semantics so unchanged `.beam` or `.app` files keep their
-/// modification timestamps; a stub replaces an existing `.beam` of the same
-/// name, so `ebin_dir` should be a directory the caller generates.
+/// Every stub is synthesized, every `.app` resource parsed, and every stub
+/// destination checked to be absent or a regular file before the first write,
+/// so an invalid module, descriptor, or destination leaves `ebin_dir`
+/// untouched. A filesystem error during the writes themselves can still leave
+/// some files written. Uses write-if-changed semantics so unchanged `.beam` or
+/// `.app` files keep their modification timestamps; a stub replaces an
+/// existing `.beam` of the same name, so `ebin_dir` should be a directory the
+/// caller generates.
 ///
 /// # Errors
 ///
 /// Returns [`CompanionBuildError`] on a repeated module name, synthesis,
-/// validation, `.app` parse, or filesystem write failure.
+/// validation, `.app` parse, a stub destination that is not a regular file, or
+/// filesystem write failure.
 pub fn write_companion_stubs_to_ebin(
     ebin_dir: &Path,
     modules: &[CompanionModuleInput],
@@ -179,9 +184,27 @@ pub fn write_companion_stubs_to_ebin(
         }
     }
 
+    let beam_paths: Vec<PathBuf> = stubs
+        .iter()
+        .map(|(name, _)| ebin_dir.join(format!("{name}.beam")))
+        .collect();
+    for beam_path in &beam_paths {
+        match std::fs::symlink_metadata(beam_path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} exists and is not a regular file", beam_path.display()),
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     let mut written = Vec::with_capacity(stubs.len());
-    for (name, bytes) in &stubs {
-        let beam_path = ebin_dir.join(format!("{name}.beam"));
+    for ((_, bytes), beam_path) in stubs.iter().zip(beam_paths) {
         let unchanged = std::fs::read(&beam_path).is_ok_and(|existing| existing == *bytes);
         if !unchanged {
             std::fs::write(&beam_path, bytes)?;
@@ -285,12 +308,15 @@ pub fn pack_application_with_companions(
             });
         }
     }
-    let staging = StagingTempDir::new()?;
-    if ebin_src.is_dir() {
-        copy_dir_recursive(&ebin_src, &staging.path().join("ebin"))?;
-    }
+    // The same root checks as `pack_application`: a real root and `ebin`
+    // directory, and `priv` absent or a real directory, never a symlink.
     let priv_src = root.join("priv");
-    if priv_src.is_dir() {
+    require_directory(root, "application root").map_err(PackApplicationError::from)?;
+    require_directory(&ebin_src, "application ebin").map_err(PackApplicationError::from)?;
+    let has_priv = optional_directory(&priv_src).map_err(PackApplicationError::from)?;
+    let staging = StagingTempDir::new()?;
+    copy_dir_recursive(&ebin_src, &staging.path().join("ebin"))?;
+    if has_priv {
         copy_dir_recursive(&priv_src, &staging.path().join("priv"))?;
     }
     write_companion_stubs_to_ebin(&staging.path().join("ebin"), companions)?;

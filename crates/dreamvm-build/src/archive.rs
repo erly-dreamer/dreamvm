@@ -902,12 +902,15 @@ fn parse_index(
     Ok(indexed)
 }
 
-/// Whether an archive member is a loadable module: a `.beam` file directly in
-/// `ebin/`. As on OTP's code path, files in subdirectories of `ebin/` are
-/// plain resources that no bare module lookup reaches.
+/// Whether an archive member is a loadable module: a `.beam` file with a
+/// non-empty stem directly in `ebin/`. As on OTP's code path, files in
+/// subdirectories of `ebin/` are plain resources that no bare module lookup
+/// reaches, and so is a file named just `.beam`.
 pub(crate) fn is_module_path(path: &str) -> bool {
     path.strip_prefix("ebin/")
-        .is_some_and(|name| !name.contains('/') && name.ends_with(".beam"))
+        .filter(|name| !name.contains('/'))
+        .and_then(|name| name.strip_suffix(".beam"))
+        .is_some_and(|stem| !stem.is_empty())
 }
 
 fn shell_sort_by<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> core::cmp::Ordering) {
@@ -945,7 +948,8 @@ fn collect_application_tree(
     if !path_is_dir(directory)? {
         return Ok(());
     }
-    let mut entries = Vec::new();
+    // Entries stream in directory order; the archive writer sorts the collected
+    // payload, so the order read here never reaches the archive.
     for entry in std::fs::read_dir(directory).map_err(|source| ArchiveValidationError::Read {
         path: directory.to_owned(),
         source,
@@ -954,11 +958,6 @@ fn collect_application_tree(
             path: directory.to_owned(),
             source,
         })?;
-        entries.push((entry.file_name(), entry));
-    }
-    shell_sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
-
-    for (_, entry) in entries {
         let path = entry.path();
         let file_type = entry
             .file_type()
@@ -1003,17 +1002,18 @@ fn collect_application_tree(
         } else {
             MAX_APPLICATION_FILE_BYTES
         };
-        let bytes = read_bounded_file(&path, limit)?;
-        *total_bytes = total_bytes.checked_add(bytes.len() as u64).ok_or_else(|| {
-            ArchiveValidationError::InvalidInput(
-                "application payload aggregate size overflow".to_owned(),
-            )
+        // Read no more than what is left of the aggregate budget, so a file that
+        // cannot fit is refused before it is buffered.
+        let budget = limit.min(MAX_APPLICATION_TOTAL_BYTES - *total_bytes);
+        let bytes = read_bounded_file(&path, budget).map_err(|error| match error {
+            ArchiveValidationError::InvalidInput(_) if budget < limit => {
+                ArchiveValidationError::InvalidInput(format!(
+                    "application payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte uncompressed limit at {relative:?}"
+                ))
+            }
+            other => other,
         })?;
-        if *total_bytes > MAX_APPLICATION_TOTAL_BYTES {
-            return Err(ArchiveValidationError::InvalidInput(format!(
-                "application payload exceeds the {MAX_APPLICATION_TOTAL_BYTES} byte uncompressed limit at {relative:?}"
-            )));
-        }
+        *total_bytes += bytes.len() as u64;
         match files.entry(relative) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(bytes);
@@ -1179,7 +1179,7 @@ fn path_is_dir(path: &Path) -> Result<bool, ArchiveValidationError> {
     }
 }
 
-fn require_directory(path: &Path, label: &str) -> Result<(), ArchiveValidationError> {
+pub(crate) fn require_directory(path: &Path, label: &str) -> Result<(), ArchiveValidationError> {
     if path_is_dir(path)? {
         Ok(())
     } else {
@@ -1190,7 +1190,7 @@ fn require_directory(path: &Path, label: &str) -> Result<(), ArchiveValidationEr
     }
 }
 
-fn optional_directory(path: &Path) -> Result<bool, ArchiveValidationError> {
+pub(crate) fn optional_directory(path: &Path) -> Result<bool, ArchiveValidationError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(true),
         Ok(_) => Err(ArchiveValidationError::UnsupportedFileType(path.to_owned())),
@@ -1529,6 +1529,7 @@ mod tests {
             dreamvm_test_support::fixtures::fixture_bytes("factorial"),
         )
         .unwrap();
+        std::fs::write(root.path().join("ebin/.beam"), b"resource bytes").unwrap();
         for compression in [ArchiveCompression::Deflated, ArchiveCompression::Stored] {
             let packed =
                 pack_application_with_options("core_probe", "1.2.3", root.path(), compression)
@@ -1540,6 +1541,12 @@ mod tests {
                 .find(|entry| entry.path == "ebin/nested/factorial.beam")
                 .expect("nested file is packed");
             assert!(nested.beam.is_none(), "nested file is not a module");
+            let unnamed = manifest
+                .entries
+                .iter()
+                .find(|entry| entry.path == "ebin/.beam")
+                .expect("ebin/.beam is packed");
+            assert!(unnamed.beam.is_none(), "a file named .beam is not a module");
             let modules = manifest.entries.iter().filter(|e| e.beam.is_some()).count();
             assert_eq!(modules, 2, "factorial and arith are the only modules");
         }
