@@ -13,7 +13,8 @@ use erly_crashdump::sim_reproducer::{
 
 use crate::provenance::digest_str_fnv1a;
 use crate::sim_cluster_multi::{
-    MAX_SIM_NODES, MultiNodeSimCluster, SimFailureKind, SimProbeFailure, shrink_sim_counterexample,
+    MAX_SIM_NODES, MultiNodeSimCluster, SimFailureKind, SimProbeFailure, erlang_text,
+    shrink_sim_counterexample,
 };
 
 fn parse_mfa(mfa: &str) -> Option<(&str, &str, u8)> {
@@ -264,7 +265,10 @@ pub fn reconstruct_sim_scenario_from_incident(
                         &rec.exit_reason,
                         &cluster.nodes[0].atoms,
                     ),
-                    failure_reason: format!("uncaught_exception:{:?}", rec.exit_reason),
+                    failure_reason: format!(
+                        "uncaught_exception:{}",
+                        erlang_text(&rec.exit_reason, &cluster.nodes[0].atoms)
+                    ),
                     summary,
                 });
             }
@@ -283,7 +287,10 @@ pub fn reconstruct_sim_scenario_from_incident(
                 if is_err {
                     return Some(SimProbeFailure {
                         kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
-                        failure_reason: format!("invariant_failed:{ret:?}"),
+                        failure_reason: format!(
+                            "invariant_failed:{}",
+                            erlang_text(ret, &cluster.nodes[0].atoms)
+                        ),
                         summary,
                     });
                 }

@@ -18,7 +18,7 @@ use dreamvm_core_heap::term_printer::render_term;
 use dreamvm_core_word::{ATOM_ERROR, ATOM_OK, RawWord};
 use erly_crashdump::sim_reproducer::{SimCounterexampleArtifact, SimFaultEntry};
 
-use crate::sim_cluster_multi::{FabricSnapshot, MultiNodeSimCluster, SimHierarchyRng};
+use crate::sim_cluster_multi::{FabricSnapshot, MultiNodeSimCluster, SimHierarchyRng, erlang_text};
 use crate::snapshot_cbor::format_pid_for_dump;
 
 /// Configuration for initializing a [`SimReplayEngine`].
@@ -953,7 +953,10 @@ impl SimReplayEngine {
             && let Some(rec) = self.cluster.nodes[0].completed_record(pid)
         {
             if rec.uncaught_exception.is_some() {
-                return Some(format!("uncaught_exception:{:?}", rec.exit_reason));
+                return Some(format!(
+                    "uncaught_exception:{}",
+                    erlang_text(&rec.exit_reason, &self.cluster.nodes[0].atoms)
+                ));
             }
             if let Some(ref ret) = rec.normal_return
                 && !matches!(ret, DetachedTerm::Immediate(w) if *w == RawWord::atom(ATOM_OK))
@@ -968,7 +971,10 @@ impl SimReplayEngine {
                     })
                     .unwrap_or(false);
                 if is_err {
-                    return Some(format!("invariant_failed:{ret:?}"));
+                    return Some(format!(
+                        "invariant_failed:{}",
+                        erlang_text(ret, &self.cluster.nodes[0].atoms)
+                    ));
                 }
             }
         }

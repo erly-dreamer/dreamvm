@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_exec::sim_cluster_multi::{
     MultiNodeSimCluster, SimFailureKind, SimHierarchyRng, SimProbeFailure, SimStreamTag,
-    shrink_sim_counterexample,
+    erlang_text, shrink_sim_counterexample,
 };
 use dreamvm_core_word::ATOM_OK;
 use dreamvm_host_runtime::logging::sim_reproducer::{
@@ -434,20 +434,6 @@ fn execute_single_sim_run(
     }
 
     Ok((summary.trace_digest, summary.virtual_ms, summary.turns))
-}
-
-/// `term` in Erlang syntax, as `erlang:display/1` prints it.
-fn erlang_text(term: &DetachedTerm, atoms: &dreamvm_core_word::AtomTable) -> String {
-    let mut scratch = dreamvm_core_heap::RegionOwner::with_capacity(64, 8);
-    let root = term.materialize_into(&mut scratch);
-    scratch
-        .with_turn_read(root, |read, _| {
-            dreamvm_core_heap::term_printer::render_term(read, atoms, None, root, i64::MAX, None)
-                .ok()
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        })
-        .flatten()
-        .unwrap_or_else(|| format!("{term:?}"))
 }
 
 /// Whether a replayed failure is the one a counterexample recorded. Artifacts

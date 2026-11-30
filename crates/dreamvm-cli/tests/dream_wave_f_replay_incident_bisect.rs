@@ -330,10 +330,9 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         // names why.
         assert_eq!(branch["failure_observed"], true, "{branch}");
         assert!(
-            branch["failure_reason"]
-                .as_str()
-                .is_some_and(|reason| !reason.is_empty())
-                && branch["turns_executed"].as_u64().is_some()
+            branch["failure_reason"].as_str().is_some_and(|reason| {
+                reason.starts_with("uncaught_exception:") && !reason.contains("Slab(")
+            }) && branch["turns_executed"].as_u64().is_some()
                 && branch["trace_digest"]
                     .as_str()
                     .is_some_and(|d| d.starts_with("0x")),
