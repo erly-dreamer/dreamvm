@@ -1742,7 +1742,8 @@ fn apply_step(registration: &'static BeamImportRegistration) -> ServiceTurnStep 
     }
 }
 
-/// Whether `registration`'s target is an active export or a BIF of the VM.
+/// Whether `registration`'s target resolves to loaded code or a BIF of the VM.
+/// An export stub, such as one a loaded module's own call creates, does not.
 fn import_target_callable(inner: &CoreNodeInner, registration: &BeamImportRegistration) -> bool {
     let (Some(module), Some(function), Ok(arity)) = (
         inner.atoms.lookup(registration.module),
@@ -1754,7 +1755,7 @@ fn import_target_callable(inner: &CoreNodeInner, registration: &BeamImportRegist
     #[cfg(feature = "beam-core")]
     let exported = inner
         .current_code_server()
-        .is_some_and(|cs| cs.export_entry_active(module, function, arity));
+        .is_some_and(|cs| cs.resolve_export(module, function, arity).is_some());
     #[cfg(not(feature = "beam-core"))]
     let exported = false;
     exported

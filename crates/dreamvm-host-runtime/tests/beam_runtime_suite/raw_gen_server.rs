@@ -533,8 +533,17 @@ mod missing_target {
     pub fn call() -> Atom;
 }
 
-/// `inner` imports a target that raises `undef` inside itself; `missing`
-/// imports a target that does not exist. Each replies with the error kind.
+/// The missing function `undef_inside` itself calls, which loading that module
+/// records as an export stub.
+#[dreamvm_nif::beam_module("no_such_module_for_undef_inside")]
+mod stubbed_target {
+    #[import(process)]
+    pub fn f() -> Atom;
+}
+
+/// `inner` imports a target that raises `undef` inside itself; `missing` and
+/// `stubbed` import targets that do not exist, the second one known to the
+/// loader as an export stub. Each replies with the error kind.
 struct UndefClassifier;
 
 impl GenServer for UndefClassifier {
@@ -547,6 +556,7 @@ impl GenServer for UndefClassifier {
     fn handle_call(state: (), call: Call, context: &mut Context<'_>) -> CallReply<()> {
         let import = match &call.request {
             EtfTerm::Atom(a) if a.as_str() == "inner" => undef_inside::call_prepare(context),
+            EtfTerm::Atom(a) if a.as_str() == "stubbed" => stubbed_target::f_prepare(context),
             _ => missing_target::call_prepare(context),
         }
         .expect("the import prepares");
@@ -587,7 +597,11 @@ fn a_raw_import_tells_a_missing_target_from_an_undef_inside_it() {
         ServiceSpec::gen_server::<UndefClassifier>(EtfTerm::Nil).named("undef_classifier"),
     )
     .expect("raw service starts");
-    for (request, kind) in [("inner", "raised"), ("missing", "undef")] {
+    for (request, kind) in [
+        ("inner", "raised"),
+        ("missing", "undef"),
+        ("stubbed", "undef"),
+    ] {
         let answer: Atom = node
             .eval_blocking(
                 "gen_server",
