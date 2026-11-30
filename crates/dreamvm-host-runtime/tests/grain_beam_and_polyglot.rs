@@ -3345,7 +3345,8 @@ const ACTIVATE_FAIL_PROBE_ERL: &str = r#"
 -export([register/0, call/1]).
 
 activate(<<"custom">>, _) -> {error, {quota_exhausted, 3}};
-activate(<<"bad_schema">>, _) -> {error, {newer_schema, -1, 2}}.
+activate(<<"bad_schema">>, _) -> {error, {newer_schema, -1, 2}};
+activate(<<"huge">>, _) -> {error, 1 bsl 524288}.
 
 handle_call(ping, _From, S) -> {reply, pong, S}.
 
@@ -3371,6 +3372,7 @@ fn beam_activation_failure_keeps_its_reason() {
     for (id, reason) in [
         ("custom", "{quota_exhausted,3}"),
         ("bad_schema", "{newer_schema,-1,2}"),
+        ("huge", "<reason too large>"),
     ] {
         let outcome = vm
             .run_scheduled_etf(

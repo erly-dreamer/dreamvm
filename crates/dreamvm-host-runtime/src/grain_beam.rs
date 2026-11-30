@@ -4643,11 +4643,15 @@ fn parse_beam_fail_reason(
         raw,
     )
     .ok()
-    .and_then(|etf| erly_etf::decode_with_prefix(&etf).ok())
-    .map_or_else(
-        || "unprintable reason".to_owned(),
-        |term| erly_etf::io_lib::write_limited(&term, 12),
-    );
+    .and_then(|etf| {
+        // A large reason, such as a huge bignum, would be costly to write as text.
+        if etf.len() > MAX_FAIL_REASON_ETF_LEN {
+            return Some("<reason too large>".to_owned());
+        }
+        let term = erly_etf::decode_with_prefix(&etf).ok()?;
+        Some(erly_etf::io_lib::write_limited(&term, 12))
+    })
+    .unwrap_or_else(|| "<unprintable reason>".to_owned());
     if reason.len() > MAX_FAIL_REASON_LEN {
         let mut cut = MAX_FAIL_REASON_LEN;
         while !reason.is_char_boundary(cut) {
@@ -4661,6 +4665,9 @@ fn parse_beam_fail_reason(
 
 /// Longest activation failure reason text kept in a [`GrainError::HandoffFailed`] message.
 const MAX_FAIL_REASON_LEN: usize = 1024;
+
+/// Largest activation failure reason, in external term format bytes, written as text.
+const MAX_FAIL_REASON_ETF_LEN: usize = 4096;
 
 /// Report activation failure during BEAM grain actor boot.
 ///
