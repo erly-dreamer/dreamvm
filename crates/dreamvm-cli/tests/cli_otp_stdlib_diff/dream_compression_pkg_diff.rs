@@ -95,7 +95,10 @@ zstd_frames(Data) ->
 zstd_parameters() ->
     {ok, C} = zstd:context(compress),
     {ok, D} = zstd:context(decompress),
-    Get = fun(Tag, Ctx, Key) -> emit(Tag, show(run(fun() -> zstd:get_parameter(Ctx, Key) end))) end,
+    %% Tags are lower case: the projection keeps only `[a-z0-9_]+` tags.
+    Get = fun(Tag, Ctx, Key) ->
+        emit(string:lowercase(Tag), show(run(fun() -> zstd:get_parameter(Ctx, Key) end)))
+    end,
     [Get("zstd_cparam_default_" ++ atom_to_list(K), C, K)
      || K <- [compressionLevel, checksumFlag, strategy, windowLog]],
     Get("zstd_dparam_default_windowLogMax", D, windowLogMax),
@@ -124,6 +127,13 @@ zstd_contracts(Data) ->
     Run("zstd_shifted_load_dict", fun() -> zstd:set_parameter(C, dictionary, [U, [[1], []] | U]) end),
     Run("zstd_bad_iodata_leaf_dict", fun() -> zstd:set_parameter(C, dictionary, [U, [foo]]) end),
     Run("zstd_shifted_stream", fun() -> element(1, zstd:stream(C, U)) end),
+    Expanding = binary:copy(<<"01234567">>, 100000),
+    ShiftedFrame = shifted(b(zstd:compress(Expanding))),
+    Run("zstd_shifted_multichunk_stream",
+        fun() -> {ok, D1} = zstd:context(decompress),
+                 {continue, Rem, Out} = zstd:stream(D1, ShiftedFrame),
+                 {byte_size(Rem), iolist_size(Out)} end),
+    Run("zstd_shifted_multichunk_decompress", fun() -> b(zstd:decompress(ShiftedFrame)) =:= Expanding end),
     Run("zstd_dparam_atom_value", fun() -> zstd:set_parameter(D, windowLogMax, foo) end),
     Run("zstd_dparam_wide_value", fun() -> zstd:set_parameter(D, windowLogMax, 1 bsl 40) end),
     Run("zstd_dparam_bad_key_bad_value", fun() -> zstd:set_parameter(D, nonesuch, foo) end),

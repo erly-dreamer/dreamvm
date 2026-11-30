@@ -14,8 +14,8 @@ use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
-    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary, read_binary_bytes_any_offset,
-    sub_binary_slice_raw,
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_part_signed_raw, read_binary,
+    read_binary_bytes_any_offset,
 };
 use dreamvm_core_heap::cold_resources::{
     ResourceArc, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
@@ -253,39 +253,39 @@ fn encode_param_get<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, pg: ParamGet) ->
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
 
-fn encode_codec_outcome<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
+/// The `{continue | flush | done, ...}` term for one codec step over
+/// `input_w`. Its unconsumed remainder is a slice of the input, which may
+/// start at a bit offset inside its parent.
+fn encode_codec_outcome(
+    env: &mut CoreBifEnv<'_, '_, '_>,
     input_w: RawWord,
     input_len: usize,
     outcome: CodecOutcome,
-) -> BifRet<'call> {
+) -> Result<RawWord, BifErr> {
     let (tag, rem, output) = match outcome {
         CodecOutcome::ContinueRem {
             unconsumed_from,
             output,
         } => {
             let rem_len = input_len.saturating_sub(unconsumed_from);
-            let Ok(rem_w) =
-                sub_binary_slice_raw(&mut env.ctx.heap, input_w, unconsumed_from, rem_len)
+            let (Ok(from), Ok(len)) = (i64::try_from(unconsumed_from), i64::try_from(rem_len))
             else {
-                return BifRet::err(BifErr::BadArg);
+                return Err(BifErr::BadArg);
             };
+            let rem_w = binary_part_signed_raw(&mut env.ctx.heap, input_w, from, len)
+                .map_err(|_| BifErr::BadArg)?;
             ("continue", Some(rem_w), output)
         }
         CodecOutcome::Continue { output } => ("continue", None, output),
         CodecOutcome::Flush { output } => ("flush", None, output),
         CodecOutcome::Done { output } => ("done", None, output),
     };
-    let out_w = match env.alloc_bytes(&output) {
-        Ok(w) => w,
-        Err(e) => return BifRet::err(e),
-    };
+    let out_w = env.alloc_bytes(&output)?;
     let tag = RawWord::atom(env.atoms.intern(tag));
-    let w = match rem {
+    Ok(match rem {
         Some(rem_w) => alloc_tuple(env, &[tag, rem_w, out_w]),
         None => alloc_tuple(env, &[tag, out_w]),
-    };
-    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+    })
 }
 
 /// Resolves the live context `handle_w` names for its creating process, as
@@ -543,11 +543,15 @@ fn cbif_set_pledged_size<'call>(
 }
 
 /// `compress_stream_nif` / `decompress_stream_nif`: the context, then the
-/// end directive, then the input binary (`codec_nif`).
+/// end directive, then the input binary (`codec_nif`). When the step's result
+/// cannot be returned (the output is over the isolate's binary quota), the
+/// session is reset, as `zstd_nif.c` resets it after any raised error, so the
+/// context stays usable.
 fn codec_stream<'call, C: Send + 'static>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
     stream: fn(&mut C, &[u8], EndDirective) -> Result<CodecOutcome, backend::ZstdError>,
+    reset: fn(&mut C),
 ) -> BifRet<'call> {
     let [ctx_v, data_v, dir_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -563,7 +567,13 @@ fn codec_stream<'call, C: Send + 'static>(
         return BifRet::err(BifErr::BadArg);
     };
     match streamed {
-        Ok(Ok(out)) => encode_codec_outcome(env, data_v.raw(), input_len, out),
+        Ok(Ok(out)) => match encode_codec_outcome(env, data_v.raw(), input_len, out) {
+            Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+            Err(e) => {
+                let _ = with_ctx(&res, reset);
+                BifRet::err(e)
+            }
+        },
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -573,14 +583,14 @@ fn cbif_compress_stream<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    codec_stream(env, args, CompressCtx::stream)
+    codec_stream(env, args, CompressCtx::stream, CompressCtx::reset)
 }
 
 fn cbif_decompress_stream<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    codec_stream(env, args, DecompressCtx::stream)
+    codec_stream(env, args, DecompressCtx::stream, DecompressCtx::reset)
 }
 
 /// `*_reset_nif` and `*_close_nif`: `op` runs on the resolved context; a
@@ -903,4 +913,81 @@ pub fn core_bif_link_anchor() -> usize {
         cbif_frame_header as *const (),
     ];
     core::hint::black_box(fns).len()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+    use dreamvm_core_heap::ets::EtsRegistry;
+    use dreamvm_core_heap::quota::{IsolateMemoryQuota, IsolateQuotaAccount, with_isolate_quota};
+    use dreamvm_core_heap::region::RegionOwner;
+    use dreamvm_core_word::AtomTable;
+
+    use super::*;
+
+    fn call<'call>(
+        env: &mut CoreBifEnv<'_, 'call, '_>,
+        f: fn(&mut CoreBifEnv<'_, 'call, '_>, &[BifVal<'call>]) -> BifRet<'call>,
+        args: &[RawWord],
+    ) -> Result<RawWord, BifErr> {
+        let args: Vec<BifVal<'call>> = args
+            .iter()
+            .map(|&w| BifVal::from_raw_unchecked_call(w))
+            .collect();
+        f(env, &args).into_result().map(|v| v.raw())
+    }
+
+    /// A codec step whose output the isolate's binary quota refuses raises
+    /// `system_limit` and resets the session: the same context then
+    /// compresses a fresh frame holding only the next input.
+    #[test]
+    fn quota_refused_stream_output_resets_the_session() {
+        let atoms = AtomTable::with_bootstrap();
+        let ets = EtsRegistry::new();
+        let mut owner = RegionOwner::with_capacity(8192, 256);
+        owner
+            .with_bif_ctx(|ctx| {
+                let mut env =
+                    CoreBifEnv::with_defaults(ctx, RawWord::local_pid(0, 0, 1), &atoms, &ets);
+                let cctx = call(&mut env, cbif_init_compress, &[]).unwrap();
+                // Bytes zstd cannot shrink, so a finished step emits a large chunk.
+                let mut state = 0x9E37_79B9_u32;
+                let noise: Vec<u8> = (0..300_000)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        state as u8
+                    })
+                    .collect();
+                let noise_w = alloc_binary_raw(&mut env.ctx.heap, &noise);
+                let end = RawWord::small(2);
+
+                let tight = Arc::new(IsolateQuotaAccount::new(IsolateMemoryQuota {
+                    max_binary_bytes: 64 * 1024,
+                    ..IsolateMemoryQuota::default()
+                }));
+                let refused = with_isolate_quota(Some(&tight), || {
+                    call(&mut env, cbif_compress_stream, &[cctx, noise_w, end])
+                });
+                assert_eq!(refused, Err(BifErr::SystemLimit));
+
+                let hello_w = alloc_binary_raw(&mut env.ctx.heap, b"hello");
+                let done = call(&mut env, cbif_compress_stream, &[cctx, hello_w, end]).unwrap();
+                let frame = {
+                    let read = env.turn_read();
+                    let out = read.tuple_element_1based(read.brand(done), 2).unwrap();
+                    read_binary(&read, out).unwrap().as_slice().to_vec()
+                };
+                let mut dctx = DecompressCtx::new().unwrap();
+                let CodecOutcome::Done { output } = dctx.stream(&frame, EndDirective::End).unwrap()
+                else {
+                    panic!("one small frame decodes in one step");
+                };
+                assert_eq!(output, b"hello");
+            })
+            .unwrap();
+    }
 }
