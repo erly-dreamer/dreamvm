@@ -156,6 +156,7 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
     )?;
 
     let mut crates = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
     for crate_dir in fs::read_dir(root.join("crates"))
         .map_err(|error| format!("read crates directory: {error}"))?
     {
@@ -169,6 +170,15 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
                 files.push((file, source));
             }
             files.sort();
+            for (file, source) in &files {
+                for name in conflicting_consts(source) {
+                    conflicts.push(format!(
+                        "  {} declares const `{name}` more than once with different values; \
+                         the check keeps one value per name per file, so rename one",
+                        file.display()
+                    ));
+                }
+            }
             crates.push(files);
         }
     }
@@ -193,7 +203,7 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
         }
     }
 
-    let mut problems = Vec::new();
+    let mut problems = conflicts;
     for (name, (budget, cap)) in &inverted {
         if WAIVED.contains(&name.as_str()) {
             continue;
@@ -225,7 +235,8 @@ pub(crate) fn cmd_check_test_deadlines() -> Result<(), String> {
     if problems.is_empty() {
         eprintln!(
             "check-test-deadlines: {scanned} runnable test(s); every internal deadline can \
-             fire before its nextest cap ({} waived; see check_test_deadlines.rs)",
+             fire before its nextest cap, reading `scaled` budgets at the default debug \
+             factor of {DEBUG_TIMEOUT_SCALE} ({} waived; see check_test_deadlines.rs)",
             WAIVED.len()
         );
         return Ok(());
@@ -260,20 +271,37 @@ pub(crate) fn test_budgets(
     // one test body lands here too. Names are SCREAMING and a collision across
     // two tests in one file would have to be two different budgets under one
     // name, which is a source problem rather than a scanning one.
-    let consts = declarations(source, "const", &BTreeMap::new()).values;
+    let consts = file_consts(source).values;
     let spawners = spawner_budgets(source, &consts, shared);
     let mut found = Vec::new();
-    let bytes: Vec<&str> = source.lines().collect();
-    let mut attributes: Vec<&str> = Vec::new();
-    let mut offset = 0usize;
+    let mut attributes: Vec<String> = Vec::new();
+    // An attribute that spans lines is collected whole before it is read.
+    let mut open_attribute: Option<(String, i32)> = None;
+    let mut line_start = 0usize;
 
-    for line in &bytes {
+    for line in source.split_inclusive('\n') {
+        let start = line_start;
+        line_start += line.len();
         let trimmed = line.trim();
-        let line_start = offset;
-        offset += line.len() + 1;
 
+        if let Some((mut text, depth)) = open_attribute.take() {
+            text.push(' ');
+            text.push_str(trimmed);
+            let depth = depth + bracket_balance(trimmed);
+            if depth > 0 {
+                open_attribute = Some((text, depth));
+            } else {
+                attributes.push(text);
+            }
+            continue;
+        }
         if trimmed.starts_with("#[") || trimmed.starts_with("#!") {
-            attributes.push(trimmed);
+            let depth = bracket_balance(trimmed);
+            if depth > 0 {
+                open_attribute = Some((trimmed.to_owned(), depth));
+            } else {
+                attributes.push(trimmed.to_owned());
+            }
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with("//") {
@@ -285,7 +313,7 @@ pub(crate) fn test_budgets(
             .any(|attribute| is_test_attribute(attribute));
         let is_ignored = attributes
             .iter()
-            .any(|attribute| attribute.starts_with("#[ignore"));
+            .any(|attribute| attribute_path(attribute) == "ignore");
         let name = trimmed
             .split_once("fn ")
             .and_then(|(_, tail)| tail.split(['(', '<', ' ']).next())
@@ -295,7 +323,7 @@ pub(crate) fn test_budgets(
         if !is_test || is_ignored {
             continue;
         }
-        let (Some(name), Some(body)) = (name, body_after(source, line_start)) else {
+        let (Some(name), Some(body)) = (name, body_after(source, start)) else {
             continue;
         };
         let budget = summed_budget(body, &consts, &spawners);
@@ -310,13 +338,33 @@ pub(crate) fn test_budgets(
     found
 }
 
+/// Opening minus closing square brackets on one attribute line.
+fn bracket_balance(line: &str) -> i32 {
+    line.bytes().fold(0, |depth, byte| match byte {
+        b'[' => depth + 1,
+        b']' => depth - 1,
+        _ => depth,
+    })
+}
+
+/// The path an attribute names: `test` for `#[test]`, `tokio::test` for
+/// `#[tokio::test(flavor = "x")]`, `ignore` for `#[ignore = "why"]`.
+///
+/// A `cfg_attr(.., ignore)` names `cfg_attr`, so it is neither a test nor an
+/// ignore here. That errs toward charging a test the check could have
+/// skipped, which fails loudly rather than letting a budget go unread.
+fn attribute_path(attribute: &str) -> &str {
+    let inner = attribute.strip_prefix("#[").unwrap_or(attribute);
+    let end = inner
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == ':'))
+        .unwrap_or(inner.len());
+    &inner[..end]
+}
+
 /// Whether `attribute` marks a test: `#[test]`, a path-qualified
 /// `#[tokio::test]`, or a parameterized `#[dreamvm::test(..)]`.
 fn is_test_attribute(attribute: &str) -> bool {
-    attribute.contains("[test]")
-        || attribute.contains("::test]")
-        || attribute.contains("[test(")
-        || attribute.contains("::test(")
+    attribute_path(attribute).rsplit("::").next() == Some("test")
 }
 
 /// The text between the first `{` at or after `from` and its matching `}`.
@@ -336,57 +384,24 @@ fn body_after(source: &str, from: usize) -> Option<&str> {
 /// budget has been charged, and blanking needs the offset of the brace that
 /// ends it, not the text between the braces.
 fn block_at(source: &str, from: usize) -> Option<(usize, usize)> {
-    let mut chars = source[from..].char_indices();
+    let bytes = source.as_bytes();
+    let mut at = from;
     let mut depth = 0usize;
     let mut start = None;
-    let mut in_string = false;
-    let mut in_char = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
-    let mut escaped = false;
-    let mut previous = '\0';
 
-    while let Some((index, ch)) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
-            }
-            previous = ch;
+    while at < bytes.len() {
+        if let Some((_, end)) = lexeme_at(source, at) {
+            at = end;
             continue;
         }
-        if in_block_comment {
-            if previous == '*' && ch == '/' {
-                in_block_comment = false;
-                previous = '\0';
-                continue;
-            }
-            previous = ch;
-            continue;
-        }
-        if in_string || in_char {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if (in_string && ch == '"') || (in_char && ch == '\'') {
-                in_string = false;
-                in_char = false;
-            }
-            previous = ch;
-            continue;
-        }
-        match ch {
-            '/' if previous == '/' => in_line_comment = true,
-            '*' if previous == '/' => in_block_comment = true,
-            '"' => in_string = true,
-            '\'' if opens_a_char_literal(&chars) => in_char = true,
-            '{' => {
+        match bytes[at] {
+            b'{' => {
                 if depth == 0 {
-                    start = Some(index + 1);
+                    start = Some(at + 1);
                 }
                 depth += 1;
             }
-            '}' => {
+            b'}' => {
                 // A `}` before any `{` closes an enclosing block, not one that
                 // starts here: a bodyless `fn` declaration in a trait, say,
                 // whose scan runs on to the brace ending the trait. There is no
@@ -396,14 +411,99 @@ fn block_at(source: &str, from: usize) -> Option<(usize, usize)> {
                 }
                 depth -= 1;
                 if depth == 0 {
-                    return Some((from + start?, from + index));
+                    return Some((start?, at));
                 }
             }
             _ => {}
         }
-        previous = ch;
+        at += 1;
     }
     None
+}
+
+/// What [`lexeme_at`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lexeme {
+    Comment,
+    Literal,
+}
+
+/// The comment, string, raw string or char literal that starts at byte `at`,
+/// and the offset just past it.
+///
+/// This is the one place the scanners learn where Rust text is not code: block
+/// comments nest, a raw string ends only at its own hash count, and a `'` opens
+/// a char literal only when it is not a lifetime. `at` must be a char boundary
+/// (every caller steps over whole lexemes or ASCII bytes). An unterminated
+/// lexeme runs to the end of the text.
+fn lexeme_at(text: &str, at: usize) -> Option<(Lexeme, usize)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    match bytes[at] {
+        b'/' if bytes.get(at + 1) == Some(&b'/') => {
+            let end = text[at..].find('\n').map_or(len, |index| at + index);
+            Some((Lexeme::Comment, end))
+        }
+        b'/' if bytes.get(at + 1) == Some(&b'*') => {
+            let mut depth = 1usize;
+            let mut index = at + 2;
+            while index < len && depth > 0 {
+                if bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index..].starts_with(b"*/") {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            Some((Lexeme::Comment, index))
+        }
+        b'"' => {
+            let mut index = at + 1;
+            while index < len && bytes[index] != b'"' {
+                index += if bytes[index] == b'\\' { 2 } else { 1 };
+            }
+            Some((Lexeme::Literal, (index + 1).min(len)))
+        }
+        b'r' if !preceded_by_identifier(bytes, at) => {
+            let hashes = bytes[at + 1..]
+                .iter()
+                .take_while(|byte| **byte == b'#')
+                .count();
+            if bytes.get(at + 1 + hashes) != Some(&b'"') {
+                return None;
+            }
+            let mut closing = vec![b'"'];
+            closing.extend(std::iter::repeat_n(b'#', hashes));
+            let body = at + 2 + hashes;
+            let end = bytes[body..]
+                .windows(closing.len())
+                .position(|window| window == closing.as_slice())
+                .map_or(len, |index| body + index + closing.len());
+            Some((Lexeme::Literal, end))
+        }
+        b'\'' if opens_a_char_literal(&text[at + 1..].char_indices()) => {
+            let mut index = at + 1;
+            while index < len && bytes[index] != b'\'' {
+                index += if bytes[index] == b'\\' { 2 } else { 1 };
+            }
+            Some((Lexeme::Literal, (index + 1).min(len)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the byte before `at` continues an identifier, so an `r` there is
+/// part of a name rather than a raw-string prefix. `br"..."` is a raw string
+/// whose `b` is the prefix.
+fn preceded_by_identifier(bytes: &[u8], at: usize) -> bool {
+    match at.checked_sub(1).map(|index| bytes[index]) {
+        Some(b'b') => at >= 2 && is_ident_byte(bytes[at - 2]),
+        Some(byte) => is_ident_byte(byte),
+        None => false,
+    }
 }
 
 /// Whether a `'` just consumed opens a char literal rather than a lifetime.
@@ -433,10 +533,25 @@ fn opens_a_char_literal(rest: &std::str::CharIndices<'_>) -> bool {
 /// comfortably inside a cap it is in fact tying.
 const DEBUG_TIMEOUT_SCALE: u64 = 10;
 
+/// The `const` durations declared anywhere in `source`, read from its code
+/// alone: a declaration inside a comment or a string supplies no bound.
+fn file_consts(source: &str) -> Declarations {
+    declarations(&blank_lexemes(source, true), "const", &BTreeMap::new())
+}
+
+/// Constants `source` declares more than once with different values. The
+/// file-wide table keeps one value per name, so a second meaning would be
+/// charged at the first.
+pub(crate) fn conflicting_consts(source: &str) -> Vec<String> {
+    file_consts(source).conflicts
+}
+
 /// Named `Duration`s and the text their declarations have been blanked out of.
 struct Declarations {
     values: BTreeMap<String, Duration>,
     remaining: String,
+    /// Names declared again with a value different from the first.
+    conflicts: Vec<String>,
 }
 
 /// Every `const NAME: Duration = ...;` or `let name = ...;` in `text` whose
@@ -451,6 +566,7 @@ struct Declarations {
 /// would bill a test both for stating its budget and for spending it.
 fn declarations(text: &str, keyword: &str, known: &BTreeMap<String, Duration>) -> Declarations {
     let mut values: BTreeMap<String, Duration> = BTreeMap::new();
+    let mut conflicts = Vec::new();
     let mut remaining = text.to_owned();
     let mut cursor = 0usize;
 
@@ -483,12 +599,19 @@ fn declarations(text: &str, keyword: &str, known: &BTreeMap<String, Duration>) -
         let Some(value) = evaluate(&remaining[assigned..end], known, &values) else {
             continue;
         };
-        values.insert(name, value);
+        if values.get(&name).is_some_and(|first| *first != value) {
+            conflicts.push(name.clone());
+        }
+        values.entry(name).or_insert(value);
         remaining.replace_range(start..end, &" ".repeat(end - start));
         cursor = end;
     }
 
-    Declarations { values, remaining }
+    Declarations {
+        values,
+        remaining,
+        conflicts,
+    }
 }
 
 /// The `Duration` an expression IS, when this check can read it: a
@@ -802,7 +925,7 @@ fn shared_spawner_budgets<'a>(sources: impl Iterator<Item = &'a str>) -> BTreeMa
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let consts = declarations(&helpers, "const", &BTreeMap::new()).values;
+    let consts = file_consts(&helpers).values;
     spawner_budgets(&helpers, &consts, &BTreeMap::new())
 }
 
@@ -992,8 +1115,11 @@ fn bounded_walls(text: &str) -> Vec<(usize, usize)> {
                 break;
             };
             cursor = close + 1;
-            if let Some(comma) = last_top_level_comma(&text[open + 1..close]) {
-                walls.push((open + 1 + comma + 1, close));
+            let arguments = &text[open + 1..close];
+            if let Some(comma) = last_top_level_comma(arguments) {
+                let wall = arguments[comma + 1..].trim_end();
+                let wall = wall.strip_suffix(',').unwrap_or(wall);
+                walls.push((open + 1 + comma + 1, open + 1 + comma + 1 + wall.len()));
             }
         }
     }
@@ -1004,15 +1130,24 @@ fn bounded_walls(text: &str) -> Vec<(usize, usize)> {
 fn last_top_level_comma(arguments: &str) -> Option<usize> {
     let mut depth = 0i32;
     let mut last = None;
+    let mut before_last = None;
     for (index, byte) in arguments.bytes().enumerate() {
         match byte {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
-            b',' if depth == 0 => last = Some(index),
+            b',' if depth == 0 => {
+                before_last = last;
+                last = Some(index);
+            }
             _ => {}
         }
     }
-    last
+    // A trailing separator ends the argument list; the last argument is the one
+    // before it.
+    match last {
+        Some(index) if arguments[index + 1..].trim().is_empty() => before_last,
+        other => other,
+    }
 }
 
 /// The milliseconds every bounded run called directly in `text` allows.
@@ -1051,80 +1186,39 @@ fn skip_trivia(text: &str, from: usize) -> usize {
         while at < bytes.len() && bytes[at].is_ascii_whitespace() {
             at += 1;
         }
-        if text[at..].starts_with("//") {
-            at = text[at..]
-                .find('\n')
-                .map_or(bytes.len(), |end| at + end + 1);
-            continue;
+        match lexeme_at_checked(text, at) {
+            Some((Lexeme::Comment, end)) => at = end,
+            _ => return at,
         }
-        if text[at..].starts_with("/*") {
-            at = text[at..]
-                .find("*/")
-                .map_or(bytes.len(), |end| at + end + "*/".len());
-            continue;
-        }
-        return at;
     }
 }
 
-/// Blank Rust string literals, so code quoted inside one (an embedded driver
-/// program, a message) is not read as a budget.
+fn lexeme_at_checked(text: &str, at: usize) -> Option<(Lexeme, usize)> {
+    (at < text.len()).then(|| lexeme_at(text, at)).flatten()
+}
+
+/// Blank Rust string and char literals, so code quoted inside one (an
+/// embedded driver program, a message) is not read as a budget.
 fn without_string_literals(text: &str) -> String {
+    blank_lexemes(text, false)
+}
+
+/// `text` with every literal, and with `comments` every comment too, replaced
+/// by spaces of the same byte width.
+fn blank_lexemes(text: &str, comments: bool) -> String {
     let mut result = text.as_bytes().to_vec();
     let mut at = 0;
     while at < result.len() {
-        if result[at] == b'/' {
-            let next = skip_trivia(text, at);
-            if next > at {
-                at = next;
-                continue;
-            }
-        }
-        if result[at] == b'\'' && opens_a_char_literal(&text[at + 1..].char_indices()) {
-            at += 1;
-            while at < result.len() {
-                if result[at] == b'\\' {
-                    at = (at + 2).min(result.len());
-                } else if result[at] == b'\'' {
-                    at += 1;
-                    break;
-                } else {
-                    at += 1;
-                }
-            }
-            continue;
-        }
-        if result[at] != b'"' {
+        let Some((kind, end)) = lexeme_at(text, at) else {
             at += 1;
             continue;
+        };
+        if kind == Lexeme::Literal || comments {
+            result[at..end].fill(b' ');
         }
-        let start = at;
-        let mut prefix = start;
-        while prefix > 0 && result[prefix - 1] == b'#' {
-            prefix -= 1;
-        }
-        let raw = prefix > 0 && result[prefix - 1] == b'r';
-        let hashes = start - prefix;
-        at += 1;
-        while at < result.len() {
-            if !raw && result[at] == b'\\' {
-                at = (at + 2).min(result.len());
-                continue;
-            }
-            if result[at] == b'"'
-                && (!raw
-                    || result
-                        .get(at + 1..at + 1 + hashes)
-                        .is_some_and(|suffix| suffix.iter().all(|byte| *byte == b'#')))
-            {
-                at += 1 + if raw { hashes } else { 0 };
-                break;
-            }
-            at += 1;
-        }
-        result[start..at].fill(b' ');
+        at = end;
     }
-    String::from_utf8(result).expect("blanking whole literals preserves UTF-8")
+    String::from_utf8(result).expect("blanking whole lexemes preserves UTF-8")
 }
 
 /// How many times `name` appears in `text` as a whole word.
@@ -1426,24 +1520,29 @@ fn test_predicates(filter: &str) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     let mut rest = filter;
     while let Some(at) = rest.find('(') {
-        let predicate = rest[..at]
+        let head = rest[..at].trim_end();
+        let predicate = head
             .rsplit(['|', '&', '!', '(', ')', ' '])
             .find(|word| !word.is_empty())
             .unwrap_or("");
+        only_unions(&head[..head.len() - predicate.len()], filter)?;
         let close = rest[at..]
             .find(')')
             .ok_or_else(|| format!("unbalanced filter expression: {filter}"))?;
         let argument = &rest[at + 1..at + close];
         match predicate {
             "test" => {
-                if argument.starts_with('/') {
+                // `test(x)` is a substring match. Exact (`=`), regex (`/`) and
+                // glob (`#`) matchers select differently, so a cap read through
+                // substring matching would land on the wrong tests.
+                if argument.starts_with(['/', '=', '#']) {
                     return Err(format!(
-                        "`{filter}` filters by regex, which this check does not evaluate; teach \
-                         `test_predicates` in crates/xtask/src/check_test_deadlines.rs how to \
-                         match it"
+                        "`{filter}` uses a `test(..)` matcher other than a plain substring, \
+                         which this check does not evaluate; teach `test_predicates` in \
+                         crates/xtask/src/check_test_deadlines.rs how to match it"
                     ));
                 }
-                names.push(argument.to_owned());
+                names.push(argument.strip_prefix('~').unwrap_or(argument).to_owned());
             }
             other => {
                 return Err(format!(
@@ -1455,7 +1554,25 @@ fn test_predicates(filter: &str) -> Result<Vec<String>, String> {
         }
         rest = &rest[at + close + 1..];
     }
+    only_unions(rest, filter)?;
     Ok(names)
+}
+
+/// Accepts only `|` and `or` between predicates. `&`, `!`, `and`, `not` and
+/// `-` select a different set than the union of the needles collected from the
+/// expression, so they are errors rather than silently flattened.
+fn only_unions(connector: &str, filter: &str) -> Result<(), String> {
+    let unsupported = connector
+        .split(|ch: char| matches!(ch, '|' | '(' | ')') || ch.is_whitespace())
+        .find(|token| !token.is_empty() && *token != "or");
+    match unsupported {
+        None => Ok(()),
+        Some(token) => Err(format!(
+            "`{filter}` combines predicates with `{token}`, which this check does not evaluate \
+             (only `|` and `or`); teach `test_predicates` in \
+             crates/xtask/src/check_test_deadlines.rs how to combine them"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -2088,5 +2205,87 @@ fn sim_case(sim: &mut SimVm) {
         assert_eq!(found[0].budget, Duration::from_secs(45));
         assert_eq!(found[1].name, "sim_case");
         assert_eq!(found[1].budget, Duration::from_secs(12));
+    }
+
+    fn budgets_of(source: &str) -> Vec<TestBudget> {
+        test_budgets(source, Path::new("probe.rs"), &BTreeMap::new())
+    }
+
+    #[test]
+    fn crlf_sources_find_the_same_bodies() {
+        let source = "#[test]\r\nfn café() {\r\n    wait(Duration::from_secs(7));\r\n}\r\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn a_multiline_test_attribute_still_marks_the_test() {
+        let source = "#[dreamvm_test::test(\n    otp,\n    seeds = 8\n)]\nfn wide() {\n    wait(Duration::from_secs(9));\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "wide");
+    }
+
+    #[test]
+    fn an_attribute_that_only_mentions_test_is_not_a_test() {
+        let source =
+            "#[doc = \"a #[test] example\"]\nfn helper() {\n    wait(Duration::from_secs(9));\n}\n";
+        assert!(budgets_of(source).is_empty());
+    }
+
+    #[test]
+    fn nested_block_comments_hide_their_braces() {
+        let source = "#[test]\nfn nested() {\n    /* outer /* inner */ } still comment */\n    wait(Duration::from_secs(3));\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn raw_strings_hide_quotes_and_braces() {
+        let source = "#[test]\nfn raw() {\n    let _ = r#\"say \"}\" now\"#;\n    wait(Duration::from_secs(4));\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_commented_const_supplies_no_bound() {
+        let source = "// const LIMIT: Duration = Duration::from_secs(500);\n#[test]\nfn uses() {\n    let _ = LIMIT;\n}\n";
+        assert!(budgets_of(source).is_empty());
+    }
+
+    #[test]
+    fn a_repeated_const_with_a_different_value_is_reported() {
+        let source = "const A: Duration = Duration::from_secs(1);\nfn f() { const A: Duration = Duration::from_secs(2); }\n";
+        assert_eq!(conflicting_consts(source), ["A"]);
+        let same = "const A: Duration = Duration::from_secs(1);\nfn f() { const A: Duration = Duration::from_secs(1); }\n";
+        assert!(conflicting_consts(same).is_empty());
+    }
+
+    #[test]
+    fn a_trailing_comma_keeps_the_bounded_wall() {
+        let source = "#[test]\nfn bounded() {\n    let _ = run_bounded(\n        cmd,\n        Duration::from_secs(30),\n    );\n}\n";
+        let found = budgets_of(source);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].budget, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn only_substring_unions_of_test_predicates_are_accepted() {
+        assert_eq!(
+            test_predicates("test(a) | test(~b) or test(c)").unwrap(),
+            ["a", "b", "c"]
+        );
+        for filter in [
+            "test(=a)",
+            "test(a) & test(b)",
+            "not test(a)",
+            "test(a) and test(b)",
+            "test(#a*)",
+        ] {
+            assert!(test_predicates(filter).is_err(), "{filter}");
+        }
     }
 }
