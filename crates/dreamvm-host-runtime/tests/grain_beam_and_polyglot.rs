@@ -3221,6 +3221,78 @@ fn beam_branch_activation_retires_once_its_node_is_back_in_the_majority() {
     }
 }
 
+/// Reconciling an Erlang grain activates a main copy that is not running, which merges the
+/// stored branch as it starts, and refuses a running one, which merges at its next
+/// activation.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_reconcile_activates_a_stopped_main_copy_and_refuses_a_running_one() {
+    use dreamvm_host_runtime::grain_host::ReconcileRefusal;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("reconciled_counter");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("reconciled_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "reconciled_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known(grain_type)),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    // The main copy saves 100 and stops; a branch then records 40.
+    host.quorum().set_voters(3, 2);
+    let idle = host.info().active_grains;
+    assert_eq!(
+        heal_call(&mut vm, grain_type, "add_then_passivate", 100),
+        Ok(100)
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.info().active_grains > idle {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "main copy never passivated"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 40), Ok(40), "branch");
+
+    host.quorum().set_voters(3, 2);
+    assert_eq!(
+        rt.block_on(host.reconcile_branches(&key)),
+        Ok(0),
+        "the activation merges the branch"
+    );
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 1), Ok(141));
+    let store = host.default_store();
+    assert!(store.list_branches(&key).expect("branches").is_empty());
+    assert_eq!(
+        rt.block_on(host.reconcile_branches(&key)),
+        Err(GrainError::ReconcileRefused(
+            ReconcileRefusal::BeamMainCopyActive
+        ))
+    );
+}
+
 /// A journaled main copy replays its own journal before it merges a stored branch, so the
 /// merged snapshot covers the turns it prunes and an immediate second recovery, with no
 /// passivation in between, still finds both copies' updates.

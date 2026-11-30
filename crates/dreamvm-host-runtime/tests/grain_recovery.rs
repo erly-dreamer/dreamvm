@@ -398,6 +398,59 @@ fn sync_reconcile_after_heal_with_a_journal() {
     sync_split_heal_and_reconcile::<JOURNAL>();
 }
 
+fn refuse_branch(_main: &mut i64, _branch: i64, _meta: &BranchMeta) -> Result<(), GrainError> {
+    Err(GrainError::InvalidKey("branch refused".into()))
+}
+
+/// An `Availability` counter whose `MERGE` refuses every branch.
+struct RefusingMerge;
+
+impl SyncGrainSpec for RefusingMerge {
+    const GRAIN_TYPE: &'static str = "refusing_merge";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::Snapshot)
+        .partition(PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<i64>> = Some(refuse_branch);
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+/// A main copy whose `MERGE` fails does not activate, so no turn runs without the branch, and
+/// the branch stays stored for a later activation.
+#[test]
+fn a_failed_merge_fails_the_main_copy_activation() {
+    let timeout = Duration::from_secs(1);
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<RefusingMerge>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<RefusingMerge>("api").expect("ref");
+
+    host.quorum().set_voters(3, 1);
+    assert_eq!(grain.call_blocking(5, timeout), Ok(5), "branch turn");
+    host.quorum().set_voters(3, 2);
+    let refused = Err(GrainError::InvalidKey("branch refused".into()));
+    assert_eq!(grain.call_blocking(1, timeout), refused);
+    assert_eq!(grain.call_blocking(1, timeout), refused, "still no main copy");
+    assert_eq!(store.list_branches(grain.key()).expect("branches").len(), 1);
+}
+
 /// The node holding the active main copy falls into the minority itself.
 fn sync_main_copy_cut_off<const MODE: u8>() {
     let timeout = Duration::from_secs(1);
