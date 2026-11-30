@@ -1,18 +1,27 @@
-//! Direct zero-alloc `CoreBifRegistration` entries for all 24 OTP `zstd` NIF leaves
-//! backed by `CoreBifEnv::resources` (`SharedColdResourceTable`) and `crate::backend`.
+//! `CoreBifRegistration` entries for the 24 OTP `zstd` NIF leaves, keeping
+//! contexts and dictionaries in `CoreBifEnv::resources` and delegating codec
+//! work to the sibling `backend` module.
+//!
+//! Each context leaf checks its arguments in the order `zstd_nif.c` does: the
+//! context first (a non-context or closed context is `badarg`, then a caller
+//! other than the creating process raises `not_on_controlling_process`), then
+//! the remaining arguments.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
 use dreamvm_core_bif::yielding::{ExcClass, raise_cold_raw};
 use dreamvm_core_bif::{BifErr, BifRet, BifVal};
 use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
 use dreamvm_core_heap::binary::{
-    ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary, sub_binary_slice_raw,
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary, read_binary_bytes_any_offset,
+    sub_binary_slice_raw,
 };
-use dreamvm_core_heap::cold_resources::{alloc_cold_handle_in_heap, read_cold_handle_in_heap};
+use dreamvm_core_heap::cold_resources::{
+    ResourceArc, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+};
 use dreamvm_core_heap::flatmap::{alloc_flatmap_keys, alloc_flatmap_with_descriptor_raw};
-use dreamvm_core_heap::region::compute_flatmap_flags;
+use dreamvm_core_heap::region::{TurnRead, compute_flatmap_flags};
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_CONS,
     TAG_TUPLE,
@@ -24,14 +33,17 @@ use super::backend::{
     ParamError, ParamGet, ParamValue,
 };
 
-struct CoreCompressRes {
+/// A compression or decompression context and the process that created it.
+/// Closing it takes the inner context, leaving `None`.
+struct CtxRes<C> {
     owner_pid: RawWord,
-    inner: Mutex<Option<CompressCtx>>,
+    inner: Mutex<Option<C>>,
 }
 
-struct CoreDecompressRes {
-    owner_pid: RawWord,
-    inner: Mutex<Option<DecompressCtx>>,
+impl<C> CtxRes<C> {
+    fn lock(&self) -> MutexGuard<'_, Option<C>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 struct CoreCDictRes(Resource<CompressDict>);
@@ -100,80 +112,103 @@ fn raise_param_err<'call>(
     }
 }
 
+fn ok_atom<'call>() -> BifRet<'call> {
+    BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK)))
+}
+
+/// The bytes of binary `w`. A whole-byte binary that starts at a bit offset
+/// inside its parent is a binary too (`enif_inspect_binary` accepts it); its
+/// bytes are copied out once.
+fn bin_view<'a, 'turn>(read: &'a TurnRead<'a, 'turn>, w: RawWord) -> Option<BinView<'a>> {
+    let word = read.brand(w);
+    read_binary(read, word).or_else(|| read_binary_bytes_any_offset(read, word).map(BinView::Owned))
+}
+
 fn with_exact_bin<R>(
     env: &CoreBifEnv<'_, '_, '_>,
     w: RawWord,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let read = env.turn_read();
-    let bv = read_binary(&read, read.brand(w))?;
+    let bv = bin_view(&read, w)?;
     Some(f(bv.as_slice()))
 }
 
+/// Concatenated iodata bytes, kept inline until they outgrow [`ON_HEAP_BIN_LIMIT`].
+struct IodataBytes {
+    inline: [u8; ON_HEAP_BIN_LIMIT],
+    inline_len: usize,
+    spilled: Option<Vec<u8>>,
+}
+
+impl IodataBytes {
+    fn push(&mut self, chunk: &[u8]) {
+        if let Some(vec) = self.spilled.as_mut() {
+            vec.extend_from_slice(chunk);
+        } else if self.inline_len + chunk.len() <= ON_HEAP_BIN_LIMIT {
+            self.inline[self.inline_len..self.inline_len + chunk.len()].copy_from_slice(chunk);
+            self.inline_len += chunk.len();
+        } else {
+            let mut vec = Vec::with_capacity((self.inline_len + chunk.len()).max(128));
+            vec.extend_from_slice(&self.inline[..self.inline_len]);
+            vec.extend_from_slice(chunk);
+            self.spilled = Some(vec);
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.spilled
+            .as_deref()
+            .unwrap_or(&self.inline[..self.inline_len])
+    }
+}
+
+/// Runs `f` over the bytes of iodata `root` (`enif_inspect_iolist_as_binary`),
+/// or returns `None` when `root` is not iodata.
 fn with_iodata_arg<R>(
     env: &CoreBifEnv<'_, '_, '_>,
     root: RawWord,
     f: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let read = env.turn_read();
-    if let Some(bv) = read_binary(&read, read.brand(root)) {
-        return Some(f(bv.as_slice()));
-    }
     if root.is_nil() {
         return Some(f(&[]));
     }
     if root.tag() != TAG_CONS {
-        return None;
+        return Some(f(bin_view(&read, root)?.as_slice()));
     }
-    let mut inline = [0u8; ON_HEAP_BIN_LIMIT];
-    let mut inline_len = 0usize;
-    let mut spilled: Option<Vec<u8>> = None;
-    let mut push_slice = |chunk: &[u8]| {
-        if let Some(vec) = spilled.as_mut() {
-            vec.extend_from_slice(chunk);
-        } else if inline_len + chunk.len() <= ON_HEAP_BIN_LIMIT {
-            inline[inline_len..inline_len + chunk.len()].copy_from_slice(chunk);
-            inline_len += chunk.len();
-        } else {
-            let mut vec = Vec::with_capacity((inline_len + chunk.len()).max(128));
-            vec.extend_from_slice(&inline[..inline_len]);
-            vec.extend_from_slice(chunk);
-            spilled = Some(vec);
-        }
+    let mut out = IodataBytes {
+        inline: [0u8; ON_HEAP_BIN_LIMIT],
+        inline_len: 0,
+        spilled: None,
     };
-    let mut stack = vec![root];
-    while let Some(mut cur) = stack.pop() {
-        while cur.tag() == TAG_CONS {
+    // Tails still to visit after a nested list head; a flat list never pushes.
+    let mut pending: Vec<RawWord> = Vec::new();
+    let mut cur = root;
+    loop {
+        if cur.tag() == TAG_CONS {
             let (h, t) = read.as_cons(read.brand(cur))?;
             let hw = h.raw();
-            let tw = t.raw();
-            if !tw.is_nil() {
-                stack.push(tw);
-            }
+            cur = t.raw();
             if let Some(b) = hw.as_small() {
-                let byte = u8::try_from(b).ok()?;
-                push_slice(&[byte]);
-                break;
-            } else if let Some(bv) = read_binary(&read, h) {
-                push_slice(bv.as_slice());
-                break;
-            } else if hw.is_nil() {
-                break;
+                out.push(&[u8::try_from(b).ok()?]);
             } else if hw.tag() == TAG_CONS {
+                pending.push(cur);
                 cur = hw;
-            } else {
-                return None;
+            } else if !hw.is_nil() {
+                out.push(bin_view(&read, hw)?.as_slice());
             }
+            continue;
         }
-        if cur.tag() != TAG_CONS && !cur.is_nil() {
-            let bv = read_binary(&read, read.brand(cur))?;
-            push_slice(bv.as_slice());
+        if !cur.is_nil() {
+            out.push(bin_view(&read, cur)?.as_slice());
+        }
+        match pending.pop() {
+            Some(next) => cur = next,
+            None => break,
         }
     }
-    Some(match spilled.as_deref() {
-        Some(slice) => f(slice),
-        None => f(&inline[..inline_len]),
-    })
+    Some(f(out.as_slice()))
 }
 
 fn read_u64(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<u64> {
@@ -192,16 +227,20 @@ fn read_u64(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<u64> {
     }
 }
 
-fn decode_param_val(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<ParamValue> {
-    if let Some(aid) = w.as_atom() {
-        let name = env.atoms.resolve(aid)?;
-        return Some(match name.as_str() {
+/// `enif_get_int`: an integer that fits in a C `int`.
+fn read_c_int(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> Option<i32> {
+    to_i64_in_heap(&env.ctx.heap, w).and_then(|n| i32::try_from(n).ok())
+}
+
+fn decode_param_val(env: &CoreBifEnv<'_, '_, '_>, w: RawWord) -> ParamValue {
+    if let Some(name) = w.as_atom().and_then(|aid| env.atoms.resolve(aid)) {
+        return match name.as_str() {
             "true" => ParamValue::Bool(true),
             "false" => ParamValue::Bool(false),
             other => ParamValue::Atom(other.to_owned()),
-        });
+        };
     }
-    to_i64_in_heap(&env.ctx.heap, w).map(ParamValue::Int)
+    to_i64_in_heap(&env.ctx.heap, w).map_or(ParamValue::Other, ParamValue::Int)
 }
 
 fn encode_param_get<'call>(env: &mut CoreBifEnv<'_, 'call, '_>, pg: ParamGet) -> BifRet<'call> {
@@ -220,114 +259,104 @@ fn encode_codec_outcome<'call>(
     input_len: usize,
     outcome: CodecOutcome,
 ) -> BifRet<'call> {
-    let w = match outcome {
+    let (tag, rem, output) = match outcome {
         CodecOutcome::ContinueRem {
             unconsumed_from,
             output,
         } => {
-            let tag = RawWord::atom(env.atoms.intern("continue"));
             let rem_len = input_len.saturating_sub(unconsumed_from);
             let Ok(rem_w) =
                 sub_binary_slice_raw(&mut env.ctx.heap, input_w, unconsumed_from, rem_len)
             else {
                 return BifRet::err(BifErr::BadArg);
             };
-            let out_w = alloc_binary_raw(&mut env.ctx.heap, &output);
-            alloc_tuple(env, &[tag, rem_w, out_w])
+            ("continue", Some(rem_w), output)
         }
-        CodecOutcome::Continue { output } => {
-            let tag = RawWord::atom(env.atoms.intern("continue"));
-            let out_w = alloc_binary_raw(&mut env.ctx.heap, &output);
-            alloc_tuple(env, &[tag, out_w])
-        }
-        CodecOutcome::Flush { output } => {
-            let tag = RawWord::atom(env.atoms.intern("flush"));
-            let out_w = alloc_binary_raw(&mut env.ctx.heap, &output);
-            alloc_tuple(env, &[tag, out_w])
-        }
-        CodecOutcome::Done { output } => {
-            let tag = RawWord::atom(env.atoms.intern("done"));
-            let out_w = alloc_binary_raw(&mut env.ctx.heap, &output);
-            alloc_tuple(env, &[tag, out_w])
-        }
+        CodecOutcome::Continue { output } => ("continue", None, output),
+        CodecOutcome::Flush { output } => ("flush", None, output),
+        CodecOutcome::Done { output } => ("done", None, output),
+    };
+    let out_w = match env.alloc_bytes(&output) {
+        Ok(w) => w,
+        Err(e) => return BifRet::err(e),
+    };
+    let tag = RawWord::atom(env.atoms.intern(tag));
+    let w = match rem {
+        Some(rem_w) => alloc_tuple(env, &[tag, rem_w, out_w]),
+        None => alloc_tuple(env, &[tag, out_w]),
     };
     BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
 
-fn with_cctx<R>(
+/// Resolves the live context `handle_w` names for its creating process, as
+/// `get_zstd_context` does: anything but an open context of this kind is
+/// `badarg`, and only then does a foreign caller raise
+/// `not_on_controlling_process`. The table guard is released before the
+/// caller locks the context to work on it.
+fn ctx_res<C: Send + 'static>(
     env: &CoreBifEnv<'_, '_, '_>,
     handle_w: RawWord,
-    f: impl FnOnce(&mut CompressCtx) -> R,
-) -> Result<R, ResErr> {
-    let id = read_cold_handle_in_heap(&env.ctx.heap, handle_w).ok_or(ResErr::Badarg)?;
+) -> Result<ResourceArc<CtxRes<C>>, ResErr> {
+    let res = env
+        .get_resource_arc::<CtxRes<C>>(handle_w)
+        .ok_or(ResErr::Badarg)?;
+    if res.lock().is_none() {
+        return Err(ResErr::Badarg);
+    }
     let caller = env.self_pid;
-    env.resources
-        .with_resource::<CoreCompressRes, Result<R, ResErr>>(id.slot_idx, id.generation, |res| {
-            if !caller.is_nil() && !res.owner_pid.is_nil() && res.owner_pid != caller {
-                return Err(ResErr::NotOwner);
-            }
-            let mut guard = res.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ctx = guard.as_mut().ok_or(ResErr::Badarg)?;
-            Ok(f(ctx))
-        })
-        .ok_or(ResErr::Badarg)?
+    if !caller.is_nil() && !res.owner_pid.is_nil() && res.owner_pid != caller {
+        return Err(ResErr::NotOwner);
+    }
+    Ok(res)
 }
 
-fn with_dctx<R>(
-    env: &CoreBifEnv<'_, '_, '_>,
-    handle_w: RawWord,
-    f: impl FnOnce(&mut DecompressCtx) -> R,
-) -> Result<R, ResErr> {
-    let id = read_cold_handle_in_heap(&env.ctx.heap, handle_w).ok_or(ResErr::Badarg)?;
-    let caller = env.self_pid;
-    env.resources
-        .with_resource::<CoreDecompressRes, Result<R, ResErr>>(id.slot_idx, id.generation, |res| {
-            if !caller.is_nil() && !res.owner_pid.is_nil() && res.owner_pid != caller {
-                return Err(ResErr::NotOwner);
-            }
-            let mut guard = res.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ctx = guard.as_mut().ok_or(ResErr::Badarg)?;
-            Ok(f(ctx))
-        })
-        .ok_or(ResErr::Badarg)?
+/// Runs `f` on the context [`ctx_res`] resolved.
+fn with_ctx<C, R>(res: &CtxRes<C>, f: impl FnOnce(&mut C) -> R) -> Result<R, ResErr> {
+    res.lock().as_mut().map(f).ok_or(ResErr::Badarg)
+}
+
+/// Resolves the context argument or returns its error from the calling leaf.
+macro_rules! ctx_or_raise {
+    ($env:expr, $ctx:ty, $handle:expr) => {
+        match ctx_res::<$ctx>($env, $handle) {
+            Ok(res) => res,
+            Err(re) => return raise_res_err($env, re),
+        }
+    };
+}
+
+fn init_ctx<'call, C: Send + 'static>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    new: fn() -> Result<C, backend::ZstdError>,
+) -> BifRet<'call> {
+    if !args.is_empty() {
+        return BifRet::err(BifErr::BadArity);
+    }
+    let ctx = match new() {
+        Ok(c) => c,
+        Err(e) => return raise_zstd_err(env, &e.0),
+    };
+    let cold = env.resources.alloc_resource(CtxRes {
+        owner_pid: env.self_pid,
+        inner: Mutex::new(Some(ctx)),
+    });
+    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
+    BifRet::ok(BifVal::from_raw_unchecked_call(w))
 }
 
 fn cbif_init_compress<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    if !args.is_empty() {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let ctx = match CompressCtx::new() {
-        Ok(c) => c,
-        Err(e) => return raise_zstd_err(env, &e.0),
-    };
-    let cold = env.resources.alloc_resource(CoreCompressRes {
-        owner_pid: env.self_pid,
-        inner: Mutex::new(Some(ctx)),
-    });
-    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
-    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+    init_ctx(env, args, CompressCtx::new)
 }
 
 fn cbif_init_decompress<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    if !args.is_empty() {
-        return BifRet::err(BifErr::BadArity);
-    }
-    let ctx = match DecompressCtx::new() {
-        Ok(d) => d,
-        Err(e) => return raise_zstd_err(env, &e.0),
-    };
-    let cold = env.resources.alloc_resource(CoreDecompressRes {
-        owner_pid: env.self_pid,
-        inner: Mutex::new(Some(ctx)),
-    });
-    let w = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
-    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+    init_ctx(env, args, DecompressCtx::new)
 }
 
 fn cbif_load_cdict<'call>(
@@ -337,13 +366,14 @@ fn cbif_load_cdict<'call>(
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(res) = with_iodata_arg(env, dict_v.raw(), |bytes| {
-        with_cctx(env, ctx_v.raw(), |c| c.load_dictionary(bytes))
+    let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
+    let Some(loaded) = with_iodata_arg(env, dict_v.raw(), |bytes| {
+        with_ctx(&res, |c| c.load_dictionary(bytes))
     }) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match res {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    match loaded {
+        Ok(Ok(())) => ok_atom(),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -356,13 +386,14 @@ fn cbif_load_ddict<'call>(
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(res) = with_iodata_arg(env, dict_v.raw(), |bytes| {
-        with_dctx(env, ctx_v.raw(), |d| d.load_dictionary(bytes))
+    let res = ctx_or_raise!(env, DecompressCtx, ctx_v.raw());
+    let Some(loaded) = with_iodata_arg(env, dict_v.raw(), |bytes| {
+        with_ctx(&res, |d| d.load_dictionary(bytes))
     }) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match res {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    match loaded {
+        Ok(Ok(())) => ok_atom(),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -375,25 +406,12 @@ fn cbif_ref_cdict<'call>(
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(dict_id) = read_cold_handle_in_heap(&env.ctx.heap, dict_v.raw()) else {
-        return match with_cctx(env, ctx_v.raw(), |_| ()) {
-            Ok(()) => BifRet::err(BifErr::BadArg),
-            Err(re) => raise_res_err(env, re),
-        };
+    let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
+    let Some(cdict) = env.with_resource::<CoreCDictRes, _>(dict_v.raw(), |r| r.0.clone()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(cdict_res) =
-        env.resources
-            .with_resource::<CoreCDictRes, _>(dict_id.slot_idx, dict_id.generation, |r| {
-                r.0.clone()
-            })
-    else {
-        return match with_cctx(env, ctx_v.raw(), |_| ()) {
-            Ok(()) => BifRet::err(BifErr::BadArg),
-            Err(re) => raise_res_err(env, re),
-        };
-    };
-    match with_cctx(env, ctx_v.raw(), |c| c.ref_cdict(&cdict_res)) {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    match with_ctx(&res, |c| c.ref_cdict(&cdict)) {
+        Ok(Ok(())) => ok_atom(),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -406,30 +424,20 @@ fn cbif_ref_ddict<'call>(
     let [ctx_v, dict_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(dict_id) = read_cold_handle_in_heap(&env.ctx.heap, dict_v.raw()) else {
-        return match with_dctx(env, ctx_v.raw(), |_| ()) {
-            Ok(()) => BifRet::err(BifErr::BadArg),
-            Err(re) => raise_res_err(env, re),
-        };
+    let res = ctx_or_raise!(env, DecompressCtx, ctx_v.raw());
+    let Some(ddict) = env.with_resource::<CoreDDictRes, _>(dict_v.raw(), |r| r.0.clone()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    let Some(ddict_res) =
-        env.resources
-            .with_resource::<CoreDDictRes, _>(dict_id.slot_idx, dict_id.generation, |r| {
-                r.0.clone()
-            })
-    else {
-        return match with_dctx(env, ctx_v.raw(), |_| ()) {
-            Ok(()) => BifRet::err(BifErr::BadArg),
-            Err(re) => raise_res_err(env, re),
-        };
-    };
-    match with_dctx(env, ctx_v.raw(), |d| d.ref_ddict(&ddict_res)) {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    match with_ctx(&res, |d| d.ref_ddict(&ddict)) {
+        Ok(Ok(())) => ok_atom(),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
 }
 
+/// `set_compress_parameter_nif`: the context, then the key
+/// (`{badarg, {invalid_key, K}}`), then the value against the key's kind
+/// (`{badarg, {invalid_value, V}}`).
 fn cbif_set_cparam<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -437,23 +445,22 @@ fn cbif_set_cparam<'call>(
     let [ctx_v, key_v, val_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let key_str = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a));
-    let pval = decode_param_val(env, val_v.raw());
-    let (Some(k), Some(v)) = (key_str.as_deref(), pval.as_ref()) else {
-        let err = if key_str.is_none() {
-            ParamError::InvalidKey
-        } else {
-            ParamError::InvalidValue
-        };
-        return raise_param_err(env, err, key_v.raw(), val_v.raw());
-    };
-    match with_cctx(env, ctx_v.raw(), |c| c.set_parameter(k, v)) {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
+    let key = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a));
+    let value = decode_param_val(env, val_v.raw());
+    let set = with_ctx(&res, |c| match key.as_deref() {
+        Some(k) => c.set_parameter(k, &value),
+        None => Err(ParamError::InvalidKey),
+    });
+    match set {
+        Ok(Ok(())) => ok_atom(),
         Ok(Err(pe)) => raise_param_err(env, pe, key_v.raw(), val_v.raw()),
         Err(re) => raise_res_err(env, re),
     }
 }
 
+/// `set_decompress_parameter_nif`: the context, then the value as a C `int`
+/// (plain `badarg`), then the key (`{badarg, {invalid_key, K}}`).
 fn cbif_set_dparam<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -461,18 +468,17 @@ fn cbif_set_dparam<'call>(
     let [ctx_v, key_v, val_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let key_str = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a));
-    let pval = decode_param_val(env, val_v.raw());
-    let (Some(k), Some(v)) = (key_str.as_deref(), pval.as_ref()) else {
-        let err = if key_str.is_none() {
-            ParamError::InvalidKey
-        } else {
-            ParamError::InvalidValue
-        };
-        return raise_param_err(env, err, key_v.raw(), val_v.raw());
+    let res = ctx_or_raise!(env, DecompressCtx, ctx_v.raw());
+    let Some(value) = read_c_int(env, val_v.raw()) else {
+        return BifRet::err(BifErr::BadArg);
     };
-    match with_dctx(env, ctx_v.raw(), |d| d.set_parameter(k, v)) {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    let key = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a));
+    let set = with_ctx(&res, |d| match key.as_deref() {
+        Some(k) => d.set_parameter(k, value),
+        None => Err(ParamError::InvalidKey),
+    });
+    match set {
+        Ok(Ok(())) => ok_atom(),
         Ok(Err(pe)) => raise_param_err(env, pe, key_v.raw(), val_v.raw()),
         Err(re) => raise_res_err(env, re),
     }
@@ -485,10 +491,13 @@ fn cbif_get_cparam<'call>(
     let [ctx_v, key_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(k) = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a)) else {
-        return raise_param_err(env, ParamError::InvalidKey, key_v.raw(), key_v.raw());
-    };
-    match with_cctx(env, ctx_v.raw(), |c| c.get_parameter(&k)) {
+    let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
+    let key = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a));
+    let got = with_ctx(&res, |c| match key.as_deref() {
+        Some(k) => c.get_parameter(k),
+        None => Err(ParamError::InvalidKey),
+    });
+    match got {
         Ok(Ok(pg)) => encode_param_get(env, pg),
         Ok(Err(pe)) => raise_param_err(env, pe, key_v.raw(), key_v.raw()),
         Err(re) => raise_res_err(env, re),
@@ -502,10 +511,13 @@ fn cbif_get_dparam<'call>(
     let [ctx_v, key_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Some(k) = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a)) else {
-        return raise_param_err(env, ParamError::InvalidKey, key_v.raw(), key_v.raw());
-    };
-    match with_dctx(env, ctx_v.raw(), |d| d.get_parameter(&k)) {
+    let res = ctx_or_raise!(env, DecompressCtx, ctx_v.raw());
+    let key = key_v.raw().as_atom().and_then(|a| env.atoms.resolve(a));
+    let got = with_ctx(&res, |d| match key.as_deref() {
+        Some(k) => d.get_parameter(k),
+        None => Err(ParamError::InvalidKey),
+    });
+    match got {
         Ok(Ok(pg)) => encode_param_get(env, pg),
         Ok(Err(pe)) => raise_param_err(env, pe, key_v.raw(), key_v.raw()),
         Err(re) => raise_res_err(env, re),
@@ -519,14 +531,39 @@ fn cbif_set_pledged_size<'call>(
     let [ctx_v, size_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if let Err(re) = with_cctx(env, ctx_v.raw(), |_| ()) {
-        return raise_res_err(env, re);
-    }
+    let res = ctx_or_raise!(env, CompressCtx, ctx_v.raw());
     let Some(sz) = read_u64(env, size_v.raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    match with_cctx(env, ctx_v.raw(), |c| c.set_pledged_src_size(sz)) {
-        Ok(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
+    match with_ctx(&res, |c| c.set_pledged_src_size(sz)) {
+        Ok(Ok(())) => ok_atom(),
+        Ok(Err(e)) => raise_zstd_err(env, &e.0),
+        Err(re) => raise_res_err(env, re),
+    }
+}
+
+/// `compress_stream_nif` / `decompress_stream_nif`: the context, then the
+/// end directive, then the input binary (`codec_nif`).
+fn codec_stream<'call, C: Send + 'static>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    stream: fn(&mut C, &[u8], EndDirective) -> Result<CodecOutcome, backend::ZstdError>,
+) -> BifRet<'call> {
+    let [ctx_v, data_v, dir_v] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let res = ctx_or_raise!(env, C, ctx_v.raw());
+    let Some(dir) = to_i64_in_heap(&env.ctx.heap, dir_v.raw()).and_then(EndDirective::from_i64)
+    else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some((input_len, streamed)) = with_exact_bin(env, data_v.raw(), |bytes| {
+        (bytes.len(), with_ctx(&res, |c| stream(c, bytes, dir)))
+    }) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match streamed {
+        Ok(Ok(out)) => encode_codec_outcome(env, data_v.raw(), input_len, out),
         Ok(Err(e)) => raise_zstd_err(env, &e.0),
         Err(re) => raise_res_err(env, re),
     }
@@ -536,154 +573,65 @@ fn cbif_compress_stream<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ctx_v, data_v, dir_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    if with_exact_bin(env, data_v.raw(), |_| ()).is_none() {
-        return BifRet::err(BifErr::BadArg);
-    }
-    if let Err(re) = with_cctx(env, ctx_v.raw(), |_| ()) {
-        return raise_res_err(env, re);
-    }
-    let Some(dir) = to_i64_in_heap(&env.ctx.heap, dir_v.raw()).and_then(EndDirective::from_i64)
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some((input_len, res)) = with_exact_bin(env, data_v.raw(), |bytes| {
-        (
-            bytes.len(),
-            with_cctx(env, ctx_v.raw(), |c| c.stream(bytes, dir)),
-        )
-    }) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    match res {
-        Ok(Ok(out)) => encode_codec_outcome(env, data_v.raw(), input_len, out),
-        Ok(Err(e)) => raise_zstd_err(env, &e.0),
-        Err(re) => raise_res_err(env, re),
-    }
+    codec_stream(env, args, CompressCtx::stream)
 }
 
 fn cbif_decompress_stream<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ctx_v, data_v, dir_v] = args else {
+    codec_stream(env, args, DecompressCtx::stream)
+}
+
+/// `*_reset_nif` and `*_close_nif`: `op` runs on the resolved context; a
+/// close takes it, so later calls see a closed context.
+fn ctx_op<'call, C: Send + 'static>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+    op: fn(&mut Option<C>),
+) -> BifRet<'call> {
+    let [ctx_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    if with_exact_bin(env, data_v.raw(), |_| ()).is_none() {
-        return BifRet::err(BifErr::BadArg);
-    }
-    if let Err(re) = with_dctx(env, ctx_v.raw(), |_| ()) {
-        return raise_res_err(env, re);
-    }
-    let Some(dir) = to_i64_in_heap(&env.ctx.heap, dir_v.raw()).and_then(EndDirective::from_i64)
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some((input_len, res)) = with_exact_bin(env, data_v.raw(), |bytes| {
-        (
-            bytes.len(),
-            with_dctx(env, ctx_v.raw(), |d| d.stream(bytes, dir)),
-        )
-    }) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    match res {
-        Ok(Ok(out)) => encode_codec_outcome(env, data_v.raw(), input_len, out),
-        Ok(Err(e)) => raise_zstd_err(env, &e.0),
-        Err(re) => raise_res_err(env, re),
-    }
+    let res = ctx_or_raise!(env, C, ctx_v.raw());
+    op(&mut res.lock());
+    ok_atom()
 }
 
 fn cbif_compress_reset<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ctx_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    match with_cctx(env, ctx_v.raw(), CompressCtx::reset) {
-        Ok(()) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
-        Err(re) => raise_res_err(env, re),
-    }
+    ctx_op(env, args, |c: &mut Option<CompressCtx>| {
+        if let Some(c) = c {
+            c.reset();
+        }
+    })
 }
 
 fn cbif_decompress_reset<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ctx_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    match with_dctx(env, ctx_v.raw(), DecompressCtx::reset) {
-        Ok(()) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
-        Err(re) => raise_res_err(env, re),
-    }
+    ctx_op(env, args, |d: &mut Option<DecompressCtx>| {
+        if let Some(d) = d {
+            d.reset();
+        }
+    })
 }
 
 fn cbif_compress_close<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ctx_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let Some(id) = read_cold_handle_in_heap(&env.ctx.heap, ctx_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let caller = env.self_pid;
-    let closed = env
-        .resources
-        .with_resource::<CoreCompressRes, Result<(), ResErr>>(id.slot_idx, id.generation, |res| {
-            if !caller.is_nil() && !res.owner_pid.is_nil() && res.owner_pid != caller {
-                return Err(ResErr::NotOwner);
-            }
-            let mut guard = res.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.take().is_none() {
-                return Err(ResErr::Badarg);
-            }
-            Ok(())
-        });
-    match closed {
-        Some(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
-        Some(Err(re)) => raise_res_err(env, re),
-        None => BifRet::err(BifErr::BadArg),
-    }
+    ctx_op(env, args, |c: &mut Option<CompressCtx>| drop(c.take()))
 }
 
 fn cbif_decompress_close<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let [ctx_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let Some(id) = read_cold_handle_in_heap(&env.ctx.heap, ctx_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let caller = env.self_pid;
-    let closed = env
-        .resources
-        .with_resource::<CoreDecompressRes, Result<(), ResErr>>(
-            id.slot_idx,
-            id.generation,
-            |res| {
-                if !caller.is_nil() && !res.owner_pid.is_nil() && res.owner_pid != caller {
-                    return Err(ResErr::NotOwner);
-                }
-                let mut guard = res.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.take().is_none() {
-                    return Err(ResErr::Badarg);
-                }
-                Ok(())
-            },
-        );
-    match closed {
-        Some(Ok(())) => BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(ATOM_OK))),
-        Some(Err(re)) => raise_res_err(env, re),
-        None => BifRet::err(BifErr::BadArg),
-    }
+    ctx_op(env, args, |d: &mut Option<DecompressCtx>| drop(d.take()))
 }
 
 fn cbif_create_cdict<'call>(

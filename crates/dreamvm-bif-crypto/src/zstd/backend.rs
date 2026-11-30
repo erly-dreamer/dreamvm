@@ -133,12 +133,14 @@ fn check(code: zstd_safe::SafeResult) -> Result<usize, ZstdError> {
 }
 
 /// A parameter value decoded from the Erlang term the beam passes to
-/// `set_*_parameter_nif`. The selected provider projects lexical arguments
-/// into this representation before the backend maps them to libzstd.
+/// `set_compress_parameter_nif`, before the backend checks it against the
+/// key's kind.
 pub(crate) enum ParamValue {
     Int(i64),
     Bool(bool),
     Atom(String),
+    /// A term no parameter accepts (neither an atom nor an `i64` integer).
+    Other,
 }
 
 /// A parameter value read back by `get_*_parameter_nif`, ready for
@@ -503,17 +505,9 @@ impl DecompressCtx {
         })
     }
 
-    pub(crate) fn set_parameter(
-        &mut self,
-        key: &str,
-        value: &ParamValue,
-    ) -> Result<(), ParamError> {
-        // The C NIF `enif_get_int`s the value before looking at the key, so a
-        // non-integer value is `badarg` regardless of the key.
-        let ParamValue::Int(n) = value else {
-            return Err(ParamError::InvalidValue);
-        };
-        let v = i32::try_from(*n).map_err(|_| ParamError::InvalidValue)?;
+    /// Sets `key` to `v`. The caller has already read `v` as a C `int`, which
+    /// `set_decompress_parameter_nif` does before it looks at the key.
+    pub(crate) fn set_parameter(&mut self, key: &str, v: i32) -> Result<(), ParamError> {
         if key != "windowLogMax" {
             return Err(ParamError::InvalidKey);
         }
@@ -1067,14 +1061,12 @@ mod tests {
         ));
 
         let mut dctx = DecompressCtx::new().unwrap();
-        dctx.set_parameter("windowLogMax", &ParamValue::Int(20))
-            .unwrap();
+        dctx.set_parameter("windowLogMax", 20).unwrap();
         assert!(matches!(
             dctx.get_parameter("windowLogMax"),
             Ok(ParamGet::Int(20))
         ));
-        dctx.set_parameter("windowLogMax", &ParamValue::Int(0))
-            .unwrap();
+        dctx.set_parameter("windowLogMax", 0).unwrap();
         assert!(matches!(
             dctx.get_parameter("windowLogMax"),
             Ok(ParamGet::Int(27))

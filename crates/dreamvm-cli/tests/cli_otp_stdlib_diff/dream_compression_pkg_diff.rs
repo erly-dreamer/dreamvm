@@ -11,7 +11,9 @@
 //! CRC32/ISIZE trailer, `Z_SYNC_FLUSH` markers, preset-dictionary Adler-32
 //! checksums, error tuples, live decoder windows, and cross-VM
 //! interoperability in both directions) while `zstd` also preserves exact
-//! compressed SHA parity.
+//! compressed SHA parity and its NIFs' argument contracts: binaries that start
+//! at a bit offset, nested iodata, and the order in which a closed context, a
+//! foreign caller, and a bad key or value are reported.
 //!
 //! The battery runs identically under OTP escript and `dreamvm escript`; the
 //! `tag|value` projection must match line for line.
@@ -27,6 +29,7 @@ main(_) ->
                              lists:seq(0, 255)]),
     emit("input_sha", hex(crypto:hash(sha256, Data))),
     zstd(Data),
+    zstd_contracts(Data),
     zlib_deflate(Data),
     zlib_gzip(Data),
     zlib_raw(Data),
@@ -50,6 +53,67 @@ zstd(Data) ->
     emit("zstd_roundtrip", atom_to_list(D =:= Data)),
     emit("zstd_shrinks", atom_to_list(byte_size(C) < byte_size(Data))),
     emit("zstd_compressed_sha", hex(crypto:hash(sha256, C))).
+
+%% Argument contracts of the zstd NIFs. A whole-byte binary that starts at a
+%% bit offset inside its parent is a binary; context NIFs check the context
+%% first (closed is badarg, then a foreign process raises
+%% not_on_controlling_process) and then their other arguments in NIF order.
+zstd_contracts(Data) ->
+    U = shifted(Data),
+    true = is_binary(U),
+    Run = fun(Tag, F) -> emit(Tag, show(run(F))) end,
+    Run("zstd_shifted_roundtrip", fun() -> b(zstd:decompress(zstd:compress(U))) =:= U end),
+    Run("zstd_shifted_cdict", fun() -> element(1, zstd:dict(compress, U)) end),
+    {ok, C} = zstd:context(compress),
+    {ok, D} = zstd:context(decompress),
+    Run("zstd_shifted_load_dict", fun() -> zstd:set_parameter(C, dictionary, [U, [[1], []] | U]) end),
+    Run("zstd_bad_iodata_leaf_dict", fun() -> zstd:set_parameter(C, dictionary, [U, [foo]]) end),
+    Run("zstd_shifted_stream", fun() -> element(1, zstd:stream(C, U)) end),
+    Run("zstd_dparam_atom_value", fun() -> zstd:set_parameter(D, windowLogMax, foo) end),
+    Run("zstd_dparam_wide_value", fun() -> zstd:set_parameter(D, windowLogMax, 1 bsl 40) end),
+    Run("zstd_dparam_bad_key_bad_value", fun() -> zstd:set_parameter(D, nonesuch, foo) end),
+    Run("zstd_dparam_bad_key", fun() -> zstd:set_parameter(D, nonesuch, 1) end),
+    Run("zstd_cparam_bad_key_bad_value", fun() -> zstd:set_parameter(C, nonesuch, [x]) end),
+    Run("zstd_cparam_wide_value", fun() -> zstd:set_parameter(C, compressionLevel, 1 bsl 40) end),
+    Run("zstd_foreign_bad_key", fun() -> elsewhere(fun() -> zstd:set_parameter(C, nonesuch, 1) end) end),
+    Run("zstd_foreign_get_bad_key", fun() -> elsewhere(fun() -> zstd:get_parameter(C, nonesuch) end) end),
+    Run("zstd_foreign_bad_dict", fun() -> elsewhere(fun() -> zstd:set_parameter(C, dictionary, [foo]) end) end),
+    Run("zstd_foreign_dparam_bad_value", fun() -> elsewhere(fun() -> zstd:set_parameter(D, windowLogMax, foo) end) end),
+    Run("zstd_foreign_stream", fun() -> elsewhere(fun() -> zstd:stream(C, <<"a">>) end) end),
+    Run("zstd_foreign_reset", fun() -> elsewhere(fun() -> zstd:reset(C) end) end),
+    Run("zstd_foreign_close", fun() -> elsewhere(fun() -> zstd:close(C) end) end),
+    ok = zstd:close(C),
+    Run("zstd_closed_set", fun() -> zstd:set_parameter(C, compressionLevel, 1) end),
+    Run("zstd_closed_bad_key", fun() -> zstd:set_parameter(C, nonesuch, [x]) end),
+    Run("zstd_closed_get_bad_key", fun() -> zstd:get_parameter(C, nonesuch) end),
+    Run("zstd_closed_bad_dict", fun() -> zstd:set_parameter(C, dictionary, [foo]) end),
+    Run("zstd_closed_stream", fun() -> zstd:stream(C, <<"a">>) end),
+    Run("zstd_closed_reset", fun() -> zstd:reset(C) end),
+    Run("zstd_closed_close", fun() -> zstd:close(C) end),
+    Run("zstd_closed_foreign_set", fun() -> elsewhere(fun() -> zstd:set_parameter(C, compressionLevel, 1) end) end),
+    Run("zstd_closed_foreign_bad_dict", fun() -> elsewhere(fun() -> zstd:set_parameter(C, dictionary, [foo]) end) end).
+
+%% Bin as a sub-binary three bits into its parent.
+shifted(Bin) ->
+    <<_:3, Rest/binary>> = id(<<0:3, Bin/binary>>),
+    Rest.
+
+id(X) -> X.
+
+run(F) ->
+    try {ok, F()} catch Class:Reason -> {Class, Reason} end.
+
+%% run(F) in a fresh process; a value it returns is passed through as is.
+elsewhere(F) ->
+    Self = self(),
+    Pid = spawn(fun() -> Self ! {self(), run(F)} end),
+    receive
+        {Pid, {ok, Value}} -> Value;
+        {Pid, {Class, Reason}} -> erlang:raise(Class, Reason, [])
+    after 10000 -> error(elsewhere_timeout)
+    end.
+
+show(Term) -> lists:flatten(io_lib:format("~0p", [Term])).
 
 %% zlib deflate (zlib:compress / uncompress -- a zlib-wrapped deflate stream).
 zlib_deflate(Data) ->
