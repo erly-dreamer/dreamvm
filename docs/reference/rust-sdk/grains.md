@@ -254,7 +254,9 @@ configurations without Tokio:
 - `node.grain_info() -> GrainHostInfo`
 - `dreamvm::grain::enable_cluster_grains(vm: &NamedVm, configured_voters) -> Result<Arc<ClusterGrainCoordinator>, GrainError>` (`async`, `features = ["grains", "cluster"]`):
   enables distributed consistent-hash grain routing, residence caching, and live
-  migration on `vm`.
+  migration on `vm`. Every node that can host a durable grain type registers it
+  with one shared store; with a store per node, a grain that later activates on
+  another node reads that node's older state.
 
 ### On `GrainHost`, `GrainHostInfo`, and `HotGrainSnapshot`
 

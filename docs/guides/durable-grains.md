@@ -589,7 +589,12 @@ built-in store pagination uses numeric offsets.
 
 In distributed builds (`features = ["actors", "cluster", "grains"]` or `full`),
 attach cluster grain routing to each `NamedVm` and pass the voter nodes used
-for `PartitionPolicy::Consistency` majority quorum:
+for `PartitionPolicy::Consistency` majority quorum. Register a durable grain
+type with one store shared by every node that can host it: a grain may run on
+any of those nodes over its lifetime, and each activation reads the store of
+the node it starts on. With a store per node, a grain that passivates, moves,
+or fails over on one node and later activates on another reads the older state
+in that other node's store.
 
 ```rust,no_run
 use dreamvm::distribution::NamedVm;

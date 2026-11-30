@@ -51,6 +51,10 @@ pub use dreamvm_host_runtime::grain_host::cluster_node_slot;
 /// handoffs on a [`NamedVm`](crate::distribution::NamedVm) (`features = ["grains", "cluster"]`).
 /// Calling it again, or from several tasks at once, returns the same coordinator.
 ///
+/// Every node that can host a durable grain type must register it with one shared store:
+/// each activation reads the store of the node it starts on, so with a store per node a
+/// grain that later activates on another node reads that node's older state.
+///
 /// # Errors
 ///
 /// Returns [`GrainError`] if spawning the cluster grain endpoint fails; grains then stay
