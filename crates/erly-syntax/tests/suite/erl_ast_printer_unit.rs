@@ -2267,31 +2267,22 @@ fn print_string_printable_ascii_stays_quoted() {
 }
 
 #[test]
-fn print_string_control_char_falls_back_to_integer_list() {
-    // A string containing a control character (e.g. NUL = 0) must not
-    // be placed inside double-quotes -- it falls back to the integer-list
-    // representation [0] so the output is always syntactically safe.
+fn print_string_escapes_control_and_non_ascii_characters() {
+    // A string stays a string literal whatever it contains: a binary
+    // segment accepts a string but not an integer list. `erl_scan` reads
+    // `\x{0}` and `\x{E9}` back as the codepoints 0 and 233.
     let form = Form::Function {
         name: a("f"),
         arity: 0,
         clauses: vec![fn_clause(
             vec![],
             vec![Expr::String {
-                value: vec![0u32], // NUL -- not printable ASCII
+                value: vec![0, u32::from('\n'), 0xE9, u32::from('"')],
                 anno: anno(),
             }],
         )],
         anno: anno(),
     };
     let out = print_form(&form);
-    // Must not be inside a double-quoted string literal.
-    assert!(
-        !out.contains('"'),
-        "control char should not appear in a quoted string, got: {out}"
-    );
-    // Must appear as the integer-list fallback [0].
-    assert!(
-        out.contains("[0]"),
-        "control char should fall back to integer-list representation, got: {out}"
-    );
+    assert!(out.contains(r#""\x{0}\n\x{E9}\"""#), "got: {out}");
 }
