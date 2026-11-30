@@ -1615,6 +1615,22 @@ end
             .expect("dedup hit after BEAM grain teleport");
         assert_eq!((t_dedup, w_dedup), (35, 1));
 
+        // The migration stored the durable grain's snapshot with its portable lane, so
+        // recovery under other code still finds a state to upcast.
+        let stored = shared_store
+            .fence_bump_and_load(&GrainKey::from_static("poly_beam_tele_grain", &tele_id), 1)
+            .expect("load migrated record")
+            .snapshot
+            .expect("migrated snapshot");
+        let lanes = dreamvm_core_heap::grain_snap::inspect_grain_snapshot_v1(&stored.bytes)
+            .expect("snapshot header")
+            .flags;
+        assert_ne!(
+            lanes & dreamvm_core_heap::grain_snap::FLAG_HAS_PORTABLE_ETF,
+            0,
+            "the stored snapshot lacks its portable lane"
+        );
+
         // --------------------------------------------------------------------
         // C. Zombie `StaleEpoch` Kill on BEAM Grain (`passivate/1` NOT Called!)
         // --------------------------------------------------------------------

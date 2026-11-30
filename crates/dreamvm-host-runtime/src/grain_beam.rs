@@ -5614,7 +5614,7 @@ fn impl_actor_finalize_passivate<'call>(
     }
 }
 
-/// Complete BEAM grain freeze for live cluster teleportation (`GrainSnapPackMode::TeleportOnly`).
+/// Complete BEAM grain freeze for live cluster teleportation.
 ///
 /// stability: internal
 fn impl_actor_complete_handoff_freeze<'call>(
@@ -5673,11 +5673,19 @@ fn impl_actor_complete_handoff_freeze<'call>(
             let res = (|| -> Result<BeamFrozenHandoff, GrainError> {
                 let slab = state_slab
                     .ok_or_else(|| GrainError::HandoffFailed("missing BEAM grain state".into()))?;
+                // The migration also stores these bytes as a durable grain's snapshot, so
+                // they keep the portable lane that recovery under other code needs.
+                let mode = match actor.options.durability {
+                    DurabilityMode::None => GrainSnapPackMode::TeleportOnly,
+                    DurabilityMode::Snapshot | DurabilityMode::Journal => {
+                        GrainSnapPackMode::DurableDualLane
+                    }
+                };
                 let (kind, bytes) = pack_slab_snapshot_v1(
                     &slab,
                     actor.options.schema,
                     code_hash,
-                    GrainSnapPackMode::TeleportOnly,
+                    mode,
                     &atoms,
                     &nodes,
                     &host.node_name_str(),
