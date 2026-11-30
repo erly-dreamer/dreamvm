@@ -192,6 +192,13 @@ vectored_sends() ->
       fun() -> socket:sendmmsg(U, [#{addr => D, iov => [<<"x">>]}], [nosuchflag], 2000) end),
     p("sendmmsg_no_addr_unconnected",
       fun() -> socket:sendmmsg(U, [#{iov => [<<"x">>]}], [], 2000) end),
+    %% One call submits at most 1024 messages; entries past that batch are
+    %% only checked to be maps.
+    Batch = [#{addr => D, iov => [<<"b">>]} || _ <- lists:seq(1, 1024)],
+    p("sendmmsg_bad_iov_past_batch",
+      fun() -> socket:sendmmsg(U, Batch ++ [#{addr => D, iov => bad}], [], 2000) end),
+    p("sendmmsg_no_iov_past_batch",
+      fun() -> socket:sendmmsg(U, Batch ++ [#{addr => D}], [], 2000) end),
     socket:close(U),
     p("sendmmsg_closed",
       fun() -> socket:sendmmsg(U, [#{addr => D, iov => [<<"x">>]}], [], 2000) end).
@@ -550,9 +557,9 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// 23 ioctl probes, 10 more from the get-request sweep, 12 capability probes,
-/// 32 fd-adoption probes, 23 vectored-send probes, 9 stream-message probes,
+/// 32 fd-adoption probes, 25 vectored-send probes, 9 stream-message probes,
 /// 12 IPv4-ancillary probes, 13 IPv6-toggle probes, and 6 timeout probes.
-const PROBE_LINES: usize = 23 + 10 + 12 + 32 + 23 + 9 + 12 + 13 + 6;
+const PROBE_LINES: usize = 23 + 10 + 12 + 32 + 25 + 9 + 12 + 13 + 6;
 
 /// The modern `socket` operation surface produces byte-identical results on
 /// DREAM (`dreamvm escript`) and OTP 29.1.2 (`escript`).

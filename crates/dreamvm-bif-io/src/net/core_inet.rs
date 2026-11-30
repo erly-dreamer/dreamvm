@@ -84,6 +84,9 @@ pub const MAX_INET_LIST_ELEMS: usize = 1024 * 1024;
 pub const MAX_INET_TERM_DEPTH: usize = 256;
 /// Default read buffer chunk when `recv(Sock, 0, ...)` requests all available bytes (`64 KiB`).
 pub const DEFAULT_RECV_CHUNK_BYTES: usize = 64 * 1024;
+/// Messages one `sendmmsg` call decodes and submits (OTP's `ESOCK_MMSG_MAX`,
+/// equal to Linux's `UIO_MAXIOV` batch cap).
+const SENDMMSG_BATCH_MAX: usize = 1024;
 
 /// The readiness a waiting operation needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4958,23 +4961,37 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
             .sndctrlbuf,
     )
     .unwrap_or(0);
-    let mut messages = Vec::new();
+    // OTP's `essio_sendmmsg` checks that every entry is a map, then decodes
+    // and submits only the first `SENDMMSG_BATCH_MAX` of them.
+    let mut entries = Vec::new();
     let mut cur = msgs_v.raw();
     while let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) {
-        let msg_w = hd.raw();
-        let Some(iov_w) = map_field(env, msg_w, "iov") else {
+        if !is_map_word(env, hd.raw()) {
             return BifRet::err(BifErr::BadArg);
-        };
-        let data = match read_iodata(env.ctx, iov_w, MAX_INET_IO_BYTES) {
-            Ok(d) => d,
-            Err(e) => return BifRet::err(e),
-        };
+        }
+        if entries.len() < SENDMMSG_BATCH_MAX {
+            entries.push(hd.raw());
+        }
+        cur = tl.raw();
+    }
+    if cur != RawWord::NIL {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let mut messages = Vec::with_capacity(entries.len());
+    for msg_w in entries {
         let address = match map_field(env, msg_w, "addr")
             .map(|w| decode_sockaddr(env.ctx, env.atoms, w))
             .transpose()
         {
             Ok(a) => a,
             Err(_) => return alloc_nif_invalid(env.ctx, env.atoms, "addr"),
+        };
+        let Some(iov_w) = map_field(env, msg_w, "iov") else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let data = match read_iodata(env.ctx, iov_w, MAX_INET_IO_BYTES) {
+            Ok(d) => d,
+            Err(e) => return BifRet::err(e),
         };
         let control = match map_field(env, msg_w, "ctrl") {
             None => Vec::new(),
@@ -4989,10 +5006,6 @@ fn cbif_prim_socket_nif_sendmmsg_4_now<'ctx, 'call, 'vm>(
             },
         };
         messages.push((data, address, control));
-        cur = tl.raw();
-    }
-    if cur != RawWord::NIL {
-        return BifRet::err(BifErr::BadArg);
     }
     if messages.is_empty() {
         return BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)));
@@ -5170,6 +5183,9 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
                 alloc_received(env, &res, select_ref, bin)
             }
             ReadNow::Error(reason, bytes) => {
+                if !bytes.is_empty() {
+                    res.counters.read_partial(bytes.len());
+                }
                 res.counters.read_failed();
                 alloc_recv_error(env, reason, &bytes)
             }

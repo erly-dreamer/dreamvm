@@ -144,6 +144,17 @@ main(_) ->
         close([A, C, LS]),
         R
       end),
+    %% Bytes a fixed-length receive read before the peer closed are counted.
+    p("recv_closed_after_partial", fun() ->
+        {LS, C, A} = tcp_pair(),
+        ok = socket:send(C, <<"abc">>),
+        ok = socket:close(C),
+        R = {socket:recv(A, 10, 5000),
+             maps:with([read_byte, read_pkg, read_fails],
+                       maps:get(counters, socket:info(A)))},
+        close([A, LS]),
+        R
+      end),
     p("open_invalid", fun() ->
         [socket:open(bogus, stream, tcp), socket:open(inet, bogus, tcp)]
       end),
@@ -286,7 +297,7 @@ fn dream_socket_state_matches_otp() {
     };
     let script = support::executable_tempfile("socket-state", ".escript", DRIVER);
     let stock = run(false, &script, &otp);
-    assert_eq!(stock.len(), 22, "OTP driver output:\n{}", stock.join("\n"));
+    assert_eq!(stock.len(), 23, "OTP driver output:\n{}", stock.join("\n"));
     assert!(
         !stock.iter().any(|l| l.contains("|setup_failed|")),
         "a probe could not set up its sockets on OTP:\n{}",
