@@ -1415,6 +1415,15 @@ struct CoreAtomicsRes {
 
 struct AtomicsSlot(Arc<CoreAtomicsRes>);
 
+/// Marks a freed atomics array retired so a thread cache stops serving it.
+fn atomics_retire_dtor() -> dreamvm_core_heap::cold_resources::ResourceDtor {
+    Box::new(|any| {
+        if let Some(slot) = any.downcast_ref::<AtomicsSlot>() {
+            slot.0.retired.store(true, Ordering::Release);
+        }
+    })
+}
+
 #[inline(always)]
 fn read_atomics_val_raw(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>, signed: bool) -> Option<u64> {
     if signed {
@@ -1450,7 +1459,7 @@ fn cbif_atomics_new_2<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     use dreamvm_core_bif::BifErr;
-    use dreamvm_core_heap::cold_resources::{ResourceDtor, alloc_cold_handle_in_heap};
+    use dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap;
 
     let [size_v, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -1484,14 +1493,9 @@ fn cbif_atomics_new_2<'call>(
         retired: AtomicBool::new(false),
         cells: cells.into_boxed_slice(),
     });
-    let dtor: ResourceDtor = Box::new(|any| {
-        if let Some(slot) = any.downcast_ref::<AtomicsSlot>() {
-            slot.0.retired.store(true, Ordering::Release);
-        }
-    });
     let (cold, _holder) = env.resources.alloc_resource_arc_sized(
         Arc::new(AtomicsSlot(res)),
-        Some(dtor),
+        Some(atomics_retire_dtor()),
         backing_bytes,
     );
     let handle = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
@@ -1806,6 +1810,15 @@ impl CoreCountersRes {
 
 struct CountersSlot(Arc<CoreCountersRes>);
 
+/// Marks a freed counters array retired so a thread cache stops serving it.
+fn counters_retire_dtor() -> dreamvm_core_heap::cold_resources::ResourceDtor {
+    Box::new(|any| {
+        if let Some(slot) = any.downcast_ref::<CountersSlot>() {
+            slot.0.retired.store(true, Ordering::Release);
+        }
+    })
+}
+
 static NEXT_COUNTER_TLS_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone)]
@@ -2019,7 +2032,7 @@ fn cbif_erts_internal_counters_new_1<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     use dreamvm_core_bif::BifErr;
-    use dreamvm_core_heap::cold_resources::{ResourceDtor, alloc_cold_handle_in_heap};
+    use dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap;
 
     let [size_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -2045,14 +2058,9 @@ fn cbif_erts_internal_counters_new_1<'call>(
         return BifRet::err(BifErr::SystemLimit);
     };
     let backing_bytes = arc.memory_bytes();
-    let dtor: ResourceDtor = Box::new(|any| {
-        if let Some(slot) = any.downcast_ref::<CountersSlot>() {
-            slot.0.retired.store(true, Ordering::Release);
-        }
-    });
     let (cold, _holder) = env.resources.alloc_resource_arc_sized(
         Arc::new(CountersSlot(arc)),
-        Some(dtor),
+        Some(counters_retire_dtor()),
         backing_bytes,
     );
     let handle = alloc_cold_handle_in_heap(&mut env.ctx.heap, &cold);
@@ -5659,6 +5667,15 @@ register_erl_cbif!(
     true,
 );
 
+/// Whether `raw` is a binary match context. The bit-window reader accepts one,
+/// but a match context is never a bitstring argument.
+fn is_match_ctx(heap: &dreamvm_core_heap::region::HeapMut<'_>, raw: RawWord) -> bool {
+    use dreamvm_core_word::{HDR_MATCH_CTX, HDR_SUBTAG_MASK, TAG_BOXED};
+    heap.object_tail(raw, TAG_BOXED)
+        .and_then(|t| t.first())
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
+}
+
 fn impl_erlang_bitstring_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -5667,19 +5684,11 @@ fn impl_erlang_bitstring_to_list_1<'call>(
     use dreamvm_core_heap::binary::{
         extract_otp_bitstring_raw, read_bits_be_u64, unwrap_bit_window_in_heap,
     };
-    use dreamvm_core_word::{HDR_MATCH_CTX, HDR_SUBTAG_MASK, TAG_BOXED};
-
     let [bs_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
     let raw = bs_v.raw();
-    if env
-        .ctx
-        .heap
-        .object_tail(raw, TAG_BOXED)
-        .and_then(|t| t.first())
-        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
-    {
+    if is_match_ctx(&env.ctx.heap, raw) {
         return BifRet::err(BifErr::BadArg);
     }
     let Some((_, _, avail_bits)) = unwrap_bit_window_in_heap(&env.ctx.heap, raw) else {
@@ -5727,7 +5736,6 @@ fn impl_erlang_list_to_bitstring_1<'call>(
         alloc_binary_raw, alloc_sub_bin_raw, read_bits_be_u64, unwrap_bit_window_in_heap,
     };
     use dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES;
-    use dreamvm_core_word::{HDR_MATCH_CTX, HDR_SUBTAG_MASK, TAG_BOXED};
 
     let [list_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -5744,12 +5752,7 @@ fn impl_erlang_list_to_bitstring_1<'call>(
         .object_tail(root, dreamvm_core_word::TAG_CONS)
         .and_then(|c| c.first_chunk::<2>())
         && tail.is_nil()
-        && !env
-            .ctx
-            .heap
-            .object_tail(head, TAG_BOXED)
-            .and_then(|t| t.first())
-            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
+        && !is_match_ctx(&env.ctx.heap, head)
         && unwrap_bit_window_in_heap(&env.ctx.heap, head).is_some()
     {
         return BifRet::ok(env.ctx.brand_raw(head));
@@ -5828,13 +5831,7 @@ fn impl_erlang_list_to_bitstring_1<'call>(
                 stack.push(Work::Elem(hd.raw()));
                 continue;
             }
-            if env
-                .ctx
-                .heap
-                .object_tail(w, TAG_BOXED)
-                .and_then(|t| t.first())
-                .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_MATCH_CTX)
-            {
+            if is_match_ctx(&env.ctx.heap, w) {
                 return BifRet::err(BifErr::BadArg);
             }
             let Some((_, _, avail_bits)) = unwrap_bit_window_in_heap(&env.ctx.heap, w) else {
@@ -5925,246 +5922,220 @@ inventory::submit! {
     }
 }
 
+/// The sixteen boolean compile flags in their boot-spec bit order (bit `i` is
+/// entry `i`). Encoding and decoding share this one list.
+#[cfg(feature = "regex")]
+fn regex_boot_flag_bits(f: &mut CompileFlags) -> [&mut bool; 16] {
+    [
+        &mut f.case_insensitive,
+        &mut f.multi_line,
+        &mut f.dot_matches_new_line,
+        &mut f.ignore_whitespace,
+        &mut f.unicode,
+        &mut f.ucp,
+        &mut f.swap_greed,
+        &mut f.anchored,
+        &mut f.no_auto_capture,
+        &mut f.firstline,
+        &mut f.dupnames,
+        &mut f.dollar_endonly,
+        &mut f.export,
+        &mut f.notbol,
+        &mut f.noteol,
+        &mut f.notempty,
+    ]
+}
+
+/// Boot-spec byte for each newline convention (the index is the byte).
+#[cfg(feature = "regex")]
+const REGEX_BOOT_NEWLINES: [NewlineConvention; 5] = [
+    NewlineConvention::Lf,
+    NewlineConvention::Cr,
+    NewlineConvention::CrLf,
+    NewlineConvention::AnyCrLf,
+    NewlineConvention::Any,
+];
+
+/// Boot-spec byte for each `\R` mode (the index is the byte).
+#[cfg(feature = "regex")]
+const REGEX_BOOT_BSR: [BsrMode; 2] = [BsrMode::Unicode, BsrMode::AnyCrLf];
+
+/// `[flag bits: u16 LE, newline byte, bsr byte, UTF-8 source...]`. Match
+/// limits are per-run options and are not part of the compiled program.
 #[cfg(feature = "regex")]
 fn encode_regex_boot_spec(prog: &CompiledRegex) -> Vec<u8> {
-    let f = &prog.flags;
-    let mut bits: u16 = 0;
-    if f.case_insensitive {
-        bits |= 1 << 0;
-    }
-    if f.multi_line {
-        bits |= 1 << 1;
-    }
-    if f.dot_matches_new_line {
-        bits |= 1 << 2;
-    }
-    if f.ignore_whitespace {
-        bits |= 1 << 3;
-    }
-    if f.unicode {
-        bits |= 1 << 4;
-    }
-    if f.ucp {
-        bits |= 1 << 5;
-    }
-    if f.swap_greed {
-        bits |= 1 << 6;
-    }
-    if f.anchored {
-        bits |= 1 << 7;
-    }
-    if f.no_auto_capture {
-        bits |= 1 << 8;
-    }
-    if f.firstline {
-        bits |= 1 << 9;
-    }
-    if f.dupnames {
-        bits |= 1 << 10;
-    }
-    if f.dollar_endonly {
-        bits |= 1 << 11;
-    }
-    if f.export {
-        bits |= 1 << 12;
-    }
-    if f.notbol {
-        bits |= 1 << 13;
-    }
-    if f.noteol {
-        bits |= 1 << 14;
-    }
-    if f.notempty {
-        bits |= 1 << 15;
-    }
-    let nl_byte: u8 = match f.newline {
-        NewlineConvention::Lf => 0,
-        NewlineConvention::Cr => 1,
-        NewlineConvention::CrLf => 2,
-        NewlineConvention::AnyCrLf => 3,
-        NewlineConvention::Any => 4,
-    };
-    let bsr_byte: u8 = match f.bsr {
-        BsrMode::Unicode => 0,
-        BsrMode::AnyCrLf => 1,
-    };
+    let mut flags = prog.flags.clone();
+    let bits = regex_boot_flag_bits(&mut flags)
+        .into_iter()
+        .enumerate()
+        .fold(0u16, |bits, (i, flag)| bits | (u16::from(*flag) << i));
+    let nl_byte = REGEX_BOOT_NEWLINES
+        .iter()
+        .position(|n| *n == flags.newline)
+        .expect("every newline convention has a boot byte");
+    let bsr_byte = REGEX_BOOT_BSR
+        .iter()
+        .position(|b| *b == flags.bsr)
+        .expect("every bsr mode has a boot byte");
     let mut out = Vec::with_capacity(4 + prog.source.len());
     out.extend_from_slice(&bits.to_le_bytes());
-    out.push(nl_byte);
-    out.push(bsr_byte);
+    out.push(nl_byte as u8);
+    out.push(bsr_byte as u8);
     out.extend_from_slice(prog.source.as_bytes());
     out
 }
 
 #[cfg(feature = "regex")]
 fn decode_regex_boot_spec(spec: &[u8]) -> Option<Arc<CompiledRegex>> {
-    if spec.len() < 4 {
+    let [b0, b1, nl, bsr, source @ ..] = spec else {
         return None;
+    };
+    let bits = u16::from_le_bytes([*b0, *b1]);
+    let mut flags = CompileFlags {
+        newline: *REGEX_BOOT_NEWLINES.get(usize::from(*nl))?,
+        bsr: *REGEX_BOOT_BSR.get(usize::from(*bsr))?,
+        ..CompileFlags::default()
+    };
+    for (i, flag) in regex_boot_flag_bits(&mut flags).into_iter().enumerate() {
+        *flag = bits & (1 << i) != 0;
     }
-    let bits = u16::from_le_bytes([spec[0], spec[1]]);
-    let newline = match spec[2] {
-        0 => NewlineConvention::Lf,
-        1 => NewlineConvention::Cr,
-        2 => NewlineConvention::CrLf,
-        3 => NewlineConvention::AnyCrLf,
-        4 => NewlineConvention::Any,
-        _ => return None,
-    };
-    let bsr = match spec[3] {
-        0 => BsrMode::Unicode,
-        1 => BsrMode::AnyCrLf,
-        _ => return None,
-    };
-    let source = core::str::from_utf8(&spec[4..]).ok()?.to_owned();
-    let flags = CompileFlags {
-        case_insensitive: (bits & (1 << 0)) != 0,
-        multi_line: (bits & (1 << 1)) != 0,
-        dot_matches_new_line: (bits & (1 << 2)) != 0,
-        ignore_whitespace: (bits & (1 << 3)) != 0,
-        unicode: (bits & (1 << 4)) != 0,
-        ucp: (bits & (1 << 5)) != 0,
-        swap_greed: (bits & (1 << 6)) != 0,
-        anchored: (bits & (1 << 7)) != 0,
-        no_auto_capture: (bits & (1 << 8)) != 0,
-        firstline: (bits & (1 << 9)) != 0,
-        newline,
-        bsr,
-        dupnames: (bits & (1 << 10)) != 0,
-        dollar_endonly: (bits & (1 << 11)) != 0,
-        export: (bits & (1 << 12)) != 0,
-        match_limit: None,
-        match_limit_recursion: None,
-        notbol: (bits & (1 << 13)) != 0,
-        noteol: (bits & (1 << 14)) != 0,
-        notempty: (bits & (1 << 15)) != 0,
-    };
-    crate::re::compile_engine(&source, &flags)
-        .ok()
-        .map(|eng| crate::re::CompiledRegex::new(eng, source, flags))
+    let source = core::str::from_utf8(source).ok()?;
+    let engine = crate::re::compile_engine(source, &flags).ok()?;
+    Some(crate::re::CompiledRegex::new(
+        engine,
+        source.to_owned(),
+        flags,
+    ))
+}
+
+/// Captures and restores this crate's cold resources in boot snapshots. A
+/// restored resource keeps the invariants and retirement callback a fresh one
+/// has; a descriptor that breaks them is refused.
+struct ErlangColdSerializer;
+
+impl dreamvm_core_heap::cold_resources::BootColdSerializer for ErlangColdSerializer {
+    fn try_capture(
+        &self,
+        any: &(dyn core::any::Any + Send + Sync + 'static),
+    ) -> Option<dreamvm_core_heap::cold_resources::BootColdDescriptor> {
+        use dreamvm_core_heap::cold_resources::BootColdDescriptor;
+        if let Some(slot) = any.downcast_ref::<CountersSlot>() {
+            let values = (0..slot.0.len).filter_map(|i| slot.0.get(i)).collect();
+            return Some(BootColdDescriptor::Counters {
+                size: slot.0.len,
+                stripes: slot.0.stripes,
+                values,
+            });
+        }
+        if let Some(slot) = any.downcast_ref::<AtomicsSlot>() {
+            let words = slot
+                .0
+                .cells
+                .iter()
+                .map(|c| c.load(Ordering::Acquire))
+                .collect();
+            return Some(BootColdDescriptor::Atomics {
+                signed: slot.0.signed,
+                words,
+            });
+        }
+        #[cfg(feature = "regex")]
+        if let Some(re_res) = any.downcast_ref::<CoreRegexRes>() {
+            return Some(BootColdDescriptor::CompiledRegex {
+                spec_bytes: encode_regex_boot_spec(&re_res.program),
+            });
+        }
+        if let Some(bytes) = crate::prim_buffer::try_capture_prim_buffer(any) {
+            return Some(BootColdDescriptor::PrimBuffer { bytes });
+        }
+        if let Some(spec_bytes) = crate::prim_tty_nif::try_capture_tty_resource(any) {
+            return Some(BootColdDescriptor::Tty { spec_bytes });
+        }
+        None
+    }
+
+    fn try_rehydrate(
+        &self,
+        desc: &dreamvm_core_heap::cold_resources::BootColdDescriptor,
+    ) -> Option<dreamvm_core_heap::cold_resources::RehydratedBootCold> {
+        use dreamvm_core_heap::cold_resources::BootColdDescriptor;
+        match desc {
+            BootColdDescriptor::Counters {
+                size,
+                stripes,
+                values,
+            } => {
+                // `counters:new/2` refuses an empty array, and capture records
+                // one value per element.
+                if *size == 0 || values.len() != *size {
+                    return None;
+                }
+                let res = CoreCountersRes::try_new(*size, *stripes)?;
+                for (idx, &val) in values.iter().enumerate() {
+                    res.put(idx, val)?;
+                }
+                let mem = res.memory_bytes();
+                Some((
+                    Arc::new(CountersSlot(res)),
+                    Some(counters_retire_dtor()),
+                    mem,
+                    core::any::type_name::<CountersSlot>(),
+                ))
+            }
+            BootColdDescriptor::Atomics { signed, words } => {
+                // `atomics:new/2` refuses an empty array.
+                if words.is_empty() {
+                    return None;
+                }
+                let mut cells = Vec::new();
+                cells.try_reserve_exact(words.len()).ok()?;
+                cells.extend(words.iter().map(|&v| AtomicU64::new(v)));
+                let mem = atomics_memory_bytes(words.len());
+                Some((
+                    Arc::new(AtomicsSlot(Arc::new(CoreAtomicsRes {
+                        signed: *signed,
+                        retired: AtomicBool::new(false),
+                        cells: cells.into_boxed_slice(),
+                    }))),
+                    Some(atomics_retire_dtor()),
+                    mem,
+                    core::any::type_name::<AtomicsSlot>(),
+                ))
+            }
+            #[cfg(feature = "regex")]
+            BootColdDescriptor::CompiledRegex { spec_bytes } => {
+                let program = decode_regex_boot_spec(spec_bytes)?;
+                let mem = spec_bytes.len() + 64;
+                Some((
+                    Arc::new(CoreRegexRes { program }),
+                    None,
+                    mem,
+                    core::any::type_name::<CoreRegexRes>(),
+                ))
+            }
+            BootColdDescriptor::PrimBuffer { bytes } => {
+                let (arc, mem, name) = crate::prim_buffer::rehydrate_prim_buffer(bytes);
+                Some((arc, None, mem, name))
+            }
+            BootColdDescriptor::Tty { spec_bytes } => {
+                let (arc, mem, name) = crate::prim_tty_nif::rehydrate_tty_resource(spec_bytes)?;
+                Some((arc, None, mem, name))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn ensure_erlang_boot_cold_serializers_registered() {
-    use dreamvm_core_heap::cold_resources::{
-        BootColdDescriptor, BootColdSerializer, ResourceDtor, register_boot_cold_serializer,
-    };
-
-    struct ErlangColdSerializer;
-    impl BootColdSerializer for ErlangColdSerializer {
-        fn try_capture(
-            &self,
-            any: &(dyn core::any::Any + Send + Sync + 'static),
-        ) -> Option<BootColdDescriptor> {
-            if let Some(slot) = any.downcast_ref::<CountersSlot>() {
-                let values = (0..slot.0.len)
-                    .map(|i| slot.0.get(i).unwrap_or(0))
-                    .collect();
-                return Some(BootColdDescriptor::Counters {
-                    size: slot.0.len,
-                    stripes: slot.0.stripes,
-                    values,
-                });
-            }
-            if let Some(slot) = any.downcast_ref::<AtomicsSlot>() {
-                let words = slot
-                    .0
-                    .cells
-                    .iter()
-                    .map(|c| c.load(Ordering::Acquire))
-                    .collect();
-                return Some(BootColdDescriptor::Atomics {
-                    signed: slot.0.signed,
-                    words,
-                });
-            }
-            #[cfg(feature = "regex")]
-            if let Some(re_res) = any.downcast_ref::<CoreRegexRes>() {
-                return Some(BootColdDescriptor::CompiledRegex {
-                    spec_bytes: encode_regex_boot_spec(&re_res.program),
-                });
-            }
-            if let Some(bytes) = crate::prim_buffer::try_capture_prim_buffer(any) {
-                return Some(BootColdDescriptor::PrimBuffer { bytes });
-            }
-            if let Some(spec_bytes) = crate::prim_tty_nif::try_capture_tty_resource(any) {
-                return Some(BootColdDescriptor::Tty { spec_bytes });
-            }
-            None
-        }
-
-        fn try_rehydrate(
-            &self,
-            desc: &BootColdDescriptor,
-        ) -> Option<(
-            Arc<dyn core::any::Any + Send + Sync + 'static>,
-            Option<ResourceDtor>,
-            usize,
-            &'static str,
-        )> {
-            match desc {
-                BootColdDescriptor::Counters {
-                    size,
-                    stripes,
-                    values,
-                } => {
-                    let res = CoreCountersRes::try_new(*size, *stripes)?;
-                    for (idx, &val) in values.iter().enumerate() {
-                        let _ = res.put(idx, val);
-                    }
-                    let mem = res.memory_bytes();
-                    Some((
-                        Arc::new(CountersSlot(res)),
-                        None,
-                        mem,
-                        core::any::type_name::<CountersSlot>(),
-                    ))
-                }
-                BootColdDescriptor::Atomics { signed, words } => {
-                    let mut cells = Vec::new();
-                    cells.try_reserve_exact(words.len()).ok()?;
-                    cells.extend(words.iter().map(|&v| AtomicU64::new(v)));
-                    let mem = atomics_memory_bytes(words.len());
-                    Some((
-                        Arc::new(AtomicsSlot(Arc::new(CoreAtomicsRes {
-                            signed: *signed,
-                            retired: AtomicBool::new(false),
-                            cells: cells.into_boxed_slice(),
-                        }))),
-                        None,
-                        mem,
-                        core::any::type_name::<AtomicsSlot>(),
-                    ))
-                }
-                #[cfg(feature = "regex")]
-                BootColdDescriptor::CompiledRegex { spec_bytes } => {
-                    let program = decode_regex_boot_spec(spec_bytes)?;
-                    let mem = spec_bytes.len() + 64;
-                    Some((
-                        Arc::new(CoreRegexRes { program }),
-                        None,
-                        mem,
-                        core::any::type_name::<CoreRegexRes>(),
-                    ))
-                }
-                BootColdDescriptor::PrimBuffer { bytes } => {
-                    let (arc, mem, name) = crate::prim_buffer::rehydrate_prim_buffer(bytes);
-                    Some((arc, None, mem, name))
-                }
-                BootColdDescriptor::Tty { spec_bytes } => {
-                    let (arc, mem, name) = crate::prim_tty_nif::rehydrate_tty_resource(spec_bytes)?;
-                    Some((arc, None, mem, name))
-                }
-                _ => None,
-            }
-        }
-    }
-
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
-        register_boot_cold_serializer(Arc::new(ErlangColdSerializer));
+        dreamvm_core_heap::cold_resources::register_boot_cold_serializer(Arc::new(
+            ErlangColdSerializer,
+        ));
     });
 }
 
-/// Link anchor retaining all `dreamvm-bif-erlang` `CoreBifRegistration`s in the assembled VM.
+/// Link anchor retaining all `dreamvm-bif-stdlib` `CoreBifRegistration`s in the assembled VM.
 #[doc(hidden)]
 #[must_use]
 pub fn core_bif_link_anchor() -> usize {
@@ -6973,5 +6944,90 @@ mod counters_striped_tls_tests {
                 assert!(env.is_atom_str(reason_raw, "data_error"));
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod boot_cold_restore_tests {
+    use super::*;
+    use dreamvm_core_heap::cold_resources::{BootColdDescriptor, BootColdSerializer};
+
+    #[test]
+    fn restore_refuses_arrays_a_fresh_constructor_cannot_produce() {
+        let serializer = ErlangColdSerializer;
+        for (size, values) in [(0, vec![]), (2, vec![1]), (1, vec![1, 2])] {
+            let desc = BootColdDescriptor::Counters {
+                size,
+                stripes: 1,
+                values,
+            };
+            assert!(serializer.try_rehydrate(&desc).is_none(), "{desc:?}");
+        }
+        let empty_atomics = BootColdDescriptor::Atomics {
+            signed: true,
+            words: Vec::new(),
+        };
+        assert!(serializer.try_rehydrate(&empty_atomics).is_none());
+    }
+
+    #[test]
+    fn restored_counters_and_atomics_keep_values_and_retire_when_freed() {
+        let serializer = ErlangColdSerializer;
+        let counters = BootColdDescriptor::Counters {
+            size: 3,
+            stripes: 4,
+            values: vec![5, -1, 7],
+        };
+        let (arc, dtor, ..) = serializer.try_rehydrate(&counters).expect("counters");
+        let res = Arc::clone(&arc.downcast_ref::<CountersSlot>().expect("slot").0);
+        assert_eq!(
+            (0..3).map(|i| res.get(i)).collect::<Vec<_>>(),
+            [Some(5), Some(-1), Some(7)]
+        );
+        dtor.expect("restored counters retire like fresh ones")(&*arc);
+        assert!(res.retired.load(Ordering::Acquire));
+
+        let atomics = BootColdDescriptor::Atomics {
+            signed: false,
+            words: vec![9, u64::MAX],
+        };
+        let (arc, dtor, ..) = serializer.try_rehydrate(&atomics).expect("atomics");
+        let res = Arc::clone(&arc.downcast_ref::<AtomicsSlot>().expect("slot").0);
+        let words: Vec<u64> = res
+            .cells
+            .iter()
+            .map(|c| c.load(Ordering::Acquire))
+            .collect();
+        assert_eq!(words, [9, u64::MAX]);
+        dtor.expect("restored atomics retire like fresh ones")(&*arc);
+        assert!(res.retired.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn regex_boot_spec_round_trips_each_flag_bit() {
+        for bit in 0..16 {
+            let mut flags = CompileFlags {
+                newline: NewlineConvention::AnyCrLf,
+                bsr: BsrMode::AnyCrLf,
+                ..CompileFlags::default()
+            };
+            *regex_boot_flag_bits(&mut flags)[bit] = true;
+            let Ok(engine) = crate::re::compile_engine("a", &flags) else {
+                continue;
+            };
+            let spec = encode_regex_boot_spec(&CompiledRegex::new(engine, "a".to_owned(), flags));
+            assert_eq!(
+                spec[..4],
+                [
+                    (1u16 << bit).to_le_bytes()[0],
+                    (1u16 << bit).to_le_bytes()[1],
+                    3,
+                    1
+                ]
+            );
+            let restored = decode_regex_boot_spec(&spec).expect("decodes");
+            assert_eq!(encode_regex_boot_spec(&restored), spec, "bit {bit}");
+        }
     }
 }
