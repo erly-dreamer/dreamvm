@@ -64,7 +64,15 @@ variants:
 - Exceeding `ProcessSpec::init_timeout` (for receive-loop processes) or the
   deadline passed to `ServiceSpec::typed_async_with_init_timeout` (plain
   `ServiceSpec::typed_async` has no default timeout) before signaling readiness
-  fails with `SpawnError::InitTimeout { timeout }`.
+  fails with `SpawnError::InitTimeout { timeout }`. The async deadline covers
+  the initializer call itself as well as the future it returns.
+- A process that ends without ever reporting readiness, for example because it
+  was killed before its body ran, fails with `SpawnError::InitFailed` whose
+  `reason` is `noproc`.
+
+A start that fails is killed. Its pid and registered name are released once its
+scheduler retires it, which can follow the error by a moment; if it is still
+running when the spawn returns, stopping the VM retires it.
 
 ## Links: failing together
 

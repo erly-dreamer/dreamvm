@@ -866,6 +866,54 @@ mod init_gate_tests {
         true
     }
 
+    /// A process whose readiness gate is dropped unsent, as when its body
+    /// never runs: the process waits for mail and never reports.
+    fn unreported() -> ProcessSpec<home::AsyncTask> {
+        ProcessSpec {
+            registered_name: None,
+            initial_link: None,
+            stack_bytes: DEFAULT_STACK_BYTES,
+            trap_exit: false,
+            init_timeout: None,
+            action: ProcessSpecAction::Build(Box::new(|_node, _stack, init_gate| {
+                drop(init_gate);
+                let spec = CoreProcessSpec::async_fn(|ctx| async move {
+                    let _ = ctx.recv_raw().await;
+                });
+                (spec, true)
+            })),
+            _home: PhantomData,
+        }
+    }
+
+    /// A start whose readiness answer is dropped unsent fails with `noproc`,
+    /// through both spawn routes, and leaves no process behind.
+    #[test]
+    fn an_unsent_readiness_answer_fails_the_start_with_noproc() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let node = vm.node();
+        let noproc = |error: SpawnError| {
+            matches!(error, SpawnError::InitFailed { reason }
+                if reason.as_atom() == Some(Atom::known("noproc")))
+        };
+        let plain = node.spawn_process_blocking(unreported().registered(Atom::known("unreported")));
+        assert!(
+            plain.is_err_and(noproc),
+            "spawn_process_blocking reports noproc"
+        );
+        let monitored = node.spawn_monitored_blocking(unreported());
+        assert!(
+            monitored.is_err_and(noproc),
+            "spawn_monitored_blocking reports noproc"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while node.whereis("unreported").is_some() {
+            assert!(Instant::now() < deadline, "the failed start is retired");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = vm.stop_blocking();
+    }
+
     #[test]
     fn a_finished_async_or_thread_process_frees_its_readiness_gate() {
         let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
@@ -9001,6 +9049,47 @@ impl Node {
     }
 
     /// Spawns `spec` and awaits its readiness through `wait`.
+    /// Waits for a starting process's readiness answer. A failed start kills
+    /// the process; one still alive when the settle wait ends goes to the
+    /// shutdown ledger, so VM stop retires it.
+    fn settle_readiness(
+        &self,
+        raw_pid: RawWord,
+        init_rx: &mpsc::Receiver<InitResult>,
+        budget: Duration,
+        wait: &mut ReadyWait<'_, '_>,
+    ) -> Result<(), SpawnError> {
+        let failure = match wait.recv(init_rx, Some(budget)) {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(exit)) => SpawnError::InitFailed {
+                reason: Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
+                    |_| init_failure_reason(self, &exit.reason_atom),
+                    OwnedTerm::from_atom,
+                ),
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => SpawnError::InitTimeout { timeout: budget },
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if self.core.inner.stopped.load(Ordering::Acquire) {
+                    return Err(SpawnError::VmStopped);
+                }
+                // The readiness answer was dropped unsent: the body ended
+                // before it could report, so no ready process exists.
+                SpawnError::InitFailed {
+                    reason: OwnedTerm::from_atom(Atom::known("noproc")),
+                }
+            }
+        };
+        let _ = self.core.exit_raw(raw_pid, "kill");
+        let settle_dl = Instant::now() + Duration::from_millis(200);
+        while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
+            wait.pause(Duration::from_micros(100));
+        }
+        if self.core.is_alive_raw(raw_pid) {
+            self.shutdown_track.record_standalone(raw_pid);
+        }
+        Err(failure)
+    }
+
     fn spawn_process_waiting<H>(
         &self,
         spec: ProcessSpec<H>,
@@ -9016,40 +9105,7 @@ impl Node {
 
         if wait_init {
             let budget = init_timeout.unwrap_or(Duration::from_secs(5));
-            match wait.recv(&init_rx, Some(budget)) {
-                Ok(Ok(())) => {}
-                Ok(Err(exit)) => {
-                    let _ = self.core.exit_raw(raw_pid, "kill");
-                    let settle_dl = Instant::now() + Duration::from_millis(200);
-                    while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
-                        wait.pause(Duration::from_micros(100));
-                    }
-                    let reason = Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
-                        |_| init_failure_reason(self, &exit.reason_atom),
-                        OwnedTerm::from_atom,
-                    );
-                    return Err(SpawnError::InitFailed { reason });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = self.core.exit_raw(raw_pid, "kill");
-                    let settle_dl = Instant::now() + Duration::from_millis(200);
-                    while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
-                        wait.pause(Duration::from_micros(100));
-                    }
-                    return Err(SpawnError::InitTimeout { timeout: budget });
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if self.core.inner.stopped.load(Ordering::Acquire) {
-                        return Err(SpawnError::VmStopped);
-                    }
-                    // The readiness answer was dropped unsent: the body ended
-                    // before it could report, so no ready process exists.
-                    let _ = self.core.exit_raw(raw_pid, "kill");
-                    return Err(SpawnError::InitFailed {
-                        reason: OwnedTerm::from_atom(Atom::known("noproc")),
-                    });
-                }
-            }
+            self.settle_readiness(raw_pid, &init_rx, budget, wait)?;
         }
 
         self.shutdown_track.record_standalone(raw_pid);
@@ -9111,40 +9167,7 @@ impl Node {
 
         if wait_init {
             let budget = init_timeout.unwrap_or(Duration::from_secs(5));
-            match wait.recv(&init_rx, Some(budget)) {
-                Ok(Ok(())) => {}
-                Ok(Err(exit)) => {
-                    let _ = self.core.exit_raw(raw_pid, "kill");
-                    let settle_dl = Instant::now() + Duration::from_millis(200);
-                    while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
-                        wait.pause(Duration::from_micros(100));
-                    }
-                    let reason = Atom::from_utf8(exit.reason_atom.as_bytes()).map_or_else(
-                        |_| init_failure_reason(self, &exit.reason_atom),
-                        OwnedTerm::from_atom,
-                    );
-                    return Err(SpawnError::InitFailed { reason });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = self.core.exit_raw(raw_pid, "kill");
-                    let settle_dl = Instant::now() + Duration::from_millis(200);
-                    while self.core.is_alive_raw(raw_pid) && Instant::now() < settle_dl {
-                        wait.pause(Duration::from_micros(100));
-                    }
-                    return Err(SpawnError::InitTimeout { timeout: budget });
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if self.core.inner.stopped.load(Ordering::Acquire) {
-                        return Err(SpawnError::VmStopped);
-                    }
-                    // The readiness answer was dropped unsent: the body ended
-                    // before it could report, so no ready process exists.
-                    let _ = self.core.exit_raw(raw_pid, "kill");
-                    return Err(SpawnError::InitFailed {
-                        reason: OwnedTerm::from_atom(Atom::known("noproc")),
-                    });
-                }
-            }
+            self.settle_readiness(raw_pid, &init_rx, budget, &mut wait)?;
         }
 
         self.shutdown_track.record_standalone(raw_pid);
