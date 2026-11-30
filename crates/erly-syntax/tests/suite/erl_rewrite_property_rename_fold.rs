@@ -28,7 +28,10 @@
 
 use erly_etf::Term;
 use erly_symbols::Atom;
-use erly_syntax::erl_ast::{Anno, BinOpKind, Clause, Expr, Form, FunRef, Module, SpecTarget};
+use erly_syntax::erl_ast::{
+    Anno, BinOpKind, Clause, Expr, Form, FunRef, Module, RecordFieldDecl, RecordFieldInit,
+    RecordFieldInitName, SpecTarget,
+};
 use erly_syntax::erl_rewrite::{
     ConstantFold, DesugarBooleanOps, Pass, RenameFunction, RenameModule, RewriteError, run_passes,
 };
@@ -618,12 +621,58 @@ fn rename_to_bif_called_in_a_guard_is_refused() {
 }
 
 #[test]
-fn rename_function_updates_on_load_and_only_self_qualified_specs() {
-    let on_load = |name: &str| Form::WildAttribute {
-        name: atom("on_load"),
-        value: Term::Tuple(vec![Term::Atom(atom(name)), Term::SmallInteger(0)]),
+fn rename_to_bif_used_in_a_record_default_is_refused() {
+    // `-record(r, {f = fun length/1}).` would resolve to the renamed local.
+    let record = Form::Record {
+        name: atom("r"),
+        fields: vec![RecordFieldDecl {
+            name: atom("f"),
+            default: Some(RecordFieldInit {
+                name: RecordFieldInitName::Named(atom("f")),
+                value: fun_ref(None, "length", 1),
+                anno: Anno::new(1),
+            }),
+            field_type: None,
+            anno: Anno::new(1),
+        }],
         anno: Anno::new(1),
     };
+    assert_rename_conflict(
+        rename_foo_to(
+            "length",
+            vec![record, function_form("foo", 1, vec![atom_expr("ok")])],
+        ),
+        "renaming onto a BIF referenced in a record default",
+    );
+}
+
+#[test]
+fn rename_to_modern_type_test_is_refused_while_the_legacy_guard_is_used() {
+    let guarded = Form::Function {
+        name: atom("foo"),
+        arity: 1,
+        clauses: vec![Clause {
+            patterns: vec![var_expr("X")],
+            guards: vec![vec![local_call("integer", vec![var_expr("X")])]],
+            body: vec![atom_expr("ok")],
+            anno: Anno::new(1),
+        }],
+        anno: Anno::new(1),
+    };
+    assert_rename_conflict(
+        rename_foo_to("is_integer", vec![guarded]),
+        "renaming onto the modern spelling of a legacy guard test",
+    );
+}
+
+#[test]
+fn rename_function_updates_on_load_and_only_self_qualified_specs() {
+    let on_load_with = |name: &str, zero: Term| Form::WildAttribute {
+        name: atom("on_load"),
+        value: Term::Tuple(vec![Term::Atom(atom(name)), zero]),
+        anno: Anno::new(1),
+    };
+    let on_load = |name: &str| on_load_with(name, Term::SmallInteger(0));
     let spec = |target| Form::Spec {
         target,
         name: atom("foo"),
@@ -662,6 +711,12 @@ fn rename_function_updates_on_load_and_only_self_qualified_specs() {
         panic!("expected spec");
     };
     assert_eq!(*name, atom("foo"), "another module's spec is left alone");
+    // The abstract format may carry the zero as a full integer term.
+    let out = rename(vec![
+        on_load_with("foo", Term::Integer(0)),
+        function_form("foo", 0, vec![atom_expr("ok")]),
+    ]);
+    assert_eq!(out.forms[0], on_load_with("bar", Term::Integer(0)));
 }
 
 #[test]

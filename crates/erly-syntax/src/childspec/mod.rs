@@ -72,9 +72,13 @@
 //! compiler emits between abstract format and Kernel Erlang). This
 //! crate walks the typed tree of `init/1` and reads the literal child
 //! specs straight off the IR, the same way a Rust const-evaluator
-//! reads literal arguments off an AST. Anything that is not a literal
-//! (a variable, a helper-call result, a runtime-built map) surfaces as
-//! [`Resolved::Unknown`] rather than a fabricated value.
+//! reads literal arguments off an AST. A spec built at run time from
+//! some literal and some computed parts (a map or tuple with a variable
+//! value) keeps its literal fields as `Known`; every field that is not a
+//! literal (a variable, a helper-call result) surfaces as
+//! [`Resolved::Unknown`] rather than a fabricated value. A map spec whose
+//! key set is not fully literal (an updated base map, a computed key) gets
+//! no OTP defaults for absent keys: those fields are `Unknown` too.
 //!
 //! ## Main entry points
 //!

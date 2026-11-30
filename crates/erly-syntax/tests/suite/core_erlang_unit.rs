@@ -1462,9 +1462,18 @@ fn binder_lists_must_hold_variables() {
         "c_try.evars",
     );
     assert_body_bad_shape(
+        try_with(vec![c_var_atom("X")], vec![c_var_atom("C")]),
+        "c_try.evars",
+    );
+    assert_body_bad_shape(
         try_with(
             vec![c_var_atom("X")],
-            vec![c_var_atom("C"), c_var_atom("R")],
+            vec![
+                c_var_atom("A"),
+                c_var_atom("B"),
+                c_var_atom("C"),
+                c_var_atom("D"),
+            ],
         ),
         "c_try.evars",
     );
@@ -1505,4 +1514,69 @@ fn bigint_variable_ids_that_fit_i64_decode_as_integers() {
         name_of(big(Sign::Positive, vec![0, 0, 0, 0, 0, 0, 0, 128])),
         VarName::BigInt(_)
     ));
+}
+
+#[test]
+fn compiler_shapes_with_two_exception_binders_and_nested_bases_decode() {
+    // `f(X) when length(X) > 0 -> yes; f(_) -> no.` compiles the guard to a
+    // try with two exception binders (`catch <T,R> -> false`).
+    let try_node = Term::Tuple(vec![
+        atom_term("c_try"),
+        nil(),
+        c_literal_atom("guard"),
+        proper_list(vec![c_var_atom("Try")]),
+        c_var_atom("Try"),
+        proper_list(vec![c_var_atom("T"), c_var_atom("R")]),
+        c_literal_atom("false"),
+    ]);
+    from_term(&module_with_body("m", "f", try_node)).expect("two exception binders decode");
+
+    // `~{'outer'=>X|~{'inner'=>X}~}~`: a map update whose base is a map.
+    let inner = c_map_with(
+        empty_map_literal(),
+        vec![Term::Tuple(vec![
+            atom_term("c_map_pair"),
+            nil(),
+            c_literal_atom("assoc"),
+            c_literal_atom("inner"),
+            c_var_atom("X"),
+        ])],
+    );
+    let outer = c_map_with(inner, vec![map_pair_with_op(c_literal_atom("assoc"))]);
+    from_term(&module_with_body("m", "f", outer)).expect("nested map base decodes");
+
+    // A record update whose base is another record expression.
+    let record = |arg: Term| {
+        Term::Tuple(vec![
+            atom_term("c_record"),
+            nil(),
+            arg,
+            c_literal_atom("r"),
+            nil(),
+        ])
+    };
+    let nested = record(record(c_var_atom("R")));
+    from_term(&module_with_body("m", "f", nested)).expect("nested record base decodes");
+}
+
+#[test]
+fn arity_accepts_u32_max_and_rejects_the_next_value() {
+    use erly_etf::{BigInt, Sign};
+    let fname = |digits: Vec<u8>| {
+        Term::Tuple(vec![
+            atom_term("c_var"),
+            nil(),
+            Term::Tuple(vec![
+                atom_term("big_fn"),
+                Term::BigInt(BigInt {
+                    sign: Sign::Positive,
+                    digits,
+                }),
+            ]),
+        ])
+    };
+    // 4294967295 = u32::MAX
+    from_term(&module_with_body("m", "f", fname(vec![0xff; 4]))).expect("u32::MAX arity");
+    // 4294967296 = u32::MAX + 1
+    assert_body_bad_shape(fname(vec![0, 0, 0, 0, 1]), "c_fname");
 }

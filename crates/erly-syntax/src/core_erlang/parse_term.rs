@@ -14,6 +14,7 @@ use crate::core_erlang::types::{
     CLetrec, CLiteral, CMap, CMapPair, COpaque, CPrimop, CReceive, CRecord, CRecordPair, CSeq,
     CTry, CTuple, CValues, CVar, Cerl, FunctionName, Module, VarName,
 };
+use crate::erl_ast::expect_integer_i64;
 use crate::nesting::{MAX_NESTING_DEPTH, Nesting};
 
 type Result<T> = std::result::Result<T, CoreErlangError>;
@@ -325,8 +326,15 @@ fn is_var(node: &Cerl) -> bool {
     matches!(node, Cerl::Var(_))
 }
 
-fn is_var_or_literal(node: &Cerl) -> bool {
-    is_var(node) || is_literal(node)
+/// A map base. `core_parse.hrl` declares a variable or literal, but the
+/// compiler also emits a nested map as the base of a chained update.
+fn is_map_base(node: &Cerl) -> bool {
+    is_var(node) || is_literal(node) || matches!(node, Cerl::Map(_))
+}
+
+/// A record base: a variable or literal, or a nested record expression.
+fn is_record_base(node: &Cerl) -> bool {
+    is_var(node) || is_literal(node) || matches!(node, Cerl::Record(_))
 }
 
 fn is_map_pair(node: &Cerl) -> bool {
@@ -507,8 +515,8 @@ fn decode_c_map(tuple: &[Term]) -> Result<Cerl> {
     let arg = decode_role(
         &tuple[2],
         "c_map.arg",
-        "c_var or c_literal",
-        is_var_or_literal,
+        "c_var, c_literal or c_map",
+        is_map_base,
     )
     .map(Box::new)?;
     let es = decode_role_list(&tuple[3], "c_map.es", "c_map_pair", is_map_pair)?;
@@ -571,8 +579,8 @@ fn decode_c_record(tuple: &[Term]) -> Result<Cerl> {
     let arg = decode_role(
         &tuple[2],
         "c_record.arg",
-        "c_var or c_literal",
-        is_var_or_literal,
+        "c_var, c_literal or c_record",
+        is_record_base,
     )
     .map(Box::new)?;
     let id = decode_role(&tuple[3], "c_record.id", "c_literal", is_literal).map(Box::new)?;
@@ -603,11 +611,12 @@ fn decode_c_try(tuple: &[Term]) -> Result<Cerl> {
     let vars = decode_role_list(&tuple[3], "c_try.vars", "c_var", is_var)?;
     let body = decode_cerl(&tuple[4]).map(Box::new)?;
     let evars = decode_role_list(&tuple[5], "c_try.evars", "c_var", is_var)?;
-    // core_lint requires exactly the class, reason and stacktrace binders.
-    if evars.len() != 3 {
+    // core_lint accepts three binders (class, reason, stacktrace); the
+    // compiler also emits two for a guard wrapped in try/catch.
+    if !matches!(evars.len(), 2 | 3) {
         return Err(CoreErlangError::BadShape {
             node: "c_try.evars",
-            detail: format!("expected 3 exception variables, got {}", evars.len()),
+            detail: format!("expected 2 or 3 exception variables, got {}", evars.len()),
         });
     }
     let handler = decode_cerl(&tuple[6]).map(Box::new)?;
@@ -652,9 +661,9 @@ fn decode_var_name(term: &Term) -> Result<VarName> {
         Term::SmallInteger(n) => Ok(VarName::Integer(i64::from(*n))),
         Term::Integer(n) => Ok(VarName::Integer(i64::from(*n))),
         // `VarName::Integer` is the one spelling of every id that fits i64.
-        Term::BigInt(b) => Ok(match bigint_to_i64(b) {
-            Some(n) => VarName::Integer(n),
-            None => VarName::BigInt(b.clone()),
+        Term::BigInt(b) => Ok(match expect_integer_i64(term, "c_var.name") {
+            Ok(n) => VarName::Integer(n),
+            Err(_) => VarName::BigInt(b.clone()),
         }),
         Term::Tuple(elems) if elems.len() == 2 => {
             // {Atom, Integer} -- c_fname shape.
@@ -792,30 +801,9 @@ fn decode_bool(term: &Term, field: &'static str) -> Result<bool> {
 
 /// Convert a term to u32 (for arities).
 fn term_to_u32(term: &Term) -> Option<u32> {
-    match term {
-        Term::SmallInteger(n) => Some(u32::from(*n)),
-        Term::Integer(n) => u32::try_from(*n).ok(),
-        Term::BigInt(b) => bigint_to_i64(b).and_then(|n| u32::try_from(n).ok()),
-        _ => None,
-    }
-}
-
-/// The value of a `BigInt` that fits in `i64`.
-fn bigint_to_i64(big: &erly_etf::BigInt) -> Option<i64> {
-    // Little-endian base-256 magnitude; bytes past the eighth must be zero.
-    if big.digits.iter().skip(8).any(|&d| d != 0) {
-        return None;
-    }
-    let magnitude = big
-        .digits
-        .iter()
-        .take(8)
-        .rev()
-        .fold(0u64, |acc, &d| (acc << 8) | u64::from(d));
-    match big.sign {
-        erly_etf::Sign::Positive => i64::try_from(magnitude).ok(),
-        erly_etf::Sign::Negative => i64::try_from(-i128::from(magnitude)).ok(),
-    }
+    expect_integer_i64(term, "arity")
+        .ok()
+        .and_then(|n| u32::try_from(n).ok())
 }
 
 /// Return the elements of a proper list, or None for improper/non-list.

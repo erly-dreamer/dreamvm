@@ -99,6 +99,7 @@
 
 mod anno;
 mod decode_helpers;
+pub(crate) use decode_helpers::expect_integer_i64;
 mod equivalence;
 mod error;
 mod expr;

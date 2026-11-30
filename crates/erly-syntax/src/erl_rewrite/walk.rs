@@ -24,7 +24,7 @@
 //!   true.
 
 use crate::erl_ast::{
-    Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter, RecordFieldInit,
+    Clause, Expr, Form, MapEntry, Module, Qualifier, ReceiveAfter, RecordFieldDecl, RecordFieldInit,
 };
 
 use crate::erl_rewrite::error::RewriteError;
@@ -137,9 +137,45 @@ fn walk_form(
                 anno,
             })
         }
+        // Record field defaults are expressions evaluated wherever the record
+        // is built, so a read-only scan must see them. Rewriting walks leave
+        // them alone.
+        Form::Record { name, fields, anno } if mode == FilterMode::IncludeGuards => {
+            Ok(Form::Record {
+                name,
+                fields: walk_record_defaults(fields, f, mode)?,
+                anno,
+            })
+        }
+        Form::NativeRecord { name, fields, anno } if mode == FilterMode::IncludeGuards => {
+            Ok(Form::NativeRecord {
+                name,
+                fields: walk_record_defaults(fields, f, mode)?,
+                anno,
+            })
+        }
         // All other form kinds carry no Expr positions worth rewriting.
         other => Ok(other),
     }
+}
+
+fn walk_record_defaults(
+    fields: Vec<RecordFieldDecl>,
+    f: &mut dyn FnMut(Expr) -> Result<Expr, RewriteError>,
+    mode: FilterMode,
+) -> Result<Vec<RecordFieldDecl>, RewriteError> {
+    fields
+        .into_iter()
+        .map(|mut field| {
+            if let Some(default) = field.default.take() {
+                field.default = Some(RecordFieldInit {
+                    value: walk_expr(default.value, f, mode)?,
+                    ..default
+                });
+            }
+            Ok(field)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

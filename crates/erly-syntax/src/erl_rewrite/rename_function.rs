@@ -34,9 +34,12 @@
 //!   [`RewriteError::RenameConflict`].
 //! - **No capture (BIF).** If `to`/`from.arity` is an auto-imported
 //!   `erlang` BIF that the module actually uses unqualified -- as a call
-//!   (including in a guard) or a `fun to/A` reference -- then introducing
-//!   a local `to`/`from.arity` via the rename would silently redirect
-//!   those uses from the BIF to the renamed function. The
+//!   (including in a guard or a record field default) or a `fun to/A`
+//!   reference -- then introducing a local `to`/`from.arity` via the rename
+//!   would silently redirect those uses from the BIF to the renamed
+//!   function. Renaming onto `is_integer/1` and the other modern type
+//!   tests is likewise refused while the module calls the legacy spelling
+//!   (`integer/1`), which a local definition would override. The
 //!   pass refuses with [`RewriteError::RenameConflict`] rather than
 //!   silently recapturing them. The auto-import set is transcribed from
 //!   OTP's `erl_internal:bif/2` (see [`crate::erl_rewrite::bif`]).
@@ -48,7 +51,7 @@
 //! Single-module by construction: callers in other modules that call
 //! `ThisModule:from.name/A` are not visible here.
 
-use crate::erl_ast::{Expr, Form, FunRef, Module, SpecTarget};
+use crate::erl_ast::{Expr, Form, FunRef, Module, SpecTarget, expect_integer_i64};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
@@ -162,9 +165,11 @@ impl RenameFunction {
         // Guard sequences are not rewritten, but a guard call of the target
         // would also be recaptured (`erl_lint` rejects a local function that
         // clashes with a guard BIF), so scan them without changing them.
-        let module = if reject_nonlocal_capture {
+        let module = if reject_nonlocal_capture || self.legacy_test_alias().is_some() {
             walk_module_exprs_and_guards(module, &mut |expr| {
-                if self.is_unqualified_target_use(&expr) {
+                if (reject_nonlocal_capture && self.is_unqualified_target_use(&expr))
+                    || self.is_legacy_alias_call(&expr)
+                {
                     return Err(self.nonlocal_capture_error());
                 }
                 Ok(expr)
@@ -175,6 +180,46 @@ impl RenameFunction {
 
         // Expression-level rename of call and fun-reference sites.
         walk_module_bodies_no_guards(module, &mut |expr| Ok(self.rename_expr(expr, &self_name)))
+    }
+
+    /// The pre-`is_` spelling of the type test the target names, when the
+    /// target is the modern spelling of one of OTP's legacy guard tests
+    /// (`integer/1` for `is_integer/1`, and so on; `erl_internal:old_type_test/2`).
+    fn legacy_test_alias(&self) -> Option<&str> {
+        let old = self.to.as_str().strip_prefix("is_")?;
+        let arity = if old == "record" { 2 } else { 1 };
+        let is_legacy = matches!(
+            old,
+            "integer"
+                | "float"
+                | "number"
+                | "atom"
+                | "list"
+                | "tuple"
+                | "pid"
+                | "reference"
+                | "port"
+                | "binary"
+                | "record"
+                | "function"
+        );
+        (is_legacy && arity == self.from.arity).then_some(old)
+    }
+
+    /// A call of the legacy spelling of the target's type test. A local
+    /// definition of the modern spelling overrides it in guards, which the
+    /// Erlang linter rejects. Guard position is not distinguished from body
+    /// position: a body call of a same-named local function is refused too.
+    fn is_legacy_alias_call(&self, expr: &Expr) -> bool {
+        let Some(old) = self.legacy_test_alias() else {
+            return false;
+        };
+        matches!(
+            expr,
+            Expr::Call { callee, args, .. }
+                if args.len() as u32 == self.from.arity
+                    && matches!(callee.as_ref(), Expr::Atom { value, .. } if value.as_str() == old)
+        )
     }
 
     /// An unqualified call or `fun To/A` reference that resolves to the
@@ -204,10 +249,10 @@ impl RenameFunction {
         RewriteError::RenameConflict {
             pass: "RenameFunction",
             reason: format!(
-                "renaming {}/{} to {}/{} would recapture unqualified call(s) to \
-                 {}/{} that currently resolve to a non-local binding (an \
-                 auto-imported BIF or an `-import`ed function); the rename would \
-                 silently redirect them to the renamed local function",
+                "renaming {}/{} to {}/{} would recapture unqualified use(s) of \
+                 {}/{} that currently resolve to an auto-imported BIF or a legacy \
+                 guard test; the rename would silently redirect them to the \
+                 renamed local function",
                 self.from.name, self.from.arity, self.to, self.from.arity, self.to, self.from.arity
             ),
         }
@@ -264,20 +309,18 @@ impl RenameFunction {
                 }
             }
             // `-on_load(from/0)`: the attribute value is `{Name, 0}`.
-            Form::WildAttribute { name, value, anno }
-                if name.as_str() == "on_load" && self.from.arity == 0 =>
-            {
-                let names_from = matches!(
-                    &value,
-                    Term::Tuple(items)
-                        if matches!(items.as_slice(),
-                            [Term::Atom(a), Term::SmallInteger(0)] if *a == self.from.name)
-                );
-                let value = if names_from {
-                    Term::Tuple(vec![Term::Atom(self.to.clone()), Term::SmallInteger(0)])
-                } else {
-                    value
-                };
+            Form::WildAttribute {
+                name,
+                mut value,
+                anno,
+            } if name.as_str() == "on_load" && self.from.arity == 0 => {
+                if let Term::Tuple(items) = &mut value
+                    && let [Term::Atom(a), zero] = items.as_mut_slice()
+                    && *a == self.from.name
+                    && expect_integer_i64(zero, "on_load").is_ok_and(|n| n == 0)
+                {
+                    *a = self.to.clone();
+                }
                 Form::WildAttribute { name, value, anno }
             }
             other => other,

@@ -55,8 +55,11 @@ pub enum Completeness {
 /// Each field is wrapped in [`Resolved`] to distinguish a statically-known
 /// literal value from a value that was non-literal (variable, call result,
 /// or an unrecognised term shape). OTP defaults are applied for optional
-/// map-form fields whose key is absent: those are encoded as
-/// `Known(default)`.
+/// map-form fields whose key is absent, encoded as `Known(default)`, only
+/// when the whole key set is known: a map built by updating another map,
+/// or with a computed key, leaves absent fields `Unknown`. The default
+/// `shutdown` also depends on the child type, so it is `Unknown` while the
+/// type is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpec {
     /// Child identifier. Any Erlang term; carried as [`Term`] because the

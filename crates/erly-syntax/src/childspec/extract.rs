@@ -154,8 +154,13 @@ impl ExtractCtx {
                 // binding and expression in one. It is split out so the
                 // common node costs one insert and one restore rather than
                 // the two bookkeeping vectors the multi-value form needs.
+                // A bound value that is itself a variable is resolved in the
+                // enclosing environment first (and a multi-value let resolves
+                // all of its values before installing any), so a later
+                // rebinding of the aliased name cannot be read through it.
                 if let [Cerl::Var(CVar { name, .. })] = vars.as_slice() {
-                    let saved = env.insert(name, arg.as_ref());
+                    let value = resolve(env, arg.as_ref());
+                    let saved = env.insert(name, value);
                     self.analyse_with_env(body, env);
                     restore_binding(env, name, saved);
                 } else {
@@ -164,13 +169,15 @@ impl ExtractCtx {
                     // is masked out of the environment so an outer binding
                     // of the same name cannot be read through the let.
                     let values = match arg.as_ref() {
-                        Cerl::Values(CValues { es, .. }) if es.len() == vars.len() => Some(es),
+                        Cerl::Values(CValues { es, .. }) if es.len() == vars.len() => {
+                            Some(es.iter().map(|e| resolve(env, e)).collect::<Vec<_>>())
+                        }
                         _ => None,
                     };
                     let mut saved: Vec<(&VarName, Option<&Cerl>)> = Vec::new();
                     for (i, v) in vars.iter().enumerate() {
                         if let Cerl::Var(CVar { name, .. }) = v {
-                            let old = match values.map(|es| &es[i]) {
+                            let old = match values.as_ref().map(|es| es[i]) {
                                 Some(value) => env.insert(name, value),
                                 None => env.remove(name),
                             };
@@ -341,9 +348,16 @@ impl ExtractCtx {
     /// Sibling elements continue to be processed regardless -- a single dynamic
     /// element does not suppress the literal neighbours.
     fn extract_cons_spine<'a>(&mut self, mut node: &'a Cerl, env: &HashMap<&'a VarName, &'a Cerl>) {
+        // A rebinding such as `L = [X | L]` would otherwise revisit the same
+        // cons forever.
+        let mut seen = std::collections::HashSet::new();
         loop {
             match node {
                 Cerl::Cons(cons) => {
+                    if !seen.insert(std::ptr::from_ref(node)) {
+                        self.mark_partial("cyclic child list");
+                        break;
+                    }
                     // The compiler SSA-names any non-literal compound (a Cerl::Map,
                     // a Cerl::Tuple, etc.) via a `c_let` wrapper, so the head is
                     // typically a `Cerl::Var` pointing into the let-binding env.
@@ -404,7 +418,7 @@ impl ExtractCtx {
             // Fully-literal: delegate to the existing term-level extractor.
             Cerl::Literal(CLiteral { val, .. }) => self.extract_one_child(val).ok(),
             // Partially-literal map: extract per-pair, Unknown for non-literal values.
-            Cerl::Map(CMap { arg, es, .. }) => Some(self.extract_partial_map_cerl(arg, es, env)),
+            Cerl::Map(CMap { arg, es, .. }) => self.extract_partial_map_cerl(arg, es, env),
             // Partially-literal 6-tuple: extract per-element.
             Cerl::Tuple(CTuple { es, .. }) if es.len() == 6 => {
                 Some(self.extract_partial_tuple_cerl(es, env))
@@ -423,28 +437,44 @@ impl ExtractCtx {
     /// literal map and every key is a literal atom. Otherwise an absent key
     /// may be supplied by the base or by a dynamic key, so it is `Unknown`;
     /// a dynamic key may also overwrite any present key, so every field is.
+    ///
+    /// Pairs apply in order. An exact (`:=`) pair on a key that is provably
+    /// absent raises `badkey` at run time, so no child exists: `None`.
     fn extract_partial_map_cerl<'a>(
         &self,
         base: &'a Cerl,
         pairs: &'a [Cerl],
         env: &HashMap<&'a VarName, &'a Cerl>,
-    ) -> ChildSpec {
+    ) -> Option<ChildSpec> {
         // Build a key->Option<&Term> map from the cerl pairs. Keys and values
         // each get env-resolved: a `Cerl::Var` bound to a literal atom key
         // (or literal value) yields Known; a Var bound to a non-literal (a
         // call, an unresolved Var) yields Unknown for that field.
         let mut map: HashMap<&str, Option<&Term>> = HashMap::new();
         let mut dynamic_key = false;
+        let closed_base = matches!(
+            resolve(env, base),
+            Cerl::Literal(CLiteral { val: Term::Map(m), .. }) if m.is_empty()
+        );
         for pair in pairs {
-            let Cerl::MapPair(CMapPair { key, val, .. }) = pair else {
+            let Cerl::MapPair(CMapPair { op, key, val, .. }) = pair else {
                 dynamic_key = true;
                 continue;
             };
+            let exact = matches!(
+                op.as_ref(),
+                Cerl::Literal(CLiteral { val: Term::Atom(a), .. }) if a.as_str() == "exact"
+            );
+            // Whether every earlier key is known, so absence is provable.
+            let absence_provable = closed_base && !dynamic_key;
             match resolve(env, key.as_ref()) {
                 Cerl::Literal(CLiteral {
                     val: Term::Atom(key_atom),
                     ..
                 }) => {
+                    if exact && absence_provable && !map.contains_key(key_atom.as_str()) {
+                        return None;
+                    }
                     let val_term = match resolve(env, val.as_ref()) {
                         Cerl::Literal(CLiteral { val: t, .. }) => Some(t),
                         _ => None,
@@ -452,7 +482,11 @@ impl ExtractCtx {
                     map.insert(key_atom.as_str(), val_term);
                 }
                 // A literal non-atom key can never be one of the spec keys.
-                Cerl::Literal(_) => {}
+                Cerl::Literal(_) => {
+                    if exact && absence_provable {
+                        return None;
+                    }
+                }
                 _ => dynamic_key = true,
             }
         }
@@ -469,10 +503,7 @@ impl ExtractCtx {
                 map.insert(field, None);
             }
         }
-        let closed_keys = matches!(
-            resolve(env, base),
-            Cerl::Literal(CLiteral { val: Term::Map(m), .. }) if m.is_empty()
-        );
+        let closed_keys = closed_base && !dynamic_key;
 
         let id = match map.get("id") {
             Some(Some(v)) => Resolved::Known((*v).clone()),
@@ -523,7 +554,7 @@ impl ExtractCtx {
             None => absent_default(closed_keys, false), // OTP default
         };
 
-        ChildSpec {
+        Some(ChildSpec {
             id,
             start,
             restart,
@@ -531,7 +562,7 @@ impl ExtractCtx {
             child_type,
             modules,
             significant,
-        }
+        })
     }
 
     /// Extract a child spec from a partially-literal `Cerl::Tuple` of length 6.
@@ -885,7 +916,7 @@ fn count_term_list_spine(term: &Term) -> Option<usize> {
 
 /// Resolve a `c_var` through the let-binding environment.
 ///
-/// Returns the node a variable chain ends at if it has a binding; returns the
+/// Returns the bound cerl node if the variable has a binding; returns the
 /// node itself otherwise (including for non-Var nodes). Keying on
 /// `&VarName` covers both user-visible atom names (`ChildSpecs`,
 /// `SupFlags`) and compiler-generated numeric ids (`_2` arrives as
@@ -893,18 +924,12 @@ fn count_term_list_spine(term: &Term) -> Option<usize> {
 /// compound expression via a `c_let` wrapper using a numeric id, so the
 /// integer-named case is the common one in supervisor `init/1` bodies.
 fn resolve<'a>(env: &HashMap<&VarName, &'a Cerl>, node: &'a Cerl) -> &'a Cerl {
-    // Follow alias chains (`let A = B`, `let B = <literal>`). A self-binding
-    // such as `let X = X` would never settle, so the walk is bounded by the
-    // number of bindings.
-    let mut node = node;
-    for _ in 0..=env.len() {
-        match node {
-            Cerl::Var(CVar { name, .. }) => match env.get(name) {
-                Some(&bound) => node = bound,
-                None => break,
-            },
-            _ => break,
-        }
+    // One step suffices: a `c_let` resolves an aliased value when it binds
+    // it, so a stored value is never a variable bound at that point.
+    if let Cerl::Var(CVar { name, .. }) = node
+        && let Some(&bound) = env.get(name)
+    {
+        return bound;
     }
     node
 }
@@ -1585,7 +1610,9 @@ mod tests {
 
     fn partial_map(base: Cerl, es: Vec<Cerl>) -> ChildSpec {
         let env: HashMap<&VarName, &Cerl> = HashMap::new();
-        ExtractCtx::default().extract_partial_map_cerl(&base, &es, &env)
+        ExtractCtx::default()
+            .extract_partial_map_cerl(&base, &es, &env)
+            .expect("map projects")
     }
 
     fn empty_map_base() -> Cerl {
@@ -1646,22 +1673,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_follows_alias_chains_and_terminates_on_self_binding() {
-        let a = VarName::Atom(Atom::known("A"));
-        let b = VarName::Atom(Atom::known("B"));
-        let a_var = ssa_var("A");
-        let b_var = ssa_var("B");
-        let value = lit_atom("v");
-        let mut env: HashMap<&VarName, &Cerl> = HashMap::new();
-        env.insert(&a, &b_var);
-        env.insert(&b, &value);
-        assert_eq!(resolve(&env, &a_var), &value);
-
-        env.insert(&a, &a_var);
-        assert_eq!(resolve(&env, &a_var), &a_var);
-    }
-
-    #[test]
     fn unsupported_multi_var_let_masks_outer_bindings() {
         // let <Specs> = [#{...}] in
         //   let <Specs, Other> = <not a c_values> in {ok, {#{}, Specs}}
@@ -1687,5 +1698,119 @@ mod tests {
         ctx.analyse_body(&node);
         assert!(ctx.specs.is_empty());
         assert!(matches!(ctx.completeness, Completeness::Partial(_)));
+    }
+
+    fn map_pair_op(op: &str, key: Cerl, val: Cerl) -> Cerl {
+        Cerl::MapPair(CMapPair {
+            anno: Vec::new(),
+            op: Box::new(lit_atom(op)),
+            key: Box::new(key),
+            val: Box::new(val),
+        })
+    }
+
+    /// Run `body` on a helper thread so a regression that loops forever
+    /// fails the test instead of hanging the suite.
+    fn within_timeout<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("child list extraction did not finish")
+    }
+
+    fn child_map(id: &str) -> Term {
+        Term::Map(vec![(
+            Term::Atom(Atom::known("id")),
+            Term::Atom(Atom::known(id)),
+        )])
+    }
+
+    fn let_one(name: &str, arg: Cerl, body: Cerl) -> Cerl {
+        Cerl::Let(CLet {
+            anno: Vec::new(),
+            vars: vec![ssa_var(name)],
+            arg: Box::new(arg),
+            body: Box::new(body),
+        })
+    }
+
+    #[test]
+    fn alias_bound_before_a_rebinding_keeps_its_old_value() {
+        // let L = [old] in let Alias = L in let L = [new | Alias] in {ok, {#{}, L}}
+        // Both children are present, and the walk terminates.
+        let specs = within_timeout(|| {
+            let new_head = lit_term(child_map("new"));
+            let cons = Cerl::Cons(CCons {
+                anno: Vec::new(),
+                hd: Box::new(new_head),
+                tl: Box::new(ssa_var("Alias")),
+            });
+            let node = let_one(
+                "L",
+                lit_term(proper_term_list(vec![child_map("old")])),
+                let_one(
+                    "Alias",
+                    ssa_var("L"),
+                    let_one("L", cons, cerl_supervisor_return(ssa_var("L"))),
+                ),
+            );
+            let mut ctx = ExtractCtx::default();
+            ctx.analyse_body(&node);
+            (ctx.specs.len(), ctx.completeness)
+        });
+        assert_eq!(specs, (2, Completeness::Complete));
+    }
+
+    #[test]
+    fn self_referential_child_list_is_partial_not_a_hang() {
+        // let L = [new | L] in {ok, {#{}, L}}: the tail names an unbound L.
+        let (specs, completeness) = within_timeout(|| {
+            let cons = Cerl::Cons(CCons {
+                anno: Vec::new(),
+                hd: Box::new(lit_term(child_map("new"))),
+                tl: Box::new(ssa_var("L")),
+            });
+            let node = let_one("L", cons, cerl_supervisor_return(ssa_var("L")));
+            let mut ctx = ExtractCtx::default();
+            ctx.analyse_body(&node);
+            (ctx.specs.len(), ctx.completeness)
+        });
+        assert_eq!(specs, 1);
+        assert!(matches!(completeness, Completeness::Partial(_)));
+    }
+
+    #[test]
+    fn exact_pair_on_an_absent_key_yields_no_child() {
+        // `#{}#{shutdown := I, id => ghost}` raises badkey on `shutdown`.
+        let env: HashMap<&VarName, &Cerl> = HashMap::new();
+        let base = empty_map_base();
+        let ctx = ExtractCtx::default();
+        let missing = [
+            map_pair_op("exact", lit_atom("shutdown"), ssa_var("I")),
+            map_pair_op("assoc", lit_atom("id"), lit_atom("ghost")),
+        ];
+        assert!(
+            ctx.extract_partial_map_cerl(&base, &missing, &env)
+                .is_none()
+        );
+
+        // After an assoc of the same key the exact update is fine.
+        let present = [
+            map_pair_op("assoc", lit_atom("shutdown"), lit_term(Term::Integer(1))),
+            map_pair_op("exact", lit_atom("shutdown"), ssa_var("I")),
+        ];
+        assert!(
+            ctx.extract_partial_map_cerl(&base, &present, &env)
+                .is_some()
+        );
+
+        // Over an unknown base the key may exist.
+        let var_base = ssa_var("Base");
+        assert!(
+            ctx.extract_partial_map_cerl(&var_base, &missing, &env)
+                .is_some()
+        );
     }
 }
