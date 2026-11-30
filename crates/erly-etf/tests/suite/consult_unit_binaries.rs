@@ -716,6 +716,31 @@ const ROUNDS_TO_INFINITY: &str = "1797693134862315807937289714053034150799341327
 const ROUNDS_TO_MAX: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791";
 
 #[test]
+fn a_standalone_sign_applies_to_the_number_after_it() {
+    assert_consults(&[
+        (
+            "<<+340282366920938463463374607431768211457:8>>.",
+            Term::Binary(vec![1]),
+        ),
+        (
+            "<<- 340282366920938463463374607431768211457:8>>.",
+            Term::Binary(vec![255]),
+        ),
+        ("<<+5>>.", Term::Binary(vec![5])),
+        ("<<- 5>>.", Term::Binary(vec![251])),
+        ("<<+16#FF>>.", Term::Binary(vec![255])),
+        ("<<-$a>>.", Term::Binary(vec![159])),
+        ("<<- $a>>.", Term::Binary(vec![159])),
+        ("<<+$a/utf8>>.", Term::Binary(b"a".to_vec())),
+        (
+            "<<- 1.5/float>>.",
+            Term::Binary(vec![191, 248, 0, 0, 0, 0, 0, 0]),
+        ),
+    ]);
+    assert_refuses(&["<<+ -5>>.", "<<- -5>>.", "<<+\"a\">>."]);
+}
+
+#[test]
 fn a_wide_integer_in_a_float_field_rounds_to_the_nearest_double() {
     let float = |value: &str, size: &str| format!("<<{value}{size}/float>>.");
     let cases = [
@@ -902,6 +927,10 @@ fn undefined_is_the_explicit_size_of_a_utf_segment() {
 
 #[test]
 fn a_string_is_one_field_per_character() {
+    // `"ab"` in two 524,288-bit fields fills the segment cap exactly.
+    let mut two_wide_fields = vec![0; 1 << 17];
+    two_wide_fields[(1 << 16) - 1] = b'a';
+    two_wide_fields[(1 << 17) - 1] = b'b';
     assert_consults(&[
         ("<<\"AB\"/integer>>.", Term::Binary(vec![65, 66])),
         ("<<\"AB\":16/integer>>.", Term::Binary(vec![0, 65, 0, 66])),
@@ -931,6 +960,7 @@ fn a_string_is_one_field_per_character() {
         ),
         ("<<\"\" \"\":16/integer>>.", Term::Binary(vec![])),
         ("<<\"A\":9/little>>.", bitstring(&[65, 0], 1)),
+        ("<<\"ab\":524288>>.", Term::Binary(two_wide_fields)),
         ("<<\"AB\":12/little>>.", Term::Binary(vec![65, 4, 32])),
     ]);
     // An empty string still validates its field.
@@ -943,6 +973,22 @@ fn a_string_is_one_field_per_character() {
         "<<\"a\"/utf8-unit:8>>.",
         "<<\"\" \"\"/binary>>.",
     ]);
+    // The segment cap counts every character's field: two 524,289-bit fields
+    // pass the per-field check but not the segment's.
+    assert_eq!(
+        parse_term(b"<<\"ab\":524289>>.").unwrap_err().kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: 1_048_578,
+            limit: 1 << 20,
+        }
+    );
+    assert_eq!(
+        parse_term(b"<<\"ab\":1048576>>.").unwrap_err().kind,
+        ParseErrorKind::BinarySegmentTooLarge {
+            bits: 2_097_152,
+            limit: 1 << 20,
+        }
+    );
 }
 
 #[test]

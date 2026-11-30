@@ -858,16 +858,7 @@ impl<'a> Parser<'a> {
                     TokenKind::Integer(s) | TokenKind::NegativeInteger(s) => s.as_str(),
                     _ => unreachable!(),
                 };
-                let parsed = split_integer_text(raw, line, col)?;
-                match parse_integer_i128(parsed) {
-                    Ok(Some(value)) => SegValue::Int { value, line, col },
-                    Ok(None) => SegValue::WideInt {
-                        value: parse_integer_value_bigint_from_parts(raw, parsed, line, col)?,
-                        line,
-                        col,
-                    },
-                    Err(()) => return Err(invalid_integer_digits(raw, parsed, line, col)),
-                }
+                segment_integer(raw, line, col)?
             }
             Some(TokenKind::Float(_) | TokenKind::NegativeFloat(_)) => {
                 let t = self.advance().unwrap();
@@ -881,22 +872,40 @@ impl<'a> Parser<'a> {
                     col: t.col,
                 }
             }
+            // A standalone unary sign (`+ 5`, `- 1.5`, `-$a`) applies to the
+            // number literal after it (`erl_parse:normalise/1`).
             Some(TokenKind::Plus | TokenKind::Minus)
                 if matches!(
                     self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                    Some(TokenKind::Float(_))
+                    Some(TokenKind::Integer(_) | TokenKind::Float(_) | TokenKind::CharLit(_))
                 ) =>
             {
                 let negative = matches!(self.advance().unwrap().kind, TokenKind::Minus);
                 let t = self.advance().unwrap();
-                let TokenKind::Float(raw) = &t.kind else {
-                    unreachable!()
-                };
-                let value = parse_float_value(raw, t.line, t.col)?.value();
-                SegValue::Float {
-                    value: if negative { -value } else { value },
-                    line: t.line,
-                    col: t.col,
+                let (line, col) = (t.line, t.col);
+                match &t.kind {
+                    TokenKind::Integer(raw) if negative => {
+                        segment_integer(&format!("-{raw}"), line, col)?
+                    }
+                    TokenKind::Integer(raw) => segment_integer(raw, line, col)?,
+                    TokenKind::Float(raw) => {
+                        let value = parse_float_value(raw, line, col)?.value();
+                        SegValue::Float {
+                            value: if negative { -value } else { value },
+                            line,
+                            col,
+                        }
+                    }
+                    TokenKind::CharLit(cp) => SegValue::Int {
+                        value: if negative {
+                            -i128::from(*cp)
+                        } else {
+                            i128::from(*cp)
+                        },
+                        line,
+                        col,
+                    },
+                    _ => unreachable!(),
                 }
             }
             Some(TokenKind::CharLit(_)) => {
@@ -1685,6 +1694,16 @@ fn emit_segment(
     let SegValue::Str { cps, line, col } = value else {
         return emit_field(buf, value, size, &specs);
     };
+    // The cap bounds the whole source segment, so check the expanded size of
+    // every character's field before emitting any of them.
+    let field_bits = match specs.ty.unwrap_or(SegType::Integer) {
+        ty @ SegType::Integer => Some(sized_bits(size, specs.unit, 8, ty, line, col)?),
+        ty @ SegType::Float => Some(sized_bits(size, specs.unit, 64, ty, line, col)?),
+        SegType::Binary | SegType::Utf8 | SegType::Utf16 | SegType::Utf32 => None,
+    };
+    if let Some(field_bits) = field_bits {
+        check_segment_bits(field_bits as u128 * cps.len() as u128, line, col)?;
+    }
     if cps.is_empty() {
         let probe = SegValue::Int {
             value: 0,
@@ -1890,18 +1909,24 @@ fn undefined_size(line: u32, col: u32) -> ParseError {
 /// Use a wide product so oversized requests report their effective bit count.
 fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, ParseError> {
     let effective = sz as u128 * unit as u128;
-    if effective > MAX_SEGMENT_BITS as u128 {
+    check_segment_bits(effective, line, col)?;
+    // Bounded by MAX_SEGMENT_BITS above, so the narrowing is exact.
+    Ok(effective as usize)
+}
+
+/// Refuse a segment that expands past [`MAX_SEGMENT_BITS`].
+fn check_segment_bits(bits: u128, line: u32, col: u32) -> Result<(), ParseError> {
+    if bits > MAX_SEGMENT_BITS as u128 {
         return Err(ParseError {
             line,
             col,
             kind: ParseErrorKind::BinarySegmentTooLarge {
-                bits: effective,
+                bits,
                 limit: MAX_SEGMENT_BITS,
             },
         });
     }
-    // Bounded by MAX_SEGMENT_BITS above, so the narrowing is exact.
-    Ok(effective as usize)
+    Ok(())
 }
 
 /// Emit the low `nbits` bits of an integer in the requested byte order. `le`
@@ -2073,6 +2098,20 @@ fn emit_utf(
         _ => unreachable!("emit_utf called with a non-utf type"),
     }
     Ok(())
+}
+
+/// An integer segment value: `i128` when it fits, else arbitrary precision.
+fn segment_integer<'a>(raw: &str, line: u32, col: u32) -> Result<SegValue<'a>, ParseError> {
+    let parsed = split_integer_text(raw, line, col)?;
+    match parse_integer_i128(parsed) {
+        Ok(Some(value)) => Ok(SegValue::Int { value, line, col }),
+        Ok(None) => Ok(SegValue::WideInt {
+            value: parse_integer_value_bigint_from_parts(raw, parsed, line, col)?,
+            line,
+            col,
+        }),
+        Err(()) => Err(invalid_integer_digits(raw, parsed, line, col)),
+    }
 }
 
 /// An explicit segment size, which must be a non-negative count.

@@ -91,8 +91,9 @@
 //! binary segment values, such as `<<<<1,2>>/binary, "ab":16>>`. A segment
 //! size is a literal integer, a character, `undefined`, or `all`, optionally
 //! in parentheses. Float values require `/float` and accept 16-, 32-, and
-//! 64-bit sizes. The 1,048,576-bit cap on each explicitly sized segment is
-//! stricter than OTP's limit. Unsupported segment forms return
+//! 64-bit sizes. The 1,048,576-bit cap on each explicitly sized segment,
+//! counting every character's field in a string segment, is stricter than
+//! OTP's limit. Unsupported segment forms return
 //! [`ParseErrorKind::BadBinarySegment`].
 
 mod error;
