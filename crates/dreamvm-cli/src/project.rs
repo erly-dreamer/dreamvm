@@ -513,6 +513,11 @@ pub(crate) fn cargo_binary_in(manifest: &Path, bin: Option<&str>) -> Option<Carg
     let bin = match bin {
         Some(bin) => bin.to_owned(),
         None => {
+            let default_run = doc
+                .get("package")
+                .and_then(|p| p.get("default-run"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned);
             let first_bin = doc
                 .get("bin")
                 .and_then(toml::Value::as_array)
@@ -521,7 +526,9 @@ pub(crate) fn cargo_binary_in(manifest: &Path, bin: Option<&str>) -> Option<Carg
                 .and_then(toml::Value::as_str)
                 .map(str::to_owned);
             let main_rs = manifest.parent()?.join("src/main.rs").is_file();
-            first_bin.or_else(|| package.clone().filter(|_| main_rs))?
+            default_run
+                .or(first_bin)
+                .or_else(|| package.clone().filter(|_| main_rs))?
         }
     };
     Some(CargoBinary {

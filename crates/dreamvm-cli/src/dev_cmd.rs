@@ -143,7 +143,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
 
-    // Check Rust-outer binary first if `Cargo.toml` defines a binary target and `mix.exs` is absent.
+    // Marker precedence: `mix.exs`, `gleam.toml`, `rebar.config`, a Cargo binary, then `dreamvm.toml`.
     let cargo_toml = root.join("Cargo.toml");
     let mix_exs = root.join("mix.exs");
     let gleam_toml = root.join("gleam.toml");
@@ -152,7 +152,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
 
     if mix_exs.is_file() {
         let src = std::fs::read_to_string(&mix_exs).unwrap_or_default();
-        let is_phoenix = src.contains(":phoenix") || has_phoenix_web_dir(&root.join("lib"));
+        let is_phoenix = src.contains("{:phoenix,") || has_phoenix_web_dir(&root.join("lib"));
         return Ok(DevTopology::BeamOuter {
             root,
             tool: BeamBuildTool::Mix { is_phoenix },
@@ -247,9 +247,19 @@ impl GlobalDevSession {
 /// Attaches the booted CLI `VmIsolate` + `Node` handle to the active `GlobalDevSession` so the
 /// background watcher and terminal shortcuts act directly on the live VM.
 pub fn attach_live_node_to_dev_session(vm: &VmIsolate, node: Node) {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let Ok(session) = ensure_global_dev_session(&cwd, &cwd) else {
-        return;
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            eprintln!("dreamvm dev: cannot read the current directory ({err}); live reload is off");
+            return;
+        }
+    };
+    let session = match ensure_global_dev_session(&cwd, &cwd) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}; live reload is off");
+            return;
+        }
     };
     let handle = LiveVmDevHandle {
         node,
@@ -266,6 +276,8 @@ pub fn attach_live_node_to_dev_session(vm: &VmIsolate, node: Node) {
 }
 
 /// Returns `true` when `dreamvm dev`, `DREAMVM_DEV=1`, or Mix `dreamvm iex` dev mode is active.
+/// Always `false` on builds or platforms without dynamic library loading, since dev reload
+/// swaps Rust crates as shared libraries.
 #[must_use]
 pub fn is_dev_mode_active() -> bool {
     if !DevReloadRegistry::is_dlopen_available() {
@@ -280,9 +292,12 @@ pub fn activate_implicit_mix_iex_dev_mode() {
     if !DevReloadRegistry::is_dlopen_available() {
         return;
     }
-    DEV_MODE_ACTIVE.store(true, Ordering::Release);
-    if let Ok(cwd) = std::env::current_dir() {
-        let _ = ensure_global_dev_session(&cwd, &cwd);
+    let session = std::env::current_dir()
+        .map_err(|err| format!("cannot read the current directory ({err})"))
+        .and_then(|cwd| ensure_global_dev_session(&cwd, &cwd));
+    match session {
+        Ok(_) => DEV_MODE_ACTIVE.store(true, Ordering::Release),
+        Err(err) => eprintln!("dreamvm dev: {err}; dev mode stays off"),
     }
 }
 
@@ -946,50 +961,17 @@ fn split_elixir_top_level_statements(src: &str) -> Vec<String> {
     let mut stmts = Vec::new();
     let mut cur = String::new();
     let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
-    let mut in_heredoc = false;
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
 
     while i < chars.len() {
-        if in_heredoc {
-            if i + 2 < chars.len() && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"'
-            {
-                cur.push_str("\"\"\"");
-                i += 3;
-                in_heredoc = false;
-            } else {
-                cur.push(chars[i]);
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if chars[i] == '\\' && i + 1 < chars.len() {
-                cur.push(chars[i]);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if chars[i] == q {
-                in_quote = None;
-            }
-            cur.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        if i + 2 < chars.len() && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"' {
-            in_heredoc = true;
-            cur.push_str("\"\"\"");
-            i += 3;
+        if let Some(end) = literal_end(&chars, i) {
+            cur.extend(&chars[i..end]);
+            i = end;
             continue;
         }
         let ch = chars[i];
         match ch {
-            '"' | '\'' => {
-                in_quote = Some(ch);
-                cur.push(ch);
-            }
             '(' | '[' | '{' => {
                 depth += 1;
                 cur.push(ch);
@@ -1032,34 +1014,44 @@ fn split_elixir_top_level_statements(src: &str) -> Vec<String> {
     stmts
 }
 
+/// End index (exclusive) of the string, charlist, quoted atom or `"""` heredoc
+/// starting at `chars[i]`, or `None` when no literal starts there. An
+/// unterminated literal runs to the end of input.
+fn literal_end(chars: &[char], i: usize) -> Option<usize> {
+    let open = *chars.get(i)?;
+    if open != '"' && open != '\'' {
+        return None;
+    }
+    let heredoc = open == '"' && chars[i..].starts_with(&['"', '"', '"']);
+    let mut j = i + if heredoc { 3 } else { 1 };
+    while j < chars.len() {
+        if chars[j] == '\\' {
+            j += 2;
+        } else if heredoc && chars[j..].starts_with(&['"', '"', '"']) {
+            return Some(j + 3);
+        } else if !heredoc && chars[j] == open {
+            return Some(j + 1);
+        } else {
+            j += 1;
+        }
+    }
+    Some(chars.len())
+}
+
 fn split_top_level_commas(src: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
     let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = in_quote {
-            if ch == '\\' && i + 1 < chars.len() {
-                cur.push(ch);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                in_quote = None;
-            }
-            cur.push(ch);
-            i += 1;
+        if let Some(end) = literal_end(&chars, i) {
+            cur.extend(&chars[i..end.min(chars.len())]);
+            i = end;
             continue;
         }
+        let ch = chars[i];
         match ch {
-            '"' | '\'' => {
-                in_quote = Some(ch);
-                cur.push(ch);
-            }
             '(' | '[' | '{' => {
                 depth += 1;
                 cur.push(ch);
@@ -1083,28 +1075,17 @@ fn split_top_level_commas(src: &str) -> Vec<String> {
 
 fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
     let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
     let chars: Vec<char> = src.chars().collect();
     let mut byte_pos = 0usize;
     let mut i = 0usize;
     while i < chars.len() {
-        let ch = chars[i];
-        let ch_bytes = ch.len_utf8();
-        if let Some(q) = in_quote {
-            if ch == '\\' && i + 1 < chars.len() {
-                byte_pos += ch_bytes + chars[i + 1].len_utf8();
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                in_quote = None;
-            }
-            byte_pos += ch_bytes;
-            i += 1;
+        if let Some(end) = literal_end(&chars, i) {
+            byte_pos += chars[i..end].iter().map(|c| c.len_utf8()).sum::<usize>();
+            i = end;
             continue;
         }
+        let ch = chars[i];
         match ch {
-            '"' | '\'' => in_quote = Some(ch),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             ':' if depth == 0 => {
@@ -1122,7 +1103,7 @@ fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
             }
             _ => {}
         }
-        byte_pos += ch_bytes;
+        byte_pos += ch.len_utf8();
         i += 1;
     }
     None
@@ -1145,30 +1126,18 @@ fn normalize_elixir_atom_or_alias(tok: &str) -> String {
 
 fn canonicalize_ws(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
-    let mut in_quote: Option<char> = None;
     let mut prev_ws = false;
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        let ch = chars[i];
-        if let Some(q) = in_quote {
-            out.push(ch);
-            if ch == '\\' && i + 1 < chars.len() {
-                out.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            if ch == q {
-                in_quote = None;
-            }
-            i += 1;
+        if let Some(end) = literal_end(&chars, i) {
+            out.extend(&chars[i..end]);
+            prev_ws = false;
+            i = end;
             continue;
         }
-        if ch == '"' || ch == '\'' {
-            in_quote = Some(ch);
-            prev_ws = false;
-            out.push(ch);
-        } else if ch.is_whitespace() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
             if !prev_ws {
                 out.push(' ');
                 prev_ws = true;
@@ -1185,198 +1154,70 @@ fn canonicalize_ws(src: &str) -> String {
 fn parse_erlang_dot_config_snapshot(
     source: &str,
 ) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
-    let body = source.trim().trim_end_matches('.').trim();
-    if !(body.starts_with('[') && body.ends_with(']')) {
-        return Err("invalid Erlang .config root list".to_owned());
+    fn braced(term: &str) -> Option<&str> {
+        let t = term.trim();
+        t.strip_prefix('{')?.strip_suffix('}')
     }
+    fn bracketed(term: &str) -> Option<&str> {
+        let t = term.trim();
+        t.strip_prefix('[')?.strip_suffix(']')
+    }
+    fn shape_error(entry: &str, expected: &str) -> String {
+        format!(
+            "invalid Erlang .config entry `{}`: expected {expected}",
+            entry.trim()
+        )
+    }
+
+    let body = source.trim().trim_end_matches('.').trim();
+    let Some(entries) = bracketed(body) else {
+        return Err(
+            "invalid Erlang .config root: expected a list like `[{app, [{key, value}]}].`"
+                .to_owned(),
+        );
+    };
     let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for app_entry in split_top_level_commas(&body[1..body.len() - 1]) {
-        let t = app_entry.trim();
-        if !(t.starts_with('{') && t.ends_with('}')) {
-            continue;
-        }
-        let inner = split_top_level_commas(&t[1..t.len() - 1]);
-        if inner.len() != 2 {
-            continue;
-        }
-        let app = inner[0].trim().trim_matches('\'').to_owned();
-        let kvs = inner[1].trim();
-        if !(kvs.starts_with('[') && kvs.ends_with(']')) {
-            continue;
-        }
-        let app_map = out.entry(app).or_default();
-        for kv in split_top_level_commas(&kvs[1..kvs.len() - 1]) {
-            let kt = kv.trim();
-            if kt.starts_with('{') && kt.ends_with('}') {
-                let pair = split_top_level_commas(&kt[1..kt.len() - 1]);
-                if pair.len() == 2 {
-                    app_map.insert(
-                        pair[0].trim().trim_matches('\'').to_owned(),
-                        canonicalize_ws(pair[1].trim()),
-                    );
-                }
-            }
+    for app_entry in split_top_level_commas(entries) {
+        let inner = braced(&app_entry)
+            .map(split_top_level_commas)
+            .filter(|inner| inner.len() == 2)
+            .ok_or_else(|| shape_error(&app_entry, "`{app, [{key, value}]}`"))?;
+        let kvs = bracketed(&inner[1])
+            .ok_or_else(|| shape_error(&app_entry, "`{app, [{key, value}]}`"))?;
+        let app_map = out
+            .entry(inner[0].trim().trim_matches('\'').to_owned())
+            .or_default();
+        for kv in split_top_level_commas(kvs) {
+            let pair = braced(&kv)
+                .map(split_top_level_commas)
+                .filter(|pair| pair.len() == 2)
+                .ok_or_else(|| shape_error(&kv, "`{key, value}`"))?;
+            app_map.insert(
+                pair[0].trim().trim_matches('\'').to_owned(),
+                canonicalize_ws(pair[1].trim()),
+            );
         }
     }
     Ok(out)
 }
 
-/// Converts a parsed Elixir/Erlang config expression into an [`OwnedTerm`] for live
-/// `application:set_env/3` and `Mod:config_change/3` calls on `node`.
-#[must_use]
-pub fn config_expr_to_owned_term(expr: &str, node: Option<&Node>) -> OwnedTerm {
+/// Evaluates a config value expression on `node` for live
+/// `application:set_env/3` and `Mod:config_change/3` calls.
+///
+/// # Errors
+///
+/// Returns a message naming the expression when `Code.eval_string/1` fails or
+/// times out; the caller keeps the previous configuration.
+pub fn config_expr_to_owned_term(expr: &str, node: &Node) -> Result<OwnedTerm, String> {
     let t = expr.trim();
-    if let Some(n) = node
-        && let Ok((evaluated, _bindings)) = n.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
-            "Elixir.Code",
-            "eval_string",
-            &[t.to_owned()],
-            Duration::from_secs(2),
-        )
-    {
-        return evaluated;
-    }
-    parse_static_elixir_term(t)
-}
-
-fn parse_static_elixir_term(expr: &str) -> OwnedTerm {
-    let t = expr.trim();
-    if t == "true" {
-        return OwnedTerm::from_atom(Atom::known("true"));
-    }
-    if t == "false" {
-        return OwnedTerm::from_atom(Atom::known("false"));
-    }
-    if t == "nil" {
-        return OwnedTerm::from_atom(Atom::known("nil"));
-    }
-    if let Ok(int_val) = t.replace('_', "").parse::<i64>() {
-        return OwnedTerm::from_i64(int_val);
-    }
-    if let Ok(float_val) = t.replace('_', "").parse::<f64>()
-        && let Ok(term) = OwnedTerm::encode(&float_val)
-    {
-        return term;
-    }
-    if let Some(atom_name) = t.strip_prefix(':') {
-        let clean = atom_name.trim_matches('"');
-        if let Ok(a) = Atom::from_utf8(clean.as_bytes()) {
-            return OwnedTerm::from_atom(a);
-        }
-    }
-    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
-        let unescaped = unescape_elixir_string(&t[1..t.len() - 1]);
-        if let Ok(term) = OwnedTerm::encode(&unescaped) {
-            return term;
-        }
-    }
-    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
-        let inner = unescape_elixir_string(&t[1..t.len() - 1]);
-        let chars: Vec<OwnedTerm> = inner
-            .chars()
-            .map(|c| OwnedTerm::from_i64(i64::from(u32::from(c))))
-            .collect();
-        if let Ok(term) = OwnedTerm::encode(&chars) {
-            return term;
-        }
-    }
-    if t.starts_with("%{") && t.ends_with('}') {
-        let inner = t[2..t.len() - 1].trim();
-        #[allow(clippy::mutable_key_type)]
-        let mut pairs: HashMap<OwnedTerm, OwnedTerm> = HashMap::new();
-        for item in split_top_level_commas(inner) {
-            let it = item.trim();
-            if it.is_empty() {
-                continue;
-            }
-            if let Some((k, v)) = split_top_level_kw_pair(it) {
-                if let Ok(ka) = Atom::from_utf8(k.as_bytes()) {
-                    pairs.insert(OwnedTerm::from_atom(ka), parse_static_elixir_term(&v));
-                }
-            } else if let Some((k_raw, v_raw)) = it.split_once("=>") {
-                pairs.insert(
-                    parse_static_elixir_term(k_raw.trim()),
-                    parse_static_elixir_term(v_raw.trim()),
-                );
-            }
-        }
-        if let Ok(term) = OwnedTerm::encode(&pairs) {
-            return term;
-        }
-    }
-    if t.starts_with('[') && t.ends_with(']') {
-        let inner = t[1..t.len() - 1].trim();
-        let mut elems: Vec<OwnedTerm> = Vec::new();
-        for item in split_top_level_commas(inner) {
-            let it = item.trim();
-            if it.is_empty() {
-                continue;
-            }
-            if let Some((k, v)) = split_top_level_kw_pair(it) {
-                let k_atom = Atom::from_utf8(k.as_bytes()).unwrap_or_else(|_| Atom::known("key"));
-                let v_term = parse_static_elixir_term(&v);
-                if let Ok(tup) = OwnedTerm::encode(&(OwnedTerm::from_atom(k_atom), v_term)) {
-                    elems.push(tup);
-                }
-            } else {
-                elems.push(parse_static_elixir_term(it));
-            }
-        }
-        if let Ok(term) = OwnedTerm::encode(&elems) {
-            return term;
-        }
-    }
-    if t.starts_with('{') && t.ends_with('}') {
-        let inner = t[1..t.len() - 1].trim();
-        let elems: Vec<OwnedTerm> = split_top_level_commas(inner)
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| parse_static_elixir_term(s.trim()))
-            .collect();
-        // Convert Vec<OwnedTerm> to BEAM tuple via `erlang:list_to_tuple/1` shape or small arity!
-        return match elems.as_slice() {
-            [] => OwnedTerm::encode(&()).unwrap_or_else(|_| OwnedTerm::from_i64(0)),
-            [a] => OwnedTerm::encode(&(a.clone(),)).unwrap_or_else(|_| a.clone()),
-            [a, b] => OwnedTerm::encode(&(a.clone(), b.clone())).unwrap_or_else(|_| a.clone()),
-            [a, b, c] => {
-                OwnedTerm::encode(&(a.clone(), b.clone(), c.clone())).unwrap_or_else(|_| a.clone())
-            }
-            [a, b, c, d] => OwnedTerm::encode(&(a.clone(), b.clone(), c.clone(), d.clone()))
-                .unwrap_or_else(|_| a.clone()),
-            _ => OwnedTerm::encode(&elems).unwrap_or_else(|_| OwnedTerm::from_i64(0)),
-        };
-    }
-    let normalized = normalize_elixir_atom_or_alias(t);
-    Atom::from_utf8(normalized.as_bytes())
-        .map(OwnedTerm::from_atom)
-        .unwrap_or_else(|_| OwnedTerm::from_atom(Atom::known("undefined")))
-}
-
-fn unescape_elixir_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if chars[i] == '\\' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\'' => out.push('\''),
-                '\\' => out.push('\\'),
-                other => {
-                    out.push('\\');
-                    out.push(other);
-                }
-            }
-            i += 2;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
-    }
-    out
+    node.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
+        "Elixir.Code",
+        "eval_string",
+        &[t.to_owned()],
+        Duration::from_secs(2),
+    )
+    .map(|(value, _bindings)| value)
+    .map_err(|err| format!("cannot evaluate config value `{t}`: {err}"))
 }
 
 fn extract_binary_bytes(
@@ -1724,7 +1565,7 @@ fn apply_env_mutation(
     let kt = OwnedTerm::from_atom(ka);
     match value_expr {
         Some(v_expr) => {
-            let vt = config_expr_to_owned_term(v_expr, Some(node));
+            let vt = config_expr_to_owned_term(v_expr, node)?;
             eval_expect_ok(
                 node,
                 "application",
@@ -2966,11 +2807,19 @@ fn run_beam_outer(
     let overlay_arc = overlay.map(Arc::new);
     let overlay_bg = overlay_arc.clone();
 
-    let _watcher = std::thread::Builder::new()
+    let watcher = match std::thread::Builder::new()
         .name("dreamvm-dev-watcher".into())
         .spawn(move || {
             beam_outer_watch_loop(&root_bg, tool, &session_bg, overlay_bg.as_deref(), &stop_bg);
-        });
+        }) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!(
+                "dreamvm dev: cannot start the file watcher ({err}); changes will not reload"
+            );
+            None
+        }
+    };
 
     let non_shell = args
         .runner_args
@@ -2981,7 +2830,14 @@ fn run_beam_outer(
     }
 
     let prev_cwd = std::env::current_dir().ok();
-    let _ = std::env::set_current_dir(root);
+    if let Err(err) = std::env::set_current_dir(root) {
+        stop_watcher.store(true, Ordering::Release);
+        eprintln!(
+            "dreamvm dev: cannot enter the project directory {}: {err}",
+            root.display()
+        );
+        return ExitCode::FAILURE;
+    }
 
     // The VM runs in this process, so the project context and `--port` reach
     // it as `-env` flags.
@@ -3020,7 +2876,7 @@ fn run_beam_outer(
                 flags.extend(args.runner_args.clone());
             } else if let Some(pkg) = parse_gleam_package_name(root) {
                 flags.push("-eval".to_owned());
-                flags.push(format!("_ = application:ensure_all_started('{pkg}')."));
+                flags.push(ensure_started_eval(&pkg));
             }
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
         }
@@ -3031,7 +2887,7 @@ fn run_beam_outer(
             } else {
                 for app in discover_rebar3_app_names(root) {
                     flags.push("-eval".to_owned());
-                    flags.push(format!("_ = application:ensure_all_started('{app}')."));
+                    flags.push(ensure_started_eval(&app));
                 }
             }
             dreamvm_runner::run_as_erl_tool_with_bundle("erl", flags, bundle, false)
@@ -3044,25 +2900,43 @@ fn run_beam_outer(
     };
 
     stop_watcher.store(true, Ordering::Release);
-    if let Some(prev) = prev_cwd {
-        let _ = std::env::set_current_dir(prev);
+    if let Some(prev) = prev_cwd
+        && let Err(err) = std::env::set_current_dir(&prev)
+    {
+        eprintln!("dreamvm dev: cannot return to {}: {err}", prev.display());
     }
+    drop(watcher);
     exit
+}
+
+/// An `erl -eval` expression that starts `app` and reports a failed start on
+/// stderr instead of discarding it.
+fn ensure_started_eval(app: &str) -> String {
+    format!(
+        "case application:ensure_all_started('{app}') of {{ok, _}} -> ok; \
+         {{error, Reason}} -> io:format(standard_error, \
+         \"dreamvm dev: cannot start application {app}: ~p~n\", [Reason]) end."
+    )
 }
 
 fn sync_companion_modules_to_dev_ebin(
     root: &Path,
     leaves: &[DiscoveredLeafCrate],
 ) -> Option<PathBuf> {
-    let project = crate::project::Project::discover_in(
+    let project = match crate::project::Project::discover_in(
         root,
         None,
         None,
         false,
         dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
-    )
-    .ok()
-    .flatten()?;
+    ) {
+        Ok(Some(project)) => project,
+        Ok(None) => return None,
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}");
+            return None;
+        }
+    };
     match project.write_companions(leaves) {
         Ok(ebin) => ebin,
         Err(err) => {
@@ -3122,19 +2996,26 @@ fn snapshot_beam_outputs(root: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
         root.join("_build/default/lib"),
         root.join("ebin"),
     ] {
-        collect_beam_files(&base, &mut out);
+        collect_beam_files(&base, 0, &mut out);
     }
     out
 }
 
-fn collect_beam_files(dir: &Path, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+/// Directory depth past which the watcher snapshots stop descending, so a
+/// symlink cycle in a build tree cannot recurse without end.
+const MAX_WATCH_DEPTH: usize = 16;
+
+fn collect_beam_files(dir: &Path, depth: usize, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+    if depth > MAX_WATCH_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_beam_files(&p, out);
+            collect_beam_files(&p, depth + 1, out);
         } else if p.extension().is_some_and(|e| e == "beam")
             && let Ok(meta) = entry.metadata()
             && let Ok(mtime) = meta.modified()
@@ -3156,12 +3037,7 @@ fn beam_outer_watch_loop(
     let mut beam_out_stamps = snapshot_beam_outputs(root);
     let mut config_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
     let mut config_values = read_all_configs(&root.join("config")).unwrap_or_default();
-    let mut dep_manifest_stamp = snapshot_files_mtimes(&[
-        root.join("mix.exs"),
-        root.join("mix.lock"),
-        root.join("gleam.toml"),
-        root.join("rebar.config"),
-    ]);
+    let mut dep_manifest_stamp = snapshot_files_mtimes(&dep_manifest_files(root));
     let mut known_ebins: BTreeSet<PathBuf> = discover_new_dep_ebins(root, &BTreeSet::new())
         .into_iter()
         .map(|(_, p)| p)
@@ -3183,10 +3059,16 @@ fn beam_outer_watch_loop(
                     &session.cargo_target_dir,
                 ) {
                     Ok(cdylib_path) => {
-                        if let Ok(report) = session
+                        let loaded = session
                             .registry
-                            .load_crate_generation(&leaf.package_name, &cdylib_path)
-                        {
+                            .load_crate_generation(&leaf.package_name, &cdylib_path);
+                        if let Err(err) = &loaded {
+                            eprintln!(
+                                "[dreamvm dev] failed to load `{}`: {err} - keeping previous generation active",
+                                leaf.package_name
+                            );
+                        }
+                        if let Ok(report) = loaded {
                             if let Some(companion_ebin) =
                                 sync_companion_modules_to_dev_ebin(root, &leaves)
                                 && let Some(live) = session.live_vm_handle()
@@ -3339,12 +3221,7 @@ fn beam_outer_watch_loop(
         }
 
         // 3. Watch `mix.exs` / `gleam.toml` / `rebar.config` -> background `deps` build & live ebin hot-mounting!
-        let next_deps = snapshot_files_mtimes(&[
-            root.join("mix.exs"),
-            root.join("mix.lock"),
-            root.join("gleam.toml"),
-            root.join("rebar.config"),
-        ]);
+        let next_deps = snapshot_files_mtimes(&dep_manifest_files(root));
         if next_deps != dep_manifest_stamp {
             dep_manifest_stamp = next_deps;
             eprintln!(
@@ -3779,7 +3656,7 @@ fn snapshot_rust_outer_inputs(root: &Path, bin_name: &str) -> BTreeMap<PathBuf, 
         collect_shallow_mtimes(root, &["rs"], &mut stamps);
     }
     for dir in extra_dirs {
-        collect_mtimes(&dir, &["rs"], &mut stamps);
+        collect_mtimes(&dir, 0, &["rs"], &mut stamps);
     }
     stamps.extend(snapshot_files_mtimes(&watched_files));
     stamps
@@ -4654,11 +4531,19 @@ fn cargo_build_outer_bin(
 
 fn snapshot_tree_mtimes(dir: &Path, extensions: &[&str]) -> BTreeMap<PathBuf, (u64, SystemTime)> {
     let mut map = BTreeMap::new();
-    collect_mtimes(dir, extensions, &mut map);
+    collect_mtimes(dir, 0, extensions, &mut map);
     map
 }
 
-fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+fn collect_mtimes(
+    dir: &Path,
+    depth: usize,
+    extensions: &[&str],
+    out: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
+) {
+    if depth > MAX_WATCH_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -4669,7 +4554,7 @@ fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut BTreeMap<PathBuf, (
             if name == "target" || name == "_build" || name == ".git" {
                 continue;
             }
-            collect_mtimes(&path, extensions, out);
+            collect_mtimes(&path, depth + 1, extensions, out);
         } else if path
             .extension()
             .and_then(|e| e.to_str())
@@ -4680,6 +4565,20 @@ fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut BTreeMap<PathBuf, (
             out.insert(path, (meta.len(), mtime));
         }
     }
+}
+
+/// Manifests and lockfiles whose change triggers a dependency rebuild.
+fn dep_manifest_files(root: &Path) -> Vec<PathBuf> {
+    [
+        "mix.exs",
+        "mix.lock",
+        "gleam.toml",
+        "manifest.toml",
+        "rebar.config",
+        "rebar.lock",
+    ]
+    .map(|name| root.join(name))
+    .to_vec()
 }
 
 fn snapshot_files_mtimes(files: &[PathBuf]) -> BTreeMap<PathBuf, (u64, SystemTime)> {

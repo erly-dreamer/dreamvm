@@ -37,7 +37,10 @@ $ dreamvm dev
 - **Rust-outer projects** (`Cargo.toml` with `src/main.rs` or `[[bin]]`):
   `dreamvm` supervises your binary, reloads embedded BEAM modules and leaf
   crates in process, and hands listening TCP sockets across background host
-  rebuilds when `src/main.rs` changes.
+  rebuilds when `src/main.rs` changes. With several `[[bin]]` targets it runs
+  the package's `default-run` binary, else the first `[[bin]]`. A virtual
+  workspace root has no binary of its own: point `dreamvm dev` at the member
+  crate's directory.
 
 Running `dreamvm iex -S mix` inside a Mix project activates the same
 source-building Rustler loader for `:erlang.load_nif/2`.
@@ -124,7 +127,7 @@ struct QuoteCache {
 ## Reload configuration and dependencies without restarting
 
 Saving `config/config.exs`, `config/dev.exs`, or `config/runtime.exs` parses
-the updated configuration in a throwaway sandbox and applies the minimum
+the updated configuration as text, evaluates changed values on the running node, and applies the minimum
 required action:
 
 1. **Live `config_change/3`:** applications that implement OTP's

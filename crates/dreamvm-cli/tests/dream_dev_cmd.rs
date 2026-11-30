@@ -24,7 +24,15 @@ use dreamvm_cli::dev_cmd::{
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::DevCompileDiagnostic;
 use dreamvm_host_runtime::{ShutdownOutcome, Vm, VmConfig};
-use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation, output_bounded};
+
+/// Config values are evaluated with `Code.eval_string/1`, so live VMs need Elixir.
+fn elixir_lib_dir() -> std::path::PathBuf {
+    ElixirInstallation::discover()
+        .expect("mise-selected Elixir install is required")
+        .root()
+        .join("lib")
+}
 use erly_symbols::Atom;
 
 #[test]
@@ -503,6 +511,7 @@ stop(_State) ->
         VmConfig::new()
             .enable_dev_reload()
             .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
             .library_dir(tmp.path())
             .start_application("live_cfg_app")
             .start_application("bounced_app"),
@@ -703,6 +712,7 @@ stop(_State) -> ok.
         VmConfig::new()
             .enable_dev_reload()
             .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
             .library_dir(tmp.path())
             .start_application("fail_cb_app")
             .start_application("fail_bounce_app"),
@@ -1008,6 +1018,7 @@ config_change(Changed, New, Removed) ->
         VmConfig::new()
             .enable_dev_reload()
             .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
             .library_dir(tmp.path())
             .start_application("stdlib"),
     )
@@ -1195,6 +1206,7 @@ fn discover_live_config_metadata_handles_ez_archives_non_existing_and_unreadable
         VmConfig::new()
             .enable_dev_reload()
             .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
             .library_dir(tmp.path())
             .start_application("stdlib"),
     )
@@ -1377,6 +1389,7 @@ get_file(Path) ->
         VmConfig::new()
             .enable_dev_reload()
             .library_dir(otp.root().join("lib"))
+            .library_dir(elixir_lib_dir())
             .library_dir(tmp.path())
             .start_application("stdlib"),
     )
@@ -1497,5 +1510,65 @@ fn dev_gives_a_beam_outer_vm_the_project_context() {
         stdout.contains("CONTEXT=dev dreamvm.toml"),
         "stdout:\n{stdout}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn config_snapshot_keeps_heredoc_and_quoted_text_with_commas_and_quotes_intact() {
+    let src = "config :my_app, banner: \"\"\"\nit's a, \"quoted\"   banner\n\"\"\", port: 4000\n";
+    let snap = parse_elixir_config_snapshot(src).expect("parse heredoc config");
+    let app = &snap["my_app"];
+    assert_eq!(app["port"], "4000");
+    assert!(
+        app["banner"].contains("it's a, \"quoted\"   banner"),
+        "heredoc text must survive splitting and whitespace normalization: {app:?}"
+    );
+}
+
+#[test]
+fn erlang_dot_config_reports_malformed_entries_instead_of_dropping_them() {
+    let ok = parse_elixir_config_snapshot("[{my_app, [{port, 4000}, {mode, dev}]}].\n")
+        .expect("parse well-formed .config");
+    assert_eq!(ok["my_app"]["port"], "4000");
+
+    let bad_entry = parse_elixir_config_snapshot("[{my_app, [{port, 4000}, oops]}].\n");
+    let err = bad_entry.expect_err("a non-tuple option must be rejected");
+    assert!(err.contains("oops"), "error names the entry: {err}");
+
+    let bad_app = parse_elixir_config_snapshot("[{my_app}].\n");
+    assert!(bad_app.is_err());
+}
+
+#[test]
+fn topology_honors_cargo_default_run_and_phoenix_dependency_tuple() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let rust_dir = tmp.path().join("two_bins");
+    std::fs::create_dir_all(rust_dir.join("src")).expect("mkdir");
+    std::fs::write(
+        rust_dir.join("Cargo.toml"),
+        "[package]\nname = \"two_bins\"\nversion = \"0.1.0\"\ndefault-run = \"second\"\n\
+         [[bin]]\nname = \"first\"\npath = \"src/first.rs\"\n\
+         [[bin]]\nname = \"second\"\npath = \"src/second.rs\"\n",
+    )
+    .expect("write Cargo.toml");
+    match detect_project_topology(&rust_dir).expect("detect") {
+        DevTopology::RustOuter { bin_name, .. } => assert_eq!(bin_name, "second"),
+        other => panic!("expected Rust-outer, got {other:?}"),
+    }
+
+    let mix_dir = tmp.path().join("plain_mix");
+    std::fs::create_dir_all(&mix_dir).expect("mkdir");
+    std::fs::write(
+        mix_dir.join("mix.exs"),
+        "# phoenix is mentioned: :phoenix\ndefmodule P.MixProject do\n  def deps, do: []\nend\n",
+    )
+    .expect("write mix.exs");
+    assert_eq!(
+        detect_project_topology(&mix_dir).expect("detect"),
+        DevTopology::BeamOuter {
+            root: mix_dir.canonicalize().unwrap(),
+            tool: BeamBuildTool::Mix { is_phoenix: false },
+        }
     );
 }
