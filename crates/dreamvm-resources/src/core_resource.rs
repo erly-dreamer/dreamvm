@@ -1132,6 +1132,15 @@ struct Links {
     slots: Vec<WeakColdRef>,
 }
 
+/// What vouches for the object when a handle is built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Voucher {
+    /// The caller holds the object strongly.
+    Strong,
+    /// Only a weak locator: the object lives only while a hold or a live slot does.
+    Weak,
+}
+
 /// Typed, reference-counted resource handle backed by `dreamvm-core-heap`'s
 /// [`ColdResourceTable`] (`HDR_COLD_HANDLE`) with zero `dreamvm-term` dependency.
 ///
@@ -1154,31 +1163,37 @@ impl<T: ResourceState> Clone for CoreResource<T> {
 }
 
 impl<T: ResourceState> CoreResource<T> {
-    /// Builds every handle: joins the object's live hold, or starts a new one
-    /// that adopts every slot of the object that is still alive. The flag tells
-    /// whether the object had a holder: a hold, or a slot that some term keeps.
-    fn attach(inner: CoreResourceBacking<T>) -> (Self, bool) {
-        let (hold, had_holder) = {
-            let mut links = lock_unpoisoned(&inner.inner_ref().links);
-            match links.hold.upgrade() {
-                Some(hold) => (hold, true),
-                None => {
-                    let keeps: Vec<ColdRef> = links
-                        .slots
-                        .iter()
-                        .filter_map(WeakColdRef::upgrade)
-                        .collect();
-                    links.slots.retain(|slot| !slot.is_dead());
-                    let had_holder = !keeps.is_empty();
-                    let hold = Arc::new(RustHold {
-                        keeps: Mutex::new(keeps),
-                    });
-                    links.hold = Arc::downgrade(&hold);
-                    (hold, had_holder)
-                }
-            }
-        };
-        (Self { inner, hold }, had_holder)
+    /// Builds a handle for a caller that holds the object strongly: a new
+    /// value, the payload of a live slot, or a keep.
+    fn attach(inner: CoreResourceBacking<T>) -> Self {
+        let hold = Self::join_or_adopt(&inner, Voucher::Strong)
+            .expect("a strong voucher always yields a hold");
+        Self { inner, hold }
+    }
+
+    /// Joins the object's live hold, or publishes a new one that adopts every
+    /// slot of the object still alive. A weak voucher yields nothing when
+    /// there is neither, and then publishes nothing, so no other thread can
+    /// join a hold for a dead object.
+    fn join_or_adopt(inner: &CoreResourceBacking<T>, voucher: Voucher) -> Option<Arc<RustHold>> {
+        let mut links = lock_unpoisoned(&inner.inner_ref().links);
+        if let Some(hold) = links.hold.upgrade() {
+            return Some(hold);
+        }
+        let keeps: Vec<ColdRef> = links
+            .slots
+            .iter()
+            .filter_map(WeakColdRef::upgrade)
+            .collect();
+        if keeps.is_empty() && voucher == Voucher::Weak {
+            return None;
+        }
+        links.slots.retain(|slot| !slot.is_dead());
+        let hold = Arc::new(RustHold {
+            keeps: Mutex::new(keeps),
+        });
+        links.hold = Arc::downgrade(&hold);
+        Some(hold)
     }
 
     /// The custody naming this resource in `table`, for writing a BEAM term.
@@ -1221,6 +1236,8 @@ impl<T: ResourceState> CoreResource<T> {
             let current = keeps.iter().position(|keep| keep.table_id() == table_id);
             let winner = match (current, &stale) {
                 (Some(idx), Some(stale)) if keeps[idx].same_custody(stale) => {
+                    // A handle built later must not adopt the retired slot too.
+                    links.slots.retain(|slot| !slot.locates(stale));
                     released.push(core::mem::replace(&mut keeps[idx], fresh.clone()));
                     None
                 }
@@ -1325,8 +1342,8 @@ impl<T: ResourceState> WeakCoreResource<T> {
                 reborrow: *reborrow,
             },
         };
-        let (resource, had_holder) = CoreResource::attach(inner);
-        had_holder.then_some(resource)
+        let hold = CoreResource::join_or_adopt(&inner, Voucher::Weak)?;
+        Some(CoreResource { inner, hold })
     }
 }
 
@@ -1417,7 +1434,7 @@ impl<T: ResourceState> ColdResourceArc<T> {
                 reborrow: *reborrow,
             },
         };
-        CoreResource::attach(inner).0
+        CoreResource::attach(inner)
     }
 
     /// Borrow `&T` under the resource's lock.
@@ -1465,7 +1482,6 @@ impl<T: NifResource> CoreResource<T> {
                 T::leaked_destructors(),
             ),
         )))
-        .0
     }
 
     fn track_auto_owner(&self, owner: &CoreResourceOwner) -> Result<(), ResourceOwnerError> {
@@ -1544,7 +1560,6 @@ impl<T: ResourceState> CoreResource<T> {
         Self::attach(CoreResourceBacking::Local(Arc::new(
             CoreResourceInner::new_unregistered(value),
         )))
-        .0
     }
 
     /// Downgrade to a non-owning [`WeakCoreResource<T>`].
@@ -1758,7 +1773,7 @@ impl<T: ResourceState> CoreResource<T> {
                 Self::resolve_erased_keep(&erased_keep, stored, expected)
             });
         match res {
-            Ok(inner) => Ok(Self::attach(inner).0),
+            Ok(inner) => Ok(Self::attach(inner)),
             Err(ColdResourceLookupError::MissingOrRetired) => Err(ResourceError::AlreadyClosed),
             Err(ColdResourceLookupError::StaleDevResource {
                 type_name,
@@ -1881,7 +1896,7 @@ impl<T: ResourceState> CoreResource<T> {
             });
         match res {
             Ok((inner, custody)) => {
-                let resource = Self::attach(inner).0;
+                let resource = Self::attach(inner);
                 drop(custody);
                 Ok(resource)
             }
@@ -2331,6 +2346,49 @@ mod tests {
             assert!(resource.shared_cold_ref(&table).same_custody(&next));
             assert_eq!(kept_tables(&resource), 1);
             drop(fillers);
+        }
+
+        #[test]
+        fn a_handle_decoded_after_explicit_retirement_names_only_the_replacement() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(13_u64);
+            let retired = resource.shared_cold_ref(&table);
+            assert!(table.retire_handle(retired.id()));
+            let replacement = resource.shared_cold_ref(&table);
+            // The retired term stays alive; only terms hold the object now.
+            drop(resource);
+            let decoded = decode(&table, replacement.id());
+            assert!(decoded.shared_cold_ref(&table).same_custody(&replacement));
+            assert_eq!(kept_tables(&decoded), 1);
+            drop(retired);
+        }
+
+        #[test]
+        fn a_failed_weak_upgrade_publishes_no_hold_for_another_thread() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(14_u64);
+            let weak = resource.downgrade();
+            drop(resource.shared_cold_ref(&table));
+            let CoreResource { inner, hold } = resource;
+            drop(hold);
+            // Only the finalizer queue and `inner` hold the payload now.
+            assert_eq!(table.pending_count(), 1);
+            // Thread A is between its weak attach and discarding the result...
+            let first = CoreResource::join_or_adopt(&inner, Voucher::Weak);
+            // ...when thread B upgrades the same object.
+            let second = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| weak.upgrade().is_some())
+                    .join()
+                    .expect("thread B")
+            });
+            assert!(first.is_none());
+            assert!(
+                !second,
+                "B must not join a hold A published for a dead object"
+            );
+            drop(inner);
+            assert_eq!(table.drain_finalizers().drained_resources, 1);
         }
 
         #[test]

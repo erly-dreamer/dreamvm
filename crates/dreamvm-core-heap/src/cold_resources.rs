@@ -236,6 +236,12 @@ impl WeakColdRef {
     pub fn is_dead(&self) -> bool {
         self.0.strong_count() == 0
     }
+
+    /// Whether this locates the same slot generation as `cold`.
+    #[inline]
+    pub fn locates(&self, cold: &ColdRef) -> bool {
+        core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&cold.0))
+    }
 }
 
 impl fmt::Debug for WeakColdRef {
