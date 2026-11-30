@@ -332,22 +332,51 @@ fn parse_elixir_wrapper_defs(src: &str) -> Vec<(String, String, u32)> {
 
 fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     let mut verbs = Vec::new();
+    // The text test only avoids parsing every file; the syntax tree decides
+    // what is a verb.
     for file in rust_files_where(&root.join("crates"), |text| {
-        text.lines().any(line_is_top_level_dream_bif_attr)
+        text.contains("module = \"dream")
     })? {
         let text = std::fs::read_to_string(&file)
             .map_err(|e| format!("reading {}: {e}", file.display()))?;
         let parsed: syn::File =
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
-        for item in &parsed.items {
-            let syn::Item::Fn(f) = item else { continue };
-            if let Some(verb) = beam_verb(f, &home, &file)? {
-                verbs.push(verb);
-            }
-        }
+        collect_attr_verbs(&parsed.items, &home, &file, &mut verbs)?;
     }
     Ok(verbs)
+}
+
+/// The `#[bif]` functions in `items` and in every inline module that is not
+/// test-only: a probe verb in a `#[cfg(test)]` module is not surface.
+fn collect_attr_verbs(
+    items: &[syn::Item],
+    home: &str,
+    file: &Path,
+    out: &mut Vec<BeamVerb>,
+) -> Result<(), String> {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => out.extend(beam_verb(f, home, file)?),
+            syn::Item::Mod(m) if !is_test_only(&m.attrs) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_attr_verbs(inner, home, file, out)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether `attrs` carry a plain `#[cfg(test)]`.
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Path>()
+                .is_ok_and(|path| path.is_ident("test"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -366,10 +395,9 @@ fn scan_beam_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
 fn scan_registered_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
     let mut verbs = Vec::new();
     for file in rust_files_where(&root.join("crates"), |text| {
-        text.contains("\"dream")
-            && (text.contains("register_bif!(")
-                || text.contains("stateless_bif!(")
-                || text.contains("CoreBifRegistration {"))
+        text.contains("register_bif")
+            || text.contains("stateless_bif")
+            || text.contains("CoreBifRegistration")
     })? {
         // Test registrations are probes, not surface.
         if file.components().any(|c| c.as_os_str() == "tests") {
@@ -380,45 +408,36 @@ fn scan_registered_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
         let parsed: syn::File =
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
-        let tiers = fn_tiers(&parsed.items);
-        collect_registered(&parsed.items, &tiers, &home, &file, &mut verbs)?;
+        collect_registered(&parsed.items, &home, &file, &mut verbs)?;
     }
     Ok(verbs)
 }
 
-/// `fn` name -> its documented tier, over every function in `items`.
+/// `fn` name -> its documented tier, over the functions declared directly in
+/// `items`. A registration names an implementation in its own module, so two
+/// modules may reuse a name without sharing a tier.
 fn fn_tiers(items: &[syn::Item]) -> BTreeMap<String, String> {
-    let mut tiers = BTreeMap::new();
-    for item in items {
-        match item {
-            syn::Item::Fn(f) => {
-                if let Some(tier) = doc_tier(&f.attrs) {
-                    tiers.insert(f.sig.ident.to_string(), tier);
-                }
-            }
-            syn::Item::Mod(m) => {
-                if let Some((_, inner)) = &m.content {
-                    tiers.extend(fn_tiers(inner));
-                }
-            }
-            _ => {}
-        }
-    }
-    tiers
+    items
+        .iter()
+        .filter_map(|item| match item {
+            syn::Item::Fn(f) => Some((f.sig.ident.to_string(), doc_tier(&f.attrs)?)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn collect_registered(
     items: &[syn::Item],
-    tiers: &BTreeMap<String, String>,
     home: &str,
     file: &Path,
     out: &mut Vec<BeamVerb>,
 ) -> Result<(), String> {
+    let tiers = fn_tiers(items);
     for item in items {
         match item {
             syn::Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_registered(inner, tiers, home, file, out)?;
+                    collect_registered(inner, home, file, out)?;
                 }
             }
             syn::Item::Macro(m) => {
@@ -427,7 +446,8 @@ fn collect_registered(
                 };
                 let found = match name.as_str() {
                     "register_bif" | "stateless_bif" => macro_registration(&m.mac.tokens),
-                    "submit" => struct_registration(&m.mac.tokens),
+                    "submit" => struct_registration(&m.mac.tokens)
+                        .map_err(|e| format!("{}: {e}", file.display()))?,
                     _ => None,
                 };
                 let Some((module, function, arity, implementation)) = found else {
@@ -494,6 +514,9 @@ fn macro_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, Stri
         .parse2(tokens.clone())
         .ok()?;
     let args: Vec<&syn::Expr> = args.iter().collect();
+    if args.len() != 5 {
+        return None;
+    }
     Some((
         str_lit(args.get(2)?)?,
         str_lit(args.get(3)?)?,
@@ -503,13 +526,21 @@ fn macro_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, Stri
 }
 
 /// The same four facts from `CoreBifRegistration { module: .., function: .., arity: ..,
-/// func: .. }`. A registration that is not public is not a surface.
-fn struct_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, String, u32, String)> {
-    let syn::Expr::Struct(registration) = syn::parse2::<syn::Expr>(tokens.clone()).ok()? else {
-        return None;
+/// func: .. }`. A registration that is not public is not a surface, and one whose
+/// visibility is not a literal cannot be classified here, which is an error.
+fn struct_registration(
+    tokens: &proc_macro2::TokenStream,
+) -> Result<Option<(String, String, u32, String)>, String> {
+    let Ok(syn::Expr::Struct(registration)) = syn::parse2::<syn::Expr>(tokens.clone()) else {
+        return Ok(None);
     };
-    if registration.path.segments.last()?.ident != "CoreBifRegistration" {
-        return None;
+    if registration
+        .path
+        .segments
+        .last()
+        .is_none_or(|segment| segment.ident != "CoreBifRegistration")
+    {
+        return Ok(None);
     }
     let field = |name: &str| {
         registration.fields.iter().find_map(|f| match &f.member {
@@ -517,25 +548,33 @@ fn struct_registration(tokens: &proc_macro2::TokenStream) -> Option<(String, Str
             _ => None,
         })
     };
-    if let Some(syn::Expr::Lit(syn::ExprLit {
-        lit: syn::Lit::Bool(public),
-        ..
-    })) = field("is_public")
-        && !public.value
-    {
-        return None;
+    match field("is_public") {
+        None => {}
+        Some(syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Bool(public),
+            ..
+        })) => {
+            if !public.value {
+                return Ok(None);
+            }
+        }
+        Some(_) => {
+            return Err(
+                "a `CoreBifRegistration` sets `is_public` to something other than a literal; \
+                 write `true` or `false` so the surface scan can classify it"
+                    .to_owned(),
+            );
+        }
     }
-    Some((
-        str_lit(field("module")?)?,
-        str_lit(field("function")?)?,
-        int_lit(field("arity")?)?,
-        last_ident(field("func")?)?,
-    ))
-}
-
-fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
-    line.starts_with("    module = \"dream")
-        || (line.starts_with("#[") && line.contains("module = \"dream"))
+    let read = || {
+        Some((
+            str_lit(field("module")?)?,
+            str_lit(field("function")?)?,
+            int_lit(field("arity")?)?,
+            last_ident(field("func")?)?,
+        ))
+    };
+    Ok(read())
 }
 
 /// Pull `(module, name, arity, visibility)` out of a `#[bif(...)]` /
@@ -543,10 +582,13 @@ fn line_is_top_level_dream_bif_attr(line: &str) -> bool {
 fn bif_attr(
     attrs: &[syn::Attribute],
     sig: &syn::Signature,
-) -> Option<(String, String, u32, SurfaceVisibility)> {
-    let attr = attrs
+) -> syn::Result<Option<(String, String, u32, SurfaceVisibility)>> {
+    let Some(attr) = attrs
         .iter()
-        .find(|a| a.path().segments.last().is_some_and(|s| s.ident == "bif"))?;
+        .find(|a| a.path().segments.last().is_some_and(|s| s.ident == "bif"))
+    else {
+        return Ok(None);
+    };
 
     let (mut module, mut name, mut arity) = (None, None, None);
     let mut is_typed = false;
@@ -580,12 +622,13 @@ fn bif_attr(
             }
         }
         Ok(())
-    })
-    .ok()?;
+    })?;
 
     let resolved_name = name.unwrap_or_else(|| sig.ident.to_string());
-    let resolved_arity = arity.or_else(|| is_typed.then(|| infer_typed_bif_arity(sig)))?;
-    Some((module?, resolved_name, resolved_arity, visibility))
+    let resolved_arity = arity.or_else(|| is_typed.then(|| infer_typed_bif_arity(sig)));
+    Ok(resolved_arity
+        .zip(module)
+        .map(|(arity, module)| (module, resolved_name, arity, visibility)))
 }
 
 fn infer_typed_bif_arity(sig: &syn::Signature) -> u32 {
@@ -611,7 +654,9 @@ fn infer_typed_bif_arity(sig: &syn::Signature) -> u32 {
 }
 
 fn beam_verb(f: &syn::ItemFn, home: &str, file: &Path) -> Result<Option<BeamVerb>, String> {
-    let Some((module, function, arity, visibility)) = bif_attr(&f.attrs, &f.sig) else {
+    let found = bif_attr(&f.attrs, &f.sig)
+        .map_err(|e| format!("{}: `#[bif]` on `{}`: {e}", file.display(), f.sig.ident))?;
+    let Some((module, function, arity, visibility)) = found else {
         return Ok(None);
     };
     if !module.starts_with("dream") || visibility == SurfaceVisibility::PrivateNif {
@@ -653,12 +698,17 @@ fn doc_tier(attrs: &[syn::Attribute]) -> Option<String> {
             continue;
         };
         let syn::Lit::Str(s) = &lit.lit else { continue };
-        let line = s.value();
-        let lower = line.to_ascii_lowercase();
-        let Some(at) = lower.find("stability:") else {
+        // The marker opens the line, after any bold markers: a sentence that
+        // merely mentions "stability:" is prose, not a tag.
+        let value = s.value();
+        let line = value.trim_start().trim_start_matches('*').trim_start();
+        let Some(marker) = line.get(.."stability:".len()) else {
             continue;
         };
-        let word: String = line[at + "stability:".len()..]
+        if !marker.eq_ignore_ascii_case("stability:") {
+            continue;
+        }
+        let word: String = line["stability:".len()..]
             .trim_start()
             .chars()
             .take_while(|c| c.is_ascii_alphabetic())
@@ -1319,29 +1369,72 @@ mod tests {
             .unwrap();
         assert_eq!(
             struct_registration(&public),
-            Some(("dreamvm".to_owned(), "x".to_owned(), 0, "cbif_x".to_owned()))
+            Ok(Some((
+                "dreamvm".to_owned(),
+                "x".to_owned(),
+                0,
+                "cbif_x".to_owned()
+            )))
         );
         let private: proc_macro2::TokenStream = "CoreBifRegistration { module: \"dreamvm\", \
             function: \"x\", arity: 0, is_public: false, func: cbif_x }"
             .parse()
             .unwrap();
-        assert_eq!(struct_registration(&private), None);
+        assert_eq!(struct_registration(&private), Ok(None));
     }
 
     #[test]
-    fn top_level_bif_prefilter_ignores_nested_test_attributes() {
-        assert!(line_is_top_level_dream_bif_attr(
-            "    module = \"dreamvm\",\n"
-        ));
-        assert!(line_is_top_level_dream_bif_attr(
-            "#[bif(module = \"dreamvm\", name = \"info\", arity = 0)]\n"
-        ));
-        assert!(!line_is_top_level_dream_bif_attr(
-            "        module = \"dreamvm_test\",\n"
-        ));
-        assert!(!line_is_top_level_dream_bif_attr(
-            "    #[bif(module = \"dreamvm_test\", name = \"probe\", arity = 0)]\n"
-        ));
+    fn bif_attributes_in_inline_modules_count_unless_test_only() {
+        let file: syn::File = syn::parse_quote! {
+            #[bif(module = "dreamvm", name = "top", arity = 0)]
+            /// stability: experimental
+            fn top() {}
+            mod inner {
+                #[bif(module = "dreamvm", name = "nested", arity = 1)]
+                /// stability: candidate
+                fn nested() {}
+            }
+            #[cfg(test)]
+            mod probes {
+                #[bif(module = "dreamvm_test", name = "probe", arity = 0)]
+                /// stability: internal
+                fn probe() {}
+            }
+        };
+        let mut verbs = Vec::new();
+        collect_attr_verbs(&file.items, "home", Path::new("f.rs"), &mut verbs).unwrap();
+        let names: Vec<&str> = verbs.iter().map(|v| v.function.as_str()).collect();
+        assert_eq!(names, ["top", "nested"]);
+    }
+
+    #[test]
+    fn a_malformed_bif_attribute_is_an_error_not_an_absent_verb() {
+        let f: syn::ItemFn = syn::parse_quote! {
+            #[bif(module = "dreamvm", arity = )]
+            fn broken() {}
+        };
+        assert!(beam_verb(&f, "home", Path::new("f.rs")).is_err());
+    }
+
+    #[test]
+    fn registrations_with_the_wrong_shape_are_not_read() {
+        let extra: proc_macro2::TokenStream =
+            "entry, imp, \"dreamvm\", \"f\", 1, extra".parse().unwrap();
+        assert_eq!(macro_registration(&extra), None);
+        let computed: proc_macro2::TokenStream = "CoreBifRegistration { module: \"dreamvm\", \
+            function: \"x\", arity: 0, is_public: cfg!(unix), func: cbif_x }"
+            .parse()
+            .unwrap();
+        assert!(struct_registration(&computed).is_err());
+    }
+
+    #[test]
+    fn a_sentence_mentioning_stability_is_not_a_tag() {
+        let f: syn::ItemFn = syn::parse_quote! {
+            /// Pairs with the stability: experimental notes elsewhere.
+            fn f() {}
+        };
+        assert_eq!(doc_tier(&f.attrs), None);
     }
 
     /// The tag parser reads both spellings the tree actually uses: the SDK
@@ -1455,7 +1548,7 @@ mod tests {
             fn f() {}
         };
         assert_eq!(
-            bif_attr(&f.attrs, &f.sig),
+            bif_attr(&f.attrs, &f.sig).unwrap(),
             Some((
                 "dreamvm".into(),
                 "blocking_pool_info".into(),
@@ -1477,7 +1570,7 @@ mod tests {
             fn helper() {}
         };
         assert_eq!(
-            bif_attr(&f.attrs, &f.sig),
+            bif_attr(&f.attrs, &f.sig).unwrap(),
             Some((
                 "dreamvm_internal".into(),
                 "loader_helper".into(),
@@ -1501,7 +1594,7 @@ mod tests {
             }
         };
         assert_eq!(
-            bif_attr(&f.attrs, &f.sig),
+            bif_attr(&f.attrs, &f.sig).unwrap(),
             Some((
                 "dreamvm".into(),
                 "sum_pair".into(),
