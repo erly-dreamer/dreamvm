@@ -27,8 +27,10 @@ ChildSpec = #{
 `dreamvm_native:spawn_link(Type, InitArg, RegisteredName)` (and the 2-argument
 form using `Type` as the registered name) decodes `InitArg`, links the child to
 its caller, and returns `{ok, Pid}` once initialized or `{error, Reason}` on
-admission or decode failure. See [Supervision](supervision.md) for lifecycle and
-`trap_exit` details.
+admission or decode failure. Each start runs its Rust constructor on a host
+thread; while as many starts are in progress as the VM's thread ceiling
+(`VmConfig::thread_ceiling`), another returns `{error, system_limit}`. See
+[Supervision](supervision.md) for lifecycle and `trap_exit` details.
 
 On the Rust side, add `#[term(tuple)]` on `#[derive(Encode, Decode)]` structs
 when matching positional Erlang tuples such as `{lookup, Sku}`, or implement

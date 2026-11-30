@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 
 use dreamvm_core_actor::{
@@ -51,6 +52,7 @@ use erly_symbols::Atom;
 
 use crate::core_host::homes::CoreNodeInner;
 use crate::core_host::{AttachedVm, CoreBootError, CoreVm, CoreVmConfig};
+use crate::errors::SendError;
 use crate::sdk::{
     NATIVE_SERVICE_MODULE, Node, Parentage, Placement, ServiceSpec, SpawnError, panic_message,
 };
@@ -195,6 +197,31 @@ pub(crate) struct NativeChildHost {
     key: usize,
     pub(crate) node: Node,
     vm_children: Option<VmNativeChildren>,
+    /// Registered starts whose host thread has not finished.
+    pending_starts: AtomicUsize,
+}
+
+/// One admitted registered start, counted until its host thread finishes or
+/// fails to start.
+struct PendingStart(Arc<NativeChildHost>);
+
+impl PendingStart {
+    /// Admits a start while fewer than the node's thread ceiling are running.
+    fn admit(host: &Arc<NativeChildHost>) -> Option<Self> {
+        let ceiling = host.node.max_threads.max(1);
+        host.pending_starts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < ceiling).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(host)))
+    }
+}
+
+impl Drop for PendingStart {
+    fn drop(&mut self) {
+        self.0.pending_starts.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 static HOSTS: LazyLock<RwLock<HashMap<usize, Weak<NativeChildHost>>>> =
@@ -225,6 +252,7 @@ impl NativeChildHost {
             key,
             node,
             vm_children,
+            pending_starts: AtomicUsize::new(0),
         });
         HOSTS
             .write()
@@ -591,6 +619,13 @@ fn start_native_child<'call>(
     ) else {
         return error_atom(env, "system_limit");
     };
+    // Each start runs its constructor on a host thread; at most the node's
+    // thread ceiling of them run at once.
+    let Some(admitted) = PendingStart::admit(&host) else {
+        return error_atom(env, "system_limit");
+    };
+    // Interned now, so a reply that cannot be encoded can still be answered.
+    let system_limit = env.atoms.intern("system_limit");
     let start = RegisteredStart {
         host: Arc::clone(&host),
         registration,
@@ -604,6 +639,7 @@ fn start_native_child<'call>(
     let spawned = std::thread::Builder::new()
         .name("dream-spawn-native".to_owned())
         .spawn(move || {
+            let _admitted = admitted;
             let host = Arc::clone(&start.host);
             let result = start.start();
             let core = host.node.core();
@@ -617,9 +653,15 @@ fn start_native_child<'call>(
                 inner.creation(),
             );
             // A send to an exited caller is dropped like any message to a dead
-            // process. A stopping VM refuses the send, and then no caller is
-            // left waiting for it.
-            let _ = core.send(caller, &(reply_ref, result));
+            // process, and a stopping VM leaves no caller waiting. A result that
+            // cannot be encoded, such as an initializer's reason naming an atom
+            // the VM cannot add, still ends the caller's wait.
+            let reply = (reply_ref, result);
+            if let Err(SendError::Encode(_)) = core.send(caller, &reply) {
+                let (reply_ref, _) = reply;
+                let failed = (RawWord::atom(ATOM_ERROR), RawWord::atom(system_limit));
+                let _ = core.send(caller, &(reply_ref, failed));
+            }
         });
     if spawned.is_err() {
         return error_atom(env, "system_limit");
