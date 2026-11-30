@@ -23,6 +23,7 @@ mod on_load_failure;
 mod otp_services_from_rust;
 mod owned_term_eval;
 mod pg_beam_membership;
+mod port_info_name;
 mod raw_gen_server;
 mod same_pid_apply;
 mod same_pid_apply_lifecycle;

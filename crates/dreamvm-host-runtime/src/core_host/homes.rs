@@ -7814,6 +7814,9 @@ pub(crate) struct HostBeamSubsystems {
     socket_registry: Arc<dreamvm_bif_io::core_inet::CoreSocketRegistry>,
     #[cfg(feature = "ports")]
     port_host: Arc<dreamvm_bif_io::core_port_host::CorePortHost>,
+    /// The process directory, which owns port names (`port_info/1,2`).
+    #[cfg(feature = "ports")]
+    dir: std::sync::Weak<PidSlotDirectory>,
     rustler_lease: Option<Arc<dyn CoreVmRustlerLease>>,
     _dirty_bif_guard: dreamvm_nif::typed_bif::DirtyBifWakerGuard,
     atoms: Arc<AtomTable>,
@@ -8165,6 +8168,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
             cur
         };
         let build_links = |h: &mut RegionOwner| build_pid_list(h, &info.links);
+        let registered_name = self
+            .dir
+            .upgrade()
+            .and_then(|dir| dir.registered_name_of(port));
         if let Some(ia) = item_atom {
             let item_str = atoms.resolve(ia).ok_or(dreamvm_core_word::ATOM_BADARG)?;
             return match item_str.as_str() {
@@ -8178,7 +8185,9 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
                     let v = build_links(heap);
                     Ok(tup2(heap, "links", v))
                 }
-                "registered_name" => Ok(RawWord::nil()),
+                "registered_name" => Ok(registered_name.map_or(RawWord::nil(), |name| {
+                    tup2(heap, "registered_name", RawWord::atom(name))
+                })),
                 "input" => Ok(tup2(heap, "input", RawWord::small(info.input_bytes as i64))),
                 "output" => Ok(tup2(
                     heap,
@@ -8234,6 +8243,10 @@ impl dreamvm_core_actor::CoreSubsystemHooks for HostBeamSubsystems {
         let mut cur = RawWord::nil();
         for &it in items.iter().rev() {
             cur = alloc_cons_on(heap, it, cur);
+        }
+        if let Some(name) = registered_name {
+            let item = tup2(heap, "registered_name", RawWord::atom(name));
+            cur = alloc_cons_on(heap, item, cur);
         }
         Ok(cur)
     }
@@ -8963,6 +8976,8 @@ impl CoreVm {
                 socket_registry,
                 #[cfg(feature = "ports")]
                 port_host,
+                #[cfg(feature = "ports")]
+                dir: Arc::downgrade(&dir),
                 rustler_lease: lease.clone(),
                 _dirty_bif_guard: dirty_bif_guard,
                 atoms: Arc::clone(&atoms),
