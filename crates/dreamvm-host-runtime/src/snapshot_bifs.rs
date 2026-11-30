@@ -156,10 +156,9 @@ fn impl_dreamvm_native_info_1<'call>(
     if !env.is_pid(arg) {
         return BifRet::err(BifErr::BadArg);
     }
-    let procs: Vec<NativeProcess> = NativeChildHost::for_vm(env.atoms)
-        .map(|host| host.node.core().inner.dir.native_processes())
-        .unwrap_or_default();
-    let Some(np) = procs.into_iter().find(|p| p.pid == arg) else {
+    let Some(np) = NativeChildHost::for_vm(env.atoms)
+        .and_then(|host| host.node.core().inner.dir.native_process(arg))
+    else {
         return env.ret_atom_str("undefined");
     };
     let ty = type_label(env, &np);

@@ -1349,6 +1349,16 @@ impl CoreNodeInner {
             }
             return (slot_id, acct);
         }
+        (
+            self.publish_cohort_account(raw_pid, cohort_atom),
+            dreamvm_alloc::NativeAccount::none(),
+        )
+    }
+
+    /// Publishes the shared `NativeAccount` of `cohort_atom` on `raw_pid`'s
+    /// `PidSlot`. The VM holds cohort accounts for its lifetime, so this suits a
+    /// process whose home has no owner to keep a per-process lease alive.
+    pub(crate) fn publish_cohort_account(&self, raw_pid: RawWord, cohort_atom: u32) -> u16 {
         let mut cohorts = self
             .cohort_accounts
             .lock()
@@ -1363,7 +1373,7 @@ impl CoreNodeInner {
         if let Some(slot) = self.dir.slot_for_pid(raw_pid) {
             slot.set_native_origin_slot(slot_id);
         }
-        (slot_id, dreamvm_alloc::NativeAccount::none())
+        slot_id
     }
 
     /// The local node's incarnation number.

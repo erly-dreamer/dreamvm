@@ -176,6 +176,8 @@ fn registration(name: &str) -> Option<&'static CompiledNativeChildRegistration> 
 /// Builds the service home for a VM-provided type, or `None` for another type.
 ///
 /// It receives the type name, the VM's atom table, and its process directory.
+/// It runs inline in the `dreamvm_native:spawn_link/2,3` caller's turn, so it
+/// should only construct the home; the service does its work once it runs.
 pub type VmNativeChildStart =
     fn(&str, &Arc<AtomTable>, &Arc<PidSlotDirectory>) -> Option<Box<dyn ServiceHomeObj>>;
 
@@ -544,7 +546,9 @@ fn start_native_child<'call>(
         let Some((sched_id, child, slot_idx)) = inner.dir.try_reserve_pid_round_robin() else {
             return error_atom(env, "system_limit");
         };
-        let (_, _vm_acct) = inner.lease_native_account(child, type_atom);
+        // The prepared home cannot hold a per-process account lease, so the
+        // child uses its type's VM-held account.
+        inner.publish_cohort_account(child, type_atom);
         inner.dir.set_native_type_name(child, type_atom);
         if let Some(slot) = inner.dir.slot_for_pid(child) {
             slot.set_initial_call(inner.atoms.intern("dreamvm_native"), type_atom, 1);
@@ -612,7 +616,9 @@ fn start_native_child<'call>(
                 inner.node_atom.clone(),
                 inner.creation(),
             );
-            // A caller that exited no longer waits for the reply.
+            // A send to an exited caller is dropped like any message to a dead
+            // process. A stopping VM refuses the send, and then no caller is
+            // left waiting for it.
             let _ = core.send(caller, &(reply_ref, result));
         });
     if spawned.is_err() {
