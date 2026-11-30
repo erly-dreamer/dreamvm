@@ -624,6 +624,9 @@ pub(crate) enum SupDeferred {
     Exit {
         pid: Pid,
         reason: Option<String>,
+        /// The reason is `normal`, `shutdown` or `{shutdown, _}`, which
+        /// stops a transient child for good (`supervisor.erl` `do_restart/3`).
+        graceful: bool,
     },
     Call {
         req: OwnedTerm,
@@ -640,11 +643,22 @@ impl SupDeferred {
     fn from_delivery(delivery: Delivery<OwnedTerm>) -> Option<Self> {
         match delivery {
             Delivery::Exit {
-                pid, reason_atom, ..
-            } => Some(Self::Exit {
                 pid,
-                reason: reason_atom,
-            }),
+                reason_atom,
+                reason,
+            } => {
+                let graceful = match reason_atom.as_deref() {
+                    Some(atom) => matches!(atom, "normal" | "shutdown"),
+                    None => reason
+                        .decode::<(Atom, OwnedTerm)>()
+                        .is_ok_and(|(tag, _)| tag.as_str() == "shutdown"),
+                };
+                Some(Self::Exit {
+                    pid,
+                    reason: reason_atom,
+                    graceful,
+                })
+            }
             Delivery::Call { msg, from } => Some(Self::Call { req: msg, from }),
             _ => None,
         }
@@ -7037,10 +7051,10 @@ fn record_restart_within_intensity(
     history.len() <= (max_restarts as usize)
 }
 
-fn should_restart_child(restart: RestartType, reason_atom: Option<&str>) -> bool {
+fn should_restart_child(restart: RestartType, graceful: bool) -> bool {
     match restart {
         RestartType::Permanent => true,
-        RestartType::Transient => !matches!(reason_atom, Some("normal" | "shutdown")),
+        RestartType::Transient => !graceful,
         RestartType::Temporary => false,
     }
 }
@@ -7286,6 +7300,7 @@ fn run_supervisor<H: SupHost>(
             SupDeferred::Exit {
                 pid: exited_pid,
                 reason: reason_atom,
+                graceful,
             } => {
                 // Check if our parent supervisor asked us to shut down!
                 if parent_pid.as_ref() == Some(&exited_pid) {
@@ -7321,7 +7336,7 @@ fn run_supervisor<H: SupHost>(
                 let restart_policy = entries[crashed_idx].child.restart;
                 let is_significant = entries[crashed_idx].child.significant;
 
-                if !should_restart_child(restart_policy, reason_atom.as_deref()) {
+                if !should_restart_child(restart_policy, graceful) {
                     if restart_policy == RestartType::Temporary {
                         entries.remove(crashed_idx);
                     }

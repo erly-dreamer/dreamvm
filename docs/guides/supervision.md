@@ -138,11 +138,9 @@ fn webhook_child() -> Child {
 Key child options:
 
 - **`RestartType`:** `Permanent` (default) restarts on any exit; `Transient`
-  leaves atom `normal` (`Ok(())`) and atom `shutdown` exits stopped and restarts
-  abnormal exits such as `ProcessExit::stop` or panics (note that Rust
-  `SupervisorSpec` currently also restarts on tuple `{shutdown, Detail}` exit
-  reasons, whereas Erlang's `supervisor` treats `{shutdown, Detail}` as a normal
-  stop); `Temporary` never restarts.
+  leaves `normal` (`Ok(())`), `shutdown`, and `{shutdown, Detail}` exits
+  stopped, as Erlang's `supervisor` does, and restarts abnormal exits such as
+  `ProcessExit::stop` or panics; `Temporary` never restarts.
 - **`Shutdown`:** `Timeout(duration)` gives the child a grace period before
   killing it; `BrutalKill` kills immediately; `Infinity` waits without a cap
   (standard for nested `Child::supervisor` subtrees).

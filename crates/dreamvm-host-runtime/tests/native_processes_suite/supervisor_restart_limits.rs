@@ -251,3 +251,56 @@ fn a_panicking_restart_counts_against_the_intensity() {
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A typed service that stops with `{shutdown, done}` on the cast `stop`.
+struct ShutdownOnCast;
+
+impl dreamvm_host_runtime::TypedGenServer for ShutdownOnCast {
+    type Calls = dreamvm_host_runtime::NoMessage;
+    type Cast = erly_symbols::Atom;
+    type Info = dreamvm_host_runtime::NoMessage;
+
+    fn handle_cast(
+        &mut self,
+        _: erly_symbols::Atom,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
+        dreamvm_host_runtime::TypedAction::stop(
+            OwnedTerm::encode(&(atom("shutdown"), atom("done"))).expect("reason term"),
+        )
+    }
+}
+
+/// A transient child that exits with `{shutdown, Detail}` stays stopped, as
+/// `supervisor.erl`'s `do_restart/3` treats that reason like `shutdown`.
+#[test]
+fn a_transient_child_stopping_with_a_shutdown_tuple_is_not_restarted() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new().child(
+                Child::service(
+                    atom("graceful"),
+                    dreamvm_host_runtime::ServiceSpec::typed(|| ShutdownOnCast),
+                )
+                .restart(RestartType::Transient),
+            ),
+        )
+        .expect("supervisor starts");
+    let child = running(
+        &supervisor.children_blocking().expect("children"),
+        "graceful",
+    );
+    let downs = observe(vm.node(), &[&child]);
+    child.cast_blocking(atom("stop")).expect("cast stop");
+    let (pid, reason) = downs.recv_timeout(TIMEOUT).expect("the child exits");
+    assert_eq!((pid, reason), (child.pid(), None), "a structured reason");
+    // A restart, if any, follows the exit at once; give it time to show.
+    std::thread::sleep(Duration::from_millis(200));
+    let counts = supervisor
+        .count_children_blocking()
+        .expect("count_children");
+    assert_eq!((counts.specs, counts.active), (1, 0), "kept, not restarted");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
