@@ -1,5 +1,5 @@
 //! Differential for two `gen_server`s exchanging synchronous calls and
-//! asynchronous casts, DREAM vs OTP 29.0.5.
+//! asynchronous casts, DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -69,7 +69,7 @@ handle_info(_, S) -> {noreply, S}.
 
 /// Two `gen_server`s exchanging calls and a cast-driven ping-pong must produce
 /// the same call replies, the same finishing server, and the same per-server
-/// log ordering on DREAM as on OTP 29.0.5.
+/// log ordering on DREAM as on the pinned OTP.
 #[test]
 fn gen_server_pingpong_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -91,13 +91,13 @@ fn gen_server_pingpong_matches_otp() {
             "a_log|[6,4,2,0]",
             "b_log|[5,3,1]",
         ],
-        "sanity: OTP 29.0.5 gen_server ping-pong baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP gen_server ping-pong baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM gen_server ping-pong diverged from OTP 29.0.5 (call reply + cast bounce ordering)",
+        "DREAM gen_server ping-pong diverged from the pinned OTP (call reply + cast bounce ordering)",
     );
 }

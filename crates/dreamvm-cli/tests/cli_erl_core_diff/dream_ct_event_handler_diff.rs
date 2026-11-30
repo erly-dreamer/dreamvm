@@ -1,5 +1,5 @@
 //! VERIFY differential: Common Test's `event_handler` surface vs pinned
-//! OTP 29.0.5.
+//! The pinned OTP.
 //!
 //! `dream_common_test_suite_diff` proves
 //! the core `ct:run_test/1` path, and the `ct_run_*_matches_c_beam_oracle`
@@ -219,7 +219,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], work: &Path, otp_root: &Path) ->
 
 /// A `ct:run_test/1` run with a user `event_handler` publishes the same
 /// `#event{}` stream on DREAM (`dreamvm escript` -- real `common_test` `.beam`
-/// over DREAM's native process model) and on OTP 29.0.5 (`escript`): the same
+/// over DREAM's native process model) and on the pinned OTP (`escript`): the same
 /// event names with the same counts, the same per-case `tc_done` verdicts
 /// including the configuration functions, and the same final `test_stats`.
 /// OTP runs live as a sanity gate.
@@ -227,7 +227,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], work: &Path, otp_root: &Path) ->
 #[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_ct_event_handler_stream_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_ct_event_handler_stream_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_ct_event_handler_stream_matches_otp requires mise-pinned OTP");
         return;
     };
     let otp_work = work_dir("ctevh-otp");
@@ -247,37 +247,37 @@ fn dream_ct_event_handler_stream_matches_otp() {
     assert_eq!(
         otp_lines.first().map(String::as_str),
         Some("ct_result|{2,1,{2,1}}"),
-        "sanity: OTP 29.0.5 ct:run_test produced an unexpected tally:\n{}",
+        "sanity: pinned OTP ct:run_test produced an unexpected tally:\n{}",
         otp_lines.join("\n")
     );
     assert_eq!(
         otp_lines.len(),
         5,
-        "sanity: OTP 29.0.5 must emit the tally plus four handler lines:\n{}",
+        "sanity: pinned OTP must emit the tally plus four handler lines:\n{}",
         otp_lines.join("\n")
     );
     assert!(
         otp_lines[1].contains("{tc_done,") && otp_lines[1].contains("{test_start,1}"),
-        "sanity: OTP 29.0.5 event stream is missing its core events:\n{}",
+        "sanity: pinned OTP event stream is missing its core events:\n{}",
         otp_lines[1]
     );
     assert!(
         otp_lines[2].contains("tc_fail,failed") && otp_lines[2].contains("tc_skip,skipped"),
-        "sanity: OTP 29.0.5 tc_done payloads are missing the fail/skip verdicts:\n{}",
+        "sanity: pinned OTP tc_done payloads are missing the fail/skip verdicts:\n{}",
         otp_lines[2]
     );
     // The two events an ordinary case never produces have to be present, or the
     // breadth assertion above is quietly narrower than it reads.
     assert!(
         otp_lines[3].contains("tc_user_skip") && otp_lines[3].contains("tc_auto_skip"),
-        "sanity: OTP 29.0.5 must publish both skip events:\n{}",
+        "sanity: pinned OTP must publish both skip events:\n{}",
         otp_lines[3]
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's common_test event stream diverged from OTP 29.0.5 (a divergence \
+        "DREAM's common_test event stream diverged from the pinned OTP (a divergence \
          routes into DREAM's process model, gen_event delivery, or CT's \
          log-writing sequence, never ct_event/test_server .beam)"
     );

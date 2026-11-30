@@ -59,7 +59,7 @@ canon(F) when is_float(F) -> float_to_list(F, [{decimals, 4}]);
 canon(X) -> lists:flatten(io_lib:format("~p", [X])).
 "##;
 
-/// DREAM's native `jiffy` decode/encode agrees with OTP 29.0.5's `json` stdlib
+/// DREAM's native `jiffy` decode/encode agrees with the pinned OTP's `json` stdlib
 /// module on a real JSON document (nested objects, arrays, unicode escapes,
 /// negative and floating-point numbers, `true`/`false`/`null`). The comparison
 /// is over the canonical sorted-key rendering, so it pins the SEMANTICS
@@ -78,7 +78,7 @@ fn dream_jiffy_matches_otp_json() {
     assert!(
         otp.iter().any(|l| l.starts_with("decode|"))
             && otp.iter().any(|l| l.starts_with("encode_reparse|")),
-        "OTP 29.0.5 json oracle did not emit the expected lines:\n{}",
+        "The pinned OTP json oracle did not emit the expected lines:\n{}",
         otp.join("\n")
     );
 
@@ -86,7 +86,7 @@ fn dream_jiffy_matches_otp_json() {
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &["jiffy"]));
     assert_eq!(
         dream, otp,
-        "DREAM jiffy decode/encode diverged from OTP 29.0.5's json module -- a \
+        "DREAM jiffy decode/encode diverged from the pinned OTP's json module -- a \
          divergence routes into DREAM's native jiffy kernel (dreamvm-bif-jiffy)"
     );
 }

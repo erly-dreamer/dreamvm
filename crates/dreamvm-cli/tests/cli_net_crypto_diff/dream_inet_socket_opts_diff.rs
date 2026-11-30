@@ -1,5 +1,5 @@
 //! Differential sweep of `inet:getopts` / `inet:setopts` kernel-option reads vs
-//! OTP 29.0.5, across connected-TCP, TCP-listen, and UDP sockets.
+//! The pinned OTP, across connected-TCP, TCP-listen, and UDP sockets.
 //!
 //! Compares live kernel `SO_*` / `getsockopt` round-trips, option validation,
 //! documented defaults (`high_watermark = 8192`, `low_watermark = 4096`,
@@ -112,7 +112,7 @@ fn dream_inet_socket_opts_match_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 15,
-        "sanity: OTP 29.0.5 socket-opts driver emitted too few lines ({}); \
+        "sanity: pinned OTP socket-opts driver emitted too few lines ({}); \
          output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -121,7 +121,7 @@ fn dream_inet_socket_opts_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet socket-option reads diverged from OTP 29.0.5"
+        "DREAM inet socket-option reads diverged from the pinned OTP"
     );
 
     let defaults_script =

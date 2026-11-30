@@ -150,7 +150,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
 #[test]
 fn dream_seq_trace_exit_reset_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_seq_trace_exit_reset requires mise OTP 29.0.5");
+        eprintln!("skip: dream_seq_trace_exit_reset requires mise-pinned OTP");
         return;
     };
     let script = write_probe_escript();

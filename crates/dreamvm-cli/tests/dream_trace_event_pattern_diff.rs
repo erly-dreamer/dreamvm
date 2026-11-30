@@ -222,7 +222,7 @@ fn run(cmd: &mut Command) -> String {
 #[test]
 fn trace_event_pattern_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let script = write_probe_escript();
@@ -391,7 +391,7 @@ drain(P, Parent) ->
 #[test]
 fn receive_message_event_narrowing_matches_pinned_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
@@ -430,7 +430,7 @@ fn receive_message_event_narrowing_matches_pinned_otp() {
 #[test]
 fn trace_message_event_narrowing_matches_pinned_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
@@ -467,7 +467,7 @@ fn trace_message_event_narrowing_matches_pinned_otp() {
 #[test]
 fn send_message_silent_actions_match_pinned_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{FILTER_PROBE}");
@@ -510,7 +510,7 @@ fn send_message_silent_actions_match_pinned_otp() {
 /// DREAM (1 and 2 schedulers) and requires the printed text to equal `expected`.
 fn committed_control(module: &str, entry: &str, expected: &str) {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let directory = support::tempdir("trace-committed-control");
@@ -791,7 +791,7 @@ drain_tags() ->
 #[test]
 fn send_message_match_spec_association_removal_cases_a_and_b() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{ASSOCIATION_REMOVAL_PROBE}");
@@ -828,7 +828,7 @@ fn send_message_match_spec_association_removal_cases_a_and_b() {
 #[test]
 fn send_message_match_spec_association_removal_case_c_divergence() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let source = format!("#!/usr/bin/env escript\n%%! -noshell\n{ASSOCIATION_REMOVAL_PROBE}");

@@ -1,4 +1,4 @@
-//! `erlang:error/2,3` top-frame differential against pinned OTP 29.0.5.
+//! `erlang:error/2,3` top-frame differential against pinned OTP.
 //!
 //! The committed real BEAM fixture (`sources/error_info_frames.erl`) pins three
 //! OTP rules for the frame an error raised through `error/3` produces:

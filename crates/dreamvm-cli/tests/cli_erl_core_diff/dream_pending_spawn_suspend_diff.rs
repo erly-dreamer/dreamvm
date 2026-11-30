@@ -1,4 +1,4 @@
-//! Public pending-spawn suspension differential against pinned OTP 29.0.5.
+//! Public pending-spawn suspension differential against pinned OTP.
 //!
 //! The committed real BEAM fixture uses one scheduler, spawns a child, and
 //! suspends it before the parent yields. Both engines must preserve that hold

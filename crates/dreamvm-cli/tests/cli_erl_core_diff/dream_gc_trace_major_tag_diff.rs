@@ -100,7 +100,7 @@ fn run(cmd: &mut Command) -> String {
 #[test]
 fn gc_trace_tags_name_explicit_minor_major_and_fullsweep_after_zero() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let script = write_probe_escript();

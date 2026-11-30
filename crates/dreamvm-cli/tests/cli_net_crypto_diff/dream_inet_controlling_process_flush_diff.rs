@@ -1,6 +1,6 @@
 //! Differential tests for `gen_udp` / `gen_tcp` `controlling_process/2`, driving
 //! the real bytecode dispatch path in `dreamvm escript` and byte-comparing against
-//! OTP 29.0.5.
+//! The pinned OTP.
 //!
 //! OTP `inet:controlling_process(Socket, NewOwner)` has three observable legs:
 //!
@@ -440,7 +440,7 @@ fn controlling_process_matches_otp() {
         "tcp_kept",
     ];
 
-    // Sanity: pin the OTP 29.0.5 baseline so a future OTP change is loud.
+    // Sanity: pin the pinned OTP baseline so a future OTP change is loud.
     let expected = [
         ("udp_not_owner", "udp_not_owner={error,not_owner}"),
         ("udp_cp", "udp_cp=ok"),
@@ -455,7 +455,7 @@ fn controlling_process_matches_otp() {
         assert_eq!(
             result_line(&otp_stdout, label),
             Some(want),
-            "sanity: OTP 29.0.5 controlling_process baseline changed for {label}:\n{otp_stdout}"
+            "sanity: pinned OTP controlling_process baseline changed for {label}:\n{otp_stdout}"
         );
     }
 
@@ -466,7 +466,7 @@ fn controlling_process_matches_otp() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "controlling_process/2 diverged from OTP 29.0.5 for {label}:\n  \
+            "controlling_process/2 diverged from the pinned OTP for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}\n\
              (only the current owner may transfer -> {{error,not_owner}}; on \
               success the old owner's queued socket messages forward to the new \

@@ -1,5 +1,5 @@
 //! `dreamvm escript` SSH TCP/IP-forwarding + host-key differential: DREAM vs
-//! C BEAM (OTP 29.0.5).
+//! C BEAM (the pinned OTP).
 //!
 //! The standing gate for the SSH *forwarding* (tunneling) channels and the
 //! client-side *host-key verification* path -- the surfaces the SFTP / exec /
@@ -263,13 +263,13 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, 
 /// The differential gate: the full SSH forwarding + host-key surface must
 /// produce identical results under DREAM and under C BEAM.
 ///
-/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.5 is not
+/// Self-skips cleanly (no failure) when the `mise`-pinned OTP is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_ssh_tunnel_and_hostkey_match_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_ssh_tunnel_and_hostkey_match_otp requires mise OTP 29.0.5 \
+            "skip: dream_ssh_tunnel_and_hostkey_match_otp requires mise-pinned OTP \
              (run `mise install`)"
         );
         return;

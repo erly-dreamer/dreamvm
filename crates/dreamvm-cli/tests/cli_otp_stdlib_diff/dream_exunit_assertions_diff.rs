@@ -1,5 +1,5 @@
 //! Differential ExUnit assertion-failure formatting + `elixirc` doctest, DREAM
-//! vs the pinned OTP 29.0.5 + Elixir 1.20.2.
+//! vs the pinned OTP + Elixir 1.20.2.
 //!
 //! ExUnit's FAILURE OUTPUT -- the `Assertion with == failed` block, the
 //! `left:`/`right:` diff, the `assert_receive` mailbox dump, the `assert_raise`

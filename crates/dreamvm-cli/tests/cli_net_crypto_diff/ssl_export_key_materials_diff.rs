@@ -279,7 +279,7 @@ bin_to_hex(Bin) ->
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn export_key_materials_byte_identical_to_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: export_key_materials_byte_identical_to_otp requires mise OTP 29.0.5");
+        eprintln!("skip: export_key_materials_byte_identical_to_otp requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -351,7 +351,7 @@ fn export_key_materials_byte_identical_to_otp() {
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn prf_canonical_matches_otp_exporter() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: prf_canonical_matches_otp_exporter requires mise OTP 29.0.5");
+        eprintln!("skip: prf_canonical_matches_otp_exporter requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();

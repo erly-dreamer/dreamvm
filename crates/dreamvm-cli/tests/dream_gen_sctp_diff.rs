@@ -1,4 +1,4 @@
-//! Differential coverage of the classic `gen_sctp` module against OTP 29.0.5.
+//! Differential coverage of the classic `gen_sctp` module against the pinned OTP.
 //!
 //! `gen_sctp` cannot auto-load on DREAM: `gen_sctp:open/1` reaches the inet
 //! port driver through `inet_sctp:open/1 -> inet:open_bind/8 ->
@@ -13,7 +13,7 @@
 //! and socket handles differ between runs and between runtimes, so they are
 //! reduced to `true` / a boolean relation before printing.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so both runtimes see the same host SCTP stack -- when that oracle
 //! can speak at all. `gen_sctp` reaches the CLASSIC inet driver, whose SCTP
 //! support is a configure-time decision about whether `netinet/sctp.h` was
@@ -494,7 +494,7 @@ fn comparable(lines: &[String], skip: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The classic `gen_sctp` module must behave exactly as OTP 29.0.5 does on this
+/// The classic `gen_sctp` module must behave exactly as the pinned OTP does on this
 /// host, association notifications and all.
 #[test]
 fn dream_gen_sctp_matches_otp() {
@@ -542,7 +542,7 @@ fn dream_gen_sctp_matches_otp() {
     let mut skip: Vec<&str> = Vec::new();
     if otp_lacks_delayed_ack {
         eprintln!(
-            "NOTE: pinned OTP 29.0.5 was built without SCTP_DELAYED_ACK_TIME; \
+            "NOTE: pinned OTP was built without SCTP_DELAYED_ACK_TIME; \
              DREAM hosts it from the kernel and answered `{}`",
             line(&dream, "get_delayed_ack")
         );
@@ -552,7 +552,7 @@ fn dream_gen_sctp_matches_otp() {
     assert_eq!(
         comparable(&dream, &skip),
         comparable(&otp, &skip),
-        "DREAM gen_sctp behavior diverged from OTP 29.0.5:\n  dream:\n    {}\n  otp:\n    {}",
+        "DREAM gen_sctp behavior diverged from the pinned OTP:\n  dream:\n    {}\n  otp:\n    {}",
         dream.join("\n    "),
         otp.join("\n    ")
     );

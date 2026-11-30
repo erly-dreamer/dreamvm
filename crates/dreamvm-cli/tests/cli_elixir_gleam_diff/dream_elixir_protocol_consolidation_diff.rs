@@ -1,5 +1,5 @@
 //! Differential check of Elixir protocol *consolidation* in a real mix-app
-//! compile path on DREAM vs the pinned OTP 29.0.5 + Elixir 1.20.2.
+//! compile path on DREAM vs the pinned OTP + Elixir 1.20.2.
 //!
 //! Protocols are Elixir's polymorphism mechanism (`Inspect`, `String.Chars`,
 //! `Enumerable`, `Collectable`, plus user-defined ones). `mix compile` runs a

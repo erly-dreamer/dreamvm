@@ -1,5 +1,5 @@
 //! Differential sweep of `runtime_tools`, `observer` (headless data path),
-//! and `sasl`/`release_handler` vs OTP 29.0.5.
+//! and `sasl`/`release_handler` vs the pinned OTP.
 //!
 //! ## Modules covered
 //!
@@ -39,13 +39,13 @@
 //! These modules are pure OTP stdlib bytecode loaded from the code path.
 //! DREAM does not intercept them as BIFs. Passing here proves that the full
 //! dispatch path -- `dreamvm escript` -> OTP `.beam` -> interpreter -> lower
-//! BIF surface -- produces byte-identical output vs OTP 29.0.5's own `escript`
+//! BIF surface -- produces byte-identical output vs the pinned OTP's own `escript`
 //! on the same battery. Regressions in the BIF surface DREAM owns surface
 //! immediately.
 //!
 //! ## OTP citation
 //!
-//! OTP 29.0.5.
+//! The pinned OTP.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -144,12 +144,12 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `observer_backend` data surface matches OTP 29.0.5 byte-for-byte
+/// DREAM's `observer_backend` data surface matches the pinned OTP byte-for-byte
 /// on every structural predicate in the battery.
 #[test]
 fn dream_observer_backend_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: observer_backend sweep requires mise OTP 29.0.5");
+        eprintln!("skip: observer_backend sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("obs-backend", OBSERVER_BACKEND_PROBE);
@@ -199,11 +199,11 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `dbg` module lifecycle matches OTP 29.0.5.
+/// DREAM's `dbg` module lifecycle matches the pinned OTP.
 #[test]
 fn dream_dbg_lifecycle_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dbg lifecycle sweep requires mise OTP 29.0.5");
+        eprintln!("skip: dbg lifecycle sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("dbg-lifecycle", DBG_LIFECYCLE_PROBE);
@@ -258,11 +258,11 @@ main(_) ->
 "#;
 
 /// DREAM's `scheduler` module returns structurally correct results matching
-/// OTP 29.0.5. Values (wall-clock counters) are not compared.
+/// The pinned OTP. Values (wall-clock counters) are not compared.
 #[test]
 fn dream_scheduler_module_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: scheduler sweep requires mise OTP 29.0.5");
+        eprintln!("skip: scheduler sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("scheduler", SCHEDULER_PROBE);
@@ -339,7 +339,7 @@ burn(N, Acc) -> burn(N - 1, Acc + N).
 #[test]
 fn dream_msacc_available_and_print_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: msacc sweep requires mise OTP 29.0.5");
+        eprintln!("skip: msacc sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("msacc", MSACC_PROBE);
@@ -408,11 +408,11 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `sasl`/`release_handler` surface matches OTP 29.0.5.
+/// DREAM's `sasl`/`release_handler` surface matches the pinned OTP.
 #[test]
 fn dream_sasl_release_handler_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: sasl sweep requires mise OTP 29.0.5");
+        eprintln!("skip: sasl sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("sasl", SASL_PROBE);
@@ -469,7 +469,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `system_information` surface matches OTP 29.0.5.
+/// DREAM's `system_information` surface matches the pinned OTP.
 ///
 /// `sanity_check/0` runs without the gen_server. `load_report/2` is called
 /// with a pre-built report term to bypass the `report()` internal which
@@ -480,7 +480,7 @@ main(_) ->
 #[test]
 fn dream_system_information_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: system_information sweep requires mise OTP 29.0.5");
+        eprintln!("skip: system_information sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("sys-info", SYSTEM_INFORMATION_PROBE);

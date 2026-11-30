@@ -37,7 +37,7 @@
 //! exercise the master's EXIT path). The script self-adds its ebin dir to the
 //! code path. Differential, not golden: OTP is the oracle for the exit code.
 //!
-//! ## Skipped when OTP 29.0.5 is not installed.
+//! ## Skipped when the pinned OTP is not installed.
 
 mod support;
 
@@ -166,7 +166,7 @@ fn run_scenario(otp_root: &Path, start_type: &str, reason: &str) -> (Run, Run) {
 fn dream_application_crash_node_down_exit_code_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_application_crash_node_down_exit_code_matches_otp requires mise OTP 29.0.5"
+            "skip: dream_application_crash_node_down_exit_code_matches_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -231,7 +231,7 @@ fn dream_application_crash_node_down_exit_code_matches_otp() {
 fn dream_application_crash_survivable_exit_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_application_crash_survivable_exit_matches_otp requires mise OTP 29.0.5"
+            "skip: dream_application_crash_survivable_exit_matches_otp requires mise-pinned OTP"
         );
         return;
     };

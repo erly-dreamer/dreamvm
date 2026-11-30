@@ -1,5 +1,5 @@
 //! Differential test of `io_lib:format` term-pretty-printing line-wrapping vs
-//! OTP 29.0.5 -- the multi-line `~p`/`~P`/`~W` cases the sweep battery
+//! The pinned OTP -- the multi-line `~p`/`~P`/`~W` cases the sweep battery
 //! (`dream_io_lib_format_sweep_diff.rs`) cannot carry because its result lines
 //! are single-line `Idx|Body` records.
 //!
@@ -17,7 +17,7 @@
 //! flowing *through* a wrapped term -- an intentional difference, see
 //! `docs/reference/otp-implementation-differences.md`).
 //!
-//! ## Surface covered (all confirmed byte-identical, OTP 29.0.5, 2026-06-21)
+//! ## Surface covered (all confirmed byte-identical, the pinned OTP, 2026-06-21)
 //!
 //! Wide tuples (50 elements) forcing a break; deeply-nested tuples (30 deep);
 //! `~P`/`~W` depth truncation on wide + deep terms; realistic stacktrace terms;
@@ -41,7 +41,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// One case: a format string and an Erlang term literal for the args list. The
-/// expected output is taken live from OTP 29.0.5 as the oracle; DREAM must match
+/// expected output is taken live from the pinned OTP as the oracle; DREAM must match
 /// it byte-for-byte. (We do not pin the multi-line strings as constants -- the
 /// live OTP run is the authority and keeps the test robust to whitespace.)
 struct Case {
@@ -190,7 +190,7 @@ fn dream_io_lib_pretty_wrap_matches_otp() {
         assert_eq!(di, oi, "case index mismatch (DREAM {di} vs OTP {oi})");
         assert_eq!(
             db, ob,
-            "case {di} ({} / {}): DREAM pretty-print wrapping diverged from OTP 29.0.5\n\
+            "case {di} ({} / {}): DREAM pretty-print wrapping diverged from the pinned OTP\n\
              DREAM:\n{db}\n--- OTP:\n{ob}",
             CASES[*di].fmt, CASES[*di].args
         );

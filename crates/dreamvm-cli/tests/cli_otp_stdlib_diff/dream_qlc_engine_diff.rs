@@ -436,7 +436,7 @@ fn run_escript(
 #[test]
 fn dream_qlc_engine_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_qlc_engine_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_qlc_engine_matches_otp requires mise-pinned OTP");
         return;
     };
     let scratch = support::tempdir("qlc-engine");
@@ -460,7 +460,7 @@ fn dream_qlc_engine_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 50,
-        "OTP 29.0.5 qlc battery emitted too few lines ({}):\n{}",
+        "The pinned OTP qlc battery emitted too few lines ({}):\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -474,7 +474,7 @@ fn dream_qlc_engine_matches_otp() {
     );
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM qlc results differ from OTP 29.0.5"
+        "DREAM qlc results differ from the pinned OTP"
     );
 }
 
@@ -486,7 +486,7 @@ fn dream_qlc_engine_matches_otp() {
 #[test]
 fn dream_qlc_escript_source_compile_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_qlc_escript_source_compile_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_qlc_escript_source_compile_matches_otp requires mise-pinned OTP");
         return;
     };
     let scratch = support::tempdir("qlc-smoke");
@@ -520,6 +520,6 @@ fn dream_qlc_escript_source_compile_matches_otp() {
     );
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM qlc escript source-compile diverged from OTP 29.0.5"
+        "DREAM qlc escript source-compile diverged from the pinned OTP"
     );
 }

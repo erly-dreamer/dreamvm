@@ -59,7 +59,7 @@ const PROBE_BODY: &str = r#"
 #[test]
 fn dreamvm_info_functions_answer_on_the_cli_vm() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_dreamvm_info requires mise OTP 29.0.5");
+        eprintln!("skip: dream_dreamvm_info requires mise-pinned OTP");
         return;
     };
     let script = executable_tempfile(

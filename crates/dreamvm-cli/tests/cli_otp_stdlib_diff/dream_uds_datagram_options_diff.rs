@@ -41,7 +41,7 @@
 //! draining the descriptor), and that is a distinct defect this file must not
 //! entangle itself with (documented in `docs/reference/otp-parity-gaps.md`).
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence.
 
 #[allow(unused_imports)]
@@ -192,7 +192,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 const EXPECTED_LINES: usize = 32;
 
 /// The wider Unix-domain `gen_udp` surface produces byte-identical results on
-/// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`): the same `port` /
+/// DREAM (`dreamvm escript`) and the pinned OTP (`escript`): the same `port` /
 /// `peername` / `socknames` shapes, the same connected send/receive, the same
 /// active and `{deliver, port}` message payloads, the same `{unspec, <<>>}`
 /// unnamed-sender address, the same accept/reject verdict for every IP-level
@@ -208,7 +208,7 @@ fn dream_uds_datagram_options_match_otp() {
     assert_eq!(
         otp_lines.len(),
         EXPECTED_LINES,
-        "sanity: OTP 29.0.5 uds-datagram-options driver emitted {} lines (want \
+        "sanity: pinned OTP uds-datagram-options driver emitted {} lines (want \
          {EXPECTED_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -218,8 +218,8 @@ fn dream_uds_datagram_options_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's Unix-domain gen_udp option/address surface diverged from OTP \
-         29.0.5 (a divergence means an endpoint query, the connected-peer \
+        "DREAM's Unix-domain gen_udp option/address surface diverged from the pinned OTP \
+         (a divergence means an endpoint query, the connected-peer \
          state, an active or port-protocol delivery shape, the unnamed-sender \
          address, an IP-level option verdict, or an open-time rejection did \
          not match)"

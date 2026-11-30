@@ -292,7 +292,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Every probe produces a byte-identical result on DREAM (`dreamvm escript` --
-/// real `mnesia.beam` over DREAM's ETS + BIF layer) and OTP 29.0.5 (`escript`).
+/// real `mnesia.beam` over DREAM's ETS + BIF layer) and the pinned OTP (`escript`).
 /// OTP runs live as a sanity gate; a baseline drift fails loudly rather than
 /// silently re-pinning.
 ///
@@ -314,14 +314,14 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 fn dream_mnesia_ops_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_mnesia_ops_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_mnesia_ops_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = make_tmpdir("driver");
     otp_compile_driver(&otp_root, &dir);
     let script = write_runner(&dir);
 
-    // Sanity gate: OTP 29.0.5 must run the whole driver and emit a non-trivial
+    // Sanity gate: the pinned OTP must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
     let otp_lines = run_driver(
         &support::tool_bin(&otp_root, "escript"),
@@ -331,7 +331,7 @@ fn dream_mnesia_ops_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 30,
-        "sanity: OTP 29.0.5 mnesia-ops driver emitted too few lines ({}); the driver \
+        "sanity: pinned OTP mnesia-ops driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -343,7 +343,7 @@ fn dream_mnesia_ops_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM mnesia-ops result diverged from OTP 29.0.5 \
+        "DREAM mnesia-ops result diverged from the pinned OTP \
          (a divergence routes into the DREAM ETS / BIF / interp layer, never mnesia.beam)"
     );
 }

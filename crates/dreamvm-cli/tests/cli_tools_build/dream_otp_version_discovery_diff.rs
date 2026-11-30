@@ -29,7 +29,7 @@
 //!
 //! DREAM runs its EMBEDDED OTP here (no `DREAMVM_OTP_ROOT`): that is the shipped
 //! single-binary path this gap lives on. The oracle is the on-disk pinned OTP.
-//! Both are the same pinned 29.0.5, so all three facts must be byte-identical.
+//! Both are the same pinned OTP, so all three facts must be byte-identical.
 //!
 //! Skips when the mise-pinned OTP is not installed (CI without `mise install`).
 

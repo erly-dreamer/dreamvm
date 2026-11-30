@@ -1,6 +1,6 @@
 //! Differential probe for the modern `socket` module (the native-host socket
 //! API, distinct from `gen_tcp`/`inet`) and the `gen_tcp {inet_backend, socket}`
-//! option, against OTP 29.0.5.
+//! option, against the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -17,7 +17,7 @@
 //! the rest. Stream and datagram send, receive, connect, and accept operations
 //! use nonblocking readiness notifications and never block a scheduler thread.
 //!
-//! These tests compare real `socket:*` calls on DREAM with OTP 29.0.5. The
+//! These tests compare real `socket:*` calls on DREAM with the pinned OTP. The
 //! suite also covers a `gen_tcp {inet_backend, socket}` round-trip through
 //! the loaded OTP backend wrappers and their native socket operations.
 
@@ -1978,11 +1978,11 @@ fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
 
 /// The native `socket:*` TCP round-trip must deliver the sent bytes and copy
 /// the listener's OTP receive-buffer setting to the accepted child, matching
-/// OTP 29.0.5.
+/// The pinned OTP.
 #[test]
 fn dream_socket_module_tcp_roundtrip_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-tcp", TCP_PROBE);
@@ -1992,11 +1992,11 @@ fn dream_socket_module_tcp_roundtrip_matches_otp() {
     assert_eq!(
         otp.as_deref(),
         Some("tcp_roundtrip={<<\"hello-esock\">>,{ok,{2,4096}}}"),
-        "sanity: OTP 29.0.5 socket:* TCP/accept baseline changed"
+        "sanity: pinned OTP socket:* TCP/accept baseline changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:* TCP round-trip diverged from OTP 29.0.5:\n  \
+        "DREAM socket:* TCP round-trip diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2008,7 +2008,7 @@ fn dream_socket_module_tcp_roundtrip_matches_otp() {
 #[test]
 fn dream_socket_local_stream_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-local-stream", LOCAL_STREAM_PROBE);
@@ -2033,17 +2033,17 @@ fn dream_socket_local_stream_matches_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM modern local stream behavior diverged from OTP 29.0.5:\n  \
+        "DREAM modern local stream behavior diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
 
 /// The native `socket:*` UDP round-trip (`sendto`/`recvfrom`) must deliver the
-/// datagram and report the source address identically on DREAM and OTP 29.0.5.
+/// datagram and report the source address identically on DREAM and the pinned OTP.
 #[test]
 fn dream_socket_module_udp_roundtrip_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-udp", UDP_PROBE);
@@ -2053,11 +2053,11 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
     assert_eq!(
         otp.as_deref(),
         Some("udp_roundtrip={{127,0,0,1},<<\"ping-esock\">>}"),
-        "sanity: OTP 29.0.5 socket:* UDP round-trip baseline changed"
+        "sanity: pinned OTP socket:* UDP round-trip baseline changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:* UDP round-trip diverged from OTP 29.0.5:\n  \
+        "DREAM socket:* UDP round-trip diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2068,7 +2068,7 @@ fn dream_socket_module_udp_roundtrip_matches_otp() {
 #[test]
 fn dream_socket_unbound_sendto_implicitly_binds_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-unbound-sendto", UNBOUND_SENDTO_PROBE);
@@ -2079,11 +2079,11 @@ fn dream_socket_unbound_sendto_implicitly_binds_like_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 implicit UDP bind contract changed"
+        "sanity: pinned OTP implicit UDP bind contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM first socket:sendto/3 on an unbound UDP socket diverged from OTP 29.0.5:\n  \
+        "DREAM first socket:sendto/3 on an unbound UDP socket diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2093,7 +2093,7 @@ fn dream_socket_unbound_sendto_implicitly_binds_like_otp() {
 #[test]
 fn dream_socket_sendto_modes_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-sendto-modes", SENDTO_MODES_PROBE);
@@ -2104,11 +2104,11 @@ fn dream_socket_sendto_modes_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 sendto result contract changed"
+        "sanity: pinned OTP sendto result contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:sendto/5 modes diverged from OTP 29.0.5:\n  \
+        "DREAM socket:sendto/5 modes diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2118,7 +2118,7 @@ fn dream_socket_sendto_modes_match_otp() {
 #[test]
 fn dream_socket_accept_modes_and_cancellation_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-accept-modes", ACCEPT_MODES_PROBE);
@@ -2129,11 +2129,11 @@ fn dream_socket_accept_modes_and_cancellation_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 accept select contract changed"
+        "sanity: pinned OTP accept select contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:accept/2 modes diverged from OTP 29.0.5:\n  \
+        "DREAM socket:accept/2 modes diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2143,7 +2143,7 @@ fn dream_socket_accept_modes_and_cancellation_match_otp() {
 #[test]
 fn dream_socket_connect_modes_and_cancellation_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-connect-modes", CONNECT_MODES_PROBE);
@@ -2154,11 +2154,11 @@ fn dream_socket_connect_modes_and_cancellation_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 connect select contract changed"
+        "sanity: pinned OTP connect select contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:connect/3 modes diverged from OTP 29.0.5:\n  \
+        "DREAM socket:connect/3 modes diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2168,7 +2168,7 @@ fn dream_socket_connect_modes_and_cancellation_match_otp() {
 #[test]
 fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-recvfrom-modes", RECVFROM_MODES_PROBE);
@@ -2179,11 +2179,11 @@ fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 recvfrom select contract changed"
+        "sanity: pinned OTP recvfrom select contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:recvfrom/4 modes diverged from OTP 29.0.5:\n  \
+        "DREAM socket:recvfrom/4 modes diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2194,7 +2194,7 @@ fn dream_socket_recvfrom_modes_and_cancellation_match_otp() {
 #[test]
 fn dream_socket_recv_modes_and_cancellation_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-recv-modes", RECV_MODES_PROBE);
@@ -2205,11 +2205,11 @@ fn dream_socket_recv_modes_and_cancellation_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 stream-recv select contract changed"
+        "sanity: pinned OTP stream-recv select contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:recv/4 modes diverged from OTP 29.0.5:\n  \
+        "DREAM socket:recv/4 modes diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2220,7 +2220,7 @@ fn dream_socket_recv_modes_and_cancellation_match_otp() {
 #[test]
 fn dream_socket_send_modes_and_cancellation_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-send-modes", SEND_MODES_PROBE);
@@ -2231,11 +2231,11 @@ fn dream_socket_send_modes_and_cancellation_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 stream-send select contract changed"
+        "sanity: pinned OTP stream-send select contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:send/4 modes diverged from OTP 29.0.5:\n  \
+        "DREAM socket:send/4 modes diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2247,7 +2247,7 @@ fn dream_socket_send_modes_and_cancellation_match_otp() {
 #[test]
 fn dream_socket_shutdown_directions_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-shutdown", SHUTDOWN_PROBE);
@@ -2258,22 +2258,22 @@ fn dream_socket_shutdown_directions_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 socket shutdown contract changed"
+        "sanity: pinned OTP socket shutdown contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:shutdown/2 diverged from OTP 29.0.5:\n  \
+        "DREAM socket:shutdown/2 diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
 
 /// The `gen_tcp {inet_backend, socket}` connect/accept/send/recv round-trip
-/// must work and be byte-identical on DREAM and OTP 29.0.5 through the
+/// must work and be byte-identical on DREAM and the pinned OTP through the
 /// requested socket backend.
 #[test]
 fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-backend", BACKEND_PROBE);
@@ -2283,11 +2283,11 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
     assert_eq!(
         otp.as_deref(),
         Some("backend_roundtrip=<<\"hello-sock\">>"),
-        "sanity: OTP 29.0.5 {{inet_backend, socket}} round-trip baseline changed"
+        "sanity: pinned OTP {{inet_backend, socket}} round-trip baseline changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM gen_tcp {{inet_backend, socket}} round-trip diverged from OTP 29.0.5:\n  \
+        "DREAM gen_tcp {{inet_backend, socket}} round-trip diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2295,7 +2295,7 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
 #[test]
 fn dream_gen_tcp_backend_selection_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-tcp-backend-selection", BACKEND_SELECTION_PROBE);
@@ -2318,7 +2318,7 @@ fn dream_gen_tcp_backend_selection_matches_otp() {
 #[test]
 fn dream_socket_open_matrix_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-open-matrix", OPEN_MATRIX_PROBE);
@@ -2336,7 +2336,7 @@ fn dream_socket_open_matrix_matches_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:open/4 validation diverged from OTP 29.0.5:\n  \
+        "DREAM socket:open/4 validation diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2347,7 +2347,7 @@ fn dream_socket_open_matrix_matches_otp() {
 #[test]
 fn dream_socket_host_options_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-host-options", HOST_OPTIONS_PROBE);
@@ -2369,7 +2369,7 @@ fn dream_socket_host_options_match_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM common socket options diverged from OTP 29.0.5:\n  \
+        "DREAM common socket options diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2379,7 +2379,7 @@ fn dream_socket_host_options_match_otp() {
 #[test]
 fn dream_socket_packet_lifetime_options_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -2402,7 +2402,7 @@ fn dream_socket_packet_lifetime_options_match_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM packet-lifetime socket options diverged from OTP 29.0.5:\n  \
+        "DREAM packet-lifetime socket options diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2412,7 +2412,7 @@ fn dream_socket_packet_lifetime_options_match_otp() {
 #[test]
 fn dream_socket_traffic_class_options_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -2435,7 +2435,7 @@ fn dream_socket_traffic_class_options_match_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM traffic-class socket options diverged from OTP 29.0.5:\n  \
+        "DREAM traffic-class socket options diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2447,7 +2447,7 @@ fn dream_socket_traffic_class_options_match_otp() {
 #[test]
 fn dream_socket_ipv6_modern_options_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -2478,7 +2478,7 @@ fn dream_socket_ipv6_modern_options_match_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM IPv6 modern-socket options diverged from OTP 29.0.5:\n  \
+        "DREAM IPv6 modern-socket options diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2487,11 +2487,11 @@ fn dream_socket_ipv6_modern_options_match_otp() {
 /// and enabling them makes `socket:recvmsg` deliver the kernel's control
 /// messages in OTP's `#{level, type, data, value}` shape. This proves real
 /// ancillary delivery, not a descriptor round-trip, and pins `recvmsg`'s
-/// message-map, `ctrl`-list, and `addr`/`flags` shapes to pinned OTP 29.0.5.
+/// message-map, `ctrl`-list, and `addr`/`flags` shapes to pinned OTP.
 #[test]
 fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -2522,7 +2522,7 @@ fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM IPv6 recvmsg ancillary delivery diverged from OTP 29.0.5:\n  \
+        "DREAM IPv6 recvmsg ancillary delivery diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2531,11 +2531,11 @@ fn dream_socket_ipv6_recvmsg_ancillary_matches_otp() {
 /// into cmsg on the sendmsg(2) call, so a datagram carries its traffic class
 /// and hop limit outbound and the receiver's `recvmsg` sees them. Proves the
 /// live send-side encoding (both value and data ctrl forms) plus OTP's
-/// validation shapes, against pinned OTP 29.0.5.
+/// validation shapes, against pinned OTP.
 #[test]
 fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -2564,7 +2564,7 @@ fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM IPv6 sendmsg ancillary encoding diverged from OTP 29.0.5:\n  \
+        "DREAM IPv6 sendmsg ancillary encoding diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2573,11 +2573,11 @@ fn dream_socket_ipv6_sendmsg_ancillary_matches_otp() {
 /// `#{iov, ctrl, addr, flags}` per datagram received in the single call -- with
 /// each message carrying its own decoded ancillary and truncation flags. This
 /// pins the multi-message list shape, per-message ctrl decode, and short-buffer
-/// truncation to pinned OTP 29.0.5.
+/// truncation to pinned OTP.
 #[test]
 fn dream_socket_recvmmsg_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-recvmmsg", RECVMMSG_PROBE);
@@ -2605,7 +2605,7 @@ fn dream_socket_recvmmsg_matches_otp() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM recvmmsg multi-message delivery diverged from OTP 29.0.5:\n  \
+        "DREAM recvmmsg multi-message delivery diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2616,7 +2616,7 @@ fn dream_socket_recvmmsg_matches_otp() {
 #[test]
 fn dream_socket_listener_topology_options_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -2652,7 +2652,7 @@ fn dream_socket_listener_topology_options_match_otp() {
     }
     assert_eq!(
         dream, otp,
-        "DREAM listener topology options diverged from OTP 29.0.5:\n  \
+        "DREAM listener topology options diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -2664,7 +2664,7 @@ fn dream_socket_listener_topology_options_match_otp() {
 #[test]
 fn dream_socket_info_tracks_live_state_and_io_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-info", INFO_PROBE);
@@ -2675,11 +2675,11 @@ fn dream_socket_info_tracks_live_state_and_io_like_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 socket:info/1 contract changed"
+        "sanity: pinned OTP socket:info/1 contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:info/1 diverged from OTP 29.0.5:\n  dream={dream:?}\n  otp={otp:?}"
+        "DREAM socket:info/1 diverged from the pinned OTP:\n  dream={dream:?}\n  otp={otp:?}"
     );
 }
 
@@ -2689,7 +2689,7 @@ fn dream_socket_info_tracks_live_state_and_io_like_otp() {
 #[test]
 fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-global-info", GLOBAL_INFO_PROBE);
@@ -2704,11 +2704,11 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 socket:info/0 contract changed"
+        "sanity: pinned OTP socket:info/0 contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket:info/0 diverged from OTP 29.0.5:\n  dream={dream:?}\n  otp={otp:?}"
+        "DREAM socket:info/0 diverged from the pinned OTP:\n  dream={dream:?}\n  otp={otp:?}"
     );
     // This slot names the libsctp helper entry points a backend links against
     // (`sctp_bindx`, `sctp_connectx`, `sctp_peeloff`, the address-list
@@ -2753,7 +2753,7 @@ fn dream_socket_global_info_tracks_live_descriptors_like_otp() {
 #[test]
 fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-supports", SUPPORTS_PROBE);
@@ -2773,7 +2773,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket capability query shapes/common answers diverged from OTP 29.0.5:\n  dream={dream:?}\n  otp={otp:?}"
+        "DREAM socket capability query shapes/common answers diverged from the pinned OTP:\n  dream={dream:?}\n  otp={otp:?}"
     );
     assert_eq!(
         otp_sendfile.as_deref(),
@@ -3089,7 +3089,7 @@ fn dream_socket_support_queries_are_shaped_like_otp_and_truthful() {
 #[test]
 fn dream_socket_registry_filters_and_monitors_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-socket-registry", REGISTRY_PROBE);
@@ -3100,11 +3100,11 @@ fn dream_socket_registry_filters_and_monitors_match_otp() {
     assert_eq!(
         otp.as_deref(),
         Some(expected),
-        "sanity: OTP 29.0.5 socket registry contract changed"
+        "sanity: pinned OTP socket registry contract changed"
     );
     assert_eq!(
         dream, otp,
-        "DREAM socket registry behavior diverged from OTP 29.0.5:\n  \
+        "DREAM socket registry behavior diverged from the pinned OTP:\n  \
          dream={dream:?}\n  otp={otp:?}"
     );
 }
@@ -3115,7 +3115,7 @@ fn dream_socket_registry_filters_and_monitors_match_otp() {
 #[test]
 fn dream_socket_dead_controller_registry_delete_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe(
@@ -3157,7 +3157,7 @@ main(_) ->
     assert_eq!(
         otp.as_deref(),
         Some("dead_controller_registry={false,closed,closed,false,false,{ok,true},{ok,true}}"),
-        "sanity: OTP 29.0.5 dead-controller registry contract changed"
+        "sanity: pinned OTP dead-controller registry contract changed"
     );
     assert_eq!(
         dream, otp,

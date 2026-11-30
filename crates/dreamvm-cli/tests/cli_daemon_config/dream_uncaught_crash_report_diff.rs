@@ -95,7 +95,7 @@ fn has_crash_report_for(out: &str, reason_marker: &str) -> bool {
 fn dream_plain_spawn_error_emits_crash_report_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_plain_spawn_error_emits_crash_report_like_otp requires mise OTP 29.0.5"
+            "skip: dream_plain_spawn_error_emits_crash_report_like_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -176,7 +176,7 @@ fn dream_plain_spawn_error_emits_crash_report_like_otp() {
 fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_uncaught_throw_propagates_as_nocatch_like_otp requires mise OTP 29.0.5"
+            "skip: dream_uncaught_throw_propagates_as_nocatch_like_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -230,7 +230,7 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
             "RES:exit=nocatch:linkboom".to_string(),
             "RES:down=nocatch:monboom".to_string(),
         ],
-        "OTP 29.0.5 oracle drifted: uncaught throw must propagate as \
+        "The pinned OTP oracle drifted: uncaught throw must propagate as \
          error:{{nocatch, V}}\nOTP output:\n{otp}"
     );
     assert_eq!(
@@ -265,7 +265,7 @@ fn dream_uncaught_throw_propagates_as_nocatch_like_otp() {
 #[test]
 fn dream_emulator_log_event_shape_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_emulator_log_event_shape_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_emulator_log_event_shape_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -330,7 +330,7 @@ fn dream_emulator_log_event_shape_matches_otp() {
             "RES:format_is_list=true".to_string(),
             "RES:args_len=2".to_string(),
         ],
-        "OTP 29.0.5 oracle drifted on the emulator log event\nOTP output:\n{otp}"
+        "The pinned OTP oracle drifted on the emulator log event\nOTP output:\n{otp}"
     );
     assert_eq!(
         dream_lines, otp_lines,
@@ -347,7 +347,7 @@ fn dream_emulator_log_event_shape_matches_otp() {
 #[test]
 fn dream_removed_error_logger_flag_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: error_logger flag differential requires mise OTP 29.0.5");
+        eprintln!("skip: error_logger flag differential requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();

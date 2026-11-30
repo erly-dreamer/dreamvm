@@ -79,7 +79,7 @@ fn configfd_launcher_matches_otp_order_and_init_argument() {
     );
 
     let Some(otp) = otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang");
         return;
     };
     let (reference, reference_expected) = run_with_config_descriptors(&otp, &[]);
@@ -183,7 +183,7 @@ fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[
 
 fn assert_kernel_ready(configs: &[&str], flags: &[&str]) {
     let Some(otp) = otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang");
         return;
     };
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
@@ -233,7 +233,7 @@ fn command_kernel_environment_resets_file_sync_policy() {
 #[test]
 fn file_epmd_value_validation_precedes_init_argument_conflict() {
     let Some(otp) = otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang");
         return;
     };
     let root = otp.parent().unwrap().parent().unwrap();
@@ -287,7 +287,7 @@ fn file_epmd_value_validation_precedes_init_argument_conflict() {
 
 fn assert_unnamed_registrar(config: &str, flags: &[&str], expression: &str, expected: &str) {
     let Some(otp) = otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang");
         return;
     };
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
@@ -365,7 +365,7 @@ fn unnamed_boot_does_not_consume_registrar_configuration() {
 #[test]
 fn enabled_sync_validation_checks_timeout_before_node_lists() {
     let Some(otp) = otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang");
         return;
     };
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
@@ -407,7 +407,7 @@ fn absent_sync_timeout_skips_missing_mandatory_nodes() {
 #[test]
 fn file_registrar_conflicts_with_init_argument_at_named_startup() {
     let Some(otp) = otp_erl() else {
-        eprintln!("skip OTP comparison: requires mise-pinned Erlang 29.0.5");
+        eprintln!("skip OTP comparison: requires mise-pinned Erlang");
         return;
     };
     for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {

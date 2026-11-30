@@ -120,7 +120,7 @@ fn run(cmd: &mut Command) -> String {
 #[test]
 fn gc_trace_info_agrees_with_process_info_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let script = write_probe_escript();

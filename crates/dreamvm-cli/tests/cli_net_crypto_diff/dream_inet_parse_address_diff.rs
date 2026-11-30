@@ -1,5 +1,5 @@
 //! Differential sweep of the deterministic IP-address parse / format / classify
-//! surface of `inet` and `inet_parse`, DREAM vs OTP 29.0.5.
+//! surface of `inet` and `inet_parse`, DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -212,7 +212,7 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
 }
 
 /// The deterministic IP parse / format / classify surface of `inet` and
-/// `inet_parse` must be byte-identical on DREAM and OTP 29.0.5. A hard-coded
+/// `inet_parse` must be byte-identical on DREAM and the pinned OTP. A hard-coded
 /// baseline pins the two bugs this sweep fixed (`parse_ipv6_address` v4-mapping
 /// and `inet:ip/1` literal resolution) so a regression is loud even if OTP and
 /// DREAM ever drift together.
@@ -281,7 +281,7 @@ fn dream_inet_parse_address_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet/inet_parse address surface diverged from OTP 29.0.5:\n  \
+        "DREAM inet/inet_parse address surface diverged from the pinned OTP:\n  \
          dream={dream_lines:#?}\n  otp={otp_lines:#?}"
     );
 }

@@ -1,4 +1,4 @@
-//! Differential: custom meta call tracing matches pinned OTP 29.0.5.
+//! Differential: custom meta call tracing matches pinned OTP.
 //!
 //! # What it qualifies (Row 110 parity gap closure)
 //!
@@ -7,7 +7,7 @@
 //! patterns fire independently of whether the calling process has the `call`
 //! trace flag enabled.
 //!
-//! This suite qualifies against OTP 29.0.5:
+//! This suite qualifies against the pinned OTP:
 //! 1. Meta call tracing with PAM `{message, Tag}` payload: delivers
 //!    `{trace_ts, Tracee, call, MFA, Tag, Ts}` to the meta tracer.
 //! 2. Meta return trace `{return_trace}`: delivers
@@ -166,7 +166,7 @@ fn run_probe(cmd: Command, wall: Duration) -> String {
 #[test]
 fn meta_call_tracing_matches_otp() {
     let Some(otp_root) = otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
 

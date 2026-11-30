@@ -51,7 +51,7 @@ catch_error(Fun) -> try Fun() catch error:Reason -> Reason end.
 #[test]
 fn get_state_reads_a_real_gen_server() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_native_get_state requires mise OTP 29.0.5");
+        eprintln!("skip: dream_native_get_state requires mise-pinned OTP");
         return;
     };
     let script = executable_tempfile("native-get-state", ".escript", PROBE);

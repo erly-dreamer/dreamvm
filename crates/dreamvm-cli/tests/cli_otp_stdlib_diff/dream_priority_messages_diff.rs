@@ -1,4 +1,4 @@
-//! Differential for OTP 28+ priority message reception, DREAM vs OTP 29.0.5.
+//! Differential for OTP 28+ priority message reception, DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -79,7 +79,7 @@ flush() -> receive _ -> flush() after 0 -> ok end.
 
 /// OTP 28+ priority message reception -- a priority-alias + `priority`-option
 /// send jumping ahead of ordinary messages, and the requirement that both the
-/// alias and the option be present -- must match OTP 29.0.5 on queue order.
+/// alias and the option be present -- must match the pinned OTP on queue order.
 #[test]
 fn priority_messages_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -98,14 +98,14 @@ fn priority_messages_match_otp() {
             "prio_order|[p1,p2,o1,o2,o3]",
             "prio_alias_needs_opt|[x3,x1,x2]",
         ],
-        "sanity: OTP 29.0.5 priority-message baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP priority-message baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM priority-message queue ordering diverged from OTP 29.0.5",
+        "DREAM priority-message queue ordering diverged from the pinned OTP",
     );
 }
 
@@ -264,7 +264,7 @@ drain_all() -> receive M -> [M | drain_all()] after 0 -> [] end.
 "#;
 
 /// `link/2`, `monitor/3` and `exit_signal/3` with `priority`, and
-/// `process_info(_, priority_messages)`, must match OTP 29.0.5.
+/// `process_info(_, priority_messages)`, must match the pinned OTP.
 #[test]
 fn priority_links_monitors_and_exit_signals_match_otp() {
     let Some(otp_root) = otp_root() else {
@@ -280,12 +280,12 @@ fn priority_links_monitors_and_exit_signals_match_otp() {
     assert!(
         otp.iter()
             .any(|l| l == "link_prio_exit|{true,false,[{'EXIT',pid,boom},ordinary]}"),
-        "sanity: OTP 29.0.5 priority-link baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP priority-link baseline changed:\n{otp:#?}"
     );
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM priority link/monitor/exit-signal behavior diverged from OTP 29.0.5",
+        "DREAM priority link/monitor/exit-signal behavior diverged from the pinned OTP",
     );
 }

@@ -174,7 +174,7 @@ fn eval_src(uname: &str, peer_node: &str) -> String {
 #[test]
 fn reverse_link_exit_carries_the_dying_token_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

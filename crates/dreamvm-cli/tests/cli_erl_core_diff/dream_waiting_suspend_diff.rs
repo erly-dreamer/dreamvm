@@ -1,4 +1,4 @@
-//! Public parked-receive suspension differential against pinned OTP 29.0.5.
+//! Public parked-receive suspension differential against pinned OTP.
 //!
 //! The committed real BEAM fixture parks a worker in an unbounded receive,
 //! takes two suspend holds from one process, and sends ordered messages plus a

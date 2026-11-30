@@ -958,7 +958,7 @@ fn kernel_less_named_daemons_connect_to_each_other() {
     use std::time::{Duration, Instant};
 
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = dreamvm_test::toolchain::free_port();

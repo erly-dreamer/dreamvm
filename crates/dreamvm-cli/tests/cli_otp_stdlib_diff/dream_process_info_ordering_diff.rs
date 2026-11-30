@@ -1,4 +1,4 @@
-//! Cross-process `process_info/1,2` ordering differential against pinned OTP 29.0.5.
+//! Cross-process `process_info/1,2` ordering differential against pinned OTP.
 //!
 //! The committed real BEAM fixture (`sources/process_info_ordering.erl`) pins
 //! `process_info_aux` / `erts_proc_sig_send_process_info_request`

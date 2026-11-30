@@ -1,5 +1,5 @@
 //! Two-node differential: a dial resolves its peer through a custom
-//! `epmd_module`, against the pinned OTP 29.0.5.
+//! `epmd_module`, against the pinned OTP.
 //!
 //! # What it proves
 //!
@@ -138,7 +138,7 @@ fn probe_eval_src(uname: &str, peer_short: &str, host: &str, cookie: &str, port:
 #[test]
 fn custom_epmd_module_resolves_dials_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -251,7 +251,7 @@ fn custom_epmd_module_resolves_dials_like_otp() {
 #[test]
 fn net_kernel_killed_mid_start_releases_its_node_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let directory = support::tempdir("epmd-module-killed-start");

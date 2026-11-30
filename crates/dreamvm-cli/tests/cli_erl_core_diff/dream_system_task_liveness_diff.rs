@@ -1,4 +1,4 @@
-//! Public system-task liveness differential against pinned OTP 29.0.5.
+//! Public system-task liveness differential against pinned OTP.
 //!
 //! `garbage_collect/1` and `check_process_code/2` both request target-process
 //! system work. The fixture sweeps every visible local process under one

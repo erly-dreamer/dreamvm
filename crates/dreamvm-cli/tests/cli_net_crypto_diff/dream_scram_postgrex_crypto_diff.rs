@@ -87,19 +87,19 @@ fn dream_scram_crypto_matches_otp_and_rfc7677() {
     // agreeing on a self-invented value.
     assert!(
         otp.iter().any(|l| l == RFC7677_CLIENT_PROOF),
-        "OTP 29.0.5 SCRAM ClientProof did not match the RFC 7677 vector:\n{}",
+        "The pinned OTP SCRAM ClientProof did not match the RFC 7677 vector:\n{}",
         otp.join("\n")
     );
     assert!(
         otp.iter().any(|l| l == RFC7677_SERVER_SIG),
-        "OTP 29.0.5 SCRAM ServerSignature did not match the RFC 7677 vector:\n{}",
+        "The pinned OTP SCRAM ServerSignature did not match the RFC 7677 vector:\n{}",
         otp.join("\n")
     );
 
     let dream = result_lines(&run_dream_escript(&otp_root, &script, &[]));
     assert_eq!(
         dream, otp,
-        "DREAM SCRAM-SHA-256 computation diverged from OTP 29.0.5 -- a divergence \
+        "DREAM SCRAM-SHA-256 computation diverged from the pinned OTP -- a divergence \
          routes into DREAM's crypto (pbkdf2/mac/hash/exor) BIF surface"
     );
 }

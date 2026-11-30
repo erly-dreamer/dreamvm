@@ -1,4 +1,4 @@
-//! `init:get_status/0` while startup flags run, against pinned OTP 29.0.5.
+//! `init:get_status/0` while startup flags run, against pinned OTP.
 //!
 //! OTP's init process evaluates `-eval`, `-s`, `-run` and an escript's main
 //! inside the boot process, so the internal status is still `starting` while

@@ -1,6 +1,6 @@
 //! A quiet distribution peer must not become a per-iteration scheduler park.
 //!
-//! The pinned OTP 29.0.5 reference and DREAM run the same probe against one
+//! The pinned OTP reference and DREAM run the same probe against one
 //! constant C BEAM peer on a private EPMD. Each node measures trapping file
 //! operations and a one-millisecond receive timer before and after connecting
 //! the peer. A pure-computation row controls for unrelated whole-VM slowdown.
@@ -222,7 +222,7 @@ fn quiet_peer_does_not_park_traps_or_receive_timers() {
             &probe_eval("quietref", peer_short_name, cookie, &probe_file),
         ]);
     let oracle = support::run_bounded(oracle, Duration::from_secs(30));
-    let oracle_deltas = assert_no_quiet_peer_park("pinned OTP 29.0.5", &oracle);
+    let oracle_deltas = assert_no_quiet_peer_park("pinned OTP", &oracle);
 
     let mut dream = Command::new(dream_bin());
     dream

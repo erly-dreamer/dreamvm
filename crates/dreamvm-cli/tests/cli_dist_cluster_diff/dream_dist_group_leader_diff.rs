@@ -1,5 +1,5 @@
 //! Two-node differential: group leaders across a distribution connection,
-//! against pinned OTP 29.0.5.
+//! against pinned OTP.
 //!
 //! # What it proves
 //!
@@ -119,7 +119,7 @@ fn observe(requester_out: &str, target_out: &str) -> Vec<String> {
 
 #[test]
 fn remote_group_leaders_route_output_and_reports_like_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private EPMD");
     let cookie = "group_leader_cookie";

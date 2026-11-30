@@ -21,7 +21,7 @@
 //! on-demand bring-up). The private epmd is a reaped child (killed on drop), so
 //! the test never touches the well-known 4369 and leaks no daemon.
 //!
-//! Skips when the mise-pinned OTP 29.0.5 is not installed.
+//! Skips when the mise-pinned OTP is not installed.
 
 use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
 use std::net::TcpListener;
@@ -110,7 +110,7 @@ fn tagged_line<'a>(out: &'a str, tag: &str) -> Option<&'a str> {
 #[test]
 fn net_kernel_start_brings_up_distribution_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -197,7 +197,7 @@ fn net_kernel_start_brings_up_distribution_matching_otp() {
 #[test]
 fn net_kernel_second_start_reports_already_started() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -259,7 +259,7 @@ fn net_kernel_second_start_reports_already_started() {
 #[test]
 fn net_kernel_start_retags_pre_start_local_pids() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -349,7 +349,7 @@ fn net_kernel_start_retags_pre_start_local_pids() {
 #[test]
 fn net_kernel_start_from_boot_eval_directly_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -432,7 +432,7 @@ fn net_kernel_start_from_boot_eval_directly_matches_otp() {
 #[test]
 fn net_kernel_start_from_boot_eval_pings_otp_peer() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -539,7 +539,7 @@ fn net_kernel_start_from_boot_eval_pings_otp_peer() {
 #[test]
 fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -623,7 +623,7 @@ fn net_kernel_stop_resets_and_restarts_the_on_demand_owner() {
 #[test]
 fn net_kernel_stop_reports_otp_owner_errors() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -674,7 +674,7 @@ fn net_kernel_stop_reports_otp_owner_errors() {
 #[test]
 fn net_kernel_start_then_halt_finishes_cleanly() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -708,7 +708,7 @@ fn net_kernel_start_then_halt_finishes_cleanly() {
 #[test]
 fn net_kernel_stop_fanouts_peer_down_before_restart() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -790,7 +790,7 @@ fn net_kernel_stop_fanouts_peer_down_before_restart() {
 #[test]
 fn direct_boot_start_hands_live_distribution_to_serving_loop() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -841,7 +841,7 @@ fn direct_boot_start_hands_live_distribution_to_serving_loop() {
 #[test]
 fn two_scheduler_vm_without_start_acquires_no_distribution_resource() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -938,7 +938,7 @@ fn net_kernel_start_completes_with_supervisor_child_and_live_identity_matching_o
 #[test]
 fn single_scheduler_start_serves_and_shuts_down_without_worker_bridge() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -1059,7 +1059,7 @@ fn labelled_results(out: &str, labels: &[&str]) -> Vec<String> {
 #[test]
 fn net_kernel_start_rejects_every_invalid_option_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -1151,7 +1151,7 @@ const TICKTIME_PROGRAM: &str = concat!(
 /// map form and the list form differ only in that one substitution.
 fn assert_ticktime_matches_otp(case: &str, call: &str, expected: &str) {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -1220,7 +1220,7 @@ fn net_kernel_start_list_honours_tick_time() {
 /// In particular, naming must not erase the bootstrap node entry.
 #[test]
 fn nodes_known_retains_local_lifecycle_entries_matching_otp() {
-    let otp_root = support::otp_root().expect("requires pinned OTP 29.0.5");
+    let otp_root = support::otp_root().expect("requires pinned OTP");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp_root, epmd_port).expect("private epmd");
     let suffix = std::process::id();

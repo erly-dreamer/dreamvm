@@ -36,7 +36,7 @@
 //! inherently non-deterministic. The probe masks those integer values before
 //! comparison; every other byte must match.
 //!
-//! ## OTP source (pinned 29.0.5)
+//! ## OTP source (pinned OTP)
 //!
 //! - `lib/snmp/src/agent/snmpa.erl`, `snmpa_net_if.erl` -- the master agent.
 //! - `lib/snmp/src/manager/snmpm.erl` -- the manager sync API.
@@ -312,7 +312,7 @@ fn mask_uptime(line: &str) -> String {
 fn dream_snmp_agent_get_getnext_getbulk_set_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_snmp_agent_get_getnext_getbulk_set_matches_otp requires mise OTP 29.0.5"
+            "skip: dream_snmp_agent_get_getnext_getbulk_set_matches_otp requires mise-pinned OTP"
         );
         return;
     };

@@ -1,4 +1,4 @@
-//! Differentials on the `?CT_PEER()` peer node, against the pinned OTP 29.0.5:
+//! Differentials on the `?CT_PEER()` peer node, against the pinned OTP:
 //! that the child survives its origin, and that it is a real node rather than
 //! an empty VM.
 //!
@@ -124,7 +124,7 @@ const EXPECTED: &[&str] = &[
 #[test]
 fn peer_start_link_child_survives_its_origin_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -245,7 +245,7 @@ fn probe_field(out: &str, key: &str) -> Vec<String> {
 #[test]
 fn peer_registers_the_same_kernel_processes_as_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

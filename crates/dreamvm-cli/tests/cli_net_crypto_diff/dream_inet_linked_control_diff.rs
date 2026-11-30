@@ -1,4 +1,4 @@
-//! Differential: direct `prim_inet` linked-driver control protocol parity vs OTP 29.0.5.
+//! Differential: direct `prim_inet` linked-driver control protocol parity vs the pinned OTP.
 //!
 //! Covers:
 //! - TCP UNRECV (`0x03f1_a32b`) on connected TCP pushing data, active & passive
@@ -247,7 +247,7 @@ fn dream_inet_linked_control_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 driver emitted {} lines (want {PROBE_LINES}); output:\n{}",
+        "sanity: pinned OTP driver emitted {} lines (want {PROBE_LINES}); output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -256,7 +256,7 @@ fn dream_inet_linked_control_matches_otp() {
     assert_eq!(
         dream_lines,
         otp_lines,
-        "DREAM linked inet control protocol diverged from OTP 29.0.5:\n\
+        "DREAM linked inet control protocol diverged from the pinned OTP:\n\
          === DREAM ===\n{}\n=== OTP ===\n{}",
         dream_lines.join("\n"),
         otp_lines.join("\n")

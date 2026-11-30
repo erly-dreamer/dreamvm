@@ -1,4 +1,4 @@
-//! Receive-after timeout-domain differential against pinned OTP 29.0.5.
+//! Receive-after timeout-domain differential against pinned OTP.
 //!
 //! OTP gives the receive instruction a 32-bit millisecond domain. This differs
 //! from `send_after` and `start_timer`, whose domain reaches the monotonic-clock

@@ -1,5 +1,5 @@
 //! `suspend_process/1,2`, `resume_process/1`, and `process_display/2`
-//! differential against pinned OTP 29.0.5.
+//! differential against pinned OTP.
 //!
 //! The committed real BEAM fixture (`sources/process_suspend_resume.erl`) pins
 //! `erts_internal_suspend_process_2` and `resume_process_1`

@@ -1,5 +1,5 @@
 //! Differential sweep of `erlang:trace_pattern` call_count/call_time,
-//! `cprof`, and `eprof` vs OTP 29.0.5.
+//! `cprof`, and `eprof` vs the pinned OTP.
 //!
 //! ## Surfaces covered
 //!
@@ -107,7 +107,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `call_count` breakpoint matches OTP 29.0.5 exactly:
+/// DREAM's `call_count` breakpoint matches the pinned OTP exactly:
 ///
 /// - Basic count is correct.
 /// - `restart` resets to 0 (regression guard: DREAM had a bug where `restart`
@@ -119,7 +119,7 @@ main(_) ->
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_call_count_basic_restart_pause_false_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: call_count sweep requires mise OTP 29.0.5");
+        eprintln!("skip: call_count sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("cc-basic", CALL_COUNT_PROBE);
@@ -193,7 +193,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `call_time` breakpoint matches OTP 29.0.5 in count and shape:
+/// DREAM's `call_time` breakpoint matches the pinned OTP in count and shape:
 ///
 /// - The result is a `[{Pid, Count, Sec, USec}]` list with the exact call
 ///   count when the process has F_TRACE_CALLS active.
@@ -208,7 +208,7 @@ main(_) ->
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_call_time_count_shape_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: call_time sweep requires mise OTP 29.0.5");
+        eprintln!("skip: call_time sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("ct-basic", CALL_TIME_PROBE);
@@ -273,7 +273,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `cprof` surface matches OTP 29.0.5 on per-MFA call counts and
+/// DREAM's `cprof` surface matches the pinned OTP on per-MFA call counts and
 /// result shapes.
 ///
 /// `cprof` uses `call_count` breakpoints only (no F_TRACE_CALLS needed);
@@ -283,7 +283,7 @@ main(_) ->
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_cprof_call_counts_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: cprof sweep requires mise OTP 29.0.5");
+        eprintln!("skip: cprof sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("cprof", CPROF_PROBE);
@@ -348,7 +348,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `eprof` lifecycle and control flow matches OTP 29.0.5.
+/// DREAM's `eprof` lifecycle and control flow matches the pinned OTP.
 ///
 /// The return-value assertions (`profiling`, `profiling_stopped`, `stopped`)
 /// are BEAM-contract checks -- if they diverged, the escript would crash and
@@ -360,7 +360,7 @@ main(_) ->
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eprof_lifecycle_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: eprof sweep requires mise OTP 29.0.5");
+        eprintln!("skip: eprof sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("eprof-lifecycle", EPROF_PROBE);
@@ -402,7 +402,7 @@ main(_) ->
     halt(0).
 "#;
 
-/// DREAM's `eprof` call count for `ordsets:add_element/2` matches OTP 29.0.5.
+/// DREAM's `eprof` call count for `ordsets:add_element/2` matches the pinned OTP.
 ///
 /// Both VMs should show `CALLS=2` for the 2 explicit invocations. The time and
 /// percentage columns are nondeterministic and not compared.
@@ -410,7 +410,7 @@ main(_) ->
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eprof_call_counts_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: eprof call count sweep requires mise OTP 29.0.5");
+        eprintln!("skip: eprof call count sweep requires mise-pinned OTP");
         return;
     };
     let script = write_escript("eprof-calls", EPROF_CALLS_PROBE);

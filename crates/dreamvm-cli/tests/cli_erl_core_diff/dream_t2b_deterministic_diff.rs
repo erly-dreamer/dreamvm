@@ -1,12 +1,12 @@
 //! Differential: Large-map deterministic ETF encoding (`term_to_binary(Term, [deterministic])`)
-//! against pinned OTP 29.0.5.
+//! against pinned OTP.
 //!
 //! Exercises `binary_SUITE:t2b_deterministic/1`'s matrix:
 //! - Flat maps (<= 32 entries: 0, 1, 4, 16, 32) and HAMT maps (64, 100, 164 entries)
 //! - Construction orders: forward, reverse, scrambled, and across spawned processes
 //! - Portable keys (integers, bignums, floats 0.0 and -0.0, atoms, binaries, nested
 //!   tuples/lists/maps) and identity-bearing keys (self(), spawn(...), make_ref())
-//! - Byte-for-byte ETF equality with OTP 29.0.5 on portable maps
+//! - Byte-for-byte ETF equality with the pinned OTP on portable maps
 //! - Round-trip equality and external map decoded order under `erts_internal:cmp_term/2`
 
 #[allow(unused_imports)]

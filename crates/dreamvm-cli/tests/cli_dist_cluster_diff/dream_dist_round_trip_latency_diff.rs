@@ -2,7 +2,7 @@
 //! scheduler turns, not wall-clock waits.
 //!
 //! One synchronous `{echo, Peer} ! {self(), I}` / `receive I` round trip is
-//! timed 200 times in each direction against the pinned OTP 29.0.5 on a private
+//! timed 200 times in each direction against the pinned OTP on a private
 //! EPMD:
 //!
 //! * DREAM client, OTP echo peer;

@@ -1,5 +1,5 @@
 //! Two-node differential: remote pids, ports and references in compiled code,
-//! against pinned OTP 29.0.5.
+//! against pinned OTP.
 //!
 //! # What it proves
 //!
@@ -83,7 +83,7 @@ fn identity_line(mut command: Command, who: &str) -> String {
 
 #[test]
 fn remote_identities_classify_and_print_like_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let fixtures = tempfile::tempdir().expect("fixture directory");
     std::fs::write(
         fixtures.path().join("remote_identity_probe.beam"),

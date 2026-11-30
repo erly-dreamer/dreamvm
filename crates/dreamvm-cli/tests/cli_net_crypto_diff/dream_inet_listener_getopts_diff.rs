@@ -1,4 +1,4 @@
-//! Differential coverage of `inet:getopts/2` on listen sockets vs OTP 29.0.5,
+//! Differential coverage of `inet:getopts/2` on listen sockets vs the pinned OTP,
 //! over both the inet and the Unix-domain family.
 //!
 //! Two defects lived here, and the probe separates them because they turned out
@@ -23,7 +23,7 @@
 //! Unix-domain listener, a plain inet listener, and an accepted Unix-domain
 //! socket, then re-reads `active` after a `setopts`.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -120,7 +120,7 @@ const PROBE_LINES: usize = 24 * 2 + 10;
 
 /// `inet:getopts/2` on a listen socket -- Unix-domain and inet -- and on an
 /// accepted Unix-domain socket is byte-identical on DREAM (`dreamvm escript`)
-/// and OTP 29.0.5 (`escript`). A divergence means DREAM omits a socket-level
+/// and the pinned OTP (`escript`). A divergence means DREAM omits a socket-level
 /// option an `AF_UNIX` descriptor does answer, reports a fallback buffer size
 /// instead of the negotiated one, or reports a listener's `{active, _}` as
 /// something other than the setting its accepted sockets inherit.
@@ -135,7 +135,7 @@ fn dream_listener_getopts_match_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 listener-getopts driver emitted {} lines (want \
+        "sanity: pinned OTP listener-getopts driver emitted {} lines (want \
          {PROBE_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -145,7 +145,7 @@ fn dream_listener_getopts_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM inet:getopts on a listen socket diverged from OTP 29.0.5 (a \
+        "DREAM inet:getopts on a listen socket diverged from the pinned OTP (a \
          socket-level option omitted on an AF_UNIX descriptor, a fallback \
          buffer size, or a listener {{active, _}} that does not match what its \
          accepted sockets inherit)"

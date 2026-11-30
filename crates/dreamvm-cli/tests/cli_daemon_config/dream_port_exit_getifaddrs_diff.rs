@@ -1,4 +1,4 @@
-//! Differential sweep for two close-and-enumerate surfaces vs OTP 29.0.5.
+//! Differential sweep for two close-and-enumerate surfaces vs the pinned OTP.
 //!
 //! Both probes boot DREAM's full OTP runtime via `dreamvm escript` and the pinned
 //! OTP `escript`, then assert line-exact equality on every `tag=value` probe.

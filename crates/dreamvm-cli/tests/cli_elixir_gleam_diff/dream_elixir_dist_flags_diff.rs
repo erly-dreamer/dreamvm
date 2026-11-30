@@ -18,9 +18,9 @@
 //!
 //! The DREAM observable (`alive` + `node()`) IS the OTP-parity contract, so the
 //! test asserts it directly rather than diffing stdout against an OTP-28-paired
-//! oracle Elixir. DREAM runs its own embedded Elixir on the mise OTP 29.0.5, so
+//! oracle Elixir. DREAM runs its own embedded Elixir on the mise-pinned OTP, so
 //! no external Elixir install is required; the test self-skips (green) when the
-//! mise-pinned OTP 29.0.5 is absent.
+//! mise-pinned OTP is absent.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -54,7 +54,7 @@ fn dream_elixir(otp_root: &Path, args: &[&str]) -> support::Run {
 #[test]
 fn elixir_name_flag_starts_distributed_node() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -90,7 +90,7 @@ fn elixir_name_flag_starts_distributed_node() {
 #[test]
 fn elixir_sname_flag_starts_distributed_node() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -131,7 +131,7 @@ fn elixir_sname_flag_starts_distributed_node() {
 #[test]
 fn elixir_cookie_only_stays_nonode_nohost() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -163,7 +163,7 @@ fn iex_sname_flag_starts_distributed_node() {
     use std::io::Write;
 
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -233,7 +233,7 @@ fn iex_sname_flag_starts_distributed_node() {
 #[test]
 fn elixir_erl_options_env_is_spliced_into_erl_flags() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

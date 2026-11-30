@@ -73,14 +73,14 @@ fn result_line<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
 }
 
 /// The exported `inet:gethostbyname/3` must resolve a literal IP (and reject a
-/// bad family with `{error,einval}`) byte-identically to OTP 29.0.5, and
+/// bad family with `{error,einval}`) byte-identically to the pinned OTP, and
 /// `net_adm:names/0` must NOT crash `{could_not_start_server,inet_gethost_native}`.
 /// Before the `gethostbyname/3` intercept landed, both `gethostbyname/3` and
 /// `names/0` crashed with that error under the default `[native]` lookup.
 #[test]
 fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_net_adm_names_* requires mise OTP 29.0.5");
+        eprintln!("skip: dream_net_adm_names_* requires mise-pinned OTP");
         return;
     };
     let script = write_probe();
@@ -108,7 +108,7 @@ fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "inet:gethostbyname/3 diverged from OTP 29.0.5 for {label}:\n  \
+            "inet:gethostbyname/3 diverged from the pinned OTP for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}"
         );
     }
@@ -117,7 +117,7 @@ fn dream_net_adm_names_does_not_crash_inet_gethost_native() {
     assert_eq!(
         result_line(&otp_stdout, "ghbn3_litip"),
         Some("ghbn3_litip={ok,{hostent,\"127.0.0.1\",[],inet,4,[{127,0,0,1}]}}"),
-        "sanity: OTP 29.0.5 gethostbyname/3 baseline changed"
+        "sanity: pinned OTP gethostbyname/3 baseline changed"
     );
 
     // --- names/0: the filed symptom is a crash; assert the precise negative ---

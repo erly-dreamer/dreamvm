@@ -1,4 +1,4 @@
-//! Match-spec compiler nesting differential against pinned OTP 29.0.5.
+//! Match-spec compiler nesting differential against pinned OTP.
 //!
 //! OTP protects `dmc_expr` with a remaining-C-stack probe and permits its
 //! excessive-nesting suites to either compile or raise `system_limit`. The OTP

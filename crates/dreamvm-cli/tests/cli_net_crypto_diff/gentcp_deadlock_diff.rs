@@ -19,7 +19,7 @@
 //! This test streams a bounded one-directional `{packet, 4}` flow in-VM (a
 //! spawned client -> a `gen_tcp:recv` server) under a short internal guard, then
 //! prints `{ok, Crc}` on success or `stall` if the guard fires first. It runs
-//! the SAME escript under OTP 29.0.5 (`escript`) and under `dreamvm escript`, and
+//! the SAME escript under the pinned OTP (`escript`) and under `dreamvm escript`, and
 //! asserts the two agree. Under the bug DREAM prints `stall` (the stream did not
 //! finish within the guard) while OTP prints `{ok, Crc}` -- so the assert fails
 //! loudly on regression and the crc double-checks byte-fidelity when it passes.
@@ -108,12 +108,12 @@ fn run_result(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[ignore = "OTP-oracle subprocess + timing-sensitive; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_gentcp_sustained_stream_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_gentcp_sustained_stream requires mise OTP 29.0.5");
+        eprintln!("skip: dream_gentcp_sustained_stream requires mise-pinned OTP");
         return;
     };
     let script = write_escript(&streaming_escript(600, 3500), "stream");
 
-    // Sanity gate: OTP 29.0.5 clears the stream well within the guard.
+    // Sanity gate: the pinned OTP clears the stream well within the guard.
     let otp_result = run_result(
         &support::tool_bin(&otp_root, "escript"),
         &[],
@@ -122,7 +122,7 @@ fn dream_gentcp_sustained_stream_matches_otp() {
     );
     assert!(
         otp_result.starts_with("{ok,"),
-        "sanity: OTP 29.0.5 did not complete the stream in time (got {otp_result:?}); \
+        "sanity: pinned OTP did not complete the stream in time (got {otp_result:?}); \
          the guard is too tight for the oracle itself"
     );
 
@@ -131,7 +131,7 @@ fn dream_gentcp_sustained_stream_matches_otp() {
     let dream_result = run_result(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_result, otp_result,
-        "DREAM gen_tcp stream diverged from OTP 29.0.5: expected {otp_result:?}, got \
+        "DREAM gen_tcp stream diverged from the pinned OTP: expected {otp_result:?}, got \
          {dream_result:?}. `stall` means the one-directional stream did not finish within \
          the guard -- the gen_tcp sustained-load stall (task #32) regressed."
     );

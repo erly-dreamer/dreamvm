@@ -27,7 +27,7 @@
 //!
 //! Both drivers are plain escripts (NO interactive PTY -- a missing timeout on a
 //! PTY repro is what wedged the prior lane), run on `dreamvm escript` and OTP's
-//! own `escript` against the same pinned OTP 29.0.5, comparing the script's own
+//! own `escript` against the same pinned OTP, comparing the script's own
 //! `io:format` stdout byte-for-byte.
 
 #[allow(unused_imports)]
@@ -65,7 +65,7 @@ fn run_escript(bin: &Path, subcommand: bool, otp_root: &Path, script: &Path) -> 
 
 fn assert_escript_matches(tag: &str, driver: &str, sanity_marker: &str) {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: {tag} requires the mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: {tag} requires the mise-pinned OTP (run `mise install`)");
         return;
     };
     let dir = tempdir(tag);

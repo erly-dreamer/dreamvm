@@ -1,4 +1,4 @@
-//! Differential sweep of dets ADVANCED operations vs OTP 29.0.5.
+//! Differential sweep of dets ADVANCED operations vs the pinned OTP.
 //!
 //! dets runs as real OTP stdlib bytecode (`dets.erl`, `dets_v9.erl`,
 //! `dets_utils.erl`) on DREAM, layered over DREAM's `prim_file` substrate plus
@@ -8,7 +8,7 @@
 //! drives the whole stack end-to-end through `dreamvm escript` (the real bytecode
 //! path: `dets:open_file/2` -> `dets_server` under `kernel_safe_sup` -> file
 //! ops) and asserts DREAM's printed result for each probe is byte-identical to
-//! OTP 29.0.5's `escript` on the same driver.
+//! The pinned OTP's `escript` on the same driver.
 //!
 //! A prior lane confirmed the *basic* path (open/insert/lookup/close) and
 //! byte-level on-disk format identity; this sweep targets the advanced surface
@@ -31,7 +31,7 @@
 //!
 //! ## Findings
 //!
-//! Clean sweep: every deterministic probe is byte-identical to OTP 29.0.5.
+//! Clean sweep: every deterministic probe is byte-identical to the pinned OTP.
 //! A chunked `select/3` / `match/3` continuation embeds the compiled
 //! match-spec, which DREAM now represents as an opaque `#Ref<>`-backed handle
 //! exactly like OTP (the N5 magic-ref-repr residual is closed; see
@@ -295,7 +295,7 @@ fn run_driver(
 
 /// Every advanced dets operation in the driver produces a byte-identical result
 /// on DREAM (`dreamvm escript` -- real `dets.beam` over DREAM's `prim_file` + ETS +
-/// match-spec machinery) and OTP 29.0.5 (`escript`). OTP runs live as a sanity
+/// match-spec machinery) and the pinned OTP (`escript`). OTP runs live as a sanity
 /// gate; a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// This is the regression lock proving the recent ETS match-spec map-pattern
@@ -307,7 +307,7 @@ fn run_driver(
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_advanced_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_dets_advanced_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_dets_advanced_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_driver();
@@ -326,7 +326,7 @@ fn dream_dets_advanced_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 40,
-        "sanity: OTP 29.0.5 dets driver emitted too few lines ({}); the driver \
+        "sanity: pinned OTP dets driver emitted too few lines ({}); the driver \
          likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -341,7 +341,7 @@ fn dream_dets_advanced_matches_otp() {
     );
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM dets advanced-op result diverged from OTP 29.0.5 \
+        "DREAM dets advanced-op result diverged from the pinned OTP \
          (a divergence routes into the DREAM file-I/O / BIF / ETS / interp layer, never dets.beam)"
     );
 }

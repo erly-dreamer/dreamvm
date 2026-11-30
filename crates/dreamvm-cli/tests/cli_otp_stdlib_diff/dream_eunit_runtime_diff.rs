@@ -1,4 +1,4 @@
-//! VERIFY differential: `eunit` test-runner engine vs pinned OTP 29.0.5.
+//! VERIFY differential: `eunit` test-runner engine vs pinned OTP.
 //!
 //! EUnit is ubiquitous -- a huge fraction of Erlang test suites are driven by
 //! it, so "EUnit runs the same on DREAM as on OTP" is a batteries-included
@@ -123,14 +123,14 @@ fn is_count_summary_line(line: &str) -> bool {
 
 /// The `eunit` engine produces byte-identical load-bearing signals on DREAM
 /// (`dreamvm escript` -- real `eunit` `.beam` over DREAM's native process model)
-/// and OTP 29.0.5 (`escript`): the same fixtures run, the same generators
+/// and the pinned OTP (`escript`): the same fixtures run, the same generators
 /// expand, the same tests pass and fail, tallied to the same counts, with the
 /// same `ok`/`error` verdicts. OTP runs live as a sanity gate.
 #[test]
 #[ignore = "OTP-oracle subprocess; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eunit_runtime_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_eunit_runtime_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_eunit_runtime_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_driver();
@@ -152,14 +152,14 @@ fn dream_eunit_runtime_matches_otp() {
             "Failed: 1.  Skipped: 0.  Passed: 2.",
             "with_fail|error",
         ],
-        "sanity: OTP 29.0.5 eunit driver produced unexpected signals:\n{}",
+        "sanity: pinned OTP eunit driver produced unexpected signals:\n{}",
         otp_lines.join("\n")
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM eunit engine diverged from OTP 29.0.5 (a divergence routes into \
+        "DREAM eunit engine diverged from the pinned OTP (a divergence routes into \
          DREAM's process model / auto-load path, never eunit.beam)"
     );
 }

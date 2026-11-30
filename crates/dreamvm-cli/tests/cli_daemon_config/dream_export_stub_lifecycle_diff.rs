@@ -176,7 +176,7 @@ fn make_fun_and_distribution_stage_export_stubs_like_pinned_otp() {
     ];
     assert_eq!(
         otp.rows, expected,
-        "pinned OTP 29.0.5 export-stub lifecycle changed:\nstdout: {}",
+        "pinned OTP export-stub lifecycle changed:\nstdout: {}",
         otp.stdout
     );
 

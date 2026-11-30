@@ -1,4 +1,4 @@
-//! Compound-key map queries and exact equality against OTP 29.0.5.
+//! Compound-key map queries and exact equality against the pinned OTP.
 //!
 //! One Erlang module (`support/map_query_corpus.erl`) is compiled once with the
 //! pinned `erlc` and run on OTP and on DREAM. Every printed line must match

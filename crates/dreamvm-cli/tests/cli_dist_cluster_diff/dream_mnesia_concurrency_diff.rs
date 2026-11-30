@@ -1,5 +1,5 @@
 //! Differential sweep of mnesia transaction CONCURRENCY, ISOLATION and explicit
-//! LOCKS (single-node, RAM schema) vs OTP 29.0.5.
+//! LOCKS (single-node, RAM schema) vs the pinned OTP.
 //!
 //! Where `dream_mnesia_advanced_diff` covers the single-process operation surface
 //! (transactions, dirty ops, select/index, table management) and
@@ -17,7 +17,7 @@
 //! `mnesia_locker` server). A divergence here therefore routes into the DREAM
 //! ETS / BIF / scheduler layer, never into `mnesia.beam`.
 //!
-//! ## Surface covered (byte-identical to OTP 29.0.5)
+//! ## Surface covered (byte-identical to the pinned OTP)
 //!
 //! - **Read-your-writes:** a transaction observes its own uncommitted `write`
 //!   and a same-transaction `delete` hides the prior write.
@@ -226,7 +226,7 @@ fn run_driver(
 
 /// Every concurrency / isolation / explicit-lock probe in the stable driver
 /// produces a byte-identical result on DREAM (`dreamvm escript` -- real
-/// `mnesia.beam` over DREAM's ETS + scheduler) and OTP 29.0.5 (`escript`). OTP
+/// `mnesia.beam` over DREAM's ETS + scheduler) and the pinned OTP (`escript`). OTP
 /// runs live as a sanity gate; a baseline drift fails loudly.
 ///
 /// This proves the locker's read-your-writes semantics, explicit lock grants,
@@ -236,7 +236,7 @@ fn run_driver(
 #[test]
 fn dream_mnesia_concurrency_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_mnesia_concurrency_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_mnesia_concurrency_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_script("mnesia-conc", STABLE_DRIVER);
@@ -250,7 +250,7 @@ fn dream_mnesia_concurrency_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 14,
-        "sanity: OTP 29.0.5 mnesia-concurrency driver emitted too few lines ({}); the \
+        "sanity: pinned OTP mnesia-concurrency driver emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -260,7 +260,7 @@ fn dream_mnesia_concurrency_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM mnesia concurrency/isolation/lock result diverged from OTP 29.0.5 \
+        "DREAM mnesia concurrency/isolation/lock result diverged from the pinned OTP \
          (a divergence routes into the DREAM ETS / BIF / scheduler layer, never mnesia.beam)"
     );
 }
@@ -279,7 +279,7 @@ fn dream_mnesia_concurrency_matches_otp() {
 #[test]
 fn dream_mnesia_contended_txn_multi_scheduler_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_script("mnesia-contended", CONTENDED_DRIVER);
@@ -298,7 +298,7 @@ fn dream_mnesia_contended_txn_multi_scheduler_matches_otp() {
             "workers_done|40".to_string(),
             "counter_final|[{cnt,c,40}]".to_string(),
         ],
-        "sanity: OTP 29.0.5 did not serialize all 40 contended transactions: {otp_lines:?}"
+        "sanity: pinned OTP did not serialize all 40 contended transactions: {otp_lines:?}"
     );
 
     // DREAM at two physical schedulers. Worker placement is not observed.
@@ -312,7 +312,7 @@ fn dream_mnesia_contended_txn_multi_scheduler_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM contended-mnesia-transaction result diverged from OTP 29.0.5: some \
+        "DREAM contended-mnesia-transaction result diverged from the pinned OTP: some \
          transactions did not complete the locker lock-grant protocol"
     );
 }

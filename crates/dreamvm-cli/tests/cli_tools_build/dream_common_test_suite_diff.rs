@@ -1,4 +1,4 @@
-//! VERIFY differential: `common_test` end-to-end run vs pinned OTP 29.0.5.
+//! VERIFY differential: `common_test` end-to-end run vs pinned OTP.
 //!
 //! Common Test is a first-class framework real projects run for their
 //! integration suites. It is large but pure Erlang (the `test_server` engine,
@@ -123,7 +123,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], work: &Path, otp_root: &Path) ->
 #[ignore = "OTP-oracle subprocess; runs a full ct:run_test; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_common_test_suite_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_common_test_suite_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_common_test_suite_matches_otp requires mise-pinned OTP");
         return;
     };
     let otp_work = work_dir("ct-otp");
@@ -140,14 +140,14 @@ fn dream_common_test_suite_matches_otp() {
     assert_eq!(
         otp_lines,
         vec!["ct_result|{2,1,{0,0}}", "ct_logs|{true,true,1}"],
-        "sanity: OTP 29.0.5 ct:run_test produced unexpected signals:\n{}",
+        "sanity: pinned OTP ct:run_test produced unexpected signals:\n{}",
         otp_lines.join("\n")
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &dream_work, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM common_test run diverged from OTP 29.0.5 (a divergence routes into \
+        "DREAM common_test run diverged from the pinned OTP (a divergence routes into \
          DREAM's process model / timer / IO substrate or the CT auto-load path, \
          never test_server/ct_*.beam)"
     );

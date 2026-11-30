@@ -299,7 +299,7 @@ fn closing_a_datagram_socket_ends_its_receives_like_otp() {
         compared.extend_from_slice(&SCTP_TAGS);
     } else {
         eprintln!(
-            "NOTE: the pinned OTP 29.0.5 printed no `gen_sctp` verdicts, so the four \
+            "NOTE: the pinned OTP printed no `gen_sctp` verdicts, so the four \
              SCTP shapes were dropped from this comparison and the five UDP shapes \
              still ran. Full coverage requires both kernel SCTP support and a \
              pinned OTP built with SCTP headers and libraries."

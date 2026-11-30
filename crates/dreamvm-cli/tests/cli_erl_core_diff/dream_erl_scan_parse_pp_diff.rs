@@ -1,5 +1,5 @@
 //! Differential sweep of the source-tooling backbone -- `erl_scan`,
-//! `erl_parse`, `erl_pp`, and `erl_anno` -- vs OTP 29.0.5.
+//! `erl_parse`, `erl_pp`, and `erl_anno` -- vs the pinned OTP.
 //!
 //! These four stdlib modules are the tokenizer / parser / pretty-printer /
 //! annotation surface that `escript`, the compiler, `dialyzer`, and every
@@ -9,7 +9,7 @@
 //! the Erlang source of these modules. This test exercises the whole stack
 //! end-to-end through `dreamvm escript` (the real bytecode path) and asserts the
 //! tokens, AST, error tuples, pretty-printed text, and annotation accessors
-//! match OTP 29.0.5 on the same battery.
+//! match the pinned OTP on the same battery.
 //!
 //! ## Surface covered
 //!
@@ -33,14 +33,14 @@
 //!
 //! Each case is `(expr, expected)` where `expr` is the body of a zero-arity
 //! Erlang fun spliced into the generated escript verbatim, and `expected` is
-//! the OTP-29.0.5-pinned `~0tp` render of that fun's result. The `~0tp`
+//! the pinned `~0tp` render of that fun's result. The `~0tp`
 //! (unlimited line width) keeps every result on one line so the pinned strings
 //! stay readable. The test runs OTP live as a sanity gate (so a baseline shift
 //! fails loudly) and then asserts DREAM matches OTP.
 //!
 //! The 2026-06-18 differential sweep that authored this battery found ZERO
 //! divergences across this surface -- the scan/parse/pp/anno backbone and the
-//! BIF primitives underneath it are fully BEAM-compatible at OTP 29.0.5. This
+//! BIF primitives underneath it are fully BEAM-compatible at the pinned OTP. This
 //! test locks that in against regression.
 
 #[allow(unused_imports)]
@@ -52,7 +52,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// One differential case: the body of a zero-arity Erlang fun (spliced
-/// verbatim into the escript) and the OTP-29.0.5-pinned `~0tp` render of its
+/// verbatim into the escript) and the pinned `~0tp` render of its
 /// result.
 struct Case {
     expr: &'static str,
@@ -64,7 +64,7 @@ const fn c(expr: &'static str, expected: &'static str) -> Case {
 }
 
 /// The battery. `expr` is an Erlang expression returning the value to render;
-/// `expected` is the pinned OTP 29.0.5 `~0tp` output for that value. The `\\`
+/// `expected` is the pinned OTP `~0tp` output for that value. The `\\`
 /// in the Rust string is one backslash reaching the escript source.
 #[rustfmt::skip]
 const CASES: &[Case] = &[
@@ -215,7 +215,7 @@ fn expected_line(i: usize) -> String {
 }
 
 /// Every scan / parse / pp / anno case renders identically on DREAM
-/// (`dreamvm escript`, the real bytecode + BIF path) and OTP 29.0.5 (`escript`).
+/// (`dreamvm escript`, the real bytecode + BIF path) and the pinned OTP (`escript`).
 /// This locks in the source-tooling backbone against regression: token
 /// annotations, scan/parse error-tuple locations, operator precedence in the
 /// AST, char/float/integer literal scanning, and the pretty-printer output.
@@ -227,7 +227,7 @@ fn dream_erl_scan_parse_pp_matches_otp() {
     let script = write_escript(&build_battery_escript());
     let want: Vec<String> = (0..CASES.len()).map(expected_line).collect();
 
-    // Sanity gate: OTP 29.0.5 must produce the pinned baseline. A failure here
+    // Sanity gate: the pinned OTP must produce the pinned baseline. A failure here
     // means the pinned oracle drifted (deliberate OTP bump) and the `expected`
     // constants need regenerating -- never silently re-pin.
     let otp_lines = run_battery(
@@ -238,7 +238,7 @@ fn dream_erl_scan_parse_pp_matches_otp() {
     );
     assert_eq!(
         otp_lines, want,
-        "sanity: OTP 29.0.5 erl_scan/erl_parse/erl_pp/erl_anno baseline drifted \
+        "sanity: pinned OTP erl_scan/erl_parse/erl_pp/erl_anno baseline drifted \
          from the pinned expected strings"
     );
 
@@ -246,6 +246,6 @@ fn dream_erl_scan_parse_pp_matches_otp() {
     let dream_lines = run_battery(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM erl_scan/erl_parse/erl_pp/erl_anno diverged from OTP 29.0.5"
+        "DREAM erl_scan/erl_parse/erl_pp/erl_anno diverged from the pinned OTP"
     );
 }

@@ -168,7 +168,7 @@ fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String,
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_accept_explicit_active_delivers_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ssl_accept_explicit_active_* requires mise OTP 29.0.5");
+        eprintln!("skip: ssl_accept_explicit_active_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -185,7 +185,7 @@ fn ssl_accept_explicit_active_delivers_like_otp() {
 
     assert_eq!(
         otp_line, "ssl_accept_active={ok,50}",
-        "sanity: OTP 29.0.5 ssl accept explicit-active baseline changed"
+        "sanity: pinned OTP ssl accept explicit-active baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,
@@ -204,7 +204,7 @@ fn ssl_accept_explicit_active_delivers_like_otp() {
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_accept_default_active_delivers_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ssl_accept_default_active_* requires mise OTP 29.0.5");
+        eprintln!("skip: ssl_accept_default_active_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -218,7 +218,7 @@ fn ssl_accept_default_active_delivers_like_otp() {
 
     assert_eq!(
         otp_line, "ssl_accept_active={ok,50}",
-        "sanity: OTP 29.0.5 ssl accept default-active baseline changed"
+        "sanity: pinned OTP ssl accept default-active baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,
@@ -236,7 +236,7 @@ fn ssl_accept_default_active_delivers_like_otp() {
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_recv_on_active_socket_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ssl_recv_on_active_* requires mise OTP 29.0.5");
+        eprintln!("skip: ssl_recv_on_active_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -250,7 +250,7 @@ fn ssl_recv_on_active_socket_matches_otp() {
 
     assert_eq!(
         otp_line, "ssl_recv_on_active={error,einval}",
-        "sanity: OTP 29.0.5 ssl recv-on-active baseline changed"
+        "sanity: pinned OTP ssl recv-on-active baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,

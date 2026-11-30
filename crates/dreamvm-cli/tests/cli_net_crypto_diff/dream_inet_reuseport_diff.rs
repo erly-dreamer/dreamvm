@@ -1,5 +1,5 @@
 //! Differential coverage of `SO_REUSEPORT` (`{reuseport, _}`) on classic TCP and
-//! UDP sockets vs OTP 29.0.5.
+//! UDP sockets vs the pinned OTP.
 //!
 //! Before this lane, `{reuseport, true}` was accepted on the classic setopts and
 //! open paths but never reached the kernel: `inet:setopts` returned `ok`, and
@@ -144,7 +144,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// `SO_REUSEPORT` handling produces byte-identical results on DREAM
-/// (`dreamvm escript`) and OTP 29.0.5 (`escript`) across connected-TCP,
+/// (`dreamvm escript`) and the pinned OTP (`escript`) across connected-TCP,
 /// TCP-listen, and UDP sockets, on both the setopts and open paths. Both VMs
 /// share the kernel, so the live getsockopt reads and the two-socket bind
 /// outcomes must agree exactly.
@@ -158,7 +158,7 @@ fn dream_inet_reuseport_matches_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 12,
-        "sanity: OTP 29.0.5 reuseport driver emitted too few lines ({}); the \
+        "sanity: pinned OTP reuseport driver emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -167,7 +167,7 @@ fn dream_inet_reuseport_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM SO_REUSEPORT handling diverged from OTP 29.0.5 (a divergence means \
+        "DREAM SO_REUSEPORT handling diverged from the pinned OTP (a divergence means \
          {{reuseport, _}} was accepted but never reached the kernel: the live \
          getsockopt read a stale value, or the before-bind write was skipped so a \
          second socket could not share the port)"

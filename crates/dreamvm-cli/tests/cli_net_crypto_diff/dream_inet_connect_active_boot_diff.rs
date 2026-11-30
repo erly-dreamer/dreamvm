@@ -1,6 +1,6 @@
 //! Differential tests for the two `net_adm:names/0` residuals (traced
 //! 2026-06-20), driving the real bytecode dispatch path in `dreamvm escript` and
-//! byte-comparing against OTP 29.0.5.
+//! byte-comparing against the pinned OTP.
 //!
 //! ## Residual 1: `gen_tcp:connect` default-`{active, true}` delivery
 //!
@@ -199,7 +199,7 @@ fn connect_default_active_delivers_like_otp() {
     // Sanity: OTP delivers the bytes via the default active mode.
     assert_eq!(
         otp_line, "connect_active={got,<<1,2,3,4>>}",
-        "sanity: OTP 29.0.5 connect default-active baseline changed"
+        "sanity: pinned OTP connect default-active baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,
@@ -233,7 +233,7 @@ fn accept_default_active_delivers_like_otp() {
     // Sanity: OTP delivers the bytes via the accepted socket's default active mode.
     assert_eq!(
         otp_line, "accept_active={got,<<1,2,3,4>>}",
-        "sanity: OTP 29.0.5 accept default-active baseline changed"
+        "sanity: pinned OTP accept default-active baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,
@@ -264,7 +264,7 @@ fn recv_on_active_socket_matches_otp() {
 
     assert_eq!(
         otp_line, "recv_on_active={error,einval}",
-        "sanity: OTP 29.0.5 recv-on-active baseline changed"
+        "sanity: pinned OTP recv-on-active baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,
@@ -295,7 +295,7 @@ fn boot_udp_probe_sets_otp_correct_domain() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "boot UDP probe / resolver domain diverged from OTP 29.0.5 for {label}:\n  \
+            "boot UDP probe / resolver domain diverged from the pinned OTP for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}\n\
              (the inet_udp:open boot intercept must let the probe succeed so the \
               resolver domain default is OTP-correct -- [] on a dotless hostname, \
@@ -307,6 +307,6 @@ fn boot_udp_probe_sets_otp_correct_domain() {
     assert_eq!(
         result_line(&otp_stdout, "udpopen_ok"),
         Some("udpopen_ok=ok"),
-        "sanity: OTP 29.0.5 inet_udp:open(0,[]) boot-probe baseline changed"
+        "sanity: pinned OTP inet_udp:open(0,[]) boot-probe baseline changed"
     );
 }

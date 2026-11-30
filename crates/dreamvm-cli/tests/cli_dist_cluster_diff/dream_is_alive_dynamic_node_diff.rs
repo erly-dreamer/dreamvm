@@ -25,7 +25,7 @@
 //! A native flag can pass the boolean toggle while disagreeing with a direct
 //! `persistent_term:get/2`. The key checks cover that authority boundary.
 //!
-//! Skips when the mise-pinned OTP 29.0.5 is not installed (CI without
+//! Skips when the mise-pinned OTP is not installed (CI without
 //! `mise install`).
 
 #[allow(unused_imports)]

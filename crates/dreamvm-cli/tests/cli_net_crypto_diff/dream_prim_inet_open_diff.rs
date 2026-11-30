@@ -1,5 +1,5 @@
 //! Differential sweep for direct prim_inet:open/3,4 linked-driver legacy interface/service queries
-//! and simple ctl_cmd opcodes vs OTP 29.0.5.
+//! and simple ctl_cmd opcodes vs the pinned OTP.
 
 #[allow(unused_imports)]
 use crate::support;

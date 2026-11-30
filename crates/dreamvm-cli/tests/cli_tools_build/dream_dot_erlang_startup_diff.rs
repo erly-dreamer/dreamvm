@@ -1,4 +1,4 @@
-//! End-to-end differential for the `$HOME/.erlang` user startup file vs OTP 29.0.5.
+//! End-to-end differential for the `$HOME/.erlang` user startup file vs the pinned OTP.
 //!
 //! OTP's default `erl` boot evaluates `$HOME/.erlang` (via `c:erlangrc/0`, dispatched
 //! as the boot script's trailing `{apply, {c, erlangrc, []}}`) BEFORE it runs the
@@ -72,7 +72,7 @@ fn run_node(bin: &Path, prefix: &[&str], extra: &[&str], home: &Path, otp_root: 
 #[test]
 fn dot_erlang_default_boot_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let home = make_home("default");
@@ -86,7 +86,7 @@ fn dot_erlang_default_boot_matches_otp() {
     );
     assert_eq!(
         dream_out, otp_out,
-        "DREAM default boot did not evaluate $HOME/.erlang like OTP 29.0.5\n\
+        "DREAM default boot did not evaluate $HOME/.erlang like the pinned OTP\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
@@ -95,7 +95,7 @@ fn dot_erlang_default_boot_matches_otp() {
 #[test]
 fn no_dot_erlang_boot_skips_startup_file_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let home = make_home("nodot");
@@ -110,7 +110,7 @@ fn no_dot_erlang_boot_skips_startup_file_matches_otp() {
     );
     assert_eq!(
         dream_out, otp_out,
-        "DREAM -boot no_dot_erlang diverged from OTP 29.0.5 on .erlang skip\n\
+        "DREAM -boot no_dot_erlang diverged from the pinned OTP on .erlang skip\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
@@ -180,7 +180,7 @@ fn run_interactive(bin: &Path, prefix: &[&str], home: &Path, otp_root: &Path) ->
 #[test]
 fn dot_erlang_interactive_repl_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let home = make_home("interactive");
@@ -196,7 +196,7 @@ fn dot_erlang_interactive_repl_matches_otp() {
     assert_eq!(
         dream_out, otp_out,
         "DREAM interactive REPL did not evaluate $HOME/.erlang before the first \
-         input line like OTP 29.0.5 (the #191/#120 boot-vs-shell-input race)\n\
+         input line like the pinned OTP (the #191/#120 boot-vs-shell-input race)\n\
          --- OTP ---\n{otp_out:?}\n--- DREAM ---\n{dream_out:?}"
     );
 }
@@ -207,7 +207,7 @@ fn dot_erlang_interactive_repl_matches_otp() {
 #[test]
 fn interactive_repl_without_dot_erlang_does_not_hang() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     // An isolated HOME with NO `.erlang`.
@@ -292,7 +292,7 @@ fn erlrc_marker(stdout: &str) -> Option<String> {
 #[test]
 fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let (home, ebin) = make_home_with_pathz("interactive");
@@ -330,7 +330,7 @@ fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
     assert_eq!(
         dream_out, otp_out,
         "DREAM erl-symlink interactive REPL did not run $HOME/.erlang before the \
-         first input line like OTP 29.0.5 (#139)\n--- OTP ---\n{otp_out:?}\n\
+         first input line like the pinned OTP (#139)\n--- OTP ---\n{otp_out:?}\n\
          --- DREAM ---\n{dream_out:?}"
     );
 }
@@ -341,7 +341,7 @@ fn erl_symlink_interactive_repl_runs_dot_erlang_matches_otp() {
 #[test]
 fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let (home, ebin) = make_home_with_pathz("noshell");
@@ -370,7 +370,7 @@ fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
     );
     assert_eq!(
         dream_out, otp_out,
-        "DREAM erl-symlink -noshell diverged from OTP 29.0.5 on .erlang (#139)\n\
+        "DREAM erl-symlink -noshell diverged from the pinned OTP on .erlang (#139)\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
@@ -381,7 +381,7 @@ fn erl_symlink_noshell_runs_dot_erlang_matches_otp() {
 #[test]
 fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let (home, ebin) = make_home_with_pathz("explicitboot");
@@ -419,7 +419,7 @@ fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
     );
     assert_eq!(
         dream_out, otp_out,
-        "DREAM erl-symlink -boot no_dot_erlang diverged from OTP 29.0.5 (#139)\n\
+        "DREAM erl-symlink -boot no_dot_erlang diverged from the pinned OTP (#139)\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
@@ -429,7 +429,7 @@ fn erl_symlink_explicit_no_dot_erlang_skips_startup_file_matches_otp() {
 #[test]
 fn erl_symlink_interactive_without_dot_erlang_does_not_hang() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     // Isolated HOME with NO `.erlang`, but a real ebin dir for the probe string.

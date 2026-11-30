@@ -15,7 +15,7 @@
 //! combination through the Elixir CLI, which is what Phoenix clustering actually
 //! rides.
 //!
-//! Self-skips (green) when the mise-pinned OTP 29.0.5 is absent, or when the
+//! Self-skips (green) when the mise-pinned OTP is absent, or when the
 //! environment cannot form loopback distribution (the target node never
 //! registers in epmd -- a sandboxed-loopback box). A formed cluster with a wrong
 //! result FAILS.
@@ -62,7 +62,7 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
 #[test]
 fn two_dream_elixir_nodes_form_a_cluster() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

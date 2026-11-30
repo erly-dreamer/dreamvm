@@ -1,5 +1,5 @@
 //! Two-node differential: identities of a node's previous incarnation, against
-//! pinned OTP 29.0.5.
+//! pinned OTP.
 //!
 //! # What it proves
 //!
@@ -176,7 +176,7 @@ fn run_pair(otp: &Path, holder_dream: bool, target_dream: bool, label: &str) -> 
 
 #[test]
 fn stale_incarnation_identities_reach_no_process_like_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let oracle = run_pair(&otp, false, false, "otp");
     assert_eq!(
         oracle,

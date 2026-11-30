@@ -1,5 +1,5 @@
 //! Differential coverage of `socket:info/1` on a CLOSED modern socket handle vs
-//! OTP 29.0.5.
+//! The pinned OTP.
 //!
 //! OTP keeps a socket's NIF resource -- and its final metadata -- reachable until
 //! the `{'$socket', Ref}` term is garbage-collected, so `socket:info/1` on a
@@ -90,7 +90,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// `socket:info/1` on a just-closed modern socket produces the same
-/// canonicalized closed-state map on DREAM (`dreamvm escript`) and OTP 29.0.5
+/// canonicalized closed-state map on DREAM (`dreamvm escript`) and the pinned OTP
 /// (`escript`), for both TCP and UDP, including after a redundant second close.
 #[test]
 fn dream_socket_closed_info_matches_otp() {
@@ -102,7 +102,7 @@ fn dream_socket_closed_info_matches_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 3,
-        "sanity: OTP 29.0.5 closed-info driver emitted too few lines ({}); the \
+        "sanity: pinned OTP closed-info driver emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -111,7 +111,7 @@ fn dream_socket_closed_info_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM socket:info/1 on a closed handle diverged from OTP 29.0.5 (a \
+        "DREAM socket:info/1 on a closed handle diverged from the pinned OTP (a \
          divergence means DREAM raised where OTP returns the closed-state map, or \
          the retained snapshot's fields do not match OTP's closed socket)"
     );

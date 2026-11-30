@@ -161,7 +161,7 @@ emit(Tag, Value) ->
 fn prim_file_read_size_and_descriptor_order_match_otp() {
     let Some(otp_root) = otp_root() else {
         eprintln!(
-            "skip: prim_file_read_size_and_descriptor_order_match_otp requires mise OTP 29.0.5"
+            "skip: prim_file_read_size_and_descriptor_order_match_otp requires mise-pinned OTP"
         );
         return;
     };

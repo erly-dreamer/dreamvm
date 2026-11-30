@@ -1,5 +1,5 @@
 //! Differential sweep of runtime binary-construction error messages on DREAM
-//! vs the pinned OTP 29.0.5 + Elixir 1.20.2.
+//! vs the pinned OTP + Elixir 1.20.2.
 //!
 //! When a `<<...>>` segment is given a value of the wrong type, a bad size, a
 //! sub-byte source, or a source shorter than the segment, C BEAM raises a

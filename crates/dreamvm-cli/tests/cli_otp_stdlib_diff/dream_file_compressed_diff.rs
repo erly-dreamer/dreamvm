@@ -110,7 +110,7 @@ fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
 #[test]
 fn file_open_compressed_round_trip_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: file_open_compressed_round_trip_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: file_open_compressed_round_trip_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -148,7 +148,7 @@ fn file_open_compressed_round_trip_matches_otp() {
 fn erl_tar_compressed_table_and_extract_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: erl_tar_compressed_table_and_extract_matches_otp requires mise OTP 29.0.5"
+            "skip: erl_tar_compressed_table_and_extract_matches_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -186,7 +186,7 @@ fn erl_tar_compressed_table_and_extract_matches_otp() {
 #[test]
 fn safe_inflate_drains_buffered_input_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: safe_inflate_drains_buffered_input_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: safe_inflate_drains_buffered_input_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -222,7 +222,7 @@ fn safe_inflate_drains_buffered_input_matches_otp() {
 fn inflate_auto_detect_streaming_and_reset_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: inflate_auto_detect_streaming_and_reset_matches_otp requires mise OTP 29.0.5"
+            "skip: inflate_auto_detect_streaming_and_reset_matches_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -266,7 +266,7 @@ fn inflate_auto_detect_streaming_and_reset_matches_otp() {
 #[test]
 fn deflate_reset_fresh_stream_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: deflate_reset_fresh_stream_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: deflate_reset_fresh_stream_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -298,7 +298,7 @@ fn deflate_reset_fresh_stream_matches_otp() {
 #[test]
 fn deflate_end_with_queued_input_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: deflate_end_with_queued_input_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: deflate_end_with_queued_input_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -325,7 +325,7 @@ fn deflate_end_with_queued_input_matches_otp() {
 #[test]
 fn inflate_end_before_stream_end_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: inflate_end_before_stream_end_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: inflate_end_before_stream_end_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();

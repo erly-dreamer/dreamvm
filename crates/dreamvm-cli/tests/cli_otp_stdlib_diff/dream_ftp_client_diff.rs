@@ -1,4 +1,4 @@
-//! VERIFY differential: `ftp` client vs pinned OTP 29.0.5.
+//! VERIFY differential: `ftp` client vs pinned OTP.
 //!
 //! The `ftp` application is a pure-Erlang FTP client layered over `gen_tcp`: a
 //! control connection carries the command dialogue and a second data connection
@@ -30,7 +30,7 @@
 //! If this PASSES, the `ftp` client was already at parity. If it FAILS, the gap
 //! routes into DREAM's `gen_tcp` / inet substrate (the control or data
 //! connection), never `ftp.beam`. `ftp` is deprecated for removal in OTP 30, but
-//! it is present and supported in the pinned 29.0.5, so parity is still owed.
+//! it is present and supported in the pinned OTP, so parity is still owed.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -181,14 +181,14 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// The `ftp` client produces byte-identical results on DREAM (`dreamvm escript`
-/// -- real `ftp` `.beam` over DREAM's native `gen_tcp`) and OTP 29.0.5
+/// -- real `ftp` `.beam` over DREAM's native `gen_tcp`) and the pinned OTP
 /// (`escript`): the same login, the same binary round-trip through the passive
 /// data connection, the same `pwd`/`nlist`. OTP runs live as a sanity gate.
 #[test]
 #[ignore = "OTP-oracle subprocess; opens local TCP listeners; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_ftp_client_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_ftp_client_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_ftp_client_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_driver();
@@ -204,20 +204,20 @@ fn dream_ftp_client_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         7,
-        "sanity: OTP 29.0.5 ftp driver emitted {} lines, expected 7 -- output:\n{}",
+        "sanity: pinned OTP ftp driver emitted {} lines, expected 7 -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
     assert!(
         otp_lines.iter().any(|l| l == "roundtrip|match"),
-        "sanity: OTP 29.0.5 ftp binary round-trip did not match:\n{}",
+        "sanity: pinned OTP ftp binary round-trip did not match:\n{}",
         otp_lines.join("\n")
     );
 
     let dream_lines = run_driver(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM ftp client diverged from OTP 29.0.5 (a divergence routes into \
+        "DREAM ftp client diverged from the pinned OTP (a divergence routes into \
          DREAM's gen_tcp / inet substrate, control or data connection, never ftp.beam)"
     );
 }

@@ -1,5 +1,5 @@
 //! Differential sweep of Elixir's metaprogramming surface on DREAM vs the
-//! pinned OTP 29.0.5 + Elixir 1.20.2.
+//! pinned OTP + Elixir 1.20.2.
 //!
 //! `Code`, `Macro`, `Module`, and `Kernel.SpecialForms` (`quote`/`unquote`)
 //! are how Elixir compiles itself, how `mix` builds, and how every macro

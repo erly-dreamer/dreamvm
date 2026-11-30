@@ -1,4 +1,4 @@
-//! Differential coverage of modern-`socket` SCTP against OTP 29.0.5.
+//! Differential coverage of modern-`socket` SCTP against the pinned OTP.
 //!
 //! Two different facts get measured here and must not be conflated.
 //!
@@ -24,7 +24,7 @@
 //! build flag. `is_supported(protocols, sctp)` reads the platform's protocol
 //! table, which knows the name whether or not the build could use it.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so both runtimes see the same host.
 
 #[allow(unused_imports)]
@@ -251,7 +251,7 @@ fn dream_socket_sctp_matches_otp_on_this_host() {
     let otp = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     let dream = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
 
-    let otp_has_sctp = sctp_capability(&otp, "OTP 29.0.5");
+    let otp_has_sctp = sctp_capability(&otp, "the pinned OTP");
     let dream_has_sctp = sctp_capability(&dream, "DREAM");
 
     // Truthfulness, checked inside DREAM's own run: the capability answer and
@@ -280,7 +280,7 @@ fn dream_socket_sctp_matches_otp_on_this_host() {
              name `sctp` the same way even when the pinned build has no SCTP"
         );
         eprintln!(
-            "NOTE: the pinned OTP 29.0.5 was built without SCTP, so this run compared \
+            "NOTE: the pinned OTP was built without SCTP, so this run compared \
              capability coherence and the protocol table only (DREAM reports \
              sctp={dream_has_sctp}). Full coverage requires both kernel SCTP support \
              and a pinned OTP built with SCTP headers and libraries."
@@ -291,7 +291,7 @@ fn dream_socket_sctp_matches_otp_on_this_host() {
     assert_eq!(
         dream,
         otp,
-        "DREAM modern-socket SCTP behavior diverged from OTP 29.0.5 on this host:\n  \
+        "DREAM modern-socket SCTP behavior diverged from the pinned OTP on this host:\n  \
          dream:\n    {}\n  otp:\n    {}",
         dream.join("\n    "),
         otp.join("\n    ")

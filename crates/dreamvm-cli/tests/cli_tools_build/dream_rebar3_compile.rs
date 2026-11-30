@@ -85,7 +85,7 @@ fn pinned_rebar3() -> Result<Option<std::path::PathBuf>, String> {
 #[test]
 fn dream_rebar3_compile_and_eunit_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_rebar3_compile_and_eunit_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_rebar3_compile_and_eunit_matches_otp requires mise-pinned OTP");
         return;
     };
     let rebar3 = match pinned_rebar3() {

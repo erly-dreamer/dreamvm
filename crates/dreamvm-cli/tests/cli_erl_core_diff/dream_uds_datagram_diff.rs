@@ -1,5 +1,5 @@
 //! Differential coverage of classic `gen_udp` over Unix-domain (`{local, Path}`)
-//! datagram sockets vs OTP 29.0.5.
+//! datagram sockets vs the pinned OTP.
 //!
 //! OTP supports `gen_udp:open/1,2` over an `AF_UNIX` `SOCK_DGRAM` socket
 //! addressed with `{ifaddr, {local, PathBinary}}` (or the `{ip, {local, _}}`
@@ -19,7 +19,7 @@
 //! shapes. Fixed paths (not PID-derived) keep the printed terms byte-identical
 //! across the two sequential runs (both delete the paths first).
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -92,7 +92,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 }
 
 /// Classic `gen_udp` over a `{local, Path}` Unix-domain datagram socket produces
-/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.5
+/// byte-identical results on DREAM (`dreamvm escript`) and the pinned OTP
 /// (`escript`): the same `sockname` shape (`{ok, {local, <<Path>>}}`), the same
 /// `send/3` to a peer path, and the same `recv` peer-address shape
 /// (`{ok, {{local, <<Path>>}, 0, Data}}`). A divergence means DREAM either fails
@@ -109,7 +109,7 @@ fn dream_uds_datagram_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         6,
-        "sanity: OTP 29.0.5 uds-datagram driver emitted {} lines (want 6); the \
+        "sanity: pinned OTP uds-datagram driver emitted {} lines (want 6); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -118,7 +118,7 @@ fn dream_uds_datagram_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM classic gen_udp over {{local, Path}} diverged from OTP 29.0.5 (a \
+        "DREAM classic gen_udp over {{local, Path}} diverged from the pinned OTP (a \
          divergence means the Unix-domain datagram bind/send/recv, the sockname \
          address shape, or the recv peer-address shape did not match)"
     );

@@ -107,7 +107,7 @@ fn run(cmd: &mut Command) -> String {
 #[test]
 fn churning_processes_follow_structural_gc_trace_invariants() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let script: TempFile = executable_tempfile(

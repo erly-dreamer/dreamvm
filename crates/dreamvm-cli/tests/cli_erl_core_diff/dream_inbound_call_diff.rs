@@ -1,5 +1,5 @@
 //! Two-node differential: calls an OTP node makes into the node under test over a
-//! connection the OTP node opened, against pinned OTP 29.0.5.
+//! connection the OTP node opened, against pinned OTP.
 //!
 //! # What it proves
 //!
@@ -58,7 +58,7 @@ fn caller_eval(target: &str) -> String {
 
 #[test]
 fn otp_initiated_calls_into_the_node_under_test_match_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private EPMD");
     let cookie = "inbound_call_cookie";

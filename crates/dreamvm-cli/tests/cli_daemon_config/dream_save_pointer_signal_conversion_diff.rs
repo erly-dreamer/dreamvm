@@ -1,5 +1,5 @@
 //! Differential for selective-receive save-pointer behaviour when a signal is
-//! converted into a message mid-scan, DREAM vs OTP 29.0.5.
+//! converted into a message mid-scan, DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -80,7 +80,7 @@ flush() -> receive _ -> flush() after 0 -> ok end.
 /// Save-pointer behaviour across signal-to-message conversion -- a `'DOWN'` or
 /// trapped `{'EXIT', _, _}` converted into a message while a selective receive
 /// is blocked behind skipped non-matching messages, and those skipped messages
-/// surviving in order -- must match OTP 29.0.5.
+/// surviving in order -- must match the pinned OTP.
 #[test]
 fn save_pointer_signal_conversion_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -102,13 +102,13 @@ fn save_pointer_signal_conversion_matches_otp() {
             "savep_exit|reason2",
             "savep_ordinary_remains|ok",
         ],
-        "sanity: OTP 29.0.5 save-pointer baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP save-pointer baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM save-pointer signal-conversion behaviour diverged from OTP 29.0.5",
+        "DREAM save-pointer signal-conversion behaviour diverged from the pinned OTP",
     );
 }

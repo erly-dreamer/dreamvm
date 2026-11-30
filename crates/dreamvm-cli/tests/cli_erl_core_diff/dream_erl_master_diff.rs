@@ -151,7 +151,7 @@ fn assert_master_relay_result(direction: &str, child: std::process::Output, mast
 #[test]
 fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -253,7 +253,7 @@ fn erl_master_file_and_user_relays_work_in_both_otp_dream_directions() {
 #[test]
 fn erl_master_relays_work_for_the_dream_to_dream_pair() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();
@@ -309,7 +309,7 @@ fn erl_master_relays_work_for_the_dream_to_dream_pair() {
 #[test]
 fn erl_master_relays_work_through_a_custom_epmd_module_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let epmd_port = free_port();

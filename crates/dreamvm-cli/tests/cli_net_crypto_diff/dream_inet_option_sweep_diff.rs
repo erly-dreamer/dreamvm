@@ -1,4 +1,4 @@
-//! Differential coverage of the classic inet option surface vs OTP 29.0.5:
+//! Differential coverage of the classic inet option surface vs the pinned OTP:
 //! every `setopts` name read back through `getopts`, on a listen socket, a
 //! connected socket, and a UDP socket, plus the `{netns, Path}` open option.
 //!
@@ -29,7 +29,7 @@
 //! was accepted and the socket was then created in the *default* namespace, so
 //! a caller asking for an isolated network silently got the host's.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -180,7 +180,7 @@ const PROBE_LINES: usize = 41 * 3 + 6 + 2 + 3 + 6;
 /// The classic inet option surface -- every `setopts` name read back through
 /// `getopts`, on all three descriptor kinds, plus the `{netns, Path}` open
 /// option -- produces byte-identical results on DREAM (`dreamvm escript`) and
-/// OTP 29.0.5 (`escript`). A divergence means DREAM accepts an option it does
+/// The pinned OTP (`escript`). A divergence means DREAM accepts an option it does
 /// not honour, reports a name OTP omits for that descriptor kind (or omits one
 /// OTP reports), or creates a socket in a different network namespace from the
 /// one the caller named.
@@ -195,7 +195,7 @@ fn dream_inet_option_sweep_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 option-sweep driver emitted {} lines (want \
+        "sanity: pinned OTP option-sweep driver emitted {} lines (want \
          {PROBE_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -205,7 +205,7 @@ fn dream_inet_option_sweep_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's classic inet option surface diverged from OTP 29.0.5 (an \
+        "DREAM's classic inet option surface diverged from the pinned OTP (an \
          option accepted but not honoured, a name reported for the wrong \
          descriptor kind, or a netns open that did not enter the namespace)"
     );

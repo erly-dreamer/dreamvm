@@ -24,7 +24,7 @@
 //! but unloaded external-fun target, and a configured handler module without
 //! `undefined_function/3`. The real fixtures under
 //! `tests/fixtures/custom_error_handler/` are compiled with the
-//! `mise.toml`-pinned OTP 29.0.5, and DREAM must byte-match that OTP oracle.
+//! `mise.toml`-pinned OTP, and DREAM must byte-match that OTP oracle.
 
 #[allow(unused_imports)]
 use crate::support;

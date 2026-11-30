@@ -34,7 +34,7 @@ use crate::support;
 fn boot_apply_failure_exits_cleanly_without_tokio_panic_or_raw_tuple() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: boot_apply_failure_exits_cleanly_* requires mise OTP 29.0.5 \
+            "skip: boot_apply_failure_exits_cleanly_* requires mise-pinned OTP \
              (a real kernel boot is needed to reach the no_such_module_xyz:start apply)"
         );
         return;

@@ -1,5 +1,5 @@
 //! Differential probe for the modern `net` module (the `prim_net` native-host
-//! surface: name / interface / service resolution), against OTP 29.0.5.
+//! surface: name / interface / service resolution), against the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -122,11 +122,11 @@ fn otp_lines(otp_root: &Path, script: &Path) -> std::collections::HashMap<String
     collect_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Every `net:*` result on DREAM must byte-match OTP 29.0.5 on the same host.
+/// Every `net:*` result on DREAM must byte-match the pinned OTP on the same host.
 #[test]
 fn dream_net_module_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let script = write_probe("dream-net-module", NET_PROBE);
@@ -168,7 +168,7 @@ fn dream_net_module_matches_otp() {
         let o = o.unwrap();
         assert!(
             !o.contains("notsup") && !o.contains("EXIT") && !o.contains("undef"),
-            "OTP 29.0.5 baseline for {tag} is unexpectedly unsupported: {o}"
+            "The pinned OTP baseline for {tag} is unexpectedly unsupported: {o}"
         );
     }
 
@@ -177,7 +177,7 @@ fn dream_net_module_matches_otp() {
         assert_eq!(
             dream.get(tag),
             otp.get(tag),
-            "net:{tag} diverged from OTP 29.0.5:\n  dream={:?}\n  otp={:?}",
+            "net:{tag} diverged from the pinned OTP:\n  dream={:?}\n  otp={:?}",
             dream.get(tag),
             otp.get(tag),
         );

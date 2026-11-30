@@ -1,4 +1,4 @@
-//! Per-drive current-directory differential against pinned OTP 29.0.5.
+//! Per-drive current-directory differential against pinned OTP.
 //!
 //! `file:get_cwd/1` reaches `prim_file:get_device_cwd_nif/1` through
 //! `file_server_2`. POSIX has no per-drive current directory, so the native

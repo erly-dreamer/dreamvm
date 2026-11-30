@@ -102,7 +102,7 @@ fn assert_escript_matches(otp_root: &Path, dir: &Path, name: &str, body: &str) {
 #[test]
 fn ram_file_read_path_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ram_file_read_path_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: ram_file_read_path_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -127,7 +127,7 @@ fn ram_file_read_path_matches_otp() {
 fn ram_file_raw_signed_positional_offsets_match_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: ram_file_raw_signed_positional_offsets_match_otp requires mise OTP 29.0.5"
+            "skip: ram_file_raw_signed_positional_offsets_match_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -160,7 +160,7 @@ fn ram_file_raw_signed_positional_offsets_match_otp() {
 fn ram_file_public_signed_positional_offsets_match_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: ram_file_public_signed_positional_offsets_match_otp requires mise OTP 29.0.5"
+            "skip: ram_file_public_signed_positional_offsets_match_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -190,7 +190,7 @@ fn ram_file_public_signed_positional_offsets_match_otp() {
 #[test]
 fn ram_file_write_path_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ram_file_write_path_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: ram_file_write_path_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();
@@ -220,7 +220,7 @@ fn ram_file_write_path_matches_otp() {
 #[test]
 fn erl_tar_extract_from_binary_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: erl_tar_extract_from_binary_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: erl_tar_extract_from_binary_matches_otp requires mise-pinned OTP");
         return;
     };
     let dir = tempdir();

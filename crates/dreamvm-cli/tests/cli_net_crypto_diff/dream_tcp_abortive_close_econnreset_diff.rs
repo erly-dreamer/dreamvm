@@ -11,7 +11,7 @@
 //! followed by `tcp_closed`. Graceful-close controls ensure the implementation
 //! does not report every close as a reset.
 //!
-//! Authority is the repository-pinned OTP 29.0.5 tag: `tcp_recv`,
+//! Authority is the repository-pinned OTP tag: `tcp_recv`,
 //! `tcp_recv_closed`, `tcp_recv_error`, `tcp_send_error`,
 //! `tcp_send_or_shutdown_error`, and `tcp_inet_stop` in
 //! `erts/emulator/drivers/common/inet_drv.c`, plus the `econnreset` group in

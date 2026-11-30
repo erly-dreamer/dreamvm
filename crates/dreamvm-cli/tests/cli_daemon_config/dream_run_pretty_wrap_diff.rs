@@ -1,4 +1,4 @@
-//! Differential test for the `dreamvm run` result printer vs OTP 29.0.5.
+//! Differential test for the `dreamvm run` result printer vs the pinned OTP.
 //!
 //! ## The gap this locks down
 //!
@@ -20,7 +20,7 @@
 //!
 //! ## Live OTP is the oracle
 //!
-//! The expected output is taken live from OTP 29.0.5; DREAM must match it
+//! The expected output is taken live from the pinned OTP; DREAM must match it
 //! byte-for-byte. The fixture is compiled once with the pinned `erlc`. Skips
 //! (does not fail) when the pinned OTP is not installed.
 
@@ -90,7 +90,7 @@ const CASES: &[&str] = &[
 #[test]
 fn dream_run_result_pretty_print_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_run_result_pretty_print_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_run_result_pretty_print_matches_otp requires mise-pinned OTP");
         return;
     };
 
@@ -143,7 +143,7 @@ fn dream_run_result_pretty_print_matches_otp() {
 
         assert_eq!(
             dream_out, otp_out,
-            "case {case}: `dreamvm run` result pretty-print diverged from OTP 29.0.5\n\
+            "case {case}: `dreamvm run` result pretty-print diverged from the pinned OTP\n\
              DREAM:\n{dream_out}\n--- OTP:\n{otp_out}"
         );
     }

@@ -20,7 +20,7 @@
 //! This test streams a bounded one-directional `{packet, 4}` flow in-VM (a
 //! spawned client -> a `gen_tcp:recv` server) through BOTH front doors -- the
 //! `-eval` boot-eval path AND `dreamvm escript` -- and asserts each agrees with
-//! OTP 29.0.5's crc. The two legs pin the asymmetry: under the bug the `-eval`
+//! The pinned OTP's crc. The two legs pin the asymmetry: under the bug the `-eval`
 //! leg wedges (no result within the wall-clock guard) while the escript leg
 //! passes; after the fix both fold OTP's crc.
 
@@ -160,7 +160,7 @@ fn escript_cmd(
 }
 
 /// A sustained one-directional `{packet, 4}` stream folds the SAME crc on DREAM
-/// as on OTP 29.0.5 through BOTH the `-eval` boot-eval front door AND `dream
+/// as on the pinned OTP through BOTH the `-eval` boot-eval front door AND `dream
 /// escript`.
 ///
 /// `Count = 500` 64-byte frames is well past the ~60-frame wedge threshold. Under
@@ -172,7 +172,7 @@ fn escript_cmd(
 #[ignore = "OTP-oracle subprocess + timing-sensitive; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eval_path_stream_matches_otp_both_front_doors() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_eval_path_stream requires mise OTP 29.0.5");
+        eprintln!("skip: dream_eval_path_stream requires mise-pinned OTP");
         return;
     };
     const COUNT: u32 = 500;
@@ -183,7 +183,7 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
 
     let ebin = compile_stream_module(&otp_root, "diff");
 
-    // Sanity gate: OTP 29.0.5 clears the stream through both front doors.
+    // Sanity gate: the pinned OTP clears the stream through both front doors.
     let otp_eval = run_guarded(
         eval_cmd(
             &support::tool_bin(&otp_root, "erl"),
@@ -196,7 +196,7 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
     );
     assert!(
         otp_eval.starts_with("{ok,"),
-        "sanity: OTP 29.0.5 -eval did not complete the stream (got {otp_eval:?}); \
+        "sanity: pinned OTP -eval did not complete the stream (got {otp_eval:?}); \
          the guard is too tight for the oracle itself"
     );
     let (otp_escript_cmd, _otp_script) = escript_cmd(
@@ -219,7 +219,7 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
     let dream_escript = run_guarded(dream_escript_cmd, guard);
     assert_eq!(
         dream_escript, otp_escript,
-        "DREAM escript front door diverged from OTP 29.0.5"
+        "DREAM escript front door diverged from the pinned OTP"
     );
     let dream_eval = run_guarded(
         eval_cmd(&support::dream_bin(), &["erl"], &ebin, COUNT, &otp_root),
@@ -227,7 +227,7 @@ fn dream_eval_path_stream_matches_otp_both_front_doors() {
     );
     assert_eq!(
         dream_eval, otp_eval,
-        "DREAM -eval front door diverged from OTP 29.0.5: expected {otp_eval:?}, got \
+        "DREAM -eval front door diverged from the pinned OTP: expected {otp_eval:?}, got \
          {dream_eval:?}. `TIMEOUT` means the sustained stream wedged on the boot-eval path -- \
          the eval-path stream wedge (task #48) regressed."
     );

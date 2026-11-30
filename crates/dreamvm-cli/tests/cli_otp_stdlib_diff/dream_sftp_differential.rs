@@ -1,4 +1,4 @@
-//! `dreamvm escript` SFTP end-to-end differential: DREAM vs C BEAM (OTP 29.0.5).
+//! `dreamvm escript` SFTP end-to-end differential: DREAM vs C BEAM (the pinned OTP).
 //!
 //! This is the standing gate for the SSH *channel* + the SFTP *protocol*
 //! (`ssh_xfer`'s `SSH_FXP_*` messages) + the `file` ops underneath, all working
@@ -272,13 +272,13 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, 
 /// The differential gate: the full SFTP surface (channel + protocol + file)
 /// must produce identical results under DREAM and under C BEAM.
 ///
-/// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.5 is not
+/// Self-skips cleanly (no failure) when the `mise`-pinned OTP is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
 fn dream_sftp_matches_otp_end_to_end() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_sftp_matches_otp_end_to_end requires mise OTP 29.0.5 (run `mise install`)"
+            "skip: dream_sftp_matches_otp_end_to_end requires mise-pinned OTP (run `mise install`)"
         );
         return;
     };

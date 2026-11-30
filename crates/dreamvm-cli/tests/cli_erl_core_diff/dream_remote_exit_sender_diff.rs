@@ -1,5 +1,5 @@
 //! Two-node differential: the sender an exit signal from another node names,
-//! against the pinned OTP 29.0.5.
+//! against the pinned OTP.
 //!
 //! # What it proves
 //!
@@ -190,7 +190,7 @@ const EXPECTED: &[&str] = &[
 #[test]
 fn remote_exit_signals_name_the_remote_sender_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

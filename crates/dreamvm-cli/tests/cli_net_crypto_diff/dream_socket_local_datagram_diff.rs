@@ -1,6 +1,6 @@
 //! Differential coverage of the modern `socket` module over message-oriented
 //! Unix-domain descriptors, and over connected datagram descriptors of either
-//! family, vs OTP 29.0.5.
+//! family, vs the pinned OTP.
 //!
 //! `socket:open(local, dgram | seqpacket | raw)` answered `{error,
 //! eafnosupport}` from a domain/type cross-check in DREAM's `prim_socket` host,
@@ -20,7 +20,7 @@
 //! map keys differently, and compare the fields instead: map key order is not
 //! what this row is about.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -160,7 +160,7 @@ const PROBE_LINES: usize = 23;
 
 /// The modern `socket` module over Unix-domain message-oriented descriptors,
 /// and over connected datagram descriptors of either family, produces
-/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.5
+/// byte-identical results on DREAM (`dreamvm escript`) and the pinned OTP
 /// (`escript`). A divergence means DREAM either refuses a local
 /// `dgram`/`seqpacket`/`raw` open, cannot address a local peer, mis-reports a
 /// local source address, or fails to record and report a datagram peer.
@@ -175,7 +175,7 @@ fn dream_modern_local_datagram_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 modern local-datagram driver emitted {} lines (want \
+        "sanity: pinned OTP modern local-datagram driver emitted {} lines (want \
          {PROBE_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -185,7 +185,7 @@ fn dream_modern_local_datagram_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's modern socket host diverged from OTP 29.0.5 on Unix-domain \
+        "DREAM's modern socket host diverged from the pinned OTP on Unix-domain \
          message-oriented descriptors or on connected datagram descriptors"
     );
 }

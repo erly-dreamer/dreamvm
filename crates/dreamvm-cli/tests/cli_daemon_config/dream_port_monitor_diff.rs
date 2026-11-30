@@ -1,5 +1,5 @@
 //! Differential for `erlang:monitor(port, Port)` and its readback / teardown /
-//! DOWN-delivery observables, DREAM vs OTP 29.0.5.
+//! DOWN-delivery observables, DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -187,7 +187,7 @@ next_down(PortRef, ProcRef) ->
 /// `{Name, Node}` object, `demonitor` + flush (before the death and inside the
 /// undelivered-DOWN window), bad-target `badarg`, multiple observers, the
 /// owner-death reasons, and the owner-vs-port DOWN arrival order -- must match
-/// OTP 29.0.5.
+/// The pinned OTP.
 #[test]
 fn port_monitor_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -225,13 +225,13 @@ fn port_monitor_matches_otp() {
             "flush_after_owner_death|{true,no_down,true}",
             "down_order|{{process,boom},{port,boom}}",
         ],
-        "sanity: OTP 29.0.5 port-monitor baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP port-monitor baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM erlang:monitor(port, _) observables diverged from OTP 29.0.5",
+        "DREAM erlang:monitor(port, _) observables diverged from the pinned OTP",
     );
 }

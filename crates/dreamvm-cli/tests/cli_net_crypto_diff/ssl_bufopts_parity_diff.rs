@@ -125,7 +125,7 @@ fn run_both(otp_root: &Path, script: &Path, cert: &Path, key: &Path) -> (String,
 #[ignore = "OTP-oracle subprocess + TLS handshake; run via `cargo test -- --ignored`"]
 fn ssl_recbuf_sndbuf_honored_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ssl_recbuf_sndbuf_honored_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: ssl_recbuf_sndbuf_honored_like_otp requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -205,7 +205,7 @@ count_ticks(N, T0, Budget) ->
 #[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
 fn ssl_send_backpressure_keeps_scheduler_live_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ssl_send_backpressure_* requires mise OTP 29.0.5");
+        eprintln!("skip: ssl_send_backpressure_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -219,7 +219,7 @@ fn ssl_send_backpressure_keeps_scheduler_live_like_otp() {
 
     assert_eq!(
         otp_line, "ssl_send_liveness=alive",
-        "sanity: OTP 29.0.5 kept the scheduler live under ssl:send backpressure"
+        "sanity: pinned OTP kept the scheduler live under ssl:send backpressure"
     );
     assert_eq!(
         dream_line, otp_line,

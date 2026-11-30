@@ -143,7 +143,7 @@ fn packet2_send_frames_length_prefix_like_otp() {
 
     assert_eq!(
         otp_line, "framing=<<0,3,97,98,99>>",
-        "sanity: OTP 29.0.5 {{packet,2}} send-framing baseline changed"
+        "sanity: pinned OTP {{packet,2}} send-framing baseline changed"
     );
     assert_eq!(
         dream_line, otp_line,
@@ -172,7 +172,7 @@ fn getstat_returns_counters_like_otp() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "inet:getstat diverged from OTP 29.0.5 for {label}:\n  \
+            "inet:getstat diverged from the pinned OTP for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}\n\
              (inet:getstat/1,2 must return {{ok, [{{recv_oct, N}}, ...]}} -- \
               DREAM sockets are resources so the prim_inet is_port clause never \
@@ -186,6 +186,6 @@ fn getstat_returns_counters_like_otp() {
         Some(
             "getstat_keys=[recv_avg,recv_cnt,recv_dvi,recv_max,recv_oct,send_avg,send_cnt,send_max,send_oct,send_pend]"
         ),
-        "sanity: OTP 29.0.5 inet:getstat/1 key set changed"
+        "sanity: pinned OTP inet:getstat/1 key set changed"
     );
 }

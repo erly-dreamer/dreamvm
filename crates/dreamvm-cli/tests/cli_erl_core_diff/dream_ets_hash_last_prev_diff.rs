@@ -1,5 +1,5 @@
 //! Differential test: `ets:last/1` and `ets:prev/2` on hash-backed tables
-//! (`set` and `bag`) must match OTP 29.0.5 semantics.
+//! (`set` and `bag`) must match the pinned OTP semantics.
 //!
 //! ## The contract
 //!
@@ -169,7 +169,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 #[test]
 fn dream_ets_hash_last_prev_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_ets_hash_last_prev_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_ets_hash_last_prev_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_driver();
@@ -182,7 +182,7 @@ fn dream_ets_hash_last_prev_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 10,
-        "sanity: OTP 29.0.5 ets-hash-last-prev driver emitted too few lines ({}); \
+        "sanity: pinned OTP ets-hash-last-prev driver emitted too few lines ({}); \
          driver likely failed:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -192,7 +192,7 @@ fn dream_ets_hash_last_prev_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM ets last/prev hash-table contract diverged from OTP 29.0.5.\n\
+        "DREAM ets last/prev hash-table contract diverged from the pinned OTP.\n\
          Root cause surface: dreamvm-ets::Table::last and ::prev for Hash backend.\n\
          OTP contract: last==first and prev==next for set/bag (erl_db_hash.c dispatch table)."
     );

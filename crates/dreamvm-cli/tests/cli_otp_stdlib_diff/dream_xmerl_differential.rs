@@ -275,7 +275,7 @@ fn write_battery(dir: &Path) -> PathBuf {
 #[test]
 fn dream_xmerl_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_xmerl_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_xmerl_matches_otp requires mise-pinned OTP");
         return;
     };
     let scratch = tempfile::tempdir().expect("create xmerl tempdir");
@@ -292,7 +292,7 @@ fn dream_xmerl_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 75,
-        "OTP 29.0.5 xmerl battery emitted too few lines ({}):\n{}",
+        "The pinned OTP xmerl battery emitted too few lines ({}):\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
     );
@@ -300,6 +300,6 @@ fn dream_xmerl_matches_otp() {
     let dream_lines = run_escript(&support::dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM xmerl results differ from OTP 29.0.5"
+        "DREAM xmerl results differ from the pinned OTP"
     );
 }

@@ -212,7 +212,7 @@ fn hard_purge_contract_matches_pinned_otp() {
     let otp_rows: Vec<String> = otp.rows.iter().map(|row| strip_layout(row)).collect();
     assert_eq!(
         otp_rows, expected,
-        "pinned OTP 29.0.5 hard-purge contract changed. This is the reference \
+        "pinned OTP hard-purge contract changed. This is the reference \
          ADR 0045's R5 package has to satisfy; re-derive it before editing."
     );
 

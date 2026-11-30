@@ -1,4 +1,4 @@
-//! Differential: `erlang:memory/0,1`, DREAM vs the pinned OTP 29.0.5.
+//! Differential: `erlang:memory/0,1`, DREAM vs the pinned OTP.
 //!
 //! The byte counts differ between the two VMs, so the probe compares what
 //! `erts_memory` (`erl_alloc.c`) and `erlang.erl` fix: the item names and

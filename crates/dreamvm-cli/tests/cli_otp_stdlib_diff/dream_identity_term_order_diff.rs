@@ -180,7 +180,7 @@ fn pids_ports_and_refs_sort_across_nodes_like_pinned_otp() {
     ] {
         assert!(
             otp.rows.iter().any(|r| r == row),
-            "pinned OTP 29.0.5 identity order changed, missing {row}:\n{}",
+            "pinned OTP identity order changed, missing {row}:\n{}",
             otp.stdout
         );
     }

@@ -1,5 +1,5 @@
 //! Differential pin for runtime module re-loading (meck-style code swap) on
-//! DREAM vs the pinned OTP 29.0.5 + Elixir 1.20.2.
+//! DREAM vs the pinned OTP + Elixir 1.20.2.
 //!
 //! ## The bug this guards
 //!

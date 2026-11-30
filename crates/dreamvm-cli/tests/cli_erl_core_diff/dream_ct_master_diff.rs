@@ -1,5 +1,5 @@
 //! Differential: `ct_master:run/1` drives a remote test node to completion,
-//! against the pinned OTP 29.0.5.
+//! against the pinned OTP.
 //!
 //! # What it proves
 //!
@@ -381,7 +381,7 @@ fn ct_master_run_reaches_the_node_tally_like_otp() {
     // One budget covers both engines and cleanup before nextest's 180s cap.
     let deadline = Instant::now() + Duration::from_secs(170);
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

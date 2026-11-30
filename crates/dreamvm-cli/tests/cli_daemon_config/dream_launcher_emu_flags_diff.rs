@@ -67,7 +67,7 @@ const FLAG_SETS: &[&[&str]] = &[
 #[ignore = "OTP-oracle subprocess; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_launcher_emu_flags_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_launcher_emu_flags_match_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_launcher_emu_flags_match_otp requires mise-pinned OTP");
         return;
     };
     let scratch = support::tempdir("launcher-emu-flags");

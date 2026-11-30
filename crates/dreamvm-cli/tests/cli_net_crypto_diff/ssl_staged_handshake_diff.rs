@@ -194,7 +194,7 @@ fn script() -> TempFile {
 #[ignore = "OTP-oracle subprocesses + cross-impl staged TLS handshake; run via `cargo test -- --ignored`"]
 fn staged_handshake_continue_reads_sni_and_flows_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: staged_handshake_continue_* requires mise OTP 29.0.5");
+        eprintln!("skip: staged_handshake_continue_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -260,7 +260,7 @@ fn staged_handshake_continue_reads_sni_and_flows_like_otp() {
 #[ignore = "OTP-oracle subprocesses + cross-impl staged TLS handshake; run via `cargo test -- --ignored`"]
 fn staged_handshake_cancel_fails_peer_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: staged_handshake_cancel_* requires mise OTP 29.0.5");
+        eprintln!("skip: staged_handshake_cancel_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();

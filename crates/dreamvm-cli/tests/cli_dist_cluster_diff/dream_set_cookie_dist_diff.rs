@@ -1,5 +1,5 @@
 //! Two-node differential: `erlang:set_cookie/{1,2}` on a live distributed node,
-//! both as a value surface and on the wire, against the pinned OTP 29.0.5.
+//! both as a value surface and on the wire, against the pinned OTP.
 //!
 //! # What it proves
 //!
@@ -732,7 +732,7 @@ struct Eval {
 #[test]
 fn set_cookie_on_a_distributed_node_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

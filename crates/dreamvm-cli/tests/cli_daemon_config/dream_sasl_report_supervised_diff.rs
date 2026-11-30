@@ -144,7 +144,7 @@ fn dream_sasl_reports_route_through_supervised_logger_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_sasl_reports_route_through_supervised_logger_like_otp requires \
-             mise-pinned OTP 29.0.5 (run `mise install`)"
+             mise-pinned OTP (run `mise install`)"
         );
         return;
     };
@@ -258,7 +258,7 @@ fn dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_sasl_start_attaches_its_handler_to_supervised_logger_like_otp \
-             requires mise-pinned OTP 29.0.5 (run `mise install`)"
+             requires mise-pinned OTP (run `mise install`)"
         );
         return;
     };
@@ -481,7 +481,7 @@ fn dream_supervisor_progress_report_field_set_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_supervisor_progress_report_field_set_matches_otp requires \
-             mise-pinned OTP 29.0.5 (run `mise install`)"
+             mise-pinned OTP (run `mise install`)"
         );
         return;
     };

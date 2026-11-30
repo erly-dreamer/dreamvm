@@ -1,5 +1,5 @@
 //! Differential coverage of `inet:setopts(S, [{active, _}])` transitions on a
-//! classic `gen_udp` socket vs OTP 29.0.5.
+//! classic `gen_udp` socket vs the pinned OTP.
 //!
 //! An `{active, false}` `setopts` must stop the socket consuming datagrams on
 //! the owner's behalf: everything the kernel has queued, and everything that
@@ -26,7 +26,7 @@
 //! bind different ephemeral ports, so printing it would diverge for a reason
 //! that is not about active-mode semantics.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -146,7 +146,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 const PROBE_LINES: usize = 18;
 
 /// Classic `gen_udp` active-mode transitions produce byte-identical results on
-/// DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`). A divergence means
+/// DREAM (`dreamvm escript`) and the pinned OTP (`escript`). A divergence means
 /// DREAM either loses a datagram across an `{active, false}` `setopts` (the
 /// original defect: `recv_one` answered `{error, timeout}`), fails to hand a
 /// kernel-queued datagram to a re-arm, or mis-counts the `{active, N}` budget.
@@ -161,7 +161,7 @@ fn dream_udp_active_passive_transitions_match_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 udp active/passive driver emitted {} lines (want \
+        "sanity: pinned OTP udp active/passive driver emitted {} lines (want \
          {PROBE_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -171,8 +171,8 @@ fn dream_udp_active_passive_transitions_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM classic gen_udp active-mode transitions diverged from OTP \
-         29.0.5 (a datagram lost across setopts({{active, false}}), a queued \
+        "DREAM classic gen_udp active-mode transitions diverged from the pinned OTP \
+         (a datagram lost across setopts({{active, false}}), a queued \
          datagram not handed to a re-arm, or a mis-counted {{active, N}} \
          budget)"
     );

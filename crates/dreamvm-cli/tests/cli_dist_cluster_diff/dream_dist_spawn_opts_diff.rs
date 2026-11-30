@@ -242,7 +242,7 @@ fn topology(otp_root: &Path, cookie: &str, peer_short: &str) -> Option<Topology>
 #[test]
 fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let cookie = "spawn_opts_dist_cookie";
@@ -429,7 +429,7 @@ fn placement_output(mut command: Command, who: &str) -> String {
 
 #[test]
 fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
-    let otp = support::otp_root().expect("requires pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires pinned OTP");
     let fixtures = tempfile::tempdir().expect("placement fixture directory");
     std::fs::write(
         fixtures.path().join("dist_spawn_placement_probe.beam"),
@@ -520,7 +520,7 @@ fn limit_eval_src(uname: &str, peer_node: &str) -> String {
 #[test]
 fn dist_spawn_request_at_the_process_limit_replies_system_limit_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let cookie = "spawn_limit_dist_cookie";

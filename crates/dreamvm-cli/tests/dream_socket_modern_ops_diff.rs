@@ -1,5 +1,5 @@
 //! Differential coverage of the modern `socket` module's *operation* surface
-//! against OTP 29.0.5: the `prim_socket` entry points that are not options.
+//! against the pinned OTP: the `prim_socket` entry points that are not options.
 //!
 //! The parity register recorded these as "absent on the modern socket host".
 //! Driving them against the live OTP host first showed what absent meant in
@@ -21,7 +21,7 @@
 //!   both unsupported, and answers `{error, {invalid, {socket_option, _}}}`.
 //!   DREAM already matched exactly, so there was no gap to close.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence.
 //!
 //! Two normalisations are applied inside the driver, both for reasons that are
@@ -588,7 +588,7 @@ fn dream_socket_modern_operations_match_otp() {
 /// non-boolean value -- and then passes that *error tuple* straight on as the
 /// `nif_ioctl/4` flags argument instead of returning it. The NIF decodes it as
 /// a flag map and the emulator segfaults, so there is no oracle to diff
-/// against: OTP 29.0.5 dies on both inputs.
+/// against: the pinned OTP dies on both inputs.
 ///
 /// DREAM returns the error `enc_ioctl_flags` built and stays up. A crashing VM
 /// is worse than a typed error, so this divergence is deliberate (noted
@@ -611,7 +611,7 @@ p(Tag, F) ->
 "#;
 
 /// DREAM answers an unencodable `sifflags` flag map with OTP's own structured
-/// error and keeps running, where OTP 29.0.5 segfaults.
+/// error and keeps running, where the pinned OTP segfaults.
 #[test]
 fn dream_rejects_unencodable_sifflags_where_otp_crashes() {
     let Some(otp_root) = otp_root() else {
@@ -771,7 +771,7 @@ fn dream_socket_modern_sctp_helpers_on_tcp_match_otp() {
 
 /// Modern `socket` multihoming entry points (`bind/3`, `peeloff/2`, `socknames/2`,
 /// `peernames/2`) produce
-/// byte-identical results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
+/// byte-identical results on DREAM (`dreamvm escript`) and the pinned OTP (`escript`).
 #[test]
 fn dream_socket_modern_sctp_multihoming_matches_otp() {
     let otp_root = otp_root().expect("SCTP differentials require the pinned canonical OTP");
@@ -788,7 +788,7 @@ fn dream_socket_modern_sctp_multihoming_matches_otp() {
     assert_eq!(
         otp_lines.len(),
         MULTIHOMING_PROBE_LINES,
-        "sanity: OTP 29.0.5 SCTP multihoming driver emitted {} lines (want \
+        "sanity: pinned OTP SCTP multihoming driver emitted {} lines (want \
          {MULTIHOMING_PROBE_LINES}); output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -797,7 +797,7 @@ fn dream_socket_modern_sctp_multihoming_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's modern socket SCTP multihoming diverged from OTP 29.0.5"
+        "DREAM's modern socket SCTP multihoming diverged from the pinned OTP"
     );
 }
 
@@ -889,7 +889,7 @@ p(Tag, F) ->
 const SCTP_OPTIONS_PROBE_LINES: usize = 63;
 
 /// Modern `socket` SCTP option level (`{sctp, ...}`) produces byte-identical
-/// results on DREAM (`dreamvm escript`) and OTP 29.0.5 (`escript`).
+/// results on DREAM (`dreamvm escript`) and the pinned OTP (`escript`).
 #[test]
 fn dream_socket_modern_sctp_options_match_otp() {
     let otp_root = otp_root().expect("SCTP differentials require the pinned canonical OTP");
@@ -906,7 +906,7 @@ fn dream_socket_modern_sctp_options_match_otp() {
     assert_eq!(
         otp_lines.len(),
         SCTP_OPTIONS_PROBE_LINES,
-        "sanity: OTP 29.0.5 SCTP options driver emitted {} lines (want \
+        "sanity: pinned OTP SCTP options driver emitted {} lines (want \
          {SCTP_OPTIONS_PROBE_LINES}); output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -915,6 +915,6 @@ fn dream_socket_modern_sctp_options_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM's modern socket SCTP options diverged from OTP 29.0.5"
+        "DREAM's modern socket SCTP options diverged from the pinned OTP"
     );
 }

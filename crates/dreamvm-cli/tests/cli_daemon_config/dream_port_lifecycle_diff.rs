@@ -1,5 +1,5 @@
 //! Differential sweep of `erlang` PORT lifecycle BIFs on DREAM vs the pinned
-//! OTP 29.0.5, driving a real external program (`/bin/cat`, `/bin/sh`) over a
+//! The pinned OTP, driving a real external program (`/bin/cat`, `/bin/sh`) over a
 //! port and asserting DREAM produces byte-identical escript stdout to OTP's own
 //! `escript`.
 //!
@@ -133,7 +133,7 @@ fn assert_escript_matches(otp_root: &Path, label: &str, body: impl AsRef<[u8]>) 
 #[test]
 fn port_close_bif_is_silent_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_close_bif_is_silent_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_close_bif_is_silent_like_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -159,7 +159,7 @@ fn port_close_bif_is_silent_like_otp() {
 #[test]
 fn port_close_private_sentinel_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_close_private_sentinel_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_close_private_sentinel_matches_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -185,7 +185,7 @@ fn port_close_private_sentinel_matches_otp() {
 #[test]
 fn port_open_private_error_atoms_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_open_private_error_atoms_match_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_open_private_error_atoms_match_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -215,7 +215,7 @@ fn port_open_private_error_atoms_match_otp() {
 #[test]
 fn port_info_registered_name_is_bare_nil_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_info_registered_name_is_bare_nil_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_info_registered_name_is_bare_nil_like_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -237,7 +237,7 @@ fn port_info_registered_name_is_bare_nil_like_otp() {
 #[test]
 fn port_info_private_sentinels_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_info_private_sentinels_match_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_info_private_sentinels_match_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -273,7 +273,7 @@ fn port_info_private_sentinels_match_otp() {
 fn port_connect_private_sentinel_and_transfer_match_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: port_connect_private_sentinel_and_transfer_match_otp requires mise OTP 29.0.5"
+            "skip: port_connect_private_sentinel_and_transfer_match_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -307,7 +307,7 @@ fn port_connect_private_sentinel_and_transfer_match_otp() {
 fn port_command_options_and_registered_names_match_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: port_command_options_and_registered_names_match_otp requires mise OTP 29.0.5"
+            "skip: port_command_options_and_registered_names_match_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -359,7 +359,7 @@ fn port_command_options_and_registered_names_match_otp() {
 #[test]
 fn port_command_iodata_grammar_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_command_iodata_grammar_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_command_iodata_grammar_matches_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -417,7 +417,7 @@ fn port_command_iodata_grammar_matches_otp() {
 #[test]
 fn unsupported_driver_control_and_call_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: unsupported_driver_control_and_call_match_otp requires mise OTP 29.0.5");
+        eprintln!("skip: unsupported_driver_control_and_call_match_otp requires mise-pinned OTP");
         return;
     };
     let mut script = b"#!/usr/bin/env escript\n%%\n%%! -noshell\n".to_vec();
@@ -433,7 +433,7 @@ fn unsupported_driver_control_and_call_match_otp() {
 #[test]
 fn port_death_propagates_link_exit_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_death_propagates_link_exit_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_death_propagates_link_exit_like_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -468,7 +468,7 @@ fn port_death_propagates_link_exit_like_otp() {
 fn owner_exit_releases_registered_port_name_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: owner_exit_releases_registered_port_name_like_otp requires mise OTP 29.0.5"
+            "skip: owner_exit_releases_registered_port_name_like_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -516,7 +516,7 @@ fn owner_exit_releases_registered_port_name_like_otp() {
 fn pipe_eof_waits_for_child_only_when_exit_status_is_requested() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: pipe_eof_waits_for_child_only_when_exit_status_is_requested requires mise OTP 29.0.5"
+            "skip: pipe_eof_waits_for_child_only_when_exit_status_is_requested requires mise-pinned OTP"
         );
         return;
     };
@@ -602,7 +602,7 @@ collect(P) ->
 fn exit_status_precedes_bounded_trailing_line_units() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: exit_status_precedes_bounded_trailing_line_units requires mise OTP 29.0.5"
+            "skip: exit_status_precedes_bounded_trailing_line_units requires mise-pinned OTP"
         );
         return;
     };
@@ -671,7 +671,7 @@ fn exit_status_precedes_bounded_trailing_line_units() {
 #[test]
 fn busy_port_suspends_a_bang_op_sender_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: busy_port_suspends_a_bang_op_sender_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: busy_port_suspends_a_bang_op_sender_like_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -719,7 +719,7 @@ fn busy_port_suspends_a_bang_op_sender_like_otp() {
 fn a_resumed_busy_port_sender_keeps_its_value_like_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: a_resumed_busy_port_sender_keeps_its_value_like_otp requires mise OTP 29.0.5"
+            "skip: a_resumed_busy_port_sender_keeps_its_value_like_otp requires mise-pinned OTP"
         );
         return;
     };
@@ -770,7 +770,7 @@ fn a_resumed_busy_port_sender_keeps_its_value_like_otp() {
 #[test]
 fn busy_limit_watermark_band_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: busy_limit_watermark_band_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: busy_limit_watermark_band_matches_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -836,7 +836,7 @@ fn busy_limit_watermark_band_matches_otp() {
 #[test]
 fn unlink_and_exit_accept_a_port_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: unlink_and_exit_accept_a_port_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: unlink_and_exit_accept_a_port_like_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -908,7 +908,7 @@ fn unlink_and_exit_accept_a_port_like_otp() {
 #[test]
 fn port_exit_reaches_only_a_live_link_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port_exit_reaches_only_a_live_link_like_otp requires mise OTP 29.0.5");
+        eprintln!("skip: port_exit_reaches_only_a_live_link_like_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -1025,7 +1025,7 @@ owner(Parent) ->
 #[test]
 fn option_taking_port_exits_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: option_taking_port_exits_match_otp requires mise OTP 29.0.5");
+        eprintln!("skip: option_taking_port_exits_match_otp requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -1088,7 +1088,7 @@ failure(Operation, Target, Options) ->
 #[test]
 fn port_link_cohort_and_unlinked_owner_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: port link lifecycle requires mise OTP 29.0.5");
+        eprintln!("skip: port link lifecycle requires mise-pinned OTP");
         return;
     };
     assert_escript_matches(
@@ -1231,7 +1231,7 @@ failed_link(P) ->
 #[test]
 fn port_priority_links_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: Port priority links require mise OTP 29.0.5");
+        eprintln!("skip: Port priority links require mise-pinned OTP");
         return;
     };
     assert_escript_matches(

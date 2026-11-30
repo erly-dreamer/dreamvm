@@ -1,5 +1,5 @@
 //! Differential coverage of classic Unix-domain sockets addressed with a Linux
-//! *abstract* name (`{local, <<0, "name">>}`) vs OTP 29.0.5, plus the errno
+//! *abstract* name (`{local, <<0, "name">>}`) vs the pinned OTP, plus the errno
 //! names the Unix-domain address paths report.
 //!
 //! An abstract address lives in a kernel namespace rather than the filesystem:
@@ -29,7 +29,7 @@
 //! are byte-identical across the two sequential runs; an abstract name is
 //! released the moment its socket closes, so the runs cannot collide.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a byte difference is a real divergence and a baseline drift fails
 //! loudly.
 
@@ -130,7 +130,7 @@ const PROBE_LINES: usize = 16;
 
 /// Classic Unix-domain sockets over Linux abstract addresses, and the reasons
 /// the Unix-domain address paths report, are byte-identical on DREAM
-/// (`dreamvm escript`) and OTP 29.0.5 (`escript`). A divergence means DREAM
+/// (`dreamvm escript`) and the pinned OTP (`escript`). A divergence means DREAM
 /// either cannot express the abstract address (the original defect:
 /// `{error, closed}` on every line) or names a failure differently from
 /// `erl_errno_id`.
@@ -145,7 +145,7 @@ fn dream_uds_abstract_addresses_match_otp() {
     assert_eq!(
         otp_lines.len(),
         PROBE_LINES,
-        "sanity: OTP 29.0.5 uds-abstract driver emitted {} lines (want \
+        "sanity: pinned OTP uds-abstract driver emitted {} lines (want \
          {PROBE_LINES}); the driver likely failed before completing -- \
          output:\n{}",
         otp_lines.len(),
@@ -155,8 +155,8 @@ fn dream_uds_abstract_addresses_match_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM classic Unix-domain abstract addressing diverged from OTP \
-         29.0.5 (an abstract address DREAM cannot bind or connect, an address \
+        "DREAM classic Unix-domain abstract addressing diverged from the pinned OTP \
+         (an abstract address DREAM cannot bind or connect, an address \
          echoed back in a different shape, or a failure named differently \
          from erl_errno_id)"
     );

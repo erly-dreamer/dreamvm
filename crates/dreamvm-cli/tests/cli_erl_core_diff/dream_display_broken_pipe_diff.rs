@@ -1,4 +1,4 @@
-//! Broken standard-stream differential against pinned OTP 29.0.5.
+//! Broken standard-stream differential against pinned OTP.
 //!
 //! The child waits on a filesystem gate while the parent drops the read end
 //! of one captured standard stream. Its next write therefore reaches a pipe

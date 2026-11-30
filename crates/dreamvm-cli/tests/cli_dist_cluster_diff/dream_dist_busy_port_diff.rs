@@ -186,7 +186,7 @@ fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
 
 #[test]
 fn a_busy_connection_suspends_and_resumes_its_sender_like_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let oracle = run(&otp, false, "otp");
     assert_eq!(
         oracle,

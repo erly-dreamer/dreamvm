@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! End-to-end differential verification for `dreamvm-cli` over `CoreVm` (`dreamvm-core-*`)
-//! against stock OTP 29.0.5 and Elixir 1.20.3.
+//! against stock the pinned OTP and Elixir 1.20.3.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -91,7 +91,7 @@ fn compile_probe_beam(otp_root_dir: &Path, out_dir: &Path) -> std::path::PathBuf
 
 #[test]
 fn wave4_cli_run_executes_compiled_beam_on_core_interp() {
-    let otp = canonical_otp().expect("pinned OTP 29.0.5 required");
+    let otp = canonical_otp().expect("pinned OTP required");
     let otp_dir = otp.root();
     let dir = tempdir("wave4-cli-run-interp");
     let beam_path = compile_probe_beam(otp_dir, &dir);
@@ -127,7 +127,7 @@ fn wave4_cli_run_executes_compiled_beam_on_core_interp() {
 
 #[test]
 fn wave4_cli_run_executes_compiled_beam_on_core_jit() {
-    let otp = canonical_otp().expect("pinned OTP 29.0.5 required");
+    let otp = canonical_otp().expect("pinned OTP required");
     let otp_dir = otp.root();
     let dir = tempdir("wave4-cli-run-jit");
     let _beam_path = compile_probe_beam(otp_dir, &dir);
@@ -165,7 +165,7 @@ fn wave4_cli_run_executes_compiled_beam_on_core_jit() {
 
 #[test]
 fn wave4_cli_erl_noshell_eval_matches_otp29_on_core_interp() {
-    let otp = canonical_otp().expect("pinned OTP 29.0.5 required");
+    let otp = canonical_otp().expect("pinned OTP required");
     let otp_dir = otp.root();
 
     let mut otp_cmd = Command::new(tool_bin(otp_dir, "erl"));
@@ -193,7 +193,7 @@ fn wave4_cli_erl_noshell_eval_matches_otp29_on_core_interp() {
 
 #[test]
 fn wave4_cli_erl_noshell_eval_and_s_flag_match_otp29_on_core_jit() {
-    let otp = canonical_otp().expect("pinned OTP 29.0.5 required");
+    let otp = canonical_otp().expect("pinned OTP required");
     let otp_dir = otp.root();
     let dir = tempdir("wave4-cli-erl-jit");
     let _beam_path = compile_probe_beam(otp_dir, &dir);
@@ -247,7 +247,7 @@ fn wave4_cli_erl_noshell_eval_and_s_flag_match_otp29_on_core_jit() {
 
 #[test]
 fn wave4_cli_elixir_boots_and_compiles_defmodule_on_core_interp() {
-    let otp = canonical_otp().expect("pinned OTP 29.0.5 required");
+    let otp = canonical_otp().expect("pinned OTP required");
     let otp_dir = otp.root();
     let ex_dir = elixir_root().expect("pinned Elixir 1.20.3 required");
     let path_env = toolchains_path(&[otp_dir, &ex_dir]);
@@ -283,7 +283,7 @@ fn wave4_cli_elixir_boots_and_compiles_defmodule_on_core_interp() {
 
 #[test]
 fn wave4_cli_elixir_script_executes_on_core_jit() {
-    let otp = canonical_otp().expect("pinned OTP 29.0.5 required");
+    let otp = canonical_otp().expect("pinned OTP required");
     let otp_dir = otp.root();
     let ex_dir = elixir_root().expect("pinned Elixir 1.20.3 required");
     let path_env = toolchains_path(&[otp_dir, &ex_dir]);

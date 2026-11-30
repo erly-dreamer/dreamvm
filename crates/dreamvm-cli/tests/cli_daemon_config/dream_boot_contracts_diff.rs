@@ -551,7 +551,7 @@ fn auth_handles_original_legacy_reply_envelopes() {
 fn auth_legacy_failure_retains_its_real_state_and_error_spine() {
     let Some(otp) = otp_root() else { return };
     let name = format!("dream_auth_state_{}", std::process::id());
-    // OTP 29.0.5 auth:handle_info/2 passes its actual state record into
+    // The pinned OTP auth:handle_info/2 passes its actual state record into
     // lists:member/2 for this recognized legacy envelope. Keep the complete
     // resulting reason and frames, including the original live table identity.
     let expression = concat!(

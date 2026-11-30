@@ -91,7 +91,7 @@ main(_) ->
     assert!(!otp_out.is_empty(), "OTP produced no output; wall={wall:?}");
     assert_eq!(
         dream_out, otp_out,
-        "DREAM re:run diverged from OTP 29.0.5 on {{capture, named, ...}}\n\
+        "DREAM re:run diverged from the pinned OTP on {{capture, named, ...}}\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }
@@ -148,7 +148,7 @@ main(_) ->
     assert!(!otp_out.is_empty(), "OTP produced no output; check escript");
     assert_eq!(
         dream_out, otp_out,
-        "DREAM lists:sort/2 diverged from OTP 29.0.5 on non-function comparator\n\
+        "DREAM lists:sort/2 diverged from the pinned OTP on non-function comparator\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }

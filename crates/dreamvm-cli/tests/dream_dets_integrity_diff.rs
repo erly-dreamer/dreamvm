@@ -1,4 +1,4 @@
-//! Differential sweep of dets PERSISTENCE / INTEGRITY vs OTP 29.0.5.
+//! Differential sweep of dets PERSISTENCE / INTEGRITY vs the pinned OTP.
 //!
 //! Where `dream_dets_advanced_diff.rs` locks the in-process operation surface
 //! (insert / lookup / select / info / folds), this lock targets the on-disk
@@ -31,7 +31,7 @@
 //! Clean sweep. DREAM- and OTP-written files are byte-identical; each VM reads
 //! the other's file with an identical content hash; the dirty-file reject /
 //! silent-repair split, the truncation repair-scan recovery, and the slot-walk
-//! order all match OTP 29.0.5.
+//! order all match the pinned OTP.
 //!
 //! ## Why differential, not golden
 //!
@@ -207,7 +207,7 @@ collect(T, {Cont, Data}, Acc) -> collect(T, dets:bchunk(T, Cont), [Data | Acc]).
 #[test]
 fn dream_dets_file_format_round_trips_with_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let work = support::tempdir("dets-format");
@@ -243,7 +243,7 @@ fn dream_dets_file_format_round_trips_with_otp() {
     assert_eq!(
         dream_bytes,
         otp_bytes,
-        "DREAM-written dets file differs byte-for-byte from OTP 29.0.5's for the \
+        "DREAM-written dets file differs byte-for-byte from the pinned OTP's for the \
          same dataset (size dream={} otp={}); mnesia disc_copies portability depends \
          on this format identity",
         dream_bytes.len(),
@@ -285,7 +285,7 @@ fn dream_dets_file_format_round_trips_with_otp() {
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dets_dirty_recovery_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let work = support::tempdir("dets-dirty-recovery");
@@ -345,7 +345,7 @@ fn dream_dets_dirty_recovery_matches_otp() {
 #[test]
 fn dream_dets_truncation_repair_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let work = support::tempdir("dets-truncation-repair");
@@ -410,7 +410,7 @@ fn dream_dets_truncation_repair_matches_otp() {
 #[test]
 fn dream_dets_traversal_order_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
     let work = support::tempdir("dets-traversal-order");
@@ -444,6 +444,6 @@ fn dream_dets_traversal_order_matches_otp() {
     );
     assert_eq!(
         dream_out, otp_out,
-        "dets traversal order diverged from OTP 29.0.5: DREAM={dream_out:?} OTP={otp_out:?}"
+        "dets traversal order diverged from the pinned OTP: DREAM={dream_out:?} OTP={otp_out:?}"
     );
 }

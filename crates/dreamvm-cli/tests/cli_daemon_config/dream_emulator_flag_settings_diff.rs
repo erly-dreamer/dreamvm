@@ -1,5 +1,5 @@
 //! Differential: the per-VM settings emulator flags select at boot, DREAM vs
-//! the pinned OTP 29.0.5.
+//! The pinned OTP.
 //!
 //! `erl_init.c` fixes these once at boot: `+pc` the printable range
 //! `io:printable_range/0` reports (latin1 by default), `+fnl`/`+fnu`/`+fna`

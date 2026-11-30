@@ -219,7 +219,7 @@ fn script() -> TempFile {
 #[ignore = "OTP-oracle subprocesses + cross-impl TLS handshake; run via `cargo test -- --ignored`"]
 fn update_keys_tls13_rekeys_and_data_flows() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: update_keys_tls13_rekeys_and_data_flows requires mise OTP 29.0.5");
+        eprintln!("skip: update_keys_tls13_rekeys_and_data_flows requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();
@@ -269,7 +269,7 @@ fn update_keys_tls13_rekeys_and_data_flows() {
 
 /// `ssl:update_keys/2` before TLS-1.3 has no KeyUpdate message.
 ///
-/// OTP 29.0.5 does not version-guard the call (its docs call it a "TLS-1.3 Only
+/// The pinned OTP does not version-guard the call (its docs call it a "TLS-1.3 Only
 /// API", but the code matches `connection_cb = tls_gen_connection`, which
 /// TLS-1.2 also uses). On a TLS-1.2 socket it forwards
 /// `{key_update, update_not_requested}` to `tls_sender`, which rejects it and

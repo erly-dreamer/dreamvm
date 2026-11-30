@@ -25,7 +25,7 @@ use support::cli::dreamvm_cli;
 /// the `{fd, 0, 1}` control port, registers `user`, and writes the
 /// `{started, node()}` handshake back to the origin -- so `peer:start/1` returns
 /// `{ok, Pid, Node}` and `peer:call(Pid, erlang, node, [])` answers `Node`,
-/// matching OTP 29.0.5 (`node =:= call`). The bounded `wait_boot` keeps a wedge
+/// matching the pinned OTP (`node =:= call`). The bounded `wait_boot` keeps a wedge
 /// from hanging the suite.
 /// RAII reaper for a `peer:start(#{connection => standard_io})` child node.
 ///

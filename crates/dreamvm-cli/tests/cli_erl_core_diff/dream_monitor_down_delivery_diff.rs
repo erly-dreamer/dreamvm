@@ -1,5 +1,5 @@
 //! `monitor/2,3` must deliver exactly one DOWN for every local target, however
-//! the target's exit races the monitor, against pinned OTP 29.0.5.
+//! the target's exit races the monitor, against pinned OTP.
 //!
 //! Four shapes over thousands of iterations: a live target released after the
 //! monitor, a self-exiting target monitored immediately (the exit races the

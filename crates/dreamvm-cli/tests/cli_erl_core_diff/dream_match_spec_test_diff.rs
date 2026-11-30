@@ -59,7 +59,7 @@ fn assert_same(otp: &str, dream: &str) {
 #[test]
 fn match_spec_test_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_match_spec_test_diff requires mise OTP 29.0.5");
+        eprintln!("skip: dream_match_spec_test_diff requires mise-pinned OTP");
         return;
     };
     let dir = support::tempdir("match-spec-test");

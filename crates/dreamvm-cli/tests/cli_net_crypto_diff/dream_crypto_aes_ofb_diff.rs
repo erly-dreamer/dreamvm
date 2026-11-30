@@ -1,5 +1,5 @@
 //! Differential: the crypto cipher table and the generic `aes_ofb` alias,
-//! DREAM vs the pinned OTP 29.0.5.
+//! DREAM vs the pinned OTP.
 //!
 //! OTP provides only the keyed `aes_{128,192,256}_ofb` providers. It omits
 //! `aes_ofb` from `crypto:supports(ciphers)` and rejects it at provider lookup

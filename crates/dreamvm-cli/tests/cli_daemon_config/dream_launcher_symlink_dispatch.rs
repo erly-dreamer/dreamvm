@@ -200,7 +200,7 @@ fn compat_path_resolves_erl_to_temp_dream_symlink() {
 #[test]
 fn compat_path_erlang_frontends_match_pinned_otp_smokes() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping CB-4c PATH smoke: mise OTP 29.0.5 not installed");
+        eprintln!("skipping CB-4c PATH smoke: mise-pinned OTP not installed");
         return;
     };
     let real_erl = otp_root.join("bin/erl");

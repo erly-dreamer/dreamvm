@@ -24,7 +24,7 @@
 //!
 //! ## Live OTP is the oracle
 //!
-//! Expected output is taken live from the `mise`-pinned OTP 29.0.5; DREAM must
+//! Expected output is taken live from the `mise`-pinned OTP; DREAM must
 //! match byte-for-byte. Skips (does not fail) when the pinned OTP is absent.
 
 use std::path::{Path, PathBuf};
@@ -133,7 +133,7 @@ fn dream_run(fx: &Fixture, mfa: &str, arg: &str, extra: &[&str]) -> String {
 #[test]
 fn dream_run_resolves_stdlib_without_pa() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_run_resolves_stdlib_without_pa requires mise OTP 29.0.5");
+        eprintln!("skip: dream_run_resolves_stdlib_without_pa requires mise-pinned OTP");
         return;
     };
     let fx = compile_fixture(&otp_root);
@@ -143,7 +143,7 @@ fn dream_run_resolves_stdlib_without_pa() {
         let dream = dream_run(&fx, mfa, arg, &[]);
         assert_eq!(
             dream, otp,
-            "case {mfa}({arg}): `dreamvm run` (no --pa) diverged from OTP 29.0.5 -- \
+            "case {mfa}({arg}): `dreamvm run` (no --pa) diverged from the pinned OTP -- \
              stdlib ebin not auto-discovered on the default code path\n\
              DREAM:\n{dream}\n--- OTP:\n{otp}"
         );
@@ -159,7 +159,7 @@ fn dream_run_resolves_stdlib_without_pa() {
 #[test]
 fn dream_run_explicit_pa_stdlib_still_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_run_explicit_pa_stdlib_still_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_run_explicit_pa_stdlib_still_matches_otp requires mise-pinned OTP");
         return;
     };
     let fx = compile_fixture(&otp_root);
@@ -183,7 +183,7 @@ fn dream_run_explicit_pa_stdlib_still_matches_otp() {
     let dream = dream_run(&fx, mfa, arg, &["--pa", pa]);
     assert_eq!(
         dream, otp,
-        "explicit --pa {pa}: `dreamvm run` diverged from OTP 29.0.5\n\
+        "explicit --pa {pa}: `dreamvm run` diverged from the pinned OTP\n\
          DREAM:\n{dream}\n--- OTP:\n{otp}"
     );
 }

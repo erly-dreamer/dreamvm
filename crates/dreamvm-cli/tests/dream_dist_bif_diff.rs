@@ -277,7 +277,7 @@ fn run_dream(otp_root: &Path, script: &Path) -> String {
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_dist_bif_matches_otp_non_distributed() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_dist_bif_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_dist_bif_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_probe_escript();

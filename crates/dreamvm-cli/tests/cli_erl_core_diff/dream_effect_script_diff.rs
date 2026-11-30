@@ -1,4 +1,4 @@
-//! Scripted message and relationship effects against pinned OTP 29.0.5.
+//! Scripted message and relationship effects against pinned OTP.
 //!
 //! ADR 0061 moves same-owner sends, alias sends, monitors and demonitors from
 //! scheduler settlement into the dispatcher. That must not change what a

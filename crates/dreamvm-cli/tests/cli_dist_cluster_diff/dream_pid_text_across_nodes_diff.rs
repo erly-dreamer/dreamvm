@@ -96,7 +96,7 @@ fn pid_text_line(mut command: Command, who: &str) -> String {
 
 #[test]
 fn pid_text_agrees_with_the_peer_like_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let epmd_port = free_port();
     let _epmd = SpawnedEpmd::start(&otp, epmd_port).expect("private EPMD");
     let cookie = "pid_text_cookie";

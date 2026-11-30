@@ -7,7 +7,7 @@
 //!
 //! ## What it proves
 //!
-//! On the *same* pinned OTP 29.0.5 install, for the *same* `.beam` inputs and
+//! On the *same* pinned OTP install, for the *same* `.beam` inputs and
 //! the *same* C-BEAM-built classic PLT:
 //!
 //! - a clean module -> exit `0`, `done (passed successfully)` (matching OTP);
@@ -171,7 +171,7 @@ fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_dialyzer_matches_otp_against_prebuilt_plt requires the \
-             mise-pinned OTP 29.0.5 (run `mise install`)"
+             mise-pinned OTP (run `mise install`)"
         );
         return;
     };
@@ -335,7 +335,7 @@ fn build_erts_plt(
 #[ignore = "full DREAM-built PLT check is reserved for nightly/release runs"]
 fn dream_built_plt_matches_otp_analysis() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_built_plt_matches_otp_analysis requires OTP 29.0.5");
+        eprintln!("skip: dream_built_plt_matches_otp_analysis requires the pinned OTP");
         return;
     };
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));

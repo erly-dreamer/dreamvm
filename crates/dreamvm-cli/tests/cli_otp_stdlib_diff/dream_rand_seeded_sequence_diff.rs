@@ -35,7 +35,7 @@
 //! exact `uniform_real_s` refill and `normal_s` semantics for the max-based
 //! algorithms (`exs64`, `exsplus`, `exs1024`).
 //!
-//! Skips when the mise-pinned OTP 29.0.5 is not installed (CI without
+//! Skips when the mise-pinned OTP is not installed (CI without
 //! `mise install`).
 
 #[allow(unused_imports)]

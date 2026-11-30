@@ -38,7 +38,7 @@
 //! ## Gating
 //!
 //! `#[ignore]` (spawns the heavyweight daemon); run with `--ignored`.
-//! Skipped (clean) when the `mise`-pinned OTP 29.0.5 is not installed.
+//! Skipped (clean) when the `mise`-pinned OTP is not installed.
 
 use std::path::Path;
 use std::process::Command;
@@ -101,7 +101,7 @@ fn run_dream(otp_root: &Path) -> String {
 fn dream_erl_scripted_boots_real_application_controller() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_erl_scripted_boots_real_application_controller needs mise OTP 29.0.5"
+            "skip: dream_erl_scripted_boots_real_application_controller needs mise-pinned OTP"
         );
         return;
     };

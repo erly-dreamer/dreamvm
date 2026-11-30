@@ -1,5 +1,5 @@
 //! Two-node differential: monitors, demonitors and aliases across a
-//! distribution connection, against pinned OTP 29.0.5.
+//! distribution connection, against pinned OTP.
 //!
 //! # What it proves
 //!
@@ -226,7 +226,7 @@ fn run_pair(otp: &Path, holder_dream: bool, target_dream: bool, label: &str) -> 
 
 #[test]
 fn remote_monitors_demonitors_and_aliases_match_otp() {
-    let otp = support::otp_root().expect("requires the mise-pinned OTP 29.0.5");
+    let otp = support::otp_root().expect("requires the mise-pinned OTP");
     let oracle = run_pair(&otp, false, false, "otp");
     assert_eq!(
         oracle.len(),

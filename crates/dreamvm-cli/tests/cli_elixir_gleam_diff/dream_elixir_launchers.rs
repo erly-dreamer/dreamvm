@@ -13,7 +13,7 @@ use support::cli::command_output_with_timeout;
 fn dream_elixir_e_preserves_string_literals() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
-            "skip: dream_elixir_e_preserves_string_literals requires mise OTP 29.0.5 \
+            "skip: dream_elixir_e_preserves_string_literals requires mise-pinned OTP \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -86,7 +86,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
             "skip: dream_elixir_launcher_keeps_stdout_clean_without_dream_log requires \
-             mise OTP 29.0.5 and Elixir 1.20.2-otp-29"
+             mise-pinned OTP and Elixir 1.20.2-otp-29"
         );
         return;
     };
@@ -123,7 +123,7 @@ fn dream_elixir_launcher_keeps_stdout_clean_without_dream_log() {
 fn dream_elixir_runs_exs_file_through_parallel_checker() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
-            "skip: dream_elixir_runs_exs_file_through_parallel_checker requires mise OTP 29.0.5 \
+            "skip: dream_elixir_runs_exs_file_through_parallel_checker requires mise-pinned OTP \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -162,7 +162,7 @@ fn dream_elixir_runs_exs_file_through_parallel_checker() {
 fn dream_elixir_file_touch_creates_file() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
-            "skip: dream_elixir_file_touch_creates_file requires mise OTP 29.0.5 \
+            "skip: dream_elixir_file_touch_creates_file requires mise-pinned OTP \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -202,7 +202,7 @@ fn dream_elixir_file_touch_creates_file() {
 fn dream_mix_compile_fresh_project_succeeds() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
-            "skip: dream_mix_compile_fresh_project_succeeds requires mise OTP 29.0.5 \
+            "skip: dream_mix_compile_fresh_project_succeeds requires mise-pinned OTP \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -399,7 +399,7 @@ fn dream_mix_symlink_cold_test_requires_test_helper_bytes_intact() {
 fn dream_mix_test_exunit_suite_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
-            "skip: dream_mix_test_exunit_suite_matches_otp requires mise OTP 29.0.5 \
+            "skip: dream_mix_test_exunit_suite_matches_otp requires mise-pinned OTP \
              and Elixir 1.20.2-otp-29"
         );
         return;
@@ -658,7 +658,7 @@ fn dream_mix_test_exunit_suite_matches_otp() {
 fn dream_iex_version_exits_and_prints_banner() {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         eprintln!(
-            "skip: dream_iex_version_exits_and_prints_banner requires mise OTP 29.0.5 \
+            "skip: dream_iex_version_exits_and_prints_banner requires mise-pinned OTP \
              and Elixir 1.20.2-otp-29"
         );
         return;

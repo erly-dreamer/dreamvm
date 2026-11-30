@@ -1,5 +1,5 @@
 //! Differential pin for the sticky-directory code-loading contract on DREAM vs
-//! the pinned OTP 29.0.5.
+//! The pinned OTP.
 //!
 //! ## The gap this guards
 //!
@@ -154,7 +154,7 @@ pp(L, V) -> io:format("~s => ~p~n", [L, V]).
 #[test]
 fn code_sticky_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: code_sticky_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: code_sticky_matches_otp requires mise-pinned OTP");
         return;
     };
 

@@ -1,4 +1,4 @@
-//! `exit_signal/2,3`, `exit/3`, and `link/2` differential against pinned OTP 29.0.5.
+//! `exit_signal/2,3`, `exit/3`, and `link/2` differential against pinned OTP.
 //!
 //! The committed real BEAM fixture (`sources/process_exit_signal_options.erl`)
 //! pins the OTP 28/29 signal options from `send_exit_signal_bif`, `link_opt`, and

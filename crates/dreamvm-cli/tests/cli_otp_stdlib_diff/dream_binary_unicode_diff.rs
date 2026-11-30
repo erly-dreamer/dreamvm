@@ -1,5 +1,5 @@
 //! Differential sweep of the `binary` and `unicode` module advanced surfaces
-//! vs OTP 29.0.5.
+//! vs the pinned OTP.
 //!
 //! Both modules use NIF-backed primitives in OTP. DREAM supplies selected
 //! primitives in `dreamvm-bif-erlang` and runs OTP's pure BEAM wrappers. This battery
@@ -479,7 +479,7 @@ main(_) ->
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Differential binary module sweep: DREAM vs OTP 29.0.5.
+/// Differential binary module sweep: DREAM vs the pinned OTP.
 #[test]
 fn binary_module_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -527,12 +527,12 @@ fn binary_module_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM binary module output diverged from OTP 29.0.5.\n\
+        "DREAM binary module output diverged from the pinned OTP.\n\
          --- OTP ---\n{otp_lines}\n--- DREAM ---\n{dream_lines}"
     );
 }
 
-/// Differential unicode module sweep: DREAM vs OTP 29.0.5.
+/// Differential unicode module sweep: DREAM vs the pinned OTP.
 #[test]
 fn unicode_module_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -580,7 +580,7 @@ fn unicode_module_matches_otp() {
 
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM unicode module output diverged from OTP 29.0.5.\n\
+        "DREAM unicode module output diverged from the pinned OTP.\n\
          --- OTP ---\n{otp_lines}\n--- DREAM ---\n{dream_lines}"
     );
 }

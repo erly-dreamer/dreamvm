@@ -22,7 +22,7 @@
 //!   - a non-empty host follows the `@`
 //!   - the full string matches OTP
 //!
-//! Skips when the mise-pinned OTP 29.0.5 is not installed.
+//! Skips when the mise-pinned OTP is not installed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -64,7 +64,7 @@ fn assert_longnames_matches_otp(otp_root: &Path, name_args: &[&str], expected: &
 #[test]
 fn net_kernel_longnames_matches_otp_for_long_short_and_unnamed_nodes() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -76,7 +76,7 @@ fn net_kernel_longnames_matches_otp_for_long_short_and_unnamed_nodes() {
 #[test]
 fn net_kernel_live_ticktime_change_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -110,7 +110,7 @@ fn net_kernel_live_ticktime_change_matches_otp() {
 #[test]
 fn sname_bare_erl_appends_hostname_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -163,7 +163,7 @@ fn sname_bare_erl_appends_hostname_matching_otp() {
 #[test]
 fn sname_escript_header_appends_hostname_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -217,7 +217,7 @@ fn sname_escript_header_appends_hostname_matching_otp() {
 #[test]
 fn sname_explicit_host_passes_through_unchanged() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -281,7 +281,7 @@ fn sname_explicit_host_passes_through_unchanged() {
 #[test]
 fn no_name_flag_stays_nonode_nohost() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -301,7 +301,7 @@ fn no_name_flag_stays_nonode_nohost() {
 #[test]
 fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 
@@ -345,7 +345,7 @@ fn mixed_name_flags_select_sname_in_either_order_matching_otp() {
 #[test]
 fn args_file_preserves_name_and_sname_values_matching_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let tmp = tempfile::TempDir::new().expect("create tempdir");
@@ -428,7 +428,7 @@ fn args_file_preserves_name_and_sname_values_matching_otp() {
 #[test]
 fn a_bare_long_name_follows_otp_on_whether_the_resolver_has_a_domain() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

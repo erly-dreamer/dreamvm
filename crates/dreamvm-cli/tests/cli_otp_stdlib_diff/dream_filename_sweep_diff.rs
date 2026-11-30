@@ -1,11 +1,11 @@
-//! Differential sweep of the `filename` module vs OTP 29.0.5.
+//! Differential sweep of the `filename` module vs the pinned OTP.
 //!
 //! `filename` is pure OTP stdlib bytecode -- DREAM does not intercept it as a
 //! BIF. It runs `filename.beam` on DREAM and bottoms out in the lower-level
 //! string / binary / unicode / `os:getenv` BIF surface DREAM does own
 //! (`dreamvm-bif-erlang`, plus the erly string/unicode tables). This test
 //! exercises the whole stack end-to-end through `dreamvm escript` -- the real
-//! bytecode path -- and asserts every result matches OTP 29.0.5's `escript` on
+//! bytecode path -- and asserts every result matches the pinned OTP's `escript` on
 //! the same battery.
 //!
 //! ## Surface covered
@@ -37,7 +37,7 @@
 //!
 //! ## Result of the 2026-06-20 sweep
 //!
-//! Clean: DREAM matches OTP 29.0.5 on every case in the battery. No filename
+//! Clean: DREAM matches the pinned OTP on every case in the battery. No filename
 //! divergence was found; this test locks that parity against regression.
 
 #[allow(unused_imports)]
@@ -336,7 +336,7 @@ fn run_battery(
 }
 
 /// DREAM (`dreamvm escript`, the real `filename.beam` + DREAM string/binary BIF
-/// path) reproduces OTP 29.0.5 (`escript`) on the whole `filename` battery,
+/// path) reproduces the pinned OTP (`escript`) on the whole `filename` battery,
 /// byte-for-byte, under both the default-XDG and override-XDG environments.
 /// OTP runs live as a sanity gate so a pinned-OTP baseline shift fails loudly
 /// rather than silently re-pinning.
@@ -353,7 +353,7 @@ fn dream_filename_sweep_matches_otp() {
         assert_eq!(
             otp_lines.len(),
             CASES.len(),
-            "sanity: OTP 29.0.5 did not produce one result line per filename case \
+            "sanity: pinned OTP did not produce one result line per filename case \
              (env {env:?}); got {} of {}",
             otp_lines.len(),
             CASES.len(),
@@ -367,7 +367,7 @@ fn dream_filename_sweep_matches_otp() {
         for (i, (otp, dream)) in otp_lines.iter().zip(dream_lines.iter()).enumerate() {
             assert_eq!(
                 dream, otp,
-                "DREAM filename diverged from OTP 29.0.5 on case `{}` (env {env:?})",
+                "DREAM filename diverged from the pinned OTP on case `{}` (env {env:?})",
                 CASES[i].label,
             );
         }

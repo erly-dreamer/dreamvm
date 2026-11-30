@@ -1,5 +1,5 @@
 //! Differential for a process ring: N workers forwarding a token around a
-//! closed ring, DREAM vs OTP 29.0.5.
+//! closed ring, DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -82,13 +82,13 @@ fn process_ring_matches_otp() {
             "ring_len|16",
             "ring_visits|[1,2,3,4,5,1,2,3,4,5,1,2,3,4,5,1]",
         ],
-        "sanity: OTP 29.0.5 process-ring baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP process-ring baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM process ring diverged from OTP 29.0.5 (spawn / send / selective receive ordering)",
+        "DREAM process ring diverged from the pinned OTP (spawn / send / selective receive ordering)",
     );
 }

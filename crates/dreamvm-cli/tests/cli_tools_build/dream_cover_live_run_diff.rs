@@ -34,7 +34,7 @@
 //!     counter path under real multi-process load.
 //!
 //! Each driver is an escript run on *both* `dreamvm escript` and OTP's own
-//! `escript` (same pinned OTP 29.0.5 `cover.beam`/`escript.beam`, ADR 0012); the
+//! `escript` (same pinned OTP `cover.beam`/`escript.beam`, ADR 0012); the
 //! stdout the script itself emits must match byte-for-byte. Only the script's
 //! own `io:format` output is compared -- the escript-wrapper stack-trace tail
 //! (which names internal boot modules that legitimately differ between VMs) is
@@ -107,7 +107,7 @@ fn strip_cover_timestamp(s: &str) -> String {
 /// byte-for-byte after stripping the cover timestamp header line.
 fn assert_cover_run_matches(tag: &str, module: &str, src: &str, driver: &str) {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: {tag} requires the mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: {tag} requires the mise-pinned OTP (run `mise install`)");
         return;
     };
     let dir = tempdir(tag);

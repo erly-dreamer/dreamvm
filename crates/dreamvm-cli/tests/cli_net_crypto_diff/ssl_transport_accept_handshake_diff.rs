@@ -169,7 +169,7 @@ fn run_two_step(
 #[ignore = "OTP-oracle subprocesses + cross-impl two-step TLS accept; run via `cargo test -- --ignored`"]
 fn transport_accept_then_handshake_flows_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: transport_accept_then_handshake_* requires mise OTP 29.0.5");
+        eprintln!("skip: transport_accept_then_handshake_* requires mise-pinned OTP");
         return;
     };
     let (cert, key) = mint_self_signed();

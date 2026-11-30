@@ -219,7 +219,7 @@ fn received_fun_generation_and_creator_match_pinned_otp() {
     let otp_rows: Vec<String> = otp.rows.iter().map(|r| strip_layout(r)).collect();
     assert_eq!(
         otp_rows, expected,
-        "pinned OTP 29.0.5 cross-node fun contract changed. This is the \
+        "pinned OTP cross-node fun contract changed. This is the \
          reference ADR 0045's R5 package has to satisfy; re-derive it before \
          editing.\nstdout: {}",
         otp.stdout

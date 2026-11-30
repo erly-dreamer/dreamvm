@@ -1,5 +1,5 @@
 //! End-to-end `.beam` differential for `erlang:list_to_existing_atom/1` and
-//! `erlang:binary_to_existing_atom/1,2` vs OTP 29.0.5.
+//! `erlang:binary_to_existing_atom/1,2` vs the pinned OTP.
 //!
 //! The `badarg`-on-absent path has constructed-input unit coverage in
 //! `dreamvm-bif-erlang`, but there was no faithful end-to-end `.beam`
@@ -167,7 +167,7 @@ main(_) ->
     }
     assert_eq!(
         dream_out, otp_out,
-        "DREAM *_existing_atom diverged from OTP 29.0.5\n\
+        "DREAM *_existing_atom diverged from the pinned OTP\n\
          --- OTP ---\n{otp_out}\n--- DREAM ---\n{dream_out}"
     );
 }

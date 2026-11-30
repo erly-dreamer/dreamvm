@@ -256,7 +256,7 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
-        // Pinned OTP 29.0.5, as for `-start_epmd false` without `-epmd`: the boot's
+        // Pinned the pinned OTP, as for `-start_epmd false` without `-epmd`: the boot's
         // `net_kernel` prints the registrar's failure to stdout and halts with status 1.
         .code(1)
         .stdout(predicate::str::contains(
@@ -288,7 +288,7 @@ fn namespaced_erl_epmd_runs_only_for_a_named_node_and_never_hides_failure() {
         .env("ERL_EPMD_PORT", epmd_port.to_string())
         .timeout(std::time::Duration::from_secs(30))
         .assert()
-        // Pinned OTP 29.0.5: erlexec runs the custom command, which starts no EPMD, so
+        // Pinned the pinned OTP: erlexec runs the custom command, which starts no EPMD, so
         // the boot's `net_kernel` reports the registrar's failure and halts with status 1.
         .code(1)
         .stdout(predicate::str::contains(

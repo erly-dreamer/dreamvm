@@ -62,7 +62,7 @@
 //! Distribution runs against a private `epmd` on an ephemeral port so the suite
 //! never touches the well-known 4369 and leaks no daemon.
 //!
-//! Skips (never fails the gate) when the mise-pinned OTP 29.0.5 is absent.
+//! Skips (never fails the gate) when the mise-pinned OTP is absent.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -227,7 +227,7 @@ fn run(cmd: &mut Command) -> String {
 #[test]
 fn multi_call_terminates_and_monitor_classifies_nodes_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let script = write_probe_escript();

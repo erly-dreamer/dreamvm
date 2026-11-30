@@ -1,5 +1,5 @@
 //! Differential battery (ADR 0008) for the `logger` / `error_logger` / `sasl`
-//! report surface vs OTP 29.0.5.
+//! report surface vs the pinned OTP.
 //!
 //! ## What this pins and why a single battery
 //!
@@ -58,7 +58,7 @@
 //! and the filter probes assert the `log`/`stop`/`ignore`/`got_event` return
 //! rather than the echoed event map.
 //!
-//! Skips cleanly when the mise-pinned OTP 29.0.5 is absent.
+//! Skips cleanly when the mise-pinned OTP is absent.
 
 mod support;
 
@@ -430,7 +430,7 @@ fn run(cmd: &mut Command, who: &str) -> String {
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_surface_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_logger_surface_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_logger_surface_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_probe();
@@ -464,7 +464,7 @@ fn dream_logger_surface_matches_otp() {
             .unwrap_or_else(|| panic!("DREAM missing {key}:\nDREAM:\n{dream}"));
         assert_eq!(
             d, o,
-            "logger surface row `{key}` diverges from OTP 29.0.5:\n  \
+            "logger surface row `{key}` diverges from the pinned OTP:\n  \
              dream={d}\n  otp={o}\n--- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
         );
     }
@@ -474,12 +474,12 @@ fn dream_logger_surface_matches_otp() {
     assert_eq!(
         line_value(&otp, "cmp_bad"),
         Some("cmp_bad={caught,error,badarg}"),
-        "OTP 29.0.5 compare_levels/2 badarg baseline changed:\n{otp}"
+        "The pinned OTP compare_levels/2 badarg baseline changed:\n{otp}"
     );
     assert_eq!(
         line_value(&otp, "fmt_string"),
         Some("fmt_string=\"1970-01-01T00:00:00.000000+00:00 error: hello world\\n\""),
-        "OTP 29.0.5 logger_formatter default-template baseline changed:\n{otp}"
+        "The pinned OTP logger_formatter default-template baseline changed:\n{otp}"
     );
 
     // --- the rendered handler lines: each must be present on both ------------
@@ -518,14 +518,14 @@ fn dream_logger_surface_matches_otp() {
         });
     assert_eq!(
         sr_dream, sr_otp,
-        "supervisor_report shape diverges from OTP 29.0.5:\n  dream={sr_dream}\n  otp={sr_otp}"
+        "supervisor_report shape diverges from the pinned OTP:\n  dream={sr_dream}\n  otp={sr_otp}"
     );
     // Pin the OTP baseline shape so the equality above is not vacuous.
     assert_eq!(
         sr_otp,
         "error|Supervisor: {local,sr_sup}. Context: child_terminated. \
          Reason: deliberate_boom. Offender: id=worker,pid=<0.PID.0>.",
-        "OTP 29.0.5 supervisor_report baseline changed:\n{otp}"
+        "The pinned OTP supervisor_report baseline changed:\n{otp}"
     );
 }
 
@@ -582,7 +582,7 @@ const EDGE_BASELINES: &[(&str, &str)] = &[
 #[ignore = "OTP-oracle subprocess; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_logger_formatter_edges_match_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_logger_formatter_edges_match_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_logger_formatter_edges_match_otp requires mise-pinned OTP");
         return;
     };
     let script = write_probe_text(EDGES_PROBE, "edges");
@@ -612,14 +612,14 @@ fn dream_logger_formatter_edges_match_otp() {
         // Guard against a broken reference: OTP must produce the pinned baseline.
         assert_eq!(
             o, *expected,
-            "OTP 29.0.5 logger_formatter edge `{key}` baseline changed:\n  \
+            "The pinned OTP logger_formatter edge `{key}` baseline changed:\n  \
              got={o}\n  pinned={expected}\n--- OTP ---\n{otp}"
         );
         let d = line_value(&dream, key)
             .unwrap_or_else(|| panic!("DREAM missing edge row {key}:\nDREAM:\n{dream}"));
         assert_eq!(
             d, o,
-            "logger_formatter edge `{key}` diverges from OTP 29.0.5:\n  \
+            "logger_formatter edge `{key}` diverges from the pinned OTP:\n  \
              dream={d}\n  otp={o}\n--- DREAM ---\n{dream}\n--- OTP ---\n{otp}"
         );
     }

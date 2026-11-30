@@ -30,7 +30,7 @@
 //! correlation (including the per-request timeout timer + the transport
 //! keepalive monitor), and the user `diameter_app` callback `apply` dispatch --
 //! all as OTP bytecode on the DREAM VM. Each transcript line is diffed
-//! byte-for-byte against OTP 29.0.5.
+//! byte-for-byte against the pinned OTP.
 //!
 //! ## The hibernate-monitor bug this pins down
 //!
@@ -48,7 +48,7 @@
 //! reads `{ok,'ACA',...}` exactly as C BEAM. This test is the failing-first
 //! guard for that fix.
 //!
-//! ## OTP source (pinned 29.0.5)
+//! ## OTP source (pinned OTP)
 //!
 //! - `lib/diameter/src/base/diameter.erl` -- `start_service`/`add_transport`/
 //!   `call`/`remove_transport`/`stop_service`.
@@ -306,7 +306,7 @@ fn normalize(stdout: &str) -> String {
 #[test]
 fn dream_diameter_peer_session_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_diameter_peer_session_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_diameter_peer_session_matches_otp requires mise-pinned OTP");
         return;
     };
     let Some(diameter_dir) = diameter_app_dir(&otp_root) else {

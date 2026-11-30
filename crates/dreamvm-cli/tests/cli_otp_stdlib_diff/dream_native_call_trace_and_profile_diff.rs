@@ -1,5 +1,5 @@
 //! Differential: selected native call tracing and profiling policy transitions
-//! match pinned OTP 29.0.5.
+//! match pinned OTP.
 //!
 //! # What it qualifies (Row 109 parity gap closure)
 //!
@@ -9,7 +9,7 @@
 //! must properly reconstruct ordinary bytecode state rather than continuing under
 //! stale compilation policy.
 //!
-//! This suite qualifies against OTP 29.0.5:
+//! This suite qualifies against the pinned OTP:
 //! 1. Untraced baseline: native and compiled execution proceeds without interception.
 //! 2. Dynamic transition from untraced to call-traced:
 //!    - Verifies local and recursive call count accuracy.
@@ -314,7 +314,7 @@ fn run_probe(cmd: Command, wall: Duration) -> String {
 #[test]
 fn native_call_tracing_and_profiling_matches_otp() {
     let Some(otp_root) = otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5");
+        eprintln!("skip: requires mise-pinned OTP");
         return;
     };
 

@@ -74,7 +74,7 @@ fn observations(stdout: &str) -> (String, bool, bool) {
 #[test]
 fn application_master_io_relay_answers_on_both_otp_and_dream() {
     let Some(otp_root) = support::otp_root() else {
-        panic!("requires the mise-pinned OTP 29.0.5 (run `mise install`)");
+        panic!("requires the mise-pinned OTP (run `mise install`)");
     };
 
     let otp = Command::new(otp_root.join("bin/erl"))
@@ -162,7 +162,7 @@ const REREAD_PROBE: &str = concat!(
 #[test]
 fn application_master_rereads_user_per_request_on_both_otp_and_dream() {
     let Some(otp_root) = support::otp_root() else {
-        panic!("requires the mise-pinned OTP 29.0.5 (run `mise install`)");
+        panic!("requires the mise-pinned OTP (run `mise install`)");
     };
 
     let otp = Command::new(otp_root.join("bin/erl"))

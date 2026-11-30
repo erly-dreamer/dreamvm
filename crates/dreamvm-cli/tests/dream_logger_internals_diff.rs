@@ -1,5 +1,5 @@
 //! Differential battery (ADR 0008) for the `logger` handler/overload-protection
-//! internals vs OTP 29.0.5: `logger_std_h` lifecycle, `logger_h_common` /
+//! internals vs the pinned OTP: `logger_std_h` lifecycle, `logger_h_common` /
 //! `logger_olp` config defaults + round-trips, `logger_backend` (`get_config`,
 //! `i/0,1`), `logger_config` (module-level API), and `logger_proxy` config shape.
 //!
@@ -47,7 +47,7 @@
 //! dump even though the Erlang source is identical. This battery is the standing
 //! proof that those primitives drive the OTP logger internals correctly.
 //!
-//! Skips cleanly when the mise-pinned OTP 29.0.5 is absent.
+//! Skips cleanly when the mise-pinned OTP is absent.
 
 mod support;
 
@@ -319,7 +319,7 @@ fn has_row(rows: &[String], row: &str) -> bool {
 fn dream_logger_internals_match_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
-            "skip: dream_logger_internals_match_otp requires mise OTP 29.0.5 \
+            "skip: dream_logger_internals_match_otp requires mise-pinned OTP \
              (run `mise install` to provision it)"
         );
         return;
@@ -544,7 +544,7 @@ fn dream_logger_internals_match_otp() {
     // --- Full row-by-row diff: DREAM must match OTP exactly ------------------
     assert_eq!(
         dream, otp,
-        "logger internals diverge from OTP 29.0.5.\n\
+        "logger internals diverge from the pinned OTP.\n\
          --- DREAM ---\n{dream:#?}\n--- OTP ---\n{otp:#?}"
     );
 }

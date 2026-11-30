@@ -1,5 +1,5 @@
 //! Differential sweep of `erlang` time BIFs, `os` module, and `calendar`
-//! vs OTP 29.0.5.
+//! vs the pinned OTP.
 //!
 //! ## Surfaces covered
 //!
@@ -627,7 +627,7 @@ fn run_driver_args(dir: &std::path::Path, module: &str) -> Vec<String> {
     ]
 }
 
-/// Run the DRIVER escript on both OTP 29.0.5 and DREAM, then diff line by line.
+/// Run the DRIVER escript on both the pinned OTP and DREAM, then diff line by line.
 ///
 /// Variable values (timestamps, monotonic, TZ-dependent) have been normalised
 /// to shape tags inside the driver -- the printed tag must match on both sides.
@@ -642,7 +642,7 @@ fn time_calendar_os_diff_matches_otp() {
     let dir = precompile_driver(&otp_root, "time_cal_diff_main", DRIVER);
     let args = run_driver_args(&dir, "time_cal_diff_main");
 
-    // --- Run on OTP 29.0.5 ---
+    // --- Run on the pinned OTP ---
     let mut otp_cmd = Command::new(support::tool_bin(&otp_root, "erl"));
     otp_cmd.args(&args);
     let (otp_stdout, otp_stderr) = run(otp_cmd, Duration::from_secs(60)).expect("OTP escript run");

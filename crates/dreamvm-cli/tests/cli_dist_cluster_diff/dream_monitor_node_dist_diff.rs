@@ -1,5 +1,5 @@
 //! Two-node differential: `erlang:monitor_node/{2,3}` on a live distributed
-//! node, against the pinned OTP 29.0.5.
+//! node, against the pinned OTP.
 //!
 //! # What it proves
 //!
@@ -216,7 +216,7 @@ const EXPECTED: &[&str] = &[
 #[test]
 fn monitor_node_on_a_live_connection_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("SKIP: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("SKIP: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

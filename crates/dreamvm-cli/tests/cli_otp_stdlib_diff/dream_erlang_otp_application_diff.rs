@@ -182,7 +182,7 @@ fn dream_gizmo_otp_application_matches_otp() {
     for pin in PINNED {
         assert!(
             otp_lines.iter().any(|l| l == pin),
-            "OTP 29.0.5 oracle drifted -- expected pinned line {pin:?} not in\n{otp_lines:#?}"
+            "The pinned OTP oracle drifted -- expected pinned line {pin:?} not in\n{otp_lines:#?}"
         );
     }
 

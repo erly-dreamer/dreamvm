@@ -1,5 +1,5 @@
 //! Differential for selective-receive marker optimization (`recv_marker_*`),
-//! DREAM vs OTP 29.0.5.
+//! DREAM vs the pinned OTP.
 //!
 //! ## What this guards
 //!
@@ -119,13 +119,13 @@ fn selective_receive_markers_match_otp() {
             "marker_overcap_vals|[6,5,4,3,2,1]",
             "marker_overcap_junk|true",
         ],
-        "sanity: OTP 29.0.5 receive marker baseline changed:\n{otp:#?}"
+        "sanity: pinned OTP receive marker baseline changed:\n{otp:#?}"
     );
 
     assert_result_lines_match(
         &dream,
         &otp,
         &dream_out,
-        "DREAM selective receive marker behaviour diverged from OTP 29.0.5",
+        "DREAM selective receive marker behaviour diverged from the pinned OTP",
     );
 }

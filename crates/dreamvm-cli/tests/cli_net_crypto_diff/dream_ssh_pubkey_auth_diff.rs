@@ -1,4 +1,4 @@
-//! `dreamvm escript` SSH publickey-auth differential: DREAM vs C BEAM (OTP 29.0.5).
+//! `dreamvm escript` SSH publickey-auth differential: DREAM vs C BEAM (the pinned OTP).
 //!
 //! The standing gate for SSH *publickey* authentication across the three key
 //! types an OTP `ssh:daemon` / `ssh:connect` pair negotiates: `ssh-ed25519`,
@@ -189,7 +189,7 @@ fn run_probe(mut cmd: Command, script: &Path, sys: &Path, user: &Path, tag: &str
 /// be identical under DREAM and C BEAM (and, for a working setup, `connected`).
 fn assert_pubkey_auth_matches(ktype: &str) {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: ssh publickey {ktype} diff requires mise OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: ssh publickey {ktype} diff requires mise-pinned OTP (run `mise install`)");
         return;
     };
     let Some(keygen_tool) = ssh_keygen() else {

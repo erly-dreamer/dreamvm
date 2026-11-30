@@ -195,7 +195,7 @@ fn probes_of(out: &str, who: &str) -> Vec<(String, String)> {
 #[test]
 fn spawn_request_monitor_fires_noconnection_on_nodedown_like_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: requires mise-pinned OTP 29.0.5 (run `mise install`)");
+        eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
     };
 

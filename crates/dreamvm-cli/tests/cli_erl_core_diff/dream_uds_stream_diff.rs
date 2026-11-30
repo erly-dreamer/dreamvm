@@ -1,5 +1,5 @@
 //! Differential coverage of classic `gen_tcp` over Unix-domain (`{local, Path}`)
-//! sockets vs OTP 29.0.5.
+//! sockets vs the pinned OTP.
 //!
 //! OTP supports `gen_tcp:listen/2` + `gen_tcp:connect/3` over an `AF_UNIX`
 //! stream socket addressed with `{local, PathBinary}` (the address the caller
@@ -17,7 +17,7 @@
 //! `<tag>|<term>`; the socket path is fixed (not PID-derived) so the
 //! `sockname`/`peername` terms are byte-identical across the two VMs.
 //!
-//! BEAM-compat (ADR 0008): OTP 29.0.5 runs live as the oracle on the same
+//! BEAM-compat (ADR 0008): the pinned OTP runs live as the oracle on the same
 //! kernel, so a tag/value byte difference is a real divergence, and a baseline
 //! drift fails loudly. The acceptor and connector are separate processes, so
 //! their output can interleave in either order; the harness canonicalizes that
@@ -132,7 +132,7 @@ fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) 
 
 /// Classic `gen_tcp` over a `{local, Path}` Unix-domain socket produces the same
 /// duplicate-sensitive tag/value observations on DREAM (`dreamvm escript`) and
-/// OTP 29.0.5 (`escript`): the same `sockname`/`peername` shapes, the same raw
+/// The pinned OTP (`escript`): the same `sockname`/`peername` shapes, the same raw
 /// echo, and the same `{packet, 2}`-framed reply. A divergence means DREAM either
 /// fails to bind/connect the Unix socket, reports a different local/peer address
 /// shape, or fails to frame over the Unix stream.
@@ -146,7 +146,7 @@ fn dream_uds_stream_matches_otp() {
     let otp_lines = run_driver(&tool_bin(&otp_root, "escript"), &[], &script, &otp_root);
     assert!(
         otp_lines.len() >= 7,
-        "sanity: OTP 29.0.5 uds-stream driver emitted too few lines ({}); the \
+        "sanity: pinned OTP uds-stream driver emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
         otp_lines.join("\n")
@@ -155,7 +155,7 @@ fn dream_uds_stream_matches_otp() {
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM classic gen_tcp over {{local, Path}} diverged from OTP 29.0.5 \
+        "DREAM classic gen_tcp over {{local, Path}} diverged from the pinned OTP \
          (a divergence means the Unix-domain listen/connect/accept, the \
          sockname/peername address shape, or the packet framing over the Unix \
          stream did not match)"

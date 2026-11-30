@@ -142,7 +142,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
     )
 }
 
-/// `pg:demonitor/2` must match OTP 29.0.5 byte-for-byte: a real `Ref` from
+/// `pg:demonitor/2` must match the pinned OTP byte-for-byte: a real `Ref` from
 /// `monitor_scope`, an `ok` return, both queued `{Ref, join|leave, _, _}`
 /// membership notifications flushed from the caller's mailbox, and the unrelated
 /// message left in place. Direct managed scope calls `{subscribe, scope}`,
@@ -150,7 +150,7 @@ fn run_both(otp_root: &Path, script: &Path) -> (String, String) {
 #[test]
 fn pg_demonitor_flush_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: pg_demonitor_flush_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: pg_demonitor_flush_matches_otp requires mise-pinned OTP");
         return;
     };
     let script = write_probe("pg-demonitor-flush", PROBE);
@@ -175,7 +175,7 @@ fn pg_demonitor_flush_matches_otp() {
         "unsub_dead_child_ref",
     ];
 
-    // Sanity: pin the OTP 29.0.5 baseline so a future OTP change is loud.
+    // Sanity: pin the pinned OTP baseline so a future OTP change is loud.
     let expected = [
         ("ref_is_reference", "ref_is_reference=true"),
         ("demonitor_ret", "demonitor_ret=ok"),
@@ -201,7 +201,7 @@ fn pg_demonitor_flush_matches_otp() {
         assert_eq!(
             result_line(&otp_stdout, label),
             Some(want),
-            "sanity: OTP 29.0.5 pg:demonitor/2 flush baseline changed for {label}:\n{otp_stdout}"
+            "sanity: pinned OTP pg:demonitor/2 flush baseline changed for {label}:\n{otp_stdout}"
         );
     }
 
@@ -212,7 +212,7 @@ fn pg_demonitor_flush_matches_otp() {
             .unwrap_or_else(|| panic!("DREAM did not emit {label}:\n{dream_stdout}"));
         assert_eq!(
             dream_line, otp_line,
-            "pg:demonitor/2 diverged from OTP 29.0.5 for {label}:\n  \
+            "pg:demonitor/2 diverged from the pinned OTP for {label}:\n  \
              dream={dream_line}\n  otp={otp_line}\n\
              (demonitor flushes queued {{Ref, join|leave, _, _}} notifications from \
               the caller's mailbox via pg:flush/1 while unrelated messages stay put)"
