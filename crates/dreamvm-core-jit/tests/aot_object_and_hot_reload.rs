@@ -8,16 +8,20 @@ use std::ffi::CString;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dreamvm_core_code::CodeServer;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::beam_ops::BeamExecResult;
-use dreamvm_core_jit::aot_object_format::{File, Object, ObjectSection, ObjectSymbol, SymbolScope};
+use dreamvm_core_jit::aot_object_format::{
+    BinaryFormat, File, Object, ObjectSection, ObjectSymbol, SymbolScope,
+};
 use dreamvm_core_jit::{
     AotModuleMeta, JitCompileError, JitEngine, JitModuleEntryFn, StaticNativeArtifact,
     bind_static_aot_module, compile_module_aot_object,
 };
 use dreamvm_core_word::{AtomTable, FrozenAtomBase, RawWord};
+use dreamvm_test::toolchain::output_bounded;
 
 static SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -30,13 +34,15 @@ fn compile_erl_to_beam(dir: &Path, mod_name: &str, erl_src: &str) -> Vec<u8> {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erlc = otp.executable("erlc").expect("erlc executable");
-    let status = Command::new(erlc)
-        .args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .status()
-        .expect("erlc must execute");
-    assert!(status.success(), "erlc failed on {mod_name}.erl");
+    let mut cmd = Command::new(erlc);
+    cmd.args(["-o", dir.to_str().unwrap(), erl_path.to_str().unwrap()])
+        .env("ERL_CRASH_DUMP", "/dev/null");
+    let out = output_bounded(&mut cmd, Duration::from_secs(20));
+    assert!(
+        out.status.success(),
+        "erlc failed on {mod_name}.erl: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::read(dir.join(format!("{mod_name}.beam"))).unwrap()
 }
 
@@ -52,12 +58,9 @@ fn eval_otp_oracle(code_paths: &[&Path], expr: &str) -> i64 {
         cmd.arg("-pa").arg(p.to_str().unwrap());
     }
     let full_eval = format!("io:format(\"~p\", [{expr}]), halt(0).");
-    let out = cmd
-        .args(["-eval", &full_eval])
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("OTP erl oracle must execute");
+    cmd.args(["-eval", &full_eval])
+        .env("ERL_CRASH_DUMP", "/dev/null");
+    let out = output_bounded(&mut cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "OTP oracle failed on `{expr}`: {}",
@@ -110,7 +113,7 @@ fn link_and_load_aot_artifacts(
     for p in &obj_paths {
         cc.arg(p);
     }
-    let out = cc.output().expect("host `cc` linker required on Unix");
+    let out = output_bounded(&mut cc, Duration::from_secs(30));
     assert!(
         out.status.success(),
         "linking AOT .o files with `cc -shared` failed:\n{}",
@@ -170,8 +173,8 @@ fn link_and_load_aot_artifacts(
 #[test]
 fn tier1_aot_object_layout_compound_literals_closures_and_hot_reload_parity() {
     let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let scratch = std::env::temp_dir().join(format!("dreamvm_aot_e2e_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch_dir = tempfile::tempdir().expect("tempdir");
+    let scratch = scratch_dir.path();
     let v1_dir = scratch.join("v1");
     let v2_dir = scratch.join("v2");
 
@@ -214,6 +217,7 @@ drive(N) ->
     Third = aot_target:eval_fun(F, 5),
     First + Second + Third.
 
+%% Not driven by this test; a second function gives `aot_caller` more than one fast symbol.
 captured_across_reload(FunBefore, X) ->
     FromOldFun = FunBefore(X),
     FromNewExport = aot_target:compute(X),
@@ -298,10 +302,20 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
             text_sec.align()
         );
 
+        // Mach-O stores global names with a leading `_`; the emitter metadata does not.
+        let is_macho = parsed_obj.format() == BinaryFormat::MachO;
         let defined_syms: std::collections::HashMap<String, u64> = parsed_obj
             .symbols()
             .filter(|sym| sym.is_definition() && sym.scope() == SymbolScope::Dynamic)
-            .filter_map(|sym| sym.name().ok().map(|n| (n.to_owned(), sym.address())))
+            .filter_map(|sym| {
+                let name = sym.name().ok()?;
+                let name = if is_macho {
+                    name.strip_prefix('_').unwrap_or(name)
+                } else {
+                    name
+                };
+                Some((name.to_owned(), sym.address()))
+            })
             .collect();
         let entry_addr = *defined_syms
             .get(&aot.meta.entry_symbol)
@@ -341,7 +355,7 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
     #[cfg(unix)]
     {
         let mut linked = link_and_load_aot_artifacts(
-            &scratch,
+            scratch,
             &[
                 ("aot_target_v1", &aot_target.object_bytes, &aot_target.meta),
                 ("aot_caller", &aot_caller.object_bytes, &aot_caller.meta),
@@ -446,10 +460,10 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
             "armed ExportIC must dispatch directly between linked .text AOT modules, got {v1_warm_stats:?}"
         );
 
-        // --- Phase 4: Open-World OTP Hot-Reload (`v1` `.text` AOT -> `v2` `.beam` + Closure Gen Parity) ---
-        // Capture a `v1` closure (`aot_target:make_adder(7)`) BEFORE hot-reloading `v2`, then
-        // hot-reload `v2` and verify:
-        // 1. `aot_caller:drive(12)` invalidates its armed `.text` `ExportIC` (`ModuleEpoch` bump!) and runs `v2`.
+        // --- Phase 4: Open-World OTP Hot-Reload (`v1` `.text` AOT -> `v2` `.beam` + Closure Parity) ---
+        // Hot-reload `v2` over the linked `v1` `.text` and verify:
+        // 1. `aot_caller:drive(12)` invalidates its armed `.text` `ExportIC` (`ModuleEpoch` bump!) and
+        //    runs `v2`, including the closure `v2`'s `make_adder/1` creates, matching live OTP.
         // 2. Dynamic runtime atoms inside `v2` (`header_v2`) intern strictly at `> count_before_v2 >= N_frozen + 1`.
         let count_before_v2 = runtime_atoms.count();
         assert!(
@@ -469,7 +483,7 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
         );
         let _ = server.register_module(rt_target_v2);
 
-        let (v2_res, v2_stats) = jit
+        let (v2_res, _) = jit
             .execute_tiered_mfa(
                 &server,
                 &runtime_atoms,
@@ -488,10 +502,7 @@ pad() -> {padding_literal_to_shift_global_literal_pool, [1, 2, 3, 4, 5, 6, 7, 8]
             v2_got, v2_expected,
             "aot_caller (.text AOT) must seamlessly transition ExportIC to hot-reloaded v2 .beam"
         );
-        let _ = v2_stats;
     }
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]
@@ -518,8 +529,8 @@ fn tier1_aot_rejects_unfrozen_synthetic_map_ic_atoms() {
 #[test]
 fn tier1_aot_and_jit_entry_caller_cross_module_fast_callee_gc_restores_mod_views() {
     let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let scratch = std::env::temp_dir().join(format!("dreamvm_aot_gc_p0_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch_dir = tempfile::tempdir().expect("tempdir");
+    let scratch = scratch_dir.path();
 
     // `m2_gc_fast`: ZERO compound literals and ZERO imports (`export_ics` empty = null ptr in
     // `JitModView`), compiles `alloc_and_sum/2` as a `CallConv::Tail` `FastFunc` that builds a
@@ -594,11 +605,11 @@ fast_bridge(N) ->
     m2_null_views:force_gc(80, A, []) + 17.
 "#;
 
-    let m1_beam = compile_erl_to_beam(&scratch, "m1_entry_caller", m1_erl);
-    let m2_beam = compile_erl_to_beam(&scratch, "m2_gc_fast", m2_erl);
-    let m2_null_beam = compile_erl_to_beam(&scratch, "m2_null_views", m2_null_erl);
-    let m3_beam = compile_erl_to_beam(&scratch, "m3_post", m3_erl);
-    let expected = eval_otp_oracle(&[&scratch], "m1_entry_caller:entry_with_try(120)");
+    let m1_beam = compile_erl_to_beam(scratch, "m1_entry_caller", m1_erl);
+    let m2_beam = compile_erl_to_beam(scratch, "m2_gc_fast", m2_erl);
+    let m2_null_beam = compile_erl_to_beam(scratch, "m2_null_views", m2_null_erl);
+    let m3_beam = compile_erl_to_beam(scratch, "m3_post", m3_erl);
+    let expected = eval_otp_oracle(&[scratch], "m1_entry_caller:entry_with_try(120)");
 
     let frozen = Arc::new(
         FrozenAtomBase::from_beam_iff_slices([
@@ -700,7 +711,7 @@ fast_bridge(N) ->
         );
 
         let mut linked = link_and_load_aot_artifacts(
-            &scratch,
+            scratch,
             &[
                 ("m1_entry_caller", &aot_m1.object_bytes, &aot_m1.meta),
                 ("m2_gc_fast", &aot_m2.object_bytes, &aot_m2.meta),
@@ -784,16 +795,13 @@ fast_bridge(N) ->
             }
         }
     }
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 #[test]
 fn per_function_entry_intra_sysv_to_cross_module_fast_tail_bif_preserves_caller_slots() {
     let _guard = SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let scratch =
-        std::env::temp_dir().join(format!("dreamvm_fast_tail_bif_p0_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch_dir = tempfile::tempdir().expect("tempdir");
+    let scratch = scratch_dir.path();
 
     // Reproduces the exact `filelib:wildcard` (`compile_wildcard_2 -> compile_part/1 ->
     // compile_part/3 -> tail lists:reverse/1 (FastFunc) -> tail lists:reverse/2 (BIF)`) shape:
@@ -859,9 +867,9 @@ score_chars([], S) -> S;
 score_chars([H | T], S) -> score_chars(T, (S * 31 + H) band 16#1FFFFFFF).
 "#;
 
-    let rev_beam = compile_erl_to_beam(&scratch, "rev_like", rev_like_erl);
-    let wc_beam = compile_erl_to_beam(&scratch, "wc_like", wc_like_erl);
-    let expected = eval_otp_oracle(&[&scratch], "wc_like:run_many(2000, 0)");
+    let rev_beam = compile_erl_to_beam(scratch, "rev_like", rev_like_erl);
+    let wc_beam = compile_erl_to_beam(scratch, "wc_like", wc_like_erl);
+    let expected = eval_otp_oracle(&[scratch], "wc_like:run_many(2000, 0)");
 
     let frozen = Arc::new(
         FrozenAtomBase::from_beam_iff_slices([rev_beam.as_slice(), wc_beam.as_slice()])
@@ -916,6 +924,4 @@ score_chars([H | T], S) -> score_chars(T, (S * 31 + H) band 16#1FFFFFFF).
             expected
         );
     }
-
-    let _ = std::fs::remove_dir_all(&scratch);
 }
