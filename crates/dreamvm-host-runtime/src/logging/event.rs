@@ -3,9 +3,11 @@
 //!
 //! The first-party BEAM handler serializes its allowed event once. Decoding
 //! the portable tree here keeps host rendering independent of a process heap.
+//! Terms render in `~tw` form, the unicode output encoding OTP's
+//! `logger_formatter` uses, so a unicode atom prints as itself.
 
 use erly_etf::Term as EtfTerm;
-use erly_etf::io_lib::{PrintableRange, format_with_printable_range};
+use erly_etf::io_lib::{PrintableRange, format_with_printable_range, write_unicode};
 
 use crate::logging::level::Level;
 
@@ -109,7 +111,7 @@ fn fallback_format(format: String, args: &EtfTerm) -> String {
     if matches!(args, EtfTerm::Nil) {
         format
     } else {
-        format!("{format} {}", write_term(args))
+        format!("{format} {}", write_unicode(args))
     }
 }
 
@@ -124,7 +126,7 @@ pub fn render_report(report: &EtfTerm) -> String {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                let _ = write!(out, "{}: {}", write_term(key), write_term(value));
+                let _ = write!(out, "{}: {}", write_unicode(key), write_unicode(value));
             }
             out
         }
@@ -136,17 +138,22 @@ pub fn render_report(report: &EtfTerm) -> String {
                 }
                 match item {
                     EtfTerm::Tuple(parts) if parts.len() == 2 => {
-                        let _ = write!(out, "{}: {}", write_term(&parts[0]), write_term(&parts[1]));
+                        let _ = write!(
+                            out,
+                            "{}: {}",
+                            write_unicode(&parts[0]),
+                            write_unicode(&parts[1])
+                        );
                     }
                     _ => {
-                        out.push_str(&write_term(item));
+                        out.push_str(&write_unicode(item));
                     }
                 }
             }
             out
         }
         EtfTerm::Nil => String::new(),
-        _ => write_term(report),
+        _ => write_unicode(report),
     }
 }
 
@@ -155,18 +162,9 @@ fn render_chardata(value: &EtfTerm) -> String {
         EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         EtfTerm::Atom(atom) => atom.as_str().to_owned(),
         EtfTerm::Nil => String::new(),
-        EtfTerm::List { .. } => char_code_list(value).unwrap_or_else(|| write_term(value)),
-        _ => write_term(value),
+        EtfTerm::List { .. } => char_code_list(value).unwrap_or_else(|| write_unicode(value)),
+        _ => write_unicode(value),
     }
-}
-
-/// Write a term in `~tw` form: `io_lib:write/1` text in the unicode output
-/// encoding OTP's `logger_formatter` uses, so a unicode atom prints as itself
-/// rather than as `\x{...}` escapes. `format` fails only past its output
-/// budget, where the uncapped writer still renders the term.
-fn write_term(term: &EtfTerm) -> String {
-    erly_etf::io_lib::format("~tw", std::slice::from_ref(term))
-        .unwrap_or_else(|_| erly_etf::io_lib::write(term))
 }
 
 fn char_code_list(value: &EtfTerm) -> Option<String> {
@@ -211,7 +209,7 @@ pub fn flatten_meta(meta: &EtfTerm) -> Vec<(String, String)> {
     pairs
         .iter()
         .map(|(key, value)| {
-            let rendered = printable_latin1_list(value).unwrap_or_else(|| write_term(value));
+            let rendered = printable_latin1_list(value).unwrap_or_else(|| write_unicode(value));
             (render_chardata(key), rendered)
         })
         .collect()
@@ -251,5 +249,24 @@ mod tests {
         let atom = EtfTerm::Atom(Atom::from_utf8("\u{127}a".as_bytes()).unwrap());
         let report = EtfTerm::Map(vec![(atom.clone(), atom)]);
         assert_eq!(render_report(&report), "'\u{127}a': '\u{127}a'");
+    }
+
+    #[test]
+    fn a_large_report_keeps_the_unicode_encoding() {
+        // Rendering past the formatter's output budget must not change the
+        // encoding: the atom after a 4 MiB binary still prints as itself.
+        let atom = EtfTerm::Atom(Atom::from_utf8("\u{127}".as_bytes()).unwrap());
+        let value = EtfTerm::Tuple(vec![EtfTerm::Binary(vec![255; 4 << 20]), atom.clone()]);
+        let rendered = render_report(&EtfTerm::Map(vec![(atom, value)]));
+        assert!(
+            rendered.starts_with("'\u{127}': {<<255,255,"),
+            "{}",
+            &rendered[..32]
+        );
+        assert!(
+            rendered.ends_with(",255>>,'\u{127}'}"),
+            "{}",
+            &rendered[rendered.len() - 32..]
+        );
     }
 }
