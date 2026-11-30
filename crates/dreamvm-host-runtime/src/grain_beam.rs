@@ -1643,7 +1643,8 @@ impl GrainHost {
     /// Retire `actor` if its process exited while it still owned its grain, as when another
     /// process killed it: it leaves every registry, a turn it was running fails with
     /// [`GrainError::HandoffFailed`] and is not retried, and mail it never ran gets
-    /// [`GrainError::GrainNotFound`], so its callers reach a new activation.
+    /// [`GrainError::GrainNotFound`]: that mail never ran, so a caller can safely send it
+    /// again, which activates the grain anew.
     pub(crate) fn retire_exited_beam_actor(&self, actor: &BeamGrainActor) {
         if self.beam_actor_runs(actor) {
             return;
@@ -1660,7 +1661,9 @@ impl GrainHost {
                 &atoms,
                 &dir,
                 &nodes,
-                &GrainError::HandoffFailed("the BEAM grain activation exited during the turn".into()),
+                &GrainError::HandoffFailed(
+                    "the BEAM grain activation exited during the turn".into(),
+                ),
                 &GrainError::GrainNotFound,
             );
         } else {
@@ -7065,7 +7068,8 @@ fn impl_actor_commit_turn<'call>(
                 if frame.should_journal
                     && remaining_depth == 0
                     && let Some(slab) = &post_state_slab
-                    && (frame.snapshot_on_commit | actor.snapshot_retry.swap(false, Ordering::AcqRel))
+                    && (frame.snapshot_on_commit
+                        | actor.snapshot_retry.swap(false, Ordering::AcqRel))
                 {
                     write_snapshot(slab, committed_seq)?;
                 }
@@ -7115,7 +7119,8 @@ fn impl_actor_commit_turn<'call>(
                 }
                 if remaining_depth == 0
                     && let Some(slab) = &post_state_slab
-                    && (frame.snapshot_on_commit | actor.snapshot_retry.swap(false, Ordering::AcqRel))
+                    && (frame.snapshot_on_commit
+                        | actor.snapshot_retry.swap(false, Ordering::AcqRel))
                 {
                     write_snapshot(slab, turn_seq)?;
                 }

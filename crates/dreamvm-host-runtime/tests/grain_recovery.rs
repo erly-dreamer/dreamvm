@@ -3952,3 +3952,137 @@ fn a_reminder_turn_can_request_passivation() {
     // The passivation saved the reminder turn's state.
     assert_eq!(grain.call_blocking((), Duration::from_secs(1)), Ok(1));
 }
+
+/// A journaled grain whose call `(delta, persist)` adds `delta` and, when `persist` is set,
+/// asks for a snapshot at the turn's commit.
+struct JournalPersister;
+
+impl SyncGrainSpec for JournalPersister {
+    const GRAIN_TYPE: &'static str = "sync_journal_persister";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+    type Key = String;
+    type State = i64;
+    type Call = (i64, bool);
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(
+        (delta, persist): (i64, bool),
+        ctx: &SyncGrainCtx<Self>,
+    ) -> Result<i64, GrainError> {
+        let n = ctx.update(|n| {
+            *n += delta;
+            *n
+        });
+        if persist {
+            ctx.persist()?;
+        }
+        Ok(n)
+    }
+}
+
+/// The snapshot stored for `key`, as `(last_turn_seq, state)`.
+fn stored_snapshot(
+    store: &InMemoryGrainStore,
+    key: &dreamvm_core_actor::grain::GrainKey,
+) -> Option<(u64, i64)> {
+    let loaded = store.fence_bump_and_load(key, 0).expect("load");
+    loaded.snapshot.map(|snap| {
+        let state = dreamvm_host_runtime::grain_host::decode_grain_bytes(&snap.bytes)
+            .expect("snapshot state");
+        (snap.last_turn_seq, state)
+    })
+}
+
+/// A journaled turn is committed before the snapshot it asked for: when that snapshot fails,
+/// the call still gets its reply, and the next commit writes the snapshot.
+#[test]
+fn sync_failed_snapshot_keeps_the_committed_reply() {
+    let (_atoms, host) = standalone_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<JournalPersister>(store.clone())
+        .expect("register");
+    let grain = host
+        .sync_grain::<JournalPersister>("p")
+        .expect("grain reference");
+    let timeout = Duration::from_secs(1);
+
+    store.faults().inject(
+        Some(FaultOp::PutSnapshot),
+        Some(grain.key().clone()),
+        1,
+        FaultAction::FailIo("snapshot write failed".into()),
+    );
+    assert_eq!(grain.call_blocking((5, true), timeout), Ok(5));
+    assert_eq!(grain.call_blocking((1, false), timeout), Ok(6));
+    assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
+}
+
+#[cfg(feature = "tokio")]
+mod async_deferred_snapshot {
+    use std::sync::Arc;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions, InMemoryGrainStore,
+    };
+    use dreamvm_host_runtime::grain_host::{GrainCtx, GrainSpec};
+
+    use super::{standalone_host, stored_snapshot};
+
+    /// The async twin of [`super::JournalPersister`].
+    struct AsyncJournalPersister;
+
+    impl GrainSpec for AsyncJournalPersister {
+        const GRAIN_TYPE: &'static str = "async_journal_persister";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Journal);
+
+        type Key = String;
+        type State = i64;
+        type Call = (i64, bool);
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(
+            (delta, persist): (i64, bool),
+            ctx: &GrainCtx<Self>,
+        ) -> Result<i64, GrainError> {
+            let n = ctx.update(|n| {
+                *n += delta;
+                *n
+            });
+            if persist {
+                ctx.persist()?;
+            }
+            Ok(n)
+        }
+    }
+
+    /// As [`super::sync_failed_snapshot_keeps_the_committed_reply`], for an async grain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_failed_snapshot_keeps_the_committed_reply() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncJournalPersister>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncJournalPersister>("p").expect("ref");
+
+        store.faults().inject(
+            Some(FaultOp::PutSnapshot),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::FailIo("snapshot write failed".into()),
+        );
+        assert_eq!(grain.call((5, true)).await, Ok(5));
+        assert_eq!(grain.call((1, false)).await, Ok(6));
+        assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
+    }
+}

@@ -2215,6 +2215,338 @@ release() -> held_turn ! go, ok.
         assert_eq!(vm2.stop().await.unwrap(), ShutdownOutcome::Drained);
         drop(epmd_lease);
     }
+
+    /// Who keeps an Erlang grain when its move or its process does not complete: a grain
+    /// whose state cannot be packed keeps running on its node, a move whose caller stops
+    /// waiting still finishes, a killed grain answers the call it was running, and a move the
+    /// target refuses retires only its own directory entry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn beam_grain_custody_through_failed_moves_and_kills() {
+        use dreamvm_core_actor::grain::{GrainEpoch, GrainResidence};
+        use dreamvm_core_word::RawWord;
+
+        let otp = OtpInstallation::discover().expect("pinned OTP");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let grain_erl = r#"
+-module(move_custody).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(get, _From, S) when is_integer(S) -> {reply, S};
+handle_call(with_fun, _From, S) -> {reply, ok, {S, fun() -> S end}};
+handle_call(without_fun, _From, {S, _}) -> {reply, ok, S};
+handle_call(hold, _From, S) ->
+    register(held_turn, self()),
+    receive go -> ok after 5000 -> ok end,
+    unregister(held_turn),
+    {reply, S}.
+"#;
+        let refused_erl = grain_erl
+            .replace("move_custody", "move_refused")
+            .replace("held_turn", "held_refused_turn");
+        let driver_erl = r#"
+-module(move_driver).
+-export([register/0, register_refused/0, holding/1, release/1, kill/1]).
+
+register() -> dreamvm_grain:register_type(move_custody, #{durability => none}).
+register_refused() -> dreamvm_grain:register_type(move_refused, #{durability => none}).
+holding(Name) -> whereis(Name) =/= undefined.
+release(Name) -> Name ! go, ok.
+kill(Name) ->
+    Pid = whereis(Name),
+    Ref = erlang:monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 2000 -> still_running end.
+"#;
+        let ebin = compile_erl_batch(
+            tmp.path(),
+            &[
+                ("move_custody", grain_erl),
+                ("move_refused", &refused_erl),
+                ("move_driver", driver_erl),
+            ],
+        );
+        let config = || {
+            let mut cfg = VmConfig::new()
+                .library_dir(otp.root().join("lib"))
+                .library_dir(&ebin);
+            for name in ["move_custody", "move_refused", "move_driver"] {
+                cfg = cfg.with_beam_bytes(fs::read(ebin.join(format!("{name}.beam"))).unwrap());
+            }
+            cfg
+        };
+
+        let epmd_lease = EpmdLease::start(
+            EpmdStrategy::Private,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .await
+        .expect("isolated EPMD");
+        let epmd_addr = epmd_lease.address();
+        let cookie = "move-custody-cookie";
+        let n1 = NodeName::parse("move_custody_n1@127.0.0.1").unwrap();
+        let n2 = NodeName::parse("move_custody_n2@127.0.0.1").unwrap();
+        let voters = [n1.clone(), n2.clone()];
+        let vm1 = NamedVm::start(
+            config(),
+            NamedNodeConfig::new(n1.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm1");
+        let vm2 = NamedVm::start(
+            config(),
+            NamedNodeConfig::new(n2.clone(), cookie).epmd(EpmdStrategy::External, epmd_addr),
+        )
+        .await
+        .expect("start vm2");
+        assert!(vm1.connect(&n2).await.unwrap());
+
+        let timeout = Duration::from_secs(10);
+        let eval = |vm: &NamedVm, fun: &'static str, args: Vec<Atom>| {
+            let node = vm.node().clone();
+            async move {
+                let out: Atom = node
+                    .eval("move_driver", fun, args, timeout)
+                    .await
+                    .expect("driver");
+                out
+            }
+        };
+        for m in [&vm1, &vm2] {
+            assert_eq!(eval(m, "register", vec![]).await.as_str(), "ok");
+            m.node()
+                .enable_grain_cluster(Arc::clone(m.core_node()), voters.iter().cloned())
+                .await
+                .expect("enable_grain_cluster");
+        }
+        // Only n1 knows `move_refused`, so n2 refuses to take one.
+        assert_eq!(eval(&vm1, "register_refused", vec![]).await.as_str(), "ok");
+        for m in [&vm1, &vm2] {
+            let _ = m.node().grain_host().refresh_connected_ring_members().await;
+        }
+        let ring = vm1
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let on_n1 = |grain_type: &'static str| {
+            (0..600)
+                .map(|i| format!("move-{i}"))
+                .filter(|cand| {
+                    ring.owner_for(&GrainKey::from_static(grain_type, cand))
+                        .unwrap()
+                        .node
+                        == n1
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+        };
+        let ids = on_n1("move_custody");
+        let refused_id = on_n1("move_refused").remove(0);
+        let host1 = vm1.node().grain_host();
+        let call = |grain_type: &'static str, id: &str, req: (Atom, i64)| {
+            let host = Arc::clone(&host1);
+            let id = id.to_owned();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    host.call_dynamic_grain::<String, _, i64>(grain_type, &id, &req),
+                )
+                .await
+                .expect("the call was answered")
+            }
+        };
+        let atom_call = |grain_type: &'static str, id: &str, req: &'static str| {
+            let host = Arc::clone(&host1);
+            let id = id.to_owned();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    host.call_dynamic_grain::<String, _, Atom>(grain_type, &id, &Atom::known(req)),
+                )
+                .await
+                .expect("the call was answered")
+            }
+        };
+        let wait_holding = |vm: &NamedVm, name: &'static str| {
+            let node = vm.node().clone();
+            async move {
+                let deadline = std::time::Instant::now() + timeout;
+                loop {
+                    let holding: Atom = node
+                        .eval("move_driver", "holding", vec![Atom::known(name)], timeout)
+                        .await
+                        .expect("holding");
+                    if holding.as_str() == "true" {
+                        return;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "{name} never held");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+
+        // A state holding a local fun cannot be packed: the move fails and the grain keeps
+        // serving its state here.
+        let fun_id = &ids[0];
+        let fun_key = GrainKey::from_static("move_custody", fun_id);
+        assert_eq!(
+            call("move_custody", fun_id, (Atom::known("add"), 7)).await,
+            Ok(7)
+        );
+        assert_eq!(
+            atom_call("move_custody", fun_id, "with_fun")
+                .await
+                .map(|a| a.as_str().to_owned()),
+            Ok("ok".to_owned())
+        );
+        assert!(
+            host1.migrate_grain_to(&fun_key, &n2).await.is_err(),
+            "a fun in the state cannot move"
+        );
+        assert_eq!(
+            atom_call("move_custody", fun_id, "without_fun")
+                .await
+                .map(|a| a.as_str().to_owned()),
+            Ok("ok".to_owned())
+        );
+        assert_eq!(
+            call("move_custody", fun_id, (Atom::known("add"), 0)).await,
+            Ok(7)
+        );
+
+        // A move whose caller stops waiting while the grain freezes still installs the
+        // grain on the target with its state.
+        let moved_id = &ids[1];
+        let moved_key = GrainKey::from_static("move_custody", moved_id);
+        assert_eq!(
+            call("move_custody", moved_id, (Atom::known("add"), 3)).await,
+            Ok(3)
+        );
+        let held = {
+            let host = Arc::clone(&host1);
+            let id = moved_id.clone();
+            tokio::spawn(async move {
+                host.call_dynamic_grain::<String, _, i64>("move_custody", &id, &Atom::known("hold"))
+                    .await
+            })
+        };
+        wait_holding(&vm1, "held_turn").await;
+        let abandoned = {
+            let host = Arc::clone(&host1);
+            let key = moved_key.clone();
+            let n2 = n2.clone();
+            tokio::spawn(async move { host.migrate_grain_to(&key, &n2).await })
+        };
+        // Let the move ask the grain to freeze, which waits for the held turn.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        abandoned.abort();
+        assert!(abandoned.await.is_err(), "the caller stopped waiting");
+        assert_eq!(
+            eval(&vm1, "release", vec![Atom::known("held_turn")])
+                .await
+                .as_str(),
+            "ok"
+        );
+        assert_eq!(held.await.unwrap(), Ok(3));
+        assert_eq!(
+            call("move_custody", moved_id, (Atom::known("add"), 0)).await,
+            Ok(3)
+        );
+
+        // A grain process killed during a call answers the call without waiting for a later
+        // call to the key.
+        let killed_id = &ids[2];
+        assert_eq!(
+            call("move_custody", killed_id, (Atom::known("add"), 2)).await,
+            Ok(2)
+        );
+        let held = {
+            let host = Arc::clone(&host1);
+            let id = killed_id.clone();
+            tokio::spawn(async move {
+                host.call_dynamic_grain::<String, _, i64>("move_custody", &id, &Atom::known("hold"))
+                    .await
+            })
+        };
+        wait_holding(&vm1, "held_turn").await;
+        assert_eq!(
+            eval(&vm1, "kill", vec![Atom::known("held_turn")])
+                .await
+                .as_str(),
+            "ok"
+        );
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(3), held)
+                    .await
+                    .expect("the killed grain's call was answered")
+                    .unwrap(),
+                Err(GrainError::HandoffFailed(_))
+            ),
+            "the call the killed grain was running fails"
+        );
+
+        // A refused move retires the source's directory entry, but not a newer one
+        // published while the move waited.
+        let refused_key = GrainKey::from_static("move_refused", &refused_id);
+        assert_eq!(
+            call("move_refused", &refused_id, (Atom::known("add"), 1)).await,
+            Ok(1)
+        );
+        let held = {
+            let host = Arc::clone(&host1);
+            let id = refused_id.clone();
+            tokio::spawn(async move {
+                host.call_dynamic_grain::<String, _, i64>("move_refused", &id, &Atom::known("hold"))
+                    .await
+            })
+        };
+        wait_holding(&vm1, "held_refused_turn").await;
+        let refused = {
+            let host = Arc::clone(&host1);
+            let key = refused_key.clone();
+            let n2 = n2.clone();
+            tokio::spawn(async move { host.migrate_grain_to(&key, &n2).await })
+        };
+        let source = host1
+            .directory()
+            .lookup(&refused_key)
+            .expect("the source's directory entry");
+        let newer = GrainResidence {
+            pid: RawWord::pid(1, 0),
+            epoch: GrainEpoch(source.epoch.as_u64() + 1),
+            ..source
+        };
+        assert_eq!(
+            host1
+                .directory()
+                .insert_or_adopt(refused_key.clone(), newer),
+            newer
+        );
+        assert_eq!(
+            eval(&vm1, "release", vec![Atom::known("held_refused_turn")])
+                .await
+                .as_str(),
+            "ok"
+        );
+        assert_eq!(held.await.unwrap(), Ok(1));
+        assert!(refused.await.unwrap().is_err(), "n2 does not know the type");
+        assert_eq!(
+            host1.directory().lookup(&refused_key),
+            Some(newer),
+            "the newer entry stays"
+        );
+
+        assert_eq!(vm1.stop().await.unwrap(), ShutdownOutcome::Drained);
+        assert_eq!(vm2.stop().await.unwrap(), ShutdownOutcome::Drained);
+        drop(epmd_lease);
+    }
 }
 
 #[test]
@@ -2736,6 +3068,109 @@ release() ->
     );
     // Once the callback returns, the evicted process exits instead of committing.
     assert_eval_ok(&mut vm, "held_evict", "release");
+}
+
+/// A grain process killed by another process does not leave its callers waiting: once the
+/// grain is next resolved, the call it was running fails and is not retried, the call queued
+/// behind it gets `grain_not_found`, and a new activation serves the key.
+#[test]
+fn beam_killed_grain_answers_its_callers() {
+    let source = r#"
+-module(killed_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({hold, Driver}, _From, S) ->
+    Driver ! {holding, self()},
+    receive go -> ok end,
+    {reply, ok, S + 1};
+handle_call(get, _From, S) ->
+    {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(killed_grain, #{durability => none}),
+    Self = self(),
+    Key = {killed_grain, <<"k">>},
+    spawn(fun() -> Self ! {first, dreamvm_grain:call(Key, {hold, Self}, 30000)} end),
+    Grain = receive {holding, G} -> G after 2000 -> erlang:error(no_hold) end,
+    Second = spawn(fun() -> Self ! {second, dreamvm_grain:call(Key, get, 30000)} end),
+    ok = wait_waiting(Second, 10000),
+    Ref = erlang:monitor(process, Grain),
+    exit(Grain, kill),
+    receive {'DOWN', Ref, process, Grain, killed} -> ok after 2000 -> erlang:error(alive) end,
+    0 = dreamvm_grain:call(Key, get, 2000),
+    {error, {handoff_failed, _}} =
+        receive {first, R1} -> R1 after 2000 -> erlang:error(first_waits) end,
+    {error, grain_not_found} =
+        receive {second, R2} -> R2 after 2000 -> erlang:error(second_waits) end,
+    ok.
+
+wait_waiting(Pid, 0) -> erlang:error({not_waiting, erlang:process_info(Pid, status)});
+wait_waiting(Pid, N) ->
+    case erlang:process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), wait_waiting(Pid, N - 1)
+    end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("killed_grain", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "killed_grain", "run");
+}
+
+/// A journaled turn is committed before the snapshot it asked for: when that snapshot fails,
+/// the call still gets its reply, and the next commit writes the snapshot.
+#[test]
+fn beam_failed_snapshot_keeps_the_committed_reply() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp, GrainStorageAdapter};
+
+    let source = r#"
+-module(journal_persister).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, seed/0, add_and_persist/0, add/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({add, N, Persist}, _From, S) ->
+    case Persist of
+        true -> ok = dreamvm_grain:persist(S + N);
+        false -> ok
+    end,
+    {reply, S + N, S + N}.
+
+seed() -> dreamvm_grain:register_type(journal_persister, #{durability => journal}).
+add_and_persist() ->
+    5 = dreamvm_grain:call({journal_persister, <<"k">>}, {add, 5, true}),
+    ok.
+add() ->
+    6 = dreamvm_grain:call({journal_persister, <<"k">>}, {add, 1, false}),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("journal_persister", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let key = GrainKey::from_static("journal_persister", "k");
+
+    assert_eval_ok(&mut vm, "journal_persister", "seed");
+    store.faults().inject(
+        Some(FaultOp::PutSnapshot),
+        Some(key.clone()),
+        1,
+        FaultAction::FailIo("snapshot write failed".into()),
+    );
+    assert_eval_ok(&mut vm, "journal_persister", "add_and_persist");
+    assert_eval_ok(&mut vm, "journal_persister", "add");
+    let loaded = store.fence_bump_and_load(&key, 0).expect("load");
+    assert_eq!(
+        loaded.snapshot.map(|snap| snap.last_turn_seq),
+        Some(2),
+        "the second commit wrote the snapshot"
+    );
 }
 
 /// A `passivate/1` callback that calls its own grain is refused at once instead of waiting

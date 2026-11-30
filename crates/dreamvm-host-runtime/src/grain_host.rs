@@ -4959,7 +4959,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                 Ok(store.put_snapshot(&key, epoch.as_u64(), &snap, turn_seq)?)
             };
 
-            let commit_reentrant_or_branch =|journal_mode: &TurnJournalMode,
+            let commit_reentrant_or_branch = |journal_mode: &TurnJournalMode,
                                               live_guard: &mut LiveTurnGuard,
                                               should_journal: bool,
                                               start_seq: u64,
@@ -14072,5 +14072,29 @@ release() -> passivating_probe ! go, ok.
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(host.info().total_activations, activations);
+    }
+}
+
+#[cfg(test)]
+mod type_kind_tests {
+    use std::sync::Arc;
+
+    use dreamvm_core_word::AtomTable;
+
+    use super::{Atom, GrainHost, GrainKind};
+
+    /// A kind claim holds off every other registration until its type is registered, so two
+    /// kinds never both pass the check for one name.
+    #[test]
+    fn a_kind_claim_holds_registration_until_its_type_registers() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let name = Atom::from_static("claimed_grain_type");
+        let claim = host
+            .claim_type_kind(&name, GrainKind::Sync)
+            .expect("an unregistered name is free");
+        assert!(host.registering.try_lock().is_err(), "a second claim waits");
+        drop(claim);
+        assert!(host.registering.try_lock().is_ok());
     }
 }
