@@ -2,17 +2,19 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 
-use super::{Abort, AbortReason, SuiteId, Verdict, toml_multiline};
+use super::{Abort, AbortReason, SuiteId, Verdict, toml_key, toml_multiline};
 
 use super::baseline::{
     BaselineProvenance, RecordedDream, diff_against_baseline, divergent_cases, incomplete_record,
-    parse_baseline, render_baseline,
+    parse_baseline, render_baseline, unrecorded_divergences,
 };
 use super::harvest::{
     SuiteLog, comparable_reasons, normalise_reason, parse_suite_log_text, unfinished_tail,
 };
 use super::inventory::engine_case_asymmetry;
-use super::run::{DRIVER, Engine, driver_verdict, included_headers, qualified_modules};
+use super::run::{
+    DRIVER, Engine, driver_verdict, included_headers, parse_case_events, qualified_modules,
+};
 use super::status::{SuiteStatus, publish_status_pages, render_status, suite_status};
 
 fn provenance() -> BaselineProvenance {
@@ -1200,4 +1202,129 @@ fn status_publishing_touches_only_generated_pages() {
         std::fs::read_to_string(page("notes")).expect("read"),
         quoting
     );
+}
+
+fn case_line(kind: &str, module: &str, name: &str) -> String {
+    let hex = |text: &str| text.bytes().map(|b| format!("{b:02X}")).collect::<String>();
+    format!("\nDREAM-CASE {kind} {} {}\n", hex(module), hex(name))
+}
+
+/// Two modules' same-titled tests are two cases, and a title with newlines,
+/// carriage returns or asterisks arrives whole, because the framing is data
+/// rather than display text.
+#[test]
+fn recorder_events_keep_module_and_exact_name() {
+    let text = [
+        case_line("ok", "EnumTest", "test all?/2"),
+        case_line("failed", "EnumTest.Range", "test all?/2"),
+        case_line("ok", "StringIOTest", "test IO.binread :line with \n"),
+        case_line("ok", "StringIOTest", "test IO.binread :line with \r\n"),
+        case_line("ok", "MigrationTest", "test describe * star"),
+        "\nDREAM-SUITE-FINISHED\n".to_owned(),
+    ]
+    .concat();
+    let events = parse_case_events(&text).expect("parses");
+    assert!(events.finished);
+    assert_eq!(events.verdicts.len(), 5);
+    assert_eq!(events.verdicts["EnumTest: test all?/2"], Verdict::Ok);
+    assert_eq!(
+        events.verdicts["EnumTest.Range: test all?/2"],
+        Verdict::Failed
+    );
+    assert!(
+        events
+            .verdicts
+            .contains_key("StringIOTest: test IO.binread :line with \r\n")
+    );
+    assert!(
+        events
+            .verdicts
+            .contains_key("MigrationTest: test describe * star")
+    );
+}
+
+/// Skipped and excluded cases are kept as skipped; an invalidated case never
+/// ran, so it is not a pass.
+#[test]
+fn recorder_states_map_to_verdicts() {
+    let text = [
+        case_line("skipped", "M", "test a"),
+        case_line("excluded", "M", "test b"),
+        case_line("invalid", "M", "test c"),
+    ]
+    .concat();
+    let events = parse_case_events(&text).expect("parses");
+    assert!(
+        !events.finished,
+        "no closing line means the run is a prefix"
+    );
+    assert_eq!(events.verdicts["M: test a"], Verdict::Skipped);
+    assert_eq!(events.verdicts["M: test b"], Verdict::Skipped);
+    assert_eq!(events.verdicts["M: test c"], Verdict::Failed);
+}
+
+#[test]
+fn a_repeated_case_is_an_error_not_a_merge() {
+    let text = [
+        case_line("ok", "M", "test a"),
+        case_line("failed", "M", "test a"),
+    ]
+    .concat();
+    assert!(parse_case_events(&text).is_err());
+}
+
+/// A raw carriage return in a key is a byte TOML refuses; the key has to
+/// survive the trip through the baseline reader.
+#[test]
+fn a_case_key_with_control_characters_round_trips() {
+    let name = "M: test IO.read :line with \r\n and \"q\" \\ \u{1b}";
+    let table = format!("{} = \"ok\"\n", toml_key(name));
+    let parsed: toml::Table = toml::from_str(&table).expect("key parses");
+    assert_eq!(parsed.keys().next().map(String::as_str), Some(name));
+}
+
+/// Status counts the union of both engines' cases: a case only the oracle
+/// reported still has a divergence row and must still be a case.
+#[test]
+fn status_counts_cases_only_the_oracle_reported() {
+    let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+    let otp = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Ok)]);
+    let dream = verdicts(&[("a", Verdict::Ok)]);
+    let text = render_baseline(
+        &suite,
+        &provenance(),
+        &otp,
+        &dream,
+        Duration::from_secs(300),
+        &[],
+        None,
+    );
+    let status = suite_status(&text, &suite).expect("status");
+    assert_eq!(
+        (status.cases, status.agreeing, status.divergences.len()),
+        (2, 1, 1)
+    );
+}
+
+/// A differing verdict with no divergence row is invisible to the
+/// classification gate unless the verdict tables are read too.
+#[test]
+fn a_differing_verdict_without_a_row_is_reported() {
+    let suite = SuiteId::new("otp", "lib/stdlib/test/io_SUITE.erl");
+    let otp = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Ok)]);
+    let dream = verdicts(&[("a", Verdict::Ok), ("b", Verdict::Failed)]);
+    let text = render_baseline(
+        &suite,
+        &provenance(),
+        &otp,
+        &dream,
+        Duration::from_secs(300),
+        &[],
+        None,
+    );
+    assert!(unrecorded_divergences(&text).is_empty());
+    let (before, _) = text
+        .rsplit_once("\n[[suite.divergence]]")
+        .expect("has a row");
+    assert_eq!(unrecorded_divergences(before), vec!["b".to_owned()]);
 }

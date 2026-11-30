@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::otp_matrix::OtpMatrix;
 
 use super::harvest::{CtRunLog, SuiteLog, parse_suite_log};
-use super::{Abort, AbortReason, SuiteId, Verdict};
+use super::{Abort, AbortReason, SuiteId, Verdict, corpus_run_dir};
 
 /// A runner's answer: the verdicts it recovered, and the abort that stopped it.
 ///
@@ -1170,11 +1170,11 @@ start_distribution(NodeName, _Cookie) ->
 /// Run one upstream Elixir test file and collect per-test verdicts.
 ///
 /// ExUnit's default output is a row of dots, which is a suite-level tally and
-/// exactly what this tier refuses to record. `ExUnit.configure(trace: true)`
-/// switches it to one line per test with the test's own name, which is what
-/// makes a per-case baseline possible. The helper calls `ExUnit.start/0`
-/// itself, so the configure has to land between requiring the helper and
-/// requiring the test file.
+/// exactly what this tier refuses to record. [`EXUNIT_RECORDER`] swaps in a
+/// formatter that reports every test's module, name and state as data, which
+/// is what makes a per-case baseline possible. The helper calls
+/// `ExUnit.start/0` itself, so the configure has to land between requiring the
+/// helper and requiring the test file.
 fn run_elixir_suite(
     root: &Path,
     suite: &SuiteId,
@@ -1218,6 +1218,15 @@ fn run_elixir_suite(
         .ok_or_else(|| format!("no test_helper.exs under {}", cwd.display()))?
         .to_owned();
 
+    let events = corpus_run_dir(root).join(format!(
+        "{}-{}-{}.events",
+        suite.slug(),
+        engine_label(engine),
+        std::process::id()
+    ));
+    std::fs::create_dir_all(corpus_run_dir(root))
+        .and_then(|()| std::fs::write(&events, ""))
+        .map_err(|e| format!("creating {}: {e}", events.display()))?;
     let mut command = match engine {
         Engine::CBeam => {
             let elixir = dreamvm_test::toolchain::ElixirInstallation::discover()
@@ -1235,7 +1244,8 @@ fn run_elixir_suite(
         // mix each ship their own, and loading the wrong one leaves the suite
         // without the fixtures and configuration it expects.
         .args(["-r", &helper_relative])
-        .args(["-e", "ExUnit.configure(trace: true)"])
+        .args(["-e", EXUNIT_RECORDER])
+        .env("DREAM_CORPUS_EVENTS", &events)
         .args(["-r", &relative])
         .env("DREAMVM_LOG", "off")
         .env("RUST_LOG", "off")
@@ -1270,39 +1280,143 @@ fn run_elixir_suite(
             Some(Abort::from_bounded(engine, &error)),
         ),
     };
-    let verdicts = parse_exunit_trace(&text);
-    if verdicts.is_empty() && aborted.is_none() && !exunit_reported_zero_tests(&text) {
-        return Err(format!(
-            "{suite} under {} produced no per-test lines:\n{text}",
-            engine_label(engine)
-        ));
-    }
+    let recorded = std::fs::read_to_string(&events)
+        .map_err(|e| format!("reading {}: {e}", events.display()))?;
+    let _ = std::fs::remove_file(&events);
+    let CaseEvents { verdicts, finished } = parse_case_events(&recorded)?;
+    // ExUnit exits non-zero whenever a test fails, so the exit status cannot
+    // say whether the run reached its end. The recorder's own closing line can:
+    // without it the cases above are a prefix, recorded as an abort.
+    let aborted = match aborted {
+        None if !finished => Some(Abort::new(
+            engine,
+            AbortReason::Truncated,
+            format!(
+                "ExUnit never reported the suite finished; {} case(s) recovered. The \
+                 output's last lines:\n{}",
+                verdicts.len(),
+                tail_lines(&text, 20)
+            ),
+        )),
+        aborted => aborted,
+    };
     Ok((SuiteLog::verdicts_only(verdicts), aborted))
 }
 
-/// Whether an ExUnit run completed and reported zero tests.
-///
-/// A run with no per-test lines is ambiguous on its face: the file may
-/// genuinely contain no tests, or the engine may have died before printing
-/// anything. Those want opposite treatment, so the distinction is taken from
-/// ExUnit's own summary rather than inferred from the absence of output.
-/// `changelog_test.exs` is the real case: its whole body doctests the
-/// repository's `CHANGELOG.md`, which holds no doctest prompts, so it defines
-/// nothing.
-///
-/// Recording it matters more than the one file. A suite that legitimately
-/// defines no cases is a MEASUREMENT, and keeping it turns a later change into
-/// a visible diff: if doctest prompts are added and the oracle starts producing
-/// thirty tests, the re-record says so instead of the suite quietly appearing.
-fn exunit_reported_zero_tests(text: &str) -> bool {
-    text.lines().any(|line| {
-        let plain: String = strip_ansi(line);
-        let plain = plain.trim();
-        plain == "Result: 0 tests" || plain.starts_with("0 tests,") || plain.contains(" 0 tests, ")
-    })
+/// The last `count` lines of `text`.
+fn tail_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(count)..].join("\n")
 }
 
-/// Extract per-test verdicts from ExUnit's trace output.
+/// Evaluated in the suite's VM after its helper: registers an ExUnit formatter
+/// that records one machine-readable line per finished test and one when the
+/// suite finishes.
+///
+/// ExUnit's own trace output is display text: it folds newlines in names,
+/// joins start and finish markers on one line, and drops the module, so two
+/// modules' same-titled tests collapse and punctuation in a title is parsed as
+/// structure. The test struct carries the module, the exact name and the state
+/// as data. Module and name are hex-encoded so no title can break the framing.
+/// The lines go to a file named by `DREAM_CORPUS_EVENTS`, not to the console:
+/// suites capture and redirect the console themselves, and a formatter that
+/// wrote there hung several suites under DREAM. A killed run leaves the prefix
+/// on disk. `trace: true` stays: it is what serialises the suite's modules.
+const EXUNIT_RECORDER: &str = r#"
+defmodule DreamCorpusRecorder do
+  use GenServer
+  def init(_) do
+    # ExUnit's own suites run nested suites; only the outermost run, whose
+    # formatter starts first, is the one being recorded.
+    try do
+      Process.register(self(), :dream_corpus_recorder)
+      {:ok, File.open!(System.fetch_env!("DREAM_CORPUS_EVENTS"), [:append, :binary, :raw])}
+    rescue
+      ArgumentError -> {:ok, nil}
+    end
+  end
+  def handle_cast(_event, nil), do: {:noreply, nil}
+  def handle_cast({:test_finished, %ExUnit.Test{} = test}, file) do
+    kind =
+      case test.state do
+        nil -> "ok"
+        {:failed, _} -> "failed"
+        {:invalid, _} -> "invalid"
+        {:skipped, _} -> "skipped"
+        {:excluded, _} -> "excluded"
+      end
+    :ok = :file.write(file, ["DREAM-CASE ", kind, " ", Base.encode16(inspect(test.module)), " ",
+                             Base.encode16(Atom.to_string(test.name)), "\n"])
+    {:noreply, file}
+  end
+  def handle_cast({:suite_finished, _}, file) do
+    :ok = :file.write(file, "DREAM-SUITE-FINISHED\n")
+    {:noreply, file}
+  end
+  def handle_cast(_event, file), do: {:noreply, file}
+end
+ExUnit.configure(trace: true, formatters: [ExUnit.CLIFormatter, DreamCorpusRecorder])
+"#;
+
+/// What the recorder reported for one run.
+pub(super) struct CaseEvents {
+    pub(super) verdicts: BTreeMap<String, Verdict>,
+    /// Whether ExUnit reported the suite finished, as opposed to the run
+    /// stopping partway.
+    pub(super) finished: bool,
+}
+
+/// Read the recorder's lines. A case is keyed `Module: test name`, so
+/// same-titled tests in different modules stay distinct; a key seen twice or a
+/// line that does not decode is an error, never a silent merge.
+pub(super) fn parse_case_events(text: &str) -> Result<CaseEvents, String> {
+    let mut verdicts = BTreeMap::new();
+    let mut finished = false;
+    for line in text.lines() {
+        if line.trim_end() == "DREAM-SUITE-FINISHED" {
+            finished = true;
+        }
+        let Some(fields) = line.strip_prefix("DREAM-CASE ") else {
+            continue;
+        };
+        let mut fields = fields.split(' ');
+        let (Some(kind), Some(module), Some(name), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("malformed ExUnit recorder line: {line:?}"));
+        };
+        let verdict = match kind {
+            "ok" => Verdict::Ok,
+            // An invalidated case never ran: its module's setup failed.
+            "failed" | "invalid" => Verdict::Failed,
+            "skipped" | "excluded" => Verdict::Skipped,
+            other => return Err(format!("unknown ExUnit case state {other:?}")),
+        };
+        let key = format!("{}: {}", decode_hex(module)?, decode_hex(name)?);
+        if verdicts.insert(key.clone(), verdict).is_some() {
+            return Err(format!("ExUnit reported {key:?} twice"));
+        }
+    }
+    Ok(CaseEvents { verdicts, finished })
+}
+
+fn decode_hex(text: &str) -> Result<String, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err(format!("odd-length hex field {text:?}"));
+    }
+    let bytes = (0..text.len())
+        .step_by(2)
+        .map(|at| {
+            text.get(at..at + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| format!("bad hex field {text:?}"))
+        })
+        .collect::<Result<Vec<u8>, String>>()?;
+    String::from_utf8(bytes).map_err(|e| format!("hex field is not UTF-8: {e}"))
+}
+
+/// Extract per-test verdicts from `mix test --trace` output, for package runs
+/// that cannot load [`EXUNIT_RECORDER`].
 ///
 /// A completed test prints `* <name> (<time>ms)`; a failure is additionally
 /// listed as `N) <name> (<Module>)` in the failure section. Recording the

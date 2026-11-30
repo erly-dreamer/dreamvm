@@ -229,9 +229,25 @@ pub(crate) fn baselined_suites(root: &Path) -> Result<Vec<SuiteId>, String> {
                 path.display()
             ));
         };
-        suites.push(SuiteId::new(corpus, suite_path));
+        let suite = SuiteId::new(corpus, suite_path);
+        // The file must sit where its own identity says: every other command
+        // reopens a suite by that conventional path, so a file anywhere else
+        // is read here and then missed there.
+        let canonical = suite.baseline_path(root);
+        if canonical != path {
+            return Err(format!(
+                "{} declares {suite}, whose baseline belongs at {}; move it or re-record it \
+                 with `cargo xtask corpus regen {suite}`",
+                path.display(),
+                canonical.display()
+            ));
+        }
+        suites.push(suite);
     }
     suites.sort();
+    if let Some(pair) = suites.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(format!("more than one baseline declares {}", pair[0]));
+    }
     Ok(suites)
 }
 
@@ -456,8 +472,13 @@ pub(crate) fn cmd_corpus(args: &[String]) -> Result<(), String> {
         Some("regen") => {
             let suite = suite.ok_or("usage: cargo xtask corpus regen <suite>")?;
             let suite = resolve_suite(&root, suite)?;
-            let otp = dispatch(&root, &suite, Engine::CBeam, UNBUDGETED_CEILING)?;
-            let dream = dispatch(&root, &suite, Engine::Dream, UNBUDGETED_CEILING)?;
+            // A re-record waits twice the budget the last record earned, not
+            // the first-record ceiling: a suite that used to finish in a
+            // minute and now hangs is a timeout to record, not 45 minutes to
+            // sit through.
+            let ceiling = recorded_budget(&root, &suite)?.map_or(UNBUDGETED_CEILING, |b| b * 2);
+            let otp = dispatch(&root, &suite, Engine::CBeam, ceiling)?;
+            let dream = dispatch(&root, &suite, Engine::Dream, ceiling)?;
             // Budget from the slower engine with generous headroom: the point
             // is to catch a hang, not to police a slow host.
             let budget = (otp.took.max(dream.took) * 3).max(MIN_BUDGET);
@@ -593,9 +614,24 @@ pub(crate) fn recorded_budget(root: &Path, suite: &SuiteId) -> Result<Option<Dur
 /// `test parse/1 works with "file" scheme`. Wrapping such a name in quotes
 /// without escaping produces a file that will not parse, which takes out every
 /// command that reads baselines -- coverage, status, the run itself.
+///
+/// Control characters are escaped as well: a carriage return inside a title
+/// (`IO.read :line with \r\n`) is a raw byte TOML refuses in a basic string.
 pub(crate) fn toml_key(name: &str) -> String {
-    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for ch in name.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            control if control.is_control() => {
+                out.push_str(&format!("\\u{:04X}", control as u32));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The body of a TOML multi-line basic string, escaped so it survives a

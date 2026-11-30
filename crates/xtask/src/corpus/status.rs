@@ -277,10 +277,6 @@ pub(crate) fn suite_status(text: &str, suite: &SuiteId) -> Result<SuiteStatus, S
     let parsed: toml::Value = toml::from_str(text).map_err(|e| format!("parsing: {e}"))?;
     let entry =
         suite_entry(&parsed, suite.name()).ok_or_else(|| format!("no entry for {suite}"))?;
-    let cases = entry
-        .get("dream")
-        .and_then(toml::Value::as_table)
-        .map_or(0, toml::map::Map::len);
     let verdicts = |key: &str| {
         entry
             .get(key)
@@ -289,6 +285,14 @@ pub(crate) fn suite_status(text: &str, suite: &SuiteId) -> Result<SuiteStatus, S
             .unwrap_or_default()
     };
     let (otp_v, dream_v) = (verdicts("otp"), verdicts("dream"));
+    // The universe of cases is the union of both engines' names, the same one
+    // the divergences are derived over. Counting only DREAM's would drop a case
+    // the oracle ran and DREAM never reported, while its divergence row stayed.
+    let cases = otp_v
+        .keys()
+        .chain(dream_v.keys())
+        .collect::<BTreeSet<_>>()
+        .len();
     let oracle_skipped =
         |case: &str| otp_v.get(case).and_then(toml::Value::as_str) == Some("skipped");
     // Over the UNION of both engines' case names: a case the oracle skipped
@@ -399,9 +403,10 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
     ));
     out.push_str(&format!(
         "Each suite below is {label}'s **own** test suite, run unmodified on both C BEAM and\n\
-         DREAM. A case only appears as a divergence when the two engines *disagree*: anything\n\
-         that fails identically on both (a missing host capability, an absent C artifact) is\n\
-         not DREAM's and is not listed.\n\n\
+         DREAM. A case only appears as a divergence when the two engines *disagree*: a case\n\
+         that fails on both is not listed when the verdicts match and the engines either gave\n\
+         the same failure reason or did not both report one (the ExUnit runners keep\n\
+         verdicts only, so for them matching verdicts is the whole comparison).\n\n\
          A case the upstream engine *skipped* is **Unknown**, not agreement. The oracle\n\
          is the reference, so when it skips there is nothing to compare against and\n\
          DREAM's behaviour there cannot be called right or wrong, even if DREAM ran the\n\

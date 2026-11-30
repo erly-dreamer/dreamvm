@@ -695,6 +695,41 @@ pub(crate) fn partial_record_summary(
     Ok(incomplete_record(&text).map(|record| record.summary()))
 }
 
+/// Cases whose recorded `otp` and `dream` verdicts differ but that have no
+/// `[[suite.divergence]]` row.
+///
+/// The writer emits a row for every differing case, so a gap can only come from
+/// an edit by hand. The classification gate reads rows, and a missing row gives
+/// it nothing to flag.
+pub(crate) fn unrecorded_divergences(text: &str) -> Vec<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(entry) = value
+        .get("suite")
+        .and_then(toml::Value::as_array)
+        .and_then(|suites| suites.first())
+    else {
+        return Vec::new();
+    };
+    let table = |key: &str| {
+        entry
+            .get(key)
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (otp, dream) = (table("otp"), table("dream"));
+    let recorded = retained_classifications(text);
+    otp.keys()
+        .chain(dream.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|case| otp.get(*case) != dream.get(*case) && !recorded.contains_key(*case))
+        .cloned()
+        .collect()
+}
+
 /// Existing `case -> (classification, note)` pairs from a baseline file.
 pub(crate) fn retained_classifications(text: &str) -> BTreeMap<String, (String, String)> {
     let Ok(value) = toml::from_str::<toml::Value>(text) else {

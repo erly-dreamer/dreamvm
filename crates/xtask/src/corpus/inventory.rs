@@ -9,6 +9,7 @@ use crate::workspace::workspace_root;
 
 use super::baseline::{
     incomplete_record, partial_record_summary, retained_classifications, suite_entry,
+    unrecorded_divergences,
 };
 use super::harvest::is_ct_fixture;
 use super::{SuiteId, baselined_suites};
@@ -341,6 +342,9 @@ pub(crate) fn cmd_check_corpus_classification() -> Result<(), String> {
             }
             suite_wide += 1;
             continue;
+        }
+        for case in unrecorded_divergences(&text) {
+            unclassified.push((suite.qualified(), case));
         }
         for (case, (classification, _)) in retained_classifications(&text) {
             if classification == "UNCLASSIFIED" {
