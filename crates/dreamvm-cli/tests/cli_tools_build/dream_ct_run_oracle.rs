@@ -594,7 +594,7 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
     );
 }
 
-/// ct/eunit framework sweep -- the UserSkip-vs-AutoSkip split in the
+/// ct/eunit framework sweep -- the aggregate CLI view of the
 /// `{Ok, Failed, {UserSkip, AutoSkip}}` result tuple, and its effect on the
 /// `ct_run` exit code. `skip_split_SUITE` runs a passing case, a group whose
 /// `init_per_group` crashes (every case in it auto-skips), and a group whose
@@ -612,13 +612,16 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
 /// "failed". (The race-prone manual `ct_run` binary halts before the async run
 /// completes, so it is NOT a valid oracle here; `analyze_test_result/2` is.)
 ///
-/// The CLI summary does not surface the `{UserSkip, AutoSkip}` split itself; the
-/// in-process `eunit_framework_probe`/`ct_util_probe` siblings cover the exact
-/// tuple shapes.
+/// The CLI summary does not surface the `{UserSkip, AutoSkip}` split itself, so
+/// this test pins only the aggregate: the exit code and the combined skip
+/// count. A run with two auto-skips and no user-skip would satisfy both. The
+/// per-class split is observed on the event surface by the CT event-handler
+/// differential and by the in-process `eunit_framework_probe`/`ct_util_probe`
+/// siblings.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
-fn ct_run_skip_split_suite_auto_vs_user_skip_matches_c_beam_oracle() {
+fn ct_run_skip_split_suite_aggregate_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!("skipping ct skip-split acceptance: mise OTP 29.0.5 not installed");
         return;
@@ -635,7 +638,7 @@ fn ct_run_skip_split_suite_auto_vs_user_skip_matches_c_beam_oracle() {
     );
     assert!(
         combined.contains("1 ok, 0 failed, 2 skipped of 3 test cases"),
-        "ct_run skip-split summary must match the C BEAM oracle {{1,0,{{1,1}}}} \
-         (1 user-skip + 1 auto-skip collapse to \"2 skipped\")\n{combined}"
+        "ct_run skip-split summary must match the aggregate of the C BEAM oracle \
+         {{1,0,{{1,1}}}} (user-skip and auto-skip collapse to \"2 skipped\")\n{combined}"
     );
 }
