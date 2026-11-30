@@ -545,14 +545,6 @@ fn binary_integer_unit_without_size_rejected() {
 }
 
 #[test]
-fn binary_little_sub_byte_multibyte_deferred() {
-    // Little/native endianness with a non-byte-multiple size > 8 bits is the
-    // one deferred corner.
-    let err = parse_term(b"<<300:12/little>>.").unwrap_err();
-    assert!(matches!(err.kind, ParseErrorKind::BadBinarySegment { .. }));
-}
-
-#[test]
 fn binary_conflicting_specifiers_rejected() {
     for src in [
         b"<<1:16/big-little>>.".as_slice(),
@@ -710,11 +702,64 @@ fn an_integer_wider_than_i128_keeps_the_low_bits_of_its_field() {
             Term::Binary(wide),
         ),
     ]);
-    // A float or utf field cannot take a value that wide.
-    assert_refuses(&[
-        "<<340282366920938463463374607431768211457/float>>.",
-        "<<340282366920938463463374607431768211457/utf8>>.",
-    ]);
+    // A utf field cannot take a value that wide.
+    assert_refuses(&["<<340282366920938463463374607431768211457/utf8>>."]);
+}
+
+/// `2^128 + 2^75 + 1`, `2^128 + 2^75`, and `2^128 + 3 * 2^75`: just above, at,
+/// and at the next tie between the doubles around `2^128`.
+const ABOVE_TIE: &str = "340282366920938501242306470388929921025";
+const AT_TIE_TO_EVEN_BELOW: &str = "340282366920938501242306470388929921024";
+const AT_TIE_TO_EVEN_ABOVE: &str = "340282366920938576800170196303253340160";
+/// `2^1024 - 2^970`, the tie between `f64::MAX` and infinity, and one below.
+const ROUNDS_TO_INFINITY: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792";
+const ROUNDS_TO_MAX: &str = "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791";
+
+#[test]
+fn a_wide_integer_in_a_float_field_rounds_to_the_nearest_double() {
+    let float = |value: &str, size: &str| format!("<<{value}{size}/float>>.");
+    let cases = [
+        (
+            float("340282366920938463463374607431768211457", ""),
+            Term::Binary(vec![71, 240, 0, 0, 0, 0, 0, 0]),
+        ),
+        (
+            float("-340282366920938463463374607431768211457", ""),
+            Term::Binary(vec![199, 240, 0, 0, 0, 0, 0, 0]),
+        ),
+        (
+            float("340282366920938463463374607431768211457", ":32"),
+            Term::Binary(vec![127, 128, 0, 0]),
+        ),
+        (
+            float("340282366920938463463374607431768211457", ":16"),
+            Term::Binary(vec![124, 0]),
+        ),
+        (
+            float(ABOVE_TIE, ""),
+            Term::Binary(vec![71, 240, 0, 0, 0, 0, 0, 1]),
+        ),
+        (
+            float(AT_TIE_TO_EVEN_BELOW, ""),
+            Term::Binary(vec![71, 240, 0, 0, 0, 0, 0, 0]),
+        ),
+        (
+            float(AT_TIE_TO_EVEN_ABOVE, ""),
+            Term::Binary(vec![71, 240, 0, 0, 0, 0, 0, 2]),
+        ),
+        (
+            float(ROUNDS_TO_MAX, ""),
+            Term::Binary(vec![127, 239, 255, 255, 255, 255, 255, 255]),
+        ),
+    ];
+    for (source, expected) in &cases {
+        assert_eq!(
+            parse_term(source.as_bytes()).as_ref(),
+            Ok(expected),
+            "{source}"
+        );
+    }
+    assert_refuses(&[&float(ROUNDS_TO_INFINITY, "")]);
 }
 
 #[test]
@@ -736,6 +781,11 @@ fn a_nested_binary_is_a_bitstring_segment_value() {
         ("<<<<1,2>>/binary, 3>>.", Term::Binary(vec![1, 2, 3])),
         ("<<0, <<>>/binary, 1>>.", Term::Binary(vec![0, 1])),
         ("<<<<<<1>>/binary>>/binary>>.", Term::Binary(vec![1])),
+        ("<<<<7>>:all/binary>>.", Term::Binary(vec![7])),
+        ("<<<<7>>:(all)/binary>>.", Term::Binary(vec![7])),
+        ("<<<<7>>:'all'/binary>>.", Term::Binary(vec![7])),
+        ("<<<<7:4>>:all/bits>>.", bitstring(&[0b0111_0000], 4)),
+        ("<<<<1,2>>:all/binary-unit:16>>.", Term::Binary(vec![1, 2])),
         (
             "{<<<<1>>/binary>>, [<<<<2>>/binary>>]}.",
             Term::Tuple(vec![
@@ -758,6 +808,12 @@ fn a_nested_binary_is_a_bitstring_segment_value() {
         "<<<<1>>/utf8>>.",
         "<<1/binary>>.",
         "<<\"a\"/binary>>.",
+        "<<<<7:4>>:all/binary>>.",
+        "<<1:all>>.",
+        "<<1.0:all/float>>.",
+        "<<65:all/utf8>>.",
+        "<<\"a\":all/binary>>.",
+        "<<\"\":all/binary>>.",
     ]);
 }
 
@@ -803,8 +859,24 @@ fn a_size_is_any_literal_integer_expression() {
         ("<<1:(16#8)>>.", Term::Binary(vec![1])),
         ("<<1:$\\b>>.", Term::Binary(vec![1])),
         ("<<1:$a>>.", bitstring(&ninety_seven_bits, 1)),
+        ("<<1:(+(8))>>.", Term::Binary(vec![1])),
+        ("<<1:((+8))>>.", Term::Binary(vec![1])),
+        ("<<1:(+($a))>>.", bitstring(&ninety_seven_bits, 1)),
+        ("<<1:(-0)>>.", Term::Binary(vec![])),
+        ("<<1:(- 0)>>.", Term::Binary(vec![])),
     ]);
-    assert_refuses(&["<<1:(-8)>>.", "<<1:(- 8)>>.", "<<1:-8>>.", "<<1:+8>>."]);
+    assert_refuses(&[
+        "<<1:(-8)>>.",
+        "<<1:(- 8)>>.",
+        "<<1:(-(8))>>.",
+        "<<1:-8>>.",
+        "<<1:+8>>.",
+        "<<1:-0>>.",
+        "<<1:+(8)>>.",
+        "<<1:-(0)>>.",
+        "<<1:(+ +8)>>.",
+        "<<1:(+(undefined))>>.",
+    ]);
     // Arithmetic is not a literal; the parser stops at the operator.
     assert!(parse_term(b"<<1:(8 + 0)>>.").is_err());
 }
@@ -850,6 +922,16 @@ fn a_string_is_one_field_per_character() {
         ("<<\"\":16/integer>>.", Term::Binary(vec![])),
         ("<<\"\"/float>>.", Term::Binary(vec![])),
         ("<<\"\":7/integer>>.", Term::Binary(vec![])),
+        ("<<\"A\" \"B\":16>>.", Term::Binary(vec![0, 65, 0, 66])),
+        ("<<\"A\" \"B\">>.", Term::Binary(b"AB".to_vec())),
+        ("<<\"A\" \"B\"/utf16>>.", Term::Binary(vec![0, 65, 0, 66])),
+        (
+            "<<\"A\"  \"B\", \"C\" \"D\":4>>.",
+            Term::Binary(b"AB4".to_vec()),
+        ),
+        ("<<\"\" \"\":16/integer>>.", Term::Binary(vec![])),
+        ("<<\"A\":9/little>>.", bitstring(&[65, 0], 1)),
+        ("<<\"AB\":12/little>>.", Term::Binary(vec![65, 4, 32])),
     ]);
     // An empty string still validates its field.
     assert_refuses(&[
@@ -859,6 +941,7 @@ fn a_string_is_one_field_per_character() {
         "<<\"\":7/float>>.",
         "<<\"a\":7/float>>.",
         "<<\"a\"/utf8-unit:8>>.",
+        "<<\"\" \"\"/binary>>.",
     ]);
 }
 
@@ -907,4 +990,30 @@ fn half_floats_round_the_double_once() {
         ("<<3.0e-5:16/float>>.", Term::Binary(vec![1, 247])),
         ("<<1.0e-300:16/float>>.", Term::Binary(vec![0, 0])),
     ]);
+}
+
+#[test]
+fn little_endian_fields_put_whole_low_bytes_first_then_the_remaining_bits() {
+    let mut wide = vec![1];
+    wide.extend([0; 15]);
+    let mut wide_130 = wide.clone();
+    wide.push(1);
+    wide_130.push(0b0100_0000);
+    let mut cases = vec![
+        ("<<300:12/little>>.", bitstring(&[44, 0b0001_0000], 4)),
+        ("<<1023:10/little>>.", bitstring(&[255, 0b1100_0000], 2)),
+        ("<<-2:12/little>>.", bitstring(&[254, 0b1111_0000], 4)),
+        (
+            "<<340282366920938463463374607431768211457:136/little>>.",
+            Term::Binary(wide),
+        ),
+        (
+            "<<340282366920938463463374607431768211457:130/little>>.",
+            bitstring(&wide_130, 2),
+        ),
+    ];
+    if cfg!(target_endian = "little") {
+        cases.push(("<<4660:13/native>>.", bitstring(&[52, 0b1001_0000], 5)));
+    }
+    assert_consults(&cases);
 }

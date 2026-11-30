@@ -16,6 +16,8 @@
 //!
 //! Reference grammar: `lib/stdlib/src/erl_parse.yrl` term/atomic productions.
 
+use std::borrow::Cow;
+
 use crate::order::{CompareMode, compare_terms_exact, map_key_indices};
 use crate::{BigInt, BitBinary, EtfFloat, Sign, Term};
 use erly_symbols::Atom;
@@ -837,10 +839,16 @@ impl<'a> Parser<'a> {
             Some(TokenKind::StringLit(_)) => {
                 let t = self.advance().unwrap();
                 let (line, col) = (t.line, t.col);
-                let cps = match &t.kind {
-                    TokenKind::StringLit(cps) => cps.as_slice(),
-                    _ => unreachable!(),
+                let TokenKind::StringLit(first) = &t.kind else {
+                    unreachable!()
                 };
+                // Adjacent string literals are one string, here as anywhere
+                // (`<<"A" "B":16>>` is `<<"AB":16>>`).
+                let mut cps = Cow::Borrowed(first.as_slice());
+                while let Some(TokenKind::StringLit(next)) = self.peek().map(|t| &t.kind) {
+                    cps.to_mut().extend_from_slice(next);
+                    self.advance();
+                }
                 SegValue::Str { cps, line, col }
             }
             Some(TokenKind::Integer(_) | TokenKind::NegativeInteger(_)) => {
@@ -982,43 +990,46 @@ impl<'a> Parser<'a> {
 
     /// Parse the size after a segment's `:`.
     ///
-    /// OTP reads any `expr_max` here and normalises it to a literal
+    /// OTP reads an `expr_max` here and normalises it to a literal
     /// (`bit_size_expr` and `normalise/1` in `erl_parse.yrl`): an integer in
-    /// any base, a character, the atom `undefined`, or one of those in
-    /// parentheses, where a unary `+` or `-` may precede the number.
-    /// Arithmetic such as `(8 + 0)` is not a literal and is rejected, as OTP
-    /// rejects it.
+    /// any base, a character, or the atom `undefined` or `all`. Inside
+    /// parentheses one unary `+` or `-` may precede a number, itself
+    /// optionally parenthesized (`(+8)`, `(-0)`, `(+(8))`). A sign needs the
+    /// parentheses (`<<1:-0>>` is a syntax error), and arithmetic such as
+    /// `(8 + 0)` is not a literal; both are rejected, as OTP rejects them.
     fn parse_segment_size(&mut self) -> Result<SegSize, ParseError> {
         let mut parens = 0usize;
-        while matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
-            self.advance();
-            parens += 1;
-        }
         let mut sign = None;
-        if parens > 0 {
+        loop {
             match self.peek().map(|t| &t.kind) {
-                Some(TokenKind::Plus) => sign = Some(1),
-                Some(TokenKind::Minus) => sign = Some(-1),
-                _ => {}
+                Some(TokenKind::LParen) => parens += 1,
+                Some(TokenKind::Plus) if parens > 0 && sign.is_none() => sign = Some(1),
+                Some(TokenKind::Minus) if parens > 0 && sign.is_none() => sign = Some(-1),
+                _ => break,
             }
-            if sign.is_some() {
-                self.advance();
-            }
+            self.advance();
         }
 
         let tok = self.expect("size after ':'")?;
         let (line, col) = (tok.line, tok.col);
         let size = match (&tok.kind, sign) {
             (TokenKind::Atom(name) | TokenKind::QuotedAtom(name), None) if name == "undefined" => {
-                None
+                SegSize::Undefined
             }
-            (TokenKind::Integer(raw), _) => {
-                Some(parse_integer_value_i128(raw, line, col)? * sign.unwrap_or(1))
+            (TokenKind::Atom(name) | TokenKind::QuotedAtom(name), None) if name == "all" => {
+                SegSize::All
             }
-            (TokenKind::NegativeInteger(raw), None) => {
-                Some(parse_integer_value_i128(raw, line, col)?)
+            (TokenKind::Integer(raw), _) => segment_count(
+                parse_integer_value_i128(raw, line, col)? * sign.unwrap_or(1),
+                line,
+                col,
+            )?,
+            (TokenKind::NegativeInteger(raw), None) if parens > 0 => {
+                segment_count(parse_integer_value_i128(raw, line, col)?, line, col)?
             }
-            (TokenKind::CharLit(cp), _) => Some(i128::from(*cp) * sign.unwrap_or(1)),
+            (TokenKind::CharLit(cp), _) => {
+                segment_count(i128::from(*cp) * sign.unwrap_or(1), line, col)?
+            }
             (other, _) => {
                 return Err(bad_seg(
                     line,
@@ -1030,25 +1041,7 @@ impl<'a> Parser<'a> {
         for _ in 0..parens {
             self.expect_kind("')' after segment size", |k| matches!(k, TokenKind::RParen))?;
         }
-
-        let Some(size) = size else {
-            return Ok(SegSize::Undefined);
-        };
-        if size < 0 {
-            return Err(bad_seg(
-                line,
-                col,
-                format!("segment size must not be negative, got {size}"),
-            ));
-        }
-        let size = usize::try_from(size).map_err(|_| ParseError {
-            line,
-            col,
-            kind: ParseErrorKind::BadInteger {
-                detail: format!("segment size {size} is out of range"),
-            },
-        })?;
-        Ok(SegSize::Explicit(size))
+        Ok(size)
     }
 
     /// Parse the dash-separated `TypeSpecifierList` after a segment's `/`.
@@ -1465,6 +1458,9 @@ enum SegSize {
     Explicit(usize),
     /// `undefined`, which OTP accepts as the size of a utf segment.
     Undefined,
+    /// `all`, which OTP accepts as the size of a binary segment: the whole
+    /// value, as when no size is written.
+    All,
 }
 
 /// A binary segment's value, before size/type resolution.
@@ -1488,7 +1484,7 @@ enum SegValue<'a> {
         col: u32,
     },
     Str {
-        cps: &'a [u32],
+        cps: Cow<'a, [u32]>,
         line: u32,
         col: u32,
     },
@@ -1697,7 +1693,7 @@ fn emit_segment(
         };
         return emit_field(&mut BitBuf::default(), probe, size, &specs);
     }
-    for &cp in cps {
+    for &cp in cps.iter() {
         let value = SegValue::Int {
             value: i128::from(cp),
             line,
@@ -1723,10 +1719,12 @@ fn emit_field(
             let bits = sized_bits(size, specs.unit, 8, ty, line, col)?;
             match value {
                 SegValue::Int { value, .. } => {
-                    emit_int_bits(buf, &value.to_le_bytes(), bits, little, line, col)
+                    emit_int_bits(buf, &value.to_le_bytes(), bits, little);
+                    Ok(())
                 }
                 SegValue::WideInt { value, .. } => {
-                    emit_int_bits(buf, &value.to_signed_bytes_le(), bits, little, line, col)
+                    emit_int_bits(buf, &value.to_signed_bytes_le(), bits, little);
+                    Ok(())
                 }
                 SegValue::Float { .. } => Err(bad_seg(
                     line,
@@ -1746,11 +1744,21 @@ fn emit_field(
                 SegValue::Int { value, .. } => value as f64,
                 SegValue::Float { value, .. } => value,
                 SegValue::WideInt { value, .. } => {
-                    return Err(bad_seg(
-                        line,
-                        col,
-                        format!("integer {value} is out of range for a /float segment"),
-                    ));
+                    // Rust's decimal parse rounds correctly to nearest, as
+                    // OTP's `big_to_double` does, and gives infinity past
+                    // `f64::MAX`, which OTP refuses as `badarg`.
+                    let float = value
+                        .to_string()
+                        .parse::<f64>()
+                        .expect("a decimal integer parses as f64");
+                    if !float.is_finite() {
+                        return Err(bad_seg(
+                            line,
+                            col,
+                            format!("integer {value} is out of range for a /float segment"),
+                        ));
+                    }
+                    float
                 }
                 _ => {
                     return Err(bad_seg(
@@ -1783,14 +1791,14 @@ fn emit_field(
             };
             let unit = specs.unit.unwrap_or(8);
             let bits = match size {
-                SegSize::Default if bit_len % unit != 0 => {
+                SegSize::Default | SegSize::All if bit_len % unit != 0 => {
                     return Err(bad_seg(
                         line,
                         col,
                         format!("a {bit_len}-bit value is not a whole number of {unit}-bit units"),
                     ));
                 }
-                SegSize::Default => bit_len,
+                SegSize::Default | SegSize::All => bit_len,
                 SegSize::Explicit(n) => {
                     let bits = effective_bits(n, unit, line, col)?;
                     if bits > bit_len {
@@ -1810,7 +1818,7 @@ fn emit_field(
         SegType::Utf8 | SegType::Utf16 | SegType::Utf32 => {
             // OTP erl_bits.erl check_size_unit: utf types accept no size or
             // unit, except an explicit `undefined` size.
-            if matches!(size, SegSize::Explicit(_)) || specs.unit.is_some() {
+            if matches!(size, SegSize::Explicit(_) | SegSize::All) || specs.unit.is_some() {
                 return Err(bad_seg(
                     line,
                     col,
@@ -1860,6 +1868,11 @@ fn sized_bits(
         SegSize::Default => Ok(default_bits),
         SegSize::Explicit(n) => effective_bits(n, unit.unwrap_or(1), line, col),
         SegSize::Undefined => Err(undefined_size(line, col)),
+        SegSize::All => Err(bad_seg(
+            line,
+            col,
+            format!("size 'all' is not valid for a /{} segment", ty_name(ty)),
+        )),
     }
 }
 
@@ -1893,40 +1906,24 @@ fn effective_bits(sz: usize, unit: usize, line: u32, col: u32) -> Result<usize, 
 
 /// Emit the low `nbits` bits of an integer in the requested byte order. `le`
 /// is the integer's two's complement, least significant byte first.
-fn emit_int_bits(
-    buf: &mut BitBuf,
-    le: &[u8],
-    nbits: usize,
-    little: bool,
-    line: u32,
-    col: u32,
-) -> Result<(), ParseError> {
+fn emit_int_bits(buf: &mut BitBuf, le: &[u8], nbits: usize, little: bool) {
     if !little || nbits <= 8 {
         // Big-endian is natural MSB-first packing. Little-endian for a field
         // of 8 bits or fewer is bit-identical to big-endian (OTP places the
         // low `nbits` bits contiguously in both cases).
         buf.push_int_be(le, nbits);
-    } else if nbits.is_multiple_of(8) {
-        // Little-endian byte-multiple: the least significant byte first,
-        // each packed MSB-first (OTP `erts_bs_put_integer_le`).
+    } else {
+        // Little-endian: the whole low bytes, least significant first, then
+        // the low `nbits % 8` bits of the next byte (`<<300:12/little>>` is
+        // `<<44,1:4>>`).
         for i in 0..nbits / 8 {
             buf.push_byte(twos_complement_byte(le, i));
         }
-    } else {
-        // Little/native endianness with a non-byte-multiple size greater than
-        // 8 bits: OTP's `restore_and_shift` bit-weaving is well-defined but
-        // exotic and effectively never appears in file:consult/1 term text.
-        // Deferred with a typed error rather than guessing the layout.
-        return Err(bad_seg(
-            line,
-            col,
-            format!(
-                "little/native endianness with a non-byte-multiple size \
-                 greater than 8 bits (got {nbits} bits) is not supported"
-            ),
-        ));
+        let rest = twos_complement_byte(le, nbits / 8);
+        for k in (0..nbits % 8).rev() {
+            buf.push_bit(rest >> k);
+        }
     }
-    Ok(())
 }
 
 /// Convert an `f64` to IEEE 754 half-precision (binary16) bits, matching how
@@ -2076,6 +2073,25 @@ fn emit_utf(
         _ => unreachable!("emit_utf called with a non-utf type"),
     }
     Ok(())
+}
+
+/// An explicit segment size, which must be a non-negative count.
+fn segment_count(size: i128, line: u32, col: u32) -> Result<SegSize, ParseError> {
+    if size < 0 {
+        return Err(bad_seg(
+            line,
+            col,
+            format!("segment size must not be negative, got {size}"),
+        ));
+    }
+    let size = usize::try_from(size).map_err(|_| ParseError {
+        line,
+        col,
+        kind: ParseErrorKind::BadInteger {
+            detail: format!("segment size {size} is out of range"),
+        },
+    })?;
+    Ok(SegSize::Explicit(size))
 }
 
 /// Parse a source integer (in any base) into `i128` for a segment size or
