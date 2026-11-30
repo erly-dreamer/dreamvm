@@ -56,6 +56,7 @@
 //!   selects an explicit root without environment access.
 //! - [`run_bounded`], [`output_bounded`], [`spawn_bounded`], and
 //!   [`try_spawn_bounded`] run child
+//!   (see [`spawn_bounded_with_input`] for one that needs an open stdin)
 //!   processes in dedicated process groups with event-driven pipe-EOF wakeup.
 //! - [`OtpOraclePool`] maintains a bounded, self-healing pool of persistent
 //!   canonical C-BEAM workers over loopback `{packet, 4}` TCP for millisecond
@@ -79,7 +80,8 @@ mod bounded;
 mod oracle_pool;
 mod sha256;
 pub use bounded::{
-    BoundedChild, Run, output_bounded, run_bounded, spawn_bounded, try_spawn_bounded,
+    BoundedChild, Run, output_bounded, run_bounded, spawn_bounded, spawn_bounded_with_input,
+    try_spawn_bounded,
 };
 pub use oracle_pool::{OtpCompiledModule, OtpOracleError, OtpOracleOutcome, OtpOraclePool};
 #[doc(hidden)]

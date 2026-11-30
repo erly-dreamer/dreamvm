@@ -4,7 +4,7 @@
 use crate::support;
 
 #[cfg(unix)]
-use support::cli::command_output_with_timeout_drained;
+use support::cli::command_output_with_open_stdin;
 
 #[cfg(unix)]
 fn find_file_named(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
@@ -93,9 +93,6 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
-        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
-        // input open, as a terminal does, so Common Test runs to its exit status.
-        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -111,7 +108,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");
 
-    let out = command_output_with_timeout_drained(
+    let out = command_output_with_open_stdin(
         command,
         std::time::Duration::from_secs(240),
         "DREAM ct_run DT-CT-2 trivial_SUITE",
@@ -218,9 +215,6 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
-        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
-        // input open, as a terminal does, so Common Test runs to its exit status.
-        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -238,7 +232,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");
 
-    let out = command_output_with_timeout_drained(
+    let out = command_output_with_open_stdin(
         command,
         std::time::Duration::from_secs(240),
         "DREAM ct_run DT-CT-2 deep_SUITE",
@@ -343,9 +337,6 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
-        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
-        // input open, as a terminal does, so Common Test runs to its exit status.
-        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -364,7 +355,7 @@ fn ct_run_discovery_suite_matches_c_beam_oracle() {
         .env_remove("ERLC_EMULATOR");
 
     // Allow 300 s: the timetrap case adds ~2 s; leave headroom for slow CI.
-    let out = command_output_with_timeout_drained(
+    let out = command_output_with_open_stdin(
         command,
         std::time::Duration::from_secs(300),
         "DREAM ct_run DT-CT discovery_SUITE",
@@ -460,9 +451,6 @@ fn run_ct_suite(
     let mut command = std::process::Command::new(&bin);
     command
         .arg("ct_run")
-        // `ct_run` starts OTP's shell, which ends the node at end of input; hold standard
-        // input open, as a terminal does, so Common Test runs to its exit status.
-        .stdin(std::process::Stdio::piped())
         .arg("-sname")
         .arg(&node)
         .arg("-no_auto_compile")
@@ -478,11 +466,8 @@ fn run_ct_suite(
         .env_remove("ERL_FLAGS")
         .env_remove("ERLC_EMULATOR");
 
-    let out = command_output_with_timeout_drained(
-        command,
-        std::time::Duration::from_secs(240),
-        node_prefix,
-    );
+    let out =
+        command_output_with_open_stdin(command, std::time::Duration::from_secs(240), node_prefix);
     let combined = format!("{}{}", out.stdout, out.stderr);
     assert!(
         !combined.contains("exceeded slot budget"),

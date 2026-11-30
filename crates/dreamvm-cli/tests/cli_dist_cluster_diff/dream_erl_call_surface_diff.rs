@@ -40,7 +40,6 @@
 use crate::support;
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -703,32 +702,15 @@ impl<'a> Probe<'a> {
         self
     }
 
-    /// The child command, with stdin from a file when the probe has input. The
-    /// bounded helper owns stdin and sets it to null, so input reaches `erl_call`
-    /// through a file the shell redirects in before `exec`, which leaves argv[0]
-    /// as the program path.
-    fn command(&self) -> (Command, Option<tempfile::NamedTempFile>) {
-        let stdin_file = self.stdin.as_ref().map(|text| {
-            let mut file =
-                tempfile::NamedTempFile::new_in(self.home).expect("create probe stdin file");
-            file.write_all(text.as_bytes()).expect("write probe stdin");
-            file
-        });
-        let mut command = if let Some(file) = &stdin_file {
-            let mut sh = Command::new("sh");
-            sh.args(["-c", "exec \"$0\" \"$@\" < \"$PROBE_STDIN\""])
-                .arg(self.erl_call)
-                .env("PROBE_STDIN", file.path());
-            sh
-        } else {
-            Command::new(self.erl_call)
-        };
+    /// The child command, without its stdin, which the bounded runner owns.
+    fn command(&self) -> Command {
+        let mut command = Command::new(self.erl_call);
         command
             .args(&self.args)
             .env("HOME", self.home)
             // `-s` finds `erl` through PATH, so the pinned installation leads.
             .env("PATH", support::toolchain_path(self.otp_root));
-        (command, stdin_file)
+        command
     }
 
     /// Render stdout, stderr, and the exit status as one comparable string with
@@ -760,8 +742,15 @@ impl<'a> Probe<'a> {
     }
 
     fn run_within(self, wall: Duration) -> Observed {
-        let (command, _stdin_file) = self.command();
-        let run = support::run_bounded(command, wall);
+        let mut command = self.command();
+        let run = match &self.stdin {
+            Some(text) => {
+                let mut child = support::spawn_bounded_with_input(&mut command, text.as_bytes());
+                child.close_stdin();
+                child.wait(wall)
+            }
+            None => support::run_bounded(command, wall),
+        };
         if run.timed_out {
             return Observed::TimedOut;
         }
@@ -774,7 +763,7 @@ impl<'a> Probe<'a> {
     /// the returned guard kills the group at teardown. A hang kills it at once.
     fn run_owning_group(self) -> (Observed, OwnedGroup) {
         use std::os::unix::process::CommandExt;
-        let (mut command, _stdin_file) = self.command();
+        let mut command = self.command();
         let out = tempfile::NamedTempFile::new_in(self.home).expect("probe stdout file");
         let err = tempfile::NamedTempFile::new_in(self.home).expect("probe stderr file");
         command

@@ -36,6 +36,29 @@ pub fn command_output_with_timeout(
     }
 }
 
+/// [`command_output_with_timeout`] for a child that needs an open standard
+/// input, as a terminal provides (`ct_run` starts OTP's shell, which ends the
+/// node at end of input). The pipe stays open until the child exits.
+#[cfg(unix)]
+pub fn command_output_with_open_stdin(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    context: &str,
+) -> CapturedOutput {
+    let run = dreamvm_test::toolchain::spawn_bounded_with_input(&mut command, b"").wait(timeout);
+    if run.timed_out {
+        panic!(
+            "{context} did not exit within {timeout:?}\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
+            run.status, run.stdout, run.stderr
+        );
+    }
+    CapturedOutput {
+        status: run.status,
+        stdout: run.stdout,
+        stderr: run.stderr,
+    }
+}
+
 #[cfg(unix)]
 pub fn command_output_with_timeout_drained(
     command: std::process::Command,

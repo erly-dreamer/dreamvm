@@ -220,9 +220,17 @@ pub struct BoundedChild {
     notifier: Arc<DrainNotifier>,
     group: rustix::process::Pid,
     armed: bool,
+    /// Held open until [`BoundedChild::close_stdin`] or the child is reaped.
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl BoundedChild {
+    /// Close the child's stdin so it reads end of input. A no-op for a child
+    /// spawned with null stdin or whose stdin is already closed.
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
     /// The child's pid, which is also its process group.
     pub fn id(&self) -> u32 {
         self.child.id()
@@ -366,6 +374,7 @@ impl Drop for BoundedChild {
 
 fn spawn_bounded_with<FStdout, FStderr>(
     cmd: &mut Command,
+    stdin: Stdio,
     start_stdout: FStdout,
     start_stderr: FStderr,
 ) -> std::io::Result<BoundedChild>
@@ -378,7 +387,7 @@ where
     cmd.process_group(0);
     let start = Instant::now();
     let child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -395,7 +404,9 @@ where
         notifier: Arc::clone(&notifier),
         group,
         armed: true,
+        stdin: None,
     };
+    bounded.stdin = bounded.child.stdin.take();
     let stdout_pipe = bounded.child.stdout.take().expect("piped stdout");
     bounded.stdout = Some(start_stdout(
         stdout_pipe,
@@ -424,7 +435,33 @@ pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
 ///
 /// Returns the I/O error when `cmd` cannot be spawned.
 pub fn try_spawn_bounded(cmd: &mut Command) -> std::io::Result<BoundedChild> {
-    spawn_bounded_with(cmd, Drain::start, Drain::start)
+    spawn_bounded_with(cmd, Stdio::null(), Drain::start, Drain::start)
+}
+
+/// [`spawn_bounded`] with `input` written to the child's stdin, which then
+/// stays open, as a terminal's does, until [`BoundedChild::close_stdin`] or
+/// the child is reaped. Pass `b""` for an open but silent stdin.
+///
+/// `input` goes in before the child is handed back, so keep it below the pipe
+/// capacity (64 KiB on Linux).
+///
+/// # Panics
+///
+/// Panics when `cmd` cannot be spawned or `input` cannot be written.
+pub fn spawn_bounded_with_input(cmd: &mut Command, input: &[u8]) -> BoundedChild {
+    use std::io::Write;
+
+    let mut child = spawn_bounded_with(cmd, Stdio::piped(), Drain::start, Drain::start)
+        .expect("spawn bounded command");
+    if !input.is_empty() {
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(input)
+            .expect("write bounded command stdin");
+    }
+    child
 }
 
 /// Run `cmd` to completion or until `wall`, whichever comes first. Each stream
@@ -672,6 +709,7 @@ mod tests {
         cmd.args(["-c", "printf '%200s' ''"]);
         let raw = spawn_bounded_with(
             &mut cmd,
+            Stdio::null(),
             |pipe, notifier, bit| Drain::start_with_limit(pipe, notifier, bit, 64),
             |pipe, notifier, bit| Drain::start_with_limit(pipe, notifier, bit, 64),
         )
@@ -719,6 +757,7 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = spawn_bounded_with(
                 &mut cmd,
+                Stdio::null(),
                 move |mut pipe, notifier, bit| {
                     // Read the child's pid line before starting the second drain.
                     let mut buf = [0u8; 32];
