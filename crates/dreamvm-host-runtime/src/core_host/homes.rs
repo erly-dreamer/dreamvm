@@ -1241,7 +1241,8 @@ pub(crate) struct CoreNodeInner {
     #[cfg(feature = "beam-core")]
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
     /// Set by [`CoreVm::attach`]: the runtime that owns the shared resource
-    /// table closes its native callables and closes the table.
+    /// table closes its native callables, closes the table, and releases its
+    /// grain attachment.
     pub(crate) attached: bool,
     pub(crate) external_native_hooks: std::sync::OnceLock<()>,
     pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
@@ -11142,6 +11143,27 @@ mod custody_unit_tests {
             }
         }
         drop(receipt);
+
+        // The attached host shares its owner's tables, so stopping it leaves them open:
+        // a retirement still waits for the owner's schedulers instead of running here.
+        let finalized_on = Arc::new(Mutex::new(None));
+        let record = Arc::clone(&finalized_on);
+        let cold = owner_inner
+            .resources
+            .alloc_resource_with_dtor((), move |_| {
+                *record.lock().unwrap() = Some(std::thread::current().id());
+            });
+        drop(cold);
+        assert_ne!(
+            *finalized_on.lock().unwrap(),
+            Some(std::thread::current().id()),
+            "an attached host's stop must not close its owner's resource table"
+        );
+        #[cfg(feature = "grains")]
+        assert!(
+            crate::grain_beam::lookup_beam_vm_attachment(&owner_inner.atoms).is_some(),
+            "an attached host's stop must keep its owner's grain attachment"
+        );
         let _ = owner.node().exit_raw(child.raw_pid(), "kill");
         let _ = owner.stop();
     }
