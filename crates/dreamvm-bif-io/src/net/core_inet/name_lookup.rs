@@ -135,33 +135,29 @@ fn on_dirty_io<'call>(
     run_typed_dirty_bif(env, &args, callsite)
 }
 
-fn lookup_string(
-    env: &mut CoreBifEnv<'_, '_, '_>,
-    w: RawWord,
-    max: usize,
-) -> Result<RawWord, BifErr> {
+/// OTP `decode_addrinfo_string`: `undefined` passes through, and anything else
+/// must be a string (as a binary for the worker).
+fn lookup_string(env: &mut CoreBifEnv<'_, '_, '_>, w: RawWord) -> Result<RawWord, BifErr> {
     if atom_eq(env.atoms, w, "undefined") {
         return Ok(w);
     }
-    let bytes = read_string_bytes(env.ctx, w, max)?;
-    if bytes.contains(&0) {
-        return Err(BifErr::BadArg);
-    }
+    let bytes = latin1_c_string(env.ctx, w, usize::MAX).ok_or(BifErr::BadArg)?;
     Ok(alloc_binary_raw(&mut env.ctx.heap, &bytes))
 }
 
-/// `prim_net:nif_getaddrinfo/3`
+/// Checks the host and service where the call is made, then resolves them on a
+/// dirty I/O worker.
 fn getaddrinfo_common<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     host_w: RawWord,
     service_w: RawWord,
 ) -> BifRet<'call> {
     static CALLSITE: OnceLock<u64> = OnceLock::new();
-    let host = match lookup_string(env, host_w, 4096) {
+    let host = match lookup_string(env, host_w) {
         Ok(host) => host,
         Err(e) => return BifRet::err(e),
     };
-    let service = match lookup_string(env, service_w, 1024) {
+    let service = match lookup_string(env, service_w) {
         Ok(service) => service,
         Err(e) => return BifRet::err(e),
     };
@@ -198,37 +194,24 @@ fn addr_info(
     args.reply(reply)
 }
 
+/// One address of OTP's `encode_address_info`. The protocol stays a number:
+/// `prim_net:getaddrinfo/2` names it from the socket protocol table.
 fn addr_info_term(node: &AddrInfoOwned) -> Term {
-    let family = match node.family {
-        libc::AF_INET => atom("inet"),
-        libc::AF_INET6 => atom("inet6"),
-        libc::AF_UNSPEC => atom("unspec"),
-        other => int(i64::from(other)),
-    };
+    let family = domain_name(node.family).map_or(int(i64::from(node.family)), atom);
     let socktype = match node.socktype {
         0 => atom("any"),
-        libc::SOCK_STREAM => atom("stream"),
-        libc::SOCK_DGRAM => atom("dgram"),
-        libc::SOCK_RAW => atom("raw"),
-        libc::SOCK_SEQPACKET => atom("seqpacket"),
-        other => int(i64::from(other)),
-    };
-    let protocol = match node.protocol {
-        0 => atom("ip"),
-        6 => atom("tcp"),
-        17 => atom("udp"),
-        132 => atom("sctp"),
-        other => int(i64::from(other)),
+        other => type_name(other).map_or(int(i64::from(other)), atom),
     };
     map(vec![
         ("addr", sockaddr_term(&node.addr)),
         ("family", family),
-        ("protocol", protocol),
+        ("protocol", int(i64::from(node.protocol))),
         ("socktype", socktype),
     ])
 }
 
-/// `prim_net:nif_getaddrinfo/3`
+/// `prim_net:nif_getaddrinfo/3`. As in OTP, the third (hints) argument is
+/// reserved and ignored.
 pub fn cbif_prim_net_nif_getaddrinfo_3<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],

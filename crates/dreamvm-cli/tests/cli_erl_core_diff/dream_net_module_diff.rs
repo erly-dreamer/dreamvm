@@ -7,16 +7,16 @@
 //! default, so `net:getaddrinfo/1,2`, `net:gethostname/0`, `net:getifaddrs/0`,
 //! `net:if_names/0`, `net:if_name2index/1`, `net:if_index2name/1`, and
 //! `net:getservbyname/1,2` / `net:getservbyport/1,2` must work faithfully in
-//! DREAM. DREAM does NOT implement the C `erl_nif` ABI (ADR
-//! 0025); instead it provides a native Rust host for the `prim_net` public API
-//! in `dreamvm-bif-io::net::net_nif`, driving the corresponding POSIX syscalls
-//! (`getaddrinfo(3)`, `getifaddrs(3)`, `getservby*(3)`, `if_name*(3)`,
-//! `gethostname(2)`).
+//! DREAM. DREAM does not load OTP's `prim_net` NIF library; it serves the
+//! `prim_net:nif_*` functions natively in `dreamvm-bif-io`, over the same
+//! POSIX calls (`getaddrinfo(3)`, `getifaddrs(3)`, `getservby*(3)`,
+//! `if_name*(3)`, `gethostname(2)`). The unmodified `net` and `prim_net`
+//! modules run on top, so their argument guards and result translation (such
+//! as naming an address's protocol number) are OTP's own.
 //!
-//! `net.erl` calls the `prim_net` public functions cross-module (`call_ext`),
-//! which the merged BIF table dispatches; those functions locally call `nif_*`
-//! (a local call bypasses BIF dispatch). So DREAM intercepts the public API and
-//! the raw Erlang `net.beam` bytecode drives the veneer.
+//! A second probe calls `prim_net` directly with arguments the `net` guards
+//! would refuse, to compare the natives' own decoding: which strings they
+//! accept, and whether a bad one is an `{error, einval}` or a `badarg`.
 //!
 //! ## Why a direct DREAM-vs-OTP compare (no frozen baseline for host data)
 //!
@@ -45,6 +45,7 @@ use support::{TempFile, executable_tempfile};
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 /// A single escript that runs every `net:*` lookup and prints one prefixed line
 /// per result, so a single VM boot covers the whole surface. Host-specific
@@ -90,6 +91,53 @@ norm(X) ->
     X.
 "#;
 
+/// Calls straight into `prim_net` with strings the `net` guards would not
+/// pass. OTP's natives read a string as a flat list of bytes and use it as the
+/// C string it becomes, so it ends at its first NUL. A string they cannot read
+/// is `{error, einval}` for the service lookups and `badarg` for
+/// `getaddrinfo`. The Windows-only natives raise `notsup` on other systems.
+const PRIM_NET_STRINGS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    Long = lists:duplicate(256, $a),
+    p("servbyname_deep", fun() -> prim_net:getservbyname(["ht", "tp"], "tcp") end),
+    p("servbyname_wide", fun() -> prim_net:getservbyname([256], "tcp") end),
+    p("servbyname_improper", fun() -> prim_net:getservbyname([$h | $t], "tcp") end),
+    p("servbyname_long", fun() -> prim_net:getservbyname(Long, "tcp") end),
+    p("servbyname_long_proto", fun() -> prim_net:getservbyname("http", Long) end),
+    p("servbyname_nul", fun() -> prim_net:getservbyname("http\0x", "tcp") end),
+    p("servbyport_deep", fun() -> prim_net:getservbyport(80, ["tc", "p"]) end),
+    p("servbyport_wide", fun() -> prim_net:getservbyport(80, [256]) end),
+    p("servbyport_long", fun() -> prim_net:getservbyport(80, Long) end),
+    p("servbyport_nul", fun() -> prim_net:getservbyport(80, "tcp\0x") end),
+    p("addrinfo_deep", fun() -> prim_net:getaddrinfo(["127", ".0.0.1"], undefined) end),
+    p("addrinfo_nul", fun() -> prim_net:getaddrinfo("127.0.0.1\0x", undefined) end),
+    p("addrinfo_wide", fun() -> prim_net:getaddrinfo([256], undefined) end),
+    p("windows_only", fun() -> prim_net:get_adapters_addresses(#{}) end),
+    halt(0).
+
+p(Tag, F) ->
+    R = try {value, F()} catch C:E -> {raised, C, E} end,
+    io:format("~s=~0p~n", [Tag, norm(R)]).
+
+norm(M) when is_map(M) ->
+    {'$map', lists:sort([{K, norm(V)} || {K, V} <- maps:to_list(M)])};
+norm(T) when is_tuple(T) ->
+    list_to_tuple([norm(X) || X <- tuple_to_list(T)]);
+norm(L) when is_list(L) ->
+    [norm(X) || X <- L];
+norm(X) ->
+    X.
+"#;
+
+/// How long the pinned OTP's run of a probe may take. Each probe finishes in
+/// well under a second there.
+const OTP_LEG: Duration = Duration::from_secs(30);
+
+/// How long DREAM's run of a probe may take before [`support::scaled`] adjusts
+/// it for the build.
+const DREAM_LEG_BASE: Duration = Duration::from_secs(6);
+
 fn write_probe(name: &str, body: &str) -> TempFile {
     executable_tempfile(name, ".escript", body)
 }
@@ -105,20 +153,21 @@ fn collect_lines(stdout: &str) -> std::collections::HashMap<String, String> {
 }
 
 fn dream_lines(script: &Path) -> std::collections::HashMap<String, String> {
-    let out = Command::new(support::dream_bin())
-        .arg("escript")
-        .arg(script)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn dreamvm escript");
+    let out = support::output_bounded(
+        Command::new(support::dream_bin())
+            .arg("escript")
+            .arg(script)
+            .env("RUST_LOG", "off"),
+        support::scaled(DREAM_LEG_BASE),
+    );
     collect_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn otp_lines(otp_root: &Path, script: &Path) -> std::collections::HashMap<String, String> {
-    let out = Command::new(support::tool_bin(otp_root, "escript"))
-        .arg(script)
-        .output()
-        .expect("spawn OTP escript");
+    let out = support::output_bounded(
+        Command::new(support::tool_bin(otp_root, "escript")).arg(script),
+        OTP_LEG,
+    );
     collect_lines(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -206,4 +255,61 @@ fn dream_net_module_matches_otp() {
         Some("{error,enxio}"),
         "OTP if_index2name/1 miss baseline changed"
     );
+}
+
+/// `prim_net`'s natives read string arguments as OTP's do, and answer the
+/// strings they cannot read with the same error.
+#[test]
+fn dream_prim_net_string_arguments_match_otp() {
+    let Some(otp_root) = support::otp_root() else {
+        eprintln!("skip: requires mise-pinned OTP");
+        return;
+    };
+    let script = write_probe("dream-prim-net-strings", PRIM_NET_STRINGS_PROBE);
+    let otp = otp_lines(&otp_root, &script);
+    let dream = dream_lines(&script);
+
+    let tags = [
+        "servbyname_deep",
+        "servbyname_wide",
+        "servbyname_improper",
+        "servbyname_long",
+        "servbyname_long_proto",
+        "servbyname_nul",
+        "servbyport_deep",
+        "servbyport_wide",
+        "servbyport_long",
+        "servbyport_nul",
+        "addrinfo_deep",
+        "addrinfo_nul",
+        "addrinfo_wide",
+        "windows_only",
+    ];
+    for tag in tags {
+        assert!(
+            otp.contains_key(tag),
+            "OTP produced no line for {tag}; otp={otp:?}"
+        );
+        assert_eq!(
+            dream.get(tag),
+            otp.get(tag),
+            "prim_net {tag} diverged from the pinned OTP"
+        );
+    }
+
+    // Host-independent anchors, so both VMs agreeing on a wrong answer fails.
+    for (tag, expected) in [
+        ("servbyname_deep", "{value,{error,einval}}"),
+        ("servbyname_nul", "{value,{ok,80}}"),
+        ("servbyport_wide", "{value,{error,einval}}"),
+        ("servbyport_nul", "{value,{ok,\"http\"}}"),
+        ("addrinfo_deep", "{raised,error,badarg}"),
+        ("windows_only", "{raised,error,notsup}"),
+    ] {
+        assert_eq!(
+            otp.get(tag).map(String::as_str),
+            Some(expected),
+            "OTP {tag} baseline changed"
+        );
+    }
 }

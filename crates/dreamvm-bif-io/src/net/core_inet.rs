@@ -3238,6 +3238,28 @@ fn read_string_bytes(ctx: &BifCtx<'_>, w: RawWord, max_bytes: usize) -> Result<V
     read_iodata(ctx, w, max_bytes)
 }
 
+/// OTP `enif_get_string(.., ERL_NIF_LATIN1)` into a `cap`-byte buffer, as the
+/// C string that buffer holds: a proper list of bytes with fewer than `cap`
+/// elements, ending at its first NUL. `None` for any other term.
+fn latin1_c_string(ctx: &BifCtx<'_>, w: RawWord, cap: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut cur = w;
+    while let Some((hd, tl)) = ctx.as_cons(ctx.brand_raw(cur)) {
+        if bytes.len() + 1 >= cap {
+            return None;
+        }
+        bytes.push(u8::try_from(hd.raw().as_small()?).ok()?);
+        cur = tl.raw();
+    }
+    if cur != RawWord::NIL {
+        return None;
+    }
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(nul);
+    }
+    Some(bytes)
+}
+
 fn alloc_list_words(ctx: &mut BifCtx<'_>, elems: &[RawWord]) -> RawWord {
     ctx.heap.alloc_word_list(elems)
 }
@@ -3712,27 +3734,41 @@ pub fn cbif_prim_net_nif_command_1<'ctx, 'call, 'vm>(
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
 }
 
+/// The name OTP's `esock_encode_domain` gives `domain`, if it has one.
+fn domain_name(domain: i32) -> Option<&'static str> {
+    match domain {
+        libc::AF_INET => Some("inet"),
+        libc::AF_INET6 => Some("inet6"),
+        libc::AF_UNIX => Some("local"),
+        libc::AF_UNSPEC => Some("unspec"),
+        _ => None,
+    }
+}
+
+/// The name OTP's `esock_encode_type` gives `socktype`, if it has one.
+fn type_name(socktype: i32) -> Option<&'static str> {
+    match socktype {
+        libc::SOCK_STREAM => Some("stream"),
+        libc::SOCK_DGRAM => Some("dgram"),
+        libc::SOCK_RAW => Some("raw"),
+        libc::SOCK_SEQPACKET => Some("seqpacket"),
+        libc::SOCK_RDM => Some("rdm"),
+        _ => None,
+    }
+}
+
 /// OTP `esock_encode_domain`: the domain's name, or its number when it has none.
 fn domain_term(atoms: &AtomTable, domain: i32) -> RawWord {
-    match domain {
-        libc::AF_INET => RawWord::atom(atoms.intern("inet")),
-        libc::AF_INET6 => RawWord::atom(atoms.intern("inet6")),
-        libc::AF_UNIX => RawWord::atom(atoms.intern("local")),
-        libc::AF_UNSPEC => RawWord::atom(atoms.intern("unspec")),
-        other => RawWord::small(i64::from(other)),
-    }
+    domain_name(domain).map_or(RawWord::small(i64::from(domain)), |name| {
+        RawWord::atom(atoms.intern(name))
+    })
 }
 
 /// OTP `esock_encode_type`: the type's name, or its number when it has none.
 fn type_term(atoms: &AtomTable, socktype: i32) -> RawWord {
-    match socktype {
-        libc::SOCK_STREAM => RawWord::atom(atoms.intern("stream")),
-        libc::SOCK_DGRAM => RawWord::atom(atoms.intern("dgram")),
-        libc::SOCK_RAW => RawWord::atom(atoms.intern("raw")),
-        libc::SOCK_SEQPACKET => RawWord::atom(atoms.intern("seqpacket")),
-        libc::SOCK_RDM => RawWord::atom(atoms.intern("rdm")),
-        other => RawWord::small(i64::from(other)),
-    }
+    type_name(socktype).map_or(RawWord::small(i64::from(socktype)), |name| {
+        RawWord::atom(atoms.intern(name))
+    })
 }
 
 /// OTP `esock_decode_domain`: `inet`, `inet6`, `local`, `unspec`, or a C
@@ -7914,12 +7950,24 @@ fn sendfile_chunk(
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-/// `prim_socket:nif_peeloff/2`
-pub fn cbif_prim_socket_enotsup<'ctx, 'call, 'vm>(
+/// `prim_socket:nif_peeloff/2`: branching an association off into its own
+/// socket is not hosted, so it answers `{error, enotsup}`.
+pub fn cbif_prim_socket_nif_peeloff_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     _args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     alloc_error_atom(env.ctx, env.atoms, "enotsup")
+}
+
+/// The Windows-only `prim_net` NIFs (`nif_get_adapters_addresses/1`,
+/// `nif_get_if_entry/1`, `nif_get_interface_info/1`, and
+/// `nif_get_ip_address_table/1`) raise `notsup`, as in OTP built for any
+/// other system.
+pub fn cbif_prim_net_windows_only<'ctx, 'call, 'vm>(
+    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
+    _args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    raise_cold_raw(ExcClass::Error, RawWord::atom(env.atoms.intern("notsup")))
 }
 
 // ---------------------------------------------------------------------------
@@ -7944,7 +7992,7 @@ pub fn cbif_prim_net_nif_info_0<'ctx, 'call, 'vm>(
         ),
         (
             RawWord::atom(env.atoms.intern("netns")),
-            RawWord::atom(dreamvm_core_word::ATOM_FALSE),
+            RawWord::atom(ATOM_FALSE),
         ),
     ];
     let map_w = alloc_map_from_raw_pairs(env.ctx, &pairs);
@@ -7971,7 +8019,11 @@ pub fn cbif_prim_net_gethostname_0<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_net:getservbyname/2` & `nif_getservbyname/2`
+/// `prim_net:nif_getservbyname/2`: OTP's `enet_getservbyname`, where a name or
+/// protocol that is not a string of under 256 characters is `einval`.
+///
+/// OTP 29.1.2 stores the port in a signed `short`, so it reports ports above
+/// 32767 as negative numbers. DREAM reports the port the service has.
 pub fn cbif_prim_net_getservbyname_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -7979,11 +8031,11 @@ pub fn cbif_prim_net_getservbyname_2<'ctx, 'call, 'vm>(
     let [name_v, proto_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    let Ok(name_b) = read_string_bytes(env.ctx, name_v.raw(), 256) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Ok(proto_b) = read_string_bytes(env.ctx, proto_v.raw(), 64) else {
-        return BifRet::err(BifErr::BadArg);
+    let (Some(name_b), Some(proto_b)) = (
+        latin1_c_string(env.ctx, name_v.raw(), 256),
+        latin1_c_string(env.ctx, proto_v.raw(), 256),
+    ) else {
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     match inet_drv_getservbyname(&name_b, &proto_b) {
         Some(port) => alloc_ok_tuple(env.ctx, RawWord::small(i64::from(port))),
@@ -7991,7 +8043,7 @@ pub fn cbif_prim_net_getservbyname_2<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_net:getservbyport/2` & `nif_getservbyport/2`
+/// `prim_net:nif_getservbyport/2`: OTP's `enet_getservbyport`.
 pub fn cbif_prim_net_getservbyport_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -7999,14 +8051,15 @@ pub fn cbif_prim_net_getservbyport_2<'ctx, 'call, 'vm>(
     let [port_v, proto_v] = args else {
         return BifRet::err(BifErr::BadArity);
     };
-    // `enet_getservbyport`: a port that is not an unsigned int is `einval`, and
-    // `htons` keeps its low 16 bits.
+    // A port that is not an unsigned int, or a protocol that is not a string
+    // of under 256 characters, is `einval`; `htons` keeps the port's low 16
+    // bits.
     let Some(port) = read_int_i64(&env.ctx.heap, port_v.raw()).and_then(|v| u32::try_from(v).ok())
     else {
         return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
-    let Ok(proto_b) = read_string_bytes(env.ctx, proto_v.raw(), 64) else {
-        return BifRet::err(BifErr::BadArg);
+    let Some(proto_b) = latin1_c_string(env.ctx, proto_v.raw(), 256) else {
+        return alloc_error_atom(env.ctx, env.atoms, "einval");
     };
     match inet_drv_getservbyport(port as u16, &proto_b) {
         Some(bytes) => match alloc_charlist(env.ctx, &bytes) {
@@ -8550,7 +8603,7 @@ declare_core_inet_bifs!(
         2,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_socket_nif_peeloff_2
     ),
     (
         "prim_socket",
@@ -8670,7 +8723,7 @@ declare_core_inet_bifs!(
         1,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_net_windows_only
     ),
     (
         "prim_net",
@@ -8678,7 +8731,7 @@ declare_core_inet_bifs!(
         1,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_net_windows_only
     ),
     (
         "prim_net",
@@ -8686,7 +8739,7 @@ declare_core_inet_bifs!(
         1,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_net_windows_only
     ),
     (
         "prim_net",
@@ -8694,7 +8747,7 @@ declare_core_inet_bifs!(
         1,
         2,
         false,
-        cbif_prim_socket_enotsup
+        cbif_prim_net_windows_only
     ),
     ],
 );
