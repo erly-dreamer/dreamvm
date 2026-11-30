@@ -330,31 +330,36 @@ fn split_escript_args(user_args: &[String]) -> Option<(Vec<String>, String, Vec<
     Some((options, script_path, script_args))
 }
 
+/// The VM options on an escript's `%%!` line, read the way the OTP launcher
+/// reads them: the second or third `fgets` of a 1,024-byte buffer, a prefix
+/// match on raw bytes, and tokens separated by spaces up to the newline.
 #[cfg(feature = "beam-std")]
 fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
+    const FGETS_BYTES: u64 = 1023;
     let Ok(file) = std::fs::File::open(script_path) else {
         return Vec::new();
     };
     let mut reader = std::io::BufReader::new(file);
     for line_no in 0..3 {
-        let mut buf = Vec::new();
-        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+        let mut line = Vec::new();
+        if (&mut reader)
+            .take(FGETS_BYTES)
+            .read_until(b'\n', &mut line)
+            .unwrap_or(0)
+            == 0
+        {
             break;
         }
         if line_no == 0 {
             continue;
         }
-        let Ok(line) = std::str::from_utf8(&buf) else {
-            break;
-        };
-        // The escript launcher splits on spaces only and stops at the newline.
-        if let Some(args) = line.strip_prefix("%%!") {
-            let args = args.strip_suffix('\n').unwrap_or(args);
+        if let Some(args) = line.strip_prefix(b"%%!") {
+            let args = args.strip_suffix(b"\n").unwrap_or(args);
             return args
-                .split(' ')
+                .split(|&byte| byte == b' ')
                 .filter(|arg| !arg.is_empty())
-                .map(String::from)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
                 .collect();
         }
     }
@@ -2661,6 +2666,25 @@ mod unit_tests {
         let script = dir.path().join("a.escript");
         std::fs::write(&script, "#!/usr/bin/env escript\n%%!  -a\tb\u{a0}c   d \n").unwrap();
         assert_eq!(parse_shebang_args(&script), vec!["-a\tb\u{a0}c", "d"]);
+    }
+
+    #[test]
+    fn parse_shebang_args_follow_the_launcher_read_boundary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("a.escript");
+        // A non-UTF-8 comment line does not hide the metadata line after it.
+        std::fs::write(
+            &script,
+            b"#!/usr/bin/env escript\n%% caf\xe9\n%%! -env K v\n",
+        )
+        .unwrap();
+        assert_eq!(parse_shebang_args(&script), vec!["-env", "K", "v"]);
+        // A comment longer than one read buffer shifts the metadata line out of range.
+        let mut long = b"#!/usr/bin/env escript\n%% ".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 1100));
+        long.extend_from_slice(b"\n%%! -env K v\n");
+        std::fs::write(&script, long).unwrap();
+        assert!(parse_shebang_args(&script).is_empty());
     }
 
     #[test]
