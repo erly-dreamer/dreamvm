@@ -241,7 +241,7 @@ stop(_State) ->
 
 const HOST_INIT_PROBE: &str = r#"-module(host_init_probe).
 -export([second_start/0, malformed_boot/0, overlapping_boot/0, killed_boot/0,
-         kill_self/0, stubborn_shutdown/1, stub/2]).
+         kill_self/0, stubborn_shutdown/1, stub/2, asking_shutdown/0, asker/2]).
 
 second_start() ->
     Init = whereis(init),
@@ -276,6 +276,25 @@ stubborn_shutdown(Timeout) ->
     Start = erlang:monotonic_time(millisecond),
     Result = dreamvm_host_init:shutdown(Timeout),
     {Result, erlang:monotonic_time(millisecond) - Start}.
+
+%% A kernel process that asks init for its status and an argument on its way out.
+asking_shutdown() ->
+    Self = self(),
+    ok = dreamvm_host_init:boot([{kernel_process, asker, {host_init_probe, asker, [asker, Self]}}]),
+    Result = dreamvm_host_init:shutdown(5000),
+    Asked = receive {asked, Status, Arg} -> {Status, Arg} after 0 -> not_asked end,
+    {Result, Asked}.
+
+asker(Name, Collector) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+                        register(Name, self()),
+                        Parent ! {Name, up},
+                        receive {'EXIT', _, shutdown} ->
+                            Collector ! {asked, init:get_status(), init:get_argument(no_such_flag)}
+                        end
+                end),
+    receive {Name, up} -> Pid end.
 
 %% A kernel process that stops `Delay` ms after init's shutdown request, or never.
 stub(Name, Delay) ->
@@ -372,5 +391,20 @@ fn init_shutdown_timeout_bounds_the_whole_kernel_walk() {
         "the kernel walk took {elapsed_ms} ms"
     );
     // The shutdown killed every other process, so the VM's own stop has nothing to drain.
+    let _ = vm.stop_blocking();
+}
+
+/// A kernel process that asks init something while init shuts it down gets its answer, as
+/// OTP's init answers requests while it waits for each kernel process to stop.
+#[test]
+fn init_answers_requests_while_it_shuts_the_kernel_down() {
+    let vm = probe_vm();
+    let (result, (status, argument)): (Atom, ((Atom, Atom), Atom)) = vm
+        .node()
+        .eval_blocking::<i64, _>("host_init_probe", "asking_shutdown", &[], TIMEOUT)
+        .expect("shutdown returns with the kernel process's answers");
+    assert_eq!(result, atom("ok"));
+    assert_eq!(status, (atom("stopping"), atom("started")));
+    assert_eq!(argument, atom("error"));
     let _ = vm.stop_blocking();
 }

@@ -49,12 +49,12 @@ request(Request) ->
 init(Flags, Plain) ->
     process_flag(trap_exit, true),
     loop(#{flags => Flags, plain => Plain, kernel => [], configfd => #{},
-           script_name => {[], []}}).
+           script_name => {[], []}, status => {started, started}}).
 
 loop(State) ->
     receive
         {stop, Reason} ->
-            shutdown_kernel(State, infinity),
+            _ = shutdown_kernel(State, infinity),
             %% The host stops the VM, this process included.
             ok = '__dreamvm_host':halt_vm(halt_status(Reason)),
             receive after infinity -> ok end;
@@ -67,14 +67,17 @@ loop(State) ->
         {From, Request} when is_pid(From) ->
             loop(handle(From, Request, State));
         Io when element(1, Io) =:= io_request ->
-            %% Processes whose group leader is init print through `user`.
-            case whereis(user) of
-                undefined -> ok;
-                User -> User ! Io
-            end,
+            forward_io(Io),
             loop(State);
         _ ->
             loop(State)
+    end.
+
+%% Processes whose group leader is init print through `user`.
+forward_io(Io) ->
+    case whereis(user) of
+        undefined -> ok;
+        User -> User ! Io
     end.
 
 handle(From, get_arguments, #{flags := Flags} = State) ->
@@ -89,8 +92,8 @@ handle(From, {get_argument, Flag}, #{flags := Flags} = State) ->
 handle(From, get_plain_arguments, #{plain := Plain} = State) ->
     From ! {init, Plain},
     State;
-handle(From, get_status, State) ->
-    From ! {init, {started, started}},
+handle(From, get_status, #{status := Status} = State) ->
+    From ! {init, Status},
     State;
 handle(From, {notify_when_started, _Pid}, State) ->
     From ! {init, started},
@@ -139,8 +142,8 @@ handle(From, {boot, Script}, State) ->
                             Init ! {boot_done, self(), Result}
                     end),
     State#{boot => {From, BootPid, MRef, Script}};
-handle(From, {shutdown, Timeout}, State) ->
-    Result = shutdown_kernel(State, Timeout),
+handle(From, {shutdown, Timeout}, State0) ->
+    {Result, State} = shutdown_kernel(State0, Timeout),
     %% As init's kill_all_pids/2 before halt: the VM is ending, so every
     %% other process goes, including the preloaded-process stand-ins.
     [exit(Pid, kill) || Pid <- erlang:processes(), Pid =/= self(), Pid =/= From],
@@ -170,34 +173,55 @@ boot_down(_MRef, _BootPid, _Reason, State) ->
 %% the logger gets {'EXIT', init, shutdown} and is awaited; the logger is
 %% then killed. As init's single shutdown timer, Timeout bounds the whole
 %% walk, and the processes not yet reached when it expires get no request.
-shutdown_kernel(#{kernel := Kernel}, Timeout) ->
+%% From here on init reports the status {stopping, started}, as init.erl's
+%% stop/2 does. Returns {ok | timeout, State}.
+shutdown_kernel(#{kernel := Kernel} = State0, Timeout) ->
     Deadline = case Timeout of
                    infinity -> infinity;
                    _ -> erlang:monotonic_time(millisecond) + Timeout
                end,
-    Result = lists:foldl(
-               fun({logger, _, _}, Acc) -> Acc;
-                  ({_Name, Pid, BootPid}, ok) -> shutdown_kernel_pid(Pid, BootPid, Deadline);
-                  (_, Acc) -> Acc
-               end, ok, Kernel),
+    {Result, State} =
+        lists:foldl(
+          fun({logger, _, _}, Acc) -> Acc;
+             ({_Name, Pid, BootPid}, {ok, S}) -> shutdown_kernel_pid(Pid, BootPid, Deadline, S);
+             (_, Acc) -> Acc
+          end, {ok, State0#{status := {stopping, started}}}, Kernel),
     [exit(Pid, kill) || {logger, Pid, _} <- Kernel],
-    Result.
+    {Result, State}.
 
 %% A kernel process treats {'EXIT', Parent, shutdown} from its boot process
 %% as the order to terminate.
-shutdown_kernel_pid(Pid, BootPid, Deadline) ->
+shutdown_kernel_pid(Pid, BootPid, Deadline, State) ->
     Ref = erlang:monitor(process, Pid),
     Pid ! {'EXIT', BootPid, shutdown},
+    shutdown_wait(Pid, Ref, Deadline, State).
+
+%% init.erl's shutdown_loop/4: a process on its way out may still ask init
+%% something, so requests are answered while it is awaited. Another stop
+%% request changes nothing. Boot and shutdown requests from the host wait
+%% for the loop.
+shutdown_wait(Pid, Ref, Deadline, State) ->
     Remaining = case Deadline of
                     infinity -> infinity;
                     _ -> max(0, Deadline - erlang:monotonic_time(millisecond))
                 end,
     receive
-        {'DOWN', Ref, process, Pid, _} -> ok
+        {'DOWN', Ref, process, Pid, _} ->
+            {ok, State};
+        {stop, _} ->
+            shutdown_wait(Pid, Ref, Deadline, State);
+        {From, Request} when is_pid(From),
+                              (not is_tuple(Request) orelse
+                               (element(1, Request) =/= boot andalso
+                                element(1, Request) =/= shutdown)) ->
+            shutdown_wait(Pid, Ref, Deadline, handle(From, Request, State));
+        Io when element(1, Io) =:= io_request ->
+            forward_io(Io),
+            shutdown_wait(Pid, Ref, Deadline, State)
     after Remaining ->
         erlang:demonitor(Ref, [flush]),
         exit(Pid, kill),
-        timeout
+        {timeout, State}
     end.
 
 %% init.erl's make_permanent/4: `false` keeps a flag, a file name replaces it.
