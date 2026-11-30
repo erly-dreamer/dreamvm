@@ -3125,8 +3125,18 @@ fn raise_reg_badarg(
 /// `erlang:trace/3`; `Some((weak_id, tracer))` a dynamic one with its tracer.
 type TraceSessionArg = Option<(i64, Option<RawWord>)>;
 
-/// A process's flag bits for a flag name `erts_trace_flag2bit` knows; the port-only
-/// and `scheduler_id` flags have none.
+/// Every process flag bit, as `all` sets them (`TRACEE_FLAGS`, erl_bif_trace.c).
+const TF_ALL: u32 = actor_trace_flags::TF_ACTIVE_MASK
+    | actor_trace_flags::TF_INHERIT_MASK
+    | actor_trace_flags::TF_TS_MASK
+    | actor_trace_flags::TF_ARITY
+    | actor_trace_flags::TF_RETURN_TO
+    | actor_trace_flags::TF_SILENT
+    | actor_trace_flags::TF_SCHED_NO
+    | TF_RUNNING_PORTS;
+
+/// A process's flag bits for a flag name `erts_trace_flag2bit` knows; the
+/// port-only flags have none.
 fn trace_flag_mask(name: &str) -> u32 {
     use actor_trace_flags as tf;
     match name {
@@ -3150,7 +3160,7 @@ fn trace_flag_mask(name: &str) -> u32 {
         "timestamp" => tf::TF_TS_NOW,
         "monotonic_timestamp" => tf::TF_TS_MONO,
         "strict_monotonic_timestamp" => tf::TF_TS_STRICT,
-        "all" => tf::TF_ACTIVE_MASK | tf::TF_INHERIT_MASK | tf::TF_TS_NOW,
+        "all" => TF_ALL,
         _ => 0,
     }
 }
@@ -3221,13 +3231,11 @@ fn eval_erlang_trace(
                     Some("badopt"),
                 ));
             };
+            // Timestamp kinds accumulate like every other flag; an event
+            // takes the first of `timestamp`, `strict_monotonic_timestamp` and
+            // `monotonic_timestamp` that is set.
             otp_mask |= bit;
-            let flag = trace_flag_mask(name.as_str());
-            if (flag & actor_trace_flags::TF_TS_MASK) != 0 && name != "all" {
-                mask = (mask & !actor_trace_flags::TF_TS_MASK) | flag;
-            } else {
-                mask |= flag;
-            }
+            mask |= trace_flag_mask(name.as_str());
             continue;
         }
         let kv = env

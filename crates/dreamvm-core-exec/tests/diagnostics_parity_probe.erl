@@ -5,7 +5,7 @@
 -export([error_args/0, backtrace_depth_cap/0, ets_count/0, system_version/0,
          system_architecture/0, system_logger_readback/0,
          trace_modifiers_keep_tracer/0, seq_trace_timestamps/0,
-         receive_trace_large_message/0]).
+         receive_trace_large_message/0, trace_flag_updates/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -189,3 +189,26 @@ receive_extra(P) ->
 
 seq(0) -> [];
 seq(N) -> seq(N - 1) ++ [N].
+
+%% `all` covers the modifier flags too, and timestamp kinds accumulate.
+trace_flag_updates() ->
+    {[], false} = flags_after([{true, [send, silent]}, {false, [all]}]),
+    {[monotonic_timestamp, send, timestamp], true} =
+        flags_after([{true, [send, timestamp]}, {true, [monotonic_timestamp]}]),
+    {[monotonic_timestamp, send], true} =
+        flags_after([{true, [send, timestamp]}, {true, [monotonic_timestamp]},
+                     {false, [timestamp]}]),
+    {[send, strict_monotonic_timestamp, timestamp], true} =
+        flags_after([{true, [send, strict_monotonic_timestamp, timestamp]}]),
+    {All, true} = flags_after([{true, [all]}]),
+    true = [arity, monotonic_timestamp, return_to, scheduler_id, silent,
+            strict_monotonic_timestamp, timestamp] -- All =:= [],
+    true.
+
+flags_after(Steps) ->
+    Tracer = spawn(fun sink/0),
+    P = spawn(fun sink/0),
+    [erlang:trace(P, How, Flags ++ [{tracer, Tracer} || How])
+     || {How, Flags} <- Steps],
+    {flags, Flags} = erlang:trace_info(P, flags),
+    {usort(Flags), erlang:trace_info(P, tracer) =:= {tracer, Tracer}}.

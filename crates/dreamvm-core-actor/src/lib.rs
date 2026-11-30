@@ -2030,9 +2030,6 @@ fn update_trace_entry(
     default_tracer: RawWord,
 ) {
     if how {
-        if (mask & actor_trace_flags::TF_TS_MASK) != 0 {
-            *flags &= !actor_trace_flags::TF_TS_MASK;
-        }
         *flags |= mask;
         if let Some(tr) = explicit_tracer {
             *tracer = Some(tr);
