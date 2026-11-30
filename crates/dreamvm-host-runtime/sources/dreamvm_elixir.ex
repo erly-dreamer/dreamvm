@@ -30,10 +30,11 @@ defmodule DreamVM do
   def resource_info, do: :dreamvm.resource_info()
 
   @doc """
-  Returns runtime resource usage counters for `target`.
+  Returns the live count for resource `label`, or `:undefined` when no
+  resource type is registered under that label.
   """
-  @spec resource_info(term()) :: term()
-  def resource_info(target), do: :dreamvm.resource_info(target)
+  @spec resource_info(atom()) :: non_neg_integer() | :undefined
+  def resource_info(label), do: :dreamvm.resource_info(label)
 
   @doc """
   Returns blocking pool queue depth and worker statistics.
@@ -142,9 +143,11 @@ defmodule DreamVM.Native do
   def resource_info, do: :dreamvm_native.resource_info()
 
   @doc """
-  Returns native resource counters for `label`.
+  Returns the live and leaked-destructor counts for native resource `label`, or
+  `:undefined` when no resource type is registered under that label.
   """
-  @spec resource_info(term()) :: term()
+  @spec resource_info(atom()) ::
+          %{live: non_neg_integer(), leaked_destructors: non_neg_integer()} | :undefined
   def resource_info(label), do: :dreamvm_native.resource_info(label)
 end
 
@@ -153,7 +156,7 @@ defmodule DreamVM.Sim do
   Idiomatic Elixir facade over DREAM's deterministic `:dreamvm_sim` cluster and fault simulator.
   """
 
-  @compile {:no_warn_undefined, [:dreamvm_sim, {:dreamvm_sim, :clear_fs_faults, 0}]}
+  @compile {:no_warn_undefined, [:dreamvm_sim]}
 
   @doc """
   Returns `true` when running inside deterministic simulation mode.
