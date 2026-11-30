@@ -216,45 +216,22 @@ impl RawInflate {
     }
 }
 
-/// Decompresses `input` into a buffer prefixed with `131` (`ETF_VERSION_MAGIC`),
-/// verifying exact `expected_uncompressed_len` and returning `(bytes, total_in)`.
-pub(crate) fn etf_zlib_decompress(
-    input: &[u8],
-    expected_uncompressed_len: usize,
-) -> Option<(Vec<u8>, usize)> {
-    const ETF_VERSION_MAGIC: u8 = 131;
-    let mut dec = Inflate::new(true, 15);
-    let mut out = Vec::with_capacity(1 + expected_uncompressed_len.min(65_536));
-    out.push(ETF_VERSION_MAGIC);
-    let mut offset = 0usize;
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let in_before = dec.total_in();
-        let out_before = dec.total_out();
-        let status = dec
-            .decompress(&input[offset..], &mut buf, InflateFlush::NoFlush)
-            .ok()?;
-        let consumed = (dec.total_in() - in_before) as usize;
-        let produced = (dec.total_out() - out_before) as usize;
-        offset += consumed;
-        if out.len() - 1 + produced > expected_uncompressed_len {
-            return None;
-        }
-        out.extend_from_slice(&buf[..produced]);
-        if status == Status::StreamEnd {
-            return (out.len() == 1 + expected_uncompressed_len)
-                .then_some((out, dec.total_in() as usize));
-        }
-        if consumed == 0 && produced == 0 {
-            return None;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zlib_deflate::etf_zlib_compress;
+    use crate::zlib_deflate::{DeflateFlush, DeflateStepStatus, RawDeflate};
+
+    /// One zlib-framed stream (`windowBits = 15`) holding `input`.
+    fn zlib_compress(input: &[u8]) -> Vec<u8> {
+        let mut enc = RawDeflate::new(6, 15, 8, 0).expect("zlib deflate");
+        let mut out = vec![0u8; input.len() + 64];
+        let step = enc
+            .step(input, &mut out, DeflateFlush::Finish)
+            .expect("deflate step");
+        assert_eq!(step.status, DeflateStepStatus::StreamEnd);
+        out.truncate(step.produced);
+        out
+    }
 
     #[test]
     fn exact_window_modes_and_bounded_steps_decode_cleanly() {
@@ -265,7 +242,7 @@ mod tests {
         assert_eq!(RawInflate::new(7).err(), Some(InflateInitError::Stream));
 
         let input: Vec<u8> = (0..200).map(|index| (index * 17) as u8).collect();
-        let compressed = etf_zlib_compress(&input, 6).expect("compress");
+        let compressed = zlib_compress(&input);
         let mut decoder = RawInflate::new(15).unwrap();
         let mut decoded = Vec::new();
         let mut offset = 0;
@@ -295,8 +272,6 @@ mod tests {
 
     #[test]
     fn auto_window_caps_dictionary_readback_to_zlib_header_window() {
-        use crate::zlib_deflate::{DeflateFlush, RawDeflate};
-
         let payload = b"0123456789abcdef".repeat(200);
         let mut enc = RawDeflate::new(6, 9, 8, 0).expect("wbits=9 deflate");
         let mut comp = vec![0u8; 4096];
@@ -321,7 +296,7 @@ mod tests {
 
             // Reset restores the automatic window cap for a subsequent larger stream.
             dec.reset();
-            let comp15 = etf_zlib_compress(&payload, 6).expect("wbits=15 compress");
+            let comp15 = zlib_compress(&payload);
             let s3 = dec.step(&comp15, &mut out).expect("wbits=15 inflate");
             assert_eq!(s3.produced, payload.len());
             let dlen15 = dec.get_dictionary(&mut dict);

@@ -831,7 +831,7 @@ mod tests {
         for (m, f, a) in [
             ("erlang", "hd", 1),
             ("erlang", "phash2", 2),
-            ("erlang", "binary_to_term", 1),
+            ("erlang", "iolist_to_binary", 1),
             ("lists", "reverse", 2),
             ("maps", "put", 3),
             ("binary", "part", 3),

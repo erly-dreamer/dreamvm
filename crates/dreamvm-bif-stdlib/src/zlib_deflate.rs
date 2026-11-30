@@ -501,37 +501,6 @@ impl RawDeflate {
     }
 }
 
-/// Compresses `input` with zlib framing at `level` (`1..=9`) for `term_to_binary/2 [compressed]`.
-pub(crate) fn etf_zlib_compress(input: &[u8], level: u8) -> Option<Vec<u8>> {
-    let lvl = i32::from(level.clamp(1, 9));
-    let mut enc = Deflate::new(lvl, true, 15);
-    let mut out = Vec::with_capacity(input.len().min(4096) + 32);
-    let mut offset = 0usize;
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let in_before = enc.total_in();
-        let out_before = enc.total_out();
-        let flush = if offset == input.len() {
-            RsFlush::Finish
-        } else {
-            RsFlush::NoFlush
-        };
-        let status = enc.compress(&input[offset..], &mut buf, flush).ok()?;
-        let consumed = (enc.total_in() - in_before) as usize;
-        let produced = (enc.total_out() - out_before) as usize;
-        offset += consumed;
-        out.extend_from_slice(&buf[..produced]);
-        if status == Status::StreamEnd {
-            return Some(out);
-        }
-        if consumed == 0 && produced == 0 && status == Status::BufError && offset == input.len() {
-            // Finish stalled with all input consumed and zero progress: the
-            // stream cannot complete, so report failure instead of looping.
-            return None;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

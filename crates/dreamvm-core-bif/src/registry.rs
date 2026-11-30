@@ -8,17 +8,12 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use crate::sandbox::{BifVisibilityMask, SandboxSurface, TRUSTED_BIF_VISIBILITY_MASK};
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
-use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
     read_binary_bytes_any_offset,
 };
 use dreamvm_core_heap::bs_create::MAX_BS_CREATE_BYTES;
 use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
-use dreamvm_core_heap::etf_wire::{
-    ETF_VERSION_MAGIC, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, ResolveLocalFunFn,
-    VmIdentity, decode_etf_v131_to_heap, encode_etf_v131_with_funs,
-};
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::flatmap::{
     alloc_flatmap_keys, alloc_flatmap_sharing_keys, alloc_flatmap_with_descriptor_raw,
@@ -217,30 +212,6 @@ static PARKING_SLOTS: LazyLock<Box<[bool]>> = LazyLock::new(|| {
     parks
 });
 
-/// Compression callback signature for [`EtfZlibCodec`].
-pub type EtfZlibCompressFn = fn(input: &[u8], level: u8) -> Option<Vec<u8>>;
-/// Decompression callback signature for [`EtfZlibCodec`].
-pub type EtfZlibDecompressFn =
-    fn(input: &[u8], expected_uncompressed_len: usize) -> Option<(Vec<u8>, usize)>;
-
-/// Optional zlib codec hook for `term_to_binary/2 [compressed]` and compressed `binary_to_term/1,2`,
-/// registered by `dreamvm-bif-stdlib`.
-#[derive(Clone, Copy)]
-pub struct EtfZlibCodec {
-    /// Compresses `input` at `level` (`1..=9`) with zlib framing.
-    pub compress: EtfZlibCompressFn,
-    /// Decompresses `input` into a buffer starting with `ETF_VERSION_MAGIC`, verifying exact
-    /// `expected_uncompressed_len`, returning `(decompressed_with_magic, bytes_consumed)`.
-    pub decompress: EtfZlibDecompressFn,
-}
-
-static ETF_ZLIB_CODEC: OnceLock<EtfZlibCodec> = OnceLock::new();
-
-/// Registers the process-wide zlib codec used by `term_to_binary/2` / `binary_to_term/1,2`.
-pub fn register_etf_zlib_codec(codec: EtfZlibCodec) {
-    let _ = ETF_ZLIB_CODEC.set(codec);
-}
-
 /// Optional yielding-BIF hooks registered by `dreamvm-bif-stdlib` for large
 /// `erlang:iolist_to_binary/1`, `lists:reverse/2`, and `maps:merge/2` inputs.
 #[derive(Clone, Copy)]
@@ -419,30 +390,6 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
         name: "binary_part",
         arity: 3,
         func: cbif_binary_part_3,
-    },
-    CoreBifEntry {
-        module: "erlang",
-        name: "term_to_binary",
-        arity: 1,
-        func: cbif_erlang_term_to_binary_1,
-    },
-    CoreBifEntry {
-        module: "erlang",
-        name: "term_to_binary",
-        arity: 2,
-        func: cbif_erlang_term_to_binary_2,
-    },
-    CoreBifEntry {
-        module: "erlang",
-        name: "binary_to_term",
-        arity: 1,
-        func: cbif_erlang_binary_to_term_1,
-    },
-    CoreBifEntry {
-        module: "erlang",
-        name: "binary_to_term",
-        arity: 2,
-        func: cbif_erlang_binary_to_term_2,
     },
     // --- `lists:*` ---
     CoreBifEntry {
@@ -2860,243 +2807,6 @@ fn binary_copy_impl<'call>(
     }
 }
 
-// ============================================================================
-// `erlang:term_to_binary/1,2` & `erlang:binary_to_term/1,2` (`etf_wire`)
-// ============================================================================
-
-const ETF_TAG_COMPRESSED: u8 = 80;
-
-fn cbif_erlang_term_to_binary_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    term_to_binary_with_fun_resolver(env, args[0].raw(), None, None)
-}
-
-fn cbif_erlang_term_to_binary_2<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    term_to_binary_with_fun_resolver(env, args[0].raw(), Some(args[1].raw()), None)
-}
-
-pub fn term_to_binary_with_fun_resolver<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    term: RawWord,
-    opts_list: Option<RawWord>,
-    resolve_fun: Option<ResolveLocalFunFn<'_>>,
-) -> BifRet<'call> {
-    let mut enc_opts = EtfEncodeOpts::default();
-    let mut compress_level: Option<u32> = None;
-
-    if let Some(mut cur) = opts_list {
-        while cur.tag() == TAG_CONS {
-            let Some(pair) = env
-                .ctx
-                .heap
-                .object_tail(cur, TAG_CONS)
-                .and_then(|s| s.get(..2))
-            else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            let opt = pair[0];
-            cur = pair[1];
-            if let Some(a_id) = opt.as_atom() {
-                match env.atoms.resolve(a_id).as_deref() {
-                    Some("deterministic") => enc_opts.deterministic = true,
-                    Some("compressed") => compress_level = Some(6),
-                    Some("local") => {}
-                    _ => return BifRet::err(BifErr::BadArg),
-                }
-            } else if let Some(tup) = env.ctx.heap.object_tail(opt, TAG_TUPLE)
-                && tup.first().is_some_and(|h| {
-                    (h.0 & HDR_SUBTAG_MASK) == HDR_TUPLE && RawWord::header_payload(h.0) == 2
-                })
-                && let Some(k_id) = tup.get(1).and_then(|w| w.as_atom())
-                && let Some(val_i) = tup.get(2).and_then(|w| w.as_small())
-            {
-                match env.atoms.resolve(k_id).as_deref() {
-                    Some("compressed") if (0..=9).contains(&val_i) => {
-                        compress_level = Some(val_i as u32);
-                    }
-                    Some("minor_version") if (0..=2).contains(&val_i) => {}
-                    _ => return BifRet::err(BifErr::BadArg),
-                }
-            } else {
-                return BifRet::err(BifErr::BadArg);
-            }
-        }
-        if !cur.is_nil() {
-            return BifRet::err(BifErr::BadArg);
-        }
-    }
-
-    let local_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
-    let encoded = match encode_etf_v131_with_funs(
-        &env.ctx.heap,
-        term,
-        env.atoms,
-        &env.ets.nodes,
-        &local_id,
-        enc_opts,
-        resolve_fun,
-    ) {
-        Ok(bytes) => bytes,
-        Err(EtfEncodeErr::SystemLimit) => return BifRet::err(BifErr::SystemLimit),
-        Err(_) => return BifRet::err(BifErr::BadArg),
-    };
-
-    let final_bytes = match compress_level {
-        Some(lvl) if lvl > 0 && encoded.len() > 1 => {
-            let body = &encoded[1..];
-            let Ok(uncomp_len32) = u32::try_from(body.len()) else {
-                return BifRet::err(BifErr::SystemLimit);
-            };
-            if let Some(codec) = ETF_ZLIB_CODEC.get()
-                && let Some(zbytes) = (codec.compress)(body, lvl.min(9) as u8)
-                && 5 + zbytes.len() < body.len()
-            {
-                let mut out = Vec::with_capacity(6 + zbytes.len());
-                out.push(ETF_VERSION_MAGIC);
-                out.push(ETF_TAG_COMPRESSED);
-                out.extend_from_slice(&uncomp_len32.to_be_bytes());
-                out.extend_from_slice(&zbytes);
-                out
-            } else {
-                encoded
-            }
-        }
-        _ => encoded,
-    };
-
-    let Ok(bin) = dreamvm_core_heap::binary::try_alloc_binary_raw(&mut env.ctx.heap, &final_bytes)
-    else {
-        return BifRet::err(BifErr::SystemLimit);
-    };
-    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
-}
-
-fn cbif_erlang_binary_to_term_1<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    binary_to_term_impl(env, args[0].raw(), None)
-}
-
-fn cbif_erlang_binary_to_term_2<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    binary_to_term_impl(env, args[0].raw(), Some(args[1].raw()))
-}
-
-fn binary_to_term_impl<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    bin_word: RawWord,
-    opts_list: Option<RawWord>,
-) -> BifRet<'call> {
-    let mut dec_opts = EtfDecodeOpts::default();
-    if env.sandbox_surface.forces_safe_binary_to_term() {
-        dec_opts.safe = true;
-    }
-    if let Some(mut cur) = opts_list {
-        while cur.tag() == TAG_CONS {
-            let Some(pair) = env
-                .ctx
-                .heap
-                .object_tail(cur, TAG_CONS)
-                .and_then(|s| s.get(..2))
-            else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            let opt = pair[0];
-            cur = pair[1];
-            let Some(a_id) = opt.as_atom() else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            match env.atoms.resolve(a_id).as_deref() {
-                Some("safe") => dec_opts.safe = true,
-                Some("used") => dec_opts.used = true,
-                _ => return BifRet::err(BifErr::BadArg),
-            }
-        }
-        if !cur.is_nil() {
-            return BifRet::err(BifErr::BadArg);
-        }
-    }
-
-    let raw_bytes: Option<Vec<u8>> = {
-        let read = env.turn_read();
-        read_binary_bytes_any_offset(&read, read.brand(bin_word))
-    };
-    let Some(bytes) = raw_bytes else {
-        return BifRet::err(BifErr::BadArg);
-    };
-
-    let local_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
-    if bytes.len() >= 6 && bytes[0] == ETF_VERSION_MAGIC && bytes[1] == ETF_TAG_COMPRESSED {
-        let uncomp_len = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
-        if uncomp_len > dec_opts.max_bytes {
-            return BifRet::err(BifErr::BadArg);
-        }
-        let Some(codec) = ETF_ZLIB_CODEC.get() else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let Some((inflated, total_in)) = (codec.decompress)(&bytes[6..], uncomp_len) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        if inflated.len() != 1 + uncomp_len || inflated.first() != Some(&ETF_VERSION_MAGIC) {
-            return BifRet::err(BifErr::BadArg);
-        }
-        let inner_used = 6 + total_in;
-        let mut inner_opts = dec_opts;
-        inner_opts.used = false;
-        return match decode_etf_v131_to_heap(
-            &inflated,
-            &mut env.ctx.heap,
-            env.atoms,
-            &env.ets.nodes,
-            &local_id,
-            Some(env.resources),
-            inner_opts,
-        ) {
-            Ok(decoded) if decoded.bytes_consumed == inflated.len() => {
-                if dec_opts.used {
-                    let used_w = from_u64(&mut env.ctx.heap, inner_used as u64);
-                    let tup = env.ctx.heap.alloc_tuple2(decoded.root, used_w);
-                    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
-                } else {
-                    BifRet::ok(BifVal::from_raw_unchecked_call(decoded.root))
-                }
-            }
-            Err(EtfDecodeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
-            _ => BifRet::err(BifErr::BadArg),
-        };
-    }
-
-    match decode_etf_v131_to_heap(
-        &bytes,
-        &mut env.ctx.heap,
-        env.atoms,
-        &env.ets.nodes,
-        &local_id,
-        Some(env.resources),
-        dec_opts,
-    ) {
-        Ok(decoded) => {
-            if dec_opts.used {
-                let used_w = from_u64(&mut env.ctx.heap, decoded.bytes_consumed as u64);
-                let tup = env.ctx.heap.alloc_tuple2(decoded.root, used_w);
-                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
-            } else {
-                BifRet::ok(BifVal::from_raw_unchecked_call(decoded.root))
-            }
-        }
-        Err(EtfDecodeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
-        Err(_) => BifRet::err(BifErr::BadArg),
-    }
-}
-
 fn cbif_erlang_make_fun_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
@@ -3618,38 +3328,6 @@ mod adaptive_cost_tests {
         fn snapshot_costs_for_test(&self) -> (u16, u16) {
             Self::unpack_cost(self.packed_cost.load(Ordering::Relaxed))
         }
-    }
-
-    #[test]
-    fn binary_to_term_impl_enforces_safe_atoms_under_pure_script() {
-        use crate::sandbox::{BifVisibilityMask, SandboxSurface};
-
-        let atoms = AtomTable::with_bootstrap();
-        let ets = EtsRegistry::new();
-        let mut owner = RegionOwner::with_capacity(4096, 0);
-
-        // ETF encoding of an unseen atom `"s4a_registry_unseen_atom"`.
-        let mut etf = vec![131, 100, 0, 24];
-        etf.extend_from_slice(b"s4a_registry_unseen_atom");
-
-        let _ = owner.with_bif_ctx(|ctx| {
-            let bin = alloc_binary_raw(&mut ctx.heap, &etf);
-            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            env.sandbox_surface = SandboxSurface::PureScript;
-            env.bif_visibility = BifVisibilityMask::for_surface(SandboxSurface::PureScript);
-
-            let res = super::binary_to_term_impl(&mut env, bin, None);
-            assert!(matches!(res.into_result(), Err(BifErr::BadArg)));
-        });
-        assert!(atoms.lookup("s4a_registry_unseen_atom").is_none());
-
-        let _ = owner.with_bif_ctx(|ctx| {
-            let bin = alloc_binary_raw(&mut ctx.heap, &etf);
-            let mut env = CoreBifEnv::with_defaults(ctx, RawWord::pid(1, 0), &atoms, &ets);
-            let res = super::binary_to_term_impl(&mut env, bin, None);
-            assert!(res.into_result().is_ok());
-        });
-        assert!(atoms.lookup("s4a_registry_unseen_atom").is_some());
     }
 
     inventory::submit! {

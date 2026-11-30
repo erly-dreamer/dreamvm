@@ -28,9 +28,8 @@ pub use declaration::BifDeclaration;
 pub use registry::{
     AdaptiveBifStats, CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifParksCaller,
     CoreBifRegistration, CoreBifRegistry, CoreBifTableContribution, CoreYieldingHooks,
-    EtfZlibCodec, FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS,
-    TARGET_NS_PER_RED, WARMUP_STAGE_WARMED, register_core_yielding_hooks, register_etf_zlib_codec,
-    term_to_binary_with_fun_resolver,
+    FairnessWarningNotice, MAX_ADAPTIVE_BIF_REDS, SLICE_OVERRUN_THRESHOLD_NS, TARGET_NS_PER_RED,
+    WARMUP_STAGE_WARMED, register_core_yielding_hooks,
 };
 pub use sandbox::{
     AllowedModules, BIF_VISIBILITY_DYNAMIC_BIT, BIF_VISIBILITY_MAX_STATIC_SLOTS, BifVisibilityMask,

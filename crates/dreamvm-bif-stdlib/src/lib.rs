@@ -77,10 +77,6 @@ fn register_stdlib_hooks() {
     static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     ONCE.get_or_init(|| {
         oracle_bifs::ensure_compiled_pattern_serializer_registered();
-        dreamvm_core_bif::register_etf_zlib_codec(dreamvm_core_bif::EtfZlibCodec {
-            compress: zlib_deflate::etf_zlib_compress,
-            decompress: zlib_inflate::etf_zlib_decompress,
-        });
         dreamvm_core_bif::register_core_yielding_hooks(dreamvm_core_bif::CoreYieldingHooks {
             is_whole_byte_bitstring: yielding_iodata::is_whole_byte_bitstring,
             list_to_binary: yielding_iodata::list_to_binary,
