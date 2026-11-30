@@ -1,8 +1,7 @@
 //! Direct zero-AST conversion between Rust values and BEAM terms.
 //!
 //! [`Encode`] ([`BeamEncode`]) writes Rust values directly into a monomorphic
-//! [`TermSink`] (`BifCtxSink`, `HeapMutSink`, `InlineWordsSink`, or
-//! `DetachedTermSlab`). [`Decode`] ([`BeamDecode`]) reads values directly from
+//! [`TermSink`] (`BifCtxSink`, `HeapMutSink`, or `DetachedTermSlab`). [`Decode`] ([`BeamDecode`]) reads values directly from
 //! a `'turn`-branded [`TurnDecoder`] with `FlatMapFieldCache` 1-slot inline
 //! caching and zero-copy `&'turn str` / `&'turn [u8]` binary borrows.
 //!

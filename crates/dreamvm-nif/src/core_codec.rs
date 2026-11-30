@@ -9,11 +9,8 @@
 //! - [`BifCtxSink`]: writes directly into a live `BifCtx<'call>` young heap (or
 //!   `OverflowScratch` when young capacity is full).
 //! - [`HeapMutSink`]: writes directly into a `HeapMut` (`RegionOwner`).
-//! - [`InlineWordsSink`] / [`InlineWords`]: packs immediates and small compound
-//!   values (`<= 32` bytes / `4` words) inline on the stack with zero heap
-//!   allocations.
-//! - [`encode_to_detached_slab`] / [`encode_inline_or_slab`]: materializes larger
-//!   values directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`].
+//! - [`encode_to_detached_slab`]: materializes values directly into a
+//!   self-contained `SPACE_DETACHED` [`DetachedTermSlab`].
 //!
 //! On the read side, [`BeamDecode`] decodes directly from [`TurnDecoder`]
 //! (`TurnRead<'a, 'turn>`) with:
@@ -54,7 +51,7 @@ use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
-    TurnRead, alloc_tracked_bin_box, decode_header_layout, pack_bytes_le_into_slice,
+    TurnRead, alloc_tracked_bin_box, decode_header_layout,
 };
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
 use dreamvm_core_word::erly_bridge::{
@@ -104,8 +101,9 @@ pub enum CoreEncodeError {
     NonFiniteFloat,
     /// Container or integer exceeds VM representation bounds.
     SystemLimit,
-    /// [`InlineWordsSink`] (`4` words / `32` bytes) was exceeded; callers such
-    /// as [`encode_inline_or_slab`] fall back to [`DetachedTermSlab`].
+    /// The sink cannot hold this term, for example a compound value written to
+    /// an immediate-only import-argument slot; callers fall back to a
+    /// [`DetachedTermSlab`].
     InlineCapacityExceeded,
     /// Encoding a resource handle requires a [`ColdResourceTable`] on the sink.
     MissingResourceTable,
@@ -119,7 +117,7 @@ impl fmt::Display for CoreEncodeError {
             Self::AtomTooLong => f.write_str("atom exceeds 255 Unicode scalar values"),
             Self::NonFiniteFloat => f.write_str("BEAM floats must be finite"),
             Self::SystemLimit => f.write_str("term exceeds BEAM system_limit"),
-            Self::InlineCapacityExceeded => f.write_str("term exceeds 32-byte InlineWords budget"),
+            Self::InlineCapacityExceeded => f.write_str("term does not fit the target sink"),
             Self::MissingResourceTable => {
                 f.write_str("encoding a resource requires a ColdResourceTable")
             }
@@ -1120,7 +1118,7 @@ fn describe_word_kind<'a, 'turn>(
 }
 
 // ---------------------------------------------------------------------------
-// TermSink & Concrete Monomorphic Sinks (`BifCtxSink`, `HeapMutSink`, `InlineWords`, `DetachedTermSlab`)
+// TermSink & Concrete Monomorphic Sinks (`BifCtxSink`, `HeapMutSink`, `DetachedTermSlab`)
 // ---------------------------------------------------------------------------
 
 /// Mutable cold resource table target attached to a [`TermSink`].
@@ -1255,7 +1253,7 @@ pub trait TermSink {
     /// # Errors
     ///
     /// Returns [`CoreEncodeError::NonFiniteFloat`] if `val` is `NaN` or infinite,
-    /// or [`CoreEncodeError::InlineCapacityExceeded`] if an inline sink overflows.
+    /// or [`CoreEncodeError::InlineCapacityExceeded`] if the sink cannot hold a float.
     fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError>;
 
     /// Encode a byte-aligned BEAM binary (`HeapBin` `<= 64 B` or `RefcBin` `> 64 B`).
@@ -2044,385 +2042,6 @@ impl TermSink for BifCtxSink<'_, '_> {
     }
 }
 
-/// Zero-allocation stack-inline encoded payload (`[RawWord; 4]` = `32` bytes)
-/// for immediates, floats, cons pairs, 1–3 element tuples, and `<= 24`-byte
-/// inline binaries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct InlineWords {
-    /// Backing `SPACE_DETACHED` word buffer (`<= 4` words).
-    pub words: [RawWord; 4],
-    /// Number of initialized words in `words` (`0..=4`).
-    pub used: u8,
-    /// Root `RawWord` (either immediate or `SPACE_DETACHED` pointer into `words`).
-    pub root: RawWord,
-}
-
-impl InlineWords {
-    /// Open a zero-allocation [`TurnRead`] view over this inline payload.
-    pub fn with_turn_read<R>(
-        &self,
-        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
-    ) -> R {
-        let bins = OffHeapBinTable::new();
-        let slice = &self.words[..usize::from(self.used)];
-        let read = TurnRead::new([&[], &[], &[], slice], &bins);
-        let root = BrandWord::from_raw_unchecked_brand(self.root);
-        f(&read, root)
-    }
-
-    /// Copy this inline payload into `dst` (`SPACE_YOUNG` / `OverflowScratch`),
-    /// relocating any internal `SPACE_DETACHED` pointers (`0..4`) in one linear pass.
-    pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> RawWord {
-        let used = usize::from(self.used);
-        if used == 0 {
-            return self.root;
-        }
-        let top = dst.young_top;
-        if let Some(end) = top.checked_add(used)
-            && let Some(out) = dst.young.get_mut(top..end)
-        {
-            for (i, &w) in self.words[..used].iter().enumerate() {
-                out[i] = relocate_inline_word(w, SPACE_YOUNG, top);
-            }
-            dst.young_top = end;
-            return relocate_inline_word(self.root, SPACE_YOUNG, top);
-        }
-        // Young full: materialize into DetachedTermSlab / OverflowScratch via HeapMut helpers.
-        let bins = OffHeapBinTable::new();
-        let slice = &self.words[..used];
-        let read = TurnRead::new([&[], &[], &[], slice], &bins);
-        copy_inline_slow(&read, self.root, dst)
-    }
-}
-
-#[inline(always)]
-fn relocate_inline_word(w: RawWord, target_space: usize, base: usize) -> RawWord {
-    if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
-        RawWord::direct(w.tag(), target_space, base + w.ptr_index())
-    } else {
-        w
-    }
-}
-
-#[inline(never)]
-#[cold]
-fn copy_inline_slow(read: &TurnRead<'_, '_>, raw: RawWord, dst: &mut HeapMut<'_>) -> RawWord {
-    let bw = BrandWord::from_raw_unchecked_brand(raw);
-    if !raw.is_direct_ptr() || raw.ptr_space() != SPACE_DETACHED {
-        return raw;
-    }
-    if (raw.0 & TAG_MASK) == TAG_CONS {
-        if let Some((h, t)) = read.as_cons(bw) {
-            let h2 = copy_inline_slow(read, h.raw(), dst);
-            let t2 = copy_inline_slow(read, t.raw(), dst);
-            return dst.alloc_cons(h2, t2);
-        }
-    } else if (raw.0 & TAG_MASK) == TAG_TUPLE {
-        if let Some(arity) = read.tuple_arity(bw) {
-            let mut elems = Vec::with_capacity(arity);
-            for idx1 in 1..=arity {
-                if let Some(el) = read.tuple_element_1based(bw, idx1) {
-                    elems.push(copy_inline_slow(read, el.raw(), dst));
-                }
-            }
-            return dst.alloc_tuple(&elems);
-        }
-    } else if let Some(f) = read.as_float(bw) {
-        return dst.alloc_float(f);
-    } else if let Some(bv) = read_binary(read, bw) {
-        return alloc_binary_raw(dst, bv.as_slice());
-    } else if let Some(bi) = read_bigint_view(read, bw) {
-        let limbs = bi.to_limbs_vec();
-        return from_sign_and_limbs(dst, bi.is_negative, &limbs);
-    }
-    RawWord::nil()
-}
-
-/// Zero-allocation stack [`TermSink`] targeting `[RawWord; 4]` (`32` bytes).
-pub struct InlineWordsSink<'a> {
-    atoms: &'a AtomTable,
-    vm_atom_domain: u32,
-    words: [RawWord; 4],
-    used: usize,
-}
-
-impl<'a> InlineWordsSink<'a> {
-    /// Construct an empty `32`-byte stack sink.
-    #[inline(always)]
-    #[must_use]
-    pub const fn new(atoms: &'a AtomTable) -> Self {
-        Self {
-            atoms,
-            vm_atom_domain: 0,
-            words: [RawWord(0); 4],
-            used: 0,
-        }
-    }
-
-    /// Set the VM atom-table domain ID (`0` when unset).
-    #[inline(always)]
-    #[must_use]
-    pub const fn with_vm_atom_domain(mut self, domain: u32) -> Self {
-        self.vm_atom_domain = domain;
-        self
-    }
-
-    #[inline(always)]
-    fn alloc_slice(&mut self, count: usize) -> Result<(usize, &mut [RawWord]), CoreEncodeError> {
-        let base = self.used;
-        let end = base
-            .checked_add(count)
-            .ok_or(CoreEncodeError::InlineCapacityExceeded)?;
-        let dst = self
-            .words
-            .get_mut(base..end)
-            .ok_or(CoreEncodeError::InlineCapacityExceeded)?;
-        self.used = end;
-        Ok((base, dst))
-    }
-
-    /// Finalize into [`InlineWords`] given `root`.
-    #[inline(always)]
-    #[must_use]
-    pub const fn finish(self, root: RawWord) -> InlineWords {
-        InlineWords {
-            words: self.words,
-            used: self.used as u8,
-            root,
-        }
-    }
-}
-
-impl TermSink for InlineWordsSink<'_> {
-    #[inline(always)]
-    fn atoms(&self) -> &AtomTable {
-        self.atoms
-    }
-
-    #[inline(always)]
-    fn vm_atom_domain(&self) -> u32 {
-        self.vm_atom_domain
-    }
-
-    #[inline(always)]
-    fn write_i64(&mut self, val: i64) -> Result<RawWord, CoreEncodeError> {
-        if (SMALL_MIN..=SMALL_MAX).contains(&val) {
-            return Ok(RawWord::small(val));
-        }
-        let neg = val < 0;
-        let mag = val.unsigned_abs();
-        let (base, dst) = self.alloc_slice(2)?;
-        if let [h, l] = dst {
-            *h = RawWord::big_int_header(neg, 1);
-            *l = RawWord(mag);
-        }
-        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, val: u64) -> Result<RawWord, CoreEncodeError> {
-        if val <= SMALL_MAX as u64 {
-            return Ok(RawWord::small(val as i64));
-        }
-        let (base, dst) = self.alloc_slice(2)?;
-        if let [h, l] = dst {
-            *h = RawWord::big_int_header(false, 1);
-            *l = RawWord(val);
-        }
-        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-    }
-
-    fn write_i128(&mut self, val: i128) -> Result<RawWord, CoreEncodeError> {
-        if let Ok(i) = i64::try_from(val)
-            && (SMALL_MIN..=SMALL_MAX).contains(&i)
-        {
-            return Ok(RawWord::small(i));
-        }
-        let neg = val < 0;
-        let mag = val.unsigned_abs();
-        let lo = mag as u64;
-        let hi = (mag >> 64) as u64;
-        if hi == 0 {
-            let (base, dst) = self.alloc_slice(2)?;
-            if let [h, l0] = dst {
-                *h = RawWord::big_int_header(neg, 1);
-                *l0 = RawWord(lo);
-            }
-            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-        } else {
-            let (base, dst) = self.alloc_slice(3)?;
-            if let [h, l0, l1] = dst {
-                *h = RawWord::big_int_header(neg, 2);
-                *l0 = RawWord(lo);
-                *l1 = RawWord(hi);
-            }
-            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-        }
-    }
-
-    fn write_u128(&mut self, val: u128) -> Result<RawWord, CoreEncodeError> {
-        if val <= SMALL_MAX as u128 {
-            return Ok(RawWord::small(val as i64));
-        }
-        let lo = val as u64;
-        let hi = (val >> 64) as u64;
-        if hi == 0 {
-            let (base, dst) = self.alloc_slice(2)?;
-            if let [h, l0] = dst {
-                *h = RawWord::big_int_header(false, 1);
-                *l0 = RawWord(lo);
-            }
-            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-        } else {
-            let (base, dst) = self.alloc_slice(3)?;
-            if let [h, l0, l1] = dst {
-                *h = RawWord::big_int_header(false, 2);
-                *l0 = RawWord(lo);
-                *l1 = RawWord(hi);
-            }
-            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-        }
-    }
-
-    fn write_bigint(&mut self, val: &BigInt) -> Result<RawWord, CoreEncodeError> {
-        if let Ok(i) = i64::try_from(val)
-            && (SMALL_MIN..=SMALL_MAX).contains(&i)
-        {
-            return Ok(RawWord::small(i));
-        }
-        let (sign, limbs) = val.to_u64_digits();
-        if sign == Sign::NoSign || limbs.is_empty() {
-            return Ok(RawWord::small(0));
-        }
-        let (base, dst) = self.alloc_slice(1 + limbs.len())?;
-        if let Some((hdr, body)) = dst.split_first_mut() {
-            *hdr = RawWord::big_int_header(sign == Sign::Minus, limbs.len());
-            for (slot, &limb) in body.iter_mut().zip(limbs.iter()) {
-                *slot = RawWord(limb);
-            }
-        }
-        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-    }
-
-    #[inline]
-    fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError> {
-        if !val.is_finite() {
-            return Err(CoreEncodeError::NonFiniteFloat);
-        }
-        let (base, dst) = self.alloc_slice(2)?;
-        if let [h, b] = dst {
-            *h = RawWord::float_header();
-            *b = RawWord(val.to_bits());
-        }
-        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-    }
-
-    #[inline]
-    fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
-        // Up to 24 bytes (`1` header + `3` data words = `4` words) fits inline!
-        if bytes.len() > 24 {
-            return Err(CoreEncodeError::InlineCapacityExceeded);
-        }
-        let data_words = bytes.len().div_ceil(8);
-        let (base, dst) = self.alloc_slice(1 + data_words)?;
-        if let Some((hdr, body)) = dst.split_first_mut() {
-            *hdr = RawWord::heap_bin_header(bytes.len());
-            pack_bytes_le_into_slice(body, bytes);
-        }
-        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-    }
-
-    #[inline(always)]
-    fn write_cons(&mut self, head: RawWord, tail: RawWord) -> Result<RawWord, CoreEncodeError> {
-        let (base, dst) = self.alloc_slice(2)?;
-        if let [h, t] = dst {
-            *h = head;
-            *t = tail;
-        }
-        Ok(RawWord::direct(TAG_CONS, SPACE_DETACHED, base))
-    }
-
-    #[inline]
-    fn write_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
-        if elems.is_empty() {
-            return Ok(RawWord::EMPTY_TUPLE);
-        }
-        let (base, dst) = self.alloc_slice(1 + elems.len())?;
-        if let Some((hdr, body)) = dst.split_first_mut() {
-            *hdr = RawWord::tuple_header(elems.len());
-            for (slot, &el) in body.iter_mut().zip(elems.iter()) {
-                *slot = el;
-            }
-        }
-        Ok(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, base))
-    }
-
-    fn write_map_pairs(
-        &mut self,
-        _pairs: &[(RawWord, RawWord)],
-    ) -> Result<RawWord, CoreEncodeError> {
-        // Maps require a keys tuple + FlatMap header (`>= 3` words plus key descriptor),
-        // so promote directly to `DetachedTermSlab`.
-        Err(CoreEncodeError::InlineCapacityExceeded)
-    }
-
-    fn write_cold_resource(
-        &mut self,
-        _alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
-        _alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdRef,
-    ) -> Result<RawWord, CoreEncodeError> {
-        Err(CoreEncodeError::InlineCapacityExceeded)
-    }
-
-    fn write_boxed_words(&mut self, words: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
-        let (base, dst) = self.alloc_slice(words.len())?;
-        dst.copy_from_slice(words);
-        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
-    }
-}
-
-/// Off-scheduler payload produced by [`encode_inline_or_slab`]: zero-allocation
-/// [`InlineWords`] when `<= 32` bytes, or a `SPACE_DETACHED` [`DetachedTermSlab`].
-pub enum EncodedPayload {
-    /// Stack-inline `<= 32`-byte representation (`0` heap allocations).
-    Inline(InlineWords),
-    /// Heap-backed `SPACE_DETACHED` slab (`OriginAlloc<Processes>` / `OriginAlloc<Binary>`).
-    Slab(DetachedTermSlab),
-}
-
-impl EncodedPayload {
-    /// Returns `true` when represented inline on the stack with zero heap allocations.
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_inline(&self) -> bool {
-        matches!(self, Self::Inline(_))
-    }
-
-    /// Inspect this payload through a `'turn`-branded [`TurnRead`].
-    pub fn with_turn_read<R>(
-        &self,
-        lit: &[RawWord],
-        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
-    ) -> R {
-        match self {
-            Self::Inline(inline) => inline.with_turn_read(f),
-            Self::Slab(slab) => slab.with_turn_read(lit, f),
-        }
-    }
-
-    /// Materialize this payload into a target `HeapMut`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreEncodeError::SystemLimit`] if detached DAG relocation fails.
-    pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> Result<RawWord, CoreEncodeError> {
-        match self {
-            Self::Inline(inline) => Ok(inline.copy_into_heap(dst)),
-            Self::Slab(slab) => copy_detached_slab_into_heap(slab, dst),
-        }
-    }
-}
-
 /// VM- and process-aware execution context passed to stateful `#[bif]` functions.
 pub type BifEnv<'ctx, 'call, 'vm> = CoreBifEnv<'ctx, 'call, 'vm>;
 
@@ -2513,23 +2132,6 @@ impl<'call> BifEnvDecode<'call> for CoreBifEnv<'_, 'call, '_> {
         }
         sink.encode_val(value)
     }
-}
-
-/// Encode `value` into `InlineWords` (`<= 32` bytes, `0` heap allocations), returning
-/// `Err(CoreEncodeError::InlineCapacityExceeded)` if larger.
-///
-/// # Errors
-///
-/// Returns [`CoreEncodeError::InlineCapacityExceeded`] when `value` exceeds `4`
-/// heap words, or another [`CoreEncodeError`] variant if encoding fails.
-#[inline]
-pub fn encode_to_inline_words<T: BeamEncode>(
-    value: &T,
-    atoms: &AtomTable,
-) -> Result<InlineWords, CoreEncodeError> {
-    let mut sink = InlineWordsSink::new(atoms);
-    let root = value.encode_beam(&mut sink)?;
-    Ok(sink.finish(root))
 }
 
 /// Relocate a fresh single-space `RegionOwner` (`SPACE_YOUNG`) in place into a
@@ -2771,27 +2373,6 @@ pub fn encode_to_detached_slab<T: BeamEncode>(
     resources: Option<Arc<SharedColdResourceTable>>,
 ) -> Result<DetachedTermSlab, CoreEncodeError> {
     encode_to_detached_slab_with_node(value, atoms, resources, None, default_local_node_atom(), 0)
-}
-
-/// Encode `value` into zero-allocation [`InlineWords`] (`<= 32` bytes) when
-/// possible, automatically promoting to a `SPACE_DETACHED` [`DetachedTermSlab`]
-/// when larger.
-///
-/// # Errors
-///
-/// Returns [`CoreEncodeError`] if encoding fails.
-pub fn encode_inline_or_slab<T: BeamEncode>(
-    value: &T,
-    atoms: Arc<AtomTable>,
-    resources: Option<Arc<SharedColdResourceTable>>,
-) -> Result<EncodedPayload, CoreEncodeError> {
-    match encode_to_inline_words(value, &atoms) {
-        Ok(inline) => Ok(EncodedPayload::Inline(inline)),
-        Err(CoreEncodeError::InlineCapacityExceeded) => {
-            encode_to_detached_slab(value, atoms, resources).map(EncodedPayload::Slab)
-        }
-        Err(other) => Err(other),
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Comprehensive tests for zero-AST `BeamEncode` / `BeamDecode<'turn>` and
-//! `#[derive(BeamEncode, BeamDecode)]` across `BifCtxSink`, `InlineWords`,
+//! `#[derive(BeamEncode, BeamDecode)]` across `BifCtxSink`,
 //! `DetachedTermSlab`, `FlatMapFieldCache`, zero-copy `RefcBin`, and
 //! `TurnByteScratch` inline `HeapBin` borrows.
 
@@ -18,8 +18,7 @@ use dreamvm_core_word::{AtomTable, RawWord, SMALL_MAX, SMALL_MIN};
 use dreamvm_nif::{
     BeamDecode, BeamEncode, BigInt, Bytes, CoreDecodeError, FlatMapFieldCache, HeapMutSink,
     NifResource, OwnedTerm, Resource, TermSink, TurnByteScratch, TurnDecoder,
-    beam_decode_struct_ic_probe, beam_encode_tuple_probe, encode_inline_or_slab, encode_to_bif_ctx,
-    encode_to_detached_slab,
+    beam_decode_struct_ic_probe, beam_encode_tuple_probe, encode_to_bif_ctx, encode_to_detached_slab,
 };
 use dreamvm_resources::core_resource::{CorePid, CoreResource};
 use erly_symbols::Atom;
@@ -132,28 +131,26 @@ fn zero_copy_refc_bin_and_multi_field_inline_heap_bin_scratch_borrows() {
 }
 
 #[test]
-fn inline_words_budget_detached_slab_enums_hamt_fallback_and_resources() {
+fn detached_slab_enums_hamt_fallback_and_resources() {
     let atoms = Arc::new(AtomTable::with_bootstrap());
     let shared_res = Arc::new(SharedColdResourceTable::new());
 
-    // 1. Small tuple `{ok, 42}` fits inside `32 B` `InlineWords` with 0 heap allocations!
+    // 1. Small tuple `{ok, 42}` round-trips through a detached slab.
     let small_res: Result<i64, &str> = Ok(42);
-    let inline_payload =
-        encode_inline_or_slab(&small_res, Arc::clone(&atoms), None).expect("encode inline");
-    assert!(inline_payload.is_inline());
-    inline_payload.with_turn_read(&[], |read, bw| {
+    let small_slab =
+        encode_to_detached_slab(&small_res, Arc::clone(&atoms), None).expect("encode small");
+    small_slab.with_turn_read(&[], |read, bw| {
         let scratch = TurnByteScratch::new();
         let dec = TurnDecoder::new(read, &atoms, &scratch);
         let out: Result<i64, String> = dec.decode(bw).expect("decode inline Result");
         assert_eq!(out, Ok(42));
     });
 
-    // 2. Named-map struct & > 24 B binary automatically promote to `DetachedTermSlab`!
+    // 2. Named-map struct with an off-heap binary round-trips through a detached slab.
     let big_bytes = vec![0xAB_u8; 96];
     let cmd = WireCommand::Echo(&big_bytes);
     let slab_payload =
-        encode_inline_or_slab(&cmd, Arc::clone(&atoms), None).expect("encode detached slab");
-    assert!(!slab_payload.is_inline());
+        encode_to_detached_slab(&cmd, Arc::clone(&atoms), None).expect("encode detached slab");
     slab_payload.with_turn_read(&[], |read, bw| {
         let scratch = TurnByteScratch::new();
         let dec = TurnDecoder::new(read, &atoms, &scratch);
@@ -566,3 +563,4 @@ fn unit_encodes_as_empty_tuple_matching_sdk_contract() {
         })
         .unwrap();
 }
+
