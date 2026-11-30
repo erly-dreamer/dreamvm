@@ -12,6 +12,8 @@
 
 #![cfg(feature = "otp-harness")]
 
+mod support;
+
 use dreamvm_test_support::otp_harness::{CompileAndLoadError, OtpFixture, OtpNodeSpec};
 
 const GOOD_SOURCE: &str = "\
@@ -24,9 +26,11 @@ greet() ->
 
 #[test]
 fn compile_and_load_returns_module_atom_on_success() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("compileandloadtest")) {
-        Some(f) => f,
-        None => return, // toolchain not available; skip gracefully.
+    let Some(fixture) = support::started_or_skip(
+        OtpFixture::start(&OtpNodeSpec::new("compileandloadtest")),
+        "compile_and_load",
+    ) else {
+        return;
     };
 
     let module = fixture
@@ -37,9 +41,11 @@ fn compile_and_load_returns_module_atom_on_success() {
 
 #[test]
 fn compile_and_load_rejects_no_module_attribute() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("compileandloadtest2")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = support::started_or_skip(
+        OtpFixture::start(&OtpNodeSpec::new("compileandloadtest2")),
+        "compile_and_load",
+    ) else {
+        return;
     };
     let result = fixture.compile_and_load("-export([f/0]).\nf() -> ok.\n");
     match result {
@@ -50,9 +56,11 @@ fn compile_and_load_rejects_no_module_attribute() {
 
 #[test]
 fn compile_and_load_surfaces_erlc_error() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("compileandloadtest3")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = support::started_or_skip(
+        OtpFixture::start(&OtpNodeSpec::new("compileandloadtest3")),
+        "compile_and_load",
+    ) else {
+        return;
     };
     // Syntax error: missing closing paren on f's clause head.
     let bad = "-module(erly_harness_bad).\n-export([f/0]).\nf( -> ok.\n";
@@ -78,9 +86,11 @@ fn compile_and_load_surfaces_erlc_error() {
 /// needs widening (or the underlying race needs a different fix).
 #[test]
 fn compile_and_load_chained_calls_share_fixture() {
-    let fixture = match OtpFixture::start(&OtpNodeSpec::new("compileandloadtest_chained")) {
-        Some(f) => f,
-        None => return,
+    let Some(fixture) = support::started_or_skip(
+        OtpFixture::start(&OtpNodeSpec::new("compileandloadtest_chained")),
+        "compile_and_load",
+    ) else {
+        return;
     };
 
     for n in 0..5 {

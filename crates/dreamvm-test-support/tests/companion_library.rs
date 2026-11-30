@@ -12,6 +12,8 @@
 
 #![cfg(feature = "otp-harness")]
 
+mod support;
+
 use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::{OtpFixture, OtpNodeSpec};
@@ -64,9 +66,9 @@ fn rpc_call(
 #[test]
 fn companion_loaded_on_code_path_at_boot() {
     let spec = OtpNodeSpec::new("companion_lib_test").with_companion_library();
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain unavailable; skip gracefully.
+    let Some(fixture) = support::started_or_skip(OtpFixture::start(&spec), "companion_library")
+    else {
+        return;
     };
 
     // code:which(erly_companion) -> {file, Path} when loaded,

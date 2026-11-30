@@ -1,7 +1,7 @@
 //! Real-OTP integration tests for `OtpFixture::start_cluster`.
 //!
-//! Self-skips via `OtpFixture::start_cluster` returning `None` when
-//! `epmd` / `erl` are absent. Run directly:
+//! Skips only when `epmd` / `erl` are absent; a cluster that fails to boot
+//! with both present fails the test. Run directly:
 //!   cargo test -p dreamvm-test-support --features otp-harness --test start_cluster
 //!
 //! Test coverage:
@@ -12,6 +12,8 @@
 //!   `erlang:nodes()`.
 
 #![cfg(feature = "otp-harness")]
+
+mod support;
 
 use std::time::{Duration, Instant};
 
@@ -108,9 +110,9 @@ fn assert_sees_exactly_the_others(nodes: &[OtpFixture], index: usize) {
 #[test]
 fn two_node_cluster_each_sees_the_other() {
     let spec = OtpClusterSpec::new(2);
-    let cluster = match OtpFixture::start_cluster(&spec) {
-        Some(c) => c,
-        None => return, // toolchain unavailable; skip gracefully.
+    let Some(cluster) = support::started_or_skip(OtpFixture::start_cluster(&spec), "start_cluster")
+    else {
+        return;
     };
 
     let nodes = cluster.nodes();
@@ -127,9 +129,9 @@ fn two_node_cluster_each_sees_the_other() {
 #[test]
 fn three_node_cluster_full_mesh() {
     let spec = OtpClusterSpec::new(3);
-    let cluster = match OtpFixture::start_cluster(&spec) {
-        Some(c) => c,
-        None => return, // toolchain unavailable; skip gracefully.
+    let Some(cluster) = support::started_or_skip(OtpFixture::start_cluster(&spec), "start_cluster")
+    else {
+        return;
     };
 
     let nodes = cluster.nodes();
@@ -156,9 +158,9 @@ fn from_specs_heterogeneous_three_node_cluster() {
     let spec = OtpClusterSpec::from_specs(vec![s0, s1, s2]);
     assert_eq!(spec.size(), 3);
 
-    let cluster = match OtpFixture::start_cluster(&spec) {
-        Some(c) => c,
-        None => return,
+    let Some(cluster) = support::started_or_skip(OtpFixture::start_cluster(&spec), "start_cluster")
+    else {
+        return;
     };
 
     let nodes = cluster.nodes();
@@ -182,9 +184,9 @@ fn from_specs_one_node_cluster() {
     let spec = OtpClusterSpec::from_specs(vec![OtpNodeSpec::new("solo")]);
     assert_eq!(spec.size(), 1);
 
-    let cluster = match OtpFixture::start_cluster(&spec) {
-        Some(c) => c,
-        None => return,
+    let Some(cluster) = support::started_or_skip(OtpFixture::start_cluster(&spec), "start_cluster")
+    else {
+        return;
     };
 
     let nodes = cluster.nodes();
@@ -207,9 +209,9 @@ fn from_specs_seven_node_cluster_above_v1_cap() {
     let spec = OtpClusterSpec::from_specs(specs);
     assert_eq!(spec.size(), 7);
 
-    let cluster = match OtpFixture::start_cluster(&spec) {
-        Some(c) => c,
-        None => return,
+    let Some(cluster) = support::started_or_skip(OtpFixture::start_cluster(&spec), "start_cluster")
+    else {
+        return;
     };
 
     let nodes = cluster.nodes();
@@ -238,9 +240,9 @@ fn from_specs_honours_per_node_companion_library() {
         OtpNodeSpec::new("percomp_without"),
     ]);
 
-    let cluster = match OtpFixture::start_cluster(&spec) {
-        Some(c) => c,
-        None => return,
+    let Some(cluster) = support::started_or_skip(OtpFixture::start_cluster(&spec), "start_cluster")
+    else {
+        return;
     };
     let nodes = cluster.nodes();
     assert_eq!(nodes.len(), 2);

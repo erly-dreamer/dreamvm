@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-30T08:35:53Z"
-git_commit       = "33504492224dc26a9be3b0c62adb155d49d3b82e"
+generated_at     = "2026-11-30T08:36:08Z"
+git_commit       = "c2cae177bcf2511a55e298c1d821bc2e9f8ea405"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -255,7 +255,7 @@ subsys_etf = "0748a94e76dd2a1d13e6ce3f9e7f900c24ef1afecc0199782650b9432a4395b0"
 subsys_socket = "77bb3d0e3699d1a56b90d9b9f8c1813e9f9bd425088843c3bbba542d79b67df9"
 subsys_timers = "2927b17f054bdf1066888d33e91e15869fe230ce6875c0a11823720a21f17278"
 subsys_tls = "40252353ac14a283e41d3d2a7f71f8bfe550ac7cf2e8cbdb0ab91e13cd4b169b"
-subsys_zlib = "d90233a10248b5c0f27f2fb90a33f4950b5f27bf57b5c77e439a17d7533811ae"
+subsys_zlib = "da214d5daa79186fa2a5329833b4867ffec2ce1f5630bcff68fc67afb1e60e87"
 system_flag_surface = "62cb35d3e8a4419120fde548e060cd1b1a30e333ef2e88aecf8b142f16035d96"
 system_monitor_long_message_queue = "97abb042bbc23a47cce2160651139e07d5470ce8317b57f12634b5038dd7360b"
 system_monitor_long_schedule = "f31c9f4a1f3141fe883951939c1a617edfd7d284327e2305a917b714997dab45"

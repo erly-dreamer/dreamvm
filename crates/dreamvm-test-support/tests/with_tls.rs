@@ -16,6 +16,8 @@
 
 #![cfg(feature = "otp-harness")]
 
+mod support;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::thread;
@@ -76,9 +78,8 @@ fn with_tls_boots_node_and_rpc_returns_node_name() {
         .net_ticktime(300)
         .with_tls(tls_cfg);
 
-    let fixture = match OtpFixture::start(&spec) {
-        Some(f) => f,
-        None => return, // toolchain unavailable; skip gracefully.
+    let Some(fixture) = support::started_or_skip(OtpFixture::start(&spec), "with_tls") else {
+        return;
     };
 
     assert!(
