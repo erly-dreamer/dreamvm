@@ -8,9 +8,10 @@ use dreamvm_test::toolchain::{ElixirInstallation, OtpInstallation};
 
 /// Discover OTP for an optional local test prerequisite.
 ///
-/// An unavailable installation is reported and lets the caller skip. Once a
-/// root is selected, its application code path is required: an incomplete
-/// selected root is a configuration error, not an unavailable environment.
+/// A machine without OTP is reported and lets the caller skip. An installed
+/// OTP that is not the pinned release, or whose version cannot be read, is a
+/// configuration error, as is a selected root without its application code
+/// path: skipping would pass the test without running it.
 pub fn otp_root(context: &str) -> Option<PathBuf> {
     match OtpInstallation::discover() {
         Ok(installation) => {
@@ -19,10 +20,11 @@ pub fn otp_root(context: &str) -> Option<PathBuf> {
                 .unwrap_or_else(|error| panic!("{error}"));
             Some(installation.root().to_path_buf())
         }
-        Err(error) => {
+        Err(error) if error.is_absent() => {
             eprintln!("SKIP {context}: {error}");
             None
         }
+        Err(error) => panic!("{context}: {error}"),
     }
 }
 

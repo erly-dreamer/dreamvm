@@ -21,10 +21,10 @@ use std::time::{Duration, Instant};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, ActivePendingCall, Actor, ActorStatus, AsyncDriverCommand, BoundaryOutcome,
     ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCtx, FiberStep, HomeTag, LocalTimerWheel,
-    MigrationError, OriginMonitor, PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget,
-    ThreadOutboundEffect, TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner,
-    flush_monitor_down_from_mailbox, fold_signal_into_actor, rust_panic_exit_reason,
+    OriginMonitor, PROC_FLAG_TRAP_EXIT, PendingSpawn, PidSlotDirectory, ProcessEffect,
+    ServiceTurnStep, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadOutboundEffect,
+    TimerToken, TurnKind, TurnOutcome, alloc_local_ref_on_owner, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, rust_panic_exit_reason,
 };
 use dreamvm_core_heap::{OriginAlloc, Processes, TurnRead};
 use dreamvm_core_word::{
@@ -1424,11 +1424,6 @@ impl NativeActorPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&pid.0)
             .cloned()
-    }
-
-    /// Validates fiber scheduler pinning (`MigrationError::PinnedFiberSystemLimit`).
-    pub const fn check_fiber_migration_allowed() -> Result<(), MigrationError> {
-        Err(MigrationError::PinnedFiberSystemLimit)
     }
 
     /// Waits until `live_actors == 0` and all pending spawns have drained.

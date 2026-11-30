@@ -1,4 +1,9 @@
 //! Compile-time contracts for typed native process homes.
+//!
+//! The expected diagnostics name the Fiber home, which owns the only
+//! `stack_size` option, so the cases need the `fiber` feature.
+
+#![cfg(feature = "fiber")]
 
 mod trybuild_support;
 

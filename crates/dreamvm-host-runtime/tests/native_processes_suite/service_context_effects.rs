@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
-    HandleCall, ServiceContext, ServiceSpec, ShutdownOutcome, TypedAction, TypedCallReply,
-    TypedGenServer, Vm, VmConfig, atom,
+    HandleCall, ProcessMonitor, ServiceContext, ServiceSpec, ShutdownOutcome, TypedAction,
+    TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, OwnedTerm, TermSink, TurnDecoder,
 };
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid, Ref};
 
 /// `log`: the atoms this service has seen, oldest first.
 struct Log;
@@ -38,6 +38,8 @@ impl Request for Log {
 
 struct Recorder {
     seen: Vec<Atom>,
+    /// The monitor of the gone process, once requested.
+    watched: Option<ProcessMonitor>,
 }
 
 impl TypedGenServer for Recorder {
@@ -54,7 +56,7 @@ impl TypedGenServer for Recorder {
         );
         if let Ok((_, gone)) = msg.decode::<(Atom, erly_symbols::Pid)>() {
             // A gone pid yields an immediate noproc DOWN.
-            ctx.monitor(&gone).expect("monitor");
+            self.watched = Some(ctx.monitor(&gone).expect("monitor"));
         } else if msg.as_atom() == Some(atom("echo")) {
             ctx.send_self(atom("echoed")).expect("send_self");
         } else if msg.as_atom() == Some(atom("later")) {
@@ -71,11 +73,19 @@ impl TypedGenServer for Recorder {
     fn handle_info(&mut self, msg: OwnedTerm, _ctx: &mut ServiceContext<'_>) -> TypedAction<Self> {
         if let Some(name) = msg.as_atom() {
             self.seen.push(name);
-        } else if let Ok((tag, _, _, _, reason)) =
-            msg.decode::<(Atom, OwnedTerm, Atom, OwnedTerm, Atom)>()
+        } else if let Ok((tag, mref, kind, object, reason)) =
+            msg.decode::<(Atom, Ref, Atom, Pid, Atom)>()
         {
-            self.seen.push(tag);
-            self.seen.push(reason);
+            // `{'DOWN', Ref, process, Pid, noproc}` for exactly the requested monitor.
+            let ours = self
+                .watched
+                .as_ref()
+                .is_some_and(|monitor| monitor.reference() == &mref && monitor.target() == &object);
+            if ours && tag == atom("DOWN") && kind == atom("process") && reason == atom("noproc") {
+                self.seen.push(atom("watched_down_noproc"));
+            } else {
+                self.seen.push(atom("unexpected_down"));
+            }
         } else {
             self.seen.push(atom("unrecognised"));
         }
@@ -112,7 +122,11 @@ fn service_callbacks_queue_messages_timers_and_monitors() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let node = vm.node();
     node.spawn_service_blocking(
-        ServiceSpec::typed(|| Recorder { seen: Vec::new() }).named("recorder"),
+        ServiceSpec::typed(|| Recorder {
+            seen: Vec::new(),
+            watched: None,
+        })
+        .named("recorder"),
     )
     .expect("service starts");
     for cast in ["echo", "later"] {
@@ -131,13 +145,10 @@ fn service_callbacks_queue_messages_timers_and_monitors() {
     }
     let watch = OwnedTerm::encode(&(atom("watch"), gone.pid())).expect("watch term");
     node.cast_blocking(atom("recorder"), watch).expect("cast");
-    let seen = wait_for_log(&vm, atom("recorder"), 4);
+    let seen = wait_for_log(&vm, atom("recorder"), 3);
     assert!(seen.contains(&atom("echoed")), "{seen:?}");
     assert!(seen.contains(&atom("timer_fired")), "{seen:?}");
-    assert!(
-        seen.contains(&atom("DOWN")) && seen.contains(&atom("noproc")),
-        "{seen:?}"
-    );
+    assert!(seen.contains(&atom("watched_down_noproc")), "{seen:?}");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -148,6 +159,7 @@ fn an_async_initializer_calls_another_service() {
     node.spawn_service_blocking(
         ServiceSpec::typed(|| Recorder {
             seen: vec![atom("from_peer")],
+            watched: None,
         })
         .named("peer"),
     )
@@ -159,7 +171,10 @@ fn an_async_initializer_calls_another_service() {
                     .call(atom("peer"), Log, Duration::from_secs(5))
                     .await
                     .expect("init calls the peer");
-                Recorder { seen }
+                Recorder {
+                    seen,
+                    watched: None,
+                }
             })
         })
         .named("copier"),

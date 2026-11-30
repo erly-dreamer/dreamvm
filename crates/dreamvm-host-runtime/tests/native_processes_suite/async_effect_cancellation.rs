@@ -148,14 +148,24 @@ fn each_sleep_keeps_its_own_deadline() {
 fn a_dropped_receive_leaves_its_message_for_the_next_one() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let node = vm.node().clone();
+    let sender = node.clone();
     let received = caller().block_on(node.with_process(async |ctx| {
         let me = ctx.self_pid();
-        ctx.send(&me, 7_i64).await.expect("self-send");
-        // The receive is polled once, then dropped for the ready branch.
-        tokio::select! {
-            biased;
-            () = std::future::ready(()) => {}
-            _ = ctx.recv::<i64>() => panic!("the ready branch wins"),
+        {
+            // The receive waits on an empty mailbox, the message arrives
+            // while it is pending, and the receive is dropped unpolled.
+            let mut pending = std::pin::pin!(ctx.recv::<i64>());
+            let first_poll = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(first_poll, "the mailbox was empty");
+            sender
+                .try_assume_pid_scope(&me)
+                .expect("local pid")
+                .send(7_i64)
+                .await
+                .expect("send");
         }
         let mut received = Vec::new();
         while let Ok(Delivery::Info(value)) =
@@ -290,21 +300,37 @@ fn a_monitor_from_a_dropped_body_does_not_outlive_it() {
             .expect("process_info");
         pids
     };
+    let wait_until = |installed: bool, observer: &Pid| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let holders = monitored_by();
+            if holders.contains(observer) == installed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "monitored_by stayed {holders:?}, wanted the observer present = {installed}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
     let observer = std::cell::RefCell::new(None);
+    // The body checks synchronously, so the drop cannot cut that check short.
     drop_body_after(&node, Duration::from_millis(100), async |ctx| {
         ctx.monitor(&watched).expect("monitor");
-        *observer.borrow_mut() = Some(ctx.self_pid());
+        let me = ctx.self_pid();
+        // The target holds the monitor before the body is dropped. The query
+        // blocks, so it runs off this caller's runtime.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| wait_until(true, &me))
+                .join()
+                .expect("the monitor is installed");
+        });
+        *observer.borrow_mut() = Some(me);
     });
-    let observer = observer.take().expect("the body ran");
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let holders = monitored_by();
-        if !holders.contains(&observer) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the monitor stayed: {holders:?}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let observer = observer.take().expect("the body installed its monitor");
+    wait_until(false, &observer);
     assert!(target.is_alive());
     let _ = vm.stop_blocking();
 }

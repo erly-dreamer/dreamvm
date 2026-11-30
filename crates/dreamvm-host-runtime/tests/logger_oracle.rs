@@ -1,7 +1,7 @@
 //! Differential oracle for `dreamvm-logging` severity behavior.
 //!
 //! Loads the committed oracle TOML (`tests/oracles/logger_oracle.toml`,
-//! captured against the mise-pinned OTP 29.0.5 via `logger:compare_levels/2`)
+//! captured against the mise-pinned OTP 29.1.2 via `logger:compare_levels/2`)
 //! and drives DREAM's `dreamvm_host_runtime::logging::level` severity ordering and
 //! `Threshold::allows` gate, asserting they match the OTP shapes.
 //!
@@ -94,7 +94,14 @@ fn logger_oracle_passes() {
             }
             "allow" => {
                 let got = threshold(&entry.threshold).allows(level(&entry.level));
-                let want = entry.expected == "true";
+                let want = match entry.expected.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    other => panic!(
+                        "oracle entry {:?} has allow expectation {other:?}, not true or false",
+                        entry.name
+                    ),
+                };
                 assert_eq!(
                     got, want,
                     "logger oracle allow mismatch on {:?}: DREAM allows({} at {})={got}, OTP={}",

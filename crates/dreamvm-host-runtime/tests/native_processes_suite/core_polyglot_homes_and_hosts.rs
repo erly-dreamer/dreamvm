@@ -2,7 +2,7 @@
 //! (`dreamvm_host_runtime::core_host`):
 //! 1. `CoreAsyncCtx` (`AsyncFutureHome` + Drop-safe `CoreCallFuture` cancellation),
 //! 2. `CoreThreadCtx` (`ThreadHome` + `ThreadTierPool` ceiling + `DrainThreadIdle` + finalizer),
-//! 3. `CoreFiberCtx` / `CoreFiberCoroutine` (`FiberHome` + GC-relocated `pinned_roots_mut` + pinning),
+//! 3. `CoreFiberCtx` / `CoreFiberCoroutine` (`FiberHome` + GC-relocated `pinned_roots_mut`),
 //! 4. `CoreTypedService` (`ServiceHome` + `CoreResource` owner-down + `CoreDeferredReply` + stop),
 //! 5. `CoreNode::with_process` (`!Send + !'static` stack/Rc borrow + `pdict` + panic cleanup),
 //! 6. `#[cfg(feature = "beam")]` Same-PID Rust <-> `.beam` `apply` / `apply_caught` across homes
@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
-use dreamvm_core_actor::{GenCallFrom, MigrationError};
+use dreamvm_core_actor::GenCallFrom;
 use dreamvm_core_word::RawWord;
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::EvalError;
@@ -132,7 +132,6 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
             .expect("spawn echo_add_svc");
         let echo_pid = echo_svc.raw_pid();
 
-        let node_for_caller = node.clone();
         let _caller = node
             .spawn_process(CoreProcessSpec::async_fn(
                 move |ctx: CoreAsyncCtx| async move {
@@ -197,9 +196,18 @@ fn core_async_home_send_call_timeout_and_drop_safe_cancel() {
 
                     // Trigger `EchoAddService` via cast to flush any held deferred replies (`-999`
                     // and `-888`) back toward our deactivated aliases; neither may pollute our mailbox!
-                    node_for_caller
-                        .cast(ProcessDest::from(echo_pid), &777_i64)
-                        .expect("cast flush");
+                    // The cast and the call after it come from this process, so the service
+                    // handles the cast, and attempts both late replies, before it answers the call.
+                    ctx.send(
+                        ProcessDest::from(echo_pid),
+                        &(Atom::known("$gen_cast"), 777_i64),
+                    )
+                    .expect("cast flush");
+                    let after_flush: i64 = ctx
+                        .call(ProcessDest::from(echo_pid), &1_i64, Duration::from_millis(200))
+                        .await
+                        .expect("the service answers after the flush");
+                    assert_eq!(after_flush, 101);
 
                     // Send ourselves a clean marker message and verify it is the VERY FIRST message
                     // received (zero stale alias replies or `'DOWN'` tuples in mailbox!).
@@ -377,7 +385,7 @@ impl CoreFiberCoroutine for GcRootedFiber {
 }
 
 #[test]
-fn core_fiber_home_pinned_roots_gc_relocation_and_pinning_limit() {
+fn core_fiber_home_pinned_roots_survive_gc_relocation() {
     for vm in boot_native_and_default_vms(|| {
         CoreVmConfig::new()
             .node_name("fiber_test@localhost")
@@ -385,11 +393,6 @@ fn core_fiber_home_pinned_roots_gc_relocation_and_pinning_limit() {
             .drain_timeout(Duration::from_millis(500))
     }) {
         let node = vm.node().clone();
-        assert_eq!(
-            node.try_migrate_pinned_fiber(),
-            Err(MigrationError::PinnedFiberSystemLimit)
-        );
-
         let (tx, rx) = mpsc::channel();
         let _fiber = node
             .spawn_process(CoreProcessSpec::fiber(GcRootedFiber {
@@ -984,55 +987,59 @@ fn core_typed_service_panics_exit_with_rust_panic_message() {
             (Atom::known("rust_panic"), "core call panicked".to_owned())
         );
 
-        // Observe BOTH the surviving reply AND the terminate panic exit reason
-        // on the exact same service instance from one ordered caller so monitor
-        // admission strictly precedes the `$gen_call` request.
-        let svc2 = node
-            .spawn_service(FragileCoreService, None)
-            .expect("spawn fragile core service 2");
-        let svc2_pid = svc2.pid();
-        let (result_tx, result_rx) = mpsc::channel();
-        let _caller = node
-            .spawn_process(CoreProcessSpec::stackful_fiber(
-                dreamvm_host_runtime::DEFAULT_STACK_BYTES,
-                move |fiber| {
-                    let mon = fiber.monitor(&svc2_pid).expect("monitor svc2");
-                    let reply = fiber
-                        .call_raw::<i64, i64>(svc2_pid, 2, Duration::from_secs(5))
-                        .expect("the reply survives a panicking terminate");
-                    let down = loop {
-                        match fiber
-                            .recv_timeout::<dreamvm_nif::core_codec::OwnedTerm>(
-                                Duration::from_secs(5),
-                            )
-                            .expect("receive DOWN for svc2")
-                        {
-                            dreamvm_host_runtime::Delivery::Down { mref, reason, .. }
-                                if mref == *mon.reference() =>
+        // The ordered caller is a Fiber.
+        #[cfg(feature = "fiber")]
+        {
+            // Observe BOTH the surviving reply AND the terminate panic exit reason
+            // on the exact same service instance from one ordered caller so monitor
+            // admission strictly precedes the `$gen_call` request.
+            let svc2 = node
+                .spawn_service(FragileCoreService, None)
+                .expect("spawn fragile core service 2");
+            let svc2_pid = svc2.pid();
+            let (result_tx, result_rx) = mpsc::channel();
+            let _caller = node
+                .spawn_process(CoreProcessSpec::stackful_fiber(
+                    dreamvm_host_runtime::DEFAULT_STACK_BYTES,
+                    move |fiber| {
+                        let mon = fiber.monitor(&svc2_pid).expect("monitor svc2");
+                        let reply = fiber
+                            .call_raw::<i64, i64>(svc2_pid, 2, Duration::from_secs(5))
+                            .expect("the reply survives a panicking terminate");
+                        let down = loop {
+                            match fiber
+                                .recv_timeout::<dreamvm_nif::core_codec::OwnedTerm>(
+                                    Duration::from_secs(5),
+                                )
+                                .expect("receive DOWN for svc2")
                             {
-                                break reason;
+                                dreamvm_host_runtime::Delivery::Down { mref, reason, .. }
+                                    if mref == *mon.reference() =>
+                                {
+                                    break reason;
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                    };
-                    let _ = result_tx.send((reply, down));
-                    Ok(())
-                },
-            ))
-            .expect("spawn ordered caller");
-        let (reply_through_panic, svc2_exit) = result_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("ordered caller completes");
-        assert_eq!(reply_through_panic, 7);
-        assert_eq!(
-            svc2_exit
-                .decode::<(Atom, String)>()
-                .expect("{rust_panic, Message}"),
-            (
-                Atom::known("rust_panic"),
-                "core terminate panicked".to_owned()
-            )
-        );
+                        };
+                        let _ = result_tx.send((reply, down));
+                        Ok(())
+                    },
+                ))
+                .expect("spawn ordered caller");
+            let (reply_through_panic, svc2_exit) = result_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("ordered caller completes");
+            assert_eq!(reply_through_panic, 7);
+            assert_eq!(
+                svc2_exit
+                    .decode::<(Atom, String)>()
+                    .expect("{rust_panic, Message}"),
+                (
+                    Atom::known("rust_panic"),
+                    "core terminate panicked".to_owned()
+                )
+            );
+        }
 
         let svc3 = node
             .spawn_service(FragileCoreService, None)

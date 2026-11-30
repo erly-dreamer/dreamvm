@@ -19,13 +19,22 @@ use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTi
 use dreamvm_core_heap::origin_alloc::OriginAlloc;
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+#[cfg(feature = "beam-core")]
 use dreamvm_host_runtime::embedded::{VmCluster, VmClusterConfig};
+#[cfg(feature = "beam-core")]
 use dreamvm_host_runtime::{
     Delivery, NodeDest, ProcessExit, ProcessSpec, ShutdownOutcome, VmConfig,
 };
+#[cfg(feature = "beam-core")]
 use dreamvm_nif::Bytes;
+#[cfg(feature = "beam-core")]
 use dreamvm_nif::core_codec::OwnedTerm;
-use erly_symbols::{Atom, NodeName};
+#[cfg(feature = "beam-core")]
+use erly_symbols::Atom;
+use erly_symbols::NodeName;
+
+#[cfg(feature = "beam-core")]
+mod support;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -266,6 +275,8 @@ async fn local_cluster_hub_tier_bounds_worker_sockets_relays_2hop_fifo_and_fires
     cluster.stop().await;
 }
 
+// The members run a `.beam` probe and evaluate Erlang, which needs the BEAM runtime.
+#[cfg(feature = "beam-core")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send() {
     let c1 = node_name("vmhub_c1@127.0.0.1");
@@ -278,10 +289,11 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     // both 2-hop (`W -> C -> W`) and inter-Core (`W -> C1 -> C2 -> W`) relays!
     let probe_bytes =
         dreamvm_test_support::fixtures::fixture_bytes("dist_closure_spawn_probe").to_vec();
+    let otp_root = support::otp_root("hub-tier outbound spawn probe");
     let base_vm_cfg = || {
         let mut cfg = VmConfig::new().with_beam_bytes(probe_bytes.clone());
-        if let Ok(otp) = dreamvm_test::toolchain::OtpInstallation::discover() {
-            cfg = cfg.library_dir(otp.root().join("lib"));
+        if let Some(root) = &otp_root {
+            cfg = cfg.library_dir(root.join("lib"));
         }
         cfg
     };
@@ -298,7 +310,14 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     .expect("start 5-node hub_tier VmCluster");
 
     let vm_w1 = cluster.member(&w1).expect("w1");
-    let vm_w3 = cluster.member(&w3).expect("w3");
+    let vm_w2 = cluster.member(&w2).expect("w2");
+    // `w1` and `w2` hash to different Core uplinks, so their traffic crosses
+    // both Cores.
+    assert_ne!(
+        vm_w1.connected_nodes(),
+        vm_w2.connected_nodes(),
+        "the communicating workers must use different Core uplinks"
+    );
 
     // 1. BEAM `erlang:nodes/0` on `w1` reports ONLY its 1 connected Core uplink!
     let beam_nodes: Vec<Atom> = vm_w1
@@ -336,10 +355,10 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     expected_members.sort();
     assert_eq!(beam_members, expected_members);
 
-    // 3. Spawn a receiver on `w3` and send both BEAM `erlang:send/2` and Rust `Node::send`
-    //    (including a 96 KiB fragmented binary) from `w1` -> `w3` without opening a direct socket!
+    // 3. Spawn a receiver on `w2` and send both BEAM `erlang:send/2` and Rust `Node::send`
+    //    (including a 96 KiB fragmented binary) from `w1` -> `w2` without opening a direct socket!
     let (rx_tx, mut rx_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _recv_proc = vm_w3
+    let _recv_proc = vm_w2
         .node()
         .spawn_process(
             ProcessSpec::async_task(move |mut ctx| async move {
@@ -349,10 +368,10 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
                 }
                 Ok(())
             })
-            .registered(Atom::known("hub_w3_collector")),
+            .registered(Atom::known("hub_w2_collector")),
         )
         .await
-        .expect("spawn collector on w3");
+        .expect("spawn collector on w2");
 
     let big_96k: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 3) % 251) as u8).collect();
     let _: OwnedTerm = vm_w1
@@ -361,23 +380,23 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
             "erlang",
             "send",
             vec![
-                OwnedTerm::encode(&(Atom::known("hub_w3_collector"), w3.as_atom().clone()))
+                OwnedTerm::encode(&(Atom::known("hub_w2_collector"), w2.as_atom().clone()))
                     .unwrap(),
                 OwnedTerm::encode(&(1_i64, Bytes::from(big_96k.clone()))).unwrap(),
             ],
             TIMEOUT,
         )
         .await
-        .expect("BEAM erlang:send({hub_w3_collector, w3}, ...) across hub_tier");
+        .expect("BEAM erlang:send({hub_w2_collector, w2}, ...) across hub_tier");
 
     vm_w1
         .node()
         .send(
-            NodeDest::name_on_node(Atom::known("hub_w3_collector"), w3.clone()),
+            NodeDest::name_on_node(Atom::known("hub_w2_collector"), w2.clone()),
             (2_i64, Bytes::from(vec![7u8, 8, 9])),
         )
         .await
-        .expect("Rust Node::send to {hub_w3_collector, w3} across hub_tier");
+        .expect("Rust Node::send to {hub_w2_collector, w2} across hub_tier");
 
     let first = tokio::time::timeout(TIMEOUT, rx_rx.recv())
         .await
@@ -395,9 +414,9 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
     //    and `HubRoutedEnvelope::src_creation` preserve exact `NodeSlot` creations so linked
     //    exit signals are never discarded as stale incarnations)!
     //
-    //    (a) `w1` links a process on `w3` and sends `exit(Target, boom_from_w1)`; `w1`
+    //    (a) `w1` links a process on `w2` and sends `exit(Target, boom_from_w1)`; `w1`
     //        (`trap_exit = true`) receives `{'EXIT', TargetOnW3, boom_from_w1}`!
-    let victim_w3 = vm_w3
+    let victim_w2 = vm_w2
         .node()
         .spawn_process(ProcessSpec::thread(|mut ctx| {
             ctx.ready();
@@ -405,18 +424,18 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
             Ok(())
         }))
         .await
-        .expect("spawn victim on w3")
+        .expect("spawn victim on w2")
         .pid();
     let (link_a_tx, link_a_rx) = tokio::sync::oneshot::channel();
-    let target_w3 = victim_w3.clone();
+    let target_w2 = victim_w2.clone();
     vm_w1
         .node()
         .spawn_process(
             ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
-                ctx.link(&target_w3).expect("link w1 -> w3");
-                ctx.exit(&target_w3, Atom::known("boom_from_w1"))
-                    .expect("exit w1 -> w3");
+                ctx.link(&target_w2).expect("link w1 -> w2");
+                ctx.exit(&target_w2, Atom::known("boom_from_w1"))
+                    .expect("exit w1 -> w2");
                 let deliv = ctx.recv_timeout::<OwnedTerm>(TIMEOUT).await.ok();
                 let _ = link_a_tx.send(deliv);
                 Ok(())
@@ -436,15 +455,15 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
                 ref pid,
                 ref reason_atom,
                 ..
-            }) if pid.node() == w3.as_atom() && reason_atom.as_deref() == Some("boom_from_w1")
+            }) if pid.node() == w2.as_atom() && reason_atom.as_deref() == Some("boom_from_w1")
         ),
-        "expected linked EXIT from w3 with reason boom_from_w1, got {got_a:?}"
+        "expected linked EXIT from w2 with reason boom_from_w1, got {got_a:?}"
     );
 
-    //    (b) Reverse direction: a process on `w1` links to a trapping watcher on `w3` and
-    //        terminates with `ProcessExit::stop("bye_from_w1")`; `w3` receives `{'EXIT', W1Pid, bye_from_w1}`!
+    //    (b) Reverse direction: a process on `w1` links to a trapping watcher on `w2` and
+    //        terminates with `ProcessExit::stop("bye_from_w1")`; `w2` receives `{'EXIT', W1Pid, bye_from_w1}`!
     let (link_b_tx, link_b_rx) = tokio::sync::oneshot::channel();
-    let watcher_w3 = vm_w3
+    let watcher_w2 = vm_w2
         .node()
         .spawn_process(
             ProcessSpec::thread(move |mut ctx| {
@@ -456,13 +475,13 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
             .trap_exit(true),
         )
         .await
-        .expect("spawn watcher on w3")
+        .expect("spawn watcher on w2")
         .pid();
     vm_w1
         .node()
         .spawn_process(ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
-            ctx.link(&watcher_w3).expect("link w1 -> watcher_w3");
+            ctx.link(&watcher_w2).expect("link w1 -> watcher_w2");
             ctx.sleep(Duration::from_millis(50)).await;
             Err(ProcessExit::stop("bye_from_w1"))
         }))
@@ -470,8 +489,8 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
         .expect("spawn crashing linker on w1");
     let got_b = tokio::time::timeout(TIMEOUT, link_b_rx)
         .await
-        .expect("w3 link exit timeout")
-        .expect("w3 link exit channel");
+        .expect("w2 link exit timeout")
+        .expect("w2 link exit channel");
     assert!(
         matches!(
             got_b,
@@ -484,34 +503,34 @@ async fn vm_cluster_hub_tier_beam_nodes_vs_dreamvm_cluster_members_and_2hop_send
         "expected linked EXIT from w1 with reason bye_from_w1, got {got_b:?}"
     );
 
-    //    (c) Real `.beam` `dist_closure_spawn_probe:verify_outbound_probes(w3, 53)` from `w1`
+    //    (c) Real `.beam` `dist_closure_spawn_probe:verify_outbound_probes(w2, 53)` from `w1`
     //        (exercises remote `spawn` + `spawn_opt(..., [link, monitor])` normal AND abnormal
     //        crash propagation `{remote_closure_boom, ...}` across the 2-hop Core relay)!
-    if dreamvm_test::toolchain::OtpInstallation::discover().is_ok() {
+    if otp_root.is_some() {
         let probe_ok: Atom = vm_w1
             .node()
             .eval(
                 "dist_closure_spawn_probe",
                 "verify_outbound_probes",
                 vec![
-                    OwnedTerm::encode(&w3.as_atom()).expect("encode w3 node atom"),
+                    OwnedTerm::encode(&w2.as_atom()).expect("encode w2 node atom"),
                     OwnedTerm::from_i64(53),
                 ],
                 TIMEOUT,
             )
             .await
-            .expect("verify_outbound_probes on hub_tier w1 -> Core -> w3");
+            .expect("verify_outbound_probes on hub_tier w1 -> Core -> w2");
         assert_eq!(probe_ok.as_str(), "ok");
     }
 
     // Confirm zero Worker-to-Worker sockets were dialed!
     assert_eq!(vm_w1.connected_nodes().len(), 1);
-    assert_eq!(vm_w3.connected_nodes().len(), 1);
+    assert_eq!(vm_w2.connected_nodes().len(), 1);
 
     // Worker traffic is relayed through the cores, so cutting a pair of members
     // would not stop it: a hub-tier cluster refuses to partition.
     assert!(matches!(
-        cluster.partition(std::slice::from_ref(&w1), std::slice::from_ref(&w3)),
+        cluster.partition(std::slice::from_ref(&w1), std::slice::from_ref(&w2)),
         Err(dreamvm_host_runtime::embedded::VmClusterError::HubTierPartition)
     ));
 

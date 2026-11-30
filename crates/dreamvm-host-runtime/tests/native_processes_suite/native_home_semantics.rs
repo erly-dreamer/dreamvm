@@ -192,17 +192,21 @@ fn async_thread_and_fiber_panics_share_one_reason_shape() {
             panic!("thread body panicked");
         }))
         .expect("thread starts");
-    let fiber_home = node
-        .spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+    #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+    let mut homes = vec![
+        (async_home, "async body panicked"),
+        (thread_home, "thread body panicked"),
+    ];
+    #[cfg(feature = "fiber")]
+    homes.push((
+        node.spawn_process_blocking(ProcessSpec::fiber(|fiber| {
             let _ = fiber.recv::<OwnedTerm>();
             panic!("fiber body panicked");
         }))
-        .expect("fiber starts");
-    for (home, message) in [
-        (&async_home, "async body panicked"),
-        (&thread_home, "thread body panicked"),
-        (&fiber_home, "fiber body panicked"),
-    ] {
+        .expect("fiber starts"),
+        "fiber body panicked",
+    ));
+    for (home, message) in &homes {
         let reason = exit_reason(node, home, send_go);
         assert_rust_panic(&reason, message);
     }
@@ -292,7 +296,10 @@ fn trap_exit_holds_for_async_thread_and_fiber_homes() {
         })
         .trap_exit(true)
     });
-    let from_fiber = trapped_reason(node, |tx| {
+    #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+    let mut trapped_by_home = vec![from_async, from_thread];
+    #[cfg(feature = "fiber")]
+    trapped_by_home.push(trapped_reason(node, |tx| {
         ProcessSpec::fiber(move |fiber| {
             if let Delivery::Exit { reason_atom, .. } = fiber.recv::<OwnedTerm>() {
                 let _ = tx.send(reason_atom);
@@ -300,8 +307,8 @@ fn trap_exit_holds_for_async_thread_and_fiber_homes() {
             Ok(())
         })
         .trap_exit(true)
-    });
-    for trapped in [from_async, from_thread, from_fiber] {
+    }));
+    for trapped in trapped_by_home {
         assert_eq!(trapped.as_deref(), Some("boom"));
     }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
@@ -351,6 +358,7 @@ fn registered_names_resolve_from_the_first_instruction() {
 // One timer argument order across homes
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "fiber")]
 #[test]
 fn fiber_timers_take_destination_message_then_delay() {
     let vm = boot();
@@ -386,13 +394,17 @@ fn fiber_timers_take_destination_message_then_delay() {
 fn a_panic_before_ready_fails_the_spawn_with_rust_panic() {
     let vm = boot();
     let node = vm.node();
-    let failures = [
+    #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+    let mut failures = vec![
         node.spawn_process_blocking(ProcessSpec::async_task(|_ctx| async move {
             panic!("async init panicked")
         })),
         node.spawn_process_blocking(ProcessSpec::thread(|_ctx| panic!("thread init panicked"))),
-        node.spawn_process_blocking(ProcessSpec::fiber(|_fiber| panic!("fiber init panicked"))),
     ];
+    #[cfg(feature = "fiber")]
+    failures.push(
+        node.spawn_process_blocking(ProcessSpec::fiber(|_fiber| panic!("fiber init panicked"))),
+    );
     for failure in failures {
         match failure {
             Err(SpawnError::InitFailed { reason }) => {
@@ -416,7 +428,8 @@ type SpawnEcho = Box<dyn FnOnce(&Node) -> ProcessHandle>;
 
 /// Answers `{From, Text}` by sending `Text` back to the pid `From`.
 fn echo_specs() -> Vec<(&'static str, SpawnEcho)> {
-    vec![
+    #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+    let mut specs: Vec<(&'static str, SpawnEcho)> = vec![
         (
             "thread",
             Box::new(|node: &Node| {
@@ -447,20 +460,22 @@ fn echo_specs() -> Vec<(&'static str, SpawnEcho)> {
                 .expect("async echo")
             }),
         ),
-        (
-            "fiber",
-            Box::new(|node: &Node| {
-                node.spawn_process_blocking(ProcessSpec::fiber(|fiber| {
-                    loop {
-                        if let Delivery::Info((from, text)) = fiber.recv::<(Pid, String)>() {
-                            let _ = fiber.send(from, text);
-                        }
+    ];
+    #[cfg(feature = "fiber")]
+    specs.push((
+        "fiber",
+        Box::new(|node: &Node| {
+            node.spawn_process_blocking(ProcessSpec::fiber(|fiber| {
+                loop {
+                    if let Delivery::Info((from, text)) = fiber.recv::<(Pid, String)>() {
+                        let _ = fiber.send(from, text);
                     }
-                }))
-                .expect("fiber echo")
-            }),
-        ),
-    ]
+                }
+            }))
+            .expect("fiber echo")
+        }),
+    ));
+    specs
 }
 
 /// Sends `{self(), Text}` to each echo from a `kind` home; returns the echoes
@@ -503,6 +518,7 @@ fn ping_from(node: &Node, kind: &str, echoes: Vec<Pid>) -> Vec<bool> {
             }))
             .expect("async pinger");
         }
+        #[cfg(feature = "fiber")]
         "fiber" => {
             node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
                 let mut answers = Vec::new();
@@ -559,7 +575,8 @@ fn a_pid_sent_from_any_home_decodes_as_a_pid_in_every_home() {
         .map(|(name, spawn)| (name, spawn(node).pid()))
         .unzip();
     let mut failures = Vec::new();
-    for sender in ["thread", "async", "fiber", "with_process"] {
+    // The echoes and the senders are the same homes, plus a borrowed process.
+    for sender in names.iter().copied().chain(["with_process"]) {
         for (echo, answered) in names.iter().zip(ping_from(node, sender, echoes.clone())) {
             if !answered {
                 failures.push(format!("{sender} -> {echo}"));
@@ -606,6 +623,7 @@ fn handles_compare_by_vm_and_pid() {
 // Fiber errors carry exact reasons, as CallError and EvalError do
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "fiber")]
 #[test]
 fn fiber_calls_report_server_down_with_the_exit_reason() {
     let vm = boot();
@@ -1042,6 +1060,7 @@ fn node_and_pg_events_classify_into_typed_deliveries() {
 // Fibers send exit signals with any reason term
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "fiber")]
 #[test]
 fn a_fiber_exits_a_process_with_a_term_reason() {
     let vm = boot();
@@ -1172,6 +1191,7 @@ fn a_typed_call_from_a_remote_caller_drops_its_reply_and_the_service_continues()
 // Fibers have the async and thread contexts' effect surface
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "fiber")]
 #[test]
 fn fibers_link_monitor_and_time_like_the_other_contexts() {
     use dreamvm_host_runtime::ProcessEffectError;
@@ -1276,6 +1296,7 @@ fn a_down_in_flight_at_demonitor_never_arrives() {
 
 /// A fiber's demonitor drops a `DOWN` still in flight, as the other contexts' does:
 /// it monitors, kills, and demonitors in one turn, before the victim's `DOWN` folds.
+#[cfg(feature = "fiber")]
 #[test]
 fn a_fiber_never_receives_a_down_in_flight_at_demonitor() {
     let vm = boot();

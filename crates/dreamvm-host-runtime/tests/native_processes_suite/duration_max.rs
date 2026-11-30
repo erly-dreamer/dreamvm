@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
-    Delivery, HandleCall, NoMessage, NodeDest, ProcessSpec, ServiceContext, ServiceSpec,
-    ShutdownOutcome, TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
+    HandleCall, NoMessage, NodeDest, ProcessSpec, ServiceContext, ServiceSpec, ShutdownOutcome,
+    TypedCallReply, TypedGenServer, Vm, VmConfig, atom,
 };
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{
@@ -97,26 +97,35 @@ fn calls_evals_receives_timers_and_waits_accept_duration_max() {
         Ok(())
     }))
     .expect("thread starts");
-    node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
-        let me = fiber.self_pid();
-        let timer = fiber
-            .send_after(me.clone(), atom("never"), FOREVER)
-            .expect("send_after");
-        let pending = fiber.cancel_timer(&timer).expect("cancel_timer");
-        fiber.send(me, atom("now")).expect("send to self");
-        let got = matches!(fiber.recv_timeout::<Atom>(FOREVER), Ok(Delivery::Info(a)) if a == atom("now"));
-        let _ = tx.send(("fiber", Some(i64::from(got && pending.is_some()))));
-        Ok(())
-    }))
-    .expect("fiber starts");
-    let mut seen: Vec<_> = (0..2)
+    #[cfg_attr(not(feature = "fiber"), allow(unused_mut))]
+    let mut expected = vec![("thread call", Some(3))];
+    #[cfg(feature = "fiber")]
+    {
+        node.spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let me = fiber.self_pid();
+            let timer = fiber
+                .send_after(me.clone(), atom("never"), FOREVER)
+                .expect("send_after");
+            let pending = fiber.cancel_timer(&timer).expect("cancel_timer");
+            fiber.send(me, atom("now")).expect("send to self");
+            let got = matches!(
+                fiber.recv_timeout::<Atom>(FOREVER),
+                Ok(dreamvm_host_runtime::Delivery::Info(a)) if a == atom("now")
+            );
+            let _ = tx.send(("fiber", Some(i64::from(got && pending.is_some()))));
+            Ok(())
+        }))
+        .expect("fiber starts");
+        expected.insert(0, ("fiber", Some(1)));
+    }
+    let mut seen: Vec<_> = (0..expected.len())
         .map(|_| {
             rx.recv_timeout(Duration::from_secs(10))
                 .expect("process reports")
         })
         .collect();
     seen.sort();
-    assert_eq!(seen, [("fiber", Some(1)), ("thread call", Some(3))]);
+    assert_eq!(seen, expected);
 
     let short = node
         .spawn_process_blocking(ProcessSpec::thread(|mut ctx| {

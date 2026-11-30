@@ -31,8 +31,8 @@ use crate::process_effects::{
 use dreamvm_core_actor::port_trace::{AlreadyTraced, PortTraceSink, PortTracer};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, AsyncFutureHome, AsyncHandle, DetachedTerm, FiberCoroutine, FiberCtx,
-    FiberStep, GenReplyRoute, MigrationError, PendingRequest, PendingSpawn, PidSlotDirectory,
-    ProcessEffect, SentTo, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
+    FiberStep, GenReplyRoute, PendingRequest, PendingSpawn, PidSlotDirectory, ProcessEffect,
+    SentTo, ServiceHomeObj, SpawnMemOpts, SpawnTarget, ThreadBridge, ThreadCtx,
     ThreadOutboundEffect, ThreadTierPool, alloc_kernel_ref_id, alloc_local_ref_on_owner,
     rust_panic_exit_reason,
 };
@@ -3737,7 +3737,8 @@ impl CoreFiberCtx<'_, '_> {
 ///
 /// Any live `RawWord` slots returned from [`Self::pinned_roots_mut`] are traced
 /// and relocated across Minor and Major GC cycles. Attempting to migrate a
-/// fiber across schedulers returns [`MigrationError::PinnedFiberSystemLimit`].
+/// fiber across schedulers returns
+/// [`MigrationError::PinnedFiberSystemLimit`](dreamvm_core_actor::MigrationError::PinnedFiberSystemLimit).
 pub trait CoreFiberCoroutine: Send + 'static {
     /// Advances one cooperative step of the fiber.
     fn resume(&mut self, ctx: &mut CoreFiberCtx<'_, '_>) -> CoreFiberStep;
@@ -5506,11 +5507,6 @@ impl CoreNode {
     #[must_use]
     pub fn is_alive_raw(&self, raw_pid: RawWord) -> bool {
         self.inner.dir.is_alive(raw_pid)
-    }
-
-    /// Validates fiber scheduler pinning (`MigrationError::PinnedFiberSystemLimit`).
-    pub const fn try_migrate_pinned_fiber(&self) -> Result<(), MigrationError> {
-        Err(MigrationError::PinnedFiberSystemLimit)
     }
 
     /// Sends a typed `BeamEncode` message to `target`.

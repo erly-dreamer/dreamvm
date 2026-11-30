@@ -115,9 +115,8 @@ fn the_init_awaits_a_process_on_the_same_scheduler() {
         dreamvm_host_runtime::ProcessSpec::async_task(move |mut ctx| async move {
             ctx.ready();
             ctx.sleep(Duration::from_millis(20)).await;
-            if let Some(release) = release.lock().unwrap().take() {
-                let _ = release.send(());
-            }
+            let release = release.lock().unwrap().take().expect("one releaser");
+            release.send(()).expect("the init is waiting");
             while ctx
                 .recv::<dreamvm_nif::core_codec::OwnedTerm>()
                 .await
@@ -128,11 +127,9 @@ fn the_init_awaits_a_process_on_the_same_scheduler() {
     });
     let waiting = ServiceSpec::typed_async_with_init_timeout(
         move |_ctx| {
-            let released = released.lock().unwrap().take();
+            let released = released.lock().unwrap().take().expect("one init");
             Box::pin(async move {
-                if let Some(released) = released {
-                    let _ = released.await;
-                }
+                released.await.expect("the sibling releases the init");
                 Warmed
             })
         },

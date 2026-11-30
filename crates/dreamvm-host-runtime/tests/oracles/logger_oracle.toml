@@ -1,6 +1,6 @@
 # Differential oracle for dreamvm-logging severity dispatch.
 #
-# Curated against the mise-pinned OTP 29.0.5 via `logger:compare_levels/2` (the
+# Curated against the mise-pinned OTP 29.1.2 via `logger:compare_levels/2` (the
 # public, BEAM-observable severity comparison the `allow/2` gate is built on)
 # and the derived allow-set at a given primary threshold. The consuming test
 # (tests/logger_oracle.rs) drives DREAM's real `dreamvm_logging::level`
@@ -36,7 +36,7 @@ xtask_command = "cargo xtask gen-logger-oracle"
 # ---------------------------------------------------------------------------
 # compare_levels(Level, notice) for the eight standard levels.
 #
-# Verified against OTP 29.0.5:
+# Verified against OTP 29.1.2:
 #   logger:compare_levels(emergency, notice) = gt   (and alert/critical/error/
 #                                                     warning = gt)
 #   logger:compare_levels(notice,    notice) = eq
@@ -116,7 +116,7 @@ expected = "gt"
 # ---------------------------------------------------------------------------
 # The allow gate at threshold = notice (OTP's default primary level).
 #
-# Verified against OTP 29.0.5:
+# Verified against OTP 29.1.2:
 #   allowed_at_notice = [emergency, alert, critical, error, warning, notice]
 #   (info and debug are dropped before render).
 # ---------------------------------------------------------------------------
@@ -179,7 +179,7 @@ expected = "false"
 # ---------------------------------------------------------------------------
 # The allow gate at threshold = warning (raised primary level).
 #
-# Verified against OTP 29.0.5:
+# Verified against OTP 29.1.2:
 #   allowed_at_warning = [emergency, alert, critical, error, warning]
 #   (notice now drops too).
 # ---------------------------------------------------------------------------

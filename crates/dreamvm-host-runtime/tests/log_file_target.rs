@@ -113,8 +113,8 @@ fn child_emit_with_rotation() {
         Some(target),
     );
     assert!(installed, "child must install the global subscriber");
-    // Each event is well over a couple bytes; 50 of them blow past the 64-byte
-    // cap many times, forcing rolls.
+    // Each event is longer than the 64-byte cap, so every event after the
+    // first forces a roll.
     for i in 0..50 {
         tracing::info!(iter = i, "{PROBE}");
     }
@@ -159,13 +159,27 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
         !archive2.exists(),
         "max_no_files = 2 keeps only the active file + vm.log.1; vm.log.2 must not exist"
     );
-    // Each kept file stays at or below the cap (modulo a single oversized line,
-    // which our events are not).
-    let active_len = std::fs::metadata(&active).expect("active meta").len();
-    assert!(
-        active_len <= 64 + 200,
-        "active file should be bounded near the cap; got {active_len}"
-    );
+    // Every record is longer than the 64-byte cap, so each write into a
+    // nonempty file rolls first and each kept file holds exactly one whole
+    // record: the newest in the active file, the one before it in `vm.log.1`.
+    let records = |file: &std::path::Path| -> Vec<String> {
+        std::fs::read_to_string(file)
+            .unwrap_or_else(|error| panic!("read {}: {error}", file.display()))
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    for (file, iter) in [(&active, 49), (&archive1, 48)] {
+        let lines = records(file);
+        assert!(
+            lines.len() == 1
+                && lines[0].len() > 64
+                && lines[0].contains(PROBE)
+                && lines[0].contains(&format!("iter={iter}")),
+            "{} must hold only record {iter}; got {lines:?}",
+            file.display()
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
