@@ -835,6 +835,7 @@ impl PrevalidatedBootImage {
             bins.push(BytesBacking::Shared(Arc::from(b)));
         }
         image.boot_bins = bins;
+        reject_trailing_bytes(&cur, "binary pool")?;
         let _ = image.ensure_template()?;
         Ok(image)
     }
@@ -936,7 +937,9 @@ impl PrevalidatedBootImage {
 
     fn decode_envelope_only(bytes: &[u8]) -> Result<Self, SnapshotDecodeError> {
         let mut cur = SnapReader::new(bytes);
-        Self::decode_envelope_from_reader(&mut cur)
+        let image = Self::decode_envelope_from_reader(&mut cur)?;
+        reject_trailing_bytes(&cur, "envelope")?;
+        Ok(image)
     }
 
     fn encode_envelope_into(&self, out: &mut Vec<u8>) {
@@ -1760,7 +1763,6 @@ impl VmIsolate {
         host_beam_modules: &[(Vec<u8>, String)],
     ) -> Result<Self, crate::core_vm::IsolateBootError> {
         let _ = crate::core_vm::retain_core_bif_registrations();
-        advance_ref_id_past(image.min_next_ref_id);
         let tpl = image.ensure_template()?;
         let effective_limit = explicit_atom_limit.unwrap_or(config.atom_limit.0);
 
@@ -1783,6 +1785,8 @@ impl VmIsolate {
             )));
         }
 
+        // References minted from here on must not collide with the image's.
+        advance_ref_id_past(image.min_next_ref_id);
         let is_isolate = isolate_cfg.is_some();
         let (atoms, isolate_state) = if let Some(mut iso) = isolate_cfg {
             iso.max_delta_atoms = iso.max_delta_atoms.min(cap - frozen_atoms.len());
@@ -1841,44 +1845,60 @@ impl VmIsolate {
                 })
                 .collect();
 
-            let resolve_row = |rec: &DetachedRowRecord| -> DetachedRow {
+            // Every binary index and cold handle the image declares must resolve:
+            // a term's words address its backing by position, so a dropped entry
+            // would leave a restored term pointing at the wrong one.
+            let bin_at = |bi: u32| {
+                rehydrated_bins.get(bi as usize).cloned().ok_or_else(|| {
+                    rehydrate_failed(format!("binary pool index {bi} is out of range"))
+                })
+            };
+            let cold_at = |id: &ColdHandleId| {
+                cold_map.get(id).cloned().ok_or_else(|| {
+                    rehydrate_failed(format!("cold handle {id:?} has no descriptor"))
+                })
+            };
+            let resolve_row = |rec: &DetachedRowRecord| {
                 let mut words: EtsWordVec =
                     Vec::with_capacity_in(rec.words.len(), OriginAlloc::<Ets>::new());
                 words.extend_from_slice(&rec.words);
                 let mut shared_bins: EtsBinVec =
                     Vec::with_capacity_in(rec.bin_indices.len(), OriginAlloc::<Ets>::new());
                 for &bi in &rec.bin_indices {
-                    if let Some(arc) = rehydrated_bins.get(bi as usize) {
-                        shared_bins.push(Arc::clone(arc));
-                    }
+                    shared_bins.push(bin_at(bi)?);
                 }
                 let mut cold_refs: EtsColdVec =
                     Vec::with_capacity_in(rec.cold_ids.len(), OriginAlloc::<Ets>::new());
                 for cid in &rec.cold_ids {
-                    if let Some(c) = cold_map.get(cid) {
-                        cold_refs.push(c.clone());
-                    }
+                    cold_refs.push(cold_at(cid)?);
                 }
-                DetachedRow::from_parts(words, shared_bins, cold_refs, rec.root)
+                Ok(DetachedRow::from_parts(
+                    words,
+                    shared_bins,
+                    cold_refs,
+                    rec.root,
+                ))
             };
 
             let literal_blocks = image
                 .literal_blocks
                 .iter()
                 .map(|(base, len, cids)| {
-                    let crefs: Vec<ColdRef> = cids
-                        .iter()
-                        .filter_map(|id| cold_map.get(id).cloned())
-                        .collect();
-                    (*base, *len, Arc::from(crefs))
+                    let crefs = cids.iter().map(cold_at).collect::<Result<Vec<_>, _>>()?;
+                    Ok((*base, *len, Arc::from(crefs)))
                 })
-                .collect();
+                .collect::<Result<_, crate::core_vm::IsolateBootError>>()?;
+            for pt in &image.persistent_terms {
+                for id in &pt.cold_ids {
+                    cold_at(id)?;
+                }
+            }
 
             let app_env = image
                 .app_env
                 .iter()
-                .map(|(k, kr, vr)| (*k, resolve_row(kr), resolve_row(vr)))
-                .collect();
+                .map(|(k, kr, vr)| Ok((*k, resolve_row(kr)?, resolve_row(vr)?)))
+                .collect::<Result<_, crate::core_vm::IsolateBootError>>()?;
 
             let cs_input = CodeServerRestoreInput {
                 epoch: image.epoch,
@@ -1935,40 +1955,48 @@ impl VmIsolate {
                 let ets_snaps: Vec<EtsTableSnapshot> = image
                     .ets_tables
                     .iter()
-                    .map(|t| EtsTableSnapshot {
-                        id_num: t.id_num,
-                        tid_ref_id: t.tid_ref_id,
-                        table_type: match t.table_type_code {
-                            1 => TableType::OrderedSet,
-                            2 => TableType::Bag,
-                            3 => TableType::DuplicateBag,
-                            _ => TableType::Set,
-                        },
-                        named_table: t.named_table,
-                        name_atom: t.name_atom,
-                        owner_pid: t.owner_pid,
-                        access: match t.access_code {
-                            0 => AccessMode::Public,
-                            2 => AccessMode::Private,
-                            _ => AccessMode::Protected,
-                        },
-                        keypos_1based: t.keypos_1based,
-                        read_concurrency: t.read_concurrency,
-                        write_concurrency: match t.write_concurrency_code {
-                            (1, _) => WriteConcurrency::On,
-                            (2, _) => WriteConcurrency::Auto,
-                            (3, n) => WriteConcurrency::ExplicitLocks(n),
-                            _ => WriteConcurrency::Off,
-                        },
-                        compressed: t.compressed,
-                        decentralized_counters: t.decentralized_counters,
-                        heir: t
-                            .heir
-                            .as_ref()
-                            .map(|(hp, opt_r)| (*hp, opt_r.as_ref().map(&resolve_row))),
-                        rows: t.rows.iter().map(&resolve_row).collect(),
+                    .map(|t| {
+                        Ok(EtsTableSnapshot {
+                            id_num: t.id_num,
+                            tid_ref_id: t.tid_ref_id,
+                            table_type: match t.table_type_code {
+                                1 => TableType::OrderedSet,
+                                2 => TableType::Bag,
+                                3 => TableType::DuplicateBag,
+                                _ => TableType::Set,
+                            },
+                            named_table: t.named_table,
+                            name_atom: t.name_atom,
+                            owner_pid: t.owner_pid,
+                            access: match t.access_code {
+                                0 => AccessMode::Public,
+                                2 => AccessMode::Private,
+                                _ => AccessMode::Protected,
+                            },
+                            keypos_1based: t.keypos_1based,
+                            read_concurrency: t.read_concurrency,
+                            write_concurrency: match t.write_concurrency_code {
+                                (1, _) => WriteConcurrency::On,
+                                (2, _) => WriteConcurrency::Auto,
+                                (3, n) => WriteConcurrency::ExplicitLocks(n),
+                                _ => WriteConcurrency::Off,
+                            },
+                            compressed: t.compressed,
+                            decentralized_counters: t.decentralized_counters,
+                            heir: match &t.heir {
+                                Some((hp, row)) => {
+                                    Some((*hp, row.as_ref().map(&resolve_row).transpose()?))
+                                }
+                                None => None,
+                            },
+                            rows: t.rows.iter().map(&resolve_row).collect::<Result<
+                                _,
+                                crate::core_vm::IsolateBootError,
+                            >>(
+                            )?,
+                        })
                     })
-                    .collect();
+                    .collect::<Result<_, crate::core_vm::IsolateBootError>>()?;
                 reg.restore_boot_snapshot(image.ets_next_id, ets_snaps)
                     .map_err(|e| {
                         crate::core_vm::IsolateBootError::SnapshotDecode(
@@ -2020,16 +2048,17 @@ impl VmIsolate {
                             )),
                         )
                     })?;
+                // `None` is a free slot; a declared index must resolve.
                 let bins = a
                     .bin_slots
                     .iter()
-                    .map(|opt| opt.and_then(|bi| rehydrated_bins.get(bi as usize).cloned()))
-                    .collect();
+                    .map(|opt| opt.map(bin_at).transpose())
+                    .collect::<Result<_, _>>()?;
                 let cold_carriers = a
                     .cold_handles
                     .iter()
-                    .filter_map(|id| cold_map.get(id).cloned())
-                    .collect();
+                    .map(cold_at)
+                    .collect::<Result<_, _>>()?;
                 restored_actors.push(RestoredActorInput {
                     sched_id: a.sched_id,
                     slot_idx: a.slot_idx,
@@ -2173,6 +2202,20 @@ fn write_insns(out: &mut Vec<u8>, insns: &[Insn]) {
     write_u32(out, insns.len() as u32);
     for &i in insns {
         write_u64(out, i.0);
+    }
+}
+
+fn rehydrate_failed(detail: String) -> crate::core_vm::IsolateBootError {
+    crate::core_vm::IsolateBootError::SnapshotDecode(SnapshotDecodeError::RehydrateFailed(detail))
+}
+
+/// Fails when bytes remain after `section`, the last one the writer emits.
+fn reject_trailing_bytes(cur: &SnapReader<'_>, section: &str) -> Result<(), SnapshotDecodeError> {
+    match cur.remaining() {
+        0 => Ok(()),
+        n => Err(SnapshotDecodeError::CorruptPayload(format!(
+            "{n} trailing bytes after the {section}"
+        ))),
     }
 }
 
@@ -3117,6 +3160,113 @@ mod tests {
                 "watermark {watermark}: {result:?}",
             );
         }
+    }
+
+    /// A capture holding one loaded module and no resident processes.
+    fn small_capture() -> PrevalidatedBootImage {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers: 1,
+            multi_threaded: false,
+            ..VmIsolateConfig::default()
+        });
+        vm.load_bytes(
+            dreamvm_core_exec::DREAMVM_USER_IO_BEAM,
+            "dreamvm_user_io.beam",
+        )
+        .unwrap();
+        vm.capture_snapshot_before_listen().unwrap()
+    }
+
+    #[test]
+    fn snapshot_decode_rejects_bytes_after_the_last_section() {
+        let captured = small_capture();
+        let mut bytes = captured.to_bytes();
+        assert!(PrevalidatedBootImage::from_bytes(&bytes).is_ok());
+        bytes.push(0);
+        let digest = Sha256::digest(&bytes[48..]);
+        bytes[16..48].copy_from_slice(&digest);
+        let result = PrevalidatedBootImage::from_bytes(&bytes);
+        assert!(
+            matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                if reason.contains("1 trailing bytes after the binary pool")),
+            "{result:?}",
+        );
+
+        let mut envelope = Vec::new();
+        captured.encode_envelope_into(&mut envelope);
+        assert!(PrevalidatedBootImage::decode_envelope_only(&envelope).is_ok());
+        envelope.push(0);
+        let result = PrevalidatedBootImage::decode_envelope_only(&envelope);
+        assert!(
+            matches!(&result, Err(SnapshotDecodeError::CorruptPayload(reason))
+                if reason.contains("1 trailing bytes after the envelope")),
+            "{result:?}",
+        );
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_backing_the_image_does_not_hold() {
+        let bytes = small_capture().to_bytes();
+        let restore_with = |edit: &dyn Fn(&mut PrevalidatedBootImage)| {
+            let mut image = PrevalidatedBootImage::from_bytes(&bytes).unwrap();
+            assert!(image.boot_bins.is_empty() && image.cold_descriptors.is_empty());
+            edit(&mut image);
+            match VmIsolate::from_snapshot(&image) {
+                Err(SnapshotDecodeError::RehydrateFailed(reason)) => reason,
+                Err(other) => panic!("expected a rehydrate failure, got {other:?}"),
+                Ok(_) => panic!("restore must reject an unresolved reference"),
+            }
+        };
+        let missing_cold = ColdHandleId {
+            slot_idx: 9,
+            generation: 1,
+            kind: dreamvm_core_heap::cold_resources::ColdKind::Resource,
+        };
+        let row = |bin_indices: Vec<u32>, cold_ids: Vec<ColdHandleId>| DetachedRowRecord {
+            words: Vec::new(),
+            bin_indices,
+            cold_ids,
+            root: RawWord::NIL,
+        };
+        let empty_row = row(Vec::new(), Vec::new());
+
+        let reason = restore_with(&|image| {
+            image
+                .app_env
+                .push((0, empty_row.clone(), row(vec![7], Vec::new())));
+        });
+        assert!(reason.contains("binary pool index 7"), "{reason}");
+        let reason = restore_with(&|image| {
+            image
+                .app_env
+                .push((0, row(Vec::new(), vec![missing_cold]), empty_row.clone()));
+        });
+        assert!(reason.contains("has no descriptor"), "{reason}");
+        let reason = restore_with(&|image| image.literal_blocks.push((0, 0, vec![missing_cold])));
+        assert!(reason.contains("has no descriptor"), "{reason}");
+
+        // A resident process: a free binary slot is fine, a declared index or
+        // cold handle the image does not hold is not.
+        let mod_id = PrevalidatedBootImage::from_bytes(&bytes).unwrap().modules[0].mod_id;
+        let actor_with =
+            |bin_slots: Vec<Option<u32>>, cold_handles: Vec<ColdHandleId>| ActorBootRecord {
+                active_mod_id: mod_id,
+                bin_slots,
+                cold_handles,
+                ..idle_actor()
+            };
+        let reason = restore_with(&|image| {
+            image
+                .actors
+                .push(actor_with(vec![None, Some(7)], Vec::new()))
+        });
+        assert!(reason.contains("binary pool index 7"), "{reason}");
+        let reason = restore_with(&|image| {
+            image
+                .actors
+                .push(actor_with(Vec::new(), vec![missing_cold]))
+        });
+        assert!(reason.contains("has no descriptor"), "{reason}");
     }
 
     #[test]
