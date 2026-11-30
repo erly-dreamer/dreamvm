@@ -4,7 +4,7 @@
 %% on the pinned OTP.
 -export([error_args/0, backtrace_depth_cap/0, ets_count/0, system_version/0,
          system_architecture/0, system_logger_readback/0,
-         trace_modifiers_keep_tracer/0]).
+         trace_modifiers_keep_tracer/0, seq_trace_timestamps/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -103,3 +103,62 @@ keep_after_send_off(Tracer, Modifier) ->
     {Flags, erlang:trace_info(P, tracer) =:= {tracer, Tracer}}.
 
 sink() -> receive _ -> sink() end.
+
+%% Sequential trace events carry the timestamp the token asks for as a fourth
+%% element: a `now` tuple, a monotonic integer, or a `{Monotonic, Unique}`.
+seq_trace_timestamps() ->
+    Self = self(),
+    Tracer = spawn(fun() -> forward(Self) end),
+    _ = erlang:system_flag(sequential_tracer, Tracer),
+    Shapes = [{Mode, seq_event_shapes(Mode)}
+              || Mode <- [none, timestamp, monotonic_timestamp,
+                          strict_monotonic_timestamp]],
+    _ = erlang:system_flag(sequential_tracer, false),
+    exit(Tracer, kill),
+    [{none, [{print, none}, {receive_, none}, {send, none}]},
+     {timestamp, [{print, now}, {receive_, now}, {send, now}]},
+     {monotonic_timestamp, [{print, mono}, {receive_, mono}, {send, mono}]},
+     {strict_monotonic_timestamp,
+      [{print, strict}, {receive_, strict}, {send, strict}]}] = Shapes,
+    true.
+
+seq_event_shapes(Mode) ->
+    P = spawn(fun() -> receive _ -> ok end end),
+    _ = erlang:seq_trace(label, 7),
+    [_ = erlang:seq_trace(F, true) || F <- [send, 'receive', print]],
+    [_ = erlang:seq_trace(Mode, true) || Mode =/= none],
+    P ! hi,
+    _ = erlang:seq_trace_print(probe),
+    Child = spawn(fun() -> ok end),
+    _ = erlang:seq_trace(sequential_trace_token, []),
+    true = is_pid(Child),
+    usort(collect_shapes([])).
+
+collect_shapes(Acc) ->
+    receive
+        {event, E} -> collect_shapes([event_shape(E) | Acc])
+    after 200 -> Acc
+    end.
+
+event_shape({seq_trace, 7, Info}) -> {kind(Info), none};
+event_shape({seq_trace, 7, Info, Ts}) -> {kind(Info), stamp(Ts)}.
+
+kind(Info) ->
+    case element(1, Info) of
+        'receive' -> receive_;
+        K -> K
+    end.
+
+stamp({A, B, C}) when is_integer(A), is_integer(B), is_integer(C) -> now;
+stamp({M, U}) when is_integer(M), is_integer(U) -> strict;
+stamp(M) when is_integer(M) -> mono.
+
+forward(To) -> receive E -> To ! {event, E}, forward(To) end.
+
+usort([]) -> [];
+usort([H | T]) -> insert(H, usort(T)).
+
+insert(X, []) -> [X];
+insert(X, [X | _] = L) -> L;
+insert(X, [H | T]) when X > H -> [H | insert(X, T)];
+insert(X, L) -> [X | L].

@@ -1738,10 +1738,29 @@ pub(crate) fn own_seq_token_word(
     }
 }
 
+/// The timestamp a sequential trace token's flags ask for, read now, chosen
+/// in the order OTP's tracer options pick one (`erl_trace.c`).
+fn seq_trace_stamp(token_flags: u8) -> Option<dreamvm_core_actor::TraceStamp> {
+    use dreamvm_core_actor::TraceTs;
+    let kind = if token_flags & SEQ_TIMESTAMP != 0 {
+        TraceTs::Now
+    } else if token_flags & SEQ_STRICT_MON_TS != 0 {
+        TraceTs::StrictMonotonic
+    } else if token_flags & SEQ_MON_TS != 0 {
+        TraceTs::Monotonic
+    } else {
+        return None;
+    };
+    Some(dreamvm_core_actor::TraceStamp::take(kind))
+}
+
+/// `{seq_trace, Label, {Kind, {LastCnt, Serial}, From, To, Msg}}`, with a
+/// fourth timestamp element when `token_flags` ask for one (`erl_tracer`).
 #[allow(clippy::too_many_arguments)]
 fn build_seq_trace_event_detached(
     owner: &mut RegionOwner,
     atoms: &AtomTable,
+    token_flags: u8,
     label_w: RawWord,
     kind_name: &str,
     lastcnt: u64,
@@ -1752,7 +1771,8 @@ fn build_seq_trace_event_detached(
 ) -> DetachedTerm {
     let seq_trace_atom = RawWord::atom(atoms.intern("seq_trace"));
     let kind_atom = RawWord::atom(atoms.intern(kind_name));
-    owner.reserve_young(13);
+    let stamp = seq_trace_stamp(token_flags).map(|s| s.alloc(owner));
+    owner.reserve_young(14);
     let ser_idx = owner.young_top;
     owner.young[ser_idx] = RawWord::tuple_header(2);
     owner.young[ser_idx + 1] = seq_counter_word(lastcnt);
@@ -1769,11 +1789,14 @@ fn build_seq_trace_event_detached(
     let info_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, info_idx);
 
     let outer_idx = info_idx + 6;
-    owner.young[outer_idx] = RawWord::tuple_header(3);
-    owner.young[outer_idx + 1] = seq_trace_atom;
-    owner.young[outer_idx + 2] = label_w;
-    owner.young[outer_idx + 3] = info_tup;
-    owner.young_top = outer_idx + 4;
+    let fields = [seq_trace_atom, label_w, info_tup];
+    let fields = match stamp {
+        Some(ts) => &[fields[0], fields[1], fields[2], ts][..],
+        None => &fields[..],
+    };
+    owner.young[outer_idx] = RawWord::tuple_header(fields.len());
+    owner.young[outer_idx + 1..=outer_idx + fields.len()].copy_from_slice(fields);
+    owner.young_top = outer_idx + 1 + fields.len();
     let outer_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, outer_idx);
     DetachedTerm::from_owner(owner, outer_tup)
 }
@@ -2290,6 +2313,7 @@ pub fn prepare_seq_send(
         let ev_det = build_seq_trace_event_detached(
             env.heap,
             atoms,
+            tok.flags,
             tok.label,
             "send",
             tok.lastcnt,
@@ -2478,6 +2502,7 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
             let ev_det = build_seq_trace_event_detached(
                 env.heap,
                 atoms,
+                det_tok.flags,
                 label_w,
                 "receive",
                 det_tok.lastcnt,
@@ -2541,9 +2566,126 @@ pub fn emit_spawn_seq_trace(
     };
     let s2 = s1.saturating_add(1);
 
+    // The request and reply only appear in trace events, so they are built
+    // only for a system sequential tracer that takes `send` or `receive`.
+    let seq_tracer = kctx
+        .dir
+        .get_system_seq_tracer()
+        .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
+        .filter(|_| parent_tok.flags & (SEQ_SEND | SEQ_RECEIVE) != 0);
+    let (label_final, handshake) = match seq_tracer {
+        None => (parent_tok.label, None),
+        Some(_) => {
+            let (label, req, reply) = spawn_handshake_terms(
+                env,
+                atoms,
+                parent_tok.label,
+                child_pid,
+                (mod_atom, fun_atom, arity),
+                opts_list_w,
+                args_list_w,
+            );
+            (label, Some((req, reply)))
+        }
+    };
+
+    let det_label = DetachedTerm::from_owner(env.heap, label_final);
+    let child_init_tok = DetachedSeqTraceToken {
+        flags: parent_tok.flags,
+        label: det_label,
+        serial: s2,
+        sender: DetachedTerm::immediate(child_pid),
+        lastcnt: s1,
+        reset_epoch: cur_ep,
+    };
+    let _ = kctx.dir.send_signal(
+        child_pid,
+        SignalEnvelope::InitSeqToken {
+            clock: s2,
+            lastcnt: s1,
+            token: child_init_tok,
+        },
+    );
+
+    // Update parent's own token & counters after receiving synthetic `spawn_reply`.
+    {
+        let cold = ensure_cold_state(env.cold_suspended);
+        cold.seq_reset_epoch = cur_ep;
+        cold.seq_trace_clock = s2;
+        cold.seq_trace_lastcnt = s2;
+        cold.seq_token = Some(ActorSeqToken {
+            flags: parent_tok.flags,
+            label: label_final,
+            serial: s2,
+            sender: child_pid,
+            lastcnt: s1,
+        });
+    }
+
+    let (Some(seq_tracer), Some((req_tup, reply_tup))) = (seq_tracer, handshake) else {
+        return;
+    };
+    // The request travels parent to child, the reply child to parent.
+    let events = [
+        (SEQ_SEND, "send", l0, s1, env.self_pid, child_pid, req_tup),
+        (
+            SEQ_RECEIVE,
+            "receive",
+            l0,
+            s1,
+            env.self_pid,
+            child_pid,
+            req_tup,
+        ),
+        (SEQ_SEND, "send", s1, s2, child_pid, env.self_pid, reply_tup),
+        (
+            SEQ_RECEIVE,
+            "receive",
+            s1,
+            s2,
+            child_pid,
+            env.self_pid,
+            reply_tup,
+        ),
+    ];
+    for (flag, kind, lastcnt, serial, from, to, msg) in events {
+        if parent_tok.flags & flag == 0 {
+            continue;
+        }
+        let event = build_seq_trace_event_detached(
+            env.heap,
+            atoms,
+            parent_tok.flags,
+            label_final,
+            kind,
+            lastcnt,
+            serial,
+            from,
+            to,
+            msg,
+        );
+        flush_gc_traces(env, kctx.events);
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: seq_tracer,
+            payload: event,
+        });
+    }
+}
+
+/// The `{spawn_request, ...}` and `{spawn_reply, ...}` messages OTP's spawn
+/// handshake carries, with `label` relocated across their allocation.
+fn spawn_handshake_terms(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    label: RawWord,
+    child_pid: RawWord,
+    (mod_atom, fun_atom, arity): (u32, u32, u8),
+    opts_list_w: RawWord,
+    args_list_w: RawWord,
+) -> (RawWord, RawWord, RawWord) {
     let req_ref_id = alloc_kernel_ref_id();
     let saved_mark = env.saved_words.len();
-    env.saved_words.push(parent_tok.label);
+    env.saved_words.push(label);
     env.saved_words.push(opts_list_w);
     env.saved_words.push(args_list_w);
 
@@ -2587,123 +2729,9 @@ pub fn emit_spawn_seq_trace(
         ],
     );
     let req_tup_final = env.saved_words.pop().unwrap_or(req_tup);
-    let _ = env.saved_words.pop();
-    let _ = env.saved_words.pop();
-    let _ = env.saved_words.pop();
-    let label_final = env.saved_words.pop().unwrap_or(parent_tok.label);
-    debug_assert_eq!(env.saved_words.len(), saved_mark);
-
-    let det_label = DetachedTerm::from_owner(env.heap, label_final);
-    let child_init_tok = DetachedSeqTraceToken {
-        flags: parent_tok.flags,
-        label: det_label,
-        serial: s2,
-        sender: DetachedTerm::immediate(child_pid),
-        lastcnt: s1,
-        reset_epoch: cur_ep,
-    };
-    let _ = kctx.dir.send_signal(
-        child_pid,
-        SignalEnvelope::InitSeqToken {
-            clock: s2,
-            lastcnt: s1,
-            token: child_init_tok,
-        },
-    );
-
-    // Update parent's own token & counters after receiving synthetic `spawn_reply`.
-    {
-        let cold = ensure_cold_state(env.cold_suspended);
-        cold.seq_reset_epoch = cur_ep;
-        cold.seq_trace_clock = s2;
-        cold.seq_trace_lastcnt = s2;
-        cold.seq_token = Some(ActorSeqToken {
-            flags: parent_tok.flags,
-            label: label_final,
-            serial: s2,
-            sender: child_pid,
-            lastcnt: s1,
-        });
-    }
-
-    if let Some(seq_tracer) = kctx
-        .dir
-        .get_system_seq_tracer()
-        .filter(|&tr| tr != env.self_pid && !seq_trace_hidden(env))
-    {
-        if (parent_tok.flags & SEQ_SEND) != 0 {
-            let ev1 = build_seq_trace_event_detached(
-                env.heap,
-                atoms,
-                label_final,
-                "send",
-                l0,
-                s1,
-                env.self_pid,
-                child_pid,
-                req_tup_final,
-            );
-            flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliver {
-                tracer: seq_tracer,
-                payload: ev1,
-            });
-        }
-        if (parent_tok.flags & SEQ_RECEIVE) != 0 {
-            let ev2 = build_seq_trace_event_detached(
-                env.heap,
-                atoms,
-                label_final,
-                "receive",
-                l0,
-                s1,
-                env.self_pid,
-                child_pid,
-                req_tup_final,
-            );
-            flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliver {
-                tracer: seq_tracer,
-                payload: ev2,
-            });
-        }
-        if (parent_tok.flags & SEQ_SEND) != 0 {
-            let ev3 = build_seq_trace_event_detached(
-                env.heap,
-                atoms,
-                label_final,
-                "send",
-                s1,
-                s2,
-                child_pid,
-                env.self_pid,
-                reply_tup,
-            );
-            flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliver {
-                tracer: seq_tracer,
-                payload: ev3,
-            });
-        }
-        if (parent_tok.flags & SEQ_RECEIVE) != 0 {
-            let ev4 = build_seq_trace_event_detached(
-                env.heap,
-                atoms,
-                label_final,
-                "receive",
-                s1,
-                s2,
-                child_pid,
-                env.self_pid,
-                reply_tup,
-            );
-            flush_gc_traces(env, kctx.events);
-            kctx.events.push(KernelTurnEvent::TraceDeliver {
-                tracer: seq_tracer,
-                payload: ev4,
-            });
-        }
-    }
+    let label_final = env.saved_words[saved_mark];
+    env.saved_words.truncate(saved_mark);
+    (label_final, req_tup_final, reply_tup)
 }
 
 /// Evaluates trace, `seq_trace`, `system_flag`, `erts_internal`, and process-registry BIFs.
@@ -5475,6 +5503,7 @@ fn eval_seq_trace_print(
         let ev_det = build_seq_trace_event_detached(
             env.heap,
             atoms,
+            tok_snapshot.flags,
             label_w,
             "print",
             lastcnt,

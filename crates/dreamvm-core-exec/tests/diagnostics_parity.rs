@@ -129,6 +129,11 @@ fn trace_modifier_flags_keep_the_tracer() {
 }
 
 #[test]
+fn seq_trace_events_carry_the_token_timestamp() {
+    assert_holds("seq_trace_timestamps");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");
