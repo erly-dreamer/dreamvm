@@ -110,7 +110,27 @@ fn collect_otp_ebin_dirs(otp_root: &std::path::Path) -> Vec<PathBuf> {
     ebins
 }
 
-type SharedBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+/// What the child wrote: both streams merged in arrival order (`lock`), and
+/// stdout alone for matching shell results.
+#[derive(Default)]
+struct Captured {
+    merged: std::sync::Mutex<Vec<u8>>,
+    stdout: std::sync::Mutex<Vec<u8>>,
+}
+
+impl Captured {
+    /// The merged output.
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Vec<u8>>> {
+        self.merged.lock()
+    }
+
+    /// How much stdout has arrived; a mark for "output after this point".
+    fn stdout_mark(&self) -> usize {
+        self.stdout.lock().unwrap().len()
+    }
+}
+
+type SharedBuf = std::sync::Arc<Captured>;
 type DrainHandles = [std::thread::JoinHandle<()>; 2];
 
 /// Spawn `dreamvm-cli` with the supplied args and return its `Child`, a
@@ -146,14 +166,14 @@ fn spawn_captured(
         .stderr
         .take()
         .expect("Stdio::piped() must give us a stderr pipe");
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let buf = SharedBuf::default();
     // One drain thread per pipe; both feed into the same buffer so the test
     // sees the boot trace from stderr alongside the shell output from stdout.
     let handles = [
-        Box::new(stdout) as Box<dyn std::io::Read + Send>,
-        Box::new(stderr) as Box<dyn std::io::Read + Send>,
+        (Box::new(stdout) as Box<dyn std::io::Read + Send>, true),
+        (Box::new(stderr) as Box<dyn std::io::Read + Send>, false),
     ]
-    .map(|mut stream| {
+    .map(|(mut stream, is_stdout)| {
         let buf = buf.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
@@ -161,7 +181,11 @@ fn spawn_captured(
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        buf.lock().unwrap().extend_from_slice(&chunk[..n]);
+                        let mut merged = buf.merged.lock().unwrap();
+                        merged.extend_from_slice(&chunk[..n]);
+                        if is_stdout {
+                            buf.stdout.lock().unwrap().extend_from_slice(&chunk[..n]);
+                        }
                     }
                 }
             }
@@ -184,11 +208,17 @@ fn wait_for_text(buf: &SharedBuf, needle: &str, within: Duration) -> bool {
     }
 }
 
-/// Whether the shell printed `result` as the value of an evaluation: a line
-/// holding only `result`, or only `result` after a numbered `N> ` prompt.
-fn has_result_line(buf: &SharedBuf, result: &str) -> bool {
-    let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
-    text.lines().any(|line| {
+/// Whether stdout written after `mark` holds a complete line (newline
+/// terminated) with `result` as an evaluation's value: the line is only
+/// `result`, or only `result` after a numbered `N> ` prompt.
+fn has_result_line(buf: &SharedBuf, mark: usize, result: &str) -> bool {
+    let stdout = buf.stdout.lock().unwrap();
+    let text = String::from_utf8_lossy(&stdout[mark.min(stdout.len())..]).into_owned();
+    // Everything after the last newline is a line still being written.
+    let Some((complete, _partial)) = text.rsplit_once('\n') else {
+        return false;
+    };
+    complete.lines().any(|line| {
         let line = line.trim_end_matches('\r');
         let value = match line.split_once("> ") {
             Some((number, rest)) if number.bytes().all(|b| b.is_ascii_digit()) => rest,
@@ -199,10 +229,10 @@ fn has_result_line(buf: &SharedBuf, result: &str) -> bool {
 }
 
 /// Wait up to `within` for [`has_result_line`].
-fn wait_for_result_line(buf: &SharedBuf, result: &str, within: Duration) -> bool {
+fn wait_for_result_line(buf: &SharedBuf, mark: usize, result: &str, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     loop {
-        if has_result_line(buf, result) {
+        if has_result_line(buf, mark, result) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -212,13 +242,13 @@ fn wait_for_result_line(buf: &SharedBuf, result: &str, within: Duration) -> bool
     }
 }
 
-/// Send one line to the shell; a failed delivery fails the test.
-fn send_line(stdin: &mut ChildStdin, line: &str) {
+/// Send one line to the shell. A failed delivery is returned so the caller
+/// can retire the child before failing.
+fn send_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
     stdin
         .write_all(line.as_bytes())
         .and_then(|()| stdin.write_all(b"\n"))
         .and_then(|()| stdin.flush())
-        .unwrap_or_else(|error| panic!("deliver {line:?} to the shell: {error}"));
 }
 
 /// Join the drain threads within a bound. They end once every writer of the
@@ -258,9 +288,12 @@ fn quit_shell(
     buf: &SharedBuf,
     within: Duration,
 ) -> Option<ExitStatus> {
-    send_line(&mut stdin, "q().");
+    let delivered = send_line(&mut stdin, "q().");
     let deadline = Instant::now() + within;
     let status = loop {
+        if delivered.is_err() {
+            break None;
+        }
         if let Some(status) = child.try_wait().expect("try_wait") {
             break Some(status);
         }
@@ -270,6 +303,9 @@ fn quit_shell(
         std::thread::sleep(Duration::from_millis(50));
     };
     retire(child, stdin, drains, buf);
+    if let Err(error) = delivered {
+        panic!("deliver `q().` to the shell: {error}");
+    }
     status
 }
 
@@ -288,10 +324,16 @@ fn evaluate_one_plus_one(
         retire(child, stdin, drains, &buf);
         panic!("expected the shell banner `{banner}` before input; got:\n{output}");
     }
-    send_line(&mut stdin, "1+1.");
-    let saw_two = wait_for_result_line(&buf, "2", Duration::from_secs(15));
+    let mark = buf.stdout_mark();
+    let delivered = send_line(&mut stdin, "1+1.");
+    let saw_two =
+        delivered.is_ok() && wait_for_result_line(&buf, mark, "2", Duration::from_secs(15));
     retire(child, stdin, drains, &buf);
     let output = dump(&buf);
+    assert!(
+        delivered.is_ok(),
+        "deliver `1+1.` to the shell: {delivered:?}; got:\n{output}"
+    );
     assert!(
         saw_two,
         "expected a `2` result line after sending `1+1.`; got:\n{output}"
@@ -611,28 +653,43 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
         .current_dir(&*project)
         .env("PATH", support::toolchain_path(&otp_root))
         .env_remove("DREAMVM_OTP_ROOT")
-        .env_remove("DREAMVM_CONFIG");
+        .env_remove("DREAMVM_CONFIG")
+        .env_remove("ERL_LIBS");
     let (mut child, buf, drain_handles) =
         spawn_captured(command).expect("failed to spawn dreamvm-cli erl");
     let mut stdin = child.stdin.take().expect("piped stdin");
 
     let booted = wait_for_text(&buf, "Erlang/OTP ", Duration::from_secs(30));
-    send_line(&mut stdin, "1+1.");
-    let saw_two = wait_for_result_line(&buf, "2", Duration::from_secs(15));
-    send_line(&mut stdin, "filename:absname(code:root_dir()).");
+    let mut delivered = Ok(());
+    let mut saw_two = false;
+    let mut saw_root = false;
     let root = otp_root
         .canonicalize()
         .expect("canonicalize the pinned OTP root");
-    let sources = [
-        "\"/__dream_embedded_otp__\"".to_owned(),
-        format!("\"{}\"", root.display()),
-    ];
-    let saw_root = sources
-        .iter()
-        .any(|source| wait_for_text(&buf, source, Duration::from_secs(15)));
+    if booted {
+        let mark = buf.stdout_mark();
+        delivered = send_line(&mut stdin, "1+1.");
+        saw_two =
+            delivered.is_ok() && wait_for_result_line(&buf, mark, "2", Duration::from_secs(15));
+        if saw_two {
+            delivered = send_line(&mut stdin, "filename:absname(code:root_dir()).");
+            let sources = [
+                "\"/__dream_embedded_otp__\"".to_owned(),
+                format!("\"{}\"", root.display()),
+            ];
+            saw_root = delivered.is_ok()
+                && sources
+                    .iter()
+                    .any(|source| wait_for_text(&buf, source, Duration::from_secs(15)));
+        }
+    }
     retire(child, stdin, drain_handles, &buf);
 
     let dump = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    assert!(
+        delivered.is_ok(),
+        "deliver input to the zero-config shell: {delivered:?}; got:\n{dump}"
+    );
     assert!(
         booted,
         "expected the shell banner from a zero-config `dreamvm erl`; got:\n{dump}"
@@ -709,7 +766,7 @@ fn dream_erl_exits_zero_on_q() {
     // scheduler's halt-drain gives the shell its slots, so the `ok` must
     // be in the captured output.
     assert!(
-        has_result_line(&buf, "ok"),
+        has_result_line(&buf, 0, "ok"),
         "`q().` must print its `ok` result before the VM halts; output:\n{dump}"
     );
 }
