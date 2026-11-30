@@ -115,13 +115,14 @@ async fn run() -> Result<Report, Error> {
     let majority_counter = hit(beta, &counter, "beta").await?;
     println!("Step 3: hits seen on alpha {minority_counter:?}, on beta {majority_counter:?}");
 
-    // Step 4: Restore message delivery to alpha, fold its branch into the
-    // main copy on the owner node, read the merged totals from alpha, and
-    // stop all three nodes.
+    // Step 4: Restore message delivery to alpha and ask, from alpha, for its
+    // branch to be merged now. The request goes to the counter's main copy on
+    // beta, like a call. Read the merged totals from alpha, and stop all
+    // three nodes.
     cluster.heal();
     wait_for_majority_lease(alpha, true).await?;
-    let counter_key = beta.node().grain::<ApiHitCounter>(&counter).key().clone();
-    let branches_merged = beta
+    let counter_key = alpha.node().grain::<ApiHitCounter>(&counter).key().clone();
+    let branches_merged = alpha
         .node()
         .grain_host()
         .reconcile_branches(&counter_key)

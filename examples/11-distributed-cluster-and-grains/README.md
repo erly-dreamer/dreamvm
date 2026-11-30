@@ -37,8 +37,10 @@ owner node and lets DREAM route requests to it, move it, and fence it.
   `Consistency` grain runs only on a node that recently heard from a majority
   of voters (2 of 3 here), so a cut-off node refuses wallet calls. An
   `Availability` grain keeps working on the cut-off node in a side copy (a
-  branch). After the network heals, `reconcile_branches` folds each branch
-  into the main copy with the grain's `MERGE` function.
+  branch). After the network heals, the branch is folded into the main copy
+  with the grain's `MERGE` function: the main copy does this by itself when it
+  next starts, and `reconcile_branches`, called from any node, does it now for
+  a main copy that is already running.
 
 ## Step-by-Step Walkthrough
 
@@ -60,9 +62,10 @@ owner node and lets DREAM route requests to it, move it, and fence it.
    records hits in its own branch, `beta` in the main copy.
 4. **Step 4 - Restore message delivery and reconcile:** `cluster.heal()` lets
    messages flow again, `alpha` renews its lease and stops using its branch,
-   and `beta` (the counter's owner) runs `reconcile_branches`, folding the
-   branch into the live main copy. `alpha` then reads the merged counter, which
-   holds every hit exactly once. All three nodes then drain.
+   and `alpha` calls `reconcile_branches`. Like a call, the request goes to the
+   counter's main copy on `beta`, which folds the branch into its live state.
+   `alpha` then reads the merged counter, which holds every hit exactly once.
+   All three nodes then drain.
 
 ## File Map
 

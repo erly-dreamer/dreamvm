@@ -654,32 +654,46 @@ failed turn fail instead of building on it, while a retry sent after the
 failure, even at once, reaches a fresh activation that starts from the stored
 branch.
 
-After the heal, call `node.grain_host().reconcile_branches(&key)` (or
-`reconcile_sync_branches` for a `SyncGrainSpec`) on the node that hosts the
-main copy. It folds each stored branch into the live main copy with `MERGE`,
-keeping updates the main copy has made but not yet saved, then saves the
-merged state (`Snapshot` and `Journal`) and deletes the merged branches in one
-storage operation, so a crash or a retried reconciliation never merges a branch
-twice. A branch write that lands while reconciliation runs makes it start over,
-so the write is merged rather than deleted. A branch turn that commits after
-its branch was merged fails with `StorageError::BranchSealed` instead of
-recreating the branch. Calls that arrive after the merge starts wait for it, so
-they see the merged state.
-With `DurabilityMode::None` the merged state lives only in that activation, as
-any `None` grain's state does. Erlang and Elixir grains need no call: the next
-time their main copy activates, it replays its own journal, folds the stored
-branches into the result with `merge/3`, and saves the merged state and deletes
-the branches in one storage operation.
+After the heal, each stored branch is folded into the grain's main copy with
+`MERGE` (`merge/3` for an Erlang or Elixir grain). Rust, Erlang, and Elixir
+grains follow one rule: a main copy merges the stored branches by itself when
+it activates. It recovers its own state first, then folds in each branch, saves
+the merged state (`Snapshot` and `Journal`), and deletes the merged branches in
+one storage operation, all before it runs a turn, so its first call already
+sees every branch. If `MERGE` fails, the activation fails with that error and
+the branches stay stored for the next activation, so no turn runs on a state
+that is missing a branch.
 
-On a standalone node, reconciliation activates the main copy first if it is
-not running. In a cluster it only merges into a main copy that is already
-active on the calling node, because activating one elsewhere would fence the
-running copy and drop its unsaved updates. Otherwise it returns
-`GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal)`: call the
-grain once so it activates on its owner, then reconcile on that node. Calling
-it from inside one of the same grain's turns returns
-`ReconcileRefused(ReconcileRefusal::OwnTurn)`, since the merge would wait on
-that turn.
+A main copy that is already running when the network heals keeps serving its
+own state until it next activates, for example after its idle timeout. To
+merge into a running Rust main copy now, call
+`node.grain_host().reconcile_branches(&key).await` (or
+`reconcile_branches_blocking`) from any node. Like a call, the request goes to
+the main copy wherever it runs and activates it there if it is not running
+anywhere, so it never starts a second copy that would fence the running one.
+The merge keeps updates the main copy has made but not yet saved. It returns
+the number of branches this request merged, which is `0` when the main copy's
+activation merged them first. A crash or a retried reconciliation never merges
+a branch twice. A branch write that lands while a merge runs makes it start
+over, so the write is merged rather than deleted. A branch turn that commits
+after its branch was merged fails with `StorageError::BranchSealed` instead of
+recreating the branch. Calls that arrive after the merge starts wait for it, so
+they see the merged state. With `DurabilityMode::None` the merged state lives
+only in that activation, as any `None` grain's state does.
+
+A running Erlang or Elixir main copy cannot merge on request:
+`reconcile_branches` returns
+`GrainError::ReconcileRefused(ReconcileRefusal::BeamMainCopyActive)` for it,
+and it merges when it next activates. For one that is not running,
+`reconcile_branches` activates it, which merges the branches.
+
+`reconcile_sync_branches` merges into a `SyncGrainSpec` grain without Tokio. A
+synchronous call cannot reach another node, so on a host with cluster routing
+it merges only into a main copy running on the calling node and otherwise
+returns `ReconcileRefused(ReconcileRefusal::MainCopyNotLocal)`; use
+`reconcile_branches` there. Any reconciliation called from inside one of the
+same grain's turns returns `ReconcileRefused(ReconcileRefusal::OwnTurn)`, since
+the merge would wait on that turn.
 
 ### Inspect live grains (`dreamvm top --grains`)
 
