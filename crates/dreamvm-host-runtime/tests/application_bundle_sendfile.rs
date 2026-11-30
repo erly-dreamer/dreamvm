@@ -117,6 +117,11 @@ fn immutable_and_host_sendfile_ranges_and_cursors_match_stock_otp() {
         .filter_map(|line| line.strip_prefix("asset|").map(str::to_owned))
         .collect::<Vec<_>>();
     assert_eq!(expected.len(), 27);
+    assert_eq!(
+        expected.last().map(String::as_str),
+        Some("{true,true,ok,true}"),
+        "the stock oracle must take the sendfile continuation"
+    );
     let (vm, immutable_path) = vm();
     for path in [host_path.to_str().unwrap().to_owned(), immutable_path] {
         let actual: Vec<String> = vm

@@ -72,7 +72,8 @@ collect(Read,Acc) ->
 
 %% The raw descriptor closes after first admission. The socket continuation
 %% must retain its selected source, and a different process's ordinary send
-%% must remain behind that entire transfer.
+%% must remain behind that entire transfer. Small buffers on both ends force
+%% the first send to select, and the result reports that it did.
 continuation(Path) ->
     {ok,Content} = file:read_file(Path),
     {ok,Fd} = file:open(Path,[read,raw,binary]),
@@ -83,6 +84,7 @@ continuation(Path) ->
     Parent = self(),
     Reader = spawn(fun() ->
         {ok,C} = socket:open(inet,stream,tcp),
+        ok = socket:setopt(C,socket,rcvbuf,4096),
         ok = socket:connect(C,#{family=>inet,addr=>{127,0,0,1},port=>Port}),
         receive go -> ok end,
         Parent ! {continuation_received,collect(fun()->socket:recv(C,0,5000) end,<<>>)},
@@ -99,8 +101,8 @@ continuation(Path) ->
     ok = socket:close(S),
     ok = socket:close(L),
     Got = receive {continuation_received,B} -> B after 5000 -> timeout end,
-    iolist_to_binary(io_lib:format("~0p",[{Sent =:= byte_size(Content),
-        Tail,Got =:= <<Content/binary,"tail">>}])).
+    iolist_to_binary(io_lib:format("~0p",[{element(1,First) =:= select,
+        Sent =:= byte_size(Content),Tail,Got =:= <<Content/binary,"tail">>}])).
 
 continue(_S,{ok,N},Offset,_Remaining) -> Offset+N;
 continue(S,{select,{{select_info,sendfile,H}=Info,N}},Offset,Remaining) ->

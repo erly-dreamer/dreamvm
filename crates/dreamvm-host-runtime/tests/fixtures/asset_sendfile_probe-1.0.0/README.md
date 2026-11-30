@@ -12,5 +12,5 @@ mise exec -- erlc +debug_info +deterministic \
   crates/dreamvm-host-runtime/tests/fixtures/asset_sendfile_probe-1.0.0/src/asset_sendfile_probe.erl
 ```
 
-The producer is OTP 29.0.5. The asset is generated deterministically in the
+The producer is OTP 29.1.2. The asset is generated deterministically in the
 Rust test; no captured network data or machine-local path is committed.
