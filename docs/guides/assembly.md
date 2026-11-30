@@ -104,8 +104,8 @@ your deployment target:
   Cranelift JIT compilation (compiling hot functions and hot loops on the fly),
   `jemalloc`, Erlang distribution, TLS, ports, and read-only boot snapshots
   embedded in the binary's `.rodata` section (`snapshot = true`) for fast cold
-  starts. The production binary omits development-only build crates such as
-  `dreamvm-build` and `dreamvm-dev-reload`.
+  starts. The production binary omits development-only build code such as
+  `dreamvm-build` and the `dreamvm dev` hot reload.
 - **AOT and W^X-locked targets (`codegen = "aot-only"`, `runtime_features = ["mobile-aot"]`, `allocator = "system"`):**
   Emits and links static `.text` `.o` objects ahead of time so the executable
   runs without a runtime JIT compiler or writable executable memory mappings.

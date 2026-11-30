@@ -1,7 +1,7 @@
 //! Pure-Rust FIPS 180-4 SHA-256 for internal content-addressed test caches.
 //!
-//! Kept dependency-free so `dreamvm-test-toolchain` and `dreamvm-test` do not
-//! alter external consumer lockfiles.
+//! Kept dependency-free so `dreamvm_test::toolchain` does not alter external
+//! consumer lockfiles.
 
 const K: [u32; 64] = [
     0x428a_2f98,

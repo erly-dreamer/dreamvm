@@ -1,5 +1,5 @@
 //! Bounded child processes and the deadline scale they run under. The bounded
-//! runs themselves live in `dreamvm-test-toolchain`, shared by every crate's
+//! runs themselves live in `dreamvm_test::toolchain`, shared by every crate's
 //! tests.
 
 #[allow(unused_imports)] // each test binary uses a different subset

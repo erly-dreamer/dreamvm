@@ -1,4 +1,4 @@
-//! End-to-end verification of `dreamvm-dev-reload` (`ADR 0066`):
+//! End-to-end verification of `dreamvm dev` hot reload (`ADR 0066`):
 //! - Static audit proving `dlclose` is absent and `dlopen_ffi.rs` stays `< 150` lines,
 //! - `64 B` `.dreamvm_abi_stamp` byte-exact verification before execution,
 //! - `RustlerPrecompiled` ELF symbol detection and `:force_build` remediation diagnostic,
