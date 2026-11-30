@@ -9107,13 +9107,7 @@ impl SchedulerShard {
             ..
         } = &req.target
             && let Ok(arity) = u8::try_from(*arity)
-            && !crate::beam_ops::is_native_bif_mfa_with_cs(
-                Some(&self.atoms),
-                Some(&self.code_server),
-                *mod_atom,
-                *fun_atom,
-                arity,
-            )
+            && !self.spawns_native_bif(*mod_atom, *fun_atom, arity)
             && (self.code_server.has_autoload_candidate(*mod_atom)
                 || (self.code_server.get_active(*mod_atom).is_none()
                     && self.code_server.has_pending_on_load(*mod_atom)))
@@ -9170,13 +9164,7 @@ impl SchedulerShard {
             } => {
                 let arity = u8::try_from(arity).ok();
                 if let Some(arity) = arity
-                    && crate::beam_ops::is_native_bif_mfa_with_cs(
-                        Some(&self.atoms),
-                        Some(&self.code_server),
-                        mod_atom,
-                        fun_atom,
-                        arity,
-                    )
+                    && self.spawns_native_bif(mod_atom, fun_atom, arity)
                 {
                     let tramp = Arc::new(self.spawn_bif_trampoline(mod_atom, fun_atom, arity));
                     Ok(self.new_spawned_beam_actor(&req, tramp, u32::MAX, 0, args))
@@ -9524,6 +9512,26 @@ impl SchedulerShard {
         Some(DetachedTerm::from_owner(&mut heap, list))
     }
 
+    /// Whether a child spawned on `M:F/A` starts in a one-call trampoline into the native
+    /// BIF. `erlang:hibernate/0` is an instruction only where code calls it directly;
+    /// spawned, OTP runs its loaded Erlang fallback, so the child waits inside
+    /// `erlang:hibernate/0` instead of returning from it at once.
+    fn spawns_native_bif(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> bool {
+        crate::beam_ops::is_native_bif_mfa_with_cs(
+            Some(&self.atoms),
+            Some(&self.code_server),
+            mod_atom,
+            fun_atom,
+            arity,
+        ) && !(mod_atom == dreamvm_core_word::ATOM_ERLANG
+            && arity == 0
+            && self.atoms.eq_str(fun_atom, "hibernate")
+            && self
+                .code_server
+                .resolve_export(mod_atom, fun_atom, 0)
+                .is_some())
+    }
+
     fn spawn_bif_trampoline(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> CodeModule {
         let mut module = CodeModule::new_ext_call_trampoline(mod_atom, fun_atom, arity);
         if mod_atom == dreamvm_core_word::ATOM_ERLANG
@@ -9585,13 +9593,7 @@ impl SchedulerShard {
             let mod_atom = (packed >> 32) as u32;
             let fun_atom = packed as u32;
             let arity = 0;
-            if crate::beam_ops::is_native_bif_mfa_with_cs(
-                Some(&self.atoms),
-                Some(&self.code_server),
-                mod_atom,
-                fun_atom,
-                arity,
-            ) {
+            if self.spawns_native_bif(mod_atom, fun_atom, arity) {
                 let tramp = Arc::new(CodeModule::new_ext_call_trampoline(
                     mod_atom, fun_atom, arity,
                 ));

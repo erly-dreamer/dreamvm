@@ -13,8 +13,10 @@
 //!   (`erts/emulator/beam/emu/ops.tab`), so the caller's frame is still there
 //!   while it waits and a process whose last call it is stays alive. A
 //!   hibernated `gen_server` waits in `gen_server:loop_hibernate/4` this way.
-//! - Applied (`erlang:apply/3`), `erlang:hibernate/0` runs its Erlang fallback in
-//!   `erlang.erl`, so the process waits inside `{erlang, hibernate, 0}`.
+//! - Applied (`erlang:apply/3`) or spawned (`spawn(erlang, hibernate, [])`,
+//!   `spawn(fun erlang:hibernate/0)`), `erlang:hibernate/0` runs its Erlang
+//!   fallback in `erlang.erl`, so the process waits inside
+//!   `{erlang, hibernate, 0}`.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -106,6 +108,14 @@ main() ->
     parked("apply_body", A1),
     A1 ! wake,
     woken("apply_body", apply_body),
+
+    S0 = spawn(erlang, hibernate, []),
+    parked("spawn_mfa", S0),
+    exited("spawn_mfa", S0),
+
+    S1 = spawn(fun erlang:hibernate/0),
+    parked("spawn_extfun", S1),
+    exited("spawn_extfun", S1),
     halt(0).
 "#;
 const MODULE: &str = "dream_hibernate_location_probe";
@@ -164,6 +174,8 @@ fn hibernating_processes_report_and_wake_like_otp() {
         "gen_server -> [{status,waiting},{current_function,{gen_server,loop_hibernate,4}}",
         "tail_only -> [{status,waiting},{current_function,{dream_hibernate_location_probe,tail_only,0}}",
         "apply_tail -> [{status,waiting},{current_function,{erlang,hibernate,0}}",
+        "spawn_mfa -> [{status,waiting},{current_function,{erlang,hibernate,0}}",
+        "spawn_extfun -> [{status,waiting},{current_function,{erlang,hibernate,0}}",
     ] {
         assert!(
             expected.iter().any(|line| line.starts_with(prefix)),
