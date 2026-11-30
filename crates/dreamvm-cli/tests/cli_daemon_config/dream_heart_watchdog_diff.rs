@@ -1,4 +1,4 @@
-//! Differential: the `heart` watchdog, against pinned OTP 29.
+//! Differential: the `heart` watchdog, against the pinned OTP.
 //!
 //! ## What this lane pins
 //!
@@ -115,70 +115,139 @@ fn heart_watchdog_matches_otp() {
         "the OTP oracle always rebooted; the probe is broken: {otp:#?}"
     );
     assert_eq!(
+        otp["wedged"], "rebooted old-node-gone=true",
+        "the OTP oracle must kill a wedged node before it runs the command"
+    );
+    assert_eq!(
         dream, otp,
-        "DREAM's heart watchdog must match OTP 29.\nDREAM: {dream:#?}\nOTP:   {otp:#?}"
+        "DREAM's heart watchdog must match the pinned OTP.\nDREAM: {dream:#?}\nOTP:   {otp:#?}"
     );
 }
 
+/// An owned node under `heart`, in its own process group so that dropping it
+/// on any path, including a panic, reaps the node and whatever it left behind.
+struct Node {
+    child: Child,
+}
+
+impl Node {
+    fn start(erl: &Path, case: &Path, command: &mut Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        let child = command
+            .process_group(0)
+            .current_dir(case)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                std::fs::File::create(case.join("stderr.log")).expect("create child stderr file"),
+            ))
+            .spawn()
+            .unwrap_or_else(|error| panic!("start {} under heart: {error}", erl.display()));
+        Self { child }
+    }
+
+    fn group(&self) -> rustix::process::Pid {
+        rustix::process::Pid::from_raw(i32::try_from(self.child.id()).expect("pid fits i32"))
+            .expect("a spawned child has a positive pid")
+    }
+
+    /// The VM's own OS pid as the guest reported it, accepted only when it is
+    /// the owned child or one of its group, so a stale or foreign pid file can
+    /// never become a signal target.
+    fn vm_pid(&self, pid_file: &Path) -> rustix::process::Pid {
+        let reported = wait_for_pid(pid_file).expect("the node never reported its OS pid");
+        let pid = i32::try_from(reported)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .expect("the reported OS pid is a valid pid");
+        let group = rustix::process::getpgid(Some(pid))
+            .unwrap_or_else(|error| panic!("process group of reported pid {reported}: {error}"));
+        assert_eq!(
+            group,
+            self.group(),
+            "the reported OS pid {reported} is not in the owned node's process group"
+        );
+        pid
+    }
+
+    fn exit(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("poll the node")
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // A stopped process never reaps itself; the group kill ends it too.
+        let _ = rustix::process::kill_process_group(self.group(), rustix::process::Signal::KILL);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The wedge case runs this instead of a bare `touch`: it records the old
+/// node's state at the moment the replacement starts. `Z` or nothing means the
+/// watchdog had already killed it; `T` means the replacement would race it.
+const WEDGE_COMMAND: &str =
+    "ps -o stat= -p \"$(cat ospid)\" > rebooted.tmp; mv rebooted.tmp rebooted";
+
 /// Start a node under `heart`, end it the requested way, and report whether
-/// the watchdog ran `HEART_COMMAND` and whether the node survived.
+/// the watchdog ran `HEART_COMMAND`, how the node ended, and, for the wedge,
+/// whether the old node was gone when the replacement started.
+///
+/// Everything the guest and the watchdog command touch is a relative name in
+/// the case directory, which is the node's working directory, so no native
+/// path is ever spliced into Erlang source or a shell command.
 fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
     std::fs::create_dir_all(case).expect("create case directory");
     let marker = case.join("rebooted");
     let pid_file = case.join("ospid");
-    let stderr_file = case.join("stderr.log");
 
     // Report the VM's own OS pid, then either end the node or idle long enough
     // for the harness to end it.
+    let report = "{ok, F} = file:open(\"ospid.tmp\", [write]), \
+                  io:format(F, \"~s\", [os:getpid()]), file:close(F), \
+                  ok = file:rename(\"ospid.tmp\", \"ospid\")";
     let body = match ending {
-        Ending::Eval(call) => format!(
-            "{{ok, F}} = file:open(\"{}\", [write]), io:format(F, \"~s\", [os:getpid()]), \
-             file:close(F), timer:sleep(400), {call}.",
-            pid_file.display()
-        ),
-        Ending::Kill | Ending::Wedge => format!(
-            "{{ok, F}} = file:open(\"{}\", [write]), io:format(F, \"~s\", [os:getpid()]), \
-             file:close(F), timer:sleep(600000).",
-            pid_file.display()
-        ),
+        Ending::Eval(call) => format!("{report}, timer:sleep(400), {call}."),
+        Ending::Kill | Ending::Wedge => format!("{report}, timer:sleep(600000)."),
+    };
+    let heart_command = if ending == Ending::Wedge {
+        WEDGE_COMMAND
+    } else {
+        "touch rebooted"
     };
 
-    let mut node = Command::new(erl)
-        .arg("-heart")
-        .arg("-noshell")
-        .arg("-eval")
-        .arg(&body)
-        .env("HEART_COMMAND", format!("touch {}", marker.display()))
-        .env("HEART_BEAT_TIMEOUT", BEAT_TIMEOUT)
-        .env("RUST_LOG", "off")
-        .current_dir(case)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(
-            std::fs::File::create(&stderr_file).expect("create child stderr file"),
-        ))
-        .spawn()
-        .unwrap_or_else(|error| panic!("start {} under heart: {error}", erl.display()));
+    let mut node = Node::start(
+        erl,
+        case,
+        Command::new(erl)
+            .arg("-heart")
+            .arg("-noshell")
+            .arg("-eval")
+            .arg(&body)
+            .env("HEART_COMMAND", heart_command)
+            .env("HEART_BEAT_TIMEOUT", BEAT_TIMEOUT)
+            .env("RUST_LOG", "off"),
+    );
+    let vm = node.vm_pid(&pid_file);
 
-    let os_pid = wait_for_pid(&pid_file)
-        .unwrap_or_else(|| panic!("{} never reported its OS pid", erl.display()));
-
-    let eval_terminated = match ending {
+    // The status a self-ending node left with, when it did.
+    let mut exit = None;
+    match ending {
         // The node ends itself; the watchdog only acts once it is gone, so
         // the bound below starts from there rather than from the launch.
-        Ending::Eval(_) => wait_until(SETTLE, || node.try_wait().ok().flatten().is_some()),
-        Ending::Kill => {
-            signal(os_pid, rustix::process::Signal::KILL);
-            true
+        Ending::Eval(_) => {
+            wait_until(SETTLE, || {
+                exit = node.exit();
+                exit.is_some()
+            });
         }
+        Ending::Kill => signal(vm, rustix::process::Signal::KILL),
         // A stopped VM is still alive but no longer beats. This is the wedge
         // the watchdog exists for, and the only case where the watchdog has
         // to kill the node itself.
-        Ending::Wedge => {
-            signal(os_pid, rustix::process::Signal::STOP);
-            true
-        }
-    };
+        Ending::Wedge => signal(vm, rustix::process::Signal::STOP),
+    }
 
     let bound = if ending == Ending::Wedge {
         WEDGE_SETTLE
@@ -186,15 +255,11 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
         SETTLE
     };
     let rebooted = wait_until(bound, || marker.exists());
-    // Sampled before the harness cleans up, so a wedged node that is already
-    // gone can only have been killed by the watchdog.
-    let node_gone = node.try_wait().ok().flatten().is_some();
-    // Whatever is left of the node must be gone before the next case starts.
-    signal(os_pid, rustix::process::Signal::KILL);
-    drain(&mut node);
+    let replaced_over = std::fs::read_to_string(&marker).unwrap_or_default();
+
     // A missed beat and an unexpected port close both reboot the node. Retain
     // the watchdog's own reason so a failed comparison distinguishes them.
-    let stderr = std::fs::read(&stderr_file).expect("read child stderr");
+    let stderr = std::fs::read(case.join("stderr.log")).expect("read child stderr");
     if !stderr.is_empty() {
         eprintln!(
             "{} {ending:?}:\n{}",
@@ -203,36 +268,33 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
         );
     }
 
-    // Check after cleanup so a failed deliberate stop leaves no child behind.
-    // A later watchdog kill does not prove the eval ended the node itself.
-    assert!(
-        eval_terminated,
-        "{} did not terminate for {ending:?} within {SETTLE:?}",
-        erl.display()
-    );
-
     let verdict = if rebooted { "rebooted" } else { "no-reboot" };
     match ending {
+        Ending::Eval(_) => {
+            let exit = exit.unwrap_or_else(|| {
+                panic!(
+                    "{} did not end itself for {ending:?} within {SETTLE:?}",
+                    erl.display()
+                )
+            });
+            format!("{verdict} exit={:?}", exit.code())
+        }
         // The wedged node was alive and stopped; only the watchdog can have
-        // ended it, and it must have, or the replacement races the old node.
-        Ending::Wedge => format!("{verdict} old-node-gone={node_gone}"),
-        _ => verdict.to_owned(),
+        // ended it, and it must have before the replacement started, or the
+        // two nodes race.
+        Ending::Wedge => {
+            let state = replaced_over.trim();
+            let old_node_gone = rebooted && (state.is_empty() || state.starts_with('Z'));
+            format!("{verdict} old-node-gone={old_node_gone}")
+        }
+        Ending::Kill => verdict.to_owned(),
     }
 }
 
-fn signal(os_pid: u32, signal: rustix::process::Signal) {
-    if let Some(pid) = i32::try_from(os_pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process(pid, signal);
-    }
-}
-
-/// A stopped process never reaps, so make sure it is not left behind.
-fn drain(node: &mut Child) {
-    let _ = node.kill();
-    let _ = node.wait();
+/// Deliver `signal` to the owned VM, which must still be alive.
+fn signal(vm: rustix::process::Pid, signal: rustix::process::Signal) {
+    rustix::process::kill_process(vm, signal)
+        .unwrap_or_else(|error| panic!("signal {signal:?} to the node: {error}"));
 }
 
 fn wait_for_pid(pid_file: &Path) -> Option<u32> {
@@ -324,9 +386,15 @@ fn heart_command_round_trip_matches_otp() {
 /// two-second test.
 const ROUND_TRIPS: usize = 25;
 
+/// Wall bound on one node's whole round-trip run, under the nextest cap and
+/// above heart's default 60-second beat timeout so a hung reply is reported
+/// here rather than as an anonymous test timeout.
+const ROUND_TRIP_WALL: Duration = Duration::from_secs(70);
+
 fn command_round_trip(erl: &Path) -> (Vec<String>, Duration) {
     let started = Instant::now();
-    let output = Command::new(erl)
+    let mut command = Command::new(erl);
+    command
         .arg("-heart")
         .arg("-noshell")
         .arg("-eval")
@@ -345,13 +413,21 @@ fn command_round_trip(erl: &Path) -> (Vec<String>, Duration) {
              init:stop()."
         ))
         .env("HEART_COMMAND", "env-cmd")
-        .env("RUST_LOG", "off")
-        .output()
-        .unwrap_or_else(|error| panic!("run {}: {error}", erl.display()));
+        .env("RUST_LOG", "off");
+    let output = support::output_bounded(&mut command, ROUND_TRIP_WALL);
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "{} did not stop cleanly: {:?}\nstdout={}\nstderr={}",
+        erl.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let lines = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter(|line| line.starts_with("get"))
         .map(str::to_owned)
         .collect();
-    (lines, started.elapsed())
+    (lines, elapsed)
 }
