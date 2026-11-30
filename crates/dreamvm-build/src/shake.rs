@@ -1,4 +1,4 @@
-//! Whole-program `.beam` reachability and chunk/literal tree-shaking (`--shake=modules|deep`).
+//! Whole-program `.beam` reachability and debug-chunk tree-shaking (`--shake=modules|deep`).
 //!
 //! - [`ShakeMode::Modules`]: builds a conservative whole-program reachability graph across
 //!   bundled application archives and optional carried OTP/Elixir runtime archives. Preserves
@@ -6,12 +6,15 @@
 //!   [`ShakeRoots`] (the entry module, start applications, and `keep_modules` patterns),
 //!   `-on_load` and NIF modules in reachable applications, Elixir
 //!   consolidated protocol implementations, and full `ImpT` + `AtU8` + `LitT` atom-reference
-//!   closure (`apply(Mod, Fun, Args)` with any compile-time atom literal in `AtU8` or `LitT` is
-//!   100% preserved).
+//!   closure: any module named by an atom in the atom table or in a literal, including the
+//!   module of a `fun M:F/A` literal, is kept, so `apply(Mod, Fun, Args)` with a compile-time
+//!   module atom keeps `Mod`. A module whose atoms, imports, literals, or code cannot be
+//!   decoded stops the shake with [`ShakeError::UnreadableBeam`] instead of being pruned.
 //! - [`ShakeMode::Deep`]: everything in [`ShakeMode::Modules`] plus stripping non-runtime debug
-//!   and documentation chunks (`Abst`, `Docs`, `ExDc`, and Erlang / non-macro `Dbgi`) and
-//!   compacting unreferenced `LitT` literals while verifying every rewritten `FOR1...BEAM` IFF
-//!   container through both [`ParsedBeam::parse_executable`] and [`load_beam_module`]. Elixir
+//!   and documentation chunks (`Abst`, `Docs`, `ExDc`, and Erlang / non-macro `Dbgi`) while
+//!   verifying every rewritten `FOR1...BEAM` IFF container through both
+//!   [`ParsedBeam::parse_executable`] and [`load_beam_module`]. Literal tables are kept whole:
+//!   the OTP compiler only emits literals that code or retained metadata references. Elixir
 //!   macro `Dbgi` is additionally retained when the reachable set contains `elixir_compiler` or
 //!   `Elixir.Mix` and the module itself defines a macro; when neither gate name is reachable,
 //!   every `Dbgi` chunk is stripped.
@@ -28,17 +31,14 @@ use dreamvm_core_code::{
     APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, RuntimeProfile, validate_application_archive,
 };
 use dreamvm_core_word::AtomTable;
-use erly_beam::disasm::{Operand, disassemble};
-use erly_beam::{Chunk, DebugInfo, ParsedBeam, encode_chunks};
+use erly_beam::disasm::disassemble;
+use erly_beam::{DebugInfo, ParsedBeam, encode_chunks};
 use erly_etf::Term;
 use erly_release::app_resource::{
     from_source_bytes as parse_app_resource, render as render_app_resource,
 };
 use erly_release::boot_script::{Instruction as BootInsn, parse_bytes as parse_boot_bytes};
 use erly_syntax::elixir_dbgi::{DefinitionKind, parse_module as parse_elixir_dbgi};
-use flate2::Compression;
-use flate2::read::{MultiGzDecoder, ZlibDecoder};
-use flate2::write::ZlibEncoder;
 use sha2::{Digest, Sha256};
 
 /// Tree-shaking depth selected for `dreamvm build --shake`.
@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 pub enum ShakeMode {
     /// Prune unreachable `.beam` modules across bundled archives using conservative atom closure.
     Modules,
-    /// Prune unreachable `.beam` modules AND strip debug/doc chunks + unreferenced `LitT` literals.
+    /// Prune unreachable `.beam` modules and strip debug and documentation chunks.
     Deep,
 }
 
@@ -105,8 +105,6 @@ pub struct TreeShakeReport {
     pub modules_pruned: usize,
     /// Number of non-runtime `.beam` chunks (`Abst`, `Docs`, `ExDc`, `Dbgi`) stripped in `Deep` mode.
     pub chunks_stripped: usize,
-    /// Number of unreferenced `LitT` literal entries pruned/compacted in `Deep` mode.
-    pub literals_pruned: usize,
     /// Aggregate compressed archive byte size before shaking.
     pub bytes_before: u64,
     /// Aggregate compressed archive byte size after shaking.
@@ -124,6 +122,18 @@ pub enum ShakeError {
         /// Archive label.
         archive: String,
         /// Underlying error detail.
+        detail: String,
+    },
+    /// A `.beam` member's module name, imports, literals, or code could not be
+    /// decoded, so what it references is unknown. Shaking stops rather than
+    /// prune modules on missing evidence.
+    #[error("cannot read the references of {entry} in {archive}: {detail}")]
+    UnreadableBeam {
+        /// Archive label.
+        archive: String,
+        /// Archive member path of the `.beam` file.
+        entry: String,
+        /// Underlying decode error.
         detail: String,
     },
     /// Re-packing or validating a shaken archive failed.
@@ -292,16 +302,6 @@ fn read_zip_entries(label: &str, zip_bytes: &[u8]) -> Result<Vec<RawZipEntry>, S
     Ok(out)
 }
 
-fn maybe_gunzip_beam(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.starts_with(b"\x1f\x8b") {
-        let mut out = Vec::new();
-        MultiGzDecoder::new(raw).read_to_end(&mut out).ok()?;
-        Some(out)
-    } else {
-        None
-    }
-}
-
 /// Marks the scanned module `name` reachable and queues it for the closure.
 fn seed_module(
     name: &str,
@@ -352,56 +352,73 @@ fn collect_term_atoms(term: &Term, out: &mut HashSet<String>) {
                 collect_term_atoms(v, out);
             }
         }
+        // `fun M:F/A` with constant `M` and `F` compiles to an export literal,
+        // which names its module nowhere else in the `.beam`.
+        Term::Export(export) => {
+            out.insert(export.module.as_str().to_owned());
+            out.insert(export.function.as_str().to_owned());
+        }
+        Term::NewFun(fun) => {
+            out.insert(fun.module.as_str().to_owned());
+            for value in &fun.free_vars {
+                collect_term_atoms(value, out);
+            }
+        }
+        Term::NativeRecord(record) => {
+            out.insert(record.module.as_str().to_owned());
+            out.insert(record.name.as_str().to_owned());
+            for (field, value) in &record.fields {
+                out.insert(field.as_str().to_owned());
+                collect_term_atoms(value, out);
+            }
+        }
         _ => {}
     }
 }
 
-fn scan_beam_dependencies(raw_bytes: &[u8], app_name: Option<&str>) -> Option<ScannedBeam> {
-    let gunzipped = maybe_gunzip_beam(raw_bytes);
-    let iff = gunzipped.as_deref().unwrap_or(raw_bytes);
-    let parsed = ParsedBeam::parse(iff).ok()?;
-    let module_name = parsed.atoms().first()?.as_str().to_owned();
+/// Reads one module's reachability evidence: its name, every atom named by its
+/// atom table, imports, and literals, and whether it loads a NIF or runs an
+/// `-on_load` hook. A part that cannot be decoded is an error rather than an
+/// empty reference set, so no module is pruned on missing evidence.
+fn scan_beam_dependencies(raw_bytes: &[u8], app_name: Option<&str>) -> Result<ScannedBeam, String> {
+    let parsed = ParsedBeam::parse(raw_bytes).map_err(|e| e.to_string())?;
+    let module_name = parsed
+        .atoms()
+        .first()
+        .ok_or("the atom table is empty")?
+        .as_str()
+        .to_owned();
 
-    let mut atom_refs: HashSet<String> = HashSet::new();
-    for a in parsed.atoms() {
-        atom_refs.insert(a.as_str().to_owned());
-    }
+    let mut atom_refs: HashSet<String> = parsed
+        .atoms()
+        .iter()
+        .map(|a| a.as_str().to_owned())
+        .collect();
     let mut loads_nif = false;
-    if let Ok(imports) = parsed.imports() {
-        for imp in imports {
-            if imp.module.as_str() == "erlang" && imp.name.as_str() == "load_nif" && imp.arity == 2
-            {
-                loads_nif = true;
-            }
-            atom_refs.insert(imp.module.as_str().to_owned());
+    for imp in parsed.imports().map_err(|e| format!("import table: {e}"))? {
+        if imp.module.as_str() == "erlang" && imp.name.as_str() == "load_nif" && imp.arity == 2 {
+            loads_nif = true;
         }
+        atom_refs.insert(imp.module.as_str().to_owned());
     }
-    if let Some(Ok(lits)) = parsed.literals() {
-        for lit in &lits {
+    if let Some(lits) = parsed.literals() {
+        for lit in &lits.map_err(|e| format!("literal table: {e}"))? {
             collect_term_atoms(lit, &mut atom_refs);
         }
     }
-    let has_on_load = parsed.chunk(b"OnLd").is_some()
-        || parsed
-            .attributes()
-            .and_then(Result::ok)
-            .is_some_and(|attrs| match &attrs {
-                Term::Map(pairs) => pairs
-                    .iter()
-                    .any(|(k, _)| matches!(k, Term::Atom(a) if a.as_str() == "on_load")),
-                Term::List { elements, .. } => elements.iter().any(|it| {
-                    matches!(
-                        it,
-                        Term::Tuple(kv) if kv.len() == 2 && matches!(&kv[0], Term::Atom(a) if a.as_str() == "on_load")
-                    )
-                }),
-                _ => false,
-            });
+    // OTP's compiler turns `-on_load(F/0)` into an `on_load` instruction at the
+    // start of `F` and drops the attribute (`beam_asm:on_load/2`).
+    let code = disassemble(&parsed).map_err(|e| format!("code: {e}"))?;
+    let has_on_load = code
+        .functions
+        .iter()
+        .flat_map(|function| &function.instructions)
+        .any(|insn| insn.op.name == "on_load");
 
     atom_refs.remove(&module_name);
     let mut referenced_atoms: Vec<String> = atom_refs.into_iter().collect();
     referenced_atoms.sort();
-    Some(ScannedBeam {
+    Ok(ScannedBeam {
         module_name,
         app_name: app_name.map(str::to_owned),
         has_on_load,
@@ -451,37 +468,17 @@ fn matches_keep_pattern(pattern: &str, module_name: &str) -> bool {
     false
 }
 
+/// The application owning a runtime archive member `lib/<app>-<vsn>/ebin/...`
+/// or `lib/<app>/ebin/...`: the directory name up to its first hyphen, as
+/// OTP's code server names a code path directory (`code_server:get_name/1`).
 fn runtime_entry_app_name(entry_name: &str) -> Option<String> {
-    // Matches `lib/<app>-<vsn>/ebin/...` or `lib/<app>/ebin/...`.
     let rest = entry_name.strip_prefix("lib/")?;
     let (dir_seg, tail) = rest.split_once('/')?;
     if !tail.starts_with("ebin/") {
         return None;
     }
-    let app = match dir_seg.rsplit_once('-') {
-        Some((prefix, vsn))
-            if !prefix.is_empty() && vsn.bytes().next().is_some_and(|b| b.is_ascii_digit()) =>
-        {
-            prefix
-        }
-        _ => dir_seg,
-    };
+    let app = dir_seg.split_once('-').map_or(dir_seg, |(app, _)| app);
     Some(app.to_owned())
-}
-
-fn collect_operand_literals(op: &Operand, used: &mut HashSet<u32>) {
-    match op {
-        Operand::Literal { index, .. } => {
-            used.insert(index.get());
-        }
-        Operand::List(items) => {
-            for item in items {
-                collect_operand_literals(item, used);
-            }
-        }
-        Operand::TypedReg { reg, .. } => collect_operand_literals(reg, used),
-        _ => {}
-    }
 }
 
 fn parsed_beam_defines_elixir_macros(parsed: &ParsedBeam<'_>) -> bool {
@@ -502,186 +499,37 @@ fn parsed_beam_defines_elixir_macros(parsed: &ParsedBeam<'_>) -> bool {
         .any(|d| matches!(d.kind, DefinitionKind::Defmacro | DefinitionKind::Defmacrop))
 }
 
-/// Rewrites `LitT` raw payload (`[u32 uncompressed_len BE][zlib stream]`) by truncating trailing
-/// unreferenced entries and replacing interior unreferenced entries (`> 2` bytes) with `NIL_EXT`
-/// (`[131, 106]`) so all referenced `0`-based `LitT` indices remain invariant.
-fn compact_litt_payload(
-    raw_litt: &[u8],
-    used_indices: &HashSet<u32>,
-) -> Option<(Option<Vec<u8>>, usize)> {
-    if raw_litt.len() < 4 {
-        return None;
-    }
-    let declared_uncompressed =
-        u32::from_be_bytes([raw_litt[0], raw_litt[1], raw_litt[2], raw_litt[3]]) as usize;
-    if !(4..=128 * 1024 * 1024).contains(&declared_uncompressed) {
-        return None;
-    }
-    let mut uncompressed = Vec::with_capacity(declared_uncompressed.min(64 * 1024));
-    ZlibDecoder::new(&raw_litt[4..])
-        .read_to_end(&mut uncompressed)
-        .ok()?;
-    if uncompressed.len() != declared_uncompressed || uncompressed.len() < 4 {
-        return None;
-    }
-    let count = u32::from_be_bytes([
-        uncompressed[0],
-        uncompressed[1],
-        uncompressed[2],
-        uncompressed[3],
-    ]) as usize;
-
-    let mut pos = 4usize;
-    let mut entries: Vec<&[u8]> = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        if pos + 4 > uncompressed.len() {
-            return None;
-        }
-        let elen = u32::from_be_bytes([
-            uncompressed[pos],
-            uncompressed[pos + 1],
-            uncompressed[pos + 2],
-            uncompressed[pos + 3],
-        ]) as usize;
-        pos += 4;
-        if pos + elen > uncompressed.len() {
-            return None;
-        }
-        entries.push(&uncompressed[pos..pos + elen]);
-        pos += elen;
-    }
-    if pos != uncompressed.len() {
-        return None;
-    }
-
-    if used_indices.is_empty() {
-        return if count > 0 { Some((None, count)) } else { None };
-    }
-
-    let max_used = *used_indices.iter().max()? as usize;
-    if max_used >= count {
-        return None;
-    }
-    let new_count = max_used + 1;
-    let mut pruned = count.saturating_sub(new_count);
-    const NIL_ETF: &[u8] = &[131, 106];
-
-    let mut rebuilt_uncompressed = Vec::with_capacity(uncompressed.len());
-    rebuilt_uncompressed.extend_from_slice(&(new_count as u32).to_be_bytes());
-    for (idx, &orig) in entries.iter().take(new_count).enumerate() {
-        let replacement = if used_indices.contains(&(idx as u32)) {
-            orig
-        } else {
-            if orig != NIL_ETF {
-                pruned += 1;
-            }
-            NIL_ETF
-        };
-        rebuilt_uncompressed.extend_from_slice(&(replacement.len() as u32).to_be_bytes());
-        rebuilt_uncompressed.extend_from_slice(replacement);
-    }
-
-    if pruned == 0 || rebuilt_uncompressed.len() >= uncompressed.len() {
-        return None;
-    }
-
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&rebuilt_uncompressed).ok()?;
-    let compressed = encoder.finish().ok()?;
-
-    let mut new_litt = Vec::with_capacity(4 + compressed.len());
-    new_litt.extend_from_slice(&(rebuilt_uncompressed.len() as u32).to_be_bytes());
-    new_litt.extend_from_slice(&compressed);
-    if new_litt.len() >= raw_litt.len() {
-        return None;
-    }
-    Some((Some(new_litt), pruned))
-}
-
-/// Applies `ShakeMode::Deep` chunk stripping and `LitT` compaction to a single `.beam` payload,
-/// verifying the rewritten `FOR1...BEAM` IFF container via both [`ParsedBeam::parse_executable`]
-/// and [`load_beam_module`].
+/// Applies `ShakeMode::Deep` chunk stripping to a single `.beam` payload, verifying the
+/// rewritten `FOR1...BEAM` IFF container via both [`ParsedBeam::parse_executable`] and
+/// [`load_beam_module`].
 ///
-/// Returns `(rewritten_iff_bytes, chunks_stripped, literals_pruned)`. Falls back to the original
-/// bytes if parsing or post-rewrite verification rejects the transformation.
-#[must_use]
-pub fn shake_single_beam_deep(
-    raw_bytes: &[u8],
-    retain_elixir_macro_dbgi: bool,
-) -> (Vec<u8>, usize, usize) {
-    let gunzipped = maybe_gunzip_beam(raw_bytes);
-    let iff = gunzipped.as_deref().unwrap_or(raw_bytes);
-    let Ok(parsed) = ParsedBeam::parse(iff) else {
-        return (raw_bytes.to_vec(), 0, 0);
+/// Returns `(bytes, chunks_stripped)`. When there is nothing to strip, or parsing or
+/// verification rejects the rewrite, `bytes` are the original `raw_bytes` unchanged.
+fn shake_single_beam_deep(raw_bytes: &[u8], retain_elixir_macro_dbgi: bool) -> (Vec<u8>, usize) {
+    let Ok(parsed) = ParsedBeam::parse(raw_bytes) else {
+        return (raw_bytes.to_vec(), 0);
     };
-
-    let can_prune_litt = parsed.chunk(b"Recs").is_none() && parsed.chunk(b"DbgB").is_none();
-    let used_lits: Option<HashSet<u32>> = if can_prune_litt && parsed.chunk(b"LitT").is_some() {
-        disassemble(&parsed).ok().map(|dis| {
-            let mut set = HashSet::new();
-            for func in &dis.functions {
-                for insn in &func.instructions {
-                    for op in &insn.args {
-                        collect_operand_literals(op, &mut set);
-                    }
-                }
-            }
-            set
-        })
-    } else {
-        None
-    };
-
     let has_elixir_macros = retain_elixir_macro_dbgi && parsed_beam_defines_elixir_macros(&parsed);
-    let orig_chunks = parsed.to_chunks();
-    let mut new_chunks: Vec<Chunk> = Vec::with_capacity(orig_chunks.len());
-    let mut chunks_stripped = 0usize;
-    let mut literals_pruned = 0usize;
-
-    for chunk in orig_chunks {
-        match &chunk.id {
-            b"Abst" | b"Docs" | b"ExDc" => {
-                chunks_stripped += 1;
-            }
-            b"Dbgi" => {
-                if has_elixir_macros {
-                    new_chunks.push(chunk);
-                } else {
-                    chunks_stripped += 1;
-                }
-            }
-            b"LitT" => {
-                if let Some(ref used) = used_lits
-                    && let Some((maybe_new_data, n_pruned)) =
-                        compact_litt_payload(&chunk.data, used)
-                {
-                    literals_pruned += n_pruned;
-                    if let Some(data) = maybe_new_data {
-                        new_chunks.push(Chunk { id: *b"LitT", data });
-                    }
-                } else {
-                    new_chunks.push(chunk);
-                }
-            }
-            _ => new_chunks.push(chunk),
-        }
+    let mut chunks = parsed.to_chunks();
+    let chunks_before = chunks.len();
+    chunks.retain(|chunk| match &chunk.id {
+        b"Abst" | b"Docs" | b"ExDc" => false,
+        b"Dbgi" => has_elixir_macros,
+        _ => true,
+    });
+    let chunks_stripped = chunks_before - chunks.len();
+    if chunks_stripped == 0 {
+        return (raw_bytes.to_vec(), 0);
     }
-
-    if chunks_stripped == 0 && literals_pruned == 0 {
-        return (iff.to_vec(), 0, 0);
-    }
-
-    let Ok(encoded) = encode_chunks(&new_chunks) else {
-        return (iff.to_vec(), 0, 0);
+    let Ok(encoded) = encode_chunks(&chunks) else {
+        return (raw_bytes.to_vec(), 0);
     };
-    if ParsedBeam::parse_executable(&encoded).is_err() {
-        return (iff.to_vec(), 0, 0);
+    if ParsedBeam::parse_executable(&encoded).is_err()
+        || load_beam_module(&encoded, &AtomTable::new()).is_err()
+    {
+        return (raw_bytes.to_vec(), 0);
     }
-    let verify_atoms = AtomTable::new();
-    if load_beam_module(&encoded, &verify_atoms).is_err() {
-        return (iff.to_vec(), 0, 0);
-    }
-    (encoded, chunks_stripped, literals_pruned)
+    (encoded, chunks_stripped)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -858,18 +706,28 @@ pub fn shake_bundle_archives(
                 && Path::new(&entry.name)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("beam"))
-                && let Some(sc) = scan_beam_dependencies(&entry.bytes, Some(&app.name))
             {
+                let sc =
+                    scan_beam_dependencies(&entry.bytes, Some(&app.name)).map_err(|detail| {
+                        ShakeError::UnreadableBeam {
+                            archive: app.name.clone(),
+                            entry: entry.name.clone(),
+                            detail,
+                        }
+                    })?;
                 scanned_by_mod.insert(sc.module_name.clone(), sc);
             }
         }
         bundled_apps_parsed.push(parsed_app);
     }
 
-    for rt_entries in [otp_entries.as_deref(), elixir_entries.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    for (rt_label, rt_entries) in [
+        ("otp.zip", otp_entries.as_deref()),
+        ("elixir.zip", elixir_entries.as_deref()),
+    ] {
+        let Some(rt_entries) = rt_entries else {
+            continue;
+        };
         for entry in rt_entries {
             let ext = Path::new(&entry.name)
                 .extension()
@@ -900,9 +758,14 @@ pub fn shake_bundle_archives(
                 }
             } else if ext.eq_ignore_ascii_case("beam") {
                 let owner_app = runtime_entry_app_name(&entry.name);
-                if let Some(sc) = scan_beam_dependencies(&entry.bytes, owner_app.as_deref()) {
-                    scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
-                }
+                let sc = scan_beam_dependencies(&entry.bytes, owner_app.as_deref()).map_err(
+                    |detail| ShakeError::UnreadableBeam {
+                        archive: rt_label.to_owned(),
+                        entry: entry.name.clone(),
+                        detail,
+                    },
+                )?;
+                scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
             }
         }
     }
@@ -1146,7 +1009,6 @@ pub fn shake_bundle_archives(
     let mut total_modules_before = 0usize;
     let mut total_modules_after = 0usize;
     let mut total_chunks_stripped = 0usize;
-    let mut total_literals_pruned = 0usize;
 
     // 5. Rewrite bundled application archives (`ebin/*.beam`, `ebin/<app>.app`, `.dreamvm/index`).
     let mut shaken_apps = Vec::with_capacity(apps.len());
@@ -1182,10 +1044,9 @@ pub fn shake_bundle_archives(
                 app_mods_after += 1;
                 surviving_mod_names.insert(stem.to_owned());
                 let payload = if mode == ShakeMode::Deep {
-                    let (shaken_bytes, c_strip, l_prune) =
+                    let (shaken_bytes, c_strip) =
                         shake_single_beam_deep(&entry.bytes, retain_macro_dbgi);
                     total_chunks_stripped += c_strip;
-                    total_literals_pruned += l_prune;
                     shaken_bytes
                 } else {
                     entry.bytes.clone()
@@ -1264,10 +1125,9 @@ pub fn shake_bundle_archives(
                         .insert(stem.to_owned());
                 }
                 if mode == ShakeMode::Deep {
-                    let (shaken_bytes, c_strip, l_prune) =
+                    let (shaken_bytes, c_strip) =
                         shake_single_beam_deep(&entry.bytes, retain_macro_dbgi);
                     total_chunks_stripped += c_strip;
-                    total_literals_pruned += l_prune;
                     entry.bytes = shaken_bytes;
                 }
                 kept.push(entry);
@@ -1335,7 +1195,6 @@ pub fn shake_bundle_archives(
         modules_after: total_modules_after,
         modules_pruned: total_modules_before.saturating_sub(total_modules_after),
         chunks_stripped: total_chunks_stripped,
-        literals_pruned: total_literals_pruned,
         bytes_before,
         bytes_after,
         bytes_saved: bytes_before.saturating_sub(bytes_after),

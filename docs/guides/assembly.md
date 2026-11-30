@@ -116,8 +116,12 @@ your deployment target:
 - **Whole-program dead-code elimination (`--shake=modules|deep`):** Prunes
   `.beam` modules that nothing can reach from the applications' start
   callbacks, the `[project] entry` module, `[project] start_apps`, and
-  `[build] keep_modules` (`modules`), and strips debug chunks and unused
-  literals (`deep`) before embedding.
+  `[build] keep_modules` (`modules`), and also strips debug and documentation
+  chunks (`deep`) before embedding. A module counts as reachable when another
+  reachable module names it, including through `apply/3` with a constant
+  module atom or a `fun Module:Function/Arity` value, and modules with an
+  `-on_load` hook stay with their application. If a `.beam` file cannot be
+  decoded, the build stops and names it instead of guessing what it uses.
 - **Rust-only actor services (`[project] runtime = "none"`):** Compiles your
   Cargo binary directly to `build/<project.name>`, linking only the `dreamvm`
   Cargo features declared in `Cargo.toml` (such as `features = ["actors"]`,

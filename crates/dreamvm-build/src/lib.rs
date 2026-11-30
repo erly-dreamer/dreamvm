@@ -85,7 +85,7 @@ pub use notices::{
 };
 pub use shake::{
     AppArchiveInput, ShakeError, ShakeMode, ShakeRoots, ShakenAppArchive, TreeShakeReport,
-    shake_bundle_archives, shake_single_beam_deep,
+    shake_bundle_archives,
 };
 pub use snapshot::{
     SnapshotBuildError, capture_bundle_snapshot, capture_bundle_snapshot_rodata,
