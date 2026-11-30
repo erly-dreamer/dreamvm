@@ -435,11 +435,14 @@ impl CausalContextRegistry {
     }
 
     /// Configures a deterministic `(start_id, stride)` stream for minted context IDs.
-    /// `next_id` must be below [`CONTEXT_ID_LIMIT`].
+    ///
+    /// # Panics
+    ///
+    /// When `next_id` is `0` or not below [`CONTEXT_ID_LIMIT`].
     pub fn set_context_id_stream(&self, next_id: u64, stride: u64) {
-        debug_assert!(
-            next_id < CONTEXT_ID_LIMIT,
-            "context IDs are BEAM small integers"
+        assert!(
+            (1..CONTEXT_ID_LIMIT).contains(&next_id),
+            "a context ID is a positive BEAM small integer"
         );
         self.context_id_stride
             .store(stride.max(1), Ordering::Relaxed);
@@ -462,7 +465,18 @@ impl CausalContextRegistry {
         origin_ts_ns: u64,
     ) -> CausalToken {
         let stride = self.context_id_stride.load(Ordering::Relaxed);
-        let cid = self.next_context_id.fetch_add(stride, Ordering::Relaxed);
+        // A stream that reaches the limit starts over at the first ID rather
+        // than minting `0` or an ID BEAM cannot read back.
+        let advance = |cid: u64| match cid.checked_add(stride) {
+            Some(next) if next < CONTEXT_ID_LIMIT => next,
+            _ => FIRST_CONTEXT_ID,
+        };
+        let cid = self
+            .next_context_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cid| {
+                Some(advance(cid))
+            })
+            .unwrap_or(FIRST_CONTEXT_ID);
         let tok = CausalToken::new_ingress(cid, ingress_tag, flags, origin_pid, origin_ts_ns);
         self.register_token(&tok, ingress_label.into());
         tok
@@ -1872,6 +1886,21 @@ mod tests {
                 (3, 50, 1),
                 (3, 60, 1)
             ]
+        );
+    }
+
+    #[test]
+    fn context_id_stream_wraps_before_the_small_integer_limit() {
+        let reg = CausalContextRegistry::new();
+        let pid = RawWord::local_pid(0, 0, 1);
+        reg.set_context_id_stream(CONTEXT_ID_LIMIT - 1, 1);
+        assert_eq!(
+            reg.mint_context("a", 1, 0, pid, 1).context_id,
+            CONTEXT_ID_LIMIT - 1
+        );
+        assert_eq!(
+            reg.mint_context("b", 1, 0, pid, 2).context_id,
+            FIRST_CONTEXT_ID
         );
     }
 
