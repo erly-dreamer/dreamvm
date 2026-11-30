@@ -1028,3 +1028,72 @@ fn snapshot_restore_to_eval_latency_under_200_microseconds_in_release() {
         .join()
         .unwrap();
 }
+
+const LOGGER_PROBE_ERL: &str = r#"
+-module(snap_logger_probe).
+-export([setup/0, logger/0]).
+
+setup() ->
+    Sink = spawn(fun loop/0),
+    true = register(snap_logger_sink, Sink),
+    _ = erlang:system_flag(system_logger, Sink),
+    ok.
+
+logger() -> {erlang:system_info(system_logger), whereis(snap_logger_sink)}.
+
+loop() -> receive _ -> loop() end.
+"#;
+
+/// A boot that sets `system_flag(system_logger, Pid)`, as kernel's `logger_proxy`
+/// does, reads the same process back after a restore from its serialized boot
+/// image as it did before the capture.
+#[test]
+fn snapshot_restore_keeps_the_system_logger_setting() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let oracle = OtpOraclePool::global().expect("pinned C-BEAM oracle");
+            let compiled = oracle
+                .compile_erl(LOGGER_PROBE_ERL, Duration::from_secs(15))
+                .expect("compile snap_logger_probe.erl");
+            let mut boot_vm =
+                VmIsolate::with_config(dreamvm_host_runtime::core_vm::VmIsolateConfig {
+                    schedulers: 1,
+                    multi_threaded: false,
+                    ..dreamvm_host_runtime::core_vm::VmIsolateConfig::default()
+                });
+            boot_vm
+                .load_bytes(&compiled.bytes, "snap_logger_probe.beam")
+                .expect("load snap_logger_probe");
+            assert_eq!(
+                boot_vm
+                    .run_scheduled_etf("snap_logger_probe", "setup", &[])
+                    .expect("run setup/0"),
+                ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("ok")))
+            );
+            let before = boot_vm
+                .run_scheduled_etf("snap_logger_probe", "logger", &[])
+                .expect("run logger/0 before capture");
+            let ExecOutcome::Value(Term::Tuple(ref pair)) = before else {
+                panic!("logger/0 must return a pair: {before:?}");
+            };
+            assert_eq!(pair[0], pair[1], "the boot stores its sink: {before:?}");
+
+            let bytes = boot_vm
+                .capture_snapshot_before_listen()
+                .expect("capture_snapshot_before_listen")
+                .to_bytes();
+            let image = PrevalidatedBootImage::from_bytes(&bytes).expect("decode boot image");
+            let mut restored = VmIsolate::from_snapshot(&image).expect("restore");
+            let after = restored
+                .run_scheduled_etf("snap_logger_probe", "logger", &[])
+                .expect("run logger/0 after restore");
+            assert_eq!(
+                after, before,
+                "a cached boot keeps the system_logger setting"
+            );
+        })
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread");
+}
