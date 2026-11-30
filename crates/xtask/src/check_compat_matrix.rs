@@ -44,7 +44,7 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
 
     let matrix_source = std::fs::read_to_string(&matrix_path)
         .map_err(|e| format!("could not read {}: {e}", matrix_path.display()))?;
-    let matrix_modules = parse_matrix_modules(&matrix_source);
+    let (matrix_modules, parse_problems) = parse_matrix_modules(&matrix_source);
 
     let bif_modules = collect_bif_modules(&workspace_root)?;
     let exec_modules = collect_exec_modules(&workspace_root)?;
@@ -61,6 +61,11 @@ pub fn cmd_check_compat_matrix() -> Result<(), String> {
         .display()
         .to_string();
 
+    findings.extend(
+        parse_problems
+            .into_iter()
+            .map(|problem| format!("{rel_matrix}:{problem}")),
+    );
     check_missing_matrix_rows(&impl_modules, &matrix_modules, &rel_matrix, &mut findings);
     check_stale_matrix_rows(&matrix_modules, &impl_modules, &rel_matrix, &mut findings);
     check_status_mismatch(&matrix_modules, &impl_modules, &rel_matrix, &mut findings);
@@ -101,16 +106,31 @@ impl MatrixStatus {
     }
 }
 
-pub(crate) fn classify_status(raw: &str) -> MatrixStatus {
+/// Classifies a matrix status cell by its leading vocabulary word (the text
+/// after it is a qualifier). `None` means the cell is not a recognized status.
+pub(crate) fn classify_status(raw: &str) -> Option<MatrixStatus> {
     let lower = raw.to_lowercase();
-    if lower.contains("unimplemented") {
-        MatrixStatus::Unimplemented
-    } else if lower.contains("auto-loaded") || lower.contains("auto loaded") {
-        MatrixStatus::AutoLoaded
-    } else if lower.contains("stubbed") {
-        MatrixStatus::Stubbed
+    if lower.starts_with("unimplemented") {
+        Some(MatrixStatus::Unimplemented)
+    } else if lower.starts_with("auto-loaded") || lower.starts_with("auto loaded") {
+        Some(MatrixStatus::AutoLoaded)
+    } else if lower.starts_with("stubbed") || lower.starts_with("partial/stubbed") {
+        Some(MatrixStatus::Stubbed)
+    } else if [
+        "faithful",
+        "partial",
+        "experimental",
+        "native",
+        "supported",
+        "dream-internal",
+        "verify",
+    ]
+    .iter()
+    .any(|word| lower.starts_with(word))
+    {
+        Some(MatrixStatus::HasImpl)
     } else {
-        MatrixStatus::HasImpl
+        None
     }
 }
 
@@ -122,8 +142,12 @@ pub(crate) struct MatrixRow {
     pub raw_status: String,
 }
 
-pub(crate) fn parse_matrix_modules(source: &str) -> HashMap<String, MatrixRow> {
-    let mut result = HashMap::new();
+/// Parses the module rows of the matrix. The second value lists rows that
+/// cannot be trusted (`<line>: ...`): repeated modules and unrecognized
+/// statuses.
+pub(crate) fn parse_matrix_modules(source: &str) -> (HashMap<String, MatrixRow>, Vec<String>) {
+    let mut result: HashMap<String, MatrixRow> = HashMap::new();
+    let mut problems = Vec::new();
     for (idx, line) in source.lines().enumerate() {
         let lineno = idx + 1;
         let trimmed = line.trim();
@@ -134,27 +158,44 @@ pub(crate) fn parse_matrix_modules(source: &str) -> HashMap<String, MatrixRow> {
         if cells.len() < 4 {
             continue;
         }
-        let module_cell = cells[1].trim();
-        let status_cell = cells[2].trim();
-        if !module_cell.starts_with('`') || !module_cell.ends_with('`') {
+        let status_cell = cells[2];
+        let Some(module_name) = cells[1]
+            .strip_prefix('`')
+            .and_then(|cell| cell.strip_suffix('`'))
+        else {
             continue;
-        }
-        let module_name = &module_cell[1..module_cell.len() - 1];
+        };
         if !is_erlang_module_name(module_name) {
             continue;
         }
         if status_cell.starts_with("---") || status_cell == "Status" {
             continue;
         }
-        let status = classify_status(status_cell);
-        result.entry(module_name.to_string()).or_insert(MatrixRow {
-            line: lineno,
-            module: module_name.to_string(),
-            status,
-            raw_status: status_cell.to_string(),
-        });
+        let Some(status) = classify_status(status_cell) else {
+            problems.push(format!(
+                "{lineno}: UNKNOWN STATUS -- `{module_name}` has status {status_cell:?}, \
+                 which is not a status the matrix defines"
+            ));
+            continue;
+        };
+        if let Some(first) = result.get(module_name) {
+            problems.push(format!(
+                "{lineno}: DUPLICATE -- `{module_name}` already has a row at line {}",
+                first.line
+            ));
+            continue;
+        }
+        result.insert(
+            module_name.to_string(),
+            MatrixRow {
+                line: lineno,
+                module: module_name.to_string(),
+                status,
+                raw_status: status_cell.to_string(),
+            },
+        );
     }
-    result
+    (result, problems)
 }
 
 fn is_erlang_module_name(s: &str) -> bool {
@@ -269,9 +310,9 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
         modules.insert("heart".to_string());
     }
     let core_vm_path = workspace_root.join("crates/dreamvm-host-runtime/src/core_vm.rs");
-    if let Ok(core_vm) = std::fs::read_to_string(&core_vm_path)
-        && core_vm.contains("ensure_kernel_io")
-    {
+    let core_vm = std::fs::read_to_string(&core_vm_path)
+        .map_err(|e| format!("could not read {}: {e}", core_vm_path.display()))?;
+    if core_vm.contains("ensure_kernel_io") {
         modules.insert("standard_error".to_string());
     }
     // `gen_tcp` and `gen_udp` run OTP's own modules over DREAM's native
@@ -283,8 +324,6 @@ fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, Stri
         modules.insert("gen_tcp".to_string());
         modules.insert("gen_udp".to_string());
     }
-    // OTP's boot script starts kernel's own `inet_gethost_native` under `kernel_sup`.
-    modules.insert("inet_gethost_native".to_string());
     Ok(modules)
 }
 
@@ -654,6 +693,44 @@ fn check_status_mismatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_parse_reports_untrustworthy_rows() {
+        let source = "\
+| Module | Status | Notes |
+| --- | --- | --- |
+| `lists` | faithful | a |
+| `lists` | partial | dup |
+| `maps` | wibble | unknown |
+| ` | faithful | lone backtick |
+| `os` | partial/faithful | ok |
+";
+        let (rows, problems) = parse_matrix_modules(source);
+        let mut names: Vec<_> = rows.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["lists", "os"]);
+        assert_eq!(rows["lists"].line, 3);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("4: DUPLICATE") && problems[0].contains("line 3"));
+        assert!(problems[1].starts_with("5: UNKNOWN STATUS"));
+    }
+
+    #[test]
+    fn status_vocabulary_is_explicit() {
+        assert_eq!(classify_status(""), None);
+        assert_eq!(
+            classify_status("supported (Unix)"),
+            Some(MatrixStatus::HasImpl)
+        );
+        assert_eq!(
+            classify_status("partial/stubbed"),
+            Some(MatrixStatus::Stubbed)
+        );
+        assert_eq!(
+            classify_status("auto-loaded (native socket callbacks)"),
+            Some(MatrixStatus::AutoLoaded)
+        );
+    }
 
     #[test]
     fn exec_guards_need_the_whole_variable_name() {

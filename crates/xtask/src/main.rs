@@ -148,7 +148,7 @@
 //!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
 //!   before commits land.
 //! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
-//!   the BIF inventory. Reports missing matrix rows (module has BIFs but no
+//!   the BIF inventory (module names of the form `[a-z_][a-z0-9_]*`). Reports missing matrix rows (module has BIFs but no
 //!   entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
