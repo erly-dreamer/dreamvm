@@ -248,13 +248,12 @@ fn a_serialized_service_accepts_an_unbounded_receive_timeout() {
 #[test]
 fn an_async_init_deadline_counts_the_factorys_synchronous_work() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    // The returned future is ready at once, so only a deadline checked after
+    // the initializer returns catches the slow factory.
     let slow = ServiceSpec::typed_async_with_init_timeout(
         |_ctx| {
             std::thread::sleep(Duration::from_millis(300));
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                Warmed
-            })
+            Box::pin(async { Warmed })
         },
         Duration::from_millis(100),
     );
@@ -295,5 +294,41 @@ fn a_factory_panic_with_a_panicking_payload_is_reported() {
         ),
         "the spawn reports the panic"
     );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Two supervisors on one scheduler start children from clones of one async
+/// specification. The shared initializer is locked only while it runs, so
+/// the second supervisor never blocks the scheduler the first one's
+/// initializer needs.
+#[test]
+fn two_supervisors_on_one_scheduler_share_an_async_service_spec() {
+    let vm = Vm::start_blocking(VmConfig::new().schedulers(1)).expect("VM boots");
+    let spec = warmed_spec();
+    let (done, finished) = std::sync::mpsc::channel();
+    for n in 0..2 {
+        let node = vm.node().clone();
+        let spec = spec.clone();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let started = node.spawn_supervisor_blocking(SupervisorSpec::new().child(
+                Child::service(atom("shared"), spec.named(format!("shared_{n}"))),
+            ));
+            let _ = done.send(started.map(|_| ()));
+        });
+    }
+    for _ in 0..2 {
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("both supervisors finish starting")
+            .expect("the supervisor starts");
+    }
+    for n in 0..2 {
+        let reply = vm
+            .node()
+            .call_blocking(atom(&format!("shared_{n}")), Ping, Duration::from_secs(5))
+            .expect("the service answers");
+        assert_eq!(reply, atom("warm"));
+    }
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

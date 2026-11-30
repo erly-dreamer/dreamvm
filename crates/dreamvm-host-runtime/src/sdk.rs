@@ -4202,13 +4202,21 @@ impl<S: TypedGenServer> ServiceHomeObj for TypedGenServerHome<S> {
     }
 }
 
+/// Starts one service. A specification's mutable initializer sits behind its
+/// own lock, held only while the initializer runs, never across a readiness
+/// wait.
 type RepeatableServiceSpawner = Arc<
-    Mutex<
-        dyn FnMut(Node, Placement, &mut ReadyWait<'_, '_>) -> Result<ProcessHandle, SpawnError>
-            + Send
-            + 'static,
-    >,
+    dyn Fn(Node, Placement, &mut ReadyWait<'_, '_>) -> Result<ProcessHandle, SpawnError>
+        + Send
+        + Sync
+        + 'static,
 >;
+
+/// Locks a specification's shared initializer.
+fn lock_init<F: ?Sized>(init: &Mutex<F>) -> std::sync::MutexGuard<'_, F> {
+    init.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// When an idle hibernating service compacts its state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4222,10 +4230,8 @@ pub enum HibernateAfter {
 
 /// Repeatable specification for spawning a [`TypedGenServer`] via [`Node::spawn_service`] or [`Child::service`].
 ///
-/// Clones share one initializer, so services spawned from one specification
-/// and its clones start one at a time: a start waits for the one before it,
-/// including any readiness wait, before its own initializer runs and any init
-/// timeout starts.
+/// Clones share one initializer, which runs for one start at a time; an async
+/// initializer's future, and any readiness wait, run without holding it.
 #[derive(Clone)]
 #[must_use = "a service specification does nothing until it is spawned or added to a supervisor"]
 pub struct ServiceSpec {
@@ -4316,15 +4322,16 @@ impl ServiceSpec {
     /// Construct a repeatable `ServiceSpec` whose state automatically renders via
     /// `#[derive(Inspect)]` when queried by `dreamvm_native:get_state/1,2` or
     /// `dreamvm_native:inspect_state/1,2`.
-    pub fn typed_inspectable<S, O, F>(mut constructor: F) -> Self
+    pub fn typed_inspectable<S, O, F>(constructor: F) -> Self
     where
         S: TypedGenServer + dreamvm_nif::Inspect,
         O: IntoServiceInit<S>,
         F: FnMut() -> O + Send + 'static,
     {
+        let constructor = Mutex::new(constructor);
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(
+            spawner: Arc::new(
                 move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
                     spawn_typed_service_inner_ext(
                         &node,
@@ -4332,13 +4339,13 @@ impl ServiceSpec {
                         None,
                         Some(dreamvm_nif::render_inspect_to_detached_slab::<S>),
                         |ctx| {
-                            constructor()
+                            (lock_init(&constructor))()
                                 .into_service_init(ctx.node)
                                 .map_err(|reason| SpawnError::InitFailed { reason })
                         },
                     )
                 },
-            )),
+            ),
         }
     }
 
@@ -4357,24 +4364,25 @@ impl ServiceSpec {
     /// Construct a repeatable `ServiceSpec` with access to [`ServiceInitContext`] during initialization.
     ///
     /// The initializer returns the service or `Result<S, E>`; see [`IntoServiceInit`].
-    pub fn typed_with_init<S, O, F>(mut init: F) -> Self
+    pub fn typed_with_init<S, O, F>(init: F) -> Self
     where
         S: TypedGenServer,
         O: IntoServiceInit<S>,
         F: FnMut(&mut ServiceInitContext<'_>) -> O + Send + 'static,
     {
+        let init = Mutex::new(init);
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(
+            spawner: Arc::new(
                 move |node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
                     spawn_typed_service_inner(&node, placement, None, |ctx| {
-                        let output = init(ctx);
+                        let output = (lock_init(&init))(ctx);
                         output
                             .into_service_init(ctx.node)
                             .map_err(|reason| SpawnError::InitFailed { reason })
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -4459,7 +4467,7 @@ impl ServiceSpec {
 
     #[cfg(feature = "tokio")]
     fn async_typed<S, O, F>(
-        mut init: F,
+        init: F,
         timeout: Option<Duration>,
         hibernation: Option<TypedHibernation<S>>,
     ) -> Self
@@ -4472,30 +4480,43 @@ impl ServiceSpec {
             + Send
             + 'static,
     {
+        let init = Mutex::new(init);
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(
+            spawner: Arc::new(
                 move |node: Node, placement: Placement, wait: &mut ReadyWait<'_, '_>| {
                     let tokio = node.core.inner.tokio.clone();
                     spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
-                        // The caller drives the init without blocking a scheduler.
-                        let output = match timeout {
-                            None => wait.block_on(&tokio, init(ctx)),
-                            // The deadline starts before the factory runs, so its
-                            // synchronous work counts too. Blocking work cannot be
-                            // interrupted; the deadline is checked once it returns.
-                            Some(timeout) => wait
-                                .block_on(&tokio, async {
-                                    tokio::time::timeout(timeout, async { init(ctx).await }).await
-                                })
-                                .map_err(|_| SpawnError::InitTimeout { timeout })?,
+                        // The deadline starts before the factory runs, so its
+                        // synchronous work counts too.
+                        let deadline = timeout.map(dreamvm_core_actor::instant_after);
+                        // The shared factory is locked only while it builds the
+                        // future; the caller then drives it without the lock and
+                        // without blocking a scheduler.
+                        let future = (lock_init(&init))(ctx);
+                        let output = match (timeout, deadline) {
+                            (Some(timeout), Some(deadline)) => {
+                                let left = deadline.saturating_duration_since(Instant::now());
+                                let output = wait
+                                    .block_on(&tokio, async {
+                                        tokio::time::timeout(left, future).await
+                                    })
+                                    .map_err(|_| SpawnError::InitTimeout { timeout })?;
+                                // A future that was ready at once wins its race with
+                                // the timer, so the deadline is checked here too.
+                                if Instant::now() > deadline {
+                                    return Err(SpawnError::InitTimeout { timeout });
+                                }
+                                output
+                            }
+                            _ => wait.block_on(&tokio, future),
                         };
                         output
                             .into_service_init(ctx.node)
                             .map_err(|reason| SpawnError::InitFailed { reason })
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -4503,24 +4524,25 @@ impl ServiceSpec {
     /// hibernate reply or action, or after `hibernate_after` without messages.
     ///
     /// The constructor returns the service or `Result<S, E>`; see [`IntoServiceInit`].
-    pub fn hibernating_typed<S, O, F>(mut constructor: F, hibernate_after: HibernateAfter) -> Self
+    pub fn hibernating_typed<S, O, F>(constructor: F, hibernate_after: HibernateAfter) -> Self
     where
         S: TypedHibernate,
         O: IntoServiceInit<S>,
         F: FnMut() -> O + Send + 'static,
     {
+        let constructor = Mutex::new(constructor);
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(
+            spawner: Arc::new(
                 move |node: Node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
                     let hibernation = Some(TypedHibernation::new(hibernate_after));
                     spawn_typed_service_inner(&node, placement, hibernation, |ctx| {
-                        constructor()
+                        (lock_init(&constructor))()
                             .into_service_init(ctx.node)
                             .map_err(|reason| SpawnError::InitFailed { reason })
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -4548,7 +4570,7 @@ impl ServiceSpec {
     {
         Self {
             registered_name: None,
-            spawner: Arc::new(Mutex::new(
+            spawner: Arc::new(
                 move |node: Node, placement: Placement, _wait: &mut ReadyWait<'_, '_>| {
                     let args = init_args.clone();
                     let link_to = placement.link;
@@ -4563,7 +4585,7 @@ impl ServiceSpec {
                         Ok(Box::new(home) as Box<dyn ServiceHomeObj>)
                     })
                 },
-            )),
+            ),
         }
     }
 
@@ -4589,11 +4611,7 @@ impl ServiceSpec {
         if placement.name.is_none() {
             placement.name.clone_from(&self.registered_name);
         }
-        let mut guard = self
-            .spawner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (*guard)(node, placement, wait)
+        (self.spawner)(node, placement, wait)
     }
 }
 
