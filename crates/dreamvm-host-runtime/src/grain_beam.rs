@@ -56,7 +56,7 @@ use sha2::{Digest as _, Sha256};
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
     ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
-    encode_grain_bytes, is_fence_error, mint_128_token,
+    defer_failed_snapshot, encode_grain_bytes, is_fence_error, mint_128_token,
 };
 
 const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
@@ -433,6 +433,8 @@ pub(crate) struct BeamGrainActor {
     /// Set when a healed branch retires: every committed turn asks to passivate until one
     /// finds no accepted work left.
     retiring: AtomicBool,
+    /// Set when the snapshot a committed turn asked for failed: the next commit writes it.
+    snapshot_retry: AtomicBool,
     zombie_killed: AtomicBool,
     turns_completed: AtomicU64,
     last_active_mono_ms: AtomicU64,
@@ -1564,6 +1566,7 @@ fn spawn_beam_grain_actor_process(
         in_flight_dedup: Mutex::new(InFlightDedup::new()),
         deactivate_requested: AtomicBool::new(false),
         retiring: AtomicBool::new(false),
+        snapshot_retry: AtomicBool::new(false),
         zombie_killed: AtomicBool::new(false),
         turns_completed: AtomicU64::new(0),
         last_active_mono_ms: AtomicU64::new(current_monotonic_ms()),
@@ -6880,6 +6883,40 @@ fn impl_actor_commit_turn<'call>(
 
     let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
 
+    // The snapshot a committed turn asked for. The turn is already durable, so a failed one
+    // is retried at the next commit instead of failing the turn.
+    let write_snapshot = |slab: &DetachedTermSlab, turn_seq: u64| -> Result<(), GrainError> {
+        let written = (|| {
+            let (kind, bytes) = pack_slab_snapshot_v1(
+                slab,
+                actor.options.schema,
+                code_hash,
+                GrainSnapPackMode::DurableDualLane,
+                &atoms,
+                &nodes,
+                &node_name,
+                creation,
+            )?;
+            let dedup = actor
+                .dedup_ring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let snap = build_snapshot_record(
+                actor.epoch,
+                turn_seq,
+                actor.options.schema,
+                kind,
+                bytes,
+                &dedup,
+            );
+            drop(dedup);
+            Ok(actor
+                .store
+                .put_snapshot(&actor.key, actor.epoch.as_u64(), &snap, turn_seq)?)
+        })();
+        defer_failed_snapshot(&actor.key, written, &actor.snapshot_retry)
+    };
+
     // 4. Commit durable journal / minority branch / snapshot!
     let mut journal_write_failed = false;
     // The turn's commit record, which holds its reply, exceeds the store's record limit.
@@ -6918,38 +6955,10 @@ fn impl_actor_commit_turn<'call>(
                 }
                 if frame.should_journal
                     && remaining_depth == 0
-                    && frame.snapshot_on_commit
                     && let Some(slab) = &post_state_slab
+                    && (frame.snapshot_on_commit | actor.snapshot_retry.swap(false, Ordering::AcqRel))
                 {
-                    let (kind, bytes) = pack_slab_snapshot_v1(
-                        slab,
-                        actor.options.schema,
-                        code_hash,
-                        GrainSnapPackMode::DurableDualLane,
-                        &atoms,
-                        &nodes,
-                        &node_name,
-                        creation,
-                    )?;
-                    let dedup = actor
-                        .dedup_ring
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let snap = build_snapshot_record(
-                        actor.epoch,
-                        committed_seq,
-                        actor.options.schema,
-                        kind,
-                        bytes,
-                        &dedup,
-                    );
-                    drop(dedup);
-                    actor.store.put_snapshot(
-                        &actor.key,
-                        actor.epoch.as_u64(),
-                        &snap,
-                        committed_seq,
-                    )?;
+                    write_snapshot(slab, committed_seq)?;
                 }
                 Ok(())
             }
@@ -6995,36 +7004,11 @@ fn impl_actor_commit_turn<'call>(
                         .unwrap_or_else(PoisonError::into_inner)
                         .record(req_id, Arc::from(reply_bytes.as_slice()));
                 }
-                if frame.snapshot_on_commit
-                    && remaining_depth == 0
+                if remaining_depth == 0
                     && let Some(slab) = &post_state_slab
+                    && (frame.snapshot_on_commit | actor.snapshot_retry.swap(false, Ordering::AcqRel))
                 {
-                    let (kind, bytes) = pack_slab_snapshot_v1(
-                        slab,
-                        actor.options.schema,
-                        code_hash,
-                        GrainSnapPackMode::DurableDualLane,
-                        &atoms,
-                        &nodes,
-                        &node_name,
-                        creation,
-                    )?;
-                    let dedup = actor
-                        .dedup_ring
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    let snap = build_snapshot_record(
-                        actor.epoch,
-                        turn_seq,
-                        actor.options.schema,
-                        kind,
-                        bytes,
-                        &dedup,
-                    );
-                    drop(dedup);
-                    actor
-                        .store
-                        .put_snapshot(&actor.key, actor.epoch.as_u64(), &snap, turn_seq)?;
+                    write_snapshot(slab, turn_seq)?;
                 }
                 Ok(())
             }
@@ -7428,8 +7412,31 @@ fn take_admitted_mail(
         .chain(core::mem::take(envelopes).into_values())
 }
 
-/// Cancel `actor`'s passivation freeze: the mail buffered during it is admitted again, in
-/// arrival order, and signalled to the actor.
+/// Signal `actor` again, in mailbox order, for the mail it drained from its mailbox for a
+/// freeze that it no longer completes.
+fn resignal_drained(
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    actor: &BeamGrainActor,
+    cell: &BeamActorCell,
+    drained_ids: Vec<u64>,
+) {
+    for eid in drained_ids {
+        let chain_id = match cell.envelopes.get(&eid) {
+            Some(
+                BeamInboundKind::Call { chain_id, .. }
+                | BeamInboundKind::Cast { chain_id, .. }
+                | BeamInboundKind::Reminder { chain_id, .. }
+                | BeamInboundKind::Merge { chain_id, .. },
+            ) => *chain_id,
+            None => continue,
+        };
+        signal_admitted(atoms, dir, actor.pid, cell, chain_id, eid);
+    }
+}
+
+/// Cancel `actor`'s passivation or handoff freeze: the mail buffered during it is admitted
+/// again, in arrival order, and signalled to the actor.
 fn resume_after_freeze(
     host: &Arc<GrainHost>,
     atoms: &AtomTable,
@@ -7558,18 +7565,7 @@ fn impl_actor_finalize_passivate<'call>(
         // in order, the mail it drained and the mail that arrived during the freeze.
         let done = {
             let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-            for eid in drained_ids {
-                let chain_id = match cell.envelopes.get(&eid) {
-                    Some(
-                        BeamInboundKind::Call { chain_id, .. }
-                        | BeamInboundKind::Cast { chain_id, .. }
-                        | BeamInboundKind::Reminder { chain_id, .. }
-                        | BeamInboundKind::Merge { chain_id, .. },
-                    ) => *chain_id,
-                    None => continue,
-                };
-                signal_admitted(&atoms, &dir, actor.pid, &cell, chain_id, eid);
-            }
+            resignal_drained(&atoms, &dir, &actor, &cell, drained_ids);
             resume_after_freeze(&host, &atoms, &dir, &actor, &mut cell);
             (done_i64 != 0)
                 .then(|| cell.freeze_done_tokens.remove(&(done_i64 as u64)))
@@ -7641,11 +7637,12 @@ fn impl_actor_finalize_passivate<'call>(
         }
     };
 
+    // The passivated activation's residence retires either way.
+    host.record_passivation_pub(&actor.key, actor.epoch);
     if !pre_envs.is_empty() {
         hand_on(pre_envs, done_resp);
         return env.ret_atom_str("reactivated");
     }
-    host.record_passivation_pub(&actor.key, actor.epoch);
     host.beam
         .stubs
         .lock()
@@ -7692,96 +7689,109 @@ fn impl_actor_complete_handoff_freeze<'call>(
     }
 
     let code_hash = module_code_hash(&cs_view, &atoms, &actor.module_name, actor.options.schema);
-    let (tx_opt, state_slab, mut all_drained) = {
+    let (tx_opt, state_slab) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = cell.handoff_tokens.remove(&(htok_i64 as u64));
-        let mut envs: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
-            .map(|k| convert_beam_env_to_grain_env(&host, &atoms, &dir, &nodes, k))
-            .collect();
-        envs.extend(cell.forwarding.drain_stub_queue());
         cell.restore_main_state();
-        // Mail that reaches this activation from here on waits in its buffer until the
-        // handoff ends, and then goes wherever the grain runs.
-        (tx, cell.state.clone(), envs)
+        (tx, cell.state.clone())
+    };
+    // The migration that froze this activation gave up on it.
+    let Some(tx) = tx_opt else {
+        let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
+        for env in take_handoff_mail(&host, &atoms, &dir, &nodes, &actor, drained_ids) {
+            fail_grain_envelope(env, &err);
+        }
+        host.end_beam_handoff(&actor);
+        return env.ret_atom_str("ok");
     };
 
-    // The activation keeps its grain until the migration ends the handoff, which it
-    // does here when the frozen state cannot reach the migration.
-    if let Some(tx) = tx_opt {
-        let res = (|| -> Result<BeamFrozenHandoff, GrainError> {
-            let slab = state_slab
-                .ok_or_else(|| GrainError::HandoffFailed("missing BEAM grain state".into()))?;
-            // The migration also stores these bytes as a durable grain's snapshot, so
-            // they keep the portable lane that recovery under other code needs.
-            let mode = match actor.options.durability {
-                DurabilityMode::None => GrainSnapPackMode::TeleportOnly,
-                DurabilityMode::Snapshot | DurabilityMode::Journal => {
-                    GrainSnapPackMode::DurableDualLane
-                }
-            };
-            let (kind, bytes) = pack_slab_snapshot_v1(
-                &slab,
-                actor.options.schema,
-                code_hash,
-                mode,
-                &atoms,
-                &nodes,
-                &host.node_name_str(),
-                host.local_creation(),
-            )?;
-            let dedup_entries = actor
-                .dedup_ring
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .snapshot_entries();
-            let last_turn_seq = actor
-                .cursor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .last_turn_seq();
-            Ok(BeamFrozenHandoff {
-                from_epoch: actor.epoch,
-                schema: actor.options.schema,
-                payload_kind: kind,
-                code_blake3_hash: code_hash,
-                state_bytes: bytes,
-                dedup_entries,
-                last_turn_seq,
-                drained_envelopes: core::mem::take(&mut all_drained),
-            })
-        })();
-        // Work drained from the actor goes with the frozen state, or fails with the
-        // reason the handoff cannot take it.
-        let unsent = match res {
-            Ok(frozen) => tx
-                .send(Ok(frozen))
-                .err()
-                .and_then(Result::ok)
-                .map(|frozen| {
-                    (
-                        frozen.drained_envelopes,
-                        GrainError::HandoffFailed("BEAM grain handoff abandoned".into()),
-                    )
-                }),
-            Err(err) => {
-                let _ = tx.send(Err(err.clone()));
-                Some((core::mem::take(&mut all_drained), err))
+    // The state is packed before the activation gives up anything, so a state that cannot
+    // move leaves the grain running here.
+    let packed = (|| -> Result<_, GrainError> {
+        let slab = state_slab
+            .ok_or_else(|| GrainError::HandoffFailed("missing BEAM grain state".into()))?;
+        // The migration also stores these bytes as a durable grain's snapshot, so they keep
+        // the portable lane that recovery under other code needs.
+        let mode = match actor.options.durability {
+            DurabilityMode::None => GrainSnapPackMode::TeleportOnly,
+            DurabilityMode::Snapshot | DurabilityMode::Journal => {
+                GrainSnapPackMode::DurableDualLane
             }
         };
-        if let Some((drained, err)) = unsent {
-            for env in drained {
-                fail_grain_envelope(env, &err);
-            }
-            host.end_beam_handoff(&actor);
+        pack_slab_snapshot_v1(
+            &slab,
+            actor.options.schema,
+            code_hash,
+            mode,
+            &atoms,
+            &nodes,
+            &host.node_name_str(),
+            host.local_creation(),
+        )
+    })();
+    let (payload_kind, state_bytes) = match packed {
+        Ok(packed) => packed,
+        Err(err) => {
+            let _ = tx.send(Err(err));
+            let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            cell.handoff = HandoffStage::None;
+            resignal_drained(&atoms, &dir, &actor, &cell, drained_ids);
+            resume_after_freeze(&host, &atoms, &dir, &actor, &mut cell);
+            return env.ret_atom_str("keep_running");
         }
-    } else {
+    };
+
+    // The activation keeps its grain until the migration ends the handoff, which it does
+    // here when the frozen state cannot reach the migration.
+    let frozen = BeamFrozenHandoff {
+        from_epoch: actor.epoch,
+        schema: actor.options.schema,
+        payload_kind,
+        code_blake3_hash: code_hash,
+        state_bytes,
+        dedup_entries: actor
+            .dedup_ring
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot_entries(),
+        last_turn_seq: actor
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_turn_seq(),
+        // Mail that reaches this activation from here on waits in its buffer until the
+        // handoff ends, and then goes wherever the grain runs.
+        drained_envelopes: take_handoff_mail(&host, &atoms, &dir, &nodes, &actor, drained_ids),
+    };
+    // Work drained from the actor goes with the frozen state, or fails when the migration
+    // is no longer there to take it.
+    if let Err(Ok(frozen)) = tx.send(Ok(frozen)) {
         let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
-        for env in all_drained {
+        for env in frozen.drained_envelopes {
             fail_grain_envelope(env, &err);
         }
         host.end_beam_handoff(&actor);
     }
     env.ret_atom_str("ok")
+}
+
+/// Take the mail `actor` drained from its mailbox, in mailbox order, and the mail that
+/// reached it since its freeze, out of the activation for its handoff.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn take_handoff_mail(
+    host: &GrainHost,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    actor: &BeamGrainActor,
+    drained_ids: Vec<u64>,
+) -> Vec<GrainEnvelope> {
+    let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut mail: Vec<GrainEnvelope> = take_admitted_mail(&mut cell.envelopes, drained_ids)
+        .map(|k| convert_beam_env_to_grain_env(host, atoms, dir, nodes, k))
+        .collect();
+    mail.extend(cell.forwarding.drain_stub_queue());
+    mail
 }
 
 // ============================================================================

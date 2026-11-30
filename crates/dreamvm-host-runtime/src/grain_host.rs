@@ -951,6 +951,32 @@ impl ReplyResponder {
     }
 }
 
+/// Settle the snapshot `written` after a committed turn. The turn is durable once its journal
+/// commit is stored, and the snapshot only compacts the journal, so a failed one leaves the
+/// turn's reply standing: `retry` is set again and the next commit writes the snapshot. A
+/// fence still fails, so the fenced activation stops.
+pub(crate) fn defer_failed_snapshot(
+    key: &GrainKey,
+    written: Result<(), GrainError>,
+    retry: &AtomicBool,
+) -> Result<(), GrainError> {
+    match written {
+        Err(err) if !matches!(err, GrainError::StaleEpoch(_)) => {
+            retry.store(true, Ordering::Release);
+            #[cfg(feature = "logging")]
+            tracing::warn!(
+                grain_type = key.grain_type.as_str(),
+                error = %err,
+                "grain snapshot failed after a committed turn; the next commit retries it"
+            );
+            #[cfg(not(feature = "logging"))]
+            let _ = (key, err);
+            Ok(())
+        }
+        written => written,
+    }
+}
+
 fn wait_sync_reply(slot: &SyncReplySlot, timeout: Duration) -> Result<Vec<u8>, GrainError> {
     let deadline = Instant::now() + timeout;
     let (lock, cvar) = &**slot;
@@ -1165,6 +1191,8 @@ pub struct SyncGrainCtx<G: SyncGrainSpec + ?Sized> {
     dedup_ring: Arc<Mutex<RequestDedupRing>>,
     turn_mode: Mutex<LocalTurnMode>,
     branch_effects: Mutex<Vec<Vec<u8>>>,
+    /// Set by `persist` in a journaled turn, and again when that snapshot failed: the next
+    /// committed turn writes the snapshot.
     snapshot_on_commit: AtomicBool,
     deactivate_requested: AtomicBool,
     /// Set when one of this activation's own main-copy writes or admissions hits a fence;
@@ -2833,38 +2861,41 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         if !self.ctx.snapshot_on_commit.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        let state_bytes = {
-            let s = self
+        let written = (|| {
+            let state_bytes = {
+                let s = self
+                    .ctx
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                encode_grain_bytes(&*s)?
+            };
+            let last_seq = self
                 .ctx
-                .state
+                .cursor
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_turn_seq();
+            let dedup = self
+                .ctx
+                .dedup_ring
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            encode_grain_bytes(&*s)?
-        };
-        let last_seq = self
-            .ctx
-            .cursor
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last_turn_seq();
-        let dedup = self
-            .ctx
-            .dedup_ring
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let snap = build_snapshot_record(
-            self.ctx.epoch,
-            last_seq,
-            self.ctx.options.schema,
-            SnapshotPayloadKind::PortableEtf,
-            state_bytes,
-            &dedup,
-        );
-        drop(dedup);
-        self.ctx
-            .store
-            .put_snapshot(&self.ctx.key, self.ctx.epoch.as_u64(), &snap, last_seq)?;
-        Ok(())
+            let snap = build_snapshot_record(
+                self.ctx.epoch,
+                last_seq,
+                self.ctx.options.schema,
+                SnapshotPayloadKind::PortableEtf,
+                state_bytes,
+                &dedup,
+            );
+            drop(dedup);
+            self.ctx
+                .store
+                .put_snapshot(&self.ctx.key, self.ctx.epoch.as_u64(), &snap, last_seq)?;
+            Ok(())
+        })();
+        defer_failed_snapshot(&self.ctx.key, written, &self.ctx.snapshot_on_commit)
     }
 
     fn execute_sync_call(
@@ -2884,7 +2915,6 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.ctx.snapshot_on_commit.store(false, Ordering::Release);
 
         let should_journal = filter_should_journal(
             self.ctx.options.durability,
@@ -2995,7 +3025,6 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.ctx.snapshot_on_commit.store(false, Ordering::Release);
 
         let should_journal = filter_should_journal(
             self.ctx.options.durability,
@@ -3088,7 +3117,6 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.ctx.snapshot_on_commit.store(false, Ordering::Release);
 
         let reminder_id = delivery.reminder_id;
         let should_journal = filter_should_journal(
@@ -4912,7 +4940,26 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     }
                 };
 
-            let commit_reentrant_or_branch = |journal_mode: &TurnJournalMode,
+            // Store the state as the snapshot through committed turn `turn_seq`.
+            let write_snapshot = |turn_seq: u64| -> Result<(), GrainError> {
+                let state_bytes = {
+                    let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    encode_grain_bytes(&*s)?
+                };
+                let dedup = dedup_ring.lock().unwrap_or_else(PoisonError::into_inner);
+                let snap = build_snapshot_record(
+                    epoch,
+                    turn_seq,
+                    options.schema,
+                    SnapshotPayloadKind::PortableEtf,
+                    state_bytes,
+                    &dedup,
+                );
+                drop(dedup);
+                Ok(store.put_snapshot(&key, epoch.as_u64(), &snap, turn_seq)?)
+            };
+
+            let commit_reentrant_or_branch =|journal_mode: &TurnJournalMode,
                                               live_guard: &mut LiveTurnGuard,
                                               should_journal: bool,
                                               start_seq: u64,
@@ -4967,21 +5014,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             && remaining_live == 0
                             && snapshot_on_commit.swap(false, Ordering::AcqRel)
                         {
-                            let state_bytes = {
-                                let s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                                encode_grain_bytes(&*s)?
-                            };
-                            let dedup = dedup_ring.lock().unwrap_or_else(PoisonError::into_inner);
-                            let snap = build_snapshot_record(
-                                epoch,
-                                committed_seq,
-                                options.schema,
-                                SnapshotPayloadKind::PortableEtf,
-                                state_bytes,
-                                &dedup,
-                            );
-                            drop(dedup);
-                            store.put_snapshot(&key, epoch.as_u64(), &snap, committed_seq)?;
+                            defer_failed_snapshot(
+                                &key,
+                                write_snapshot(committed_seq),
+                                &snapshot_on_commit,
+                            )?;
                         }
                         acknowledged
                     }
@@ -5046,21 +5083,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             && remaining_live == 0
                             && snapshot_on_commit.swap(false, Ordering::AcqRel)
                         {
-                            let state_bytes = {
-                                let s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                                encode_grain_bytes(&*s)?
-                            };
-                            let dedup = dedup_ring.lock().unwrap_or_else(PoisonError::into_inner);
-                            let snap = build_snapshot_record(
-                                epoch,
-                                turn_seq,
-                                options.schema,
-                                SnapshotPayloadKind::PortableEtf,
-                                state_bytes,
-                                &dedup,
-                            );
-                            drop(dedup);
-                            store.put_snapshot(&key, epoch.as_u64(), &snap, turn_seq)?;
+                            defer_failed_snapshot(
+                                &key,
+                                write_snapshot(turn_seq),
+                                &snapshot_on_commit,
+                            )?;
                         }
                         acknowledged
                     }
@@ -11074,7 +11101,11 @@ impl GrainHost {
                     if let Ok(GrainWireMessage::CacheHint(hint)) =
                         GrainWireMessage::decode_etf(hint_bytes.as_slice())
                     {
-                        cs.coord.apply_cache_hint(&hint);
+                        // A hint that loses to a newer directory entry is stale: the normal
+                        // route takes over.
+                        if !cs.coord.apply_cache_hint(&hint) {
+                            return Ok(None);
+                        }
                         if let GrainCacheHint::GrainMoved {
                             new_node,
                             new_epoch,
@@ -11459,17 +11490,42 @@ impl GrainHost {
     /// When the target refuses the grain or the transfer fails before its final frame, a Rust
     /// grain without durability resumes here with its state, and a durable grain reactivates
     /// from the snapshot the move stored. If the confirmation never arrives, the outcome is
-    /// unknown and the grain is not resumed here. A BEAM grain is not resumed: one that does
-    /// not pause for the move within five seconds, or that the target refuses, reactivates
-    /// from storage on its next call, so a BEAM grain without durability loses its state.
+    /// unknown and the grain is not resumed here. A BEAM grain whose state cannot be prepared
+    /// for the move keeps running here; otherwise it is not resumed: one that does not pause
+    /// for the move within five seconds, or that the target refuses, reactivates from
+    /// storage on its next call, so a BEAM grain without durability loses its state.
+    ///
+    /// The move runs to its outcome even if this future is dropped, so a grain is never left
+    /// frozen with no one to finish its handoff.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if cluster routing is inactive, `target_node` is not in the live
     /// ring, the grain fails to activate on `target_node`, or state freeze/handoff fails.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    #[allow(clippy::too_many_lines)]
     pub async fn migrate_grain_to(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        target_node: &NodeName,
+    ) -> Result<ClusterGrainResidence, GrainError> {
+        let host = Arc::clone(self);
+        let key = key.clone();
+        let target_node = target_node.clone();
+        let moved =
+            tokio::spawn(async move { host.migrate_grain_now(&key, &target_node).await }).await;
+        match moved {
+            Ok(moved) => moved,
+            Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+            Err(_) => Err(GrainError::HandoffFailed(
+                "the runtime shut down during the move".into(),
+            )),
+        }
+    }
+
+    /// The move [`Self::migrate_grain_to`] runs to its outcome.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    #[allow(clippy::too_many_lines)]
+    async fn migrate_grain_now(
         self: &Arc<Self>,
         key: &GrainKey,
         target_node: &NodeName,
@@ -11928,8 +11984,12 @@ impl GrainHost {
             }
         };
 
+        let from_epoch = frozen.from_epoch;
         let mut registered_forward_ids: Vec<u64> = Vec::new();
         let transfer_outcome: Result<ClusterGrainResidence, GrainError> = async {
+            // A durable grain's frozen state is stored at the next epoch before the target
+            // sees it. When the move fails, the next activation here fences that epoch and
+            // loads the state, which also fences out a target that did install the grain.
             let new_epoch = match beam_actor.options.durability {
                 DurabilityMode::None => GrainEpoch(frozen.from_epoch.as_u64().saturating_add(1)),
                 DurabilityMode::Snapshot | DurabilityMode::Journal => {
@@ -12158,7 +12218,9 @@ impl GrainHost {
         let final_res = match transfer_outcome {
             Ok(r) => r,
             Err(handoff_err) => {
-                self.directory.invalidate(key);
+                // Retire only this activation's residence: a newer one may have been
+                // published while the move awaited the target.
+                self.directory.invalidate_if_epoch_at_most(key, from_epoch);
                 for fid in registered_forward_ids {
                     if let Some(w) = cs
                         .forwarded_call_waiters

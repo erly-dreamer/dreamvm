@@ -796,8 +796,11 @@ actor_loop(InitToken, Module, ReentrancyMode) ->
             end;
         {'$dreamvm_grain_ctrl', {freeze_handoff, HandoffToken}} ->
             DrainedEnvIds = drain_mailbox_envs([]),
-            _ = '__actor_complete_handoff_freeze__'(InitToken, HandoffToken, DrainedEnvIds),
-            ok
+            case '__actor_complete_handoff_freeze__'(InitToken, HandoffToken, DrainedEnvIds) of
+                %% The state could not be prepared for the move: the grain keeps serving.
+                keep_running -> actor_loop(InitToken, Module, ReentrancyMode);
+                _ -> ok
+            end
     end.
 
 %% Merge the stored branches into the running main copy. A failed merge leaves its state and
