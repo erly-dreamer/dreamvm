@@ -3,8 +3,9 @@
 //! 2. 1-RTT Arbiter failover residence probe adoption vs fenced fresh activation,
 //! 3. `PartitionPolicy::Consistency` majority quorum + `lease_ttl` read/write fencing,
 //! 4. `PartitionPolicy::Availability` minority branch writes + partition-heal `merge`,
-//! 5. `{grain_passivated, ...}` vs `{grain_moved, ...}` hints & `<= 64 KiB` chunked
-//!    `ForwardingBuffer` -> `HandoffFlushed` live teleportation causal FIFO ordering.
+//! 5. `{grain_passivated, ...}` vs `{grain_moved, ...}` hints & live handoff in chunks of
+//!    at most `MAX_TELEPORT_CHUNK_BYTES`, keeping `ForwardingBuffer` -> `HandoffFlushed`
+//!    causal FIFO ordering.
 
 #![cfg(feature = "grains")]
 #![forbid(unsafe_code)]
@@ -17,9 +18,9 @@ use dreamvm_cluster::grain_dist::{
     TurnExecutionMode, VNODES_PER_MEMBER, deterministic_view_epoch,
 };
 use dreamvm_core_actor::grain::{
-    DurabilityMode, ForwardingBuffer, GrainEpoch, GrainError, GrainKey, GrainOptions,
-    GrainResidence, GrainStorageAdapter, InMemoryGrainStore, JournalRecord, JournalTurnKind,
-    PartitionPolicy, SnapshotPayloadKind,
+    BranchMeta, BranchRecord, DurabilityMode, ForwardingBuffer, GrainEpoch, GrainError, GrainKey,
+    GrainOptions, GrainResidence, GrainStorageAdapter, InMemoryGrainStore, JournalRecord,
+    JournalTurnKind, PartitionPolicy, SnapshotPayloadKind, SnapshotRecord,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::NodeName;
@@ -315,7 +316,7 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
 
     // Healthy majority before lease expiry (`14_999 < 15_000`): read/write turns admitted.
     assert_eq!(
-        c1.check_turn_admission(&key, policy, 1, 14_999),
+        c1.check_turn_admission(&key, policy, 14_999),
         Ok(TurnExecutionMode::Primary)
     );
 
@@ -324,7 +325,7 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
     // Both activation and turn admission use the shared lease's inclusive TTL.
     assert_eq!(c1.quorum().check_policy(policy, 15_000), Ok(()));
     assert_eq!(
-        c1.check_turn_admission(&key, policy, 1, 15_000),
+        c1.check_turn_admission(&key, policy, 15_000),
         Ok(TurnExecutionMode::Primary)
     );
     assert_eq!(
@@ -332,7 +333,7 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
         Err(GrainError::LeaseExpired)
     );
     assert_eq!(
-        c1.check_turn_admission(&key, policy, 1, 15_001),
+        c1.check_turn_admission(&key, policy, 15_001),
         Err(GrainError::LeaseExpired)
     );
     assert!(
@@ -352,14 +353,14 @@ fn consistency_minority_lease_ttl_fences_both_volatile_reads_and_writes() {
     let ack = c2.handle_lease_heartbeat(&hb).expect("voter ack");
     assert!(c1.record_lease_acks(&[ack], 16_000));
     assert_eq!(
-        c1.check_turn_admission(&key, policy, 1, 18_000),
+        c1.check_turn_admission(&key, policy, 18_000),
         Ok(TurnExecutionMode::Primary)
     );
 
     // Explicit `nodedown` leaving n1 isolated (`1 of 3` voters): immediately fails with `MinorityPartition`!
     c1.update_membership([n1.clone()], 18_500);
     assert_eq!(
-        c1.check_turn_admission(&key, policy, 1, 18_500),
+        c1.check_turn_admission(&key, policy, 18_500),
         Err(GrainError::MinorityPartition)
     );
 }
@@ -381,7 +382,7 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
     c1.update_membership([n1.clone(), n2.clone()], 1_000);
 
     let loaded_maj = store.fence_bump_and_load(&key, 1).unwrap();
-    let maj_snap = dreamvm_core_actor::grain::SnapshotRecord {
+    let maj_snap = SnapshotRecord {
         epoch: loaded_maj.epoch,
         last_turn_seq: 1,
         schema: 1,
@@ -393,8 +394,8 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
         .put_snapshot(&key, loaded_maj.epoch, &maj_snap, 1)
         .unwrap();
 
-    //Meanwhile isolated minority node n3 (`1 of 3` voters) serves `Availability` writes
-    // under a `BranchId` without clobbering `maj_snap`!
+    // Meanwhile isolated minority node n3 (`1 of 3` voters) serves `Availability` turns
+    // under a `BranchId` and stores them as a branch, leaving `maj_snap` alone.
     let c3 = ClusterGrainCoordinator::new(
         n3.clone(),
         [n1.node.clone(), n2.node.clone(), n3.node.clone()],
@@ -402,20 +403,45 @@ fn availability_minority_branch_writes_leave_the_majority_snapshot_alone() {
     );
     c3.update_membership([n3.clone()], 1_100);
 
-    let branch_id = c3
-        .record_availability_branch_turn(
-            &store,
+    let TurnExecutionMode::MinorityBranch(branch_id) = c3
+        .check_turn_admission(&key, PartitionPolicy::Availability, 1_200)
+        .unwrap()
+    else {
+        panic!("an isolated Availability node runs its turns on a minority branch");
+    };
+    assert_eq!(
+        c3.check_turn_admission(&key, PartitionPolicy::Availability, 1_250),
+        Ok(TurnExecutionMode::MinorityBranch(branch_id)),
+        "the key keeps one branch for the whole partition"
+    );
+    store
+        .put_branch(
             &key,
-            1,
-            Some(b"lamp".to_vec()),
-            Some(JournalRecord::TurnStart {
-                turn_seq: 1,
+            &BranchRecord {
+                branch_id,
                 schema: 1,
-                request_id: None,
-                kind: JournalTurnKind::Call,
-                payload: b"mug".to_vec(),
-            }),
-            1_200,
+                snapshot: Some(SnapshotRecord {
+                    epoch: 0,
+                    last_turn_seq: 1,
+                    schema: 1,
+                    payload_kind: SnapshotPayloadKind::PortableEtf,
+                    bytes: b"lamp".to_vec(),
+                    dedup_entries: Vec::new(),
+                }),
+                journal_entries: vec![JournalRecord::TurnStart {
+                    turn_seq: 1,
+                    schema: 1,
+                    request_id: None,
+                    kind: JournalTurnKind::Call,
+                    payload: b"mug".to_vec(),
+                }],
+                meta: BranchMeta {
+                    branch_id,
+                    created_epoch_ms: 1_200,
+                    node_name: n3.node.as_str().to_owned(),
+                    creation: n3.creation,
+                },
+            },
         )
         .unwrap();
 
@@ -591,14 +617,14 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
 
     // Within the configured 100ms lease window, Availability stays on the Primary timeline.
     assert_eq!(
-        c1.check_turn_admission(&key, PartitionPolicy::Availability, 1, 1_100),
+        c1.check_turn_admission(&key, PartitionPolicy::Availability, 1_100),
         Ok(TurnExecutionMode::Primary)
     );
 
     // After 150ms without renewal (> 100ms configured TTL, well under 5s DEFAULT_LEASE_TTL),
     // silent partition must enter MinorityBranch even before nodedown drops live_voters.
     let mode = c1
-        .check_turn_admission(&key, PartitionPolicy::Availability, 1, 1_150)
+        .check_turn_admission(&key, PartitionPolicy::Availability, 1_150)
         .expect("availability admission");
     assert!(
         matches!(mode, TurnExecutionMode::MinorityBranch(_)),
@@ -616,7 +642,7 @@ fn availability_respects_configured_lease_ttl_on_silent_partition() {
     let ack = c2.handle_lease_heartbeat(&hb).expect("voter ack");
     assert!(c1.record_lease_acks(&[ack], 1_200));
     assert_eq!(
-        c1.check_turn_admission(&key, PartitionPolicy::Availability, 1, 1_250),
+        c1.check_turn_admission(&key, PartitionPolicy::Availability, 1_250),
         Ok(TurnExecutionMode::Primary)
     );
 }

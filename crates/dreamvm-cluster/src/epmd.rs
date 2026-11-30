@@ -289,8 +289,17 @@ mod tests {
 
         assert_eq!(borrowed.ownership(), EpmdOwnership::External);
         assert_eq!(borrowed.address(), owner.address());
+        let address = owner.address();
         borrowed.shutdown().await;
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_ok(),
+            "shutting down a borrowed lease must leave the owner's daemon serving"
+        );
         owner.shutdown().await;
+        assert!(
+            tokio::net::TcpStream::connect(address).await.is_err(),
+            "shutting down the owning lease must release its listener"
+        );
     }
 
     #[tokio::test]
@@ -365,10 +374,12 @@ mod tests {
         let decoy_address = decoy.local_addr().expect("decoy address");
         let accepted = Arc::new(AtomicUsize::new(0));
         let counting = Arc::clone(&accepted);
+        // The task owns every accepted stream, so aborting it closes them.
         let serving = tokio::spawn(async move {
+            let mut held = Vec::new();
             while let Ok((stream, _)) = decoy.accept().await {
                 counting.fetch_add(1, Ordering::SeqCst);
-                std::mem::forget(stream);
+                held.push(stream);
             }
         });
 
@@ -402,8 +413,9 @@ mod tests {
         // Accept and then say nothing: a plausible shape for an unrelated
         // service holding the port.
         let serving = tokio::spawn(async move {
+            let mut held = Vec::new();
             while let Ok((stream, _)) = decoy.accept().await {
-                std::mem::forget(stream);
+                held.push(stream);
             }
         });
 

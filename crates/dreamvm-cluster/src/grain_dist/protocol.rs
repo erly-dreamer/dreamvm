@@ -1,5 +1,6 @@
-//! Distributed grain wire messages, cache-invalidation hints, and `<= 64 KiB`
-//! chunked live-teleportation framing (`DFLAG_FRAGMENTS` compatible).
+//! Distributed grain wire messages, cache-invalidation hints, and live-handoff
+//! framing that splits a grain's state into chunks of at most
+//! [`MAX_TELEPORT_CHUNK_BYTES`] of state data each.
 
 #![forbid(unsafe_code)]
 

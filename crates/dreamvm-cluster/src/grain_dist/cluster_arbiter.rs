@@ -10,11 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use dreamvm_core_actor::grain::{
-    ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, BranchMeta, BranchRecord,
-    DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, ForwardingBuffer,
-    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainOptions, GrainResidence,
-    GrainStorageAdapter, HandoffTargetBuffer, JournalRecord, PartitionPolicy, QuorumLease,
-    SnapshotPayloadKind, SnapshotRecord,
+    ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, DEFAULT_LEASE_TTL,
+    DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, ForwardingBuffer, GrainDirectory,
+    GrainEpoch, GrainError, GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter,
+    HandoffTargetBuffer, PartitionPolicy, QuorumLease, SnapshotPayloadKind,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::NodeName;
@@ -97,18 +96,6 @@ impl TargetHandoffSession {
         }
     }
 
-    /// Returns `true` once `HandoffFlushed` has opened the delivery barrier.
-    #[must_use]
-    pub const fn is_flushed(&self) -> bool {
-        self.barrier.is_flushed()
-    }
-
-    /// Inspect the reassembled state once all `StateChunk` frames have arrived.
-    #[must_use]
-    pub const fn completed_state(&self) -> Option<&ReassembledTeleportState> {
-        self.completed_state.as_ref()
-    }
-
     /// Submit a direct external `Epoch N+1` envelope: held behind the barrier until
     /// `HandoffFlushed` arrives, or returned immediately afterwards.
     pub fn submit_direct_epoch_next(&mut self, envelope_bytes: Vec<u8>) -> Option<Vec<u8>> {
@@ -121,7 +108,8 @@ impl TargetHandoffSession {
     /// # Errors
     ///
     /// Returns [`GrainError`] on mismatched `handoff_id`, out-of-bounds chunks, out-of-order
-    /// `ForwardedEnvelope` sequence numbers, or premature `HandoffFlushed`.
+    /// `ForwardedEnvelope` sequence numbers, or premature `HandoffFlushed`. An error ends
+    /// the transfer: discard the session rather than feeding it further frames.
     pub fn accept_frame(
         &mut self,
         frame: HandoffFrame,
@@ -186,7 +174,7 @@ impl TargetHandoffSession {
                         self.streamed_count
                     )));
                 }
-                let state = self.completed_state.clone().ok_or_else(|| {
+                let state = self.completed_state.take().ok_or_else(|| {
                     GrainError::HandoffFailed(
                         "HandoffFlushed arrived before state chunks completed".into(),
                     )
@@ -215,7 +203,8 @@ pub struct ClusterGrainCoordinator {
     semaphore: Arc<ActivationSemaphore>,
     arbiter: ArbiterShard,
     next_id: AtomicU64,
-    active_branches: Mutex<HashMap<GrainKey, BranchRecord>>,
+    /// This node's current minority branch of each key it serves while out of the majority.
+    active_branches: Mutex<HashMap<GrainKey, BranchId>>,
     evicted_zombies: AtomicU64,
 }
 
@@ -476,7 +465,6 @@ impl ClusterGrainCoordinator {
         &self,
         key: &GrainKey,
         policy: PartitionPolicy,
-        schema: u32,
         now_ms: u64,
     ) -> Result<TurnExecutionMode, GrainError> {
         let _ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
@@ -497,26 +485,14 @@ impl ClusterGrainCoordinator {
                     .active_branches
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let entry = branches.entry(key.clone()).or_insert_with(|| {
-                    let branch_id = BranchId::mint(
+                let branch_id = *branches.entry(key.clone()).or_insert_with(|| {
+                    BranchId::mint(
                         self.local_member.node.as_str(),
                         self.local_member.creation,
                         self.next_id.fetch_add(1, Ordering::Relaxed),
-                    );
-                    BranchRecord {
-                        branch_id,
-                        schema,
-                        snapshot: None,
-                        journal_entries: Vec::new(),
-                        meta: BranchMeta {
-                            branch_id,
-                            created_epoch_ms: now_ms,
-                            node_name: self.local_member.node.as_str().to_owned(),
-                            creation: self.local_member.creation,
-                        },
-                    }
+                    )
                 });
-                Ok(TurnExecutionMode::MinorityBranch(entry.branch_id))
+                Ok(TurnExecutionMode::MinorityBranch(branch_id))
             }
         }
     }
@@ -556,7 +532,7 @@ impl ClusterGrainCoordinator {
             .active_branches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if branches.get(key).is_some_and(|b| b.branch_id == branch_id) {
+        if branches.get(key) == Some(&branch_id) {
             branches.remove(key);
         }
     }
@@ -567,58 +543,6 @@ impl ClusterGrainCoordinator {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
-    }
-
-    /// Persist divergent minority-partition state and/or journal entries into `store.put_branch`
-    /// without touching the majority timeline's epoch fence.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GrainError`] if this node is not in a minority branch mode or if `put_branch`
-    /// fails in storage.
-    pub fn record_availability_branch_turn(
-        &self,
-        store: &dyn GrainStorageAdapter,
-        key: &GrainKey,
-        schema: u32,
-        snapshot_bytes: Option<Vec<u8>>,
-        journal_entry: Option<JournalRecord>,
-        now_ms: u64,
-    ) -> Result<BranchId, GrainError> {
-        let mode = self.check_turn_admission(key, PartitionPolicy::Availability, schema, now_ms)?;
-        let branch_id = match mode {
-            TurnExecutionMode::MinorityBranch(id) => id,
-            TurnExecutionMode::Primary => {
-                return Err(GrainError::InvalidKey(
-                    "record_availability_branch_turn called while node holds majority quorum"
-                        .into(),
-                ));
-            }
-        };
-        let record = {
-            let mut branches = self
-                .active_branches
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let entry = branches.get_mut(key).ok_or(GrainError::GrainNotFound)?;
-            entry.schema = schema;
-            if let Some(bytes) = snapshot_bytes {
-                entry.snapshot = Some(SnapshotRecord {
-                    epoch: 0,
-                    last_turn_seq: entry.journal_entries.len() as u64,
-                    schema,
-                    payload_kind: SnapshotPayloadKind::PortableEtf,
-                    bytes,
-                    dedup_entries: Vec::new(),
-                });
-            }
-            if let Some(j) = journal_entry {
-                entry.journal_entries.push(j);
-            }
-            entry.clone()
-        };
-        store.put_branch(key, &record)?;
-        Ok(branch_id)
     }
 
     /// Build a 1-RTT [`GrainProbeReq`] for `key`.

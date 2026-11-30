@@ -7773,7 +7773,7 @@ impl GrainHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             if let Some(cs) = maybe_cluster {
-                return match cs.coord.check_turn_admission(key, policy, schema, now_ms)? {
+                return match cs.coord.check_turn_admission(key, policy, now_ms)? {
                     TurnExecutionMode::Primary => Ok(LocalTurnMode::Primary),
                     TurnExecutionMode::MinorityBranch(id) => Ok(LocalTurnMode::MinorityBranch(id)),
                 };
@@ -11272,12 +11272,9 @@ impl GrainHost {
             return Ok(());
         }
 
-        let admission = cs.coord.check_turn_admission(
-            key,
-            options.partition,
-            options.schema,
-            current_epoch_ms(),
-        )?;
+        let admission =
+            cs.coord
+                .check_turn_admission(key, options.partition, current_epoch_ms())?;
         if matches!(admission, TurnExecutionMode::MinorityBranch(_)) {
             return self.dispatch_local_cast_only(key, chain_id, payload);
         }
@@ -11398,12 +11395,9 @@ impl GrainHost {
 
         // Gate quorum/lease admission BEFORE making outbound peer RPCs so expired leases or
         // minority partitions fail immediately (`Consistency`) or divert locally (`Availability`)!
-        let admission = cs.coord.check_turn_admission(
-            key,
-            options.partition,
-            options.schema,
-            current_epoch_ms(),
-        )?;
+        let admission =
+            cs.coord
+                .check_turn_admission(key, options.partition, current_epoch_ms())?;
         if matches!(admission, TurnExecutionMode::MinorityBranch(_)) {
             return match op {
                 RoutedOp::Call { .. } => self.run_routed_here(key, op).await,
