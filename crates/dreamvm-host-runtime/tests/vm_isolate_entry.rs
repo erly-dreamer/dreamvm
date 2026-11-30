@@ -137,11 +137,10 @@ f() -> ok.
 #[test]
 fn export_verification_reads_code_path_modules_without_loading_them() {
     let dir = tempfile::tempdir().expect("temp code dir");
-    std::fs::write(
-        dir.path().join("export_probe.beam"),
-        compile(EXPORT_PROBE_ERL),
-    )
-    .expect("write export_probe.beam");
+    let probe = compile(EXPORT_PROBE_ERL);
+    std::fs::write(dir.path().join("export_probe.beam"), &probe).expect("write export_probe.beam");
+    // The same module under another file name, and a file that is not BEAM code.
+    std::fs::write(dir.path().join("other.beam"), &probe).expect("write other.beam");
     std::fs::write(dir.path().join("unparsable.beam"), b"not a beam file")
         .expect("write unparsable.beam");
     let mut vm = VmIsolate::new();
@@ -150,27 +149,48 @@ fn export_verification_reads_code_path_modules_without_loading_them() {
     vm.verify_beam_module_exports([("export_probe", "f", 0)])
         .expect("export_probe:f/0 is on the code path");
     let err = vm
-        .verify_beam_module_exports([("export_probe", "f", 1), ("unparsable", "f", 0)])
-        .expect_err("a wrong arity and an unparsable module fail");
+        .verify_beam_module_exports([
+            ("export_probe", "f", 1),
+            ("other", "f", 0),
+            ("unparsable", "f", 0),
+            ("absent", "f", 0),
+        ])
+        .expect_err("each of these declarations fails");
+    let [arity, other, unparsable, absent] = err.mismatches.as_slice() else {
+        panic!("one mismatch per declaration: {:?}", err.mismatches);
+    };
     assert_eq!(
-        err.mismatches,
-        vec![
-            BeamExportMismatch::ArityMismatch {
-                module: "export_probe".to_owned(),
-                function: "f".to_owned(),
-                expected_arity: 1,
-                available_arities: vec![0],
-            },
-            BeamExportMismatch::MissingModule {
-                module: "unparsable".to_owned(),
-                function: "f".to_owned(),
-                arity: 0,
-            },
-        ]
+        arity,
+        &BeamExportMismatch::ArityMismatch {
+            module: "export_probe".to_owned(),
+            function: "f".to_owned(),
+            expected_arity: 1,
+            available_arities: vec![0],
+        }
+    );
+    let invalid_at = |mismatch: &BeamExportMismatch, file: &str| match mismatch {
+        BeamExportMismatch::InvalidModule { path, detail, .. } => {
+            assert!(path.ends_with(file), "{path}");
+            detail.clone()
+        }
+        other => panic!("expected an invalid module, got {other:?}"),
+    };
+    let detail = invalid_at(other, "other.beam");
+    assert!(detail.contains("defines module `export_probe`"), "{detail}");
+    invalid_at(unparsable, "unparsable.beam");
+    assert_eq!(
+        absent,
+        &BeamExportMismatch::MissingModule {
+            module: "absent".to_owned(),
+            function: "f".to_owned(),
+            arity: 0,
+        }
     );
     // Verification reads the module's exports; it does not install it.
-    let module = vm.atoms().intern("export_probe");
-    assert!(vm.code_server().active_id_of(module).is_none());
+    for name in ["export_probe", "other"] {
+        let module = vm.atoms().intern(name);
+        assert!(vm.code_server().active_id_of(module).is_none(), "{name}");
+    }
 }
 
 const QUICK_ERL: &str = r"

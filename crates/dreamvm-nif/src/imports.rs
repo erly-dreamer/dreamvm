@@ -202,8 +202,8 @@ pub fn registered_beam_module_imports() -> impl Iterator<Item = &'static BeamMod
 /// Why a declared `#[beam_module]` import failed export verification against a VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BeamExportMismatch {
-    /// Target module is not loaded, has no `.beam` on the VM's code path that
-    /// parses, and no linked BIF provides `module:function/arity`.
+    /// Target module is neither loaded nor on the VM's code path, and no linked
+    /// BIF provides `module:function/arity`.
     MissingModule {
         /// Target module name.
         module: String,
@@ -232,6 +232,20 @@ pub enum BeamExportMismatch {
         /// Declared arity.
         arity: u32,
     },
+    /// The VM's code path has a `.beam` file for the target module, but the file
+    /// does not parse or defines a different module.
+    InvalidModule {
+        /// Target module name.
+        module: String,
+        /// Target function name.
+        function: String,
+        /// Declared arity.
+        arity: u32,
+        /// Code path location of the `.beam` file.
+        path: String,
+        /// Why the file is not that module.
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for BeamExportMismatch {
@@ -259,6 +273,16 @@ impl std::fmt::Display for BeamExportMismatch {
                 function,
                 arity,
             } => write!(f, "export `{module}:{function}/{arity}` is missing"),
+            Self::InvalidModule {
+                module,
+                function,
+                arity,
+                path,
+                detail,
+            } => write!(
+                f,
+                "module `{module}` (required by import `{module}:{function}/{arity}`) has an invalid `.beam` at {path}: {detail}"
+            ),
         }
     }
 }

@@ -938,8 +938,8 @@ fn total_dir_reductions(dir: &dreamvm_core_actor::PidSlotDirectory) -> u64 {
 
 /// Checks import declarations against linked BIFs and, when `cs` is given, the
 /// modules it has loaded or can autoload. An autoloadable module's exports are
-/// read from its `.beam` without installing it; one that does not parse counts as
-/// missing.
+/// read from its `.beam` without installing it; a file that does not parse or
+/// defines another module is reported as invalid, with its path.
 pub(crate) fn verify_beam_imports<'a>(
     cs: Option<&CodeServer>,
     atoms: &AtomTable,
@@ -991,16 +991,33 @@ pub(crate) fn verify_beam_imports<'a>(
             if let Some(code_mod) = cs.get_active(mod_atom) {
                 module_exists = true;
                 available_arities.extend(exports_of(&code_mod.exports_table));
-            } else if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, module)
-                && let Ok(parsed) = dreamvm_core_code::beam_loader::load_beam_module_with(
-                    &bytes,
-                    atoms,
-                    cs.load_options(),
-                )
-            {
-                module_exists = true;
-                available_arities.extend(exports_of(&parsed.exports_table));
-                if available_arities.contains(&arity) {
+            } else if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, module) {
+                let parsed = load_beam_module_with(&bytes, atoms, cs.load_options())
+                    .map_err(|e| format!("{e:?}"));
+                let detail = match parsed {
+                    Ok(parsed) if parsed.name_atom == mod_atom => {
+                        module_exists = true;
+                        available_arities.extend(exports_of(&parsed.exports_table));
+                        if available_arities.contains(&arity) {
+                            continue;
+                        }
+                        None
+                    }
+                    Ok(parsed) => Some(format!(
+                        "the file defines module `{}`",
+                        atoms.resolve(parsed.name_atom).unwrap_or_default()
+                    )),
+                    Err(err) => Some(err),
+                };
+                // Autoload would refuse this file, so the module is not available.
+                if let Some(detail) = detail {
+                    mismatches.push(BeamExportMismatch::InvalidModule {
+                        module: module.to_owned(),
+                        function: function.to_owned(),
+                        arity,
+                        path: cs.autoload_path(mod_atom).unwrap_or_default(),
+                        detail,
+                    });
                     continue;
                 }
             }
