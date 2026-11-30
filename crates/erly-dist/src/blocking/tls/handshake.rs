@@ -436,6 +436,10 @@ pub struct TlsListener {
 
 impl TlsListener {
     /// Bind a TLS dist listener to `addr`.
+    ///
+    /// Validates the tick configuration, the cookie's Latin-1
+    /// representation, and the TLS server configuration before binding, so
+    /// a listener that could never complete a handshake is never bound.
     pub fn bind(
         addr: SocketAddr,
         identity: crate::HandshakeIdentity,
@@ -445,6 +449,11 @@ impl TlsListener {
         use crate::blocking::tls::config::TlsServerConfig;
 
         validate_tick(&options.tick)?;
+        if let Some(ch) = cookie.chars().find(|ch| u32::from(*ch) > 0xFF) {
+            return Err(TlsDistBlockingError::CookieNotLatin1 {
+                codepoint: u32::from(ch),
+            });
+        }
 
         // Build the rustls ServerConfig eagerly so configuration errors
         // surface at bind time rather than lazily on first accept.

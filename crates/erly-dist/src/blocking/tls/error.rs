@@ -341,6 +341,18 @@ pub enum TlsDistBlockingError {
         /// Which handshake stage produced the failure.
         stage: AuthStage,
     },
+    /// The listener's cookie contains a codepoint above U+00FF and cannot be
+    /// encoded as Latin-1, so no OTP-compatible digest exists for it.
+    ///
+    /// OTP's `dist_util.erl:gen_digest/2` digests one byte per cookie
+    /// codepoint. [`TlsListener::bind`](crate::blocking::tls::TlsListener::bind)
+    /// rejects such a cookie before binding. Mirrors the plaintext
+    /// `DistBlockingError::CookieNotLatin1`; distinct from `AuthFailed`, a
+    /// digest mismatch with the peer.
+    CookieNotLatin1 {
+        /// The first offending codepoint (above U+00FF).
+        codepoint: u32,
+    },
     /// The peer uses an older dist protocol version than is supported.
     PeerVersionTooOld {
         /// The version the peer reported, if it could be parsed.
@@ -495,6 +507,11 @@ impl fmt::Display for TlsDistBlockingError {
             Self::AuthFailed { stage } => {
                 write!(f, "authentication failed at {stage} stage (bad cookie)")
             }
+            Self::CookieNotLatin1 { codepoint } => write!(
+                f,
+                "cookie contains codepoint U+{codepoint:04X} (> U+00FF); \
+                 dist cookies must be representable as Latin-1"
+            ),
             Self::PeerVersionTooOld { peer_supports } => match peer_supports {
                 Some(v) => write!(
                     f,

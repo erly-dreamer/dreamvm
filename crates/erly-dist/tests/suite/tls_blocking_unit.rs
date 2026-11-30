@@ -3124,3 +3124,30 @@ fn driver_state_is_seeded_from_the_injected_tick_clock() {
         "an idle live pair must poll clean, got {events:?}"
     );
 }
+
+/// A cookie with a codepoint above U+00FF has no OTP digest, so the TLS
+/// listener rejects it at `bind`, before it binds a port it could only
+/// refuse handshakes on.
+#[test]
+fn tls_listener_bind_rejects_non_latin1_cookie() {
+    let certs = generate_test_certs();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), free_port());
+    let opts = accept_opts(server_auth_server_config(&certs));
+
+    let err = TlsListener::bind(
+        addr,
+        acceptor_identity("server@127.0.0.1"),
+        "ba\u{0100}d".to_owned(),
+        opts,
+    )
+    .err()
+    .expect("non-Latin-1 cookie must be rejected at bind");
+    assert!(
+        matches!(
+            err,
+            TlsDistBlockingError::CookieNotLatin1 { codepoint: 0x0100 }
+        ),
+        "expected CookieNotLatin1, got {err:?}"
+    );
+    TcpListener::bind(addr).expect("a rejected bind must leave the port free");
+}
