@@ -117,8 +117,8 @@ $ dreamvm config effective --locked --json
 | `name` | string | unset | Application or service name. Also determines default `build/<name>` output path. |
 | `runtime` | `"none" \| "minimal" \| "otp" \| "elixir"` | `"otp"` | Bundled runtime tier (`"none"` for Rust-only actor binaries). |
 | `entry` | string | unset | Default entry point for zero-argument `dreamvm run`: a call of arity 0 or 1 such as `"my_app:main/0"`, or a Mix task such as `"mix phx.server"`. Only a call is embedded in an assembled executable; see [entry rules](dreamvm-cli.md#run-a-project-or-a-single-beam-function-dreamvm-run). |
-| `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`). Mutually exclusive with `beam_projects` and `applications`. |
-| `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Mutually exclusive with `beam`. |
+| `beam` | table | unset | Single BEAM producer (`{ kind = "mix" \| "gleam" \| "rebar3", project?, manifest?, tool?, profile?, timeout_seconds? }`). Shorthand for a one-element `beam_projects`; a table may not set both. |
+| `beam_projects` | array of tables | `[]` | Ordered multi-producer list (`[[project.beam_projects]]`). Across files, profiles, and targets, `beam` and `beam_projects` act as one setting: the highest-precedence table that sets either one supplies the whole producer list, and `beam_projects = []` there means no producers. |
 | `applications` | array of tables | `[]` | Pre-built OTP application directories (`[[project.applications]]` with `name`, `path`, optional `version`). |
 | `start_apps` | array of strings | `[]` | OTP applications started automatically via `application:ensure_all_started/1` in order after `.boot` finishes; any startup error stops daemon boot before readiness is published. |
 | `code_paths` | array of paths | `[]` | Extra `ebin` directories added to the code path (below `-pa` / `ERL_LIBS` and above `.boot` path entries). |
@@ -322,7 +322,7 @@ Controls crashdump generation on fatal VM faults and `SIGUSR1` live dumps:
 | `enabled` | boolean | `true` | Whether a crashdump is written on a fatal fault (matches `erl`). |
 | `format` | `"both" \| "cbor" \| "text"` | `"both"` | Output format(s). Overridden by `--crashdump-format`. |
 | `path` | path | `erl_crash.dump` in working directory | Output path. Overridden by `ERL_CRASH_DUMP`. |
-| `timeout` | duration | unset | Maximum dump write time. Overridden by `ERL_CRASH_DUMP_SECONDS`. |
+| `timeout` | duration in whole seconds | unset | Maximum dump write time; `0` turns crashdumps off. Overridden by `ERL_CRASH_DUMP_SECONDS`. |
 
 Crashdump output filenames by `format`:
 
@@ -349,8 +349,7 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
 `dreamvm check --config`, and `dreamvm daemon --check` exit with status `2`):
 
 - Unknown keys in any table are rejected (`deny_unknown_fields`).
-- `[project]` cannot specify both `beam` and `[[project.applications]]` (or both
-  `beam` and `beam_projects`).
+- `[project]` cannot specify both `beam` and a non-empty `beam_projects`.
 - `[node]` `port_range` requires `min <= max`; `[node] epmd` must be a valid
   `host:port` socket address.
 - `[node.tls]` requires `cert`, `key`, and `ca` together; `verify` must be
@@ -359,7 +358,8 @@ Invalid configuration fails fast at parse/validation time (`dreamvm config check
   `"fail_if_missing"`.
 - `[logging]` rotation requires both `rotate_bytes` and `rotate_files` to be
   positive; `[logging] format` must be `"text"` or `"json"`.
-- `[observability.crashdump] format` must be `"both"`, `"cbor"`, or `"text"`.
+- `[observability.crashdump] format` must be `"both"`, `"cbor"`, or `"text"`;
+  `timeout` must be a whole number of seconds (`"500ms"` is rejected).
 - `[rust] rustflags` refuses `panic = "abort"`.
 
 ## Composable Cargo features and presets

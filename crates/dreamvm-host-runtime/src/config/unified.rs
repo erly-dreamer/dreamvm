@@ -893,7 +893,8 @@ pub struct UnifiedCrashdumpTable {
     /// Output dump file path.
     #[serde(default)]
     pub path: Option<PathBuf>,
-    /// Dump write timeout (`"30s"` or integer seconds).
+    /// Dump write timeout in whole seconds (`"30s"`, `"2m"`, or integer seconds);
+    /// `0` disables crashdumps.
     #[serde(default)]
     pub timeout: Option<DurationSpec>,
 }
@@ -1027,9 +1028,6 @@ pub enum UnifiedConfigError {
     /// `dreamvm init` refused to overwrite an existing `dreamvm.toml` without `--force`.
     #[error("`{0}` already exists (pass `--force` to overwrite)")]
     AlreadyExists(PathBuf),
-    /// `[project]` set both `beam` and `[[project.applications]]` simultaneously.
-    #[error("`[project]` cannot specify both `beam` and `[[project.applications]]`")]
-    ConflictingBeamApplications,
     /// Validation failure on a concrete setting or environment variable.
     #[error("invalid `{field}` value `{value}`: expected {expected}")]
     InvalidSetting {
@@ -1266,15 +1264,6 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
             expected: "either `project.beam` or `[[project.beam_projects]]`, not both",
         });
     }
-    if ov.project.beam.is_some()
-        && ov
-            .project
-            .applications
-            .as_ref()
-            .is_some_and(|apps| !apps.is_empty())
-    {
-        return Err(UnifiedConfigError::ConflictingBeamApplications);
-    }
     if let Some(beam) = &ov.project.beam {
         validate_beam_build_spec(beam, "project.beam")?;
     }
@@ -1460,6 +1449,18 @@ fn validate_overlay(ov: &ConfigOverlay) -> Result<(), UnifiedConfigError> {
             field: "observability.crashdump.format".to_owned(),
             value: fmt_str.clone(),
             expected: "\"both\", \"cbor\", or \"text\"",
+        });
+    }
+    // The dump budget is whole seconds, like `ERL_CRASH_DUMP_SECONDS`, and 0
+    // turns dumps off, so a subsecond remainder would truncate silently.
+    if let Some(cd) = &ov.observability.crashdump
+        && let Some(timeout) = cd.timeout
+        && !timeout.as_millis().is_multiple_of(1_000)
+    {
+        return Err(UnifiedConfigError::InvalidSetting {
+            field: "observability.crashdump.timeout".to_owned(),
+            value: timeout.to_string(),
+            expected: "a whole number of seconds such as \"30s\" (\"0s\" disables crashdumps)",
         });
     }
     Ok(())
@@ -2064,7 +2065,9 @@ impl UnifiedEnvOverrides {
 // ---------------------------------------------------------------------------
 
 /// Concrete post-precedence unified DREAM configuration across build, dev, and VM runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` output redacts the distribution cookie.
+#[derive(Clone, PartialEq, Eq)]
 pub struct EffectiveDreamConfig {
     // [project]
     /// Project name (`None` when unnamed).
@@ -2073,9 +2076,8 @@ pub struct EffectiveDreamConfig {
     pub runtime: ProjectRuntime,
     /// Optional default entrypoint (`"my_app:main/0"` or `"mix phx.server"`).
     pub project_entry: Option<String>,
-    /// BEAM build-tool spec (`mix` / `gleam` / `rebar3`).
-    pub beam: Option<BeamBuildSpec>,
-    /// Ordered BEAM build-tool producers (`[[project.beam_projects]]` or `[project.beam]`).
+    /// Ordered BEAM build-tool producers from the highest layer that sets
+    /// `[[project.beam_projects]]` or `[project.beam]` (a one-element list).
     pub beam_projects: Vec<BeamBuildSpec>,
     /// Explicit OTP application list (`[[project.applications]]`).
     pub applications: Vec<ProjectApplicationSpec>,
@@ -2219,6 +2221,146 @@ pub struct EffectiveDreamConfig {
     // [test]
     /// Optional default simulation scenarios (`[[test.sim]]`).
     pub test_sim: Vec<TestSimScenarioSpec>,
+}
+
+// Hand-written so `Debug` redacts the cookie, as the effective reports do.
+impl fmt::Debug for EffectiveDreamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            project_name,
+            runtime,
+            project_entry,
+            beam_projects,
+            applications,
+            start_apps,
+            code_paths,
+            rust_manifest,
+            rust_bin,
+            rust_packages,
+            rust_features,
+            rust_default_features,
+            rust_cargo_profile,
+            rust_build_tool,
+            rust_rustflags,
+            rust_companion_modules,
+            build_output,
+            codegen,
+            snapshot,
+            shake,
+            keep_modules,
+            allocator,
+            runtime_features,
+            error_overlay,
+            reload_config,
+            reload_deps,
+            restart_on_layout_change,
+            strict_reload_types,
+            schedulers,
+            dirty_cpu_schedulers,
+            dirty_io_schedulers,
+            async_threads,
+            shutdown_timeout,
+            boot_mode,
+            slice_reductions,
+            max_memory,
+            max_processes,
+            max_atoms,
+            max_ets_tables,
+            max_ports,
+            default_max_heap_words,
+            node_name,
+            node_name_mode,
+            cookie,
+            cookie_file,
+            cookie_mode,
+            epmd_mode,
+            epmd,
+            erl_dist_port,
+            transport,
+            topology,
+            seed_nodes,
+            net_ticktime,
+            port_range,
+            node_tls,
+            log_level,
+            log_format,
+            log_ring_capacity,
+            log_file,
+            log_rotation,
+            health_bind,
+            crashdump,
+            toolchain_otp_root,
+            toolchain_elixir_root,
+            test_sim,
+        } = self;
+        f.debug_struct("EffectiveDreamConfig")
+            .field("project_name", project_name)
+            .field("runtime", runtime)
+            .field("project_entry", project_entry)
+            .field("beam_projects", beam_projects)
+            .field("applications", applications)
+            .field("start_apps", start_apps)
+            .field("code_paths", code_paths)
+            .field("rust_manifest", rust_manifest)
+            .field("rust_bin", rust_bin)
+            .field("rust_packages", rust_packages)
+            .field("rust_features", rust_features)
+            .field("rust_default_features", rust_default_features)
+            .field("rust_cargo_profile", rust_cargo_profile)
+            .field("rust_build_tool", rust_build_tool)
+            .field("rust_rustflags", rust_rustflags)
+            .field("rust_companion_modules", rust_companion_modules)
+            .field("build_output", build_output)
+            .field("codegen", codegen)
+            .field("snapshot", snapshot)
+            .field("shake", shake)
+            .field("keep_modules", keep_modules)
+            .field("allocator", allocator)
+            .field("runtime_features", runtime_features)
+            .field("error_overlay", error_overlay)
+            .field("reload_config", reload_config)
+            .field("reload_deps", reload_deps)
+            .field("restart_on_layout_change", restart_on_layout_change)
+            .field("strict_reload_types", strict_reload_types)
+            .field("schedulers", schedulers)
+            .field("dirty_cpu_schedulers", dirty_cpu_schedulers)
+            .field("dirty_io_schedulers", dirty_io_schedulers)
+            .field("async_threads", async_threads)
+            .field("shutdown_timeout", shutdown_timeout)
+            .field("boot_mode", boot_mode)
+            .field("slice_reductions", slice_reductions)
+            .field("max_memory", max_memory)
+            .field("max_processes", max_processes)
+            .field("max_atoms", max_atoms)
+            .field("max_ets_tables", max_ets_tables)
+            .field("max_ports", max_ports)
+            .field("default_max_heap_words", default_max_heap_words)
+            .field("node_name", node_name)
+            .field("node_name_mode", node_name_mode)
+            .field("cookie", &cookie.as_ref().map(|_| "<redacted>"))
+            .field("cookie_file", cookie_file)
+            .field("cookie_mode", cookie_mode)
+            .field("epmd_mode", epmd_mode)
+            .field("epmd", epmd)
+            .field("erl_dist_port", erl_dist_port)
+            .field("transport", transport)
+            .field("topology", topology)
+            .field("seed_nodes", seed_nodes)
+            .field("net_ticktime", net_ticktime)
+            .field("port_range", port_range)
+            .field("node_tls", node_tls)
+            .field("log_level", log_level)
+            .field("log_format", log_format)
+            .field("log_ring_capacity", log_ring_capacity)
+            .field("log_file", log_file)
+            .field("log_rotation", log_rotation)
+            .field("health_bind", health_bind)
+            .field("crashdump", crashdump)
+            .field("toolchain_otp_root", toolchain_otp_root)
+            .field("toolchain_elixir_root", toolchain_elixir_root)
+            .field("test_sim", test_sim)
+            .finish()
+    }
 }
 
 /// Where Mix compiles a project: its environment (`MIX_ENV`) and build
@@ -2422,6 +2564,20 @@ fn write_escaped_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// `text` with its control characters escaped (`\n`, `\u{1b}`), so it prints
+/// on a single line.
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// One resolved setting and its winning 8-rung provenance entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveSettingEntry {
@@ -2459,37 +2615,40 @@ impl ResolvedDreamConfig {
     }
 
     /// Format a clean aligned table for `dreamvm config effective`.
+    ///
+    /// Each setting takes one line: control characters in a value (a newline in
+    /// a project name, say) print escaped. Values wider than 40 characters push
+    /// that row's source column right rather than being cut.
     #[must_use]
     pub fn format_table(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(
             out,
             "# profile = {} | target = {}",
-            self.active_profile, self.active_target
+            one_line(&self.active_profile),
+            one_line(&self.active_target)
         );
-        let key_w = self
+        let rows: Vec<(&str, String, String)> = self
             .entries
             .iter()
-            .map(|e| e.key.len())
+            .map(|e| (e.key, one_line(&e.display), one_line(&e.provenance.label())))
+            .collect();
+        let key_w = rows
+            .iter()
+            .map(|(key, _, _)| key.len())
             .max()
             .unwrap_or(16)
             .max(7);
-        let val_w = self
-            .entries
+        // `{:<w$}` pads by `char` count, so measure in chars too.
+        let val_w = rows
             .iter()
-            .map(|e| e.display.len())
+            .map(|(_, value, _)| value.chars().count())
             .max()
             .unwrap_or(12)
             .clamp(8, 40);
         let _ = writeln!(out, "{:<key_w$}  {:<val_w$}  SOURCE", "SETTING", "VALUE");
-        for entry in &self.entries {
-            let _ = writeln!(
-                out,
-                "{:<key_w$}  {:<val_w$}  {}",
-                entry.key,
-                entry.display,
-                entry.provenance.label()
-            );
+        for (key, value, source) in &rows {
+            let _ = writeln!(out, "{key:<key_w$}  {value:<val_w$}  {source}");
         }
         out
     }
@@ -2932,25 +3091,22 @@ pub fn resolve_unified(
         |o| o.project.entry.clone().map(Some),
         None,
     );
-    let (beam, r_beam) = pick_layered(
+    // `beam` is shorthand for a one-element `beam_projects`, so the two resolve
+    // as one setting: the highest layer that sets either decides the producers,
+    // and an explicit `beam_projects = []` there means none.
+    let (beam_projects, r_beam_projects) = pick_layered(
         None,
         None,
         &layers,
-        |o| o.project.beam.clone().map(Some),
-        None,
-    );
-    let (explicit_beam_projects, _) = pick_layered(
-        None,
-        None,
-        &layers,
-        |o| o.project.beam_projects.clone(),
+        |o| {
+            o.project
+                .beam
+                .clone()
+                .map(|spec| vec![spec])
+                .or_else(|| o.project.beam_projects.clone())
+        },
         Vec::new(),
     );
-    let beam_projects = if !explicit_beam_projects.is_empty() {
-        explicit_beam_projects
-    } else {
-        beam.iter().cloned().collect()
-    };
     let (applications, _) = pick_layered(
         None,
         None,
@@ -3512,8 +3668,7 @@ pub fn resolve_unified(
         project_name: project_name.clone(),
         runtime,
         project_entry: project_entry.clone(),
-        beam: beam.clone(),
-        beam_projects,
+        beam_projects: beam_projects.clone(),
         applications,
         start_apps: start_apps.clone(),
         code_paths: code_paths.clone(),
@@ -3619,10 +3774,13 @@ pub fn resolve_unified(
         opt_str_entry("project.name", project_name, r_proj_name),
         str_entry("project.runtime", runtime.as_str(), r_runtime),
         opt_str_entry("project.entry", project_entry, r_proj_entry),
-        opt_str_entry(
-            "project.beam.kind",
-            beam.map(|b| b.kind.as_str().to_owned()),
-            r_beam,
+        list_entry(
+            "project.beam_projects",
+            beam_projects
+                .iter()
+                .map(|spec| spec.kind.as_str().to_owned())
+                .collect(),
+            r_beam_projects,
         ),
         list_entry("project.start_apps", start_apps, r_start_apps),
         list_entry(
@@ -4330,12 +4488,24 @@ pub fn init_dreamvm_toml_in_dir(
         })?;
     }
     // The starter goes last: it is what makes a rerun refuse, so no earlier
-    // failure may leave it behind.
-    std::fs::write(&target_path, starter).map_err(|source| UnifiedConfigError::Io {
-        path: target_path.clone(),
-        source,
-    })?;
-    Ok(target_path)
+    // failure may leave it behind. Without `force` it is created exclusively,
+    // so a file that appeared since the check above is never replaced.
+    let written = if force {
+        std::fs::write(&target_path, starter)
+    } else {
+        std::fs::File::create_new(&target_path)
+            .and_then(|mut file| io::Write::write_all(&mut file, starter.as_bytes()))
+    };
+    match written {
+        Ok(()) => Ok(target_path),
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            Err(UnifiedConfigError::AlreadyExists(target_path))
+        }
+        Err(source) => Err(UnifiedConfigError::Io {
+            path: target_path,
+            source,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -5133,5 +5303,152 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    fn resolve_profile(toml: &str, profile: &str) -> ResolvedDreamConfig {
+        resolve_unified(&UnifiedResolveInputs {
+            cli: UnifiedCliOverrides {
+                profile: Some(profile.to_owned()),
+                ..Default::default()
+            },
+            base_file: Some(UnifiedDreamToml::parse(toml).unwrap()),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn producer_kinds(resolved: &ResolvedDreamConfig) -> Vec<BeamProjectKind> {
+        resolved
+            .effective
+            .beam_projects
+            .iter()
+            .map(|spec| spec.kind)
+            .collect()
+    }
+
+    #[test]
+    fn the_highest_layer_naming_beam_or_beam_projects_supplies_every_producer() {
+        let base = r#"
+            [project]
+            beam_projects = [{ kind = "mix" }, { kind = "gleam" }]
+
+            [profiles.single.project]
+            beam = { kind = "rebar3" }
+
+            [profiles.none.project]
+            beam_projects = []
+
+            [profiles.inherit.vm]
+            async_threads = 2
+        "#;
+        let single = resolve_profile(base, "single");
+        assert_eq!(producer_kinds(&single), [BeamProjectKind::Rebar3]);
+        assert_eq!(
+            single.provenance_of("project.beam_projects"),
+            Some(&ConfigRung::Profile("single".to_owned()))
+        );
+        assert!(producer_kinds(&resolve_profile(base, "none")).is_empty());
+        assert_eq!(
+            producer_kinds(&resolve_profile(base, "inherit")),
+            [BeamProjectKind::Mix, BeamProjectKind::Gleam]
+        );
+
+        let single_base = r#"
+            [project]
+            beam = { kind = "mix" }
+            applications = [{ name = "extra", path = "vendor/extra" }]
+
+            [profiles.multi.project]
+            beam_projects = [{ kind = "gleam" }]
+        "#;
+        let multi = resolve_profile(single_base, "multi");
+        assert_eq!(producer_kinds(&multi), [BeamProjectKind::Gleam]);
+        assert_eq!(multi.effective.applications.len(), 1);
+        assert!(multi.format_table().contains("[gleam]"));
+    }
+
+    #[test]
+    fn crashdump_timeout_must_be_whole_seconds() {
+        let err = UnifiedDreamToml::parse("[observability.crashdump]\ntimeout = \"500ms\"\n")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("observability.crashdump.timeout"),
+            "{err}"
+        );
+        assert!(
+            UnifiedDreamToml::parse(
+                "[profiles.prod.observability.crashdump]\ntimeout = \"1500ms\"\n"
+            )
+            .is_err()
+        );
+        for ok in ["\"0s\"", "\"2m\"", "30"] {
+            let doc = format!("[observability.crashdump]\ntimeout = {ok}\n");
+            assert!(UnifiedDreamToml::parse(&doc).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn effective_table_keeps_each_setting_on_one_aligned_row() {
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(
+                UnifiedDreamToml::parse("[project]\nname = \"first\\nsecond\"\n").unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        let table = resolved.format_table();
+        assert_eq!(table.lines().count(), resolved.entries.len() + 2, "{table}");
+        let row = table
+            .lines()
+            .find(|line| line.starts_with("project.name "))
+            .unwrap();
+        assert!(row.contains("first\\nsecond"), "{row}");
+
+        // The value column is as wide as its widest value in characters, not
+        // bytes: 39 two-byte letters pad to 39 columns, not the 40 cap.
+        let name = "\u{e4}".repeat(39);
+        let wide = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(
+                UnifiedDreamToml::parse(&format!("[project]\nname = \"{name}\"\n")).unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap()
+        .format_table();
+        let row = wide
+            .lines()
+            .find(|line| line.starts_with("project.name "))
+            .unwrap();
+        assert!(row.contains(&format!("{name}  base")), "{wide}");
+    }
+
+    #[test]
+    fn effective_config_debug_redacts_the_cookie() {
+        let resolved = resolve_unified(&UnifiedResolveInputs {
+            base_file: Some(
+                UnifiedDreamToml::parse("[node]\ncookie = \"sekrit-cookie\"\n").unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(resolved.effective.cookie.as_deref(), Some("sekrit-cookie"));
+        let debug = format!("{resolved:?}");
+        assert!(!debug.contains("sekrit-cookie"), "{debug}");
+        assert!(debug.contains("cookie: Some(\"<redacted>\")"), "{debug}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unforced_init_never_writes_through_an_existing_dreamvm_toml_entry() {
+        // A dangling symlink is not `exists()`, but it is a directory entry an
+        // unforced init must not replace or write through.
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere.toml");
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("dreamvm.toml")).unwrap();
+        assert!(matches!(
+            init_dreamvm_toml_in_dir(dir.path(), false),
+            Err(UnifiedConfigError::AlreadyExists(_))
+        ));
+        assert!(!elsewhere.exists());
     }
 }
