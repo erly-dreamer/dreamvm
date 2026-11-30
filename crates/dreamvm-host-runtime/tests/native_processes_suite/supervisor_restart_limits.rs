@@ -304,3 +304,119 @@ fn a_transient_child_stopping_with_a_shutdown_tuple_is_not_restarted() {
     assert_eq!((counts.specs, counts.active), (1, 0), "kept, not restarted");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A transient child whose second start fails; that start's factory first
+/// holds the supervisor for `delay`. Every other start succeeds.
+fn second_start_fails(id: &'static str, delay: Duration, starts: &Arc<AtomicUsize>) -> Child {
+    let starts = Arc::clone(starts);
+    Child::process(atom(id), move || {
+        let fails = starts.fetch_add(1, Ordering::SeqCst) == 1;
+        if fails {
+            std::thread::sleep(delay);
+        }
+        ProcessSpec::async_task(move |mut ctx| async move {
+            if fails {
+                return Err(ProcessExit::stop("refuses_to_restart"));
+            }
+            ctx.ready();
+            while ctx.recv::<OwnedTerm>().await.is_some() {}
+            Ok(())
+        })
+    })
+    .restart(RestartType::Transient)
+}
+
+/// The pid `id` runs as, if it runs.
+fn running_pid(supervisor: &dreamvm_host_runtime::SupervisorHandle, id: &str) -> Option<Pid> {
+    let children = supervisor.children_blocking().expect("which_children");
+    let child = children
+        .iter()
+        .find(|child| child.id == atom(id))
+        .expect("child is listed");
+    match &child.status {
+        SupervisorChildStatus::Running(handle) => Some(handle.pid()),
+        _ => None,
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not met in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `all_significant` waits while a significant child awaits its restart: a
+/// sibling's normal exit handled before that retry leaves the tree running.
+#[test]
+fn all_significant_counts_a_significant_child_awaiting_its_restart() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let starts = Arc::new(AtomicUsize::new(0));
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(10, Duration::from_secs(60))
+                .auto_shutdown(AutoShutdown::AllSignificant)
+                .child(
+                    second_start_fails("a", Duration::from_millis(300), &starts).significant(true),
+                )
+                .child(
+                    stoppable("b")
+                        .restart(RestartType::Transient)
+                        .significant(true),
+                ),
+        )
+        .expect("supervisor starts");
+    let children = supervisor.children_blocking().expect("which_children");
+    let (a, b) = (running(&children, "a"), running(&children, "b"));
+    let downs = observe(vm.node(), &[&a, &b, supervisor.process()]);
+
+    assert!(a.exit("kill"));
+    assert_eq!(downs.recv_timeout(TIMEOUT).expect("a's DOWN").0, a.pid());
+    // b stops while a's restart is still failing, so its exit is handled
+    // before a's retry.
+    b.send_blocking(atom("stop")).expect("stop b");
+    assert_eq!(downs.recv_timeout(TIMEOUT).expect("b's DOWN").0, b.pid());
+
+    wait_until(|| running_pid(&supervisor, "a").is_some_and(|pid| pid != a.pid()));
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    assert!(
+        downs.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the supervisor keeps running"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// Terminating a child whose restart failed cancels the queued retry.
+#[test]
+fn terminating_a_restarting_child_cancels_its_retry() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let starts = Arc::new(AtomicUsize::new(0));
+    let supervisor = vm
+        .node()
+        .spawn_supervisor_blocking(
+            SupervisorSpec::new()
+                .intensity(10, Duration::from_secs(60))
+                .child(second_start_fails("a", Duration::from_millis(300), &starts)),
+        )
+        .expect("supervisor starts");
+    let a = running(&supervisor.children_blocking().expect("children"), "a");
+    let downs = observe(vm.node(), &[&a]);
+
+    assert!(a.exit("kill"));
+    assert_eq!(downs.recv_timeout(TIMEOUT).expect("a's DOWN").0, a.pid());
+    // Arrives while the failing restart is in progress.
+    supervisor
+        .terminate_child_blocking(atom("a"))
+        .expect("terminate a");
+    // A retry, if any, follows at once; give it time to show.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(running_pid(&supervisor, "a"), None, "a stays terminated");
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

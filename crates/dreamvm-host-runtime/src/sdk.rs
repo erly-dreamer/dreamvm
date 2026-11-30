@@ -7484,9 +7484,14 @@ fn run_supervisor<H: SupHost>(
                 answer_supervisor_gen_call(&node, &entries, req, from);
                 continue;
             }
-            // supervisor.erl's `try_again_restart` restarts from the child that failed.
+            // supervisor.erl's `try_again_restart` restarts from the child that failed,
+            // unless that child left the restarting state meanwhile (it was terminated,
+            // restarted or deleted).
             SupDeferred::RetryRestart { id } => {
-                let Some(idx) = entries.iter().position(|e| e.child.id == id) else {
+                let Some(idx) = entries
+                    .iter()
+                    .position(|e| e.child.id == id && e.restarting)
+                else {
                     continue;
                 };
                 match spec.strategy {
@@ -7542,11 +7547,13 @@ fn run_supervisor<H: SupHost>(
                     let trigger_auto = match spec.auto_shutdown {
                         AutoShutdown::Never => false,
                         AutoShutdown::AnySignificant => is_significant,
+                        // A significant child awaiting its restart still counts
+                        // (`supervisor.erl` `do_auto_shutdown/2`).
                         AutoShutdown::AllSignificant => {
                             is_significant
-                                && !entries
-                                    .iter()
-                                    .any(|e| e.child.significant && e.running.is_some())
+                                && !entries.iter().any(|e| {
+                                    e.child.significant && (e.running.is_some() || e.restarting)
+                                })
                         }
                     };
                     if trigger_auto {
@@ -7634,7 +7641,6 @@ fn run_supervisor<H: SupHost>(
                     entries[idx].restarting = false;
                 }
                 Err(_) => {
-                    entries[idx].restarting = true;
                     failed_at = Some(idx);
                     break;
                 }
@@ -7657,6 +7663,7 @@ fn run_supervisor<H: SupHost>(
                 shutdown_sup_entry(host, &node, &tracker, &mut entries[idx], &mut stashed);
             }
         }
+        entries[failed_idx].restarting = true;
         // Queue the retry behind everything already received, as supervisor.erl casts
         // `try_again_restart` to itself, so an earlier parent exit or call goes first.
         while let Some(delivery) = host.sup_try_recv() {
