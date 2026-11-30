@@ -1931,8 +1931,9 @@ mod cluster_sdk_tests {
     use dreamvm::distribution::{VmCluster, VmClusterConfig};
     use dreamvm::embed::{ShutdownOutcome, VmConfig};
     use dreamvm::grain::{
-        DurabilityMode, GrainCtx, GrainError, GrainOptions, GrainSpec, GrainStorageAdapter,
-        InMemoryGrainStore, PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains,
+        BranchId, BranchMeta, BranchRecord, DurabilityMode, GrainCtx, GrainError, GrainOptions,
+        GrainSpec, GrainStorageAdapter, InMemoryGrainStore, JournalRecord, JournalTurnKind,
+        PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains, encode_grain_bytes,
     };
     use dreamvm::prelude::NodeName;
 
@@ -2643,6 +2644,153 @@ mod cluster_sdk_tests {
         async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
             ctx.update(|n| *n += delta);
             Ok(())
+        }
+    }
+
+    static HOLD_MERGE_HANDOFF: AtomicBool = AtomicBool::new(false);
+    static MERGE_HANDOFF_ENTERED: AtomicBool = AtomicBool::new(false);
+
+    /// An `Availability` counter whose passivation for a move can be held open.
+    struct MovingHitCounter;
+
+    impl GrainSpec for MovingHitCounter {
+        const GRAIN_TYPE: &'static str = "sdk_moving_hit_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<dreamvm::grain::MergeFn<i64>> = Some(|main, branch, _meta| {
+            *main += branch;
+            Ok(())
+        });
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            if HOLD_MERGE_HANDOFF.swap(false, Ordering::SeqCst) {
+                MERGE_HANDOFF_ENTERED.store(true, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Ok(())
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// A merge that reaches a grain while it moves to another node is routed to the grain's
+    /// new home once the move completes, instead of failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_during_a_move_follows_the_grain() {
+        let source = NodeName::parse("move_merge_n1@127.0.0.1").unwrap();
+        let target = NodeName::parse("move_merge_n2@127.0.0.1").unwrap();
+        let third = NodeName::parse("move_merge_n3@127.0.0.1").unwrap();
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("grain-move-merge-cookie")
+                .node(source.clone(), VmConfig::new())
+                .node(target.clone(), VmConfig::new())
+                .node(third.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start 3-node VmCluster");
+        let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let voters = [source.clone(), target.clone(), third.clone()];
+        for member in cluster.members() {
+            member
+                .node()
+                .register_grain::<MovingHitCounter>(Arc::clone(&store))
+                .expect("register counter");
+            enable_cluster_grains(member, voters.iter().cloned())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+        let on_source = cluster.member(&source).unwrap();
+        let ring = on_source
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..500)
+            .map(|i| format!("moving-{i}"))
+            .find(|id| {
+                let key = on_source.node().grain::<MovingHitCounter>(id).key().clone();
+                ring.owner_for(&key).unwrap().node == source
+            })
+            .expect("an id owned by the source node");
+        let grain = on_source.node().grain::<MovingHitCounter>(&id);
+        assert_eq!(grain.call(100).await, Ok(100));
+
+        // A branch a cut-off node left behind, holding one turn that added 40.
+        let branch_id = BranchId(11);
+        store
+            .put_branch(
+                grain.key(),
+                &BranchRecord {
+                    branch_id,
+                    schema: 1,
+                    snapshot: None,
+                    journal_entries: vec![JournalRecord::TurnStart {
+                        turn_seq: 1,
+                        schema: 1,
+                        request_id: None,
+                        kind: JournalTurnKind::Call,
+                        payload: encode_grain_bytes(&40_i64).unwrap(),
+                    }],
+                    meta: BranchMeta {
+                        branch_id,
+                        created_epoch_ms: 1,
+                        node_name: "cut@127.0.0.1".into(),
+                        creation: 1,
+                    },
+                },
+            )
+            .expect("branch");
+
+        HOLD_MERGE_HANDOFF.store(true, Ordering::SeqCst);
+        let moving = grain.clone();
+        let to = target.clone();
+        let move_task = tokio::spawn(async move { moving.migrate_to(&to).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !MERGE_HANDOFF_ENTERED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the move never froze the grain"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let host = on_source.node().grain_host();
+        let key = grain.key().clone();
+        let merged = host.reconcile_branches(&key).await;
+        let moved = move_task.await.unwrap().expect("move");
+        assert_eq!(moved.node, target);
+        // The request waited for the move; the grain's new activation merged the branch as
+        // it started, so the request itself merged none.
+        assert_eq!(merged, Ok(0));
+        assert!(store.list_branches(&key).expect("branches").is_empty());
+        assert_eq!(grain.call(0).await, Ok(140));
+
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
         }
     }
 

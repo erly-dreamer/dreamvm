@@ -313,13 +313,14 @@ configurations without Tokio:
   main copy now. A main copy also merges them by itself whenever it activates,
   so this is only needed for one that is already running. Call it from any
   node: like a call, the request goes to the main copy wherever it runs and
-  activates it there if it is not running anywhere. Each branch is replayed and
+  activates it there if it is not running anywhere, returning once that
+  activation has finished or failed. Each branch is replayed and
   folded with `MERGE` into the live main copy, so unsaved updates are kept; the
   result is persisted as a fenced snapshot for `Snapshot` and `Journal` grains,
   and the merged branch records are deleted. Returns the number of branches
   this request merged, `0` when activation merged them. A running Erlang or
-  Elixir main copy returns `ReconcileRefused(BeamMainCopyActive)` and merges at
-  its next activation.
+  Elixir main copy with branches stored returns
+  `ReconcileRefused(BeamMainCopyActive)` and merges them at its next activation.
 - `reconcile_sync_branches(&self, key: &GrainKey) -> Result<usize, GrainError>`:
   the same merge for a `SyncGrainSpec` grain without Tokio. On a host with
   cluster routing it cannot reach another node, so it merges only into a main
@@ -438,5 +439,5 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 | `ReminderNotFound(ReminderId)` | Requested `ReminderId` does not exist |
 | `HandoffFailed(String)` | Blocking call timeout, unsupported sync grain handoff, `migrate_to` on a minority-branch activation, cluster transport error during `migrate_to`, or a BEAM grain activation that failed for a reason with no variant of its own (the message includes the reason) |
 | `InvalidKey(String)` | `GRAIN_TYPE` exceeds the 255-byte atom limit, a registration named a grain type already registered as another kind (synchronous Rust, async Rust, or Erlang/Elixir), or `GrainId::decode_grain_id` rejected malformed key bytes |
-| `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`), or an Erlang or Elixir grain's main copy is running and merges at its next activation (`BeamMainCopyActive`) |
+| `ReconcileRefused(ReconcileRefusal)` | A reconciliation ran inside a turn of the same grain (`OwnTurn`), `reconcile_sync_branches` ran on a host with cluster routing where the main copy is not running (`MainCopyNotLocal`), or an Erlang or Elixir grain's main copy is running while branches are stored, which it merges at its next activation (`BeamMainCopyActive`) |
 | `ReplayDiverged { turn_seq }` | Recovery replayed journal turn `turn_seq` of an Erlang or Elixir grain, and the callback asked for different effects than the turn recorded, so activation fails instead of running unrecorded effects |

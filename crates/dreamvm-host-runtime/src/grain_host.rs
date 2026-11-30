@@ -816,10 +816,9 @@ struct ReplyResponderInner {
 impl Drop for ReplyResponderInner {
     fn drop(&mut self) {
         if !self.answered.swap(true, Ordering::AcqRel) {
-            let fallback = Err(GrainError::StaleEpoch(StaleEpoch {
-                attempted_epoch: 0,
-                current_epoch: 1,
-            }));
+            // Dropped unanswered: the activation holding it stopped, so the caller resolves
+            // the grain again. This is not a fence of the caller's own activation.
+            let fallback = Err(GrainError::GrainNotFound);
             if let Some(pair) = &self.sync_slot {
                 let (lock, cvar) = &**pair;
                 let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2516,8 +2515,13 @@ impl<G: SyncGrainSpec> SyncInstanceDriver for SyncActivation<G> {
         let _turn_guard = self.run_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let _turn_key = self.turn_key.as_ref().map(TurnKeyScope::enter);
         if !self.alive.load(Ordering::Acquire) {
-            if let GrainEnvelope::Call { reply, .. } = env {
-                reply.resolve(Err(GrainError::GrainNotFound));
+            // This activation stopped: the sender resolves the grain again.
+            match env {
+                GrainEnvelope::Call { reply, .. }
+                | GrainEnvelope::MergeBranches { done: reply, .. } => {
+                    reply.resolve(Err(GrainError::GrainNotFound));
+                }
+                _ => {}
             }
             return;
         }
@@ -3366,7 +3370,7 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
 }
 
 /// Folds every branch stored for the activation's key into its state with `MERGE` as the
-/// activation starts, before it takes any turn, and commits the result. Returns how many
+/// activation's last start step, before it takes any turn, and commits the result. Returns how many
 /// branches merged.
 fn merge_stored_branches_sync<G: SyncGrainSpec>(
     ctx: &SyncGrainCtx<G>,
@@ -3458,7 +3462,10 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
             done,
         });
         match wait_sync_reply(&slot, Duration::from_secs(30)) {
-            Err(GrainError::Storage(StorageError::BranchChanged))
+            // The activation stopped before merging: resolve the grain again, or leave it
+            // to the caller's routing when this host may not activate it.
+            Err(GrainError::GrainNotFound) if !activate => return Ok(None),
+            Err(GrainError::GrainNotFound | GrainError::Storage(StorageError::BranchChanged))
                 if attempt < RECONCILE_ATTEMPTS =>
             {
                 attempt += 1;
@@ -3669,11 +3676,12 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             }
         }
 
+        G::on_activate(&ctx, had_snapshot)?;
+
+        // Last, so an activation that fails earlier leaves the stored branches in place.
         if branch.is_none() && merges_on_activation(&host, options) {
             merge_stored_branches_sync(&ctx)?;
         }
-
-        G::on_activate(&ctx, had_snapshot)?;
 
         Ok(Arc::new(SyncActivation {
             ctx,
@@ -3932,6 +3940,9 @@ struct TurnPollFuture {
     suspend_cb: Arc<SuspendCallbacks>,
     auto_suspended: bool,
     turn_key: Option<Arc<GrainKey>>,
+    /// The caller's reply, answered with the activation's stop error when the activation
+    /// drops the turn unfinished.
+    reply: Option<ReplyResponder>,
 }
 
 #[cfg(feature = "tokio")]
@@ -4101,10 +4112,9 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
             };
             handle
         };
+        // Even with nothing listed the request goes through the mailbox: a main copy that
+        // is still starting answers it only once it is ready, or with its boot error.
         let mut branches = store.list_branches(&key)?;
-        if branches.is_empty() {
-            return Ok(Some(0));
-        }
         branches.sort_by_key(|b| b.branch_id);
 
         let mut states = Vec::with_capacity(branches.len());
@@ -4115,22 +4125,17 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
             states.push((state, branch));
         }
         let (done, merged) = ReplyResponder::new_async();
-        let sent = handle.tx.send(GrainEnvelope::MergeBranches {
+        // A send to a closed mailbox drops the request, which answers that the activation
+        // stopped.
+        let _ = handle.tx.send(GrainEnvelope::MergeBranches {
             branches: states,
             done,
         });
-        // An activation that stopped first merged nothing: start over with the next one.
-        let reply = match (sent, merged.await) {
-            (Ok(()), Ok(reply)) => reply,
-            _ if !activate => return Ok(None),
-            _ if attempt < RECONCILE_ATTEMPTS => {
-                attempt += 1;
-                continue;
-            }
-            _ => return Err(GrainError::GrainNotFound),
-        };
-        match reply {
-            Err(GrainError::Storage(StorageError::BranchChanged))
+        match merged.await.unwrap_or(Err(GrainError::GrainNotFound)) {
+            // The activation stopped before merging: resolve the grain again, or leave it
+            // to the caller's routing when this host may not activate it.
+            Err(GrainError::GrainNotFound) if !activate => return Ok(None),
+            Err(GrainError::GrainNotFound | GrainError::Storage(StorageError::BranchChanged))
                 if attempt < RECONCILE_ATTEMPTS =>
             {
                 attempt += 1;
@@ -4382,8 +4387,8 @@ fn abort_envelope(env: GrainEnvelope, err: &GrainError) {
     }
 }
 
-/// Folds every branch stored for `key` into a starting main copy's `state` with `MERGE`,
-/// before it takes any turn, and commits the result. Returns how many branches merged.
+/// Folds every branch stored for `key` into a starting main copy's `state` with `MERGE`, as
+/// its last start step before it takes any turn, and commits the result. Returns how many branches merged.
 #[cfg(feature = "tokio")]
 async fn merge_stored_branches_async<G: GrainSpec>(
     host: &Arc<GrainHost>,
@@ -4587,12 +4592,13 @@ async fn wake_and_replay_async<G: GrainSpec>(
         }
     }
 
+    G::on_activate(&boot_ctx, had_snapshot).await?;
+
+    // Last, so an activation that fails earlier leaves the stored branches in place.
     if merge_branches {
         merge_stored_branches_async::<G>(host, store, key, epoch, &state, &cursor, &dedup_ring)
             .await?;
     }
-
-    G::on_activate(&boot_ctx, had_snapshot).await?;
 
     Ok(HydratedAsyncGrain {
         typed_key,
@@ -4725,6 +4731,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
          in_flight_turns: &mut FuturesUnordered<TurnPollFuture>| {
             host.remove_async_resident(&key, epoch, activation);
             rx.close();
+            for turn in in_flight_turns.iter() {
+                if let Some(reply) = &turn.reply {
+                    reply.resolve(Err(kill_err.clone()));
+                }
+            }
             in_flight_turns.clear();
             for env in handed_back.drain(..) {
                 abort_envelope(env, kill_err);
@@ -4789,6 +4800,11 @@ async fn run_async_grain_actor<G: GrainSpec>(
         let explicit_suspend_depth = Arc::new(AtomicU64::new(0));
         let depth_for_poll = Arc::clone(&explicit_suspend_depth);
 
+        let reply = match &admitted {
+            AdmittedTurn::Call { primary_reply, .. } => primary_reply.clone(),
+            AdmittedTurn::Reminder { ack_tx, .. } => ack_tx.clone(),
+            AdmittedTurn::Cast { .. } => None,
+        };
         let poll_chain_id = match &admitted {
             AdmittedTurn::Call { chain_id, .. } => *chain_id,
             AdmittedTurn::Cast { chain_id, .. } => chain_id.unwrap_or_else(|| {
@@ -5388,6 +5404,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
             suspend_cb: suspend_cb_outer,
             auto_suspended: false,
             turn_key: turn_key.clone(),
+            reply,
         }
     };
 
@@ -7369,9 +7386,10 @@ impl GrainHost {
     /// A main copy folds the stored branches in by itself whenever it activates, so this is
     /// only needed to merge into a main copy that is already running. Call it from any node:
     /// like a call, the request goes to the main copy wherever it runs, activating it if it
-    /// is not running anywhere. Each stored branch is replayed to its final state and folded
-    /// with [`GrainSpec::MERGE`] (or [`SyncGrainSpec::MERGE`] for synchronous grains) into the
-    /// main copy, so updates it has not yet saved are kept. Durable grains then persist the
+    /// is not running anywhere and returning once that activation has finished or failed.
+    /// Each stored branch is replayed to its final state and folded with [`GrainSpec::MERGE`]
+    /// (or [`SyncGrainSpec::MERGE`] for synchronous grains) into the main copy, so updates it
+    /// has not yet saved are kept. Durable grains then persist the
     /// merged state as a fenced snapshot, and the merged branch records are deleted. Returns
     /// the number of branches this request merged, which is `0` when activation merged them.
     ///
@@ -7380,7 +7398,7 @@ impl GrainHost {
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
     /// quorum is absent, the request cannot reach the main copy, or storage fails, and
     /// [`GrainError::ReconcileRefused`] when called from inside one of the same grain's turns
-    /// or for an Erlang or Elixir grain whose main copy is running.
+    /// or for an Erlang or Elixir grain whose main copy is running while branches are stored.
     #[cfg(feature = "tokio")]
     pub async fn reconcile_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         refuse_reconcile_from_own_turn(key)?;
@@ -7435,7 +7453,7 @@ impl GrainHost {
         }
         #[cfg(feature = "beam-core")]
         if self.beam.get_type(&key.grain_type).is_some() {
-            return self.merge_beam_on_this_node(key, activate);
+            return self.merge_beam_on_this_node(key, activate).await;
         }
         // A type this node does not host may still run on another node.
         if activate {
@@ -7446,10 +7464,11 @@ impl GrainHost {
     }
 
     /// An Erlang or Elixir grain's main copy merges the stored branches only as it
-    /// activates: a running one refuses, and one that is not running is activated here when
-    /// `activate` is set, merging them.
+    /// activates. A running one with branches stored refuses; one that is starting, or that
+    /// is activated here when `activate` is set, answers once it has started (merging them)
+    /// or with the error that stopped it.
     #[cfg(all(feature = "beam-core", feature = "tokio"))]
-    fn merge_beam_on_this_node(
+    async fn merge_beam_on_this_node(
         self: &Arc<Self>,
         key: &GrainKey,
         activate: bool,
@@ -7457,26 +7476,48 @@ impl GrainHost {
         if !self.quorum.has_quorum() {
             return Err(GrainError::MinorityPartition);
         }
-        let running = self
+        let store = self
+            .beam
+            .get_type(&key.grain_type)
+            .ok_or(GrainError::GrainNotFound)?
+            .store;
+        let resident = self
             .beam
             .residents
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(key)
-            .is_some_and(|a| a.branch.is_none() && a.owns_grain());
-        if running {
+            .filter(|a| a.branch.is_none() && a.owns_grain())
+            .cloned();
+        let actor = match resident {
+            Some(actor) => actor,
+            None if activate => self.resolve_or_activate_beam(key)?,
+            None => return Ok(None),
+        };
+        if actor.branch.is_some() {
+            return Err(GrainError::MinorityPartition);
+        }
+        if actor.is_ready() && !store.list_branches(key)?.is_empty() {
             return Err(GrainError::ReconcileRefused(
                 ReconcileRefusal::BeamMainCopyActive,
             ));
         }
-        if !activate {
-            return Ok(None);
+        let (done, started) = ReplyResponder::new_async();
+        self.enqueue_envelope_to_beam_actor(
+            &actor,
+            GrainEnvelope::MergeBranches {
+                branches: Vec::new(),
+                done,
+            },
+        );
+        match started.await.unwrap_or(Err(GrainError::GrainNotFound)) {
+            // It stopped before it started: leave the grain to the caller's routing.
+            Err(GrainError::GrainNotFound) if !activate => Ok(None),
+            reply => {
+                let merged: u64 = decode_grain_bytes(&reply?)?;
+                Ok(Some(merged as usize))
+            }
         }
-        let actor = self.resolve_or_activate_beam(key)?;
-        if actor.branch.is_some() {
-            return Err(GrainError::MinorityPartition);
-        }
-        Ok(Some(0))
     }
 
     /// Blocking twin of [`Self::reconcile_branches`] (`feature = "tokio"`).
@@ -10602,19 +10643,24 @@ impl GrainHost {
         // node is back in the majority retires here, so the probe below finds the main copy
         // wherever it runs instead of a local activation replacing it.
         #[cfg(feature = "beam-core")]
-        {
-            let local_beam_ep = self.local_beam_resident(key, options).map(|a| a.epoch);
-            if let Some(ep) = local_beam_ep {
-                let rep = self.run_routed_here(key, op).await?;
-                let res = self.local_cluster_residence(cs, key, ep, options.schema);
-                return Ok((rep, res));
-            }
-        }
-
+        let local_beam_ep = self.local_beam_resident(key, options).map(|a| a.epoch);
+        #[cfg(not(feature = "beam-core"))]
+        let local_beam_ep: Option<GrainEpoch> = None;
         let local_resident_epoch = self
             .local_async_resident(key, options)
             .and_then(|h| (!h.tx.is_closed()).then_some(h.epoch));
-        if let Some(ep) = local_resident_epoch {
+        if matches!(op, RoutedOp::Merge) {
+            // Only a main copy running here at this moment takes a merge. Otherwise it goes
+            // on through the directory and the probe, so a copy that moved to another node
+            // since the check above is never replaced by an activation here.
+            if let Some(merged) = self.merge_on_this_node(key, false).await? {
+                let ep = local_beam_ep
+                    .or(local_resident_epoch)
+                    .unwrap_or(GrainEpoch(1));
+                let res = self.local_cluster_residence(cs, key, ep, options.schema);
+                return Ok((encode_grain_bytes(&(merged as u64))?, res));
+            }
+        } else if let Some(ep) = local_beam_ep.or(local_resident_epoch) {
             let rep = self.run_routed_here(key, op).await?;
             let res = self.local_cluster_residence(cs, key, ep, options.schema);
             return Ok((rep, res));
@@ -10711,6 +10757,29 @@ impl GrainHost {
         let rep = self.run_routed_here(key, op).await?;
         let res = self.local_cluster_residence(cs, key, GrainEpoch(1), options.schema);
         Ok((rep, res))
+    }
+
+    /// Routes a merge request that reached an activation handing its grain to another node,
+    /// once the move's outcome is known, and answers `done` with the result.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn reroute_merge(
+        self: &Arc<Self>,
+        cs: &Arc<ClusterHostState>,
+        key: &GrainKey,
+        done: ReplyResponder,
+    ) {
+        // Without a runtime `done` drops, which answers that the activation stopped.
+        if let Some(th) = self.tokio_handle_opt() {
+            let host = Arc::clone(self);
+            let cs = Arc::clone(cs);
+            let key = key.clone();
+            th.spawn(async move {
+                done.resolve(
+                    host.dispatch_clustered_async_call(&cs, &key, RoutedOp::Merge)
+                        .await,
+                );
+            });
+        }
     }
 
     /// Runs `op` on this node, activating the grain here if it is not running: the routing
@@ -11250,6 +11319,9 @@ impl GrainHost {
             .map_err(|_| GrainError::HandoffFailed("handoff freeze cancelled".into()))??;
 
         let mut registered_forward_ids: Vec<u64> = Vec::new();
+        // Merge requests that reached the frozen grain, routed again once the move's outcome
+        // is known.
+        let mut held_merges: Vec<ReplyResponder> = Vec::new();
         // Set while the final frame is sent and unanswered: the target may still install the
         // grain, so a failure then leaves the outcome unknown.
         let mut flush_unanswered = false;
@@ -11393,6 +11465,7 @@ impl GrainHost {
                             d.resolve(Ok(Vec::new()));
                         }
                     }
+                    GrainEnvelope::MergeBranches { done, .. } => held_merges.push(done),
                     other => {
                         abort_envelope(
                             other,
@@ -11499,16 +11572,22 @@ impl GrainHost {
                         w.resolve(Err(handoff_err.clone()));
                     }
                 }
+                for done in held_merges {
+                    self.reroute_merge(&cs, key, done);
+                }
                 while let Ok(env) = rx.try_recv() {
-                    match &restored {
-                        Some(restored) => {
+                    match (&restored, env) {
+                        (None, GrainEnvelope::MergeBranches { done, .. }) => {
+                            self.reroute_merge(&cs, key, done);
+                        }
+                        (Some(restored), env) => {
                             if let Err(tokio::sync::mpsc::error::SendError(env)) =
                                 restored.tx.send(env)
                             {
                                 abort_envelope(env, &handoff_err);
                             }
                         }
-                        None => abort_envelope(env, &handoff_err),
+                        (None, env) => abort_envelope(env, &handoff_err),
                     }
                 }
                 return Err(handoff_err);
@@ -11543,6 +11622,10 @@ impl GrainHost {
             {
                 residents.remove(key);
             }
+        }
+
+        for done in held_merges {
+            self.reroute_merge(&cs, key, done);
         }
 
         // 5. Forward any ultra-late envelopes that entered `rx` during the `HandoffFlushed` RTT
@@ -11583,6 +11666,7 @@ impl GrainHost {
                         d.resolve(Ok(Vec::new()));
                     }
                 }
+                GrainEnvelope::MergeBranches { done, .. } => self.reroute_merge(&cs, key, done),
                 other => {
                     abort_envelope(
                         other,

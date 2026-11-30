@@ -657,20 +657,23 @@ branch.
 After the heal, each stored branch is folded into the grain's main copy with
 `MERGE` (`merge/3` for an Erlang or Elixir grain). Rust, Erlang, and Elixir
 grains follow one rule: a main copy merges the stored branches by itself when
-it activates. It recovers its own state first, then folds in each branch, saves
-the merged state (`Snapshot` and `Journal`), and deletes the merged branches in
-one storage operation, all before it runs a turn, so its first call already
-sees every branch. If `MERGE` fails, the activation fails with that error and
-the branches stay stored for the next activation, so no turn runs on a state
-that is missing a branch.
+it activates. It recovers its own state and runs `on_activate` first, then
+folds in each branch, saves the merged state (`Snapshot` and `Journal`), and
+deletes the merged branches in one storage operation, all before it runs a
+turn, so its first call already sees every branch. If the activation fails,
+including a failing `on_activate` or `MERGE`, it fails with that error and the
+branches stay stored for the next activation, so no turn runs on a state that
+is missing a branch and no branch is lost.
 
 A main copy that is already running when the network heals keeps serving its
 own state until it next activates, for example after its idle timeout. To
 merge into a running Rust main copy now, call
 `node.grain_host().reconcile_branches(&key).await` (or
 `reconcile_branches_blocking`) from any node. Like a call, the request goes to
-the main copy wherever it runs and activates it there if it is not running
-anywhere, so it never starts a second copy that would fence the running one.
+the main copy wherever it runs, following it if it moves to another node, and
+activates it there if it is not running anywhere, so it never starts a second
+copy that would fence the running one. A request that activates the main copy
+returns once that activation has finished, or with the error it failed with.
 The merge keeps updates the main copy has made but not yet saved. It returns
 the number of branches this request merged, which is `0` when the main copy's
 activation merged them first. A crash or a retried reconciliation never merges
@@ -681,11 +684,12 @@ recreating the branch. Calls that arrive after the merge starts wait for it, so
 they see the merged state. With `DurabilityMode::None` the merged state lives
 only in that activation, as any `None` grain's state does.
 
-A running Erlang or Elixir main copy cannot merge on request:
-`reconcile_branches` returns
+A running Erlang or Elixir main copy cannot merge on request: while branches
+are stored, `reconcile_branches` returns
 `GrainError::ReconcileRefused(ReconcileRefusal::BeamMainCopyActive)` for it,
-and it merges when it next activates. For one that is not running,
-`reconcile_branches` activates it, which merges the branches.
+and it merges them when it next activates. For one that is not running,
+`reconcile_branches` activates it and returns once it has started, which
+merges the branches, or with the error that stopped it.
 
 `reconcile_sync_branches` merges into a `SyncGrainSpec` grain without Tokio. A
 synchronous call cannot reach another node, so on a host with cluster routing

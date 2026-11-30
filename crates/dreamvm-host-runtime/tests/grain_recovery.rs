@@ -460,6 +460,72 @@ fn a_failed_merge_fails_the_main_copy_activation() {
     assert_eq!(store.list_branches(grain.key()).expect("branches").len(), 1);
 }
 
+static FAIL_SYNC_ACTIVATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A volatile `Availability` counter whose next `on_activate` fails when asked to.
+struct FlakyActivate;
+
+impl SyncGrainSpec for FlakyActivate {
+    const GRAIN_TYPE: &'static str = "flaky_activate";
+    const OPTIONS: GrainOptions = GrainOptions::single()
+        .durability(DurabilityMode::None)
+        .partition(PartitionPolicy::Availability);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn on_activate(_ctx: &SyncGrainCtx<Self>, _restored: bool) -> Result<(), GrainError> {
+        if FAIL_SYNC_ACTIVATE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(GrainError::InvalidKey("activation refused".into()));
+        }
+        Ok(())
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+/// A main copy whose activation fails keeps the stored branch for the next activation, even
+/// without durable state to fall back on.
+#[test]
+fn a_failed_activation_keeps_the_branch() {
+    let timeout = Duration::from_secs(1);
+    let store = Arc::new(InMemoryGrainStore::new());
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<FlakyActivate>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<FlakyActivate>("api").expect("ref");
+
+    host.quorum().set_voters(3, 1);
+    assert_eq!(grain.call_blocking(40, timeout), Ok(40), "branch turn");
+    host.quorum().set_voters(3, 2);
+    FAIL_SYNC_ACTIVATE.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        grain.call_blocking(1, timeout),
+        Err(GrainError::InvalidKey("activation refused".into()))
+    );
+    assert_eq!(store.list_branches(grain.key()).expect("branches").len(), 1);
+    assert_eq!(
+        grain.call_blocking(1, timeout),
+        Ok(41),
+        "the retry merges it"
+    );
+}
+
 /// The node holding the active main copy falls into the minority itself.
 fn sync_main_copy_cut_off<const MODE: u8>() {
     let timeout = Duration::from_secs(1);
@@ -654,7 +720,8 @@ mod async_reconcile {
     use std::sync::Arc;
 
     use dreamvm_core_actor::grain::{
-        GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy,
+        DurabilityMode, GrainError, GrainOptions, GrainStorageAdapter, InMemoryGrainStore,
+        PartitionPolicy,
     };
     use std::time::Duration;
 
@@ -693,6 +760,67 @@ mod async_reconcile {
                 *n
             }))
         }
+    }
+
+    static FAIL_ASYNC_ACTIVATE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// A volatile `Availability` counter whose next `on_activate` fails when asked to.
+    struct AsyncFlakyActivate;
+
+    impl GrainSpec for AsyncFlakyActivate {
+        const GRAIN_TYPE: &'static str = "async_flaky_activate";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::None)
+            .partition(PartitionPolicy::Availability);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn on_activate(_ctx: &GrainCtx<Self>, _restored: bool) -> Result<(), GrainError> {
+            if FAIL_ASYNC_ACTIVATE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(GrainError::InvalidKey("activation refused".into()));
+            }
+            Ok(())
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// A main copy whose activation fails keeps the stored branch for the next activation,
+    /// even without durable state to fall back on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_failed_activation_keeps_the_branch() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<AsyncFlakyActivate>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncFlakyActivate>("api").expect("ref");
+
+        host.quorum().set_voters(3, 1);
+        assert_eq!(grain.call(40).await, Ok(40), "branch turn");
+        host.quorum().set_voters(3, 2);
+        FAIL_ASYNC_ACTIVATE.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            grain.call(1).await,
+            Err(GrainError::InvalidKey("activation refused".into()))
+        );
+        assert_eq!(store.list_branches(grain.key()).expect("branches").len(), 1);
+        assert_eq!(grain.call(1).await, Ok(41), "the retry merges it");
     }
 
     async fn split_heal_and_reconcile<const MODE: u8>() {
@@ -741,6 +869,20 @@ mod async_reconcile {
                 .is_empty()
         );
         assert_eq!(main.reconcile_branches(cold_main.key()).await, Ok(0));
+
+        // Reconciling a main copy that is not running returns once its activation merged.
+        let cold_cut = cut_off.grain::<AsyncHitCounter<MODE>>("idle").expect("ref");
+        cut_off.quorum().set_voters(3, 1);
+        assert_eq!(cold_cut.call(7).await, Ok(7), "branch turn");
+        cut_off.quorum().set_voters(3, 2);
+        assert_eq!(main.reconcile_branches(cold_cut.key()).await, Ok(0));
+        assert!(
+            store
+                .list_branches(cold_cut.key())
+                .expect("branches")
+                .is_empty(),
+            "{mode:?}: merged before the reconciliation returned"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2187,6 +2329,8 @@ mod reconcile_commit {
         /// Written just after a later listing is taken, as a late branch turn would be: after
         /// skipping the given number of listings.
         write_after_list: Mutex<Option<(usize, GrainKey, BranchRecord)>>,
+        /// Runs once, at the start of the next branch listing.
+        before_next_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl GrainStorageAdapter for Interposed {
@@ -2262,6 +2406,10 @@ mod reconcile_commit {
         }
 
         fn list_branches(&self, key: &GrainKey) -> Result<Vec<BranchRecord>, StorageError> {
+            let hook = self.before_next_list.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
             let listed = self.inner.list_branches(key)?;
             let mut pending = self.write_after_list.lock().unwrap();
             match pending.as_mut() {
@@ -2346,6 +2494,34 @@ mod reconcile_commit {
         store.fail_next_commit.store(true, Ordering::SeqCst);
         assert!(host.reconcile_sync_branches(grain.key()).is_err());
         assert_eq!(host.reconcile_sync_branches(grain.key()), Ok(1));
+        assert_eq!(grain.call_blocking(0, timeout), Ok(140));
+    }
+
+    /// A main copy that stops after a reconciliation picked it is activated again, and that
+    /// activation merges the branch, instead of the reconciliation failing.
+    #[test]
+    fn a_reconcile_whose_main_copy_stops_activates_it_again() {
+        let timeout = Duration::from_secs(1);
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(Interposed::default());
+        host.register_sync_grain::<HitCounter<SNAPSHOT>>(store.clone())
+            .expect("register");
+        let grain = host.sync_grain::<HitCounter<SNAPSHOT>>("api").expect("ref");
+        assert_eq!(grain.call_blocking(100, timeout), Ok(100));
+        store
+            .put_branch(grain.key(), &branch_holding(40))
+            .expect("branch");
+
+        // The storage adapter passivates the grain once the reconciliation holds its main copy.
+        let passivating = Arc::clone(&host);
+        let key = grain.key().clone();
+        *store.before_next_list.lock().unwrap() = Some(Box::new(move || {
+            passivating
+                .passivate_grain_blocking(&key, Duration::from_secs(1))
+                .expect("passivate");
+        }));
+        assert_eq!(host.reconcile_sync_branches(grain.key()), Ok(0));
+        assert!(store.list_branches(grain.key()).unwrap().is_empty());
         assert_eq!(grain.call_blocking(0, timeout), Ok(140));
     }
 

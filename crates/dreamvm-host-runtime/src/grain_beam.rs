@@ -55,7 +55,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::grain_host::{
     GrainEnvelope, GrainHost, GrainKind, HotGrainSnapshot, LocalTurnMode, ReminderDelivery,
-    ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms, mint_128_token,
+    ReplyResponder, activation_turn_mode, current_epoch_ms, current_monotonic_ms,
+    encode_grain_bytes, mint_128_token,
 };
 
 const NON_UTF8_ID_MAGIC: [u8; 2] = [0x00, 131];
@@ -347,6 +348,9 @@ struct BeamActorCell {
     /// order the mail was admitted in.
     envelopes: BTreeMap<u64, BeamInboundKind>,
     pre_ready_env_ids: Vec<(ChainId, u64)>,
+    /// Merge requests waiting for this activation to finish starting, which merges the
+    /// stored branches: answered once it is ready, or with the error that stopped it.
+    ready_waiters: Vec<ReplyResponder>,
     forwarding: ForwardingBuffer<GrainEnvelope>,
     freeze_done_tokens: HashMap<u64, ReplyResponder>,
     /// Where a live handoff of this activation's grain stands.
@@ -433,6 +437,15 @@ impl BeamGrainActor {
         {
             false
         }
+    }
+
+    /// Whether this activation has finished starting, including merging stored branches.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ready
     }
 
     /// Whether this activation runs turns itself right now: it owns its grain and is not
@@ -1492,6 +1505,7 @@ fn spawn_beam_grain_actor_process(
             boot_branches: branches,
             envelopes: BTreeMap::new(),
             pre_ready_env_ids: Vec::new(),
+            ready_waiters: Vec::new(),
             forwarding: ForwardingBuffer::new(),
             freeze_done_tokens: HashMap::new(),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -1986,9 +2000,19 @@ impl GrainHost {
                     d.resolve(Ok(Vec::new()));
                 }
             }
-            // BEAM grains merge their branches when they activate.
+            // An Erlang or Elixir activation merges the stored branches only as it starts, so
+            // a merge request is answered once it has started, or with what stopped it.
             GrainEnvelope::MergeBranches { done, .. } => {
-                done.resolve(Err(GrainError::GrainNotFound))
+                let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(stop_err) = cell.stopped_with.clone() {
+                    drop(cell);
+                    done.resolve(Err(stop_err));
+                } else if cell.ready {
+                    drop(cell);
+                    done.resolve(encode_grain_bytes(&0_u64));
+                } else {
+                    cell.ready_waiters.push(done);
+                }
             }
             #[cfg(all(feature = "cluster", feature = "tokio"))]
             GrainEnvelope::FreezeForHandoff { .. } => {}
@@ -2237,7 +2261,7 @@ fn abort_beam_actor_as_zombie(
     }
     host.beam.unregister_actor(actor);
 
-    let (drained_frames, drained_envs, drained_forwarding) = {
+    let (drained_frames, drained_envs, drained_forwarding, merge_waiters) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.state = None;
         if cell.stopped_with.is_none() {
@@ -2248,8 +2272,11 @@ fn abort_beam_actor_as_zombie(
             core::mem::take(&mut cell.envelopes).into_values().collect();
         cell.forwarding.begin_freeze();
         let fwd = cell.forwarding.drain_stub_queue();
-        (frames, envs, fwd)
+        (frames, envs, fwd, core::mem::take(&mut cell.ready_waiters))
     };
+    for done in merge_waiters {
+        done.resolve(Err(err.clone()));
+    }
     let inf_waiters = actor
         .in_flight_dedup
         .lock()
@@ -4865,13 +4892,21 @@ fn abort_beam_actor_on_boot_error(
     host.directory()
         .invalidate_if_epoch_at_most(&actor.key, actor.epoch);
     host.beam.unregister_actor(actor);
-    let drained_envs: Vec<BeamInboundKind> = {
+    let (drained_envs, merge_waiters) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.stopped_with = Some(err.clone());
-        core::mem::take(&mut cell.envelopes).into_values().collect()
+        (
+            core::mem::take(&mut cell.envelopes)
+                .into_values()
+                .collect::<Vec<BeamInboundKind>>(),
+            core::mem::take(&mut cell.ready_waiters),
+        )
     };
     for inbound in drained_envs {
         fail_inbound(host, atoms, dir, nodes, inbound, err.clone());
+    }
+    for done in merge_waiters {
+        done.resolve(Err(err.clone()));
     }
 }
 
@@ -5532,7 +5567,11 @@ fn impl_actor_mark_ready<'call>(
         deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, eid);
     }
     cell.ready = true;
+    let merge_waiters = core::mem::take(&mut cell.ready_waiters);
     drop(cell);
+    for done in merge_waiters {
+        done.resolve(encode_grain_bytes(&0_u64));
+    }
     env.ret_atom_str("ok")
 }
 

@@ -496,8 +496,8 @@ pub enum ReconcileRefusal {
     /// running on this node. It cannot route the merge to another node, and activating the
     /// main copy here could fence the one running elsewhere and drop its unsaved state.
     MainCopyNotLocal,
-    /// An Erlang or Elixir grain's main copy is running. It merges the stored branches when
-    /// it next activates.
+    /// An Erlang or Elixir grain's main copy is running while branches are stored. It
+    /// merges them when it next activates.
     BeamMainCopyActive,
 }
 

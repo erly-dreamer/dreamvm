@@ -3221,13 +3221,13 @@ fn beam_branch_activation_retires_once_its_node_is_back_in_the_majority() {
     }
 }
 
-/// Reconciling an Erlang grain activates a main copy that is not running, which merges the
-/// stored branch as it starts, and refuses a running one, which merges at its next
-/// activation.
+/// Reconciling an Erlang grain activates a main copy that is not running and returns once
+/// it has started, which merges the stored branch, and refuses a running one while a branch
+/// is stored, which it merges at its next activation.
 #[cfg(feature = "tokio")]
 #[test]
 fn beam_reconcile_activates_a_stopped_main_copy_and_refuses_a_running_one() {
-    use dreamvm_host_runtime::grain_host::ReconcileRefusal;
+    use dreamvm_host_runtime::grain_host::{BranchId, BranchMeta, BranchRecord, ReconcileRefusal};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let counter_erl = heal_counter_erl("reconciled_counter");
@@ -3282,15 +3282,86 @@ fn beam_reconcile_activates_a_stopped_main_copy_and_refuses_a_running_one() {
         Ok(0),
         "the activation merges the branch"
     );
-    assert_eq!(heal_call(&mut vm, grain_type, "add", 1), Ok(141));
     let store = host.default_store();
-    assert!(store.list_branches(&key).expect("branches").is_empty());
+    assert!(
+        store.list_branches(&key).expect("branches").is_empty(),
+        "merged before the reconciliation returned"
+    );
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 1), Ok(141));
+    // The running main copy has nothing to merge, then a branch is stored that only its
+    // next activation can merge.
+    assert_eq!(rt.block_on(host.reconcile_branches(&key)), Ok(0));
+    let branch_id = BranchId(5);
+    store
+        .put_branch(
+            &key,
+            &BranchRecord {
+                branch_id,
+                schema: 1,
+                snapshot: None,
+                journal_entries: Vec::new(),
+                meta: BranchMeta {
+                    branch_id,
+                    created_epoch_ms: 1,
+                    node_name: "cut@127.0.0.1".into(),
+                    creation: 1,
+                },
+            },
+        )
+        .expect("branch");
     assert_eq!(
         rt.block_on(host.reconcile_branches(&key)),
         Err(GrainError::ReconcileRefused(
             ReconcileRefusal::BeamMainCopyActive
         ))
     );
+}
+
+/// Reconciling an Erlang grain whose `merge/3` fails reports the failed activation instead
+/// of success, and the branch stays stored.
+#[cfg(feature = "tokio")]
+#[test]
+fn beam_reconcile_reports_a_failed_merge() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let counter_erl = heal_counter_erl("refused_merge_counter").replace(
+        "merge(Main, Branch, _Meta) -> {ok, Main + Branch}.",
+        "merge(_Main, _Branch, _Meta) -> {error, refused}.",
+    );
+    assert!(counter_erl.contains("{error, refused}"));
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[
+            ("refused_merge_counter", &counter_erl),
+            ("heal_driver", HEAL_DRIVER_ERL),
+        ],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = vm.grain_host();
+    let grain_type = "refused_merge_counter";
+    let key = GrainKey::from_static(grain_type, "api");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let registered = vm
+        .run_scheduled_etf(
+            "heal_driver",
+            "register",
+            &[
+                Term::Atom(Atom::known(grain_type)),
+                Term::Atom(Atom::known("snapshot")),
+            ],
+        )
+        .expect("register");
+    assert!(
+        matches!(registered, ExecOutcome::Value(Term::Atom(ref a)) if a.as_str() == "ok"),
+        "{registered:?}"
+    );
+
+    host.quorum().set_voters(3, 1);
+    assert_eq!(heal_call(&mut vm, grain_type, "add", 40), Ok(40), "branch");
+    host.quorum().set_voters(3, 2);
+    let reconciled = rt.block_on(host.reconcile_branches(&key));
+    assert!(reconciled.is_err(), "{reconciled:?}");
+    let store = host.default_store();
+    assert_eq!(store.list_branches(&key).expect("branches").len(), 1);
 }
 
 /// A journaled main copy replays its own journal before it merges a stored branch, so the
