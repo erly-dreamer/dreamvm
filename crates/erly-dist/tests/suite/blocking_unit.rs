@@ -2034,35 +2034,6 @@ fn allow_simultaneous_rejects_legacy_n_packet() {
 }
 
 // ---------------------------------------------------------------------------
-// Finding 2: AllowSimultaneous uses the canonical challenge generator
-// ---------------------------------------------------------------------------
-
-/// Two successive calls to `gen_challenge` must return distinct values.
-///
-/// The AllowSimultaneous paths in `handshake.rs` and `listener.rs` now call
-/// `erly_dist::gen_challenge()` directly instead of `subsec_nanos`.
-/// This test exercises that function: back-to-back calls to `subsec_nanos`
-/// within the same nanosecond return identical values (common on fast machines),
-/// while `rand::random` draws independent uniform samples each time.
-///
-/// Fail-when-reverted: if either AllowSimultaneous site reverts to
-/// `subsec_nanos`, two connections started within the same nanosecond (common
-/// in-process) will receive the same challenge.  This test does not fail on
-/// revert by itself, but the compile-time check (`grep subsec_nanos`) does.
-/// P(collision) = 1/2^32 per pair -- not a flake risk.
-#[test]
-fn gen_challenge_produces_distinct_values_in_succession() {
-    use erly_dist::gen_challenge;
-    let a = gen_challenge();
-    let b = gen_challenge();
-    assert_ne!(
-        a, b,
-        "gen_challenge() returned the same value ({a}) twice in a row; \
-         this indicates a degenerate (constant or time-step-locked) generator."
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Finding 3: AllowSimultaneous applies expand_mandatory_25_flag before intersect
 // ---------------------------------------------------------------------------
 
@@ -2080,22 +2051,6 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
     // Build a send_name frame where the peer only sets MANDATORY_25_DIGEST
     // plus the two individually-required flags (Handshake23 + UnlinkId) plus
     // V4Nc.  BigCreation is NOT set explicitly.
-
-    fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let creation: u32 = 1;
-        let mut body = Vec::new();
-        body.push(b'N');
-        body.extend_from_slice(&flags.to_be_bytes());
-        body.extend_from_slice(&creation.to_be_bytes());
-        body.extend_from_slice(&name_len.to_be_bytes());
-        body.extend_from_slice(name_bytes);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&body);
-        framed
-    }
 
     // Spawn a DistListenerNoEpmd with AllowSimultaneous.
     let local = HandshakeIdentity::new(
@@ -2128,7 +2083,7 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
         | DFlag::UnlinkId.bits()
         | DFlag::V4Nc.bits();
 
-    let send_name_frame = build_test_send_name(raw_peer_flags, "initiator@127.0.0.1");
+    let send_name_frame = build_send_name_raw(raw_peer_flags, 1, "initiator@127.0.0.1");
 
     let _initiator_thread = thread::spawn(move || {
         let mut stream = TcpStream::connect(real_listen_addr).expect("connect");
@@ -2197,11 +2152,20 @@ fn allow_simultaneous_expands_mandatory_25_before_intersection() {
     // The negotiated flags must include BigCreation (0x40000), which is in the
     // MANDATORY_DFLAGS_25 expansion set.  Without expand_mandatory_25_flag the
     // raw peer bits do not include it, so the AND with local flags would drop it.
+    // The complete negotiated mask is the local set intersected with the
+    // peer's flags after the digest shorthand expands to every OTP 25
+    // mandatory flag. BigCreation is the representative expanded bit that the
+    // peer never set explicitly.
     let neg = accepted.negotiated_flags();
     assert!(
         neg.contains(DFlag::BigCreation),
         "BigCreation must survive flag negotiation when peer sends only \
          MANDATORY_25_DIGEST on AllowSimultaneous path; negotiated = {neg:?}"
+    );
+    assert_eq!(
+        neg.bits(),
+        erly_dist::expand_mandatory_25_flag(raw_peer_flags) & DFlags::default().bits(),
+        "negotiated mask must be local & expanded peer flags"
     );
 }
 
@@ -2238,22 +2202,6 @@ fn allow_simultaneous_does_not_expand_local_mandatory_25() {
     // present), so the peer-side mandatory check passes and the peer offers
     // EXTENDED_REFERENCES (0x04) explicitly.
     let raw_peer_flags: u64 = DFlags::default().bits();
-
-    fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let creation: u32 = 1;
-        let mut body = Vec::new();
-        body.push(b'N');
-        body.extend_from_slice(&flags.to_be_bytes());
-        body.extend_from_slice(&creation.to_be_bytes());
-        body.extend_from_slice(&name_len.to_be_bytes());
-        body.extend_from_slice(name_bytes);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&body);
-        framed
-    }
 
     // Local acceptor: start from DFlags::default() (which carries
     // Mandatory25Digest AND every individual mandatory-25 bit), then CLEAR the
@@ -2293,7 +2241,7 @@ fn allow_simultaneous_does_not_expand_local_mandatory_25() {
     let real_listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
 
-    let send_name_frame = build_test_send_name(raw_peer_flags, "initiator@127.0.0.1");
+    let send_name_frame = build_send_name_raw(raw_peer_flags, 1, "initiator@127.0.0.1");
 
     let _initiator_thread = thread::spawn(move || {
         let mut stream = TcpStream::connect(real_listen_addr).expect("connect");
@@ -2353,6 +2301,11 @@ fn allow_simultaneous_does_not_expand_local_mandatory_25() {
         .expect("AllowSimultaneous accept must succeed");
 
     let neg = accepted.negotiated_flags();
+    assert_eq!(
+        neg.bits(),
+        local_flags.bits() & raw_peer_flags,
+        "negotiated mask must be exactly the local set (without 0x04) & the peer set"
+    );
     assert!(
         neg.bits() & EXTENDED_REFERENCES == 0,
         "DFLAG_EXTENDED_REFERENCES (0x04) must be DROPPED from the negotiated \
@@ -2367,12 +2320,20 @@ fn allow_simultaneous_does_not_expand_local_mandatory_25() {
 // AliveResolution knob: decline (default) and replace
 // ---------------------------------------------------------------------------
 
+/// The initiator's reply to an `alive` status, as seen by the harness.
+#[derive(Debug, PartialEq, Eq)]
+enum AliveReply {
+    True,
+    False,
+}
+
 /// Spawn a harness that sends status "alive" and then, on "true", continues
 /// with a normal handshake. On "false" it closes the connection.
 ///
-/// Returns (SocketAddr, JoinHandle). The JoinHandle yields whether the
-/// harness received "true" (true) or "false" / EOF (false).
-fn spawn_alive_harness() -> (SocketAddr, JoinHandle<bool>) {
+/// Returns (SocketAddr, JoinHandle). The JoinHandle yields the initiator's
+/// reply to the "alive" status. Any I/O failure or malformed reply panics the
+/// harness thread, so joining it surfaces the failure.
+fn spawn_alive_harness() -> (SocketAddr, JoinHandle<AliveReply>) {
     let (listener, addr) = bind_loopback();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
@@ -2393,21 +2354,19 @@ fn spawn_alive_harness() -> (SocketAddr, JoinHandle<bool>) {
 
         // Read the reply: one status frame [len:u16][s][true|false].
         let mut rlen_buf = [0u8; 2];
-        if stream.read_exact(&mut rlen_buf).is_err() {
-            return false;
-        }
+        stream.read_exact(&mut rlen_buf).expect("read reply len");
         let rlen = u16::from_be_bytes(rlen_buf) as usize;
         let mut rbuf = vec![0u8; rlen];
-        if stream.read_exact(&mut rbuf).is_err() {
-            return false;
-        }
+        stream.read_exact(&mut rbuf).expect("read reply body");
         // rbuf: [s][true|false]
-        if rbuf.first().copied() != Some(b's') {
-            return false;
-        }
-        let accepted_reply = &rbuf[1..] == b"true";
+        assert_eq!(rbuf.first().copied(), Some(b's'), "reply must be a status");
+        let reply = match &rbuf[1..] {
+            b"true" => AliveReply::True,
+            b"false" => AliveReply::False,
+            other => panic!("unexpected reply to alive status: {other:?}"),
+        };
 
-        if accepted_reply {
+        if reply == AliveReply::True {
             // Initiator replied "true": continue with a full handshake.
             let challenge_bytes = build_send_challenge(
                 DFlags::default().bits(),
@@ -2421,18 +2380,19 @@ fn spawn_alive_harness() -> (SocketAddr, JoinHandle<bool>) {
 
             // Read challenge_reply.
             let mut rlen2 = [0u8; 2];
-            if stream.read_exact(&mut rlen2).is_err() {
-                return true;
-            }
+            stream
+                .read_exact(&mut rlen2)
+                .expect("read challenge_reply len");
             let rlen2_n = u16::from_be_bytes(rlen2) as usize;
             let mut rbuf2 = vec![0u8; rlen2_n];
-            if stream.read_exact(&mut rbuf2).is_err() {
-                return true;
-            }
+            stream
+                .read_exact(&mut rbuf2)
+                .expect("read challenge_reply body");
             // Extract initiator's challenge from [r][challenge:4][digest:16].
-            if rbuf2.len() < 5 || rbuf2[0] != b'r' {
-                return true;
-            }
+            assert!(
+                rbuf2.len() >= 5 && rbuf2[0] == b'r',
+                "expected a challenge_reply, got {rbuf2:?}"
+            );
             let init_challenge = u32::from_be_bytes([rbuf2[1], rbuf2[2], rbuf2[3], rbuf2[4]]);
             let ack_digest = test_digest(COOKIE, init_challenge);
             stream
@@ -2440,7 +2400,7 @@ fn spawn_alive_harness() -> (SocketAddr, JoinHandle<bool>) {
                 .expect("write ack after alive/true");
         }
 
-        accepted_reply
+        reply
     });
     (addr, handle)
 }
@@ -2467,9 +2427,9 @@ fn alive_resolution_decline_default_fails_with_connection_alive_declined() {
         "expected ConnectionAliveDeclined with Decline knob, got: {err}"
     );
 
-    let harness_accepted = harness_handle.join().expect("harness thread");
-    assert!(
-        !harness_accepted,
+    assert_eq!(
+        harness_handle.join().expect("harness thread"),
+        AliveReply::False,
         "harness must have received 'false' with Decline knob"
     );
 }
@@ -2494,9 +2454,9 @@ fn alive_resolution_replace_sends_true_and_completes_handshake() {
     assert_eq!(conn.peer().name, peer_name());
     assert_eq!(conn.peer().creation, HARNESS_CREATION);
 
-    let harness_accepted = harness_handle.join().expect("harness thread");
-    assert!(
-        harness_accepted,
+    assert_eq!(
+        harness_handle.join().expect("harness thread"),
+        AliveReply::True,
         "harness must have received 'true' with Replace knob"
     );
 }
@@ -2519,23 +2479,6 @@ fn alive_resolution_replace_sends_true_and_completes_handshake() {
 #[test]
 fn allow_simultaneous_short_challenge_reply_returns_auth_failed_not_panic() {
     use std::net::TcpStream;
-
-    // Standard send_name frame body: tag 'N' + flags:8 + creation:4 + namelen:2 + name.
-    fn build_test_send_name(flags: u64, name: &str) -> Vec<u8> {
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let creation: u32 = 1;
-        let mut body = Vec::new();
-        body.push(b'N');
-        body.extend_from_slice(&flags.to_be_bytes());
-        body.extend_from_slice(&creation.to_be_bytes());
-        body.extend_from_slice(&name_len.to_be_bytes());
-        body.extend_from_slice(name_bytes);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&body);
-        framed
-    }
 
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
@@ -2561,9 +2504,9 @@ fn allow_simultaneous_short_challenge_reply_returns_auth_failed_not_panic() {
 
     // Peer flags: full default set so mandatory checks pass.
     let peer_flags: u64 = DFlags::default().bits();
-    let send_name_frame = build_test_send_name(peer_flags, "initiator@127.0.0.1");
+    let send_name_frame = build_send_name_raw(peer_flags, 1, "initiator@127.0.0.1");
 
-    let _peer = thread::spawn(move || {
+    let peer = thread::spawn(move || {
         let mut stream = TcpStream::connect(listen_addr).expect("connect");
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -2599,8 +2542,13 @@ fn allow_simultaneous_short_challenge_reply_returns_auth_failed_not_panic() {
         reply_frame.extend_from_slice(&short_reply_body);
         stream.write_all(&reply_frame).expect("write short reply");
 
-        // Hold open so the acceptor can read and respond.
-        thread::sleep(Duration::from_millis(300));
+        // The acceptor rejects the reply and drops the connection: the peer
+        // sees EOF with nothing further on the wire.
+        let mut rest = Vec::new();
+        stream
+            .read_to_end(&mut rest)
+            .expect("read until the acceptor closes");
+        rest
     });
 
     let err = listener
@@ -2615,6 +2563,12 @@ fn allow_simultaneous_short_challenge_reply_returns_auth_failed_not_panic() {
             }
         ),
         "expected AuthFailed(ChallengeReply) for 18-byte body; got: {err}"
+    );
+
+    let after_reply = peer.join().expect("scripted peer");
+    assert!(
+        after_reply.is_empty(),
+        "the acceptor must send nothing after rejecting the reply; got {after_reply:?}"
     );
 }
 
@@ -2645,22 +2599,6 @@ fn allow_simultaneous_send_challenge_carries_full_local_flags() {
     // only the peer's small set. If it sends full local, the frame carries
     // the full local set -- which is the larger value and the correct one.
 
-    fn build_minimal_send_name(flags: u64, name: &str) -> Vec<u8> {
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let creation: u32 = 1;
-        let mut body = Vec::new();
-        body.push(b'N');
-        body.extend_from_slice(&flags.to_be_bytes());
-        body.extend_from_slice(&creation.to_be_bytes());
-        body.extend_from_slice(&name_len.to_be_bytes());
-        body.extend_from_slice(name_bytes);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&body);
-        framed
-    }
-
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
         HARNESS_CREATION,
@@ -2684,10 +2622,21 @@ fn allow_simultaneous_send_challenge_carries_full_local_flags() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
 
-    // Peer advertises only mandatory flags -- a strict subset of DFlags::default().
-    let peer_flags: u64 = DFlags::default().bits();
+    // Peer advertises only the mandatory flags, a strict subset of the local
+    // set, so the negotiated intersection differs from the full local set.
+    let peer_flags: u64 = erly_dist::DFLAG_DIST_MANDATORY;
+    assert_eq!(
+        peer_flags & local_flags.bits(),
+        peer_flags,
+        "test premise: peer flags are a subset of local flags"
+    );
+    assert_ne!(
+        peer_flags,
+        local_flags.bits(),
+        "test premise: peer flags are a STRICT subset of local flags"
+    );
 
-    let send_name_frame = build_minimal_send_name(peer_flags, "initiator@127.0.0.1");
+    let send_name_frame = build_send_name_raw(peer_flags, 1, "initiator@127.0.0.1");
     let captured_challenge_flags = Arc::new(Mutex::new(None::<u64>));
     let captured_clone = captured_challenge_flags.clone();
 
@@ -2781,70 +2730,15 @@ fn allow_simultaneous_send_challenge_carries_full_local_flags() {
 // compute_digest must use Latin-1 (one byte per codepoint)
 // ---------------------------------------------------------------------------
 
-/// The MD5 digest for a cookie containing codepoints in 0x80..=0xFF must match
-/// OTP's Latin-1 encoding (one byte per codepoint), not UTF-8 (two bytes).
-///
-/// OTP gen_digest: `erlang:md5([atom_to_list(Cookie)|integer_to_list(Challenge)])`.
-/// atom_to_list returns codepoints; erlang:md5 on an iolist treats each integer
-/// as a single byte. A cookie like "a\u{e9}b" encodes as [0x61, 0xE9, 0x62]
-/// in Latin-1 but as [0x61, 0xC3, 0xA9, 0x62] in UTF-8.
-///
-/// Fail-when-reverted: using `cookie.as_bytes()` (UTF-8) produces a different
-/// MD5 than the Latin-1 reference computed below, and the assertion fails.
-#[test]
-fn compute_digest_uses_latin1_not_utf8() {
-    use md5::{Digest as _, Md5};
-
-    // Cookie with e-acute (U+00E9 = 0xE9), codepoint in 0x80..=0xFF range.
-    // Latin-1 encoding: [0xE9] (one byte). UTF-8 encoding: [0xC3, 0xA9] (two bytes).
-    let cookie = "a\u{e9}b";
-    let challenge: u32 = 12345;
-
-    // Reference: OTP Latin-1 encoding -- one byte per codepoint.
-    let mut ref_hasher = Md5::new();
-    for ch in cookie.chars() {
-        ref_hasher.update([ch as u8]);
-    }
-    ref_hasher.update(challenge.to_string().as_bytes());
-    let latin1_digest: [u8; 16] = ref_hasher.finalize().into();
-
-    // UTF-8 encoding (what the old code produced) -- should DIFFER from Latin-1.
-    let mut utf8_hasher = Md5::new();
-    utf8_hasher.update(cookie.as_bytes());
-    utf8_hasher.update(challenge.to_string().as_bytes());
-    let utf8_digest: [u8; 16] = utf8_hasher.finalize().into();
-
-    // Confirm the two differ (otherwise the test would be vacuous).
-    assert_ne!(
-        latin1_digest, utf8_digest,
-        "Latin-1 and UTF-8 digests for cookie with 0xE9 codepoint must differ; \
-         both produced {latin1_digest:02X?} -- the test premise is wrong"
-    );
-
-    // compute_digest must return the Latin-1 result.
-    // We call it via the internal path (the same function used by the AllowSimultaneous
-    // acceptor). Since compute_digest is pub(crate), we test it indirectly by running
-    // a full AllowSimultaneous handshake where the harness uses the OTP Latin-1
-    // formula to compute the expected digest. The handshake should succeed when erly
-    // uses Latin-1 and fail when it uses UTF-8.
-    //
-    // Direct unit test via raw bytes is simpler: encode the expect digest directly.
-    // The internal compute_digest function is tested via the handshake integration path
-    // in `allow_simultaneous_latin1_cookie_handshake_succeeds` below.
-
-    // Verify reference vs UTF-8 mismatch (establishes that the test would catch a
-    // revert to UTF-8):
-    assert_ne!(
-        latin1_digest, utf8_digest,
-        "test premise: Latin-1 and UTF-8 digests must differ for this cookie"
-    );
-}
-
 /// Full AllowSimultaneous handshake with a Latin-1 cookie (codepoint in 0x80..=0xFF).
 ///
-/// The harness computes the expected digest using OTP's Latin-1 formula
-/// (one byte per codepoint). The acceptor must also use Latin-1 to produce a
-/// matching digest; if it uses UTF-8 the digest mismatch returns AuthFailed.
+/// OTP's `gen_digest` feeds the cookie one byte per codepoint (Latin-1), so a
+/// cookie like "a\u{e9}b" hashes as [0x61, 0xE9, 0x62], not the UTF-8
+/// [0x61, 0xC3, 0xA9, 0x62]. The harness computes the expected digests using
+/// that Latin-1 formula. The acceptor must also use Latin-1: it verifies the
+/// peer's challenge_reply digest (mismatch returns AuthFailed) and the peer
+/// verifies the acceptor's challenge_ack digest on its own thread, which is
+/// joined so its assertions count.
 ///
 /// Fail-when-reverted: restoring `h.update(cookie.as_bytes())` in compute_digest
 /// causes the acceptor to produce a wrong digest; the harness sends AuthFailed
@@ -2856,22 +2750,6 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
     // Cookie with a Latin-1 codepoint (e-acute, U+00E9 = 0xE9).
     const LATIN1_COOKIE: &str = "testcook\u{e9}e";
 
-    fn build_send_name_frame(flags: u64, name: &str) -> Vec<u8> {
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let creation: u32 = 1;
-        let mut body = Vec::new();
-        body.push(b'N');
-        body.extend_from_slice(&flags.to_be_bytes());
-        body.extend_from_slice(&creation.to_be_bytes());
-        body.extend_from_slice(&name_len.to_be_bytes());
-        body.extend_from_slice(name_bytes);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&body);
-        framed
-    }
-
     fn latin1_digest(cookie: &str, challenge: u32) -> [u8; 16] {
         use md5::{Digest as _, Md5};
         let mut h = Md5::new();
@@ -2880,6 +2758,17 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
         }
         h.update(challenge.to_string().as_bytes());
         h.finalize().into()
+    }
+
+    // Premise: Latin-1 and UTF-8 digests differ for this cookie, so the
+    // handshake below can only succeed if production uses Latin-1.
+    {
+        use md5::{Digest as _, Md5};
+        let mut utf8 = Md5::new();
+        utf8.update(LATIN1_COOKIE.as_bytes());
+        utf8.update(12345u32.to_string().as_bytes());
+        let utf8: [u8; 16] = utf8.finalize().into();
+        assert_ne!(latin1_digest(LATIN1_COOKIE, 12345), utf8);
     }
 
     let local = HandshakeIdentity::new(
@@ -2905,9 +2794,11 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
 
-    let send_name_frame = build_send_name_frame(DFlags::default().bits(), "initiator@127.0.0.1");
+    let send_name_frame = build_send_name_raw(DFlags::default().bits(), 1, "initiator@127.0.0.1");
 
-    let _peer = thread::spawn(move || {
+    // The peer thread returns the ack it received and the Latin-1 ack it
+    // expects, so the comparison happens on the test thread after the join.
+    let peer = thread::spawn(move || {
         let mut stream = TcpStream::connect(listen_addr).expect("connect");
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -2916,27 +2807,19 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
 
         // Drain status.
         let mut slen = [0u8; 2];
-        if stream.read_exact(&mut slen).is_err() {
-            return;
-        }
-        let sn = u16::from_be_bytes(slen) as usize;
-        let mut sbuf = vec![0u8; sn];
-        let _ = stream.read_exact(&mut sbuf);
+        stream.read_exact(&mut slen).expect("read status len");
+        let mut sbuf = vec![0u8; u16::from_be_bytes(slen) as usize];
+        stream.read_exact(&mut sbuf).expect("read status body");
 
         // Read send_challenge.
         let mut clen = [0u8; 2];
-        if stream.read_exact(&mut clen).is_err() {
-            return;
-        }
-        let cn = u16::from_be_bytes(clen) as usize;
-        let mut cbuf = vec![0u8; cn];
-        if stream.read_exact(&mut cbuf).is_err() {
-            return;
-        }
-
-        if cbuf.len() < 13 || cbuf[0] != b'N' {
-            return;
-        }
+        stream.read_exact(&mut clen).expect("read challenge len");
+        let mut cbuf = vec![0u8; u16::from_be_bytes(clen) as usize];
+        stream.read_exact(&mut cbuf).expect("read challenge body");
+        assert!(
+            cbuf.len() >= 13 && cbuf[0] == b'N',
+            "expected a send_challenge, got {cbuf:?}"
+        );
         let acceptor_challenge = u32::from_be_bytes(cbuf[9..13].try_into().expect("4 bytes"));
 
         // Use OTP Latin-1 formula to compute challenge_reply digest.
@@ -2952,42 +2835,35 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
         reply_frame.extend_from_slice(&reply_body);
         stream.write_all(&reply_frame).expect("write reply");
 
-        // The acceptor should reply with challenge_ack using the Latin-1 digest.
+        // The acceptor replies with a challenge_ack using the Latin-1 digest.
         let mut ack_len = [0u8; 2];
-        if stream.read_exact(&mut ack_len).is_err() {
-            return;
-        }
-        let an = u16::from_be_bytes(ack_len) as usize;
-        let mut abuf = vec![0u8; an];
-        if stream.read_exact(&mut abuf).is_err() {
-            return;
-        }
+        stream.read_exact(&mut ack_len).expect("read ack len");
+        let mut abuf = vec![0u8; u16::from_be_bytes(ack_len) as usize];
+        stream.read_exact(&mut abuf).expect("read ack body");
 
-        // Verify the ack digest matches what we expect.
-        if abuf.len() >= 17 && abuf[0] == b'a' {
-            let expected_ack = latin1_digest(LATIN1_COOKIE, initiator_challenge);
-            let received_ack: [u8; 16] = abuf[1..17].try_into().expect("16 bytes");
-            assert_eq!(
-                received_ack, expected_ack,
-                "challenge_ack digest must use Latin-1 encoding; \
-                 if UTF-8, the 0xE9 codepoint would be encoded as 0xC3 0xA9"
-            );
-        }
-
-        thread::sleep(Duration::from_millis(200));
+        (abuf, latin1_digest(LATIN1_COOKIE, initiator_challenge))
     });
 
     // The handshake must succeed (both sides using Latin-1 formula agree).
     listener
         .accept_with_timeout(Duration::from_secs(5))
         .expect("AllowSimultaneous handshake with Latin-1 cookie must succeed");
+
+    let (ack_frame, expected_ack) = peer.join().expect("scripted peer");
+    let mut expected_frame = vec![b'a'];
+    expected_frame.extend_from_slice(&expected_ack);
+    assert_eq!(
+        ack_frame, expected_frame,
+        "challenge_ack digest must use Latin-1 encoding; \
+         if UTF-8, the 0xE9 codepoint would be encoded as 0xC3 0xA9"
+    );
 }
 
 // ---------------------------------------------------------------------------
 // AllowSimultaneous must reject peers missing mandatory flags
 // ---------------------------------------------------------------------------
 
-/// A peer that omits mandatory flags (Handshake23) on the AllowSimultaneous
+/// A peer that omits a mandatory flag (UnlinkId) on the AllowSimultaneous
 /// path must be rejected with `MissingMandatoryFlags`, matching the normal
 /// Accept path behaviour.
 ///
@@ -2997,27 +2873,6 @@ fn allow_simultaneous_latin1_cookie_handshake_succeeds() {
 #[test]
 fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
     use std::net::TcpStream;
-
-    // Build a send_name frame omitting Handshake23 (0x1000000) and UnlinkId (0x2000000).
-    // Include enough flags to avoid early parse failures but not the full mandatory set.
-    fn build_send_name_no_mandatory(name: &str) -> Vec<u8> {
-        // All of DFlags::default() minus Handshake23 and UnlinkId.
-        let flags: u64 =
-            DFlags::default().bits() & !DFlag::Handshake23.bits() & !DFlag::UnlinkId.bits();
-        let name_bytes = name.as_bytes();
-        let name_len = name_bytes.len() as u16;
-        let creation: u32 = 1;
-        let mut body = Vec::new();
-        body.push(b'N');
-        body.extend_from_slice(&flags.to_be_bytes());
-        body.extend_from_slice(&creation.to_be_bytes());
-        body.extend_from_slice(&name_len.to_be_bytes());
-        body.extend_from_slice(name_bytes);
-        let mut framed = Vec::new();
-        framed.extend_from_slice(&(body.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&body);
-        framed
-    }
 
     let local = HandshakeIdentity::new(
         NodeName::parse("acceptor@127.0.0.1").expect("valid"),
@@ -3034,7 +2889,15 @@ fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
     let listen_addr = listener.local_addr();
     listener.set_accept_predicate(Box::new(|_| AcceptDecision::AllowSimultaneous));
 
-    let send_name_frame = build_send_name_no_mandatory("initiator@127.0.0.1");
+    // Peer flags: the default set without UnlinkId. Handshake23 is also
+    // cleared, but the digest shorthand (still set) expands it back, exactly as
+    // OTP's expand_mandatory_25_flag does (dist_util.erl:210), so UnlinkId (an
+    // OTP 26 mandatory flag outside the shorthand) is the only missing flag.
+    let peer_flags = DFlags::default()
+        .clear(DFlag::Handshake23)
+        .clear(DFlag::UnlinkId)
+        .bits();
+    let send_name_frame = build_send_name_raw(peer_flags, 1, "initiator@127.0.0.1");
 
     let _peer = thread::spawn(move || {
         let mut stream = TcpStream::connect(listen_addr).expect("connect");
@@ -3049,14 +2912,15 @@ fn allow_simultaneous_rejects_peer_missing_mandatory_flags() {
         .accept_with_timeout(Duration::from_secs(5))
         .expect_err("peer missing mandatory flags must be rejected");
 
-    // Must get MissingMandatoryFlags or PeerStatusNotAllowed -- not a handshake success.
-    assert!(
-        matches!(
-            err,
-            DistBlockingError::MissingMandatoryFlags { .. }
-                | DistBlockingError::PeerStatusNotAllowed
-        ),
-        "expected MissingMandatoryFlags or PeerStatusNotAllowed; got: {err}"
+    let missing = match err {
+        DistBlockingError::MissingMandatoryFlags { missing } => missing,
+        other => panic!("expected MissingMandatoryFlags; got: {other}"),
+    };
+    assert_eq!(
+        missing.bits(),
+        DFlag::UnlinkId.bits(),
+        "only UnlinkId is missing after the digest shorthand expands; got {:#x}",
+        missing.bits()
     );
 }
 
