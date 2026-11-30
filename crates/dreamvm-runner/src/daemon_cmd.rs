@@ -44,8 +44,11 @@ use erlexec::{
 pub(crate) use erlexec::{
     erl_shim_wants_shell, normalize_erlexec_mode_flags, prepare_erlexec_args,
 };
+use init_args::{
+    boot_option_operand, effective_boot_operand, host_part_for_bare_name, invoked_program_name,
+    resolve_named_boot,
+};
 pub(crate) use init_args::{extract_boot_flag, extract_boot_var_flags};
-use init_args::{host_part_for_bare_name, invoked_program_name, resolve_boot_value};
 use signals::{
     BootSigterm, UnreceivedSigterm, daemon_crash_reason, install_oom_hook, set_boot_sigterm,
     set_otp_boot_dispositions, trap_daemon_operator_signals, trap_interrupt,

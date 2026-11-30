@@ -95,6 +95,50 @@ fn configfd_launcher_matches_otp_order_and_init_argument() {
     );
 }
 
+/// init appends `.boot` to every `-boot` operand, so `-boot DIR/custom.boot`
+/// reads `DIR/custom.boot.boot` (`init.erl` `get_boot/2`). The descriptor
+/// configuration must resolve against that same file in both runtimes.
+#[test]
+fn configfd_resolves_a_suffixed_boot_operand_as_init_does() {
+    let Some(root) = support::otp_root() else {
+        eprintln!("skip OTP comparison: requires the mise-pinned Erlang");
+        return;
+    };
+    let otp = support::tool_bin(&root, "erl");
+    for (binary, prefix) in [(otp, &[][..]), (support::dream_bin(), &["erl"][..])] {
+        let directory = support::tempdir("configfd-suffixed-boot");
+        std::fs::copy(
+            root.join("bin/start.boot"),
+            directory.join("custom.boot.boot"),
+        )
+        .expect("copy the pinned start.boot");
+        let config_path = directory.join("empty.config");
+        std::fs::write(&config_path, "[].\n").expect("write descriptor configuration");
+        let config = std::fs::File::open(&config_path).expect("open descriptor configuration");
+        rustix::io::fcntl_setfd(&config, rustix::io::FdFlags::empty())
+            .expect("make descriptor inheritable");
+
+        let mut command = Command::new(&binary);
+        command
+            .args(prefix)
+            .arg("-boot")
+            .arg(directory.join("custom.boot"))
+            .args(["-noshell", "-configfd"])
+            .arg(config.as_raw_fd().to_string())
+            .args(["-eval", "io:format(\"BOOT_READY~n\"),erlang:halt()."])
+            .env("RUST_LOG", "off");
+        let run = support::run_bounded(command, Duration::from_secs(20));
+        assert!(
+            run.status.success() && run.stdout.contains("BOOT_READY"),
+            "{} did not boot from custom.boot.boot: {:?}\nstdout:\n{}\nstderr:\n{}",
+            binary.display(),
+            run.status,
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
 // A launcher can wait before evaluating any BEAM expression. Keep that leg
 // bounded independently of nextest, and retain both streams on a boot failure.
 fn run_kernel_config(binary: &Path, prefix: &[&str], configs: &[&str], flags: &[&str]) -> Output {

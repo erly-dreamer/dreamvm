@@ -333,16 +333,26 @@ pub(super) fn configfd_boot_context(
     args: &DaemonArgs,
     bundle: &dreamvm_core_code::RuntimeBundle,
 ) -> Result<(PathBuf, Option<dreamvm_core_code::EmbeddedArchive>), DaemonError> {
-    if let Some(path) = args.boot.as_deref()
-        && path.is_file()
-    {
-        return Ok((
-            path.parent()
-                .unwrap_or_else(|| Path::new("."))
-                .to_path_buf(),
-            None,
-        ));
-    }
+    // Find the file init itself reads (`init.erl` `get_boot/2`): it appends
+    // `.boot` to the operand and reads that path, then falls back to
+    // `<root>/bin/<operand>.boot`; `$ROOT/NAME` names the fallback form.
+    let operand = effective_boot_operand(args).unwrap_or_else(|| "start".to_owned());
+    let named = match operand.strip_prefix("$ROOT/") {
+        Some(name) => name,
+        None => {
+            let direct = PathBuf::from(format!("{operand}.boot"));
+            if direct.is_file() {
+                return Ok((
+                    direct
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf(),
+                    None,
+                ));
+            }
+            operand.as_str()
+        }
+    };
 
     let cfg_otp_root = super::config::load_unified_for_runtime(
         args.config.as_deref(),
@@ -363,14 +373,9 @@ pub(super) fn configfd_boot_context(
         })?
     });
     let otp = resolve_otp_source(args, cfg_otp_root.as_deref(), bundle)?;
-    let raw = args
-        .boot
-        .as_deref()
-        .and_then(Path::to_str)
-        .unwrap_or("start");
-    let boot = resolve_boot_value(raw, &otp).ok_or_else(|| {
+    let boot = resolve_named_boot(named, &otp).ok_or_else(|| {
         DaemonError::exception(format!(
-            "-configfd: cannot resolve boot script {raw:?} for relative include paths"
+            "-configfd: cannot resolve boot script {operand:?} for relative include paths"
         ))
     })?;
     let dir = boot

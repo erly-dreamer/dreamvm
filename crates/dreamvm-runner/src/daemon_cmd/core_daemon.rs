@@ -1088,9 +1088,7 @@ fn assemble_core_init_args(
     if !has_flag(&pairs, "boot")
         && let Some(boot) = &args.boot
     {
-        let boot = boot.to_string_lossy();
-        let name = boot.strip_suffix(".boot").unwrap_or(&boot);
-        pairs.push(("-boot".to_owned(), vec![name.to_owned()]));
+        pairs.push(("-boot".to_owned(), vec![boot_option_operand(boot)]));
     }
     let given_boot_vars = extract_boot_var_flags(
         &pairs

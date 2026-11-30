@@ -41,30 +41,22 @@ pub(crate) fn extract_boot_var_flags(tokens: &[String]) -> Vec<String> {
     out
 }
 
-/// Resolve a `-boot` value to a concrete `.boot` file path, mirroring
-/// OTP's `init.erl::get_boot/2` resolution.
-pub(super) fn resolve_boot_value(value: &str, otp: &OtpSource) -> Option<PathBuf> {
-    if let Some(rest) = value.strip_prefix("$ROOT/") {
-        return resolve_named_boot(rest, otp);
-    }
-
-    let as_given = if value.ends_with(".boot") {
-        PathBuf::from(value)
-    } else {
-        PathBuf::from(format!("{value}.boot"))
-    };
-    if as_given.is_file() {
-        return Some(as_given);
-    }
-
-    let base = value.strip_suffix(".boot").unwrap_or(value);
-    resolve_named_boot(base, otp)
+/// The `-boot` operand init receives for this launch: an erlexec `-boot`
+/// verbatim, otherwise DREAM's `--boot FILE` without its `.boot` suffix.
+pub(super) fn effective_boot_operand(args: &DaemonArgs) -> Option<String> {
+    extract_boot_flag(&args.erl_flags).or_else(|| args.boot.as_deref().map(boot_option_operand))
 }
 
-/// Resolve a named boot (`no_dot_erlang`, `start_clean`, ...) to a concrete
-/// `.boot` path under `<root>/bin`, for either OTP source.
+/// The init `-boot` operand for DREAM's `--boot FILE`, which names the file
+/// itself while init appends `.boot` to its operand.
+pub(super) fn boot_option_operand(path: &Path) -> String {
+    let boot = path.to_string_lossy();
+    boot.strip_suffix(".boot").unwrap_or(&boot).to_owned()
+}
+
+/// Resolve `<root>/bin/<base>.boot`, init's fallback for a `-boot` operand,
+/// for either OTP source.
 pub(super) fn resolve_named_boot(base: &str, otp: &OtpSource) -> Option<PathBuf> {
-    let base = base.strip_suffix(".boot").unwrap_or(base);
     let rel = format!("bin/{base}.boot");
     match otp {
         OtpSource::OnDisk(root) => {
