@@ -39,23 +39,19 @@
 //!   `LiveVm::boot_test_otp`).
 //! - `elixir`: discovered OTP and Elixir code path (`Vm::boot_test_elixir` /
 //!   `LiveVm::boot_test_elixir`).
-//! - `sim`, `schedulers = N`, `seeds = K`: deterministic multi-seed execution
-//!   on `&mut SimVm`. Return `()` for assertion-only bodies, any
-//!   `T: PartialEq + Debug` to assert cross-seed value equality, or
-//!   `Result<T, E>` to propagate errors and assert cross-seed equality on
-//!   `Ok`. A one-parameter `Result` alias (e.g. `io::Result<T>`) takes the
-//!   same deterministic loop, but its `Err` fails the test by panicking
-//!   instead of propagating, because the outer `#[test]` stays
-//!   unit-returning.
+//! - `sim`, `schedulers = N` (1 to 1024), `seeds = K`: deterministic
+//!   multi-seed execution on `&mut SimVm`. Return `()` for assertion-only
+//!   bodies. Any other return type must be a `Result<T, E>` (or an alias of
+//!   one): an `Err` fails the test, and the `Ok` values are asserted equal
+//!   across seeds. Add `value` to compare a non-`Result` return
+//!   `T: PartialEq + Debug` across seeds instead.
 //!
-//! Return-type spelling picks the mode: a final path segment named `Result` is
-//! treated as fallible, so a differently named alias of `Result` takes the
-//! value path and its `Err` is compared like any other value. The generated
-//! function replaces the original, so the body cannot call itself.
+//! The generated function replaces the original: a `&mut Vm`/`&mut LiveVm`
+//! body runs in a closure, and a `&mut SimVm` body becomes a local function
+//! of the same name that the harness calls once per seed.
 //!
-//! `#[should_panic]` is rejected with `&mut SimVm`, and must carry
-//! `expected = "..."` with `&mut LiveVm` or `otp`/`elixir`, because a panic
-//! in VM setup would otherwise satisfy it.
+//! `#[should_panic]` is accepted only on a plain `&mut Vm` test. VM setup and
+//! seed replay run outside the body, so a panic there would satisfy it.
 //!
 //! # Main entry points
 //!
@@ -81,10 +77,7 @@ use quote::quote;
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{
-    FnArg, GenericArgument, Ident, ItemFn, LitInt, Pat, PathArguments, ReturnType, Token, Type,
-    parse_macro_input,
-};
+use syn::{FnArg, Ident, ItemFn, LitInt, Pat, ReturnType, Token, Type, parse_macro_input};
 
 const DEFAULT_SIM_SCHEDULERS: usize = 4;
 const DEFAULT_SIM_SEEDS: usize = 4;
@@ -128,14 +121,16 @@ enum TargetKind {
     SimVm,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct TestArgs {
     mode: Option<(EnvMode, Span)>,
     schedulers: Option<(usize, Span)>,
     seeds: Option<(usize, Span)>,
+    value: Option<Span>,
 }
 
 enum TestArgItem {
+    Value(Span),
     Mode(EnvMode, Span),
     Schedulers(usize, Span),
     Seeds(usize, Span),
@@ -179,12 +174,13 @@ impl Parse for TestArgItem {
                 "otp" => EnvMode::Otp,
                 "elixir" => EnvMode::Elixir,
                 "sim" => EnvMode::Sim,
+                "value" => return Ok(Self::Value(ident.span())),
                 _ => {
                     return Err(syn::Error::new(
                         ident.span(),
                         format!(
                             "unknown #[dreamvm_test::test] option `{name}`; expected one of \
-                             `otp`, `elixir`, `sim`, `schedulers = N`, or `seeds = K`"
+                             `otp`, `elixir`, `sim`, `value`, `schedulers = N`, or `seeds = K`"
                         ),
                     ));
                 }
@@ -203,6 +199,15 @@ impl Parse for TestArgs {
         let items = Punctuated::<TestArgItem, Token![,]>::parse_terminated(input)?;
         for item in items {
             match item {
+                TestArgItem::Value(span) => {
+                    if args.value.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `value` option in #[dreamvm_test::test]",
+                        ));
+                    }
+                    args.value = Some(span);
+                }
                 TestArgItem::Mode(mode, span) => {
                     if args.mode.is_some() {
                         return Err(syn::Error::new(
@@ -316,6 +321,12 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
                     "`seeds` is only valid with a `&mut SimVm` parameter",
                 ));
             }
+            if let Some(span) = args.value {
+                return Err(syn::Error::new(
+                    span,
+                    "`value` is only valid with a `&mut SimVm` parameter",
+                ));
+            }
             let boot_fn = match args.mode {
                 None => quote! { boot_test },
                 Some((EnvMode::Otp, _)) => quote! { boot_test_otp },
@@ -353,58 +364,35 @@ fn expand(args: TestArgs, func: ItemFn) -> Result<proc_macro2::TokenStream, syn:
             let schedulers = args.schedulers.map_or(DEFAULT_SIM_SCHEDULERS, |(n, _)| n);
             let seeds = args.seeds.map_or(DEFAULT_SIM_SEEDS, |(n, _)| n);
 
-            if let ReturnType::Type(_, ty) = output
-                && matches!(ty.as_ref(), Type::ImplTrait(_))
-            {
+            // The body becomes a local function so its return type sits in
+            // function position, where `impl Trait` is legal and the name
+            // stays callable. The outer libtest item always returns `()`.
+            let unit = is_unit_return(output);
+            if let (Some(span), true) = (args.value, unit) {
                 return Err(syn::Error::new(
-                    ty.span(),
-                    "a `&mut SimVm` test cannot return `impl Trait`; return a concrete \
-                     `PartialEq + Debug` type so the value can be compared across seeds",
+                    span,
+                    "`value` needs a non-unit return type to compare across seeds",
                 ));
             }
-            match classify_sim_return(output) {
-                SimReturn::Unit => Ok(quote! {
-                    #[test]
-                    #(#attrs)*
-                    #vis fn #ident() {
-                        #facade::SimVm::boot_test(#schedulers, #seeds, |#vm_pat: #vm_ty| #block)
-                    }
-                }),
-                SimReturn::Value(ty) => Ok(quote! {
-                    #[test]
-                    #(#attrs)*
-                    #vis fn #ident() {
-                        let _ = #facade::SimVm::boot_test_value(
-                            #schedulers,
-                            #seeds,
-                            |#vm_pat: #vm_ty| -> #ty #block,
-                        );
-                    }
-                }),
-                SimReturn::ResultWithErr(ty, err_ty) => Ok(quote! {
-                    #[test]
-                    #(#attrs)*
-                    #vis fn #ident() -> ::std::result::Result<(), #err_ty> {
-                        #facade::SimVm::boot_test_result(
-                            #schedulers,
-                            #seeds,
-                            |#vm_pat: #vm_ty| -> #ty #block,
-                        )
-                    }
-                }),
-                SimReturn::ResultAlias(ty) => Ok(quote! {
-                    #[test]
-                    #(#attrs)*
-                    #vis fn #ident() {
-                        #facade::SimVm::boot_test_result(
-                            #schedulers,
-                            #seeds,
-                            |#vm_pat: #vm_ty| -> #ty #block,
-                        )
+            let body = quote! { fn #ident(#vm_pat: #vm_ty) #output #block };
+            let driver = if unit {
+                quote! { #facade::SimVm::boot_test(#schedulers, #seeds, #ident); }
+            } else if args.value.is_some() {
+                quote! { let _ = #facade::SimVm::boot_test_value(#schedulers, #seeds, #ident); }
+            } else {
+                quote! {
+                    #facade::SimVm::boot_test_result(#schedulers, #seeds, #ident)
                         .expect("simulated test returned Err");
-                    }
-                }),
-            }
+                }
+            };
+            Ok(quote! {
+                #[test]
+                #(#attrs)*
+                #vis fn #ident() {
+                    #body
+                    #driver
+                }
+            })
         }
     }
 }
@@ -425,9 +413,9 @@ fn facade_path_for(found: Option<FoundCrate>) -> proc_macro2::TokenStream {
     quote!(::#ident)
 }
 
-/// `should_panic` on the outer libtest item cannot tell a panic in the VM
-/// setup (or an aborted seed replay) from the assertion under test, so only
-/// a message-qualified expectation on the stateless `Vm` is accepted.
+/// `should_panic` applies to the outer libtest item, so it cannot tell a panic
+/// in VM setup (or an aborted seed replay) from the assertion under test. Only
+/// the stateless `Vm`, which has no setup that can panic, accepts it.
 fn check_should_panic(
     attrs: &[syn::Attribute],
     target: TargetKind,
@@ -436,62 +424,23 @@ fn check_should_panic(
     let Some(attr) = attrs.iter().find(|a| a.path().is_ident("should_panic")) else {
         return Ok(());
     };
-    if target == TargetKind::SimVm {
-        return Err(syn::Error::new(
-            attr.span(),
-            "`#[should_panic]` is not supported with `&mut SimVm`: a panic on the first \
-             seed would end the replay early. Assert the failure inside the body instead, \
-             e.g. with `std::panic::catch_unwind`",
-        ));
+    if target == TargetKind::Vm && mode.is_none() {
+        return Ok(());
     }
-    let qualified = matches!(&attr.meta, syn::Meta::List(list)
-        if list.tokens.to_string().contains("expected"));
-    if !qualified && (target == TargetKind::LiveVm || mode.is_some()) {
-        return Err(syn::Error::new(
-            attr.span(),
-            "a bare `#[should_panic]` would also pass when VM setup panics; \
-             write `#[should_panic(expected = \"...\")]` with the message the body panics with",
-        ));
-    }
-    Ok(())
+    Err(syn::Error::new(
+        attr.span(),
+        "`#[should_panic]` is not supported here: VM setup (or a simulated seed replay) \
+         runs outside the test body, and a panic there would satisfy it. Use it on a \
+         plain `&mut Vm` test, or assert the failure inside the body, e.g. with \
+         `std::panic::catch_unwind`",
+    ))
 }
 
-enum SimReturn<'a> {
-    Unit,
-    Value(&'a Type),
-    ResultWithErr(&'a Type, &'a Type),
-    ResultAlias(&'a Type),
-}
-
-fn classify_sim_return(output: &ReturnType) -> SimReturn<'_> {
-    let ReturnType::Type(_, ty) = output else {
-        return SimReturn::Unit;
-    };
-    if let Type::Tuple(tuple) = ty.as_ref()
-        && tuple.elems.is_empty()
-    {
-        return SimReturn::Unit;
+fn is_unit_return(output: &ReturnType) -> bool {
+    match output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => matches!(ty.as_ref(), Type::Tuple(t) if t.elems.is_empty()),
     }
-    if let Type::Path(path) = ty.as_ref()
-        && let Some(last) = path.path.segments.last()
-        && last.ident == "Result"
-    {
-        if let PathArguments::AngleBracketed(ref angle) = last.arguments {
-            let type_args: Vec<&Type> = angle
-                .args
-                .iter()
-                .filter_map(|arg| match arg {
-                    GenericArgument::Type(ty) => Some(ty),
-                    _ => None,
-                })
-                .collect();
-            if type_args.len() == 2 {
-                return SimReturn::ResultWithErr(ty.as_ref(), type_args[1]);
-            }
-        }
-        return SimReturn::ResultAlias(ty.as_ref());
-    }
-    SimReturn::Value(ty.as_ref())
 }
 
 fn classify_vm_type(ty: &Type) -> Result<TargetKind, syn::Error> {
@@ -581,12 +530,7 @@ mod tests {
             ),
         ];
         for (args, item, expected) in cases {
-            let parsed_args = TestArgs {
-                mode: args.mode,
-                schedulers: args.schedulers,
-                seeds: args.seeds,
-            };
-            let tokens = expand(parsed_args, item.clone())
+            let tokens = expand(args.clone(), item.clone())
                 .expect("mode must expand")
                 .to_string();
             assert!(
@@ -596,62 +540,98 @@ mod tests {
         }
     }
 
+    fn sim_tokens(args: TestArgs, item: ItemFn) -> String {
+        expand(args, item).expect("sim test expands").to_string()
+    }
+
     #[test]
-    fn expands_sim_return_shapes_for_unit_value_and_result() {
-        let unit_tokens = expand(
+    fn sim_return_mode_follows_the_explicit_option_not_the_type_name() {
+        let unit = sim_tokens(
             parse_quote!(sim, schedulers = 2, seeds = 5),
             parse_quote!(
-                fn t(sim: &mut SimVm) {
-                    let _ = sim;
-                }
+                fn t(sim: &mut SimVm) {}
             ),
-        )
-        .expect("unit sim expands")
-        .to_string();
-        assert!(
-            unit_tokens.contains("SimVm :: boot_test (2usize , 5usize"),
-            "{unit_tokens}"
         );
+        assert!(unit.contains("boot_test (2usize , 5usize , t)"), "{unit}");
 
-        let value_tokens = expand(
-            parse_quote!(schedulers = 4, seeds = 8),
-            parse_quote!(
-                fn t(sim: &mut SimVm) -> i64 {
-                    let _ = sim;
-                    42
-                }
-            ),
-        )
-        .expect("value sim expands")
-        .to_string();
-        assert!(
-            value_tokens.contains("SimVm :: boot_test_value (4usize , 8usize"),
-            "{value_tokens}"
-        );
-        assert!(
-            !value_tokens.contains("fn t () -> i64"),
-            "outer #[test] must return (), got: {value_tokens}"
-        );
+        // No `value` option: any non-unit return is a fallible outcome, whatever
+        // it is spelled, so an alias of `Result` cannot hide an `Err`.
+        for ret in [
+            parse_quote!(Result<i64, E>),
+            parse_quote!(Outcome),
+            parse_quote!(io::Result<i64>),
+        ] {
+            let ret: syn::Type = ret;
+            let tokens = sim_tokens(
+                TestArgs::default(),
+                parse_quote!(
+                    fn t(sim: &mut SimVm) -> #ret {
+                        todo!()
+                    }
+                ),
+            );
+            assert!(tokens.contains("boot_test_result"), "{tokens}");
+            assert!(
+                tokens.contains("expect (\"simulated test returned Err\")"),
+                "{tokens}"
+            );
+            assert!(!tokens.contains("boot_test_value"), "{tokens}");
+        }
 
-        let result_tokens = expand(
-            parse_quote!(sim, seeds = 3),
+        // `value` compares outcomes, including a nominal type named `Result`.
+        for ret in [parse_quote!(i64), parse_quote!(Result)] {
+            let ret: syn::Type = ret;
+            let tokens = sim_tokens(
+                parse_quote!(value),
+                parse_quote!(
+                    fn t(sim: &mut SimVm) -> #ret {
+                        todo!()
+                    }
+                ),
+            );
+            assert!(tokens.contains("boot_test_value"), "{tokens}");
+            assert!(!tokens.contains("boot_test_result"), "{tokens}");
+        }
+    }
+
+    #[test]
+    fn sim_body_is_a_local_function_so_opaque_returns_stay_legal() {
+        let tokens = sim_tokens(
+            parse_quote!(value),
             parse_quote!(
-                fn t(sim: &mut SimVm) -> Result<i64, dreamvm_test::TestVmError> {
-                    let _ = sim;
-                    Ok(42)
+                fn t(sim: &mut SimVm) -> Option<impl PartialEq + std::fmt::Debug + use<>> {
+                    Some(1)
+                }
+            ),
+        );
+        assert!(
+            tokens.contains("fn t (sim : & mut SimVm) -> Option < impl PartialEq"),
+            "{tokens}"
+        );
+        assert!(!tokens.contains("| sim"), "no closure annotation: {tokens}");
+    }
+
+    #[test]
+    fn rejects_value_without_a_comparable_sim_outcome() {
+        let err = expand(
+            parse_quote!(value),
+            parse_quote!(
+                fn t(sim: &mut SimVm) {}
+            ),
+        )
+        .expect_err("value on a unit test");
+        assert!(err.to_string().contains("non-unit"), "{err}");
+        let err = expand(
+            parse_quote!(value),
+            parse_quote!(
+                fn t(vm: &mut Vm) -> i64 {
+                    1
                 }
             ),
         )
-        .expect("result sim expands")
-        .to_string();
-        assert!(
-            result_tokens.contains("Result < () , dreamvm_test :: TestVmError >"),
-            "{result_tokens}"
-        );
-        assert!(
-            result_tokens.contains("SimVm :: boot_test_result"),
-            "{result_tokens}"
-        );
+        .expect_err("value on Vm");
+        assert!(err.to_string().contains("SimVm"), "{err}");
+        assert!(syn::parse_str::<TestArgs>("value, value").is_err());
     }
 
     #[test]
@@ -788,7 +768,7 @@ mod tests {
             ),
         ] {
             let err = expand(args, item).expect_err("bare should_panic must fail");
-            assert!(err.to_string().contains("expected ="), "{err}");
+            assert!(err.to_string().contains("should_panic"), "{err}");
         }
         for item in [
             parse_quote!(
@@ -801,60 +781,46 @@ mod tests {
             ),
         ] {
             let err = expand(TestArgs::default(), item).expect_err("should_panic on SimVm");
-            assert!(err.to_string().contains("SimVm"), "{err}");
+            assert!(err.to_string().contains("should_panic"), "{err}");
         }
-        expand(
-            parse_quote!(otp),
-            parse_quote!(
-                #[should_panic(expected = "boom")]
-                fn t(vm: &mut Vm) {}
+        for (args, item) in [
+            (
+                parse_quote!(otp),
+                parse_quote!(
+                    #[should_panic(expected = "")]
+                    fn t(vm: &mut Vm) {}
+                ),
             ),
-        )
-        .expect("qualified expectation expands");
-        expand(
-            TestArgs::default(),
-            parse_quote!(
-                #[should_panic]
-                fn t(vm: &mut Vm) {}
+            (
+                parse_quote!(elixir),
+                parse_quote!(
+                    #[should_panic(expected = "boom")]
+                    fn t(vm: &mut LiveVm) {}
+                ),
             ),
-        )
-        .expect("stateless Vm has no setup that can panic");
-    }
-
-    #[test]
-    fn rejects_opaque_sim_return_types() {
-        let err = expand(
-            TestArgs::default(),
-            parse_quote!(
-                fn t(sim: &mut SimVm) -> impl PartialEq + std::fmt::Debug {
-                    1
-                }
+            (
+                TestArgs::default(),
+                parse_quote!(
+                    #[should_panic(expected = "boom")]
+                    fn t(vm: &mut LiveVm) {}
+                ),
             ),
-        )
-        .expect_err("impl Trait cannot be a closure return type");
-        assert!(err.to_string().contains("impl Trait"), "{err}");
-    }
-
-    #[test]
-    fn facade_path_follows_a_renamed_dependency() {
-        use proc_macro_crate::FoundCrate;
-        assert_eq!(
-            super::facade_path_for(Some(FoundCrate::Name("my_test".into()))).to_string(),
-            ":: my_test"
-        );
-        assert_eq!(super::facade_path_for(None).to_string(), ":: dreamvm_test");
-    }
-
-    #[test]
-    fn expansion_names_the_facade_by_its_conventional_path() {
-        let tokens = expand(
-            TestArgs::default(),
-            parse_quote!(
-                fn t(vm: &mut Vm) {}
-            ),
-        )
-        .expect("expands")
-        .to_string();
-        assert!(tokens.contains(":: dreamvm_test :: Vm"), "{tokens}");
+        ] {
+            expand(args, item).expect_err("outer should_panic cannot see past setup");
+        }
+        for attr in [
+            parse_quote!(#[should_panic]),
+            parse_quote!(#[should_panic(expected = "boom")]),
+        ] {
+            let attr: syn::Attribute = attr;
+            expand(
+                TestArgs::default(),
+                parse_quote!(
+                    #attr
+                    fn t(vm: &mut Vm) {}
+                ),
+            )
+            .expect("stateless Vm has no setup that can panic");
+        }
     }
 }

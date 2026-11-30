@@ -119,7 +119,7 @@ fn fenced_lease_gives_every_expected_reply_in_the_same_split() {
 
 /// The same timeline on one simulated node for four scheduling seeds: the
 /// attribute fails the test if any two runs return different values.
-#[dreamvm_test::test(sim, schedulers = 2, seeds = 4)]
+#[dreamvm_test::test(sim, value, schedulers = 2, seeds = 4)]
 fn walkthrough_timeline_is_schedule_invariant(sim: &mut SimVm) -> OwnedTerm {
     for beam in lease_beams() {
         sim.load_beam(beam).expect("load module");

@@ -1512,6 +1512,7 @@ dependencies = [
 name = "dreamvm-test-macro"
 version = "0.1.0-dev"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
@@ -3675,6 +3676,13 @@ dependencies = [
 
 [[package]]
 name = "test-facade-consumer"
+version = "0.0.0"
+dependencies = [
+ "dreamvm-test",
+]
+
+[[package]]
+name = "test-macro-renamed-consumer"
 version = "0.0.0"
 dependencies = [
  "dreamvm-test",

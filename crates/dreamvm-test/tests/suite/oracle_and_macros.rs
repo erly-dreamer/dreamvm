@@ -17,12 +17,20 @@ fn macro_sim_unit_return_runs_across_seeds(sim: &mut SimVm) {
     assert_eq!(sum, 42);
 }
 
-#[dreamvm_test::test(sim, schedulers = 4, seeds = 4)]
+#[dreamvm_test::test(sim, value, schedulers = 4, seeds = 4)]
 fn macro_sim_value_return_checks_cross_seed_equality(sim: &mut SimVm) -> i64 {
     sim.load_beam(dreamvm_test_support::fixtures::fixture_bytes("factorial"))
         .expect("load factorial");
     sim.call::<i64, i64>("factorial", "fact", &[10], 500)
         .unwrap()
+}
+
+#[dreamvm_test::test(sim, value, schedulers = 1, seeds = 2)]
+fn macro_sim_value_may_return_a_nested_opaque_type(
+    sim: &mut SimVm,
+) -> Option<impl PartialEq + std::fmt::Debug + use<>> {
+    let _ = sim;
+    Some(7_i64)
 }
 
 #[dreamvm_test::test(schedulers = 2, seeds = 3)]

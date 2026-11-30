@@ -1,0 +1,10 @@
+[package]
+name = "test-macro-renamed-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Only a renamed dev-dependency: the attribute must resolve the facade by the
+# name this crate gave it, not the conventional `dreamvm_test`.
+[dev-dependencies]
+renamed_test = { package = "dreamvm-test", path = "../../../crates/dreamvm-test" }

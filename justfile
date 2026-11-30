@@ -185,6 +185,7 @@ gate: _guard-cargo-target
     sweep_step "agent-pool relocated cache" 'bash scripts/test-agent-pool-relocated-cache.sh'
     sweep_step "integrity-core" 'just integrity-core'
     sweep_step "process-density harness tests" 'python3 -B -m unittest scripts/test_perf_process_density.py'
+    sweep_step "script tests" 'bash scripts/test-scripts.sh'
     sweep_step "formatting" 'cargo fmt --check --all'
     sweep_step "clippy (workspace)" 'cargo clippy --workspace --all-targets -- -D warnings'
     sweep_step "clippy (rustler serde)" 'cargo clippy -p rustler --features serde --all-targets -- -D warnings'

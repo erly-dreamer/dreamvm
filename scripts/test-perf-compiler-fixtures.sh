@@ -10,10 +10,10 @@ fail() {
   exit 1
 }
 
-# Each probe is bounded; stderr is kept so a failure shows the child's words.
-PROBE_TIMEOUT="${PERF_COMPILER_PROBE_TIMEOUT:-300}"
+# Each probe is bounded (TERM, then KILL for a child that ignores it); stderr
+# is kept so a failure shows the child's words.
 run_probe() {
-  (cd "$ROOT" && timeout "$PROBE_TIMEOUT" mise exec -- elixir scripts/perf-elixir-compiler.exs "$1")
+  (cd "$ROOT" && timeout --kill-after=10 300 mise exec -- elixir scripts/perf-elixir-compiler.exs "$1")
 }
 
 bash -n "$ROOT/scripts/perf-macro.sh"

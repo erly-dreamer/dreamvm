@@ -43,6 +43,21 @@ PATH="$fakebin:$PATH" expect_exit "grep failure" 1 "$strict" echo ok
 grep -q "could not scan" "$scratch/out" || fail "grep failure not named"
 rm "$fakebin/grep"
 
+# Markers count at line start or after libtest's `test <name> ... ` prefix only.
+expect_exit "prose mentioning pending" 0 "$strict" printf '%s\n' \
+    'test pending ... ok' 'test result: ok. 1 passed;'
+expect_exit "libtest inline skip" 1 "$strict" printf '%s\n' \
+    'test a ... SKIP: no epmd' 'test result: ok. 1 passed;'
+expect_exit "indented pending marker" 1 "$strict" printf '%s\n' '  PENDING -- later'
+expect_exit "no tests ran" 1 "$strict" printf '%s\n' 'test result: ok. 0 passed;'
+
+# A scanner error on the zero-test check is not a clean scan either.
+printf '#!/usr/bin/env bash\nexit 2\n' >"$fakebin/awk"
+chmod +x "$fakebin/awk"
+PATH="$fakebin:$PATH" expect_exit "awk failure" 1 "$strict" printf '%s\n' 'test result: ok. 0 passed;'
+grep -q "awk exit 2" "$scratch/out" || fail "awk failure not named"
+rm "$fakebin/awk"
+
 # A failing pipeline stage fails a sweep step.
 cat >"$scratch/sweep-probe.sh" <<EOS
 set -uo pipefail

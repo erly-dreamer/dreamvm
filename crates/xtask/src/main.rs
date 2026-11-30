@@ -1106,6 +1106,7 @@ fn cmd_preflight() -> Result<(), String> {
             "scripts/test_perf_process_density.py",
         ],
     );
+    sweep.external("script tests", "bash", &["scripts/test-scripts.sh"]);
     sweep.report_tier(
         "harness",
         "does the measurement harness itself still work?",

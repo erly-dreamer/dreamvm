@@ -65,13 +65,20 @@ fn live_vm_receives_message(vm: &mut LiveVm) -> Result<(), TestVmError> {
     Ok(())
 }
 
-#[dreamvm_test::test(sim, schedulers = 4, seeds = 4)]
+#[dreamvm_test::test(sim, value, schedulers = 4, seeds = 4)]
 fn simulated_call_is_schedule_invariant(sim: &mut SimVm) -> i64 {
     let beam = std::fs::read("tests/fixtures/factorial.beam").unwrap();
     sim.load_beam(&beam).unwrap();
     sim.call::<i64, i64>("factorial", "fact", &[10], 500).unwrap()
 }
 ```
+
+A `&mut SimVm` test returns `()` for assertions only, a `Result<T, E>` (an
+`Err` fails the test; the `Ok` values must match across seeds), or, with the
+`value` option, any `T: PartialEq + Debug` compared across seeds.
+`schedulers` accepts 1 to 1024. `#[should_panic]` is accepted only on a plain
+`&mut Vm` test: VM setup and seed replay run outside the body, so a panic there
+would satisfy it. Assert the failure inside the body instead.
 
 Because each DREAM VM is an ordinary Rust value, you can boot several isolated
 instances in one test with `Vm::boot_many(count, |idx| ...)` in the same
