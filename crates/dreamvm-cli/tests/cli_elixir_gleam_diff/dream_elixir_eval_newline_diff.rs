@@ -1,5 +1,5 @@
 //! Differential test for `dreamvm elixir -e <code>` when the `-e` value carries
-//! an embedded newline (D1).
+//! an embedded newline.
 //!
 //! `elixir -e $'IO.puts(:a)\nIO.puts(:b)'` is a single argv token whose value
 //! spans two source lines. OTP keeps that token in its argv vector verbatim;

@@ -264,8 +264,11 @@ B.t("tsup.start_child", fn ->
   is_pid(pid)
 end)
 B.t("tsup.children_count", fn ->
-  for _ <- 1..3, do: Task.Supervisor.start_child(tsup, fn -> Process.sleep(100) end)
-  B.until(fn -> length(Task.Supervisor.children(tsup)) >= 3 end)
+  pids = for _ <- 1..3 do
+    {:ok, pid} = Task.Supervisor.start_child(tsup, fn -> Process.sleep(100) end)
+    pid
+  end
+  B.until(fn -> Enum.all?(pids, &(&1 in Task.Supervisor.children(tsup))) end)
 end)
 B.t("tsup.async_nolink_ok", fn ->
   task = Task.Supervisor.async_nolink(tsup, fn -> :result end)
@@ -289,11 +292,14 @@ B.t("tsup.async_stream", fn ->
   Task.Supervisor.async_stream(tsup, 1..4, fn x -> x * 2 end) |> Enum.to_list()
 end)
 B.t("tsup.temporary_default", fn ->
-  before = length(Task.Supervisor.children(tsup))
-  {:ok, pid} = Task.Supervisor.start_child(tsup, fn -> exit(:crashed) end)
+  {:ok, pid} = Task.Supervisor.start_child(tsup, fn ->
+    receive do :go -> exit(:crashed) end
+  end)
   ref = Process.monitor(pid)
-  receive do {:DOWN, ^ref, _, _, _} -> :ok after 500 -> :timeout end
-  B.until(fn -> length(Task.Supervisor.children(tsup)) <= before end)
+  send(pid, :go)
+  down = receive do {:DOWN, ^ref, _, _, reason} -> {:down, reason} after 500 -> :timeout end
+  gone = B.until(fn -> pid not in Task.Supervisor.children(tsup) end)
+  {down, gone}
 end)
 B.t("tsup.terminate_child", fn ->
   {:ok, pid} = Task.Supervisor.start_child(tsup, fn -> Process.sleep(1000) end)
@@ -325,7 +331,10 @@ defmodule GS do
 
   def handle_info(:tick, s), do: {:noreply, Map.put(s, :ticked, true)}
 
-  def terminate(reason, _s), do: send(:test_collector, {:terminated, reason}); :ok
+  def terminate(reason, _s) do
+    send(:test_collector, {:terminated, self(), reason})
+    :ok
+  end
   def format_status(status), do: Map.put(status, :state, {:redacted, status.state})
 end
 
@@ -359,14 +368,19 @@ B.t("gs.stop_with_reply", fn ->
 end)
 B.t("gs.reply_continue", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
-  GenServer.call(pid, {:reply_cont, :rv})
-  B.until(fn -> m = GenServer.call(pid, :get); m[:call_continued] && m end)
+  reply = GenServer.call(pid, {:reply_cont, :rv})
+  {reply, B.until(fn -> m = GenServer.call(pid, :get); m[:call_continued] && m end)}
 end)
 B.t("gs.reply_hibernate", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
   r = GenServer.call(pid, :reply_hib)
-  Process.sleep(10)
-  {r, GenServer.call(pid, :get)}
+  # A hibernated gen_server is parked in its hibernate continuation; an active
+  # one waits in gen_server:loop/7.
+  hibernating = B.until(fn ->
+    {:current_stacktrace, [top | _]} = Process.info(pid, :current_stacktrace)
+    match?({:gen_server, :loop_hibernate, 4, _}, top)
+  end)
+  {r, hibernating, GenServer.call(pid, :get)}
 end)
 B.t("gs.call_timeout", fn ->
   {:ok, pid} = GenServer.start_link(GS, %{})
@@ -379,7 +393,7 @@ B.t("gs.call_timeout", fn ->
 end)
 B.t("gs.call_noproc", fn ->
   pid = spawn(fn -> :ok end)
-  B.until(fn -> not Process.alive?(pid) end)
+  true = B.until(fn -> not Process.alive?(pid) end)
   try do
     GenServer.call(pid, :get)
   catch
@@ -392,9 +406,9 @@ B.t("gs.name_local", fn ->
   GenServer.call(:gs_named, :get)
 end)
 B.t("gs.already_started", fn ->
-  GenServer.start_link(GS, %{}, name: :gs_dup)
+  {:ok, first} = GenServer.start_link(GS, %{}, name: :gs_dup)
   {:error, {:already_started, pid}} = GenServer.start_link(GS, %{}, name: :gs_dup)
-  is_pid(pid)
+  pid == first
 end)
 B.t("gs.name_global", fn ->
   {:ok, _} = GenServer.start_link(GS, %{g: 1}, name: {:global, :gs_glob})
@@ -409,13 +423,14 @@ B.t("gs.terminate_reason", fn ->
   {:ok, pid} = GenServer.start(GS, %{})
   GenServer.cast(pid, :stop)
   receive do
-    {:terminated, r} -> r
+    {:terminated, ^pid, r} -> r
   after 500 -> :no_terminate
   end
 end)
 B.t("gs.abcast", fn ->
   {:ok, _} = GenServer.start_link(GS, %{}, name: :gs_ab)
-  GenServer.abcast([node()], :gs_ab, {:put, :ab, 1})
+  ret = GenServer.abcast([node()], :gs_ab, {:put, :ab, 1})
+  {ret, B.until(fn -> m = GenServer.call(:gs_ab, :get); m[:ab] && m end)}
 end)
 B.t("gs.multi_call", fn ->
   {:ok, _} = GenServer.start_link(GS, %{m: 5}, name: :gs_mc)

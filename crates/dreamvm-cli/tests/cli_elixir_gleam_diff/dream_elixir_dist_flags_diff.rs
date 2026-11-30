@@ -23,8 +23,9 @@
 //! mise-pinned OTP is absent.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 #[allow(unused_imports)]
 use crate::support;
@@ -33,18 +34,71 @@ use crate::support;
 /// distribution observables.
 const DIST_EVAL: &str = "IO.puts(\"DIST alive=#{Node.alive?()} node=#{node()}\")";
 
-/// Pull the `DIST alive=.. node=..` line out of stdout.
-fn dist_line(stdout: &str) -> Option<&str> {
-    stdout.lines().find(|l| l.starts_with("DIST "))
+const WALL: Duration = Duration::from_secs(40);
+
+/// A node name no other invocation in this process or any concurrent test
+/// process shares.
+fn unique_name(tag: &str) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    format!(
+        "{tag}{}x{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
-fn dream_elixir(otp_root: &Path, args: &[&str]) -> support::Run {
+/// `dreamvm <launcher> <args>` with the erl argument sources the cases do not
+/// name cleared, so only the flags under test can distribute the node.
+fn launcher(otp_root: &Path, launcher: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(support::dream_bin());
-    cmd.arg("elixir")
+    cmd.arg(launcher)
         .args(args)
         .env("DREAMVM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off");
-    support::run_bounded(cmd, Duration::from_secs(40))
+        .env("RUST_LOG", "off")
+        .env_remove("ELIXIR_ERL_OPTIONS")
+        .env_remove("ERL_AFLAGS")
+        .env_remove("ERL_FLAGS")
+        .env_remove("ERL_ZFLAGS");
+    cmd
+}
+
+/// Require a clean exit and exactly one `DIST alive=.. node=..` row, and
+/// return the row.
+fn dist_row(run: &support::Run, what: &str) -> String {
+    assert!(!run.timed_out, "{what} timed out; stderr:\n{}", run.stderr);
+    assert!(
+        run.status.success(),
+        "{what} must exit successfully, got {:?}\nstdout:\n{}\nstderr:\n{}",
+        run.status,
+        run.stdout,
+        run.stderr
+    );
+    let rows: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("DIST "))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "{what} must print exactly one DIST row.\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr
+    );
+    rows[0].to_owned()
+}
+
+/// The host part of a `DIST alive=true node=<name>@<host>` row; it must be
+/// nonempty.
+fn distributed_host<'a>(row: &'a str, name: &str) -> &'a str {
+    let host = row
+        .strip_prefix(&format!("DIST alive=true node={name}@"))
+        .unwrap_or_else(|| panic!("expected a distributed `{name}@<host>` node; got {row:?}"));
+    assert!(
+        !host.is_empty() && !host.contains(char::is_whitespace),
+        "node host must be nonempty; got {row:?}"
+    );
+    host
 }
 
 // ---------------------------------------------------------------------------
@@ -58,24 +112,16 @@ fn elixir_name_flag_starts_distributed_node() {
         return;
     };
 
-    let node = "dreamelxname@127.0.0.1";
-    let run = dream_elixir(
+    let node = format!("{}@127.0.0.1", unique_name("dreamelxname"));
+    let cmd = launcher(
         &otp_root,
-        &["--name", node, "--cookie", "dreamck", "-e", DIST_EVAL],
+        "elixir",
+        &["--name", &node, "--cookie", "dreamck", "-e", DIST_EVAL],
     );
-    assert!(
-        !run.timed_out,
-        "dreamvm elixir --name timed out; stderr:\n{}",
-        run.stderr
-    );
-    let line = dist_line(&run.stdout).unwrap_or_else(|| {
-        panic!(
-            "no DIST line in stdout.\nstdout:\n{}\nstderr:\n{}",
-            run.stdout, run.stderr
-        )
-    });
+    let run = support::run_bounded(cmd, WALL);
+    let row = dist_row(&run, "dreamvm elixir --name");
     assert_eq!(
-        line,
+        row,
         format!("DIST alive=true node={node}"),
         "`--name` must translate to `-name` before `-extra` so the node is \
          distributed (this was the nonode@nohost bug).\nstderr:\n{}",
@@ -94,34 +140,15 @@ fn elixir_sname_flag_starts_distributed_node() {
         return;
     };
 
-    let run = dream_elixir(
+    let name = unique_name("dreamelxsname");
+    let cmd = launcher(
         &otp_root,
-        &[
-            "--sname",
-            "dreamelxsname",
-            "--cookie",
-            "dreamck",
-            "-e",
-            DIST_EVAL,
-        ],
+        "elixir",
+        &["--sname", &name, "--cookie", "dreamck", "-e", DIST_EVAL],
     );
-    assert!(
-        !run.timed_out,
-        "dreamvm elixir --sname timed out; stderr:\n{}",
-        run.stderr
-    );
-    let line = dist_line(&run.stdout).unwrap_or_else(|| {
-        panic!(
-            "no DIST line in stdout.\nstdout:\n{}\nstderr:\n{}",
-            run.stdout, run.stderr
-        )
-    });
-    assert!(
-        line.starts_with("DIST alive=true node=dreamelxsname@"),
-        "`--sname` must distribute with a `<name>@<host>` node; got {line:?}\n\
-         stderr:\n{}",
-        run.stderr
-    );
+    let run = support::run_bounded(cmd, WALL);
+    let row = dist_row(&run, "dreamvm elixir --sname");
+    distributed_host(&row, &name);
 }
 
 // ---------------------------------------------------------------------------
@@ -135,20 +162,15 @@ fn elixir_cookie_only_stays_nonode_nohost() {
         return;
     };
 
-    let run = dream_elixir(&otp_root, &["--cookie", "dreamck", "-e", DIST_EVAL]);
-    assert!(
-        !run.timed_out,
-        "dreamvm elixir timed out; stderr:\n{}",
-        run.stderr
+    let cmd = launcher(
+        &otp_root,
+        "elixir",
+        &["--cookie", "dreamck", "-e", DIST_EVAL],
     );
-    let line = dist_line(&run.stdout).unwrap_or_else(|| {
-        panic!(
-            "no DIST line in stdout.\nstdout:\n{}\nstderr:\n{}",
-            run.stdout, run.stderr
-        )
-    });
+    let run = support::run_bounded(cmd, WALL);
+    let row = dist_row(&run, "dreamvm elixir --cookie");
     assert_eq!(
-        line, "DIST alive=false node=nonode@nohost",
+        row, "DIST alive=false node=nonode@nohost",
         "`--cookie` without a name must NOT start distribution (matches OTP)."
     );
 }
@@ -160,8 +182,6 @@ fn elixir_cookie_only_stays_nonode_nohost() {
 
 #[test]
 fn iex_sname_flag_starts_distributed_node() {
-    use std::io::Write;
-
     let Some(otp_root) = support::otp_root() else {
         eprintln!("skip: requires mise-pinned OTP (run `mise install`)");
         return;
@@ -171,57 +191,15 @@ fn iex_sname_flag_starts_distributed_node() {
     // `System.halt(0)` line on stdin: IEx runs the `-e` eval first (printing the
     // DIST line) and then evaluates the halt and exits. This exercises the full
     // `iex` -> `elixir --no-halt --erl "-user elixir" +iex` expansion live.
-    let mut child = Command::new(support::dream_bin())
-        .arg("iex")
-        .args([
-            "--sname",
-            "dreamiexsname",
-            "--cookie",
-            "dreamck",
-            "-e",
-            DIST_EVAL,
-        ])
-        .env("DREAMVM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn dreamvm iex");
-    child
-        .stdin
-        .take()
-        .expect("iex stdin")
-        .write_all(b"System.halt(0)\n")
-        .expect("write halt to iex stdin");
-
-    let start = Instant::now();
-    let mut timed_out = false;
-    loop {
-        match child.try_wait().expect("poll iex") {
-            Some(_) => break,
-            None if start.elapsed() >= Duration::from_secs(40) => {
-                let _ = child.kill();
-                timed_out = true;
-                break;
-            }
-            None => std::thread::sleep(Duration::from_millis(100)),
-        }
-    }
-    let out = child.wait_with_output().expect("collect iex");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-
-    assert!(
-        !timed_out,
-        "dreamvm iex --sname timed out; stderr:\n{stderr}"
+    let name = unique_name("dreamiexsname");
+    let mut cmd = launcher(
+        &otp_root,
+        "iex",
+        &["--sname", &name, "--cookie", "dreamck", "-e", DIST_EVAL],
     );
-    let line = dist_line(&stdout)
-        .unwrap_or_else(|| panic!("no DIST line in stdout.\nstdout:\n{stdout}\nstderr:\n{stderr}"));
-    assert!(
-        line.starts_with("DIST alive=true node=dreamiexsname@"),
-        "`iex --sname` must distribute too; got {line:?}\nstderr:\n{stderr}"
-    );
+    let run = support::spawn_bounded_with_input(&mut cmd, b"System.halt(0)\n").wait(WALL);
+    let row = dist_row(&run, "dreamvm iex --sname");
+    distributed_host(&row, &name);
 }
 
 // ---------------------------------------------------------------------------
@@ -238,27 +216,17 @@ fn elixir_erl_options_env_is_spliced_into_erl_flags() {
     };
 
     // No `--name` on the CLI; the node name comes ONLY from $ELIXIR_ERL_OPTIONS.
-    let node = "dreamelxenv@127.0.0.1";
-    let mut cmd = Command::new(support::dream_bin());
-    cmd.arg("elixir")
-        .args(["--cookie", "dreamck", "-e", DIST_EVAL])
-        .env("DREAMVM_OTP_ROOT", &otp_root)
-        .env("RUST_LOG", "off")
-        .env("ELIXIR_ERL_OPTIONS", format!("-name {node}"));
-    let run = support::run_bounded(cmd, Duration::from_secs(40));
-    assert!(
-        !run.timed_out,
-        "dreamvm elixir with $ELIXIR_ERL_OPTIONS timed out; stderr:\n{}",
-        run.stderr
+    let node = format!("{}@127.0.0.1", unique_name("dreamelxenv"));
+    let mut cmd = launcher(
+        &otp_root,
+        "elixir",
+        &["--cookie", "dreamck", "-e", DIST_EVAL],
     );
-    let line = dist_line(&run.stdout).unwrap_or_else(|| {
-        panic!(
-            "no DIST line in stdout.\nstdout:\n{}\nstderr:\n{}",
-            run.stdout, run.stderr
-        )
-    });
+    cmd.env("ELIXIR_ERL_OPTIONS", format!("-name {node}"));
+    let run = support::run_bounded(cmd, WALL);
+    let row = dist_row(&run, "dreamvm elixir with $ELIXIR_ERL_OPTIONS");
     assert_eq!(
-        line,
+        row,
         format!("DIST alive=true node={node}"),
         "$ELIXIR_ERL_OPTIONS=`-name ..` must be spliced into the erl args so the \
          node distributes (bin/elixir env-splice contract).\nstderr:\n{}",
