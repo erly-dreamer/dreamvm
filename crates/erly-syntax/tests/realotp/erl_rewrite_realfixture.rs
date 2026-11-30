@@ -9,7 +9,7 @@
 // The probe is at `crates/xtask/oracles/erl-rewrite/probe.erl`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use erly_beam::{DebugInfo, ParsedBeam};
@@ -240,18 +240,46 @@ fn run_realfixture_with(
     );
 }
 
-/// Invoke the escript probe with a single block and return the result string.
-fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) -> String {
-    let probe = probe_path();
+/// A fresh scratch directory to hand the probe as `TMPDIR`; the probe must
+/// leave it empty on exit.
+fn scratch_dir(label: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("erly-rewrite-probe-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+/// Run the probe over raw stdin text with its scratch root under `tmp`.
+fn run_probe(input: &str, tmp: &Path) -> std::process::Output {
     let mut child = otp_command("escript")
-        .arg(&probe)
+        .arg(probe_path())
+        .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to spawn escript (is it on PATH?)");
+    child
+        .stdin
+        .take()
+        .expect("probe stdin")
+        .write_all(input.as_bytes())
+        .expect("write probe stdin");
+    child.wait_with_output().expect("probe did not finish")
+}
 
-    let stdin = child.stdin.as_mut().expect("failed to open stdin");
+fn assert_scratch_empty(tmp: &Path, label: &str) {
+    let left: Vec<_> = std::fs::read_dir(tmp)
+        .expect("read scratch dir")
+        .map(|entry| entry.expect("scratch entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "{label}: probe left {left:?} behind");
+    let _ = std::fs::remove_dir(tmp);
+}
+
+/// Invoke the escript probe with a single block and return the result string.
+fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) -> String {
     // Block format:
     //   <description>
     //   <function>:<arity>
@@ -259,14 +287,12 @@ fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) 
     //   ---SOURCE---
     //   <source>
     //   ===END===
-    write!(
-        stdin,
-        "{desc}\n{entry_fn}:{arity}\n{args}.\n---SOURCE---\n{source}\n===END===\n"
-    )
-    .expect("failed to write to probe stdin");
-    drop(child.stdin.take());
-
-    let output = child.wait_with_output().expect("probe did not finish");
+    let tmp = scratch_dir("call");
+    let output = run_probe(
+        &format!("{desc}\n{entry_fn}:{arity}\n{args}.\n---SOURCE---\n{source}\n===END===\n"),
+        &tmp,
+    );
+    assert_scratch_empty(&tmp, "probe_call");
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         panic!("probe exited non-zero: {stderr}");
@@ -278,39 +304,70 @@ fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) 
         if let Some(rest) = line.strip_prefix(desc)
             && let Some(result) = rest.strip_prefix('\t')
         {
+            assert!(
+                !result.starts_with("load_error:"),
+                "`{desc}` did not load: {result}"
+            );
             return result.to_owned();
         }
     }
     panic!("probe output did not contain expected description `{desc}`:\n{stdout}");
 }
 
-/// A stream that ends inside a block must fail loudly, never read as a pass.
+const VALID_SOURCE: &str = "-module(m).\n-export([f/0]).\nf() -> 1.\n";
+
+/// A stream that is malformed must fail loudly and leave no scratch behind.
 #[test]
-fn probe_rejects_truncated_blocks() {
+fn probe_rejects_malformed_streams() {
     if !escript_available() {
         return;
     }
-    for (label, input) in [
-        ("no end marker", "d\nf:0\n[]\n---SOURCE---\n-module(m).\n"),
-        ("bad separator", "d\nf:0\n[]\nnot-a-separator\n"),
-        ("cut header", "d\nf:0\n"),
+    let bad_separator = format!("d\nf:0\n[]\nnot-a-separator\n{VALID_SOURCE}===END===\n");
+    for (label, input, expected) in [
+        (
+            "no end marker",
+            "d\nf:0\n[]\n---SOURCE---\n-module(m).\n".to_owned(),
+            "has no ===END=== line",
+        ),
+        ("bad separator", bad_separator, "expected ---SOURCE---"),
+        (
+            "cut header",
+            "d\nf:0\n".to_owned(),
+            "ends before its args term line",
+        ),
     ] {
-        let mut child = otp_command("escript")
-            .arg(probe_path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn escript");
-        child
-            .stdin
-            .take()
-            .expect("probe stdin")
-            .write_all(input.as_bytes())
-            .expect("write probe stdin");
-        let output = child.wait_with_output().expect("probe did not finish");
+        let tmp = scratch_dir("malformed");
+        let output = run_probe(&input, &tmp);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{label}: probe accepted it");
         assert!(stderr.contains("probe framing error"), "{label}: {stderr}");
+        assert!(stderr.contains(expected), "{label}: {stderr}");
+        assert_scratch_empty(&tmp, label);
     }
+}
+
+/// A bad block yields its own error row and later blocks still run.
+#[test]
+fn probe_rows_survive_bad_blocks() {
+    if !escript_available() {
+        return;
+    }
+    let on_load_fails = "-module(m).\n-export([f/0]).\n-on_load(init/0).\n\
+                         init() -> {error, intentional}.\nf() -> 1.\n";
+    let input = format!(
+        "empty\nf:0\n\n---SOURCE---\n{VALID_SOURCE}===END===\n\
+         unloadable\nf:0\n[].\n---SOURCE---\n{on_load_fails}===END===\n\
+         valid\nf:0\n[].\n---SOURCE---\n{VALID_SOURCE}===END===\n"
+    );
+    let tmp = scratch_dir("rows");
+    let output = run_probe(&input, &tmp);
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // OTP also logs the failed on_load callback to stdout; result rows have a tab.
+    let rows: Vec<&str> = stdout.lines().filter(|line| line.contains('\t')).collect();
+    assert_eq!(rows.len(), 3, "{stdout}");
+    assert_eq!(rows[0], "empty\terror:parse_args:empty args term");
+    assert!(rows[1].starts_with("unloadable\tload_error:"), "{stdout}");
+    assert_eq!(rows[2], "valid\t1");
+    assert_scratch_empty(&tmp, "normal exit");
 }

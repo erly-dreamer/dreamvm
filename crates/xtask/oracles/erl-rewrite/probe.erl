@@ -22,6 +22,7 @@
 %%      or
 %%
 %%        <description>\terror:<reason>
+%%        <description>\tload_error:<reason>   (the module failed to load)
 %%
 %% The probe runs with -mode(compile) for performance.
 %% Used by erly-erl-rewrite's realfixture tests.
@@ -116,13 +117,17 @@ handle_block(TmpDir, Desc, FunSpec, ArgsStr, Lines) ->
                         {ok, ModName, Beam} ->
                             %% Unload any previous version to avoid stale module issues.
                             code:purge(ModName),
-                            try
-                                {module, ModName} = code:load_binary(ModName, "probe", Beam),
-                                Result = apply(ModName, FunName, Args),
-                                io:format("~s\t~p~n", [Desc, Result])
-                            catch
-                                Class:Reason ->
-                                    io:format("~s\terror:~p:~p~n", [Desc, Class, Reason])
+                            case code:load_binary(ModName, "probe", Beam) of
+                                {module, ModName} ->
+                                    try
+                                        Result = apply(ModName, FunName, Args),
+                                        io:format("~s\t~p~n", [Desc, Result])
+                                    catch
+                                        Class:Reason ->
+                                            io:format("~s\terror:~p:~p~n", [Desc, Class, Reason])
+                                    end;
+                                {error, LoadReason} ->
+                                    io:format("~s\tload_error:~p~n", [Desc, LoadReason])
                             end;
                         {error, Errors, _Warnings} ->
                             Msg = format_errors(Errors),

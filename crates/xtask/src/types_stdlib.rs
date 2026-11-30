@@ -184,6 +184,29 @@ pub fn check_types_stdlib() -> Result<(), String> {
     Ok(())
 }
 
+/// Reads the probe's `<module>\t<verdict>` rows. A module that failed to load
+/// is an error of its own, never a spec gap; the returned strings describe
+/// documented functions without a spec.
+fn coverage_gaps(lines: &[String]) -> Result<Vec<String>, String> {
+    let mut gaps: Vec<String> = Vec::new();
+    for line in lines {
+        let (module, verdict) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("coverage probe line missing tab: {line:?}"))?;
+        if let Some(reason) = verdict.strip_prefix("error:load:") {
+            return Err(format!(
+                "check-types-stdlib-coverage: module `{module}` could not be loaded: {reason}"
+            ));
+        }
+        if verdict != "none" {
+            gaps.push(format!("{module}: {verdict}"));
+        } else {
+            eprintln!("check-types-stdlib-coverage: {module} ok");
+        }
+    }
+    Ok(gaps)
+}
+
 /// Path to the completeness-discriminator escript, relative to xtask.
 const COVERAGE_PROBE_REL: &str = "oracles/types-stdlib/coverage_probe.erl";
 
@@ -210,17 +233,7 @@ pub fn check_types_stdlib_coverage() -> Result<(), String> {
     let stdin_lines: Vec<String> = MODULES.iter().map(|m| m.to_string()).collect();
     let lines = run_probe(cmd, &stdin_lines)?;
 
-    let mut gaps: Vec<String> = Vec::new();
-    for line in &lines {
-        let (module, verdict) = line
-            .split_once('\t')
-            .ok_or_else(|| format!("coverage probe line missing tab: {line:?}"))?;
-        if verdict != "none" {
-            gaps.push(format!("{module}: {verdict}"));
-        } else {
-            eprintln!("check-types-stdlib-coverage: {module} ok");
-        }
-    }
+    let gaps = coverage_gaps(&lines)?;
 
     if gaps.is_empty() {
         Ok(())
@@ -1055,4 +1068,36 @@ fn rustfmt(src: &str) -> Result<String, String> {
         ));
     }
     String::from_utf8(out.stdout).map_err(|e| format!("rustfmt output not UTF-8: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_failures_are_not_reported_as_spec_gaps() {
+        let rows = [
+            "nosuchmod\terror:load:nofile".to_string(),
+            "lists\tnone".to_string(),
+        ];
+        let err = coverage_gaps(&rows).expect_err("a load failure must fail the check");
+        assert!(
+            err.contains("`nosuchmod` could not be loaded: nofile"),
+            "{err}"
+        );
+        let gaps = coverage_gaps(&["lists\tnone".to_string(), "m\tf/1".to_string()]).unwrap();
+        assert_eq!(gaps, ["m: f/1"]);
+    }
+
+    /// The real probe answers a missing module and still reports the next one.
+    #[test]
+    fn probe_survives_a_missing_module() {
+        let mut cmd = Command::new("mise");
+        cmd.args(["x", "--", "escript"])
+            .arg(xtask_dir().join(COVERAGE_PROBE_REL));
+        let modules = ["nosuchmod".to_string(), "lists".to_string()];
+        let rows = run_probe(cmd, &modules).expect("probe runs");
+        assert_eq!(rows[0], "nosuchmod\terror:load:nofile");
+        assert_eq!(rows[1], "lists\tnone");
+    }
 }

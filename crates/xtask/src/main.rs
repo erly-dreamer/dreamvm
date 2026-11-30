@@ -148,8 +148,9 @@
 //!   pattern) are reported with the MFA. Wired into `just gate` for fast-fail
 //!   before commits land.
 //! - `check-compat-matrix`: cross-check `docs/reference/beam-compat-matrix.md` against
-//!   the BIF inventory (module names of the form `[a-z_][a-z0-9_]*`). Reports missing matrix rows (module has BIFs but no
-//!   entry), stale rows (matrix claims native BIFs but none are registered),
+//!   the BIF inventory (module names of the form `[a-z_][a-z0-9_]*`). Reports
+//!   malformed, repeated and unrecognized-status matrix rows, missing matrix
+//!   rows (module has BIFs but no entry), stale rows (matrix claims native BIFs but none are registered),
 //!   and status mismatches (matrix says `auto-loaded`/`unimplemented` but
 //!   native BIFs exist). Wired into `just gate`.
 //! - `check-doc-links`: every `docs/**.md` path named in tracked or newly added
@@ -602,7 +603,8 @@ pub(crate) fn usage() {
     eprintln!("  check-ecosystem-anchors  ecosystem tags agree with the versions they track");
     eprintln!(
         "  check-compat-matrix   cross-check docs/reference/beam-compat-matrix.md against the BIF \
-         inventory; reports missing/stale rows and status mismatches; fast-fail gate"
+         inventory (module names [a-z_][a-z0-9_]*); reports malformed, repeated and \
+         unrecognized-status rows, missing/stale rows and status mismatches; fast-fail gate"
     );
     eprintln!(
         "  check-doc-links       every docs/**.md path named in tracked or newly added source \

@@ -106,31 +106,22 @@ impl MatrixStatus {
     }
 }
 
-/// Classifies a matrix status cell by its leading vocabulary word (the text
-/// after it is a qualifier). `None` means the cell is not a recognized status.
+/// Classifies a matrix status cell: an exact status label, optionally
+/// followed by a parenthesised qualifier (`auto-loaded (verify)`). `None`
+/// means the cell is not a recognized status.
 pub(crate) fn classify_status(raw: &str) -> Option<MatrixStatus> {
-    let lower = raw.to_lowercase();
-    if lower.starts_with("unimplemented") {
-        Some(MatrixStatus::Unimplemented)
-    } else if lower.starts_with("auto-loaded") || lower.starts_with("auto loaded") {
-        Some(MatrixStatus::AutoLoaded)
-    } else if lower.starts_with("stubbed") || lower.starts_with("partial/stubbed") {
-        Some(MatrixStatus::Stubbed)
-    } else if [
-        "faithful",
-        "partial",
-        "experimental",
-        "native",
-        "supported",
-        "dream-internal",
-        "verify",
-    ]
-    .iter()
-    .any(|word| lower.starts_with(word))
-    {
-        Some(MatrixStatus::HasImpl)
-    } else {
-        None
+    let label = match raw.split_once(" (") {
+        Some((label, qualifier)) if qualifier.ends_with(')') => label,
+        Some(_) => return None,
+        None => raw,
+    };
+    match label.to_lowercase().as_str() {
+        "unimplemented" => Some(MatrixStatus::Unimplemented),
+        "auto-loaded" => Some(MatrixStatus::AutoLoaded),
+        "stubbed" | "partial/stubbed" => Some(MatrixStatus::Stubbed),
+        "faithful" | "partial" | "partial/faithful" | "experimental" | "native" | "supported"
+        | "dream-internal" | "verify" => Some(MatrixStatus::HasImpl),
+        _ => None,
     }
 }
 
@@ -143,10 +134,12 @@ pub(crate) struct MatrixRow {
 }
 
 /// Parses the module rows of the matrix. The second value lists rows that
-/// cannot be trusted (`<line>: ...`): repeated modules and unrecognized
-/// statuses.
+/// cannot be trusted (`<line>: ...`): malformed module cells, repeated
+/// modules and unrecognized statuses. The first row of a module is the one
+/// every later row is compared with, even when its own status is invalid.
 pub(crate) fn parse_matrix_modules(source: &str) -> (HashMap<String, MatrixRow>, Vec<String>) {
     let mut result: HashMap<String, MatrixRow> = HashMap::new();
+    let mut first_line: HashMap<&str, usize> = HashMap::new();
     let mut problems = Vec::new();
     for (idx, line) in source.lines().enumerate() {
         let lineno = idx + 1;
@@ -158,19 +151,30 @@ pub(crate) fn parse_matrix_modules(source: &str) -> (HashMap<String, MatrixRow>,
         if cells.len() < 4 {
             continue;
         }
-        let status_cell = cells[2];
-        let Some(module_name) = cells[1]
+        let (module_cell, status_cell) = (cells[1], cells[2]);
+        if !module_cell.starts_with('`') || !module_cell.ends_with('`') {
+            continue;
+        }
+        let Some(module_name) = module_cell
             .strip_prefix('`')
             .and_then(|cell| cell.strip_suffix('`'))
+            .filter(|name| !name.is_empty())
         else {
+            problems.push(format!(
+                "{lineno}: MALFORMED -- module cell {module_cell:?} has no module name"
+            ));
             continue;
         };
         if !is_erlang_module_name(module_name) {
             continue;
         }
-        if status_cell.starts_with("---") || status_cell == "Status" {
+        if let Some(first) = first_line.get(module_name) {
+            problems.push(format!(
+                "{lineno}: DUPLICATE -- `{module_name}` already has a row at line {first}"
+            ));
             continue;
         }
+        first_line.insert(module_name, lineno);
         let Some(status) = classify_status(status_cell) else {
             problems.push(format!(
                 "{lineno}: UNKNOWN STATUS -- `{module_name}` has status {status_cell:?}, \
@@ -178,13 +182,6 @@ pub(crate) fn parse_matrix_modules(source: &str) -> (HashMap<String, MatrixRow>,
             ));
             continue;
         };
-        if let Some(first) = result.get(module_name) {
-            problems.push(format!(
-                "{lineno}: DUPLICATE -- `{module_name}` already has a row at line {}",
-                first.line
-            ));
-            continue;
-        }
         result.insert(
             module_name.to_string(),
             MatrixRow {
@@ -290,19 +287,6 @@ fn collect_exec_modules(workspace_root: &Path) -> Result<HashSet<String>, String
 
 fn collect_hosted_modules(workspace_root: &Path) -> Result<HashSet<String>, String> {
     let mut modules = HashSet::new();
-    let host_dir = workspace_root.join("crates/dreamvm-host-runtime/src");
-    if host_dir.is_dir() {
-        for file in rust_files_where(&host_dir, |_| true)? {
-            if should_skip_path(&file) {
-                continue;
-            }
-            let text = std::fs::read_to_string(&file)
-                .map_err(|e| format!("could not read {}: {e}", file.display()))?;
-            if text.contains("CoreNetKernelHost") || text.contains("\"net_kernel\"") {
-                modules.insert("net_kernel".to_string());
-            }
-        }
-    }
     if workspace_root
         .join("crates/dreamvm-runner/src/heart_cmd.rs")
         .is_file()
@@ -700,24 +684,37 @@ mod tests {
 | Module | Status | Notes |
 | --- | --- | --- |
 | `lists` | faithful | a |
-| `lists` | partial | dup |
+| `lists` | Status | dup with a header word |
 | `maps` | wibble | unknown |
+| `maps` | faithful | dup of an invalid first row |
+| `sets` | partiality | label must match exactly |
 | ` | faithful | lone backtick |
 | `os` | partial/faithful | ok |
+| `io` | auto-loaded (native service backend) | ok |
 ";
         let (rows, problems) = parse_matrix_modules(source);
         let mut names: Vec<_> = rows.keys().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["lists", "os"]);
+        assert_eq!(names, ["io", "lists", "os"]);
         assert_eq!(rows["lists"].line, 3);
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(problems[0].starts_with("4: DUPLICATE") && problems[0].contains("line 3"));
-        assert!(problems[1].starts_with("5: UNKNOWN STATUS"));
+        let expected = [
+            "4: DUPLICATE -- `lists` already has a row at line 3",
+            "5: UNKNOWN STATUS",
+            "6: DUPLICATE -- `maps` already has a row at line 5",
+            "7: UNKNOWN STATUS",
+            "8: MALFORMED",
+        ];
+        assert_eq!(problems.len(), expected.len(), "{problems:?}");
+        for (problem, prefix) in problems.iter().zip(expected) {
+            assert!(problem.starts_with(prefix), "{problem} vs {prefix}");
+        }
     }
 
     #[test]
     fn status_vocabulary_is_explicit() {
         assert_eq!(classify_status(""), None);
+        assert_eq!(classify_status("partiality"), None);
+        assert_eq!(classify_status("faithful (unclosed"), None);
         assert_eq!(
             classify_status("supported (Unix)"),
             Some(MatrixStatus::HasImpl)
@@ -729,6 +726,18 @@ mod tests {
         assert_eq!(
             classify_status("auto-loaded (native socket callbacks)"),
             Some(MatrixStatus::AutoLoaded)
+        );
+    }
+
+    #[test]
+    fn hosted_evidence_reports_an_unreadable_core_vm() {
+        let root = std::env::temp_dir().join(format!("compat-hosted-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let err = collect_hosted_modules(&root).expect_err("missing core_vm.rs must be an error");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            err.contains("could not read") && err.contains("core_vm.rs"),
+            "{err}"
         );
     }
 

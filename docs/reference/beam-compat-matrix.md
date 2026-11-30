@@ -8,10 +8,10 @@ Ground-truth methodology:
   BIF declarations identify native function implementations.
 - **Interpreter intercepts**: VM dispatch guards and port-BIF arms identify
   operations handled by the runtime instead of ordinary bytecode dispatch.
-- **Native hosted processes**: built-in child factories own hosted processes
-  such as `net_kernel` behind their ordinary OTP wrappers. Their factory
-  admission guards and runtime installation identify this native behavior
-  independently of BIFs.
+- **Native hosted processes**: modules such as `net_kernel` keep their OTP
+  wrapper while selected callbacks redirect to native handlers. The VM
+  dispatch guards for those calls and the hosted-service installation
+  identify this native behavior independently of BIFs.
 - **Acceptance evidence**: the maintained acceptance and differential suites
   exercise a 3-node Phoenix LiveView + PubSub + Presence cluster as well as
   focused OTP surfaces. Modules are marked faithful only at the level those

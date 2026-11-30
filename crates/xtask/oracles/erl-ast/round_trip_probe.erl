@@ -27,8 +27,10 @@
 %%      - absform_etf_hex: hex of term_to_binary(Forms), the bare
 %%                         form list after -file normalisation.
 %%
-%% I/O protocol mirrors ../erl-rewrite/probe.erl (the structural oracle).  Direct-invoke: the Rust test shells out to `escript` rather
-%% than going through a gen-* xtask command.
+%% Blocks end with a `===END===` line, as in ../erl-rewrite/probe.erl, but
+%% carry only a description line before the source.  Direct-invoke: the Rust
+%% test shells out to `escript` rather than going through a gen-* xtask
+%% command.
 %%
 %% The probe runs with -mode(compile) for performance.
 
@@ -119,8 +121,6 @@ handle_block(TmpDir, Desc, Lines) ->
 %% Replace the absolute path inside any {attribute, _, file, {Path, Line}}
 %% form with the bare basename so the ETF hex stays deterministic when
 %% the probe runs from a PID-scoped tmp directory.
-%%
-%% Lifted verbatim from probe.erl (the structural oracle) in this directory.
 normalise_file_attrs(Forms) ->
     [normalise_form(F) || F <- Forms].
 
@@ -139,8 +139,6 @@ format_errors([{_File, ErrList} | _]) ->
     end.
 
 %% PID-scoped temp directory so concurrent runs do not collide.
-%%
-%% Lifted verbatim from probe.erl in this directory.
 make_temp_dir() ->
     TmpRoot = os:getenv("TMPDIR", "/tmp"),
     Base = filename:join(TmpRoot, "erly-erl-ast-roundtrip-" ++ os:getpid()),
@@ -152,7 +150,5 @@ strip_eol(Line) ->
     string:trim(Line, trailing, "\r\n").
 
 %% Hex-encode a list of bytes.
-%%
-%% Lifted verbatim from probe.erl in this directory.
 hex_encode(Bytes) ->
     lists:flatten([io_lib:format("~2.16.0B", [B]) || B <- Bytes]).

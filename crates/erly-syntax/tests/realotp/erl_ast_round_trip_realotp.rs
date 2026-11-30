@@ -421,18 +421,24 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A stream that ends inside a block must fail loudly, never read as a pass.
+/// A stream that ends inside a block must fail loudly, never read as a pass,
+/// and the probe removes its scratch directory on every exit path.
 #[test]
-fn probe_rejects_truncated_blocks() {
+fn probe_rejects_truncated_blocks_and_cleans_up() {
     if !escript_available() {
         return;
     }
-    for (label, input) in [
-        ("no end marker", "d\n-module(m).\n"),
-        ("header only", "d\n"),
+    for (label, input, ok) in [
+        ("no end marker", "d\n-module(m).\n", false),
+        ("header only", "d\n", false),
+        ("empty stream", "", true),
     ] {
+        let tmp = std::env::temp_dir().join(format!("erly-ast-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create scratch dir");
         let mut child = common::otp_command("escript")
             .arg(probe_path())
+            .env("TMPDIR", &tmp)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -446,7 +452,12 @@ fn probe_rejects_truncated_blocks() {
             .expect("write probe stdin");
         let output = child.wait_with_output().expect("probe did not finish");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{label}: probe accepted it");
-        assert!(stderr.contains("probe framing error"), "{label}: {stderr}");
+        assert_eq!(output.status.success(), ok, "{label}: {stderr}");
+        if !ok {
+            assert!(stderr.contains("probe framing error"), "{label}: {stderr}");
+        }
+        let left: Vec<_> = std::fs::read_dir(&tmp).expect("read scratch").collect();
+        assert!(left.is_empty(), "{label}: probe left scratch behind");
+        let _ = std::fs::remove_dir(&tmp);
     }
 }
