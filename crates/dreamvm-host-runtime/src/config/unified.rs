@@ -1737,8 +1737,9 @@ impl UnifiedEnvOverrides {
     ///
     /// # Errors
     ///
-    /// Returns [`UnifiedConfigError::InvalidSetting`] when a recognized variable has invalid UTF-8
-    /// or fails range/format validation.
+    /// Returns [`UnifiedConfigError::InvalidSetting`] when a recognized text variable has
+    /// invalid UTF-8 or fails range/format validation. The `ERL_CRASH_DUMP` path may be any
+    /// OS string.
     pub fn from_process_env() -> Result<Self, UnifiedConfigError> {
         Self::from_lookup(|k| std::env::var_os(k))
     }
@@ -1747,8 +1748,9 @@ impl UnifiedEnvOverrides {
     ///
     /// # Errors
     ///
-    /// Returns [`UnifiedConfigError::InvalidSetting`] when a recognized variable has invalid UTF-8
-    /// or fails range/format validation.
+    /// Returns [`UnifiedConfigError::InvalidSetting`] when a recognized text variable has
+    /// invalid UTF-8 or fails range/format validation. The `ERL_CRASH_DUMP` path may be any
+    /// OS string.
     pub fn from_lookup<F>(get: F) -> Result<Self, UnifiedConfigError>
     where
         F: Fn(&str) -> Option<OsString>,
@@ -1987,7 +1989,10 @@ impl UnifiedEnvOverrides {
             None
         };
 
-        let crashdump_path = text("ERL_CRASH_DUMP")?.map(|p| (PathBuf::from(p), "ERL_CRASH_DUMP"));
+        // A path is an OS string, so a non-UTF-8 dump path is kept as given.
+        let crashdump_path = get("ERL_CRASH_DUMP")
+            .filter(|p| !p.is_empty())
+            .map(|p| (PathBuf::from(p), "ERL_CRASH_DUMP"));
         let crashdump_timeout = if let Some(raw) = text("ERL_CRASH_DUMP_SECONDS")? {
             let secs: u64 = raw
                 .parse()
@@ -5313,6 +5318,22 @@ mod tests {
                 (k == "DREAMVM_SLICE_REDUCTIONS").then(|| OsString::from("0"))
             })
             .is_err()
+        );
+    }
+
+    /// The crash dump path is an OS path: non-UTF-8 bytes are kept, not rejected.
+    #[cfg(unix)]
+    #[test]
+    fn crash_dump_path_keeps_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = std::ffi::OsStr::from_bytes(b"/var/dumps/node-\xff.dump");
+        let env = UnifiedEnvOverrides::from_lookup(|k| {
+            (k == "ERL_CRASH_DUMP").then(|| raw.to_os_string())
+        })
+        .unwrap();
+        assert_eq!(
+            env.crashdump_path,
+            Some((PathBuf::from(raw), "ERL_CRASH_DUMP"))
         );
     }
 

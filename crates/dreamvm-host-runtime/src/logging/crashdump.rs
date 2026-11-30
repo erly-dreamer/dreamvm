@@ -106,27 +106,35 @@ pub fn system_info_memory_text(memory: &MemoryStats, runtime_counts: &[(&str, u6
     output
 }
 
-/// Render a [`CrashDump`] in the OTP `erl_crash.dump` text format that
+/// Write a [`CrashDump`] to `w` in the OTP `erl_crash.dump` text format that
 /// `crashdump_viewer` reads.
 ///
-/// [`erly_crashdump::encode::encode`] is the OTP text-format encoder. This
+/// [`erly_crashdump::encode::encode_to`] is the OTP text-format encoder. This
 /// function maps DREAM's owned [`CrashDump`] model into the encoder's input
 /// via the producer builder ([`erly_crashdump::CrashDump::builder`]) and
-/// hands it to `encode`, so the format lives in exactly one place. The
+/// hands it to `encode_to`, so the format lives in exactly one place. The
 /// encoder owns section ordering, the mandatory `=memory` /
-/// `=loaded_modules` / `=atoms` frames, and the `=end` terminator. Writers
-/// that cap the file size, as `ERL_CRASH_DUMP_BYTES` does, cut this text.
+/// `=loaded_modules` / `=atoms` frames, and the `=end` terminator.
+///
+/// The text is written section by section, and the first error from `w`
+/// stops the formatting, so a writer that caps the file size, as
+/// `ERL_CRASH_DUMP_BYTES` does, ends the work near its cap. The mapping into
+/// the encoder's model still covers the whole dump.
 ///
 /// Values the model does not know are omitted rather than written as zero.
 /// A process's `Spawned as:` or `Current call:` line is also omitted when its
 /// module or function name contains `:`, because the captured
 /// `module:function/arity` text cannot then be split reliably.
 ///
+/// # Errors
+///
+/// Returns the first error `w` returns.
+///
 /// # Panics
 ///
 /// Only if the constant `nonode@nohost` atom fails to build, which a valid
 /// atom literal cannot.
-pub fn crashdump_to_text(dump: &CrashDump) -> String {
+pub fn write_crashdump_text<W: std::io::Write>(dump: &CrashDump, w: &mut W) -> std::io::Result<()> {
     let header = CrashDumpHeader {
         // OTP's current crash-dump format version; `crashdump_viewer`
         // accepts up to 0.5 (erl_crash_dump.c:566).
@@ -328,7 +336,15 @@ pub fn crashdump_to_text(dump: &CrashDump) -> String {
         .truncated(false)
         .build();
 
-    erly_crashdump::encode::encode(&built)
+    erly_crashdump::encode::encode_to(&built, w)
+}
+
+/// The OTP text dump as a `String`, for assertions on its content.
+#[cfg(test)]
+fn crashdump_to_text(dump: &CrashDump) -> String {
+    let mut text = Vec::new();
+    write_crashdump_text(dump, &mut text).expect("writing to a Vec cannot fail");
+    String::from_utf8(text).expect("the encoder writes UTF-8")
 }
 
 /// Map one DREAM [`ProcessInfo`] to an erly [`ProcessEntry`]. Returns `None`

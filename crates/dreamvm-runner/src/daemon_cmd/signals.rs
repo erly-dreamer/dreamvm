@@ -322,21 +322,37 @@ fn calling_thread_label(name: &str) -> String {
         .map_or_else(|| name.to_string(), |id| format!("scheduler:{id}"))
 }
 
-/// Builds the crash dump every writer shares: slogan, system version, calling thread, and
-/// build provenance. While a VM is registered with [`register_live_crashdump_vm`], it also
-/// samples that VM's processes, schedulers, modules, `FlightRing`, and incidents as they run,
-/// and the VM's recent log events; without one, the dump carries only the header and build
-/// provenance.
-fn build_crashdump(slogan: &str) -> dreamvm_host_runtime::logging::CrashDump {
-    let created = {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        format!("{secs}")
-    };
+/// The CBOR crash dump's byte budget; a larger dump is replaced by a summary that records
+/// how far over it was.
+const CRASHDUMP_CBOR_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Capture options for a crash dump with `slogan`, created now.
+fn crashdump_options(slogan: &str) -> dreamvm_core_exec::snapshot_cbor::SnapshotOptions {
+    dreamvm_core_exec::snapshot_cbor::SnapshotOptions {
+        slogan: slogan.to_string(),
+        created: crashdump_created(&jiff::Zoned::now()),
+        tier: dreamvm_host_runtime::logging::crashdump::SnapshotTier::Full,
+        max_procs: 16_384,
+        max_flight_events: 4_096,
+        max_bytes: CRASHDUMP_CBOR_MAX_BYTES,
+        ..Default::default()
+    }
+}
+
+/// The dump's creation time as OTP's `erl_crash_dump.c` writes it: C `ctime()` text in the
+/// local time zone, such as `Mon Nov 30 19:35:40 2026`.
+fn crashdump_created(now: &jiff::Zoned) -> String {
+    now.strftime("%a %b %e %H:%M:%S %Y").to_string()
+}
+
+/// Builds the crash dump every writer shares: slogan, creation time, system version, calling
+/// thread, and build provenance. While a VM is registered with [`register_live_crashdump_vm`],
+/// it also samples that VM's processes, schedulers, modules, `FlightRing`, and incidents as
+/// they run, at the tier `opts` names, and the VM's recent log events; without one, the dump
+/// carries only the header and build provenance.
+fn build_crashdump(
+    opts: &dreamvm_core_exec::snapshot_cbor::SnapshotOptions,
+) -> dreamvm_host_runtime::logging::CrashDump {
     let logging_backend = LIVE_VM_HANDLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -355,17 +371,11 @@ fn build_crashdump(slogan: &str) -> dreamvm_host_runtime::logging::CrashDump {
                 ))
             });
         if let Some((dir, cs, atoms)) = handles {
-            let now_ns = dir
-                .real_time_origin()
-                .map_or(0, |o| o.elapsed().as_nanos() as u64);
             let opts = dreamvm_core_exec::snapshot_cbor::SnapshotOptions {
-                slogan: slogan.to_string(),
-                created,
-                tier: dreamvm_host_runtime::logging::crashdump::SnapshotTier::Full,
-                max_procs: 16_384,
-                max_flight_events: 4_096,
-                now_ns,
-                ..Default::default()
+                now_ns: dir
+                    .real_time_origin()
+                    .map_or(0, |o| o.elapsed().as_nanos() as u64),
+                ..opts.clone()
             };
             dreamvm_core_exec::snapshot_cbor::capture_live_crashdump(
                 &dir,
@@ -375,12 +385,13 @@ fn build_crashdump(slogan: &str) -> dreamvm_host_runtime::logging::CrashDump {
             )
         } else {
             dreamvm_host_runtime::logging::CrashDump::new(
-                slogan,
-                created,
-                format!("DREAM {} [dream-vm] [64-bit]", env!("CARGO_PKG_VERSION")),
+                &opts.slogan,
+                &opts.created,
+                &opts.system_version,
             )
         }
     };
+
     dump.triggering_thread = Some(crashdump_calling_thread());
 
     if let Some(backend) = logging_backend {
@@ -438,20 +449,59 @@ fn build_crashdump(slogan: &str) -> dreamvm_host_runtime::logging::CrashDump {
     dump
 }
 
-/// `ERL_CRASH_DUMP_BYTES` as OTP's `erl_crash_dump.c` reads it: a non-negative decimal byte
-/// limit on the text crash dump, where `0` writes no dump at all. Any other value sets no
-/// limit.
+/// `ERL_CRASH_DUMP_BYTES` as OTP's `erl_crash_dump.c` reads it; see
+/// [`parse_crash_dump_bytes`].
 fn crash_dump_byte_limit() -> Option<u64> {
-    std::env::var("ERL_CRASH_DUMP_BYTES")
-        .ok()?
-        .trim_start()
-        .parse()
-        .ok()
+    parse_crash_dump_bytes(&std::env::var_os("ERL_CRASH_DUMP_BYTES")?)
+}
+
+/// Parses an `ERL_CRASH_DUMP_BYTES` value as OTP does with `strtoll`: optional C whitespace,
+/// an optional sign, then decimal digits to the end of the value. `Some(0)`, also from `-0`,
+/// means write no dump; a negative, overflowing, or malformed value sets no limit.
+fn parse_crash_dump_bytes(raw: &std::ffi::OsStr) -> Option<u64> {
+    let number = raw
+        .to_str()?
+        .trim_start_matches([' ', '\t', '\n', '\u{b}', '\u{c}', '\r']);
+    u64::try_from(number.parse::<i64>().ok()?).ok()
 }
 
 /// The line OTP appends to a text crash dump cut at its `ERL_CRASH_DUMP_BYTES` limit;
 /// `crashdump_viewer` reports a dump ending in it as truncated by the size limit.
 const SIZE_LIMIT_ABORT: &[u8] = b"\n=abort:CRASH DUMP SIZE LIMIT REACHED\n";
+
+/// A text dump sink that keeps at most `left` more bytes and then OTP's size-limit line, as
+/// `erl_crash_dump.c`'s `crash_dump_limited_write` does. The write that passes the limit
+/// fails after writing that line, which stops the encoder.
+struct LimitedDump<W> {
+    out: W,
+    left: Option<u64>,
+    cut: bool,
+}
+
+impl<W: std::io::Write> std::io::Write for LimitedDump<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(left) = self.left else {
+            return self.out.write(buf);
+        };
+        match usize::try_from(left) {
+            Ok(keep) if keep < buf.len() => {
+                self.out.write_all(&buf[..keep])?;
+                self.out.write_all(SIZE_LIMIT_ABORT)?;
+                self.cut = true;
+                Err(std::io::Error::other("ERL_CRASH_DUMP_BYTES limit reached"))
+            }
+            _ => {
+                self.out.write_all(buf)?;
+                self.left = Some(left.saturating_sub(buf.len() as u64));
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
 
 /// Whether a text crash dump fit its byte limit.
 #[derive(Debug, PartialEq, Eq)]
@@ -460,25 +510,28 @@ enum TextDumpEnd {
     CutAtLimit,
 }
 
-/// Writes the rendered text dump as OTP does under `ERL_CRASH_DUMP_BYTES`: everything when it
-/// fits the limit, otherwise the first `limit` bytes followed by [`SIZE_LIMIT_ABORT`].
+/// Writes the OTP text dump to `file` as OTP does under `ERL_CRASH_DUMP_BYTES`: all of it when
+/// it fits the limit, otherwise the first `limit` bytes followed by [`SIZE_LIMIT_ABORT`].
+/// Formatting stops at the limit; capturing the dump, done before, is bounded by its process
+/// and event caps instead.
 fn write_text_dump(
-    out: &mut impl std::io::Write,
-    text: &str,
+    file: std::fs::File,
+    dump: &dreamvm_host_runtime::logging::CrashDump,
     limit: Option<u64>,
 ) -> std::io::Result<TextDumpEnd> {
-    let bytes = text.as_bytes();
-    match limit.and_then(|n| usize::try_from(n).ok()) {
-        Some(n) if n < bytes.len() => {
-            out.write_all(&bytes[..n])?;
-            out.write_all(SIZE_LIMIT_ABORT)?;
-            Ok(TextDumpEnd::CutAtLimit)
-        }
-        _ => {
-            out.write_all(bytes)?;
-            Ok(TextDumpEnd::Complete)
-        }
-    }
+    use std::io::Write as _;
+    let mut sink = LimitedDump {
+        out: std::io::BufWriter::new(file),
+        left: limit,
+        cut: false,
+    };
+    let end = match dreamvm_host_runtime::logging::write_crashdump_text(dump, &mut sink) {
+        Ok(()) => TextDumpEnd::Complete,
+        Err(_) if sink.cut => TextDumpEnd::CutAtLimit,
+        Err(e) => return Err(e),
+    };
+    sink.flush()?;
+    Ok(end)
 }
 
 /// Finishes an `erlang:halt(Slogan)` as ERTS `erts_exit(ERTS_DUMP_EXIT, ...)` does: the slogan
@@ -486,6 +539,8 @@ fn write_text_dump(
 /// `ERL_CRASH_DUMP_SECONDS=0` or `ERL_CRASH_DUMP_BYTES=0` skips the dump, and a positive
 /// `ERL_CRASH_DUMP_BYTES` cuts it at that size, ending it with OTP's size-limit `=abort:`
 /// line and leaving the stderr progress line without `done`, as `erl_crash_dump.c` does.
+/// A dump that cannot be written ends the line with `failed:` and the error, where OTP
+/// prints `done` regardless.
 ///
 /// Like `erts_fprintf`, the stderr lines ignore their own write errors: a closed stderr
 /// reader must not turn the halt into an abort.
@@ -509,11 +564,10 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
         path.display()
     );
     // OTP skips a dump it cannot create without a further message.
-    let Ok(mut file) = std::fs::File::create(&path) else {
+    let Ok(file) = std::fs::File::create(&path) else {
         return;
     };
-    let text = dreamvm_host_runtime::logging::crashdump_to_text(&build_crashdump(slogan));
-    match write_text_dump(&mut file, &text, limit) {
+    match write_text_dump(file, &build_crashdump(&crashdump_options(slogan)), limit) {
         Ok(TextDumpEnd::Complete) => {
             let _ = write!(stderr, "done\r\n");
         }
@@ -528,7 +582,9 @@ pub(crate) fn write_halt_crashdump(slogan: &str) {
 /// [crashdump] path` / the default `erl_crash.dump`. A zero dump budget
 /// (`ERL_CRASH_DUMP_SECONDS=0`, `timeout = 0`, or `ERL_CRASH_DUMP_BYTES=0`) writes nothing,
 /// as in OTP. A positive `ERL_CRASH_DUMP_BYTES` cuts the OTP text dump at that size as
-/// [`write_halt_crashdump`] does; the CBOR dump is bounded by its capture caps instead.
+/// [`write_halt_crashdump`] does. The CBOR dump has its own budget: a dump over
+/// [`CRASHDUMP_CBOR_MAX_BYTES`] is replaced by a summary carrying a `max_bytes` truncation
+/// marker.
 pub(crate) fn write_crashdump_now(
     slogan: &str,
     crashdump_path: Option<&std::path::Path>,
@@ -557,29 +613,27 @@ pub(crate) fn write_crashdump_now(
         requested_path
     };
 
-    let dump = build_crashdump(slogan);
+    let opts = crashdump_options(slogan);
+    let dump = build_crashdump(&opts);
 
     if format.write_text() {
         match std::fs::File::create(&text_path) {
-            Ok(mut file) => {
-                let text = dreamvm_host_runtime::logging::crashdump_to_text(&dump);
-                match write_text_dump(&mut file, &text, byte_limit) {
-                    Ok(TextDumpEnd::Complete) => eprintln!(
-                        "dreamvm: OTP text crashdump written to {}",
-                        text_path.display()
-                    ),
-                    Ok(TextDumpEnd::CutAtLimit) => eprintln!(
-                        "dreamvm: OTP text crashdump written to {}, cut at the \
-                         ERL_CRASH_DUMP_BYTES limit of {} bytes",
-                        text_path.display(),
-                        byte_limit.unwrap_or_default()
-                    ),
-                    Err(e) => eprintln!(
-                        "dreamvm: OTP text crashdump {} is incomplete: {e}",
-                        text_path.display()
-                    ),
-                }
-            }
+            Ok(file) => match write_text_dump(file, &dump, byte_limit) {
+                Ok(TextDumpEnd::Complete) => eprintln!(
+                    "dreamvm: OTP text crashdump written to {}",
+                    text_path.display()
+                ),
+                Ok(TextDumpEnd::CutAtLimit) => eprintln!(
+                    "dreamvm: OTP text crashdump written to {}, cut at the \
+                     ERL_CRASH_DUMP_BYTES limit of {} bytes",
+                    text_path.display(),
+                    byte_limit.unwrap_or_default()
+                ),
+                Err(e) => eprintln!(
+                    "dreamvm: OTP text crashdump {} is incomplete: {e}",
+                    text_path.display()
+                ),
+            },
             Err(e) => eprintln!(
                 "dreamvm: cannot create OTP text crashdump {}: {e}",
                 text_path.display()
@@ -588,25 +642,28 @@ pub(crate) fn write_crashdump_now(
     }
 
     if format.write_cbor() {
-        let file = match std::fs::File::create(&cbor_path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!(
-                    "dreamvm: cannot create CBOR crashdump {}: {e}",
+        let encoded =
+            dreamvm_core_exec::snapshot_cbor::encode_snapshot_cbor(dump, &opts, build_crashdump);
+        match encoded {
+            Ok((bytes, written)) => match std::fs::write(&cbor_path, bytes) {
+                Ok(()) => eprintln!(
+                    "dreamvm: CBOR crashdump written to {} ({} processes, {} ETS tables{})",
+                    cbor_path.display(),
+                    written.processes.len(),
+                    written.ets_tables.len(),
+                    if written.truncations.iter().any(|t| t.reason == "max_bytes") {
+                        "; reduced to a summary to fit its 64 MiB budget"
+                    } else {
+                        ""
+                    }
+                ),
+                Err(e) => eprintln!(
+                    "dreamvm: CBOR crashdump {} is incomplete: {e}",
                     cbor_path.display()
-                );
-                return;
-            }
-        };
-        match dreamvm_host_runtime::logging::write_crashdump(&dump, std::io::BufWriter::new(file)) {
-            Ok(()) => eprintln!(
-                "dreamvm: CBOR crashdump written to {} ({} processes, {} ETS tables)",
-                cbor_path.display(),
-                dump.processes.len(),
-                dump.ets_tables.len()
-            ),
+                ),
+            },
             Err(e) => eprintln!(
-                "dreamvm: CBOR crashdump {} is incomplete: {e}",
+                "dreamvm: CBOR crashdump {} not written: {e}",
                 cbor_path.display()
             ),
         }
@@ -682,37 +739,66 @@ pub(crate) fn sd_notify_stopping() {
 
 #[cfg(test)]
 mod tests {
-    use super::{TextDumpEnd, calling_thread_label, write_text_dump};
+    use super::{LimitedDump, calling_thread_label, crashdump_created, parse_crash_dump_bytes};
+    use std::io::Write as _;
 
     /// OTP's `crash_dump_limited_write` keeps a dump that fits its limit whole and cuts a
-    /// longer one at the limit, then appends its `=abort:` line.
+    /// longer one at the limit, then appends its `=abort:` line and stops the writer.
     #[test]
-    fn text_dump_is_cut_at_the_byte_limit_with_otps_abort_line() {
-        let text = "=erl_crash_dump:0.5\nSlogan: x\n=end\n";
-        for limit in [None, Some(text.len() as u64), Some(u64::MAX)] {
-            let mut out = Vec::new();
-            assert_eq!(
-                write_text_dump(&mut out, text, limit).unwrap(),
-                TextDumpEnd::Complete
-            );
-            assert_eq!(out, text.as_bytes(), "{limit:?}");
+    fn limited_dump_cuts_at_the_byte_limit_with_otps_abort_line() {
+        let sections: [&[u8]; 3] = [b"=erl_crash_dump:0.5\n", b"Slogan: x\n", b"=end\n"];
+        let whole = sections.concat();
+        for limit in [None, Some(whole.len() as u64), Some(u64::MAX)] {
+            let mut sink = LimitedDump {
+                out: Vec::new(),
+                left: limit,
+                cut: false,
+            };
+            for section in sections {
+                sink.write_all(section).unwrap();
+            }
+            assert!(!sink.cut, "{limit:?}");
+            assert_eq!(sink.out, whole, "{limit:?}");
         }
-        let mut out = Vec::new();
-        assert_eq!(
-            write_text_dump(&mut out, text, Some(25)).unwrap(),
-            TextDumpEnd::CutAtLimit
+        let mut sink = LimitedDump {
+            out: Vec::new(),
+            left: Some(25),
+            cut: false,
+        };
+        sink.write_all(sections[0]).unwrap();
+        assert!(
+            sink.write_all(sections[1]).is_err(),
+            "the limit stops the writer"
         );
+        assert!(sink.cut);
         assert_eq!(
-            String::from_utf8(out).unwrap(),
+            String::from_utf8(sink.out).unwrap(),
             "=erl_crash_dump:0.5\nSloga\n=abort:CRASH DUMP SIZE LIMIT REACHED\n"
         );
     }
 
-    /// A failed write is an error, never a completed dump.
+    /// `strtoll` rules: leading C whitespace and a sign are accepted, `-0` is zero, and
+    /// anything else (a trailing character, a non-C space, a negative value) sets no limit.
     #[test]
-    fn text_dump_write_failure_is_reported() {
-        let mut full = std::io::Cursor::new([0u8; 8]);
-        assert!(write_text_dump(&mut full, "=erl_crash_dump:0.5\n=end\n", None).is_err());
+    fn crash_dump_bytes_parse_like_strtoll() {
+        let parse = |raw: &str| parse_crash_dump_bytes(std::ffi::OsStr::new(raw));
+        assert_eq!(parse("100"), Some(100));
+        assert_eq!(parse(" \t\u{b}\u{c}\r\n+100"), Some(100));
+        assert_eq!(parse("0"), Some(0));
+        assert_eq!(parse("-0"), Some(0));
+        assert_eq!(parse("-5"), None);
+        assert_eq!(parse("100 "), None);
+        assert_eq!(parse("\u{a0}100"), None);
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("99999999999999999999"), None);
+    }
+
+    /// The header's creation time is C `ctime()` text, day of month padded with a space.
+    #[test]
+    fn created_is_ctime_text() {
+        let at = |text: &str| crashdump_created(&text.parse::<jiff::Zoned>().unwrap());
+        assert_eq!(at("2025-01-01T00:00:00[UTC]"), "Wed Jan  1 00:00:00 2025");
+        assert_eq!(at("2026-11-30T19:35:40[UTC]"), "Mon Nov 30 19:35:40 2026");
     }
 
     #[test]

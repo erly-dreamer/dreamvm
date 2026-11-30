@@ -145,7 +145,7 @@ array whose entries carry `pid`, `registered_name`, `reductions`, and
 ```json
 {
   "slogan": "Received SIGUSR1",
-  "created": "2026-01-15T10:23:01Z",
+  "created": "Thu Jan 15 10:23:01 2026",
   "processes": [
     {"pid": "<0.50.0>", "registered_name": "my_app_worker", "reductions": 1284502, "message_queue_len": 3}
   ]

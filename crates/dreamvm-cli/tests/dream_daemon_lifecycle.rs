@@ -531,10 +531,14 @@ fn daemon_boots_then_shuts_down_cleanly_on_sigterm() {
 /// OTP reference: `init.erl:shutdown_timer/1` -- when `-shutdown_time N` is
 /// set, teardown must complete within N ms; a clean drain exits before the
 /// timer fires.
+///
+/// The `sd_notify` receiver has a non-UTF-8 name: `NOTIFY_SOCKET` is an OS
+/// path, and the daemon must send both `READY=1` and `STOPPING=1` to it.
 #[cfg(unix)]
 #[test]
 fn daemon_shutdown_time_flag_exits_within_deadline() {
     use std::io::Read;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::net::UnixDatagram;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -543,7 +547,9 @@ fn daemon_shutdown_time_flag_exits_within_deadline() {
         .prefix("sd-")
         .tempdir()
         .expect("create readiness socket directory");
-    let readiness_path = readiness_dir.path().join("ready");
+    let readiness_path = readiness_dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"ready-\xff"));
     let readiness = UnixDatagram::bind(&readiness_path).expect("bind readiness socket");
     readiness
         .set_nonblocking(true)
@@ -609,6 +615,10 @@ fn daemon_shutdown_time_flag_exits_within_deadline() {
         status.success(),
         "daemon with --shutdown-time 100 must exit 0 after SIGTERM, got {status:?}"
     );
+    let length = readiness
+        .recv(&mut notification)
+        .expect("daemon sends STOPPING=1 before exiting");
+    assert_eq!(&notification[..length], b"STOPPING=1\n");
 
     let mut out = String::new();
     child

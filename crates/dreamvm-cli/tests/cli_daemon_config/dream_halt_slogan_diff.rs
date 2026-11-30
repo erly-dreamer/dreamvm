@@ -9,6 +9,9 @@
 //! `ERL_CRASH_DUMP_SECONDS=0` suppresses the dump but not the slogan, and
 //! `ERL_CRASH_DUMP_BYTES` cuts it at a size limit. Pinned OTP's
 //! `crashdump_viewer` reads each runtime's dump.
+//!
+//! Each DREAM run is bounded by a scaled 3 s and each OTP run by a flat 10 s,
+//! so every test stays under the nextest cap.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -37,10 +40,12 @@ fn run(dream: bool, otp: &Path, cwd: &Path, expr: &str, envs: &[(&str, &str)]) -
     for (k, v) in envs {
         command.env(k, v);
     }
-    support::output_bounded(
-        command.stdin(std::process::Stdio::null()),
-        support::scaled(std::time::Duration::from_secs(5)),
-    )
+    let bound = if dream {
+        support::scaled(std::time::Duration::from_secs(3))
+    } else {
+        std::time::Duration::from_secs(10)
+    };
+    support::output_bounded(command.stdin(std::process::Stdio::null()), bound)
 }
 
 /// Both runtimes, each in a fresh directory so a dump written by one cannot be
@@ -70,6 +75,7 @@ fn halt_slogan_prints_writes_crash_dump_and_exits_1_like_otp() {
         let dump = std::fs::read_to_string(dir.join("halt.dump"))
             .unwrap_or_else(|e| panic!("{label} crash dump: {e}"));
         assert!(dump.starts_with("=erl_crash_dump:0.5\n"), "{label}: {dump}");
+        assert_ctime(label, dump.lines().nth(1).unwrap_or_default());
         assert!(
             dump.lines().any(|l| l == "Slogan: dream halt slogan"),
             "{label}: {dump}"
@@ -84,19 +90,45 @@ fn halt_slogan_prints_writes_crash_dump_and_exits_1_like_otp() {
     assert_eq!(dream.stdout, stock.stdout);
 }
 
-/// What pinned OTP's `crashdump_viewer` reports for `dump`: its slogan and the
-/// warnings it raised while reading.
-fn crashdump_viewer_report(otp: &Path, dump: &Path) -> String {
-    let script = format!(
-        "{{ok, _}} = crashdump_viewer:start_link(), \
-         ok = crashdump_viewer:read_file(\"{}\"), \
-         {{ok, Info, Warnings}} = crashdump_viewer:general_info(), \
-         io:format(\"~0p~n~0p~n\", [element(3, Info), Warnings]), halt().",
-        dump.display()
+/// The dump's creation line is C `ctime()` text, as `erl_crash_dump.c` writes
+/// it: `Www Mmm dd hh:mm:ss yyyy`, the day of month padded with a space.
+fn assert_ctime(label: &str, line: &str) {
+    const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let shape: String = line
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '9' } else { c })
+        .collect();
+    let expected = if shape.get(8..9) == Some(" ") {
+        "  9 99:99:99 9999"
+    } else {
+        " 99 99:99:99 9999"
+    };
+    assert!(
+        line.len() == 24
+            && DAYS.contains(&&line[0..3])
+            && &line[3..4] == " "
+            && MONTHS.contains(&&line[4..7])
+            && shape[7..] == *expected,
+        "{label} creation line is not ctime text: {line:?}"
     );
+}
+
+/// What pinned OTP's `crashdump_viewer` reports for `dump`: its slogan and the
+/// warnings it raised while reading. The path goes in as a plain argument, so
+/// no character in it needs Erlang quoting.
+fn crashdump_viewer_report(otp: &Path, dump: &Path) -> String {
+    let script = "[File] = init:get_plain_arguments(), \
+         {ok, _} = crashdump_viewer:start_link(), \
+         ok = crashdump_viewer:read_file(File), \
+         {ok, Info, Warnings} = crashdump_viewer:general_info(), \
+         io:format(\"~0p~n~0p~n\", [element(3, Info), Warnings]), halt().";
     let out = support::output_bounded(
         Command::new(otp.join("bin/erl"))
-            .args(["-noshell", "-eval", &script])
+            .args(["-noshell", "-eval", script, "-extra"])
+            .arg(dump)
             .env("ERL_CRASH_DUMP_SECONDS", "0")
             .stdin(std::process::Stdio::null()),
         std::time::Duration::from_secs(10),
@@ -141,6 +173,70 @@ fn halt_dump_is_cut_at_the_byte_limit_like_otp() {
     }
 }
 
+/// OTP reads `ERL_CRASH_DUMP_BYTES` with `strtoll`: leading C whitespace and a
+/// sign are accepted and `-0` means no dump, while a value with any other
+/// leading character sets no limit.
+#[test]
+fn halt_reads_dump_bytes_like_otp() {
+    let Some(otp) = otp_root() else { return };
+    for (bytes, dumped, cut) in [
+        ("-0", false, false),
+        ("\t+100", true, true),
+        ("\u{a0}100", true, false),
+    ] {
+        let [(stock, stock_dir), (dream, dream_dir)] = both(
+            &otp,
+            "halt(\"sized\").",
+            &[
+                ("ERL_CRASH_DUMP", "sized.dump"),
+                ("ERL_CRASH_DUMP_BYTES", bytes),
+            ],
+        );
+        for (label, out, dir) in [("OTP", &stock, &stock_dir), ("DREAM", &dream, &dream_dir)] {
+            assert_eq!(out.status.code(), Some(1), "{label} {bytes:?}: {out:?}");
+            let dump = std::fs::read(dir.join("sized.dump")).ok();
+            assert_eq!(dump.is_some(), dumped, "{label} {bytes:?}");
+            if let Some(dump) = dump {
+                assert_eq!(
+                    dump.ends_with(b"=abort:CRASH DUMP SIZE LIMIT REACHED\n"),
+                    cut,
+                    "{label} {bytes:?}"
+                );
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&dream.stderr),
+            String::from_utf8_lossy(&stock.stderr),
+            "{bytes:?}"
+        );
+    }
+}
+
+/// A dump that cannot be written: OTP still prints `done`, while DREAM reports
+/// the write error instead of claiming a complete dump.
+#[cfg(target_os = "linux")]
+#[test]
+fn halt_reports_a_dump_write_failure() {
+    let Some(otp) = otp_root() else { return };
+    let [(stock, _), (dream, _)] = both(
+        &otp,
+        "halt(\"no room\").",
+        &[("ERL_CRASH_DUMP", "/dev/full")],
+    );
+    for (label, out) in [("OTP", &stock), ("DREAM", &dream)] {
+        assert_eq!(out.status.code(), Some(1), "{label}: {out:?}");
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&stock.stderr),
+        "no room\r\n\r\nCrash dump is being written to: /dev/full...done\r\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dream.stderr),
+        "no room\r\n\r\nCrash dump is being written to: /dev/full...\
+         failed: No space left on device (os error 28)\r\n"
+    );
+}
+
 #[test]
 fn halt_slogan_without_dump_seconds_skips_the_dump_like_otp() {
     let Some(otp) = otp_root() else { return };
@@ -163,23 +259,33 @@ fn halt_slogan_without_dump_seconds_skips_the_dump_like_otp() {
     }
 }
 
-#[test]
-fn halt_status_is_masked_like_otp() {
+fn assert_halt_statuses(cases: &[(&str, i32)]) {
     let Some(otp) = otp_root() else { return };
-    for (expr, code) in [
-        ("halt().", 0),
-        ("halt(256).", 0),
-        ("halt(257).", 1),
-        ("halt((1 bsl 70) + 3).", 3),
-        ("halt(7, [{flush, false}]).", 7),
-        ("halt(9, [{flush_timeout, 50}, {flush, true}]).", 9),
-        ("halt(9, [{flush_timeout, 0}]).", 255),
-        ("halt(9, [{flush_timeout, 0}, {flush, false}]).", 9),
-    ] {
+    for &(expr, code) in cases {
         let [(stock, _), (dream, _)] = both(&otp, expr, &[]);
         assert_eq!(stock.status.code(), Some(code), "OTP {expr}: {stock:?}");
         assert_eq!(dream.status.code(), Some(code), "DREAM {expr}: {dream:?}");
     }
+}
+
+#[test]
+fn halt_status_is_masked_like_otp() {
+    assert_halt_statuses(&[
+        ("halt().", 0),
+        ("halt(256).", 0),
+        ("halt(257).", 1),
+        ("halt((1 bsl 70) + 3).", 3),
+    ]);
+}
+
+#[test]
+fn halt_flush_options_set_the_status_like_otp() {
+    assert_halt_statuses(&[
+        ("halt(7, [{flush, false}]).", 7),
+        ("halt(9, [{flush_timeout, 50}, {flush, true}]).", 9),
+        ("halt(9, [{flush_timeout, 0}]).", 255),
+        ("halt(9, [{flush_timeout, 0}, {flush, false}]).", 9),
+    ]);
 }
 
 /// `error_info` is compared as a sorted list: map iteration order follows each

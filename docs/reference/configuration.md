@@ -336,8 +336,9 @@ As in `erl`, the `ERL_CRASH_DUMP_BYTES` environment variable caps the OTP text
 dump: a dump that would be larger is cut at that many bytes and ends with the
 line `=abort:CRASH DUMP SIZE LIMIT REACHED`, which `crashdump_viewer` reports
 as a size-limit truncation. `ERL_CRASH_DUMP_BYTES=0` writes no crashdump at
-all. The CBOR dump has no byte limit; its process and event counts are capped
-instead.
+all. The CBOR dump is not affected by that variable. It has a fixed 64 MiB
+budget instead: a larger dump is replaced by a summary that records how many
+bytes it was over.
 
 See [Operator observability](operations/observability.md#crashdumps) for `jq`
 query examples and format details.

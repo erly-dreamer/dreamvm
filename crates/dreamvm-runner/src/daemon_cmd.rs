@@ -834,7 +834,7 @@ mod tests {
     fn run_crashdump_hook_probe_subprocess(
         case: &str,
         cfg_path: &std::path::Path,
-        envs: &[(&str, &str)],
+        envs: &[(&str, &std::ffi::OsStr)],
     ) -> String {
         let output = std::process::Command::new(std::env::current_exe().expect("current test exe"))
             .args([
@@ -950,7 +950,7 @@ mod tests {
         let stderr = run_crashdump_hook_probe_subprocess(
             "byte-limit",
             &limited_cfg,
-            &[("ERL_CRASH_DUMP_BYTES", "40")],
+            &[("ERL_CRASH_DUMP_BYTES", std::ffi::OsStr::new("40"))],
         );
         let limited = std::fs::read(limited_dir.join("erl_crash.dump")).expect("limited dump");
         assert_eq!(
@@ -962,6 +962,55 @@ mod tests {
             stderr.contains("cut at the ERL_CRASH_DUMP_BYTES limit of 40 bytes"),
             "{stderr}"
         );
+
+        // `ERL_CRASH_DUMP` is an OS path: a non-UTF-8 one passes the daemon's
+        // configuration and names the dump file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let native_dump = dir
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"native-\xff.dump.cbor"));
+            let native_cfg = dir.path().join("native.toml");
+            std::fs::write(
+                &native_cfg,
+                "[observability.crashdump]\nformat = \"cbor\"\n",
+            )
+            .expect("write native-path dreamvm.toml");
+            run_crashdump_hook_probe_subprocess(
+                "native-path",
+                &native_cfg,
+                &[("ERL_CRASH_DUMP", native_dump.as_os_str())],
+            );
+            assert!(
+                native_dump.exists(),
+                "dump at the non-UTF-8 ERL_CRASH_DUMP path"
+            );
+        }
+
+        // A text dump that cannot be written reports the failure, never success.
+        #[cfg(target_os = "linux")]
+        {
+            let full_dir = dir.path().join("full");
+            std::fs::create_dir(&full_dir).expect("create full dump dir");
+            std::os::unix::fs::symlink("/dev/full", full_dir.join("erl_crash.dump"))
+                .expect("link the text dump to /dev/full");
+            let full_cfg = dir.path().join("full.toml");
+            std::fs::write(
+                &full_cfg,
+                format!(
+                    "[observability.crashdump]\nformat = \"text\"\npath = {:?}\n",
+                    full_dir.join("erl_crash.dump")
+                ),
+            )
+            .expect("write /dev/full dreamvm.toml");
+            let stderr = run_crashdump_hook_probe_subprocess("dev-full", &full_cfg, &[]);
+            assert!(
+                stderr.contains("is incomplete: No space left on device"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("crashdump written"), "{stderr}");
+        }
     }
 
     #[cfg(unix)]

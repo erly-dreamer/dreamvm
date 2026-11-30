@@ -45,6 +45,7 @@ Use this page for two purposes:
 | `socket:debug/1` and `socket:socket_debug/1` | Turn on esock trace output on standard error and report the flags in `socket:info/0` | Record and report the flags in `socket:info/0` (and `net:info/0` for `prim_net`'s `debug`); no esock trace output is written | Code that reads the flags sees OTP's values; nothing depends on the trace text |
 | `net:getservbyname/1,2` for a service on a port above 32767 | `enet_getservbyname` stores the port in a signed `short` (`erts/emulator/nifs/common/prim_net_nif.c` lines 4130-4148 at OTP-29.1.2), so the port comes back negative: `mysqlx` (33060) is `{ok, -32476}` | `{ok, 33060}`, the port the service database lists | Only services registered above 32767 differ; code that passes the result to a socket call gets a valid port |
 | `prim_tty:tputs/2` with more than nine parameters | The NIF writes past its nine-parameter buffer, which can abort the emulator | Raises `badarg` | None for the terminal capabilities `prim_tty` uses, which take at most nine parameters |
+| Crash dump write failure (for example a full disk) | `erlang:halt/1` ends `Crash dump is being written to: <path>...` with `done` even when writes fail | Ends the line with `failed: <error>` instead of `done` | None for programs; an operator sees that the dump file is incomplete |
 
 ## Detailed behavioral contracts and audit boundaries
 

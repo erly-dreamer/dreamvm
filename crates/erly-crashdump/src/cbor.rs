@@ -78,9 +78,10 @@ pub struct CrashDump {
     /// OTP `Slogan: <reason>`: for an explicit `erlang:halt/1` it is the halt
     /// string, otherwise an emulator/kernel-generated description.
     pub slogan: String,
-    /// ISO-8601-ish creation timestamp of the dump (caller-supplied; this
-    /// crate does not reach for a clock so the value is reproducible in tests
-    /// and chosen by the capture site).
+    /// Creation time of the dump as the capture site formats it; this crate
+    /// does not reach for a clock, so the value is reproducible in tests.
+    /// Crash dumps use C `ctime()` text, as OTP's `erl_crash_dump.c` does
+    /// (`Mon Nov 30 19:35:40 2026`).
     ///
     /// OTP "The creation time for the dump".
     pub created: String,

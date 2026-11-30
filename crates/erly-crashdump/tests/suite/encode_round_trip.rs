@@ -192,6 +192,51 @@ fn encoded_output_re_parses() {
     assert_eq!(first.is_truncated(), second.is_truncated());
 }
 
+/// `encode_to` writes the same text as `encode`, section by section, and a
+/// writer error stops the encoding at that section.
+#[test]
+fn encode_to_streams_sections_and_stops_on_a_writer_error() {
+    use erly_crashdump::encode::encode_to;
+
+    struct Sink {
+        out: Vec<u8>,
+        writes: usize,
+        fail_at: Option<usize>,
+    }
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.fail_at == Some(self.writes) {
+                return Err(std::io::Error::other("sink full"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dump = baseline();
+    let mut all = Sink {
+        out: Vec::new(),
+        writes: 0,
+        fail_at: None,
+    };
+    encode_to(&dump, &mut all).unwrap();
+    assert_eq!(all.out, encode(&dump).into_bytes());
+    assert!(all.writes > 2, "one write per section: {}", all.writes);
+
+    let mut failing = Sink {
+        out: Vec::new(),
+        writes: 0,
+        fail_at: Some(2),
+    };
+    assert!(encode_to(&dump, &mut failing).is_err());
+    assert_eq!(failing.writes, 2, "no section is written after the error");
+    assert!(failing.out.starts_with(b"=erl_crash_dump:0.5\n"));
+}
+
 #[test]
 fn header_round_trips() {
     let first = baseline();

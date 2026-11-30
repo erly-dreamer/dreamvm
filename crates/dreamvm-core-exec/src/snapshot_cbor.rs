@@ -28,8 +28,9 @@ pub struct SnapshotOptions {
     pub sections: Vec<String>,
     pub max_procs: usize,
     pub max_flight_events: usize,
-    /// Encoded-size budget enforced by [`encode_live_snapshot_cbor`];
-    /// [`capture_live_crashdump`] does not read it.
+    /// Encoded-size budget enforced by [`encode_snapshot_cbor`] and
+    /// [`encode_live_snapshot_cbor`]; [`capture_live_crashdump`] does not
+    /// read it.
     pub max_bytes: usize,
     pub now_ns: u64,
     pub incident_id: Option<u64>,
@@ -540,7 +541,7 @@ pub fn capture_live_crashdump(
 /// Encodes [`capture_live_crashdump`] to CBOR bytes no longer than `opts.max_bytes`.
 ///
 /// An oversized `Section` or `Full` snapshot falls back to a `Summary`-tier snapshot carrying an
-/// explicit `max_bytes` [`TruncationMarker`].
+/// explicit `max_bytes` [`TruncationMarker`]; see [`encode_snapshot_cbor`].
 ///
 /// # Errors
 ///
@@ -551,14 +552,32 @@ pub fn encode_live_snapshot_cbor(
     atoms: &AtomTable,
     opts: &SnapshotOptions,
 ) -> Result<Vec<u8>, String> {
-    let mut dump = capture_live_crashdump(dir, code_server, atoms, opts);
+    let capture = |opts: &SnapshotOptions| capture_live_crashdump(dir, code_server, atoms, opts);
+    encode_snapshot_cbor(capture(opts), opts, capture).map(|(buf, _)| buf)
+}
+
+/// Encodes `dump`, captured with `opts`, to CBOR bytes no longer than `opts.max_bytes`.
+///
+/// When `dump` is too large and is not already a `Summary`, `summary` captures the dump again
+/// with the options it is given (a copy of `opts` at the `Summary` tier), and that dump is
+/// encoded instead with an explicit `max_bytes` [`TruncationMarker`] counting the bytes the
+/// first encoding was over. Returns the bytes with the dump they encode.
+///
+/// # Errors
+///
+/// Returns a message when encoding fails or when even the summary exceeds `opts.max_bytes`.
+pub fn encode_snapshot_cbor(
+    mut dump: CrashDump,
+    opts: &SnapshotOptions,
+    summary: impl FnOnce(&SnapshotOptions) -> CrashDump,
+) -> Result<(Vec<u8>, CrashDump), String> {
     let mut buf = Vec::with_capacity(4096);
     write_crashdump(&dump, &mut buf)?;
     if buf.len() > opts.max_bytes && opts.tier != SnapshotTier::Summary {
         let omitted = (buf.len() - opts.max_bytes) as u64;
         let mut fallback_opts = opts.clone();
         fallback_opts.tier = SnapshotTier::Summary;
-        dump = capture_live_crashdump(dir, code_server, atoms, &fallback_opts);
+        dump = summary(&fallback_opts);
         let marker = TruncationMarker {
             reason: "max_bytes".to_string(),
             omitted_bytes: omitted,
@@ -578,7 +597,7 @@ pub fn encode_live_snapshot_cbor(
             opts.max_bytes
         ));
     }
-    Ok(buf)
+    Ok((buf, dump))
 }
 
 #[cfg(test)]
@@ -611,5 +630,47 @@ mod tests {
             assert!(encode(tier, 1).is_err(), "{tier:?}");
             assert!(encode(tier, full).is_ok(), "{tier:?}");
         }
+    }
+
+    /// Data attached after capture counts against the budget: the final model
+    /// is what must fit, and the summary carries the truncation receipt.
+    #[test]
+    fn attached_data_counts_against_the_byte_budget() {
+        let atoms = AtomTable::with_bootstrap();
+        let dir = PidSlotDirectory::new(1, 1, 2, 3);
+        let capture = |opts: &SnapshotOptions| {
+            let mut dump = capture_live_crashdump(&dir, None, &atoms, opts);
+            if opts.tier == SnapshotTier::Full {
+                dump.recent_log = vec![
+                    erly_crashdump::cbor::LogEntry {
+                        level: "error".to_string(),
+                        message: "x".repeat(4096),
+                        meta: Vec::new(),
+                    };
+                    64
+                ];
+            }
+            dump
+        };
+        let captured = capture_live_crashdump(&dir, None, &atoms, &SnapshotOptions::default());
+        let mut bare = Vec::new();
+        write_crashdump(&captured, &mut bare).unwrap();
+        let opts = SnapshotOptions {
+            max_bytes: bare.len() + 1024,
+            ..SnapshotOptions::default()
+        };
+
+        let (buf, dump) = encode_snapshot_cbor(capture(&opts), &opts, capture).unwrap();
+        assert!(buf.len() <= opts.max_bytes);
+        assert!(
+            dump.recent_log.is_empty(),
+            "the summary replaced the full dump"
+        );
+        let marker = dump.truncations.last().expect("truncation receipt");
+        assert_eq!(marker.reason, "max_bytes");
+        assert!(marker.omitted_bytes > 0);
+        let preface = dump.preface.as_ref().expect("preface");
+        assert_eq!(preface.tier, "summary");
+        assert_eq!(preface.truncated_items, dump.truncations.len() as u64);
     }
 }

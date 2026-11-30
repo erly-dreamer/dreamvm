@@ -55,15 +55,17 @@
 //! - [`encode`] - render a [`CrashDump`] to the OTP `erl_crash.dump`
 //!   text format. The output opens with `=erl_crash_dump:<version>` and
 //!   closes with `=end`, unless the source dump is flagged truncated.
+//! - [`encode_to`] - the same text, written to an [`std::io::Write`] section
+//!   by section, so a failing or size-capped writer stops the formatting.
 //! - [`encode_binary_body`] - encode raw bytes as a `=binary:<HexAddr>`
 //!   section body line, for hosts that emit refc-binary contents.
 //!
 //! ## Runtime stance and limitations
 //!
 //! Sans-io: no sockets, no runtime, no threads, no logging. [`encode`]
-//! is a pure function over the crate's data model; the file-write edge
-//! (`std::fs::write`) is a one-line caller concern and stays out of
-//! the core.
+//! is a pure function over the crate's data model, and [`encode_to`]
+//! writes only to the writer the caller supplies; opening the file stays
+//! a caller concern.
 //!
 //! The crate emits the summary sections a crashing VM needs for a
 //! usable triage view (header, memory, processes, ports, ETS,
@@ -109,6 +111,44 @@ pub use crate::CrashDump;
 /// `=end`.
 pub fn encode(dump: &CrashDump<'_>) -> String {
     let mut out = String::with_capacity(4096);
+    // Appending to a `String` cannot fail.
+    let _ = encode_sections(dump, |section| {
+        out.push_str(section);
+        Ok(())
+    });
+    out
+}
+
+/// Encode a [`CrashDump`] as [`encode`] does, writing each section to `w`
+/// as soon as it is formatted.
+///
+/// A writer that returns an error stops the encoding: no later section is
+/// formatted. A writer that caps the dump size, as `ERL_CRASH_DUMP_BYTES`
+/// does, can therefore end the work at the cap instead of after formatting
+/// the whole dump.
+///
+/// # Errors
+///
+/// Returns the first error `w` returns.
+pub fn encode_to<W: std::io::Write>(dump: &CrashDump<'_>, w: &mut W) -> std::io::Result<()> {
+    encode_sections(dump, |section| w.write_all(section.as_bytes()))
+}
+
+/// How much atom-table text [`encode_sections`] formats before handing it on.
+const SECTION_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Format the dump one section at a time, handing each to `emit`; the atom
+/// table goes in chunks of about [`SECTION_CHUNK_BYTES`].
+fn encode_sections(
+    dump: &CrashDump<'_>,
+    mut emit: impl FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut buf = String::with_capacity(4096);
+    let mut flush = |buf: &mut String| {
+        let result = emit(buf);
+        buf.clear();
+        result
+    };
     let channels = numbered_peers(&dump.distribution)
         .map(|(channel, _, node)| (node.as_str(), channel))
         .collect();
@@ -118,31 +158,48 @@ pub fn encode(dump: &CrashDump<'_>) -> String {
         .as_ref()
         .map_or("nonode@nohost", NodeName::as_str);
 
-    encode_header(&mut out, dump);
-    encode_memory(&mut out, &dump.memory);
+    encode_header(&mut buf, dump);
+    encode_memory(&mut buf, &dump.memory);
+    flush(&mut buf)?;
 
     for proc in &dump.processes.processes {
-        encode_process(&mut out, proc, local_node, &channels);
+        encode_process(&mut buf, proc, local_node, &channels);
+        flush(&mut buf)?;
     }
     for port in &dump.ports.ports {
-        encode_port(&mut out, port, &channels);
+        encode_port(&mut buf, port, &channels);
+        flush(&mut buf)?;
     }
     for table in &dump.ets_tables.tables {
-        encode_ets(&mut out, table);
+        encode_ets(&mut buf, table);
+        flush(&mut buf)?;
     }
-    encode_schedulers(&mut out, dump);
-    encode_distribution(&mut out, &dump.distribution);
-    encode_loaded_modules(&mut out, dump);
-    encode_atoms(&mut out, dump);
+    encode_schedulers(&mut buf, dump);
+    encode_distribution(&mut buf, &dump.distribution);
+    encode_loaded_modules(&mut buf, dump);
+    flush(&mut buf)?;
+
+    // The `=atoms` section (erl_crash_dump.c:690): one atom per line in
+    // atom-table-index order, matching the reader's `AtomTable`.
+    // `atom.c::dump_atoms` renders each entry through `%T`, whose
+    // `erl_printf_term.c::print_atom_name` selects the bare form or writes
+    // surrounding single quotes and the crashdump escape grammar. It is
+    // usually the largest section, so it is handed over in chunks.
+    buf.push_str("=atoms\n");
+    for atom in &dump.atoms.atoms {
+        write_atom_line(&mut buf, "", atom.as_str());
+        if buf.len() >= SECTION_CHUNK_BYTES {
+            flush(&mut buf)?;
+        }
+    }
 
     // `=end` is the termination sentinel (erl_crash_dump.c:693). A
     // truncated source dump never wrote it; preserve that so the
     // round-trip recovers `is_truncated()`.
     if !dump.is_truncated() {
-        out.push_str("=end\n");
+        buf.push_str("=end\n");
     }
-
-    out
+    flush(&mut buf)
 }
 
 /// Encode the `=erl_crash_dump` header section.
@@ -613,19 +670,6 @@ fn encode_module(out: &mut String, module: &LoadedModuleEntry) {
     let _ = writeln!(out, "Current size: {}", module.current_code_size);
     if let Some(old) = module.old_code_size {
         let _ = writeln!(out, "Old size: {old}");
-    }
-}
-
-/// Encode the `=atoms` section (erl_crash_dump.c:690), one atom per line
-/// in atom-table-index order, matching the reader's `AtomTable`.
-///
-/// `atom.c::dump_atoms` renders each entry through `%T`, whose
-/// `erl_printf_term.c::print_atom_name` implementation selects the bare form
-/// or writes surrounding single quotes and the crashdump escape grammar.
-fn encode_atoms(out: &mut String, dump: &CrashDump<'_>) {
-    out.push_str("=atoms\n");
-    for atom in &dump.atoms.atoms {
-        write_atom_line(out, "", atom.as_str());
     }
 }
 

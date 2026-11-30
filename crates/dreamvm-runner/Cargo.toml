@@ -32,6 +32,7 @@ beam-core = [
     "dep:erly-epmd",
     "dep:erly-etf",
     "dep:erly-syntax",
+    "dep:jiff",
     "dep:sha2",
 ]
 aot = [
@@ -136,6 +137,7 @@ erly-release = { workspace = true, optional = true }
 erly-symbols = { workspace = true }
 erly-syntax = { workspace = true, default-features = false, optional = true }
 inventory = { workspace = true }
+jiff = { workspace = true, optional = true }
 mimalloc = { version = "0.1", optional = true }
 rustix = { workspace = true }
 serde = { workspace = true }
