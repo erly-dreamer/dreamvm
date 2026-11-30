@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use dreamvm_bif_stdlib::{
     EXT_STDLIB_BIF_TABLE, ExtStdlibBifRegistry, bif_binary_to_integer, bif_binary_to_integer_base,
@@ -13,6 +14,7 @@ use dreamvm_bif_stdlib::{
     bif_lists_append, bif_lists_flatten, bif_maps_from_list, bif_maps_keys, bif_maps_to_list,
     bif_maps_values, bif_tuple_to_list,
 };
+use dreamvm_core_bif::registry::CORE_BIF_TABLE;
 use dreamvm_core_bif::{BifErr, BifVal, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, alloc_writable_bin_raw, read_binary, read_bits_be_u64,
@@ -38,18 +40,17 @@ fn run_erl(expr: &str) -> String {
     otp.require_canonical_beam()
         .expect("canonical C BEAM required");
     let erl = otp.executable("erl").expect("erl executable");
-    let out = Command::new(erl)
-        .args([
-            "-noshell",
-            "-eval",
-            expr,
-            "-env",
-            "ERL_CRASH_DUMP",
-            "/dev/null",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("failed to invoke erl");
+    let mut cmd = Command::new(erl);
+    cmd.args([
+        "-noshell",
+        "-eval",
+        expr,
+        "-env",
+        "ERL_CRASH_DUMP",
+        "/dev/null",
+    ])
+    .stdin(std::process::Stdio::null());
+    let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(30));
     assert!(
         out.status.success(),
         "erl exited with {:?}\nstdout: {}\nstderr: {}",
@@ -115,7 +116,7 @@ fn read_proper_list(owner: &RegionOwner, list: RawWord) -> Vec<RawWord> {
 fn read_byte_string(owner: &RegionOwner, list: RawWord) -> Vec<u8> {
     read_proper_list(owner, list)
         .into_iter()
-        .map(|w| w.as_small().unwrap() as u8)
+        .map(|w| u8::try_from(w.as_small().expect("small integer")).expect("byte value"))
         .collect()
 }
 
@@ -550,7 +551,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
 
         match step {
             Step::Entry(k, v, next) => {
-                drained.insert(k, v);
+                assert_eq!(drained.insert(k, v), None, "map_next emitted key {k} twice");
                 cursor = next;
             }
             Step::NextPos(pos, m) => {
@@ -586,8 +587,20 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
         let slot = ExtStdlibBifRegistry::resolve_atoms(&atoms, m_atom, f_atom, entry.arity)
             .expect("registered in EXT_STDLIB_BIF_TABLE");
         assert_eq!(EXT_STDLIB_BIF_TABLE[slot].name, entry.name);
-        // Ensure zero accidental collision with CoreBifRegistry unless intentionally distinct
-        let _ = CoreBifRegistry::resolve_atoms(&atoms, m_atom, f_atom, entry.arity);
+        // The VM-wide registry selects this crate's implementation for the
+        // same name, not a colliding entry elsewhere.
+        let core_slot = CoreBifRegistry::resolve_atoms(&atoms, m_atom, f_atom, entry.arity)
+            .expect("ext entry resolves in the VM registry");
+        let selected = CORE_BIF_TABLE.get(core_slot).unwrap_or_else(|| {
+            &CoreBifRegistry::contrib_bif_entries()[core_slot - CORE_BIF_TABLE.len()]
+        });
+        assert!(
+            std::ptr::fn_addr_eq(selected.func, entry.func),
+            "{}:{}/{} resolves to another implementation",
+            entry.module,
+            entry.name,
+            entry.arity
+        );
     }
 
     let slot_append = ExtStdlibBifRegistry::resolve_by_names("lists", "append", 2).unwrap();
@@ -742,75 +755,76 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
     let mut owner = RegionOwner::with_capacity(4096, 256);
 
     // 1. Exact small-integer boundary + multi-limb HDR_BIG_INT roundtrips across bases 2, 10, 16, 36.
-    let (small_min_w, plus_2p59_w, minus_2p59_m1_w, u64_max_w, big128_dec, neg100_hex, bad_tail) =
-        owner
-            .with_bif_ctx(|ctx| {
-                let b_smin = ctx.binary(b"-1152921504606846976"); // -(1 << 60) == SMALL_MIN
-                let smin = bif_binary_to_integer(ctx, b_smin).into_result().unwrap();
+    let (
+        small_min_w,
+        plus_2p59_w,
+        minus_2p59_m1_w,
+        u64_max_w,
+        big128_dec,
+        big128_base36_round_trip,
+        neg100_hex,
+        bad_tail,
+    ) = owner
+        .with_bif_ctx(|ctx| {
+            let b_smin = ctx.binary(b"-1152921504606846976"); // -(1 << 60) == SMALL_MIN
+            let smin = bif_binary_to_integer(ctx, b_smin).into_result().unwrap();
 
-                let b_p60 = ctx.binary(b"1152921504606846976"); // +(1 << 60) == SMALL_MAX + 1 -> HDR_BIG_INT!
-                let p59 = bif_binary_to_integer(ctx, b_p60).into_result().unwrap();
+            let b_p60 = ctx.binary(b"1152921504606846976"); // +(1 << 60) == SMALL_MAX + 1 -> HDR_BIG_INT!
+            let p59 = bif_binary_to_integer(ctx, b_p60).into_result().unwrap();
 
-                let b_m60_1 = ctx.binary(b"-1152921504606846977"); // -(1 << 60) - 1 -> HDR_BIG_INT!
-                let m59_1 = bif_binary_to_integer(ctx, b_m60_1).into_result().unwrap();
+            let b_m60_1 = ctx.binary(b"-1152921504606846977"); // -(1 << 60) - 1 -> HDR_BIG_INT!
+            let m59_1 = bif_binary_to_integer(ctx, b_m60_1).into_result().unwrap();
 
-                let b_u64 = ctx.binary(b"FFFFFFFFFFFFFFFF");
-                let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(16))
-                    .into_result()
-                    .unwrap();
+            let b_u64 = ctx.binary(b"FFFFFFFFFFFFFFFF");
+            let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(16))
+                .into_result()
+                .unwrap();
 
-                // 2^128 + 12345 = 340282366920938463463374607431768223801
-                let b_128 = ctx.binary(b"340282366920938463463374607431768223801");
-                let big128 = bif_binary_to_integer(ctx, b_128).into_result().unwrap();
-                let big128_b10 = bif_integer_to_binary_10(ctx, big128)
-                    .into_result()
-                    .unwrap()
-                    .raw();
-                let big128_l36 = bif_integer_to_list(ctx, big128, BifVal::small(36))
-                    .into_result()
-                    .unwrap();
-                let big128_rt = bif_list_to_integer_base(ctx, big128_l36, BifVal::small(36))
-                    .into_result()
-                    .unwrap();
-                let big128_rt_b10 = bif_integer_to_binary_10(ctx, big128_rt)
-                    .into_result()
-                    .unwrap()
-                    .raw();
-                assert_eq!(
-                    ctx.heap
-                        .object_tail(big128_b10, dreamvm_core_word::TAG_BOXED)
-                        .and_then(|s| s.get(..6)),
-                    ctx.heap
-                        .object_tail(big128_rt_b10, dreamvm_core_word::TAG_BOXED)
-                        .and_then(|s| s.get(..6))
-                );
+            // 2^128 + 12345 = 340282366920938463463374607431768223801
+            let b_128 = ctx.binary(b"340282366920938463463374607431768223801");
+            let big128 = bif_binary_to_integer(ctx, b_128).into_result().unwrap();
+            let big128_b10 = bif_integer_to_binary_10(ctx, big128)
+                .into_result()
+                .unwrap()
+                .raw();
+            let big128_l36 = bif_integer_to_list(ctx, big128, BifVal::small(36))
+                .into_result()
+                .unwrap();
+            let big128_rt = bif_list_to_integer_base(ctx, big128_l36, BifVal::small(36))
+                .into_result()
+                .unwrap();
+            let big128_rt_b10 = bif_integer_to_binary_10(ctx, big128_rt)
+                .into_result()
+                .unwrap()
+                .raw();
 
-                // -(1 << 100) = -1267650600228229401496703205376 -> "-10000000000000000000000000" in base 16
-                let b_neg100 = ctx.binary(b"-1267650600228229401496703205376");
-                let neg100 = bif_binary_to_integer(ctx, b_neg100).into_result().unwrap();
-                let neg100_b16 = bif_integer_to_binary(ctx, neg100, BifVal::small(16))
-                    .into_result()
-                    .unwrap()
-                    .raw();
+            // -(1 << 100) = -1267650600228229401496703205376 -> "-10000000000000000000000000" in base 16
+            let b_neg100 = ctx.binary(b"-1267650600228229401496703205376");
+            let neg100 = bif_binary_to_integer(ctx, b_neg100).into_result().unwrap();
+            let neg100_b16 = bif_integer_to_binary(ctx, neg100, BifVal::small(16))
+                .into_result()
+                .unwrap()
+                .raw();
 
-                // Invalid trailing syntax after overflowing u64 MUST return BadArg, not SystemLimit!
-                let b_bad = ctx.binary(b"99999999999999999999999999999xyz");
-                let bad_res = bif_binary_to_integer(ctx, b_bad)
-                    .into_result()
-                    .map(BifVal::raw);
+            // Invalid trailing syntax after overflowing u64 MUST return BadArg, not SystemLimit!
+            let b_bad = ctx.binary(b"99999999999999999999999999999xyz");
+            let bad_res = bif_binary_to_integer(ctx, b_bad)
+                .into_result()
+                .map(BifVal::raw);
 
-                (
-                    smin.raw(),
-                    p59.raw(),
-                    m59_1.raw(),
-                    u64_max.raw(),
-                    big128_b10,
-                    neg100_b16,
-                    bad_res,
-                )
-            })
-            .unwrap()
-            .0;
+            (
+                smin.raw(),
+                p59.raw(),
+                m59_1.raw(),
+                u64_max.raw(),
+                big128_b10,
+                big128_rt_b10,
+                neg100_b16,
+                bad_res,
+            )
+        })
+        .unwrap()
+        .0;
 
     assert_eq!(small_min_w.as_small(), Some(SMALL_MIN));
     assert!(
@@ -823,14 +837,16 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
     );
     assert_eq!(bad_tail, Err(BifErr::BadArg));
 
-    owner
-        .with_turn_read(big128_dec, |read, bw| {
-            assert_eq!(
-                read_binary(read, bw).unwrap().as_slice(),
-                b"340282366920938463463374607431768223801"
-            );
-        })
-        .unwrap();
+    for decimal in [big128_dec, big128_base36_round_trip] {
+        owner
+            .with_turn_read(decimal, |read, bw| {
+                assert_eq!(
+                    read_binary(read, bw).unwrap().as_slice(),
+                    b"340282366920938463463374607431768223801"
+                );
+            })
+            .unwrap();
+    }
     owner
         .with_turn_read(neg100_hex, |read, bw| {
             assert_eq!(
@@ -840,7 +856,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
         })
         .unwrap();
 
-    // 2. Differential check against live the pinned OTP `erl` for `BsCreateBin` with `HDR_BIG_INT`
+    // 2. Differential check against the pinned OTP `erl` for `BsCreateBin` with `HDR_BIG_INT`
     // integer, float, and size operands!
     let erl_out = run_erl(
         "Id = fun(X) -> X end, \
@@ -1674,10 +1690,7 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
         })
         .unwrap()
         .0;
-    let got_bytes: Vec<u8> = read_proper_list(&owner, result_w)
-        .into_iter()
-        .map(|w| w.as_small().unwrap() as u8)
-        .collect();
+    let got_bytes = read_byte_string(&owner, result_w);
     assert_eq!(got_bytes, payload);
 
     // Arity 3 over a > 16_384-byte subrange also yields and returns exact slice.
@@ -1710,10 +1723,7 @@ fn shifted_whole_byte_binary_to_list_uses_work_selection_and_yields() {
         })
         .unwrap()
         .0;
-    let got_range: Vec<u8> = read_proper_list(&owner, range_w)
-        .into_iter()
-        .map(|w| w.as_small().unwrap() as u8)
-        .collect();
+    let got_range = read_byte_string(&owner, range_w);
     assert_eq!(got_range, payload[100..18_100]);
 }
 
