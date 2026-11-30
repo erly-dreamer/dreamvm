@@ -18,10 +18,11 @@ use super::store_mem::CachePadded;
 use super::types::{BranchId, GrainKey, ReminderId, RequestId, StorageError};
 
 pub const FS_WAL_SHARDS: usize = 64;
-/// Frame magic; it changes with the frame layout, so a log written in an older layout is
-/// refused as corrupt instead of misread.
-const WAL_MAGIC: [u8; 4] = *b"GWL2";
-const WAL_HEADER_LEN: usize = 12; // 4B magic + 4B payload len + 4B crc32
+const WAL_MAGIC: [u8; 4] = *b"GWAL";
+/// Layout version of a frame's payload, written after the magic. It changes whenever the
+/// payload encoding does, so a log written in another layout is refused, not misread.
+const WAL_FORMAT_VERSION: u32 = 2;
+const WAL_HEADER_LEN: usize = 16; // 4B magic + 4B format version + 4B payload len + 4B crc32
 const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 const MIN_JOURNAL_RECORD_LEN: usize = 1 + 8 + 4; // Commit tag, sequence, reply length
 
@@ -203,7 +204,7 @@ impl FsWalGrainStore {
                 "reopen grain store after an uncertain WAL write".into(),
             ));
         }
-        let frame = encode_framed(&WAL_MAGIC, payload)?;
+        let frame = encode_framed(payload)?;
         let mut file = owner_only_options()
             .create(true)
             .append(true)
@@ -282,8 +283,7 @@ impl FsWalGrainStore {
             for (key, state) in &shard.records {
                 if state.max_epoch > 0 {
                     let payload = encode_wal_fence_bump(key, state.max_epoch);
-                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
-                        .map_err(io_err)?;
+                    file.write_all(&encode_framed(&payload)?).map_err(io_err)?;
                 }
                 let key_len = key.grain_type.as_str().len() + key.grain_id.len();
                 let header_len = journal_frame_header_len(key_len) - WAL_HEADER_LEN as u64;
@@ -304,31 +304,26 @@ impl FsWalGrainStore {
                     }
                     let (entries, rest) = journal.split_at(count);
                     let payload = encode_wal_journal_append(key, state.max_epoch, entries);
-                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
-                        .map_err(io_err)?;
+                    file.write_all(&encode_framed(&payload)?).map_err(io_err)?;
                     journal = rest;
                 }
                 if let Some(snapshot) = &state.snapshot {
                     // The rewritten journal is already pruned.
                     let payload = encode_wal_snapshot(key, state.max_epoch, snapshot, 0);
-                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
-                        .map_err(io_err)?;
+                    file.write_all(&encode_framed(&payload)?).map_err(io_err)?;
                 }
                 for rem in state.reminders.values() {
                     let payload = encode_wal_reminder_put(key, state.max_epoch, rem);
-                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
-                        .map_err(io_err)?;
+                    file.write_all(&encode_framed(&payload)?).map_err(io_err)?;
                 }
                 for branch in state.branches.values() {
                     let payload = encode_wal_branch_put(key, branch);
-                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
-                        .map_err(io_err)?;
+                    file.write_all(&encode_framed(&payload)?).map_err(io_err)?;
                 }
                 if !state.sealed_branches.is_empty() {
                     let sealed: Vec<BranchId> = state.sealed_branches.iter().copied().collect();
                     let payload = encode_wal_branch_merge(key, state.max_epoch, None, &sealed);
-                    file.write_all(&encode_framed(&WAL_MAGIC, &payload)?)
-                        .map_err(io_err)?;
+                    file.write_all(&encode_framed(&payload)?).map_err(io_err)?;
                 }
             }
 
@@ -663,7 +658,7 @@ fn sync_dir(dir: &Path) -> Result<(), StorageError> {
         .map_err(io_err)
 }
 
-fn encode_framed(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, StorageError> {
+fn encode_framed(payload: &[u8]) -> Result<Vec<u8>, StorageError> {
     if payload.len() > MAX_FRAME_LEN {
         return Err(StorageError::RecordTooLarge {
             len: payload.len() as u64,
@@ -673,7 +668,8 @@ fn encode_framed(magic: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, StorageErro
     let len = payload.len() as u32;
     let crc = crc32fast::hash(payload);
     let mut out = Vec::with_capacity(WAL_HEADER_LEN + payload.len());
-    out.extend_from_slice(magic);
+    out.extend_from_slice(&WAL_MAGIC);
+    out.extend_from_slice(&WAL_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(payload);
@@ -697,13 +693,25 @@ fn recover_shard_wal(
     let mut payload = Vec::new();
 
     while file_len - offset >= WAL_HEADER_LEN as u64 {
-        let (magic, len, expected_crc) = read_frame_header(&mut file)?;
+        let (magic, version, len, expected_crc) = read_frame_header(&mut file)?;
         if magic != WAL_MAGIC {
-            if magic == [0; 4] && len == 0 && expected_crc == 0 && remaining_is_zero(&mut file)? {
+            if magic == [0; 4]
+                && version == 0
+                && len == 0
+                && expected_crc == 0
+                && remaining_is_zero(&mut file)?
+            {
                 break;
             }
             return Err(StorageError::CorruptData(format!(
                 "bad WAL magic at offset {offset} in {}",
+                wal_path.display()
+            )));
+        }
+        if version != WAL_FORMAT_VERSION {
+            return Err(StorageError::CorruptData(format!(
+                "WAL format version {version} at offset {offset} in {} is not the supported \
+                 version {WAL_FORMAT_VERSION}",
                 wal_path.display()
             )));
         }
@@ -740,13 +748,15 @@ fn recover_shard_wal(
     Ok(superseded_bytes)
 }
 
-fn read_frame_header(file: &mut File) -> Result<([u8; 4], usize, u32), StorageError> {
+/// A frame header's magic, format version, payload length and payload CRC32.
+fn read_frame_header(file: &mut File) -> Result<([u8; 4], u32, usize, u32), StorageError> {
     let mut header = [0; WAL_HEADER_LEN];
     file.read_exact(&mut header).map_err(io_err)?;
     let magic = header[..4].try_into().unwrap();
-    let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-    let crc = u32::from_le_bytes(header[8..].try_into().unwrap());
-    Ok((magic, len, crc))
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(header[12..].try_into().unwrap());
+    Ok((magic, version, len, crc))
 }
 
 fn remaining_is_zero(file: &mut File) -> Result<bool, StorageError> {

@@ -385,7 +385,8 @@ Built-in `#![forbid(unsafe_code)]` implementations:
 - `InMemoryGrainStore`: lock-striped in-memory adapter with `MemFaultInjector`
   hooks for unit tests and deterministic simulations.
 - `FsWalGrainStore`: 64 lock-striped shards backed by `CRC32`-framed append-only
-  WAL segments (`GWL2` frames) with `fsync_on_write` enabled by default, torn-tail
+  WAL segments (`GWAL` frames carrying a format version; a log in another
+  version is refused as corrupt) with `fsync_on_write` enabled by default, torn-tail
   startup truncation, and single-frame atomic snapshot-and-prune commits and
   journal replacements. After
   a snapshot commits, the shard compacts when superseded data (pruned journal
