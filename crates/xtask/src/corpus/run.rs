@@ -1175,6 +1175,10 @@ start_distribution(NodeName, _Cookie) ->
 /// is what makes a per-case baseline possible. The helper calls
 /// `ExUnit.start/0` itself, so the configure has to land between requiring the
 /// helper and requiring the test file.
+///
+/// Both engines run the suite serially (`max_cases: 1`) with `seed: 0`, so tests
+/// execute in definition order and keep ExUnit's default timeouts; a recorded
+/// difference is never an ordering or seed artifact.
 fn run_elixir_suite(
     root: &Path,
     suite: &SuiteId,
