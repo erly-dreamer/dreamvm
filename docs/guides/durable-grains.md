@@ -236,10 +236,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A turn that returns `Err` is not committed, and recovery skips it, but state
-already changed with `ctx.update` stays in the live grain until it is
-reactivated. Do every step that can fail first and change local state last, as
-`Withdraw` does above.
+A turn that returns `Err` is not committed, and recovery skips it. Rust grains
+do not roll back the live state, though: changes already made with
+`ctx.update` stay in the running grain, and later turns build on them, until
+the grain is reactivated from storage without them. The caller gets the
+`GrainError`, and a call retried with the same `RequestId` runs again. Do every
+step that can fail first and change local state last, as `Withdraw` does above.
+(Erlang and Elixir grains differ here: a failed turn's state changes are
+dropped at once; see [failed BEAM turns](#failed-beam-turns).)
 
 ### Key `GrainCtx` operations
 
@@ -479,14 +483,6 @@ handle_cast(passivate_now, Count) ->
 - `info()` and `info(GrainType)`: inspect active counts, activation rates,
   stale-epoch fencing counts, reminder backlogs, and hot grains.
 
-**Failed turns:** a callback that returns `{error, Reason}` or raises fails
-its turn. The caller gets `{error, Reason}` (`{error, {callback_exception,
-Class, Reason}}` for a raise), and the grain keeps the state it had before the
-turn: changes made with `put_state/1` are dropped, unless `persist/1` already
-wrote them to a snapshot or another reentrant turn changed the state meanwhile. Recovery skips the failed turn, and a call retried with the
-same `request_id` gets the same error reply without running again. A failed
-reminder occurrence is delivered again.
-
 **Avoiding lost updates during reentrant BEAM calls:** under
 `reentrancy => none`, only one turn runs at a time, so returning
 `{reply, Reply, NewState}` works like `gen_server`. Under
@@ -500,6 +496,19 @@ the grain's state while an outer turn awaits an outbound
 while the outer call was suspended and the handler tries to overwrite it with a
 stale 3-tuple `{reply, Reply, StaleState}`, DREAM rejects the lost update with
 `{error, {reentrant_state_conflict, StartRev, CurrentRev}}`.
+
+#### Failed BEAM turns
+
+A callback that returns `{error, Reason}` or raises fails its turn. The caller
+gets `{error, Reason}` (`{error, {callback_exception, Class, Reason}}` for a
+raise), and the running grain goes straight back to the state it had before
+the turn: changes made with `put_state/1` are dropped, unless `persist/1`
+already wrote them to a snapshot or another reentrant turn changed the state
+meanwhile. Recovery skips the failed turn, and a call retried with the same
+`request_id` gets the same error reply without running again. A failed
+reminder occurrence is delivered again. Rust grains keep a failed turn's live
+changes until they are reactivated instead; see the
+[Rust `GrainSpec` section](#write-an-async-grainspec-in-rust).
 
 ### Call BEAM grains from Rust (`call_dynamic_grain` and `cast_dynamic_grain`)
 
