@@ -1240,6 +1240,9 @@ pub(crate) struct CoreNodeInner {
     pub(crate) _ets_guard: Option<dreamvm_ets::registry::CoreEtsBindingGuard>,
     #[cfg(feature = "beam-core")]
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
+    /// Set by [`CoreVm::attach`]: the runtime that owns the shared resource
+    /// table closes its native callables and drains its finalizers.
+    pub(crate) attached: bool,
     pub(crate) external_native_hooks: std::sync::OnceLock<()>,
     pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
     pub(crate) on_stop_hooks: Mutex<Option<Vec<StopHook>>>,
@@ -2241,8 +2244,10 @@ impl CoreNodeInner {
                 drop(lease);
             }
         }
-        self.resources.fence_all_native_callables();
-        let _ = self.resources.drain_finalizers();
+        if !self.attached {
+            self.resources.fence_all_native_callables();
+            let _ = self.resources.drain_finalizers();
+        }
         // Dropping the claim restores the default action of every signal.
         self.signal_traps
             .lock()
@@ -8921,10 +8926,12 @@ impl CoreVm {
             )
             .map(Arc::from);
             if let Some(ref lease_arc) = lease {
-                let lease_on_load = Arc::clone(lease_arc);
+                // The lease's callbacks own the code server, so the hook the code server
+                // keeps holds the lease weakly; the VM owns it and drops it at stop.
+                let lease_on_load = Arc::downgrade(lease_arc);
                 cs_arc.set_nif_on_load(Arc::new(
                     move |module_name, caller_pid, owner, load_info_raw, predecessor_has_nif| {
-                        lease_on_load.on_module_load(
+                        lease_on_load.upgrade()?.on_module_load(
                             module_name,
                             caller_pid,
                             owner,
@@ -9107,6 +9114,7 @@ impl CoreVm {
             _ets_guard: ets_guard,
             #[cfg(feature = "beam-core")]
             subsystems: subsystems_opt,
+            attached: false,
             external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
             on_stop_hooks: Mutex::new(Some(Vec::new())),
@@ -9264,6 +9272,7 @@ impl CoreVm {
             _ets_guard: None,
             #[cfg(feature = "beam-core")]
             subsystems: None,
+            attached: false,
             external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
             on_stop_hooks: Mutex::new(Some(Vec::new())),
@@ -9356,6 +9365,7 @@ impl CoreVm {
             #[cfg(feature = "ets")]
             _ets_guard: None,
             subsystems: None,
+            attached: true,
             external_native_hooks: std::sync::OnceLock::new(),
             boot_reports: Mutex::new(Vec::new()),
             on_stop_hooks: Mutex::new(Some(Vec::new())),
@@ -11118,6 +11128,66 @@ mod custody_unit_tests {
         drop(receipt);
         let _ = owner.node().exit_raw(child.raw_pid(), "kill");
         let _ = owner.stop();
+    }
+
+    /// Stopping an attached host leaves the owning VM's native callables
+    /// open; the owning VM closes them when it stops.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn attached_host_stop_leaves_the_owner_callables_open() {
+        use dreamvm_core_heap::cold_resources::{NativeCallableObj, NativeCallableResult};
+
+        #[derive(Default)]
+        struct Probe(std::sync::atomic::AtomicBool);
+        impl NativeCallableObj for Probe {
+            fn arity(&self) -> u8 {
+                0
+            }
+            fn uniq(&self) -> u128 {
+                0
+            }
+            fn creator_pid(&self) -> RawWord {
+                RawWord::nil()
+            }
+            fn close(&self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn is_closed(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn invoke(
+                &self,
+                _caller_pid: RawWord,
+                _args: &[RawWord],
+                _heap: &mut RegionOwner,
+                _atoms: &AtomTable,
+                _resources: &SharedColdResourceTable,
+            ) -> NativeCallableResult {
+                NativeCallableResult::Closed
+            }
+        }
+
+        let owner = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let owner_inner = &owner.node().inner;
+        let probe = Arc::new(Probe::default());
+        let _handle = owner_inner
+            .resources
+            .alloc_native_callable(Arc::clone(&probe) as Arc<dyn NativeCallableObj>);
+        let attached = CoreVm::attach(AttachedVm {
+            node_name: owner_inner.node_atom.as_str().to_owned(),
+            creation: owner_inner.creation(),
+            dir: Arc::clone(&owner_inner.dir),
+            atoms: Arc::clone(&owner_inner.atoms),
+            nodes: Arc::clone(&owner_inner.nodes),
+            resources: (*owner_inner.resources).clone(),
+            code_server_view: None,
+        })
+        .unwrap();
+
+        let _ = attached.stop();
+        assert!(!probe.is_closed(), "the owning VM's callable stays open");
+        let _ = owner.stop();
+        assert!(probe.is_closed(), "the owning VM closes its callables");
     }
 
     #[test]

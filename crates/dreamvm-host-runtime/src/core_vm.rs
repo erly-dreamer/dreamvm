@@ -986,6 +986,9 @@ impl Drop for VmIsolate {
         }
         #[cfg(feature = "grains")]
         crate::grain_host::GrainHost::shutdown_standalone_for_atoms(Arc::as_ptr(&self.atoms), None);
+        // No process runs any more. The subsystems own the Rustler lease,
+        // whose callbacks own the directory, so the directory lets go of them.
+        self.dir.set_subsystems(None);
     }
 }
 
@@ -4046,10 +4049,12 @@ fn attach_rustler_lease_to_core_vm(
 
     let lease_box = attach_core_rustler_vm(res_key, callbacks)?;
     let lease: Arc<dyn CoreVmRustlerLease> = Arc::from(lease_box);
-    let lease_on_load = Arc::clone(&lease);
+    // The lease's callbacks own the code server, so the hook the code server
+    // keeps holds the lease weakly; the VM owns it and drops it at stop.
+    let lease_on_load = Arc::downgrade(&lease);
     cs.set_nif_on_load(Arc::new(
         move |module_name, caller_pid, owner, load_info_raw, predecessor_has_nif| {
-            lease_on_load.on_module_load(
+            lease_on_load.upgrade()?.on_module_load(
                 module_name,
                 caller_pid,
                 owner,
