@@ -417,6 +417,7 @@ fn leak_static_spec_from_bytes_and_codegen(
     let boot_bins: &'static [&'static [u8]] = Box::leak(bins.into_boxed_slice());
 
     StaticBootImageSpec {
+        format_version: SNAPSHOT_FORMAT_VERSION,
         envelope_bytes: env_static,
         literal_words,
         modules,

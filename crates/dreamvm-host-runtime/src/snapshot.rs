@@ -19,7 +19,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use dreamvm_core_actor::{
-    ActorStatus, MonitorEntry, OriginMonitor, RECV_MARKER_SLOTS, RecvMarkerSlot,
+    ActorStatus, INLINE_X_REGS, MAX_X_REGS, MonitorEntry, OriginMonitor, RECV_MARKER_SLOTS,
+    RecvMarkerSlot,
 };
 use dreamvm_core_code::snapshot_codec::{
     BootSlotEntry, CodeServerRestoreInput, decode_module_meta, encode_module_meta,
@@ -88,6 +89,10 @@ pub struct StaticActorOldSpec {
 /// Complete static `.rodata` specification emitted by `dreamvm build --snapshot`.
 #[derive(Clone, Copy)]
 pub struct StaticBootImageSpec {
+    /// The [`SNAPSHOT_FORMAT_VERSION`] the module was generated for. A module
+    /// generated for another version is rejected before its bytes are decoded;
+    /// rebuild with `dreamvm build --snapshot` to regenerate it.
+    pub format_version: u32,
     /// Validated envelope metadata bytes (everything except static insns, literal words, actor old words, and bin payloads).
     pub envelope_bytes: &'static [u8],
     /// `64 B`-aligned `.rodata` `LiteralPool` word slab.
@@ -183,6 +188,16 @@ pub enum SnapshotDecodeError {
         actor_index: usize,
         /// Offending word offset.
         word_idx: usize,
+    },
+    /// A resident actor saved more extended X registers than a process can address.
+    #[error("actor #{actor_index} saves {words} extended X registers; at most {max} fit")]
+    XRegisterWindowTooWide {
+        /// Actor index in snapshot.
+        actor_index: usize,
+        /// Saved extended register count.
+        words: usize,
+        /// The most extended registers a process can hold.
+        max: usize,
     },
     /// Rehydrating a cold descriptor or ETS table failed.
     #[error("failed to rehydrate boot snapshot subsystem: {0}")]
@@ -672,6 +687,12 @@ impl PrevalidatedBootImage {
     /// # Errors
     /// Returns [`SnapshotDecodeError`] if envelope metadata or any `.rodata` `SPACE_OLD` slice fails validation.
     pub fn from_static_rodata(spec: StaticBootImageSpec) -> Result<Self, SnapshotDecodeError> {
+        if spec.format_version != SNAPSHOT_FORMAT_VERSION {
+            return Err(SnapshotDecodeError::UnsupportedVersion {
+                found: spec.format_version,
+                expected: SNAPSHOT_FORMAT_VERSION,
+            });
+        }
         let mut image = Self::decode_envelope_only(spec.envelope_bytes)?;
         image.literal_words = WordsBacking::Static(spec.literal_words);
         let mut mod_map: HashMap<u32, &'static [Insn]> = HashMap::with_capacity(spec.modules.len());
@@ -899,6 +920,7 @@ impl PrevalidatedBootImage {
             out,
             "    PrevalidatedBootImage::from_static_rodata(StaticBootImageSpec {{"
         );
+        let _ = writeln!(out, "        format_version: {SNAPSHOT_FORMAT_VERSION},");
         let _ = writeln!(out, "        envelope_bytes: &ENVELOPE_BYTES.0,");
         let _ = writeln!(out, "        literal_words: &LITERAL_WORDS.0,");
         let _ = writeln!(out, "        modules: &STATIC_MODULES,");
@@ -1314,8 +1336,8 @@ impl PrevalidatedBootImage {
 
         let ac_len = cur.read_len(64)?;
         let mut actors = Vec::with_capacity(ac_len);
-        for _ in 0..ac_len {
-            actors.push(decode_actor_meta(cur)?);
+        for actor_index in 0..ac_len {
+            actors.push(decode_actor_meta(cur, actor_index)?);
         }
 
         Ok(Self {
@@ -2548,7 +2570,10 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
     }
 }
 
-fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, SnapshotDecodeError> {
+fn decode_actor_meta(
+    cur: &mut SnapReader<'_>,
+    actor_index: usize,
+) -> Result<ActorBootRecord, SnapshotDecodeError> {
     let sched_id = cur.read_u16()?;
     let slot_idx = cur.read_u32()?;
     let generation = cur.read_u16()?;
@@ -2587,6 +2612,15 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
     let y_top = cur.read_u32()?;
     let x_live = cur.read_u16()?;
     let x_ext = cur.read_words()?;
+    // The restored process loads these into its scheduler's register file.
+    let max = MAX_X_REGS - INLINE_X_REGS;
+    if x_ext.len() > max {
+        return Err(SnapshotDecodeError::XRegisterWindowTooWide {
+            actor_index,
+            words: x_ext.len(),
+            max,
+        });
+    }
 
     let bs_len = cur.read_len(1)?;
     let mut bin_slots = Vec::with_capacity(bs_len);
@@ -3034,6 +3068,82 @@ mod tests {
                 "watermark {watermark}: {result:?}",
             );
         }
+    }
+
+    #[test]
+    fn a_generated_snapshot_for_another_format_is_rejected_before_decoding() {
+        // A short envelope that a decoder would overrun.
+        let spec = StaticBootImageSpec {
+            format_version: SNAPSHOT_FORMAT_VERSION - 1,
+            envelope_bytes: &[0, 0, 1, 0],
+            literal_words: &[],
+            modules: &[],
+            actor_old_slices: &[],
+            boot_bins: &[],
+        };
+        assert_eq!(
+            PrevalidatedBootImage::from_static_rodata(spec).err(),
+            Some(SnapshotDecodeError::UnsupportedVersion {
+                found: SNAPSHOT_FORMAT_VERSION - 1,
+                expected: SNAPSHOT_FORMAT_VERSION,
+            })
+        );
+    }
+
+    #[test]
+    fn snapshot_rejects_an_extended_register_window_wider_than_a_process() {
+        let max = MAX_X_REGS - INLINE_X_REGS;
+        let decode_with = |words: usize| {
+            let actor = ActorBootRecord {
+                sched_id: 0,
+                slot_idx: 0,
+                generation: 0,
+                initial_call: None,
+                pid: RawWord::local_pid(0, 0, 1),
+                status: ActorStatus::WaitingRecv,
+                trap_exit: false,
+                gates: 0,
+                pc: 0,
+                reds: 0,
+                total_reds: 0,
+                timer_remaining_ms: None,
+                reply_alias_token: 0,
+                msg_head: 0,
+                save_cursor: 0,
+                x: [RawWord::NIL; 6],
+                y_top: 0,
+                x_live: 0,
+                x_ext: vec![RawWord::NIL; words],
+                old_words: WordsBacking::Static(&[]),
+                bin_slots: Vec::new(),
+                cold_handles: Vec::new(),
+                group_leader: RawWord::NIL,
+                process_dict: Vec::new(),
+                mailbox_entries: Vec::new(),
+                mailbox_markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
+                mailbox_unread_count: 0,
+                mailbox_prio_count: 0,
+                monitors: Vec::new(),
+                links: Vec::new(),
+                active_mod_id: 0,
+                call_frames: Vec::new(),
+                catch_frames: Vec::new(),
+                saved_words: Vec::new(),
+                cold_meta: None,
+            };
+            let mut bytes = Vec::new();
+            encode_actor_meta(&mut bytes, &actor);
+            decode_actor_meta(&mut SnapReader::new(&bytes), 3).map(|a| a.x_ext.len())
+        };
+        assert_eq!(decode_with(max), Ok(max));
+        assert_eq!(
+            decode_with(max + 1).err(),
+            Some(SnapshotDecodeError::XRegisterWindowTooWide {
+                actor_index: 3,
+                words: max + 1,
+                max,
+            })
+        );
     }
 
     #[test]
