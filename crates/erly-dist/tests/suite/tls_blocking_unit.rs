@@ -2030,10 +2030,11 @@ fn error_display_tls_handshake_io_distinguishes_protocol_vs_socket() {
 // Cookie-mismatch test
 // ---------------------------------------------------------------------------
 
-/// When initiator and acceptor use different cookies, the dist handshake must
-/// surface `TlsDistBlockingError::AuthFailed { stage }` on the initiator side.
-/// The TLS handshake completes normally (cookies are not TLS-visible); the
-/// mismatch is detected during the Erlang distribution handshake.
+/// When initiator and acceptor use different cookies, the acceptor must fail
+/// with `TlsDistBlockingError::AuthFailed { stage: ChallengeReply }` and the
+/// initiator must see the dropped connection. The TLS handshake completes
+/// normally (cookies are not TLS-visible); the mismatch is detected during the
+/// Erlang distribution handshake.
 #[test]
 fn cookie_mismatch_returns_auth_failed() {
     let certs = generate_test_certs();
@@ -2053,8 +2054,7 @@ fn cookie_mismatch_returns_auth_failed() {
     let mut listener = TlsListener::bind(addr, acceptor_id, "server_cookie".to_owned(), opts)
         .expect("TlsListener::bind");
 
-    // Acceptor uses a different cookie. Spin in accept loop so it doesn't
-    // block the test on connection-refused; the server result is informational.
+    // The acceptor uses a different cookie than the initiator.
     let server_handle = thread::spawn(move || listener.accept());
 
     let (local_id, _) = local_identity("client@127.0.0.1");
@@ -2071,32 +2071,26 @@ fn cookie_mismatch_returns_auth_failed() {
     // Initiator uses a different cookie than the acceptor.
     let result = connect_at(addr, &local_id, &peer, "client_cookie", &connect_opts);
 
-    // The specific variant depends on which side detects the mismatch first
-    // and how the dist state machine reacts:
-    //
-    // - AuthFailed: the initiator detected the mismatch in its own recv path.
-    // - ClosedDuringHandshake: the acceptor closed cleanly after its own mismatch.
-    // - Read { UnexpectedEof }: the acceptor abruptly dropped the connection (no
-    //   TLS close_notify) after detecting the mismatch; rustls surfaces this as
-    //   an unexpected EOF rather than a graceful close. This is the most common
-    //   outcome when the acceptor is the first to detect the mismatch and exits
-    //   without calling shutdown_write.
+    // The acceptor detects the bad digest in the challenge_reply stage and
+    // drops the socket without a TLS close_notify, so the initiator, still
+    // waiting for the challenge_ack, sees an unexpected EOF on its read. The
+    // initiator never receives an ack to reject, so `AuthFailed` is not an
+    // initiator outcome here.
     match &result {
-        Err(TlsDistBlockingError::AuthFailed { .. }) => {}
-        Err(TlsDistBlockingError::ClosedDuringHandshake { .. }) => {}
-        Err(TlsDistBlockingError::Read { .. }) => {}
-        other => panic!(
-            "expected AuthFailed, ClosedDuringHandshake, or Read on cookie mismatch; \
-             got: {other:?}"
-        ),
+        Err(TlsDistBlockingError::Read { source })
+            if source.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        other => panic!("expected Read {{ UnexpectedEof }} on cookie mismatch; got: {other:?}"),
     }
 
-    // Join server; its result is informational (may also be AuthFailed or
-    // ClosedDuringHandshake depending on timing).
     let server_result = server_handle.join().expect("server thread panicked");
     assert!(
-        server_result.is_err(),
-        "server must also fail on cookie mismatch; got: {server_result:?}"
+        matches!(
+            server_result,
+            Err(TlsDistBlockingError::AuthFailed {
+                stage: erly_dist::blocking::tls::AuthStage::ChallengeReply
+            })
+        ),
+        "acceptor must reject the digest at the challenge_reply stage; got: {server_result:?}"
     );
 }
 
@@ -2105,8 +2099,9 @@ fn cookie_mismatch_returns_auth_failed() {
 // ---------------------------------------------------------------------------
 
 /// When the peer closes the TCP socket immediately after accepting it (before
-/// the TLS handshake completes), the initiator must receive a typed error --
-/// either `TlsHandshakeIo` (unexpected EOF) or `ClosedDuringHandshake`.
+/// the TLS handshake completes), the initiator must receive
+/// `TlsHandshakeIo` whose I/O source is an unexpected EOF (TCP FIN) or a
+/// connection reset (TCP RST), depending on how the OS reports the close.
 ///
 /// This pins the contract: a peer that dies mid-TLS-handshake must surface a
 /// typed error, not a panic, and not a successful connection.
@@ -2119,7 +2114,7 @@ fn peer_disconnect_mid_tls_handshake_returns_typed_error() {
 
     // Accept thread: accept the TCP connection then immediately drop it.
     // This simulates a peer that dies between client_hello and server_hello.
-    let _drop_handle = thread::spawn(move || {
+    let drop_handle = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
         drop(stream); // close immediately, sending RST or FIN
     });
@@ -2137,20 +2132,21 @@ fn peer_disconnect_mid_tls_handshake_returns_typed_error() {
 
     let result = connect_at(addr, &local_id, &peer, COOKIE, &connect_opts);
 
-    // The initiator must see a typed error -- not Ok, not a panic.
-    // The specific variant depends on whether the OS produces a clean EOF or
-    // a connection-reset on the immediate close:
-    // - UnexpectedEof -> TlsHandshakeIo (most common: TCP FIN mid-handshake)
-    // - ConnectionReset -> TlsHandshakeIo (TCP RST)
-    // - ClosedDuringHandshake is not expected here since we never reach the
-    //   dist layer, but guard for robustness.
+    // The initiator must see a typed error -- not Ok, not a panic. The dist
+    // layer is never reached, so the error is the TLS handshake's own I/O
+    // failure.
     match &result {
-        Err(TlsDistBlockingError::TlsHandshakeIo { .. }) => {}
-        Err(TlsDistBlockingError::ClosedDuringHandshake { .. }) => {}
+        Err(TlsDistBlockingError::TlsHandshakeIo { source })
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) => {}
         other => panic!(
-            "expected TlsHandshakeIo or ClosedDuringHandshake when peer drops mid-TLS; got: {other:?}"
+            "expected TlsHandshakeIo with UnexpectedEof or ConnectionReset when peer drops \
+             mid-TLS; got: {other:?}"
         ),
     }
+    drop_handle.join().expect("drop thread panicked");
 }
 
 // ---------------------------------------------------------------------------
@@ -2169,7 +2165,7 @@ fn peer_disconnect_mid_tls_handshake_returns_typed_error() {
 ///
 /// # rustls version dependency
 ///
-/// `try_extract_verify_error` in `src/handshake.rs` relies on:
+/// `try_extract_verify_error` in `src/blocking/tls/handshake.rs` relies on:
 /// 1. `rustls::complete_io` wrapping `rustls::Error` as
 ///    `io::Error::new(InvalidData, rustls_error)`.
 /// 2. Our shim placing a `VerifyError` inside `rustls::Error::Other(OtherError(Arc<...>))`.
@@ -2236,7 +2232,7 @@ fn try_extract_verify_error_downcast_chain_survives_rustls_wrap() {
                 source.reason, "test rejection",
                 "VerifyError reason must survive the rustls wrapping chain verbatim; \
                  if this fails after a rustls upgrade, update try_extract_verify_error \
-                 in src/handshake.rs to match the new error-wrap shape"
+                 in src/blocking/tls/handshake.rs to match the new error-wrap shape"
             );
         }
         Err(TlsDistBlockingError::TlsHandshakeIo { .. }) => {
@@ -2244,7 +2240,7 @@ fn try_extract_verify_error_downcast_chain_survives_rustls_wrap() {
                 "try_extract_verify_error downcast chain failed: VerifyError was lost and \
                  collapsed into TlsHandshakeIo. Check the rustls version -- the error-wrap \
                  shape may have changed. See the doc comment on try_extract_verify_error \
-                 in src/handshake.rs for the expected chain."
+                 in src/blocking/tls/handshake.rs for the expected chain."
             );
         }
         other => {
@@ -2340,7 +2336,7 @@ fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
 }
 
 // ---------------------------------------------------------------------------
-// Fix 1: DynamicPeerName (DFLAG_NAME_ME) acceptor hang
+// DynamicPeerName (DFLAG_NAME_ME) acceptor hang
 // ---------------------------------------------------------------------------
 
 /// When an initiator connects with `DFLAG_NAME_ME` (anonymous / test node)
@@ -2354,8 +2350,8 @@ fn require_ocsp_staple_rejects_server_without_staple_with_cert_error() {
 /// acceptor-assigned name and creation.
 ///
 /// Fail-when-reverted: with the old no-op `DynamicPeerName { .. } => {}` arms
-/// the state machine pauses indefinitely; the acceptor's `accept_with_timeout`
-/// call returns `Err(Timeout { AcceptHandshakeRead })` after 1 s.
+/// the state machine pauses indefinitely; the acceptor's handshake read times
+/// out after `accept_timeout` (5 s) and `accept_with_timeout` returns an error.
 #[test]
 fn dynamic_peer_name_tls_acceptor_completes_handshake() {
     use erly_dist::blocking::tls::{DynamicNameAssigner, TlsConnectOptions};
@@ -2389,8 +2385,10 @@ fn dynamic_peer_name_tls_acceptor_completes_handshake() {
     let mut listener =
         TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
 
-    // Accept with a 1 s deadline so a hang surfaces as a timeout rather than
-    // blocking the test runner indefinitely.
+    // The 1 s deadline bounds only the wait for the TCP connection to arrive
+    // (the loopback connect below lands well inside it); the TLS and dist
+    // handshakes that follow run under `accept_timeout` (5 s), so a hang in
+    // the dynamic-name step surfaces as that handshake timeout.
     let server_handle = thread::spawn(move || listener.accept_with_timeout(Duration::from_secs(1)));
 
     // Initiator uses DFLAG_NAME_ME: its node name is the placeholder
@@ -2444,77 +2442,25 @@ fn dynamic_peer_name_tls_acceptor_completes_handshake() {
     );
 }
 
-/// When no `dynamic_name_assigner` is configured and a `DFLAG_NAME_ME`
-/// initiator connects, the TLS acceptor must reject it with
-/// `DynamicPeerNameNotAllowed` rather than hanging.
-#[test]
-fn dynamic_peer_name_no_assigner_returns_error() {
-    use erly_dist::blocking::tls::{TlsConnectOptions, TlsDistBlockingError};
-    use erly_dist::{DFlag, DFlags, HandshakeIdentity, HandshakeRole};
-
-    let certs = generate_test_certs();
-    let port = free_port();
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-
-    let acceptor_id = acceptor_identity("server@127.0.0.1");
-    // No dynamic_name_assigner -- dynamic-name peers must be rejected.
-    let opts = accept_opts(insecure_server_config(&certs));
-
-    let mut listener =
-        TlsListener::bind(addr, acceptor_id, COOKIE.to_owned(), opts).expect("TlsListener::bind");
-
-    let server_handle = thread::spawn(move || listener.accept());
-
-    let dynamic_local = HandshakeIdentity::new(
-        NodeName::parse("undefined@127.0.0.1").expect("valid"),
-        0,
-        HandshakeRole::Initiator,
-        DFlags::default().set(DFlag::NameMe),
-    );
-    let peer = NodeName::parse("server@127.0.0.1").expect("valid node name");
-    let connect_opts = TlsConnectOptions {
-        epmd: Default::default(),
-        connect_timeout: Duration::from_secs(5),
-        address_family: erly_dist::blocking::tls::AddressFamily::V4,
-        address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        tick: Default::default(),
-        tls: insecure_tls_config(),
-    };
-
-    // Initiator-side result: the server sends not_allowed then drops the
-    // connection, so the initiator sees either ClosedDuringHandshake or an
-    // error. We don't require a specific error on the initiator side.
-    let _ = connect_at(addr, &dynamic_local, &peer, COOKIE, &connect_opts);
-
-    let server_result = server_handle.join().expect("acceptor thread join");
-    assert!(
-        matches!(
-            server_result,
-            Err(TlsDistBlockingError::DynamicPeerNameNotAllowed)
-        ),
-        "acceptor must return DynamicPeerNameNotAllowed when no assigner is configured; \
-         got: {server_result:?}"
-    );
-}
-
 // ---------------------------------------------------------------------------
-// Fix 2: post-handshake pipelined bytes not discarded
+// Post-handshake pipelined bytes are not discarded
 // ---------------------------------------------------------------------------
 
-/// Bytes sent by the acceptor immediately after accepting appear on the
-/// initiator's first poll, not silently discarded.
+/// A message the acceptor sends immediately after accepting reaches the
+/// initiator, whether it co-arrives with the final `challenge_ack` in one
+/// read (the handshake remainder) or in a later read.
 ///
-/// This test exercises the case where the acceptor's first outbound message
-/// may co-arrive with the final `challenge_ack` in the same TLS record or
-/// arrive in a closely-following read. In both cases the message must surface
-/// on the initiator's first poll rather than being lost.
+/// The test cannot force which read carries the message, so it asserts
+/// delivery within a bounded poll window, not that any particular poll
+/// delivers it. When the message does ride the final handshake read, it is
+/// lost unless the remainder is handed to the connection.
 ///
-/// Fail-when-reverted: with `into_connection()` instead of
-/// `into_connection_with_remainder()`, bytes that arrive in the same read
-/// buffer as the final handshake frame are silently discarded. The test
-/// would fail with a poll timeout (no events) rather than finding the message.
+/// Fail-when-reverted (probabilistic): with `into_connection()` instead of
+/// `into_connection_with_remainder()`, a message in the same read buffer as
+/// the final handshake frame is silently discarded and the poll window
+/// expires without finding it.
 #[test]
-fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
+fn bytes_sent_right_after_handshake_reach_the_initiator() {
     use erly_dist::{DistEvent, DistMessage};
     use erly_etf::Term;
     use erly_symbols::{Atom, Pid};
@@ -2531,12 +2477,15 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
     // the handshake completes.
     let payload_str = "pipelined_hello";
 
+    // The initiator signals once it has the message, so the acceptor keeps
+    // its end open exactly as long as needed.
+    let (received_tx, received_rx) = std::sync::mpsc::channel::<()>();
     let server_handle = thread::spawn(move || {
         let mut server_conn = listener.accept().expect("accept");
         // Send a message to the initiator immediately after handshake
         // completes. When OS scheduling cooperates, this write may arrive in
-        // the same TLS record as data the initiator reads right after
-        // connect_at returns, exercising the remainder path.
+        // the same read as the final `challenge_ack`, exercising the
+        // remainder path.
         let from_node: Atom = "server@127.0.0.1".parse().expect("atom");
         let from_pid = Pid::new(from_node, 0, 0, 1);
         let to_name: Atom = "test_proc".parse().expect("atom");
@@ -2548,9 +2497,9 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
             trace_token: None,
         };
         server_conn.send(msg).expect("server send");
-        // Hold connection open long enough for the initiator's bounded
-        // retry loop to complete even under heavy parallel test load.
-        thread::sleep(Duration::from_secs(4));
+        // Hold the connection open until the initiator has the message (or
+        // gives up: the channel then disconnects).
+        let _ = received_rx.recv_timeout(Duration::from_secs(30));
         server_conn
     });
 
@@ -2569,12 +2518,9 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
         connect_at(addr, &local_id, &peer, COOKIE, &connect_opts).expect("connect");
 
     // Poll in small slices up to a generous deadline so the test stays
-    // correct under heavy parallel load (cargo test --workspace). A
-    // single-shot poll with a short window intermittently misses the
-    // message when OS scheduling delays the handshake or the server
-    // thread. The assertion is unchanged: the pipelined bytes must
-    // surface as the first inbound message; "never arrived" is still
-    // a regression.
+    // correct under heavy parallel load: a single poll with a short window
+    // misses the message when scheduling delays the server thread. "Never
+    // arrived" is the regression.
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut found = false;
     while std::time::Instant::now() < deadline && !found {
@@ -2593,9 +2539,10 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
             }
         }
     }
+    let _ = received_tx.send(());
     assert!(
         found,
-        "pipelined message from acceptor must arrive on initiator poll within 3 s"
+        "message sent right after the handshake must reach the initiator within 3 s"
     );
 
     server_handle.join().expect("server thread join");
@@ -2605,12 +2552,13 @@ fn pipelined_bytes_after_handshake_surface_on_initiator_first_poll() {
 // helper defaults for allowed_versions are TLS 1.2 only
 // ---------------------------------------------------------------------------
 
-/// All config-builder helpers must produce `allowed_versions = [TLSv1.2]`,
+/// The server-auth PEM-bytes config helpers (client and server) must produce
+/// `allowed_versions = [TLSv1.2]`,
 /// matching OTP's `inet_tls_dist` distribution default (dist_defaults/1,
 /// inet_tls_dist.erl:861-867, which injects `{versions, ['tlsv1.2']}` when
 /// the caller omits `versions`). TLS 1.3 is an explicit opt-in.
 #[test]
-fn helper_allowed_versions_default_is_tls12_only() {
+fn server_auth_pem_bytes_helpers_default_to_tls12_only() {
     use erly_dist::blocking::tls::{
         tls_config_server_auth_from_pem_bytes, tls_server_config_server_auth_from_pem_bytes,
     };
@@ -2648,8 +2596,8 @@ fn helper_allowed_versions_default_is_tls12_only() {
 /// `HandshakeEvent::Closed { reason: ProtocolError(PeerStatusNotAllowed) }`.
 /// The initiator must surface this as the dedicated
 /// `TlsDistBlockingError::PeerStatusNotAllowed`, not the generic
-/// `ClosedDuringHandshake`. Mirrors the plaintext sibling's
-/// `dynamic_initiator_receives_not_allowed` (the plaintext blocking unit tests).
+/// `ClosedDuringHandshake`. The acceptor side must return
+/// `DynamicPeerNameNotAllowed`.
 ///
 /// OTP `dist_util.erl:1055-1057` raises `{recv_status_failed, not_allowed}`
 /// on the initiator when the acceptor sends `not_allowed`.
