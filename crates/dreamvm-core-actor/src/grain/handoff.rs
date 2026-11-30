@@ -156,6 +156,32 @@ impl<E> ForwardingBuffer<E> {
         }
     }
 
+    /// Complete a passivation whose activation stops even when mail arrived during the
+    /// freeze, after `put_snapshot(epoch)` succeeds: enter the `PassivatedStub` window, so
+    /// nothing reaches this activation again, and return the envelopes buffered during the
+    /// freeze, in arrival order, for the next activation, with the window's expiry.
+    pub fn finish_passivation_handing_on(
+        &mut self,
+        key: GrainKey,
+        epoch: GrainEpoch,
+        now_ms: u64,
+        drain_window: Duration,
+    ) -> (Vec<E>, u64) {
+        let window_ms = u64::try_from(drain_window.as_millis()).unwrap_or(u64::MAX);
+        let expires_at_ms = now_ms.saturating_add(window_ms);
+        let stub = ForwarderState::PassivatedStub {
+            key,
+            epoch,
+            expires_at_ms,
+            late_envelopes: VecDeque::new(),
+        };
+        let buffered = match core::mem::replace(&mut self.state, stub) {
+            ForwarderState::Freezing { buffered } => buffered.into(),
+            _ => Vec::new(),
+        };
+        (buffered, expires_at_ms)
+    }
+
     /// Cancel a passivation freeze whose snapshot write failed: switch back to `Active` and
     /// return the envelopes buffered during the freeze, in arrival order, for local delivery.
     /// Outside `Freezing`, leaves the buffer unchanged and returns an empty batch.

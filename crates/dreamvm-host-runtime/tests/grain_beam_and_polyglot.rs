@@ -2489,6 +2489,46 @@ release() ->
     assert_eval_ok(&mut vm, "held_evict", "release");
 }
 
+/// A `passivate/1` callback that calls its own grain is refused at once instead of waiting
+/// on its own passivation forever.
+#[test]
+fn beam_passivation_callback_calling_its_own_grain_is_refused() {
+    let source = r#"
+-module(self_calling_passivate).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, passivate/1, seed/0, result/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call(get, _From, S) -> {reply, S}.
+
+passivate(S) ->
+    R = dreamvm_grain:call({self_calling_passivate, <<"k">>}, get, infinity),
+    persistent_term:put(self_calling_passivate_result, R),
+    {ok, S}.
+
+seed() ->
+    ok = dreamvm_grain:register_type(self_calling_passivate, #{durability => none}),
+    0 = dreamvm_grain:call({self_calling_passivate, <<"k">>}, get),
+    ok.
+
+result() ->
+    {error, calling_self} = persistent_term:get(self_calling_passivate_result),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("self_calling_passivate", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    assert_eval_ok(&mut vm, "self_calling_passivate", "seed");
+    host.passivate_grain_blocking(
+        &GrainKey::from_static("self_calling_passivate", "k"),
+        Duration::from_secs(2),
+    )
+    .expect("the passivation finishes");
+    assert_eval_ok(&mut vm, "self_calling_passivate", "result");
+}
+
 /// A grain process whose activation was aborted while it booted is told to stop, not to
 /// enter its message loop.
 #[test]

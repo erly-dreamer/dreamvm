@@ -26,10 +26,10 @@ use dreamvm_core_actor::grain::{
     DEFAULT_LEASE_TTL, DEFAULT_MAX_CONCURRENT_ACTIVATIONS, DedupAdmission, DedupKey,
     DurabilityMode, ForwardingBuffer, FsWalGrainStore, GrainEpoch, GrainError, GrainKey,
     GrainOptions, GrainStorageAdapter, InFlightDedup, JournalFilter, JournalRecord,
-    JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, PartitionPolicy, PassivationOutcome,
-    ReconcileRefusal, ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn,
-    RequestDedupRing, RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch,
-    StatelessWorkerPool, StorageError, build_snapshot_record, filter_should_journal,
+    JournalReplayCursor, JournalTurnKind, LoadedGrainRecord, PartitionPolicy, ReconcileRefusal,
+    ReentrancyPolicy, ReminderId, ReminderRecord, ReminderSchedule, ReplayTurn, RequestDedupRing,
+    RequestId, SnapshotPayloadKind, SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError,
+    build_snapshot_record, filter_should_journal,
 };
 use dreamvm_core_actor::{
     DetachedTerm, PendingSpawn, PidSlotDirectory, SignalEnvelope, SpawnMemOpts, SpawnTarget,
@@ -2664,6 +2664,31 @@ fn impl_bif_dispatch_call<'call>(
     let reply_ref_arc = Arc::new(reply_ref_slab);
 
     let caller_actor = host.beam.actor_for_pid(env.self_pid);
+    // A grain passivating calls its own key from `passivate/1`: the call would wait in its
+    // own freeze buffer while the freeze waits for the callback. Refuse it, as `gen_server`
+    // refuses a call to itself.
+    if caller_actor.as_ref().is_some_and(|own| {
+        own.key == key
+            && !own
+                .cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forwarding
+                .is_active()
+    }) {
+        let refused = (|| -> Result<RawWord, BifErr> {
+            let imm = env.intern_atom("immediate")?;
+            let no_record = env.intern_atom("false")?;
+            let error = env.intern_atom("error")?;
+            let reason = env.intern_atom("calling_self")?;
+            let outcome = env.alloc_tuple(&[error, reason])?;
+            env.alloc_tuple(&[imm, no_record, outcome])
+        })();
+        return match refused {
+            Ok(w) => env.ret_raw(w),
+            Err(e) => BifRet::err(e),
+        };
+    }
     let (inherited_chain, record_eff, wait_ctx_w) =
         match build_wait_ctx_word(env, caller_actor.as_ref()) {
             Ok(v) => v,
@@ -6432,9 +6457,11 @@ fn impl_actor_commit_turn<'call>(
                 frame.journal_mode,
                 BeamTurnJournalMode::MinorityBranch { .. }
             );
-        fail_reminder_ack(frame.reminder_ack, &err);
         if unterminated || failed_branch_activation || matches!(err, GrainError::StaleEpoch(_)) {
+            // Deregister before the failed reminder occurrence is rearmed, so its retry
+            // reaches a fresh activation.
             abort_beam_actor_as_zombie(&host, &actor, &atoms, &dir, &nodes, &err);
+            fail_reminder_ack(frame.reminder_ack, &err);
             resolve_completed_callers(
                 &host,
                 &actor,
@@ -6447,6 +6474,7 @@ fn impl_actor_commit_turn<'call>(
             );
             return env.ret_atom_str("stop_zombie");
         }
+        fail_reminder_ack(frame.reminder_ack, &err);
         resolve_completed_callers(
             &host,
             &actor,
@@ -6820,7 +6848,7 @@ fn impl_actor_finalize_passivate<'call>(
         return env.ret_atom_str("keep_running");
     }
 
-    let (mut pre_envs, outcome, done_resp) = {
+    let (pre_envs, expires_at_ms, done_resp) = {
         let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pre = Vec::new();
         for eid in drained_ids {
@@ -6835,19 +6863,22 @@ fn impl_actor_finalize_passivate<'call>(
                 &host, &atoms, &dir, &nodes, k,
             ));
         }
-        let now_ms = current_epoch_ms();
-        let out = cell.forwarding.finish_passivation_snapshot(
+        // This activation stops either way: it becomes a stub, so a call that reaches it
+        // from here on goes to the next activation, and the mail buffered during the freeze
+        // follows the mail it drained.
+        let (buffered, expires_at_ms) = cell.forwarding.finish_passivation_handing_on(
             actor.key.clone(),
             actor.epoch,
-            now_ms,
+            current_epoch_ms(),
             actor.options.drain_window,
         );
+        pre.extend(buffered);
         let done = if done_i64 != 0 {
             cell.freeze_done_tokens.remove(&(done_i64 as u64))
         } else {
             None
         };
-        (pre, out, done)
+        (pre, expires_at_ms, done)
     };
 
     host.beam.unregister_actor(&actor);
@@ -6874,29 +6905,20 @@ fn impl_actor_finalize_passivate<'call>(
         }
     };
 
-    match outcome {
-        PassivationOutcome::Passivated { expires_at_ms, .. } => {
-            if !pre_envs.is_empty() {
-                hand_on(pre_envs, done_resp);
-                return env.ret_atom_str("reactivated");
-            }
-            host.record_passivation_pub(&actor.key, actor.epoch);
-            host.beam
-                .stubs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(actor.key.clone(), expires_at_ms);
-            if let Some(d) = done_resp {
-                d.resolve(Ok(Vec::new()));
-            }
-            env.ret_atom_str("passivated")
-        }
-        PassivationOutcome::ReactivateLocal { drained } => {
-            pre_envs.extend(drained);
-            hand_on(pre_envs, done_resp);
-            env.ret_atom_str("reactivated")
-        }
+    if !pre_envs.is_empty() {
+        hand_on(pre_envs, done_resp);
+        return env.ret_atom_str("reactivated");
     }
+    host.record_passivation_pub(&actor.key, actor.epoch);
+    host.beam
+        .stubs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(actor.key.clone(), expires_at_ms);
+    if let Some(d) = done_resp {
+        d.resolve(Ok(Vec::new()));
+    }
+    env.ret_atom_str("passivated")
 }
 
 /// Complete BEAM grain freeze for live cluster teleportation.

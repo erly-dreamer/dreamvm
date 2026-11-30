@@ -868,6 +868,23 @@ fn handoff_freeze_buffer_barrier_arbiter_quorum_and_stateless_pool() {
         }
     );
 
+    // 1b. A passivation that hands its mail on returns the buffered mail and stays a stub,
+    //     so later mail is never taken for local execution.
+    buf.begin_freeze();
+    assert!(buf.route_incoming("msg_during_handoff").is_ok());
+    assert_eq!(
+        buf.finish_passivation_handing_on(
+            key.clone(),
+            GrainEpoch(1),
+            1_000,
+            Duration::from_secs(2)
+        ),
+        (vec!["msg_during_handoff"], 3_000)
+    );
+    assert!(buf.stub_reply().is_some());
+    assert!(buf.route_incoming("msg_after_handoff").is_ok());
+    buf = ForwardingBuffer::new();
+
     // 2. Clean passivation enters PassivatedStub and expires after drain_window.
     buf.begin_freeze();
     assert_eq!(
