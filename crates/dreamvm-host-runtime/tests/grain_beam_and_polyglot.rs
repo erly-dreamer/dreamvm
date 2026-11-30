@@ -1388,7 +1388,7 @@ merge(#{sum := WSum, merged_nodes := WNodes} = Winner, #{sum := BSum}, #{node_na
 
         let setup_erl = r#"
 -module(poly_cluster_setup).
--export([register_all/0, check_missing_merge/0, drain_to/1]).
+-export([register_all/0, check_missing_merge/0, drain_to/1, grain_pid/2, await_exit/1]).
 
 register_all() ->
     persistent_term:put(zombie_cons_passivated, false),
@@ -1411,6 +1411,13 @@ check_missing_merge() ->
 
 drain_to(TargetNodeAtom) ->
     dreamvm_grain:drain(TargetNodeAtom).
+
+grain_pid(Type, Id) ->
+    maps:get(pid, dreamvm_grain:info({Type, Id})).
+
+await_exit(Pid) ->
+    Ref = erlang:monitor(process, Pid),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 2000 -> still_running end.
 "#;
 
         let ebin = compile_erl_batch(
@@ -1700,6 +1707,19 @@ end
             .expect("activate cons grain on n1");
         assert_eq!(z_v1, 10);
 
+        let z_pid: OwnedTerm = vm1
+            .node()
+            .eval(
+                "poly_cluster_setup",
+                "grain_pid",
+                vec![
+                    OwnedTerm::encode(&Atom::known("poly_beam_cons_grain")).unwrap(),
+                    OwnedTerm::encode(&z_id).unwrap(),
+                ],
+                timeout,
+            )
+            .await
+            .expect("zombie grain pid");
         let kills_before = vm1.node().grain_info().stale_epoch_kills;
         let _ = shared_store.fence_bump_and_load(&z_key, 999_999).unwrap();
         let z_err = vm1
@@ -1717,6 +1737,13 @@ end
             "expected StaleEpoch, got {z_err:?}"
         );
         assert!(vm1.node().grain_info().stale_epoch_kills > kills_before);
+        // The killed activation's process has exited, so its passivate/1 can no longer run.
+        let z_exit: Atom = vm1
+            .node()
+            .eval("poly_cluster_setup", "await_exit", vec![z_pid], timeout)
+            .await
+            .expect("await the zombie's exit");
+        assert_eq!(z_exit.as_str(), "ok");
         let z_passivated: bool = vm1
             .node()
             .eval(
@@ -2409,6 +2436,51 @@ wait_passivated(N) ->
     let ebin = compile_erl_batch(tmp.path(), &[("busy_passivate", source)]);
     let mut vm = new_core_vm_with_ebin(&ebin, None);
     assert_eval_ok(&mut vm, "busy_passivate", "run");
+}
+
+/// Evicting a BEAM grain succeeds only once its process has exited: a callback still
+/// running holds the eviction until its deadline.
+#[test]
+fn beam_eviction_waits_for_the_grain_process_to_exit() {
+    let source = r#"
+-module(held_evict).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, hold/0, release/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call({hold, Driver}, _From, S) ->
+    Driver ! {holding, self()},
+    receive go -> ok end,
+    {reply, ok, S}.
+
+hold() ->
+    ok = dreamvm_grain:register_type(held_evict, #{durability => none}),
+    Self = self(),
+    spawn(fun() -> dreamvm_grain:call({held_evict, <<"k">>}, {hold, Self}) end),
+    receive {holding, Grain} -> persistent_term:put(held_evict_pid, Grain) end,
+    ok.
+
+release() ->
+    Grain = persistent_term:get(held_evict_pid),
+    Ref = erlang:monitor(process, Grain),
+    Grain ! go,
+    receive {'DOWN', Ref, process, Grain, _} -> ok after 2000 -> still_running end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("held_evict", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let key = GrainKey::from_static("held_evict", "k");
+
+    assert_eval_ok(&mut vm, "held_evict", "hold");
+    assert!(
+        host.evict_without_passivate_blocking(&key, Duration::from_millis(200))
+            .is_err(),
+        "the eviction returned while the grain process still ran its callback"
+    );
+    // Once the callback returns, the evicted process exits instead of committing.
+    assert_eval_ok(&mut vm, "held_evict", "release");
 }
 
 /// A grain process whose activation was aborted while it booted is told to stop, not to

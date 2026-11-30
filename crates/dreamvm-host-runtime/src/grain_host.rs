@@ -8779,10 +8779,15 @@ impl GrainHost {
             }
             #[cfg(feature = "beam-core")]
             RemovedResident::Beam(actor) => {
+                let deadline = Instant::now() + timeout;
                 self.enqueue_envelope_to_beam_actor(
                     &actor,
                     GrainEnvelope::EvictWithoutPassivate { done },
                 );
+                // The activation is unregistered at once, but its process stops only when
+                // it reads the eviction.
+                wait_sync_reply(&slot, timeout)?;
+                return self.beam.wait_for_actor_exit(&actor, deadline);
             }
             RemovedResident::Sync(driver) => {
                 driver.handle_envelope(GrainEnvelope::EvictWithoutPassivate { done });

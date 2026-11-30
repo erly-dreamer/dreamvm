@@ -442,6 +442,28 @@ impl BeamGrainState {
         lookup_beam_vm_attachment(&atoms)
     }
 
+    /// Wait until `actor`'s process has exited, or fail at `deadline`. A callback the
+    /// process is still running, as in a selective `receive`, keeps it alive past the
+    /// eviction that unregistered it.
+    pub(crate) fn wait_for_actor_exit(
+        &self,
+        actor: &BeamGrainActor,
+        deadline: std::time::Instant,
+    ) -> Result<(), GrainError> {
+        let Some((_, dir, _, _)) = self.vm_handles() else {
+            return Ok(());
+        };
+        while dir.is_alive(actor.pid) {
+            if std::time::Instant::now() >= deadline {
+                return Err(GrainError::HandoffFailed(
+                    "the evicted BEAM grain process did not exit".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        Ok(())
+    }
+
     pub(crate) fn shutdown_all_actors(
         &self,
         host: &Arc<GrainHost>,
