@@ -197,10 +197,19 @@ Every known live deviation follows, grouped by classification.
   `killed` exit, the logged report's shape, and the collection-time checks
   enforce `max_heap_size` (`dream_max_heap_size_flag_diff`). A breach with
   `kill => false` currently logs nothing, where OTP logs at each collection over
-  the limit, and the report's stacktrace is empty. (Differences in physical
+  the limit. The report's `Stacktrace` argument is always `[]`, where OTP
+  reports the process's stack at the refused collection. (Differences in physical
   object word counts, 61-bit small integers, and unread message placement are
   implementation-owned internals listed under `OUT-OF-DOMAIN` below rather than
   parity gaps.)
+
+- **Locations in a replaced preloaded module.** OTP's preloaded modules
+  (`erlang`, `init`, `atomics`, `prim_eval`, and the rest of the emulator's
+  built-in set) carry no line information, so their stacktrace frames have
+  no `file` or `line`, and DREAM omits them the same way. DREAM decides this by
+  module name, so a module that replaces one after `code:unstick_mod/1` also
+  reports frames without locations, where OTP shows the replacement's own
+  `{file, ...}` and `{line, ...}`.
 
 - **Same-pid apply with more than 255 arguments.** A Rust home's `apply` or
   `apply_caught` resolves like `erlang:apply/3` and raises `undef` for 256 to
