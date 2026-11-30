@@ -2,7 +2,8 @@
 //! the protocol a default-protocol socket reports, the `socket:info/0`
 //! protocol counts, `socket:info/1` packet and failure counters, the error
 //! shape of a get for an option the socket does not serve, native get sizes,
-//! `net:getnameinfo/2` flags, and `socket:cancel/2` results.
+//! `net:getnameinfo/2` flags, `socket:cancel/2` results, port truncation,
+//! `socket:open/3` argument errors, and the `socket_debug` flag.
 //!
 //! The driver prints one `tag|term` line per probe and both runs must print
 //! the same lines. A probe whose setup fails prints `setup_failed` and fails
@@ -115,6 +116,29 @@ main(_) ->
         R = catch_all(fun() -> socket:connect(T) end),
         close([T]),
         R
+      end),
+    %% A port keeps the low 16 bits of its C int, as OTP's `htons` does.
+    p("port_truncation", fun() ->
+        {ok, T} = socket:open(inet, stream, tcp),
+        Bound = socket:bind(T, loopback(70000)),
+        Port = case socket:sockname(T) of
+                   {ok, #{port := P}} -> P;
+                   Other -> Other
+               end,
+        close([T]),
+        {Bound, Port}
+      end),
+    p("open_invalid", fun() ->
+        [socket:open(bogus, stream, tcp), socket:open(inet, bogus, tcp)]
+      end),
+    p("socket_debug_flag", fun() ->
+        ok = socket:socket_debug(true),
+        On = maps:get(socket_debug, socket:info()),
+        ok = socket:socket_debug(false),
+        {On, maps:get(socket_debug, socket:info())}
+      end),
+    p("nameinfo_default_port", fun() ->
+        net:getnameinfo(#{family => inet, addr => {127, 0, 0, 1}}, [numerichost, numericserv])
       end),
     p("cancel", fun() ->
         {ok, T} = socket:open(inet, stream, tcp),
@@ -246,7 +270,7 @@ fn dream_socket_state_matches_otp() {
     };
     let script = support::executable_tempfile("socket-state", ".escript", DRIVER);
     let stock = run(false, &script, &otp);
-    assert_eq!(stock.len(), 16, "OTP driver output:\n{}", stock.join("\n"));
+    assert_eq!(stock.len(), 20, "OTP driver output:\n{}", stock.join("\n"));
     assert!(
         !stock.iter().any(|l| l.contains("|setup_failed|")),
         "a probe could not set up its sockets on OTP:\n{}",
