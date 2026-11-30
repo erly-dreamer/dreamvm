@@ -457,6 +457,12 @@ enum WireArm {
     PerNode,
 }
 
+/// The distribution setup budget the recovery test selects, in seconds. A dial that has queued
+/// its cookie query must fail no sooner than this, less slack for clock granularity; only the
+/// deadline firing explains a `pang` that late.
+const SETUP_SECONDS: &str = "3";
+const SETUP_FLOOR_MS: u32 = 2500;
+
 /// A queued cookie query remains subject to the original distribution setup
 /// deadline. Dropping its handshake waiter does not cancel the auth request.
 #[test]
@@ -488,14 +494,14 @@ fn suspended_auth_dial_times_out_then_recovers() {
         let node = format!("auth_setup_{}_{}", std::process::id(), u8::from(dream));
         let expression = format!(
             "{{ok,_}}=net_kernel:start([{node},shortnames]),P=whereis(auth),ok=sys:suspend(P),\
-             Parent=self(),spawn(fun()->Parent!{{dial_result,net_adm:ping('{peer}')}} end),\
+             Parent=self(),spawn(fun()->T0=erlang:monotonic_time(millisecond),R=net_adm:ping('{peer}'),Parent!{{dial_result,R,erlang:monotonic_time(millisecond)-T0}} end),\
              Queued=fun()->{{messages,Ms}}=process_info(P,messages),\
              lists:any(fun({{'$gen_call',_,{{get_cookie,'{peer}'}}}})->true;(_)->false end,Ms) end,\
              Wait=fun F(0)->erlang:error(missing_cookie_request);F(N)->\
              case Queued() of \
-             true->ok;false->receive {{dial_result,Early}}->erlang:error({{early_dial,Early}}) \
+             true->ok;false->receive {{dial_result,Early,_}}->erlang:error({{early_dial,Early}}) \
              after 1->F(N-1) end end end,ok=Wait(5000),\
-             receive {{dial_result,pang}}->ok after 15000->erlang:error(dial_not_bounded) end,\
+             receive {{dial_result,pang,Elapsed}}->true=(Elapsed>={SETUP_FLOOR_MS}) after 15000->erlang:error(dial_not_bounded) end,\
              true=Queued(),\
              true=(P=:=whereis(auth)),ok=sys:resume(P),hello=gen_server:call(P,echo),\
              pong=net_adm:ping('{peer}'),\
@@ -515,6 +521,9 @@ fn suspended_auth_dial_times_out_then_recovers() {
                 "+S",
                 "1",
                 "-noshell",
+                "-kernel",
+                "net_setuptime",
+                SETUP_SECONDS,
                 "-setcookie",
                 "auth_setup_cookie",
                 "-eval",

@@ -184,11 +184,15 @@ impl Drop for Node {
     }
 }
 
-/// The wedge case runs this instead of a bare `touch`: it records the old
-/// node's state at the moment the replacement starts. `Z` or nothing means the
-/// watchdog had already killed it; `T` means the replacement would race it.
-const WEDGE_COMMAND: &str =
-    "ps -o stat= -p \"$(cat ospid)\" > rebooted.tmp; mv rebooted.tmp rebooted";
+/// The wedge case runs this instead of a bare `touch`: it records the old node's state at the
+/// moment the replacement starts. `ps` exits 0 with the state (`T` is still stopped, `Z` is
+/// killed and awaiting reaping) or 1 with no row, which means the process is gone. Any other
+/// outcome, such as no `ps` at all, publishes nothing, so the case reports no reboot rather than
+/// proof the node was gone.
+const WEDGE_COMMAND: &str = "pid=$(cat ospid); state=$(ps -o stat= -p \"$pid\"); rc=$?; \
+     if [ $rc -eq 0 ]; then echo \"$state\" > rebooted.tmp; \
+     elif [ $rc -eq 1 ]; then echo gone > rebooted.tmp; \
+     else exit $rc; fi; mv rebooted.tmp rebooted";
 
 /// Start a node under `heart`, end it the requested way, and report whether
 /// the watchdog ran `HEART_COMMAND`, how the node ended, and, for the wedge,
@@ -284,7 +288,7 @@ fn observe(erl: &Path, case: &Path, ending: Ending) -> String {
         // two nodes race.
         Ending::Wedge => {
             let state = replaced_over.trim();
-            let old_node_gone = rebooted && (state.is_empty() || state.starts_with('Z'));
+            let old_node_gone = rebooted && (state == "gone" || state.starts_with('Z'));
             format!("{verdict} old-node-gone={old_node_gone}")
         }
         Ending::Kill => verdict.to_owned(),

@@ -28,7 +28,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use dreamvm_test::toolchain::{SpawnedEpmd, free_port};
+use dreamvm_test::toolchain::{OtpInstallation, SpawnedEpmd};
 
 #[allow(unused_imports)]
 use crate::support;
@@ -36,16 +36,33 @@ use support::OwnedChild;
 
 const MESSAGES: u32 = 256;
 
-// Phase bounds, set from what the sender program itself waits for: its
-// `busy_dist_port` wait is 20s, and the drain and report waits are 30s each.
-// One leg's worst case is about 150s and the test runs two, so the nextest
-// override for this test allows 360s.
+// Phase caps, set from what the sender program itself waits for: its `busy_dist_port` wait is
+// 20s, and the drain and report waits are 30s each. Every wait in one leg also draws on that
+// leg's single budget, so a slow phase leaves less for the next and two legs plus EPMD startup
+// stay inside the nextest override for this test.
+const LEG: Duration = Duration::from_secs(140);
 const SINK_UP: Duration = Duration::from_secs(20);
 const HOSTNAME: Duration = Duration::from_secs(20);
 const SENDER_READY: Duration = Duration::from_secs(25);
 const SENDER_BUSY: Duration = Duration::from_secs(30);
 const SENDER_DRAINED: Duration = Duration::from_secs(70);
 const SENDER_EXIT: Duration = Duration::from_secs(15);
+
+/// The time one leg has left across all its waits.
+struct Budget(Instant);
+
+impl Budget {
+    fn new() -> Self {
+        Self(Instant::now() + LEG)
+    }
+
+    /// `cap`, or what remains of the leg if that is less.
+    fn within(&self, cap: Duration) -> Duration {
+        let left = self.0.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "the leg's {LEG:?} budget is spent");
+        cap.min(left)
+    }
+}
 
 const SINK: &str = "register(sink, self()), \
     io:format(\"RPID=~s~n\", [os:getpid()]), \
@@ -143,21 +160,13 @@ impl Drop for Paused {
     }
 }
 
-/// A private EPMD on a port nobody took between choosing it and binding it.
-fn private_epmd(otp: &Path) -> (SpawnedEpmd, u16) {
-    let mut last = None;
-    for _ in 0..5 {
-        let port = free_port();
-        match SpawnedEpmd::start(otp, port) {
-            Ok(epmd) => return (epmd, port),
-            Err(error) => last = Some(error),
-        }
-    }
-    panic!("private EPMD never bound a port: {last:?}");
-}
-
 fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
-    let (_epmd, epmd_port) = private_epmd(otp);
+    let (_epmd, epmd_port) = SpawnedEpmd::start_on_free_port(
+        &OtpInstallation::from_root(otp).expect("the pinned OTP root"),
+        5,
+    )
+    .expect("private EPMD");
+    let budget = Budget::new();
     let cookie = "busy_dist_cookie";
     let sink_name = format!("busy_sink_{label}");
     let mut sink = OwnedChild::spawn(
@@ -170,7 +179,7 @@ fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
     );
     let sink_lines = line_channel(sink.take_stdout());
     let mut sink_seen = Vec::new();
-    let announced = await_line(&sink_lines, "RPID=", SINK_UP, &mut sink_seen);
+    let announced = await_line(&sink_lines, "RPID=", budget.within(SINK_UP), &mut sink_seen);
     assert_eq!(
         announced["RPID=".len()..],
         sink.id().to_string(),
@@ -180,13 +189,25 @@ fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
         Command::new(otp.join("bin/erl")).args([
             "-noshell",
             "-eval",
-            "io:format(\"~s\",[element(2,inet:gethostname())]), halt().",
+            "io:format(\"HOST|~s~n\",[element(2,inet:gethostname())]), halt().",
         ]),
-        HOSTNAME,
+        budget.within(HOSTNAME),
     );
     assert!(hostname.status.success(), "host name probe: {hostname:?}");
-    let host = String::from_utf8_lossy(&hostname.stdout).trim().to_owned();
-    assert!(!host.is_empty(), "host name probe printed nothing");
+    // Exactly one HOST row: other output, such as a flag-supplied eval, is not the name.
+    let stdout = String::from_utf8_lossy(&hostname.stdout);
+    let rows: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("HOST|"))
+        .collect();
+    let [host] = rows[..] else {
+        panic!("expected one HOST row, got {rows:?} in {stdout:?}");
+    };
+    let host = host.trim().to_owned();
+    assert!(
+        !host.is_empty() && !host.contains(char::is_whitespace),
+        "unusable host name {host:?}"
+    );
 
     let mut command = if dream {
         let mut command = Command::new(support::dream_bin());
@@ -214,12 +235,17 @@ fn run(otp: &Path, dream: bool, label: &str) -> Vec<String> {
     );
     let lines = line_channel(sender.take_stdout());
     let mut seen = Vec::new();
-    await_line(&lines, "READY", SENDER_READY, &mut seen);
+    await_line(&lines, "READY", budget.within(SENDER_READY), &mut seen);
     let paused = Paused::stop(sink.id());
-    await_line(&lines, "BUSY_SEEN", SENDER_BUSY, &mut seen);
+    await_line(&lines, "BUSY_SEEN", budget.within(SENDER_BUSY), &mut seen);
     drop(paused);
-    await_line(&lines, "CONNECTED=", SENDER_DRAINED, &mut seen);
-    let status = sender.wait_within(SENDER_EXIT, "the sender");
+    await_line(
+        &lines,
+        "CONNECTED=",
+        budget.within(SENDER_DRAINED),
+        &mut seen,
+    );
+    let status = sender.wait_within(budget.within(SENDER_EXIT), "the sender");
     assert!(
         status.success(),
         "the sender ended with {status:?}; saw {seen:?}"

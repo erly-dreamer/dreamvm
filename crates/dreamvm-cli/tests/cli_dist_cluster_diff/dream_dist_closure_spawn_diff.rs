@@ -142,17 +142,15 @@ fn remote_captured_closure_spawn_matches_otp_between_dream_and_otp() {
     };
     let cookie = "dist_closure_spawn_otp_cookie";
     let peer_short = "dcsp_otp_peer";
-    let Ok(_peer) = PeerGuard::start(
+    let _peer = PeerGuard::start(
         PeerEngine::Otp,
         &otp_root,
         epmd_port,
         peer_short,
         cookie,
         &scratch.path().join("otp-peer-ready"),
-    ) else {
-        eprintln!("skip: could not start OTP peer");
-        return;
-    };
+    )
+    .expect("the launched OTP peer registers its relay");
     let Some(host) = short_hostname(&otp_root, epmd_port) else {
         return;
     };
@@ -217,17 +215,15 @@ fn remote_captured_closure_spawn_and_dynamic_local_identity_match_otp_on_dream_m
     };
     let cookie = "dist_closure_spawn_mesh_cookie";
     let peer_short = "mm_drm_peer";
-    let Ok(_peer) = PeerGuard::start(
+    let _peer = PeerGuard::start(
         PeerEngine::Dream,
         &otp_root,
         epmd_port,
         peer_short,
         cookie,
         &scratch.path().join("dream-peer-ready"),
-    ) else {
-        eprintln!("skip: could not start DREAM peer");
-        return;
-    };
+    )
+    .expect("the launched DREAM peer registers its relay");
     let Some(host) = short_hostname(&otp_root, epmd_port) else {
         return;
     };

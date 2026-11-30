@@ -1054,7 +1054,19 @@ impl SpawnedEpmd {
             if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(50))
                 .is_ok()
             {
-                return Ok(Self { child, port });
+                // The listener may be someone else's: a daemon that lost the port
+                // to another listener exits at once. Only a daemon still running
+                // after that grace owns the connection just made.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                return match child.try_wait() {
+                    Ok(None) => Ok(Self { child, port }),
+                    _ => Err(OtpToolchainError::EpmdSpawn {
+                        port,
+                        source: std::io::Error::other(
+                            "epmd exited; another listener holds the port",
+                        ),
+                    }),
+                };
             }
             if let Ok(Some(status)) = child.try_wait() {
                 return Err(OtpToolchainError::EpmdSpawn {
