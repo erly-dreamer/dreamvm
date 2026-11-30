@@ -18441,8 +18441,12 @@ impl SharedJitEngine {
         let worker_compiler = Arc::clone(&self.compiler);
         let worker_large_compiler = Arc::clone(&self.large_unit_compiler);
         let worker_compiles = Arc::clone(&self.compiles);
+        // A compile job can force a module's lazy type table, which reads the
+        // module's debug-info type attributes with a recursive parser; give
+        // workers the execution-thread stack rather than the 2 MiB default.
         if std::thread::Builder::new()
             .name(name)
+            .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
             .spawn(move || {
                 let _worker_exit = WorkerExitGuard {
                     compiles: &worker_compiles,

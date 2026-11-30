@@ -44,6 +44,7 @@ pub(crate) use erly_trace::{
 
 #[cfg(feature = "cover")]
 pub(crate) use {
-    erly_beam as erly_beam_format, erly_syntax::erl_ast as erly_erl_ast,
-    erly_syntax::erl_rewrite as erly_erl_rewrite, erly_trace::cover as erly_cover_types,
+    erly_beam as erly_beam_format, erly_syntax::READER_STACK_SIZE,
+    erly_syntax::erl_ast as erly_erl_ast, erly_syntax::erl_rewrite as erly_erl_rewrite,
+    erly_trace::cover as erly_cover_types,
 };

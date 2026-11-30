@@ -328,8 +328,45 @@ pub(crate) fn instrument_module(
 ) -> Result<FormPatchModuleState, CoverClientError> {
     // Step 2: extract abstract forms from the decoded Dbgi payload.
     let forms_term = abstract_forms_from_dbgi(&module_atom, dbgi)?;
+    // Steps 3-5: parse, instrument, print.
+    rewrite_forms(module_atom, original_beam, forms_term, mode)
+}
 
-    // Step 3: parse forms into AST.
+/// Parse a module's abstract forms, run the Instrument pass, and print the
+/// result as Erlang source.
+///
+/// The reader, the pass, and the printer recurse once per nesting level, so
+/// this runs on its own thread with the stack `erly-syntax` documents for
+/// them instead of on the caller's thread, whose stack may be smaller.
+fn rewrite_forms(
+    module_atom: Atom,
+    original_beam: Vec<u8>,
+    forms_term: Term,
+    mode: CoverageMode,
+) -> Result<FormPatchModuleState, CoverClientError> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("cover-form-patch".to_owned())
+            .stack_size(crate::deps::READER_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                rewrite_forms_here(module_atom.clone(), original_beam, forms_term, mode)
+            })
+            .map_err(|e| CoverClientError::InstrumentationFailed {
+                module: module_atom.clone(),
+                reason: format!("spawning the form-patch thread: {e}"),
+            })?;
+        worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn rewrite_forms_here(
+    module_atom: Atom,
+    original_beam: Vec<u8>,
+    forms_term: Term,
+    mode: CoverageMode,
+) -> Result<FormPatchModuleState, CoverClientError> {
     let erl_module: ErlModule =
         crate::deps::erly_erl_ast::parse_forms(forms_term).map_err(|e| {
             CoverClientError::InstrumentationFailed {
@@ -338,7 +375,6 @@ pub(crate) fn instrument_module(
             }
         })?;
 
-    // Step 4: build and run Instrument pass.
     let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
     let instrumented =
         pass.run(erl_module)
@@ -361,8 +397,6 @@ pub(crate) fn instrument_module(
         .expect("Mutex not poisoned");
 
     let num_sites = site_table.len() as u32;
-
-    // Step 5: print to Erlang source.
     let source = crate::deps::erly_erl_ast::print_module(&instrumented);
 
     Ok(FormPatchModuleState {
@@ -1069,44 +1103,8 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
     // Peer-side conversion: elixir_erl:debug_info(erlang_v1, Module, Data, []).
     let forms_term = rpc_elixir_debug_info(rpc, adapter, &module_atom, elixir_data, timeout)?;
 
-    // Parse the returned Erlang forms.
-    let erl_module: crate::deps::erly_erl_ast::Module =
-        crate::deps::erly_erl_ast::parse_forms(forms_term).map_err(|e| {
-            CoverClientError::InstrumentationFailed {
-                module: module_atom.clone(),
-                reason: format!("parse_forms error on elixir_erl output: {e:?}"),
-            }
-        })?;
-
-    // Build and run the Instrument pass (same as Erlang path).
-    let (pass, site_table_ref) = build_instrument_pass(mode, module_atom.clone())?;
-    let instrumented =
-        pass.run(erl_module)
-            .map_err(|e| CoverClientError::InstrumentationFailed {
-                module: module_atom.clone(),
-                reason: format!("Instrument pass error: {e:?}"),
-            })?;
-
-    drop(pass);
-
-    let site_table = Arc::try_unwrap(site_table_ref)
-        .map_err(|_| CoverClientError::InstrumentationFailed {
-            module: module_atom.clone(),
-            reason: "site table Arc unexpectedly shared after pass".to_owned(),
-        })?
-        .into_inner()
-        .expect("Mutex not poisoned");
-
-    let num_sites = site_table.len() as u32;
-    let source = crate::deps::erly_erl_ast::print_module(&instrumented);
-
-    Ok(FormPatchModuleState {
-        module: module_atom,
-        original_beam,
-        source,
-        num_sites,
-        site_table,
-    })
+    // Parse, instrument, and print, as on the Erlang path.
+    rewrite_forms(module_atom, original_beam, forms_term, mode)
 }
 
 // ---------------------------------------------------------------------------
