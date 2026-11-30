@@ -54,7 +54,8 @@
 //! - `discover()` on either type reads the environment and `PATH` and caches
 //!   successful results per `(DREAMVM_*_ROOT, PATH)` snapshot; `from_root()`
 //!   selects an explicit root without environment access.
-//! - [`run_bounded`], [`output_bounded`], and [`spawn_bounded`] run child
+//! - [`run_bounded`], [`output_bounded`], [`spawn_bounded`], and
+//!   [`try_spawn_bounded`] run child
 //!   processes in dedicated process groups with event-driven pipe-EOF wakeup.
 //! - [`OtpOraclePool`] maintains a bounded, self-healing pool of persistent
 //!   canonical C-BEAM workers over loopback `{packet, 4}` TCP for millisecond
@@ -77,7 +78,9 @@
 mod bounded;
 mod oracle_pool;
 mod sha256;
-pub use bounded::{BoundedChild, Run, output_bounded, run_bounded, spawn_bounded};
+pub use bounded::{
+    BoundedChild, Run, output_bounded, run_bounded, spawn_bounded, try_spawn_bounded,
+};
 pub use oracle_pool::{OtpCompiledModule, OtpOracleError, OtpOracleOutcome, OtpOraclePool};
 #[doc(hidden)]
 pub use sha256::sha256_chunks;

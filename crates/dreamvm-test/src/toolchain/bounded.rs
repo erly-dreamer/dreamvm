@@ -368,7 +368,7 @@ fn spawn_bounded_with<FStdout, FStderr>(
     cmd: &mut Command,
     start_stdout: FStdout,
     start_stderr: FStderr,
-) -> BoundedChild
+) -> std::io::Result<BoundedChild>
 where
     FStdout: FnOnce(std::process::ChildStdout, Arc<DrainNotifier>, u8) -> Drain,
     FStderr: FnOnce(std::process::ChildStderr, Arc<DrainNotifier>, u8) -> Drain,
@@ -381,8 +381,7 @@ where
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bounded command");
+        .spawn()?;
     let group = rustix::process::Pid::from_raw(child.id() as i32)
         .expect("a spawned command has a positive pid");
     let notifier = Arc::new(DrainNotifier::default());
@@ -405,7 +404,7 @@ where
     ));
     let stderr_pipe = bounded.child.stderr.take().expect("piped stderr");
     bounded.stderr = Some(start_stderr(stderr_pipe, notifier, STDERR_DONE_BIT));
-    bounded
+    Ok(bounded)
 }
 
 /// Spawn `cmd` with stdin null, stdout and stderr piped and drained, in its
@@ -415,6 +414,16 @@ where
 ///
 /// Panics when `cmd` cannot be spawned.
 pub fn spawn_bounded(cmd: &mut Command) -> BoundedChild {
+    try_spawn_bounded(cmd).expect("spawn bounded command")
+}
+
+/// [`spawn_bounded`] that returns the spawn error, for callers that treat a
+/// missing program as an answer rather than a failure.
+///
+/// # Errors
+///
+/// Returns the I/O error when `cmd` cannot be spawned.
+pub fn try_spawn_bounded(cmd: &mut Command) -> std::io::Result<BoundedChild> {
     spawn_bounded_with(cmd, Drain::start, Drain::start)
 }
 
@@ -666,6 +675,7 @@ mod tests {
             |pipe, notifier, bit| Drain::start_with_limit(pipe, notifier, bit, 64),
             |pipe, notifier, bit| Drain::start_with_limit(pipe, notifier, bit, 64),
         )
+        .expect("spawn")
         .wait_raw(Duration::from_secs(10));
         let status = raw.status;
         let truncated_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

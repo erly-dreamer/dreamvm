@@ -1872,6 +1872,7 @@ dependencies = [
 name = "dreamvm-test-support"
 version = "0.1.0-dev"
 dependencies = [
+ "dreamvm-test",
  "erly-beam",
  "erly-dist",
  "erly-epmd",

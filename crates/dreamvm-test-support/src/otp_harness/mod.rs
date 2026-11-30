@@ -108,8 +108,7 @@ use erly_inspect::app_runtime::blocking::{AppRuntimeClient, AppRuntimeClientErro
 // `HandshakeIdentity`, `connect_options` a `ConnectOptions`,
 // `peer_node_name` a `NodeName`, and the registered-name helpers take
 // `Atom`s and `Term`s. A test crate driving a fixture should not need
-// direct deps on `erly-erldist`, `erly-erldist-blocking`, `erly-etf` or
-// `erly-symbols` to spell them.
+// direct deps on `erly-dist`, `erly-etf` or `erly-symbols` to spell them.
 pub use erly_dist::HandshakeIdentity;
 pub use erly_dist::blocking::ConnectOptions;
 pub use erly_etf::Term;
@@ -131,10 +130,8 @@ pub use cluster::{MAX_CLUSTER_SIZE, OtpClusterFixture, OtpClusterSpec};
 
 // The `mock` module's public surface hands out these types -- `MockAdapter`'s
 // constructors and its `Adapter` impl take and return them -- so a test crate
-// using the shared mock must be able to name them without depending on
-// `erly-erldist`, `erly-rpc` or `erly-symbols` directly. `AGENTS.md` makes
-// `MockAdapter` the canonical mock every phase-9.5 wrapper builds on, which is
-// exactly the audience that should not need those dependencies.
+// using the shared mock can name them without depending on `erly-dist` or
+// `erly-symbols` directly.
 #[cfg(feature = "mock")]
 pub use erly_dist::{DistEvent, DistMessage, NodeDownReason, PeerInfo};
 #[cfg(feature = "mock")]
@@ -155,29 +152,36 @@ pub const ELIXIR_VERSION_ENV: &str = "ERLY_ELIXIR_VERSION";
 /// is active, otherwise derives the canonical major from the top-level
 /// `otp-matrix.toml`.
 pub fn expected_otp_release() -> String {
-    let selected = selected_otp_version()
-        .as_deref()
-        .and_then(otp_major_from_version)
-        .map(str::to_string);
-    selected
-        .or_else(|| canonical_otp_major_from_matrix().map(|major| major.to_string()))
-        .expect("could not determine canonical OTP major from otp-matrix.toml")
+    expected_otp_major().to_string()
 }
 
 /// Return the expected OTP major as an integer.
+///
+/// # Panics
+///
+/// Panics when the selected [`OTP_VERSION_ENV`] value does not start with an
+/// integer major, or when no selection is active and `otp-matrix.toml` has no
+/// canonical Erlang version.
 pub fn expected_otp_major() -> u32 {
-    expected_otp_release()
-        .parse()
-        .expect("expected OTP release is a major integer")
+    match selected_otp_version() {
+        Some(version) => otp_major_from_version(&version)
+            .unwrap_or_else(|| panic!("{OTP_VERSION_ENV}={version:?} has no integer OTP major")),
+        None => canonical_otp_major_from_matrix()
+            .expect("could not determine canonical OTP major from otp-matrix.toml"),
+    }
 }
 
-fn otp_major_from_version(version: &str) -> Option<&str> {
-    version.split('.').next().filter(|major| !major.is_empty())
+fn otp_major_from_version(version: &str) -> Option<u32> {
+    version.split('.').next()?.parse().ok()
 }
 
 fn canonical_otp_major_from_matrix() -> Option<u32> {
     let matrix_path = find_workspace_file("otp-matrix.toml")?;
     let text = std::fs::read_to_string(matrix_path).ok()?;
+    canonical_otp_major_from_text(&text)
+}
+
+fn canonical_otp_major_from_text(text: &str) -> Option<u32> {
     let mut in_canonical = false;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -188,14 +192,13 @@ fn canonical_otp_major_from_matrix() -> Option<u32> {
         if !in_canonical {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("erlang") else {
+        let Some((key, value)) = trimmed.split_once('=') else {
             continue;
         };
-        let Some((_, value)) = rest.split_once('=') else {
+        if key.trim() != "erlang" {
             continue;
-        };
-        let version = value.trim().trim_matches('"');
-        return otp_major_from_version(version)?.parse().ok();
+        }
+        return otp_major_from_version(value.trim().trim_matches('"'));
     }
     None
 }
@@ -354,10 +357,9 @@ pub fn free_port() -> Result<u16, FreePortError> {
 /// stderr when it is not, so the realotp test output explains why a
 /// suite skipped itself.
 ///
-/// The output check tolerates non-zero exit codes that still emit to
-/// stdout/stderr: some OTP `epmd -version` builds exit non-zero while
-/// printing the version banner. "Spawn succeeded and *something*
-/// arrived" is the practical "epmd is here" signal.
+/// `epmd` has no `-version` flag, so the probe expects either a success exit
+/// or `epmd`'s own usage text on stderr with a failing exit. Any other
+/// failure, such as a toolchain wrapper's error output, is not `epmd`.
 pub fn epmd_available() -> bool {
     epmd_available_for(selected_otp_version().as_deref())
 }
@@ -369,13 +371,9 @@ pub(crate) fn epmd_available_for(otp_version: Option<&str>) -> bool {
     if let Some(&cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
         return cached;
     }
-    let result = match otp_command_for(otp_version, "epmd")
-        .arg("-version")
-        .output()
-    {
+    let result = match probe_output(otp_command_for(otp_version, "epmd").arg("-version")) {
         Ok(out) => {
-            let available =
-                out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty();
+            let available = out.status.success() || out.stderr.contains("usage: epmd");
             if !available {
                 matrix_required_unavailable(
                     otp_version,
@@ -410,13 +408,17 @@ pub(crate) fn erl_available_for(otp_version: Option<&str>) -> bool {
     if let Some(&cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
         return cached;
     }
-    let result = match otp_command_for(otp_version, "erl")
-        .arg("-noshell")
-        .arg("-eval")
-        .arg("halt().")
-        .output()
-    {
-        Ok(_) => true,
+    let result = match probe_output(
+        otp_command_for(otp_version, "erl")
+            .arg("-noshell")
+            .arg("-eval")
+            .arg("halt()."),
+    ) {
+        Ok(out) if out.status.success() => true,
+        Ok(_) => matrix_required_unavailable(
+            otp_version,
+            "`erl` failed its startup probe for selected OTP",
+        ),
         Err(_) => matrix_required_unavailable(
             otp_version,
             "`erl` not found for selected OTP; install via `mise install`",
@@ -444,14 +446,13 @@ pub fn elixirc_available() -> bool {
     if let Some(&cached) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
         return cached;
     }
-    let result = match elixir_command("elixirc").arg("--version").output() {
+    let result = match probe_output(elixir_command("elixirc").arg("--version")) {
         Ok(out) => {
-            let available =
-                out.status.success() || !out.stderr.is_empty() || !out.stdout.is_empty();
+            let available = out.status.success();
             if !available
                 && (selected_otp_version().is_some() || selected_elixir_version().is_some())
             {
-                panic!("elixirc returned unexpected output for selected matrix row");
+                panic!("elixirc failed its version probe for selected matrix row");
             }
             available
         }
@@ -469,6 +470,16 @@ pub fn elixirc_available() -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .insert(key, result);
     result
+}
+
+/// Wall-clock bound for toolchain probes and fixture compilation.
+const TOOL_WALL: Duration = Duration::from_secs(60);
+
+/// Run a toolchain command to completion inside [`TOOL_WALL`] in its own
+/// process group. `Err` means the program could not be spawned; a command that
+/// outlives the bound is killed and reports a non-success status.
+fn probe_output(cmd: &mut Command) -> std::io::Result<dreamvm_test::toolchain::Run> {
+    Ok(dreamvm_test::toolchain::try_spawn_bounded(cmd)?.wait(TOOL_WALL))
 }
 
 fn matrix_required_unavailable(otp_version: Option<&str>, message: &str) -> bool {
@@ -509,11 +520,11 @@ pub(crate) fn fixture_unavailable_cluster<T>(
 /// Result of [`probe_coverage_support`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CoverageSupportResult {
-    /// `code:coverage_support()` returned a non-empty list; the OTP
-    /// build has BEAMASM-backed native coverage.
+    /// `code:coverage_support()` returned `true`; the OTP build has
+    /// BEAMASM-backed native coverage.
     Supported,
-    /// `code:coverage_support()` returned `[]`; BEAMASM not compiled
-    /// into this OTP build.
+    /// `code:coverage_support()` returned `false`, or the function does
+    /// not exist (pre-OTP-27); BEAMASM is not compiled into this OTP build.
     Unsupported,
     /// The probe process failed to spawn, timed out, or exited with an
     /// unexpected code.
@@ -614,6 +625,8 @@ fn probe_coverage_support_uncached(otp_version: Option<&str>) -> CoverageSupport
                 thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 return CoverageSupportResult::ProbeFailed(format!(
                     "coverage probe wait error: {e}"
                 ));
@@ -630,14 +643,15 @@ fn probe_coverage_support_uncached(otp_version: Option<&str>) -> CoverageSupport
 /// `None` when `elixirc` is not on PATH or the ebin directory cannot
 /// be located relative to the binary.
 pub fn elixir_ebin_path() -> Option<String> {
-    let output = elixir_command("elixir")
-        .args(["-e", "IO.puts(:code.lib_dir(:elixir, :ebin))"])
-        .output()
-        .ok()?;
+    let output = probe_output(
+        elixir_command("elixir").args(["-e", "IO.puts(:code.lib_dir(:elixir, :ebin))"]),
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
-    let path = String::from_utf8_lossy(&output.stdout)
+    let path = output
+        .stdout
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())?
@@ -1186,6 +1200,41 @@ fn node_command(spec: &OtpNodeSpec, epmd_port: u16) -> Command {
 }
 
 #[cfg(test)]
+mod toolchain_admission_tests {
+    use super::*;
+
+    #[test]
+    fn the_canonical_reader_matches_the_exact_erlang_key() {
+        let text = "[canonical]\nerlang_extra = \"99.0\"\nerlang = \"29.1.2\"\n";
+        assert_eq!(canonical_otp_major_from_text(text), Some(29));
+        assert_eq!(
+            canonical_otp_major_from_text("[canonical]\nerlangx = \"1\"\n"),
+            None
+        );
+        assert_eq!(
+            canonical_otp_major_from_text("[other]\nerlang = \"28\"\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_non_numeric_major_is_not_a_release() {
+        assert_eq!(otp_major_from_version("29.1.2"), Some(29));
+        assert_eq!(otp_major_from_version("latest"), None);
+        assert_eq!(otp_major_from_version(""), None);
+    }
+
+    #[test]
+    fn a_failing_probe_reports_its_status_and_a_missing_program_errors() {
+        let failed = probe_output(Command::new("sh").args(["-c", "echo diag >&2; exit 3"]))
+            .expect("sh spawns");
+        assert!(!failed.status.success());
+        assert_eq!(failed.stderr.trim(), "diag");
+        assert!(probe_output(&mut Command::new("dreamvm-no-such-tool")).is_err());
+    }
+}
+
+#[cfg(test)]
 mod node_command_tests {
     use super::*;
 
@@ -1688,16 +1737,20 @@ impl OtpFixture {
                         }
                     }
                     Err(
-                        AppRuntimeClientError::NodeDown { .. } | AppRuntimeClientError::Adapter(_),
+                        AppRuntimeClientError::NodeDown { .. }
+                        | AppRuntimeClientError::Adapter(_)
+                        | AppRuntimeClientError::RpcTimeout { .. },
                     ) => {
-                        // Connection lost. Sleep before reconnecting to avoid
-                        // tight-spinning against a hammering peer.
+                        // Connection lost or the reply was late. Sleep before
+                        // reconnecting (a fresh connection cannot receive a
+                        // stale reply) to avoid tight-spinning against a
+                        // hammering peer.
                         thread::sleep(READINESS_POLL_INTERVAL);
                         break; // back to outer loop to reconnect.
                     }
                     Err(_) => {
-                        // Semantic decode error (BadRpc, UnexpectedReply,
-                        // DecodeKey, RpcTimeout, ZeroCreation). These will
+                        // Semantic reply or identity error (BadRpc,
+                        // UnexpectedReply, DecodeKey, ZeroCreation). These will
                         // not resolve on reconnect -- fail fast.
                         return false;
                     }
@@ -1763,9 +1816,11 @@ impl OtpFixture {
         let erlang_atom = Atom::from_utf8(b"erlang").expect("static atom");
         let whereis_atom = Atom::from_utf8(b"whereis").expect("static atom");
 
-        // At-least-once semantic: every call performs one full lookup attempt
-        // before consulting `deadline` for retries. `budget = Duration::ZERO`
-        // means "one attempt, no retry" -- not "no attempts."
+        // Every call connects and sends once before consulting `deadline` for
+        // retries. The RPC reply gets only the budget remaining at that point,
+        // so `budget = Duration::ZERO` sends one lookup but waits no time for
+        // its reply: the call returns `false` unless the reply is already
+        // available.
         let mut attempted = false;
         loop {
             if attempted && Instant::now() >= deadline {
@@ -1849,7 +1904,8 @@ pub enum CompileAndLoadError {
     },
     /// Could not read the produced `.beam` bytes.
     ReadBeam(std::io::Error),
-    /// Dist connection to the peer failed (transport-level).
+    /// Dist connection to the peer failed (transport-level), or no
+    /// connection succeeded before the load deadline.
     Connect,
     /// `code:load_binary/3` failed at the RPC layer (transport
     /// dropped, timeout, unknown pending id).
@@ -1952,17 +2008,18 @@ impl OtpFixture {
             let src_path = tmpdir.path().join(format!("{module_name_str}.erl"));
             std::fs::write(&src_path, source).map_err(CompileAndLoadError::WriteSource)?;
 
-            let output = otp_command_for(self.otp_version.as_deref(), "erlc")
-                .arg("+deterministic")
-                .arg("-o")
-                .arg(tmpdir.path())
-                .arg(&src_path)
-                .output()
-                .map_err(CompileAndLoadError::ErlcSpawn)?;
+            let output = probe_output(
+                otp_command_for(self.otp_version.as_deref(), "erlc")
+                    .arg("+deterministic")
+                    .arg("-o")
+                    .arg(tmpdir.path())
+                    .arg(&src_path),
+            )
+            .map_err(CompileAndLoadError::ErlcSpawn)?;
             if !output.status.success() {
                 return Err(CompileAndLoadError::ErlcExit {
                     exit: output.status.code(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    stderr: output.stderr,
                 });
             }
 
@@ -2004,9 +2061,11 @@ impl OtpFixture {
 
         static NEXT_COMPILE_LOAD_ID: AtomicU64 = AtomicU64::new(1);
         let overall_deadline = Instant::now() + Duration::from_secs(20);
+        // The stage the most recent attempt failed in, reported on expiry.
+        let mut last_failure = CompileAndLoadError::Connect;
         loop {
             if Instant::now() >= overall_deadline {
-                return Err(CompileAndLoadError::Rpc);
+                return Err(last_failure);
             }
             let seq = NEXT_COMPILE_LOAD_ID.fetch_add(1, Ordering::Relaxed);
             let local_short = format!("harness_compile_load_{seq}");
@@ -2015,6 +2074,7 @@ impl OtpFixture {
                 match erly_dist::blocking::connect(&local_id, &peer, self.cookie(), &opts) {
                     Ok(c) => c,
                     Err(_) => {
+                        last_failure = CompileAndLoadError::Connect;
                         thread::sleep(READINESS_POLL_INTERVAL);
                         continue;
                     }
@@ -2041,6 +2101,7 @@ impl OtpFixture {
             };
             let (pending_id, msg) = rpc.call(code_atom.clone(), load_binary_atom.clone(), args);
             if DistConnection::send(&mut conn, msg).is_err() {
+                last_failure = CompileAndLoadError::Rpc;
                 thread::sleep(READINESS_POLL_INTERVAL);
                 continue;
             }
@@ -2061,6 +2122,7 @@ impl OtpFixture {
                     // Transient: NodeDown race, brief peer hiccup, etc.
                     // Drop the connection and retry until the overall
                     // deadline elapses.
+                    last_failure = CompileAndLoadError::Rpc;
                     drop(conn);
                     thread::sleep(READINESS_POLL_INTERVAL);
                 }
