@@ -199,3 +199,101 @@ fn a_panicking_service_start_releases_its_name() {
     drop(handle);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// Answers each call and asks to wait for the next message with no
+/// practical receive timeout.
+struct WaitsForever;
+
+impl TypedGenServer for WaitsForever {
+    type Calls = dreamvm_host_runtime::async_calls!(Ping);
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+impl dreamvm_host_runtime::AsyncHandleCall<Ping> for WaitsForever {
+    async fn handle_call(
+        &mut self,
+        _: Ping,
+        _: &mut dreamvm_host_runtime::SerializedServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::ReplyTimeout {
+            reply: atom("pong"),
+            after: Duration::MAX,
+        }
+    }
+}
+
+/// A receive timeout too long for the clock waits indefinitely instead of
+/// failing the service.
+#[test]
+fn a_serialized_service_accepts_an_unbounded_receive_timeout() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let service = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| WaitsForever))
+        .expect("service starts");
+    for _ in 0..2 {
+        let reply = vm
+            .node()
+            .call_blocking(&service, Ping, Duration::from_secs(5))
+            .expect("the service answers");
+        assert_eq!(reply, atom("pong"));
+    }
+    drop(service);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// The init deadline of an async service counts the factory's own
+/// synchronous work, not only the future it returns.
+#[test]
+fn an_async_init_deadline_counts_the_factorys_synchronous_work() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let slow = ServiceSpec::typed_async_with_init_timeout(
+        |_ctx| {
+            std::thread::sleep(Duration::from_millis(300));
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Warmed
+            })
+        },
+        Duration::from_millis(100),
+    );
+    let started = vm.node().spawn_service_blocking(slow);
+    assert!(
+        matches!(
+            started,
+            Err(dreamvm_host_runtime::SpawnError::InitTimeout { .. })
+        ),
+        "the 300 ms factory exceeds the 100 ms deadline"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// A panic payload whose destructor panics too.
+struct PanicsWhenDropped;
+
+impl Drop for PanicsWhenDropped {
+    fn drop(&mut self) {
+        panic!("the panic payload's destructor panicked");
+    }
+}
+
+/// A service factory's panic is reported as `FactoryPanicked` even when its
+/// payload panics as it is dropped.
+#[test]
+fn a_factory_panic_with_a_panicking_payload_is_reported() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let started = vm
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| -> Warmed {
+            std::panic::panic_any(PanicsWhenDropped)
+        }));
+    assert!(
+        matches!(
+            started,
+            Err(dreamvm_host_runtime::SpawnError::FactoryPanicked { .. })
+        ),
+        "the spawn reports the panic"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

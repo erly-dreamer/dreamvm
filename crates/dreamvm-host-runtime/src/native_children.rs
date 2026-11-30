@@ -119,7 +119,7 @@ where
         .map_err(PrepareServiceError::Decode)?;
     let _caught = CaughtDispatch::new();
     catch_unwind(AssertUnwindSafe(|| constructor(&init_val)))
-        .map_err(|incident| PrepareServiceError::Panicked(panic_message(incident.as_ref())))
+        .map_err(|incident| PrepareServiceError::Panicked(panic_message(incident)))
 }
 
 /// Linked registrations indexed by type name, so link order never picks between two.
@@ -453,7 +453,7 @@ impl RegisteredStart {
             Ok(Err(SpawnError::FactoryPanicked { message })) => {
                 Err(StartFailure::RustPanic(message))
             }
-            Err(incident) => Err(StartFailure::RustPanic(panic_message(incident.as_ref()))),
+            Err(incident) => Err(StartFailure::RustPanic(panic_message(incident))),
         }
     }
 }

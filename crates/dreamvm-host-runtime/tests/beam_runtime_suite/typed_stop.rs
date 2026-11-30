@@ -932,3 +932,75 @@ fn a_resumed_typed_service_handles_deferred_mail_first_in_order() {
     drop(recorder);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+/// A serialized service whose `terminate` panics.
+struct PanickingTerminate;
+
+impl TypedGenServer for PanickingTerminate {
+    type Calls = dreamvm_host_runtime::async_calls!(Finish);
+    type Cast = NoMessage;
+    type Info = NoMessage;
+
+    fn terminate(self, _reason: OwnedTerm, _context: &mut ServiceContext<'_>) {
+        panic!("terminate panicked");
+    }
+}
+
+impl dreamvm_host_runtime::AsyncHandleCall<Finish> for PanickingTerminate {
+    async fn handle_call(
+        &mut self,
+        _: Finish,
+        _: &mut dreamvm_host_runtime::SerializedServiceContext<'_>,
+    ) -> TypedCallReply<Atom, Self> {
+        TypedCallReply::Reply(atom("finished"))
+    }
+}
+
+/// `sys:terminate/2` on a serialized service whose `terminate` panics ends
+/// it with the panic, as a stop on a receive timeout does.
+#[test]
+fn a_panicking_serialized_terminate_is_the_sys_terminate_exit_reason() {
+    use dreamvm_host_runtime::{Delivery, ProcessSpec};
+
+    let vm = boot();
+    let node = vm.node();
+    let service = node
+        .spawn_service_blocking(
+            ServiceSpec::typed(|| PanickingTerminate).named("panicking_terminate"),
+        )
+        .expect("serialized service starts");
+    let (down_tx, down) = std::sync::mpsc::channel();
+    let (armed_tx, armed) = std::sync::mpsc::channel();
+    let target = service.pid();
+    node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+        ctx.monitor(&target).expect("monitor");
+        let _ = armed_tx.send(());
+        while let Some(delivery) = ctx.recv::<OwnedTerm>().await {
+            if let Delivery::Down { reason, .. } = delivery {
+                let _ = down_tx.send(reason);
+                break;
+            }
+        }
+        Ok(())
+    }))
+    .expect("observer starts");
+    armed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("monitor armed");
+    let ok: Atom = sys(
+        node,
+        "terminate",
+        &[
+            OwnedTerm::from_atom(atom("panicking_terminate")),
+            OwnedTerm::from_atom(atom("normal")),
+        ],
+    );
+    assert_eq!(ok, atom("ok"));
+    let reason = down
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the service exits");
+    let (tag, _message): (Atom, OwnedTerm) = reason.decode().expect("{rust_panic, Message}");
+    assert_eq!(tag, atom("rust_panic"));
+    drop(service);
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

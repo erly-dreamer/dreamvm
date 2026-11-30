@@ -1145,7 +1145,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
         catch_unwind(AssertUnwindSafe(|| f(&mut ctx))).map_err(|incident| {
             let reason = EtfTerm::Tuple(vec![
                 EtfTerm::Atom(Atom::known("rust_panic")),
-                EtfTerm::Binary(panic_message(incident.as_ref()).into_bytes()),
+                EtfTerm::Binary(panic_message(incident).into_bytes()),
             ]);
             self.exit_step(&reason)
         })

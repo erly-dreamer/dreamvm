@@ -4214,6 +4214,11 @@ pub enum HibernateAfter {
 }
 
 /// Repeatable specification for spawning a [`TypedGenServer`] via [`Node::spawn_service`] or [`Child::service`].
+///
+/// Clones share one initializer, so services spawned from one specification
+/// and its clones start one at a time: a start waits for the one before it,
+/// including any readiness wait, before its own initializer runs and any init
+/// timeout starts.
 #[derive(Clone)]
 #[must_use = "a service specification does nothing until it is spawned or added to a supervisor"]
 pub struct ServiceSpec {
@@ -4275,13 +4280,29 @@ fn init_failure_reason<E: BeamEncode>(node: &Node, reason: &E) -> OwnedTerm {
 }
 
 /// The message of a caught panic, truncated to the BEAM panic-message bound.
-pub(crate) fn panic_message(incident: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_message(incident: Box<dyn std::any::Any + Send>) -> String {
     let message = incident
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| incident.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("non-string panic payload");
-    dreamvm_resources::native_panic::truncate_panic_message(message).to_owned()
+    let message = dreamvm_resources::native_panic::truncate_panic_message(message).to_owned();
+    drop_panic_payload(incident);
+    message
+}
+
+/// Drops a caught panic's payload under its own unwind guard, so a payload
+/// whose destructor panics does not escape the code that caught it. A payload
+/// that keeps panicking as it drops is leaked.
+fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    let mut current = payload;
+    for _ in 0..2 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(current))) {
+            Ok(()) => return,
+            Err(next) => current = next,
+        }
+    }
+    std::mem::forget(current);
 }
 
 impl ServiceSpec {
@@ -4372,6 +4393,10 @@ impl ServiceSpec {
     /// [`Self::typed_async`] whose initializer must finish within `timeout`;
     /// otherwise the spawn returns [`SpawnError::InitTimeout`] and the
     /// provisional process and its name are released.
+    ///
+    /// The deadline covers the call to `init` as well as the future it returns.
+    /// Blocking work is not interrupted: a deadline that passes during it is
+    /// reported once the initializer next yields.
     #[cfg(feature = "tokio")]
     pub fn typed_async_with_init_timeout<S, O, F>(init: F, timeout: Duration) -> Self
     where
@@ -4449,9 +4474,12 @@ impl ServiceSpec {
                         // The caller drives the init without blocking a scheduler.
                         let output = match timeout {
                             None => wait.block_on(&tokio, init(ctx)),
+                            // The deadline starts before the factory runs, so its
+                            // synchronous work counts too. Blocking work cannot be
+                            // interrupted; the deadline is checked once it returns.
                             Some(timeout) => wait
                                 .block_on(&tokio, async {
-                                    tokio::time::timeout(timeout, init(ctx)).await
+                                    tokio::time::timeout(timeout, async { init(ctx).await }).await
                                 })
                                 .map_err(|_| SpawnError::InitTimeout { timeout })?,
                         };
@@ -4706,7 +4734,7 @@ where
         Err(incident) => {
             inner.dir.release_pid(raw_pid);
             return Err(SpawnError::FactoryPanicked {
-                message: panic_message(incident.as_ref()),
+                message: panic_message(incident),
             });
         }
     };
@@ -4752,7 +4780,10 @@ where
         trace: Vec::new(),
         seq_token: None,
     });
-    node.shutdown_track.record_standalone(raw_pid);
+    // A linked service stops with its parent; VM stop retires only the rest.
+    if initial_link.is_none() {
+        node.shutdown_track.record_standalone(raw_pid);
+    }
     Ok(ProcessHandle {
         core: CoreProcessHandle::new_raw(raw_pid, node.core.clone()),
         node: node.clone(),
@@ -5070,7 +5101,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
                 }
                 state.park(service, outcome.hibernate);
-                timeout_deadline = next_timeout.map(|d| (d, Instant::now() + d));
+                timeout_deadline = next_timeout.map(|d| (d, dreamvm_core_actor::instant_after(d)));
                 continue;
             }
             WaitEvent::Msg(det) => det,
@@ -5099,7 +5130,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     if let Some((dur, _)) = timeout_deadline {
-                        timeout_deadline = Some((dur, Instant::now() + dur));
+                        timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                     }
                     continue;
                 }
@@ -5108,7 +5139,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     let _ = from.reply_in_turn(self_pid, &status, &mut sys_sends);
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     if !suspended && let Some((dur, _)) = timeout_deadline {
-                        timeout_deadline = Some((dur, Instant::now() + dur));
+                        timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                     }
                     continue;
                 }
@@ -5122,7 +5153,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                         );
                         core_ctx.flush_turn_sends(&mut sys_sends);
                         if !suspended && let Some((dur, _)) = timeout_deadline {
-                            timeout_deadline = Some((dur, Instant::now() + dur));
+                            timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                         }
                         continue;
                     }
@@ -5162,7 +5193,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     }
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     if !suspended && let Some((dur, _)) = timeout_deadline {
-                        timeout_deadline = Some((dur, Instant::now() + dur));
+                        timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                     }
                     continue;
                 }
@@ -5170,14 +5201,30 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     let _ = from.reply_in_turn(self_pid, &atom("ok"), &mut sys_sends);
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     let owned_reason = crate::raw_gen_server::owned_term(&inner, &reason);
-                    if let Ok(Some(service)) = state.take() {
-                        let _ = run_serialized_terminate(
-                            service,
-                            owned_reason.clone(),
-                            &core_ctx,
-                            &node,
-                            &mon_state.monitors,
-                        );
+                    // As a stop on a receive timeout: a state that does not resume
+                    // and a terminate that panics each become the exit reason.
+                    match state.take() {
+                        Ok(Some(service)) => {
+                            if let Err(payload) = run_serialized_terminate(
+                                service,
+                                owned_reason.clone(),
+                                &core_ctx,
+                                &node,
+                                &mon_state.monitors,
+                            ) {
+                                let mut tmp = RegionOwner::with_capacity(16, 2);
+                                let panic_det = dreamvm_core_actor::rust_panic_exit_reason(
+                                    &mut tmp,
+                                    &inner.atoms,
+                                    &*payload,
+                                );
+                                return core_ctx.raise_exit_detached(panic_det).await;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            return raise_serialized_stop(&core_ctx, &inner, &reason).await;
+                        }
                     }
                     return raise_serialized_stop(&core_ctx, &inner, &owned_reason).await;
                 }
@@ -5190,7 +5237,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     let _ = from.reply_in_turn(self_pid, &atom("unknown_debug"), &mut sys_sends);
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     if !suspended && let Some((dur, _)) = timeout_deadline {
-                        timeout_deadline = Some((dur, Instant::now() + dur));
+                        timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                     }
                     continue;
                 }
@@ -5212,7 +5259,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     );
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     if !suspended && let Some((dur, _)) = timeout_deadline {
-                        timeout_deadline = Some((dur, Instant::now() + dur));
+                        timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                     }
                     continue;
                 }
@@ -5227,7 +5274,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     );
                     core_ctx.flush_turn_sends(&mut sys_sends);
                     if !suspended && let Some((dur, _)) = timeout_deadline {
-                        timeout_deadline = Some((dur, Instant::now() + dur));
+                        timeout_deadline = Some((dur, dreamvm_core_actor::instant_after(dur)));
                     }
                     continue;
                 }
@@ -5481,7 +5528,9 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     }
 
                     send_call_reply(d.deferred.take(), d.reply.take(), remaining_from.take());
-                    timeout_deadline = d.timeout.map(|dur| (dur, Instant::now() + dur));
+                    timeout_deadline = d
+                        .timeout
+                        .map(|dur| (dur, dreamvm_core_actor::instant_after(dur)));
                     state.park(service, d.hibernate);
                     parked = true;
                     break;
@@ -5529,7 +5578,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
                 }
                 state.park(service, outcome.hibernate);
-                timeout_deadline = next_timeout.map(|d| (d, Instant::now() + d));
+                timeout_deadline = next_timeout.map(|d| (d, dreamvm_core_actor::instant_after(d)));
             }
             SerializedIncoming::Info(imsg) => {
                 let (action, _) = with_serialized_sync_ctx(
@@ -5567,7 +5616,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
                     return raise_serialized_stop(&core_ctx, &inner, &stop_reason).await;
                 }
                 state.park(service, outcome.hibernate);
-                timeout_deadline = next_timeout.map(|d| (d, Instant::now() + d));
+                timeout_deadline = next_timeout.map(|d| (d, dreamvm_core_actor::instant_after(d)));
             }
             SerializedIncoming::ParentExit(stop_reason) => {
                 if let Err(payload) = run_serialized_terminate(
@@ -5816,7 +5865,7 @@ where
         Err(incident) => {
             inner.dir.release_pid(raw_pid);
             return Err(SpawnError::FactoryPanicked {
-                message: panic_message(incident.as_ref()),
+                message: panic_message(incident),
             });
         }
     };
@@ -5914,22 +5963,11 @@ impl SubtreeTracker {
             .push(sub);
     }
 
+    /// Kills every process of this subtree, the deepest subtrees first, and
+    /// waits for them to exit within one deadline for the whole subtree.
     fn brutal_kill_all(&self, node: &Node) {
-        let subs: Vec<SubtreeTracker> = self
-            .children
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
-        for sub in &subs {
-            sub.brutal_kill_all(node);
-        }
-        let pids: Vec<RawWord> = self
-            .pids
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-            .collect();
+        let mut pids = Vec::new();
+        self.take_subtree_pids(&mut pids);
         for pid in &pids {
             if node.core.is_alive_raw(*pid) {
                 let _ = node.core.exit_raw(*pid, "kill");
@@ -5941,6 +5979,25 @@ impl SubtreeTracker {
                 std::thread::sleep(Duration::from_micros(100));
             }
         }
+    }
+
+    /// Moves the subtree's pids into `out`, nested subtrees before this one.
+    fn take_subtree_pids(&self, out: &mut Vec<RawWord>) {
+        let subs: Vec<SubtreeTracker> = self
+            .children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for sub in &subs {
+            sub.take_subtree_pids(out);
+        }
+        out.append(
+            &mut self
+                .pids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
     }
 }
 
@@ -6905,7 +6962,7 @@ fn start_sup_entry(
     let inst = started.unwrap_or_else(|incident| {
         Err(SupervisorChildStartError::Spawn {
             source: SpawnError::FactoryPanicked {
-                message: panic_message(incident.as_ref()),
+                message: panic_message(incident),
             },
         })
     })?;
@@ -8891,7 +8948,7 @@ impl Node {
                 CoreScopeError::Spawn(err) => ProcessScopeError::Spawn(self.map_spawn_error(err)),
                 CoreScopeError::Closed => ProcessScopeError::Closed,
                 CoreScopeError::Panicked(payload) => {
-                    ProcessScopeError::Panicked(panic_message(&*payload))
+                    ProcessScopeError::Panicked(panic_message(payload))
                 }
             })
     }
@@ -12280,6 +12337,84 @@ mod typed_timeout_timer_tests {
         assert_eq!(timers.armed_count(), 1, "re-arming replaces the timer");
         ask("plain");
         assert_eq!(timers.armed_count(), 0, "a cleared timeout keeps no timer");
+        let _ = vm.stop_blocking();
+    }
+}
+
+#[cfg(test)]
+mod serialized_custody_tests {
+    use super::*;
+    use dreamvm_nif::core_codec::{CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder};
+
+    struct Ping;
+
+    impl BeamEncode for Ping {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            Atom::known("ping").encode_beam(sink)
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for Ping {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: dreamvm_core_word::BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            Atom::decode_beam(dec, word).map(|_| Self)
+        }
+    }
+
+    impl Request for Ping {
+        type Reply = Atom;
+    }
+
+    struct Serialized;
+
+    impl TypedGenServer for Serialized {
+        type Calls = crate::async_calls!(Ping);
+        type Cast = NoMessage;
+        type Info = NoMessage;
+    }
+
+    impl AsyncHandleCall<Ping> for Serialized {
+        async fn handle_call(
+            &mut self,
+            _: Ping,
+            _: &mut SerializedServiceContext<'_>,
+        ) -> TypedCallReply<Atom, Self> {
+            TypedCallReply::Reply(Atom::known("pong"))
+        }
+    }
+
+    fn standalone(node: &Node) -> Vec<RawWord> {
+        node.shutdown_track
+            .standalone_pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A serialized service its supervisor links to stops with that
+    /// supervisor, so VM stop does not also retire it as standalone.
+    #[test]
+    fn a_supervised_serialized_service_is_not_standalone() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+        let node = vm.node();
+        let sup = node
+            .spawn_supervisor_blocking(SupervisorSpec::new().child(Child::service(
+                Atom::known("serialized"),
+                ServiceSpec::typed(|| Serialized),
+            )))
+            .expect("supervisor starts");
+        let children = sup.children_blocking().expect("children");
+        let SupervisorChildStatus::Running(child) = &children[0].status else {
+            panic!("the child runs");
+        };
+        assert!(!standalone(node).contains(&child.raw_pid()));
+
+        let lone = node
+            .spawn_service_blocking(ServiceSpec::typed(|| Serialized))
+            .expect("unlinked service starts");
+        assert!(standalone(node).contains(&lone.raw_pid()));
         let _ = vm.stop_blocking();
     }
 }
