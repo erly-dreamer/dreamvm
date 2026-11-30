@@ -4867,18 +4867,21 @@ fn health_check_preserves_application_messages_during_probe_window() {
         0,
         HARNESS_CREATION,
     );
+    let expected_msg = DistMessage::RegSend {
+        from: from_pid_for_send,
+        to_name: "test_target".parse::<Atom>().expect("atom"),
+        message: Term::Atom("hello_from_server".parse::<Atom>().expect("atom")),
+        trace_token: None,
+    };
+    let sent_msg = expected_msg.clone();
     let server_handle = thread::spawn(move || {
         let mut server_conn = listener
             .accept_with_timeout(Duration::from_secs(5))
             .expect("accept");
 
-        let msg = DistMessage::RegSend {
-            from: from_pid_for_send,
-            to_name: "test_target".parse::<Atom>().expect("atom"),
-            message: Term::Atom("hello_from_server".parse::<Atom>().expect("atom")),
-            trace_token: None,
-        };
-        server_conn.send(msg).expect("send application message");
+        server_conn
+            .send(sent_msg)
+            .expect("send application message");
 
         // Hold the connection open while the client's health_check is in
         // flight (200 ms probe + some slack).  Do NOT reply to the rex probe;
@@ -4904,12 +4907,10 @@ fn health_check_preserves_application_messages_during_probe_window() {
     let mut client_conn =
         connect_at(listen_addr, &local_identity(), &peer, COOKIE, &client_opts).expect("connect");
 
-    // Wait for the server's RegSend to arrive at the client.
-    thread::sleep(Duration::from_millis(50));
-
     // health_check: sends the rex probe and polls for the reply.  The server
-    // never replies, so it times out.  The RegSend that arrived first must be
-    // buffered and re-injected, NOT discarded.
+    // never replies, so it times out.  The RegSend (whether it arrives before
+    // or during the probe window) must be buffered and re-injected, NOT
+    // discarded.
     let hc_result = client_conn.health_check(Duration::from_millis(200));
     assert!(
         matches!(
@@ -4925,9 +4926,17 @@ fn health_check_preserves_application_messages_during_probe_window() {
     let events = client_conn
         .poll(Duration::from_millis(100))
         .expect("poll after health_check");
-    assert!(
-        events.iter().any(|e| matches!(e, DistEvent::Message(_))),
-        "RegSend was lost by health_check; events after poll: {events:?}"
+    let delivered: Vec<&DistMessage> = events
+        .iter()
+        .filter_map(|e| match e {
+            DistEvent::Message(m) => Some(m.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        delivered,
+        vec![&expected_msg],
+        "the RegSend must be delivered exactly once; events after poll: {events:?}"
     );
 
     server_handle.join().expect("server thread");
@@ -4973,26 +4982,42 @@ fn connect_at_rejects_non_latin1_cookie_with_distinct_variant() {
 }
 
 /// Pure-Latin-1 cookies (codepoints <= U+00FF) must pass `validate_cookie` and
-/// reach the network path. The connection itself fails because the target is
-/// unreachable; what matters is that `CookieNotLatin1` is NOT the error.
+/// reach the network path.
+///
+/// A scripted peer owns the dial boundary: it accepts the connection, reads
+/// the initiator's `send_name` frame (proof that the dial happened after
+/// cookie validation), then closes without answering. The initiator must
+/// report that close as `ClosedDuringHandshake`.
 #[test]
 fn connect_at_accepts_latin1_cookie() {
-    // Closed port -- whatever error surfaces here is downstream of cookie
-    // validation; what matters is it is not CookieNotLatin1.
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local_addr");
-    drop(listener);
+    let (addr, harness) = spawn_harness(|mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).expect("read send_name len");
+        let mut frame = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        stream.read_exact(&mut frame).expect("read send_name body");
+        frame
+    });
 
     let opts = ConnectOptions {
-        connect_timeout: Duration::from_millis(50),
+        address: Some(addr.ip()),
+        address_family: AddressFamily::V4,
+        connect_timeout: Duration::from_secs(5),
         ..Default::default()
     };
 
     let err = connect_at(addr, &local_identity(), &peer_name(), "ok\u{00E9}", &opts)
-        .expect_err("connect must fail (closed port) -- but not on cookie validation");
+        .expect_err("the scripted peer closes before answering");
     assert!(
-        !matches!(err, DistBlockingError::CookieNotLatin1 { .. }),
-        "Latin-1 cookie wrongly rejected: {err:?}"
+        matches!(err, DistBlockingError::ClosedDuringHandshake { .. }),
+        "expected ClosedDuringHandshake after the dial, got {err:?}"
+    );
+
+    let send_name = harness.join().expect("harness thread");
+    assert_eq!(
+        send_name.first(),
+        Some(&b'N'),
+        "the peer must have received a send_name frame; got {send_name:?}"
     );
 }
 
@@ -5107,16 +5132,13 @@ fn malformed_send_name_does_not_produce_synthetic_peer() {
         "malformed send_name must surface as an error, not a synthesised DistConnection",
     );
 
-    // The dispatcher's `Accept` fallback routes through the state machine
-    // (Truncated / BadFrame), or a future direct caller hits
-    // HandshakeFrameMalformed. All three preserve the load-bearing property:
-    // no synthetic `unknown@unknown` peer escapes the boundary.
-    match err {
-        DistBlockingError::ClosedDuringHandshake { .. }
-        | DistBlockingError::HandshakeFrameMalformed { .. } => {}
-        DistBlockingError::Read { .. } => {} // peer closed mid-handshake also acceptable
-        other => panic!("unexpected error shape for malformed send_name: {other:?}"),
-    }
+    // The listener routes the malformed name through the state machine,
+    // which reports it as a closed handshake; no synthetic `unknown@unknown`
+    // peer escapes the boundary.
+    assert!(
+        matches!(err, DistBlockingError::ClosedDuringHandshake { .. }),
+        "unexpected error shape for malformed send_name: {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -5138,7 +5160,8 @@ fn node_name_to_string_roundtrips_through_atom() {
     use erly_symbols::Atom;
 
     // Cover several shapes a real NodeName may carry: ASCII, IPv6 literal,
-    // IDN-style, plus the longest 255-codepoint name the cap permits.
+    // IDN-style, the longest 255-codepoint ASCII name the cap permits, and a
+    // multibyte name at the same codepoint cap (more than 255 UTF-8 bytes).
     let names: Vec<NodeName> = vec![
         NodeName::parse("foo@bar").expect("valid"),
         NodeName::parse("node@[::1]").expect("valid"),
@@ -5147,6 +5170,11 @@ fn node_name_to_string_roundtrips_through_atom() {
             // Exactly 255 codepoints total: "n@" + 253 'h's.
             let host: String = std::iter::repeat_n('h', 253).collect();
             NodeName::parse(&format!("n@{host}")).expect("valid at cap")
+        },
+        {
+            // Exactly 255 codepoints but 508 UTF-8 bytes: "n@" + 253 'é'.
+            let host: String = std::iter::repeat_n('\u{e9}', 253).collect();
+            NodeName::parse(&format!("n@{host}")).expect("valid at codepoint cap")
         },
     ];
 

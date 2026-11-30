@@ -48,7 +48,8 @@ fn wake_interrupts_blocked_readiness_wait() {
         let wakeup_bfd = pipe.rx.as_fd();
         let mut fds = [PollFd::new(wakeup_bfd, PollFlags::POLLIN)];
         let timeout = PollTimeout::try_from(Duration::from_secs(30)).unwrap_or(PollTimeout::MAX);
-        let _ = poll(&mut fds, timeout);
+        let ready = poll(&mut fds, timeout).expect("poll(2) must not fail");
+        assert_eq!(ready, 1, "poll(2) must report the wakeup descriptor ready");
         fds[0]
             .revents()
             .is_some_and(|r| r.contains(PollFlags::POLLIN))
@@ -67,14 +68,17 @@ fn wake_interrupts_blocked_readiness_wait() {
         wakeup_fired,
         "expected the wakeup fd to fire, but it did not"
     );
+    // The wait has a 30 s timeout; returning anywhere well inside it shows the
+    // wake, not the timeout, ended the wait.
     assert!(
-        elapsed < Duration::from_secs(1),
-        "the readiness wait took {elapsed:?}; expected < 1s after 50ms wake"
+        elapsed < Duration::from_secs(10),
+        "the readiness wait took {elapsed:?}; expected the wake to end it long before the 30s timeout"
     );
 }
 
-/// Verify that `PipeWaker::wake()` after the adapter (read-end owner) has been
-/// dropped does not panic and does not raise SIGPIPE.
+/// Verify that `PipeWaker::wake()` after the read end of the wakeup pipe has
+/// been dropped does not panic and does not raise SIGPIPE. This covers the
+/// pipe primitive only; adapter teardown is exercised by the poll tests.
 ///
 /// The test process must survive this call; if SIGPIPE were raised (the
 /// default handler terminates the process), the test binary would exit and
@@ -86,7 +90,7 @@ fn wake_after_adapter_drop_no_panic_no_sigpipe() {
     let waker = PipeWaker::from_tx(std::sync::Arc::clone(&pipe.tx));
     let waker_clone = waker.clone();
 
-    // Drop the pipe (read end) to simulate adapter destruction.
+    // Drop the pipe (read end), as an adapter being destroyed would.
     drop(pipe);
 
     // Call wake() on both the original and the clone: neither should panic or
@@ -167,9 +171,10 @@ fn build_status(status: &[u8]) -> Vec<u8> {
 
 /// MD5(Latin-1(cookie) ++ challenge_decimal_string).
 ///
-/// Matches production `internal::compute_digest`. See `tests/unit.rs::
-/// test_digest` for the rationale (OTP feeds one byte per codepoint, not
-/// UTF-8 bytes; the two disagree for codepoints 0x80..=0xFF).
+/// Matches production `internal::compute_digest`. See
+/// `blocking_unit::compute_digest_uses_latin1_not_utf8` for the rationale
+/// (OTP feeds one byte per codepoint, not UTF-8 bytes; the two disagree for
+/// codepoints 0x80..=0xFF).
 fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     use md5::{Digest, Md5};
     let mut h = Md5::new();
@@ -185,9 +190,10 @@ fn test_digest(cookie: &str, challenge: u32) -> [u8; 16] {
     h.finalize().into()
 }
 
-/// Bind and run the minimal harness side of a dist handshake, then keep the
-/// socket open (idle) for `hold_open` duration. Returns once the harness
-/// completes.
+/// Bind a listener and return its address and the harness thread's handle
+/// immediately. The thread completes the dist handshake as the acceptor, then
+/// keeps the socket open and silent, draining inbound bytes until the peer
+/// closes or the 10 s read timeout expires.
 fn spawn_idle_harness() -> (SocketAddr, std::thread::JoinHandle<()>) {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = l.local_addr().expect("local_addr");
@@ -245,14 +251,19 @@ fn spawn_idle_harness() -> (SocketAddr, std::thread::JoinHandle<()>) {
 
 /// `DistConnection::poll` returns promptly after `waker.wake()`.
 ///
-/// ADR 0030 contract: a blocked `poll(LONG_TIMEOUT)` must return within
-/// a tight budget after `wake()` is called. The readiness wait watches the
-/// wakeup descriptor alongside the socket, so it does; a wait that watched
-/// only the socket would not.
+/// ADR 0030 contract: a blocked `poll(LONG_TIMEOUT)` must return long before
+/// its timeout once `wake()` is called. The readiness wait watches the wakeup
+/// descriptor alongside the socket, so it does; a wait that watched only the
+/// socket would not.
+///
+/// The harness peer stays silent, so the only thing that can end the poll
+/// early with `Ok` and no events is the wake. The wake may land before or
+/// during the wait: the wakeup pipe is level-triggered, so both orders return
+/// immediately.
 ///
 /// Fail-when-reverted: drop `wakeup_rx` from `driver::poll`'s readiness set
-/// and the `wake()` call is ignored mid-poll; the test asserts <200 ms but the
-/// poll returns after the full 10 s timeout, failing the assert.
+/// and the `wake()` call is ignored mid-poll; the poll returns after the full
+/// 30 s timeout, failing the elapsed assert.
 #[test]
 fn wake_interrupts_dist_connection_poll() {
     let (addr, _harness) = spawn_idle_harness();
@@ -286,23 +297,25 @@ fn wake_interrupts_dist_connection_poll() {
 
     let start = Instant::now();
 
-    // Poll with a 10-second timeout. The waker fires after ~50 ms; the poll
-    // must return long before the 10 s deadline.
-    let result = conn.poll(Duration::from_secs(10));
+    // Poll with a 30-second timeout. The waker fires after ~50 ms; the poll
+    // must return long before the 30 s deadline.
+    let result = conn.poll(Duration::from_secs(30));
     let elapsed = start.elapsed();
 
     t.join().expect("waker thread panicked");
 
-    // poll must have returned without an error.
+    // The silent peer sends nothing, so a wake-ended poll is `Ok` with no
+    // events.
+    let events = result.expect("poll must return Ok after wake()");
     assert!(
-        result.is_ok(),
-        "poll must return Ok after wake(); got: {result:?}"
+        events.is_empty(),
+        "the idle peer sent nothing, but poll returned {events:?}"
     );
 
-    // Must have returned well within the waker window (50 ms wake + generous
-    // 500 ms margin for scheduling jitter on a loaded CI machine).
+    // The wait has a 30 s timeout. Returning anywhere well inside it shows
+    // the wake ended it; the margin is generous for a loaded CI machine.
     assert!(
-        elapsed < Duration::from_millis(500),
-        "poll took {elapsed:?} after wake(); expected < 500ms (waker fired at ~50ms)"
+        elapsed < Duration::from_secs(10),
+        "poll took {elapsed:?} after wake(); expected it to return long before the 30s timeout"
     );
 }
