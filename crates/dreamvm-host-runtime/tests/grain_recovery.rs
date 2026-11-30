@@ -2975,7 +2975,8 @@ mod async_outbound_outcomes {
         }
     }
 
-    /// Persists, ignoring the result, then calls [`CountingTarget`].
+    /// Persists, ignoring the result, then calls [`CountingTarget`], or with `true` casts to
+    /// it instead.
     struct PersistThenCall;
 
     impl GrainSpec for PersistThenCall {
@@ -2984,19 +2985,22 @@ mod async_outbound_outcomes {
 
         type Key = String;
         type State = ();
-        type Call = ();
+        type Call = bool;
         type Reply = ();
         type Cast = ();
 
         fn initial_state(_key: &String) {}
 
-        async fn handle_call((): (), ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+        async fn handle_call(cast: bool, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
             let _ = ctx.persist();
+            if cast {
+                return ctx.cast_dynamic_grain::<String, ()>(CountingTarget::GRAIN_TYPE, "t", &());
+            }
             ctx.call_grain::<CountingTarget, _>("t", ()).await
         }
     }
 
-    /// Once a write has fenced the activation, its typed outbound calls are refused.
+    /// Once a write has fenced the activation, its typed calls and dynamic casts are refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fenced_activation_makes_no_outbound_calls() {
         use dreamvm_core_actor::grain::GrainStorageAdapter;
@@ -3008,16 +3012,26 @@ mod async_outbound_outcomes {
         host.register_grain::<PersistThenCall>(store.clone())
             .expect("register caller");
         let caller = host.grain::<PersistThenCall>("p").expect("ref");
-        assert_eq!(caller.call(()).await, Ok(()));
+        assert_eq!(caller.call(false).await, Ok(()));
         assert_eq!(TARGET_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
         store
             .fence_bump_and_load(caller.key(), 0)
             .expect("newer activation");
         assert!(matches!(
-            caller.call(()).await,
+            caller.call(false).await,
             Err(GrainError::StaleEpoch(_))
         ));
         assert_eq!(TARGET_RUNS.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let caster = host.grain::<PersistThenCall>("q").expect("ref");
+        assert_eq!(caster.call(true).await, Ok(()));
+        store
+            .fence_bump_and_load(caster.key(), 0)
+            .expect("newer activation");
+        assert!(matches!(
+            caster.call(true).await,
+            Err(GrainError::StaleEpoch(_))
+        ));
     }
 
     /// Another grain's fence error is only the caller's call result: the caller keeps

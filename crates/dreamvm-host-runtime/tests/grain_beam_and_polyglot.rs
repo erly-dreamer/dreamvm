@@ -3577,3 +3577,107 @@ fn beam_replay_and_rewrite_keep_wide_turn_sequences() {
         "rewritten, then replayed"
     );
 }
+
+const STORED_REMINDER_PROBE_ERL: &str = r#"
+-module(stored_reminder_probe).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, handle_reminder/2]).
+-export([register/0, due/1]).
+
+activate(_Id, fresh) -> {ok, none};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+handle_call(due, _From, S) -> {reply, S, S}.
+
+handle_reminder(#{due_epoch_ms := Due}, _S) -> {ok, Due}.
+
+register() ->
+    dreamvm_grain:register_type(stored_reminder_probe, #{durability => journal}).
+
+due(Id) -> dreamvm_grain:call({stored_reminder_probe, Id}, due).
+"#;
+
+/// Stored reminders whose payload cannot be read, or whose due time needs the full `u64`
+/// range: the unreadable one fails before its turn is journaled, and the wide due time
+/// reaches the callback exactly, live and when the turn replays.
+#[test]
+fn beam_stored_reminders_start_or_fail_cleanly() {
+    use dreamvm_core_actor::grain::{
+        GrainStorageAdapter, JournalRecord, JournalTurnKind, ReminderId, ReminderRecord,
+        ReminderSchedule,
+    };
+
+    const WIDE_DUE: u64 = 1 << 63;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(
+        tmp.path(),
+        &[("stored_reminder_probe", STORED_REMINDER_PROBE_ERL)],
+    );
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    let unreadable = GrainKey::from_static("stored_reminder_probe", "unreadable");
+    let wide = GrainKey::from_static("stored_reminder_probe", "wide");
+    for (key, id, due, payload) in [
+        (&unreadable, 1, 1, vec![0xFF]),
+        (
+            &wide,
+            2,
+            WIDE_DUE,
+            erly_etf::encode_with_prefix(&Term::Atom(Atom::known("tick"))),
+        ),
+    ] {
+        let loaded = store.fence_bump_and_load(key, 0).expect("fence");
+        store
+            .put_reminder(
+                key,
+                loaded.epoch,
+                &ReminderRecord {
+                    reminder_id: ReminderId(id),
+                    name: "r".into(),
+                    schedule: ReminderSchedule::OneShot { due_epoch_ms: due },
+                    payload,
+                },
+            )
+            .expect("seed reminder");
+    }
+    host.set_default_store(store.clone());
+    assert_eval_ok(&mut vm, "stored_reminder_probe", "register");
+    assert_eq!(host.tick_due_reminders(u64::MAX), 2);
+
+    let due = |vm: &mut VmIsolate, id: &str| {
+        vm.run_scheduled_etf(
+            "stored_reminder_probe",
+            "due",
+            &[Term::Binary(id.as_bytes().to_vec())],
+        )
+        .expect("due")
+    };
+    let wide_due = ExecOutcome::Value(Term::BigInt(erly_etf::BigInt {
+        sign: erly_etf::Sign::Positive,
+        digits: WIDE_DUE.to_le_bytes().to_vec(),
+    }));
+    assert_eq!(due(&mut vm, "wide"), wide_due, "live delivery");
+    assert_eq!(
+        due(&mut vm, "unreadable"),
+        ExecOutcome::Value(Term::Atom(Atom::known("none"))),
+        "the unreadable reminder never ran"
+    );
+    let journal = store
+        .fence_bump_and_load(&unreadable, 0)
+        .expect("load")
+        .journal;
+    assert!(
+        !journal.iter().any(|r| matches!(
+            r,
+            JournalRecord::TurnStart {
+                kind: JournalTurnKind::Reminder,
+                ..
+            }
+        )),
+        "the unreadable reminder's turn was journaled: {journal:?}"
+    );
+
+    host.evict_without_passivate_blocking(&wide, Duration::from_secs(2));
+    assert_eq!(due(&mut vm, "wide"), wide_due, "replayed");
+}
