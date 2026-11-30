@@ -662,7 +662,7 @@ fn one_node_down_mid_session_lands_in_non_successes() {
 /// form-patch coverage entries.
 ///
 /// Form-patch works on already-loaded modules: `begin` ships the instrumented
-/// source to `erly_companion:cover_instrument/3` via the per-peer anchor
+/// source to `erly_companion:cover_instrument/5` via the per-peer anchor
 /// (installed by `RequireAnchor`). No reload is required after begin.
 #[test]
 fn three_node_form_patch_survey_all_succeed() {

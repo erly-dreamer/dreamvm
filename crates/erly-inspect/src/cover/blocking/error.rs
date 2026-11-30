@@ -157,6 +157,30 @@ pub enum CoverClientError {
         module: Atom,
     },
 
+    /// Form-patch path: the module's loaded code differs from the object
+    /// file on the peer's code path. Uncovering restores that object file,
+    /// so covering the module would end with different code running than
+    /// before; it is refused and nothing changes on the peer.
+    #[error("module {module} is running code that differs from its object file on the code path")]
+    LoadedCodeDiffers {
+        /// The module whose running code differs.
+        module: Atom,
+    },
+
+    /// Form-patch path without an anchor: the request to instrument
+    /// `module` went out but its reply never came back, so the peer may or
+    /// may not be running the instrumented module. Nothing is rolled back,
+    /// because reloading code blindly could replace code another party
+    /// loaded meanwhile.
+    #[error("instrumentation of module {module} has an unknown outcome: {source}")]
+    InstrumentationUncertain {
+        /// The module whose instrumentation outcome is unknown.
+        module: Atom,
+        /// Why the outcome is unknown.
+        #[source]
+        source: Box<CoverClientError>,
+    },
+
     /// `code:get_coverage/2` (native path) rejected the module with
     /// `badarg` on the peer: the peer cannot currently report coverage for
     /// it. OTP raises `badarg` when the module is not loaded, was not

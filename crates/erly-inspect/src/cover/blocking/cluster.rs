@@ -24,7 +24,6 @@ use erly_symbols::{Atom, NodeName, Pid};
 use crate::cover::blocking::error::CoverClientError;
 use crate::cover::blocking::form_patch::{
     FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
-    fp_uncover_cleanup,
 };
 use crate::cover::blocking::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
@@ -475,6 +474,7 @@ fn retryable_setup_error(err: &CoverClientError) -> bool {
             | CoverClientError::CoverModeUnsupported { .. }
             | CoverClientError::CompanionRequired { .. }
             | CoverClientError::AlreadyCovered { .. }
+            | CoverClientError::LoadedCodeDiffers { .. }
             | CoverClientError::FormPatchDeferred { .. }
             | CoverClientError::ActionCountOverflow(_)
             | CoverClientError::SpawnNotNegotiated(_)
@@ -715,14 +715,25 @@ fn begin_peer_after_anchor<A: Adapter>(
             vec![]
         }
         CoverPath::FormPatch => {
-            match fp_instrument_modules(rpc, adapter, &modules, ctx.config.mode, ctx.timeout) {
+            let anchor = ctx.anchor_pid.as_ref().map(|(pid, _)| pid);
+            match fp_instrument_modules(
+                rpc,
+                adapter,
+                &modules,
+                ctx.config.mode,
+                anchor,
+                ctx.timeout,
+            ) {
                 Ok(states) => states,
-                Err((partial_items, instrument_err)) => {
-                    if !partial_items.is_empty()
-                        && fp_uncover_cleanup(rpc, adapter, &partial_items, ctx.timeout).is_err()
+                Err((acknowledged, instrument_err)) => {
+                    if fp_uncover_all(rpc, adapter, &acknowledged, ctx.timeout).is_err()
+                        || matches!(
+                            instrument_err,
+                            CoverClientError::InstrumentationUncertain { .. }
+                        )
                     {
-                        // Partially instrumented modules stay live on the
-                        // peer; a retry would instrument them again.
+                        // Instrumented modules may stay live on the peer; a
+                        // retry would instrument them again.
                         *ctx.mutated = true;
                     }
                     return Err(instrument_err);

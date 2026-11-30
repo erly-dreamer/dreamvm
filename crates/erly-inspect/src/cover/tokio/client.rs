@@ -523,6 +523,8 @@ fn blocking_to_tokio_err(e: crate::cover::blocking::CoverClientError) -> CoverTo
         | BE::CompanionRequired { .. }
         | BE::AnchorRequired { .. }
         | BE::AlreadyCovered { .. }
+        | BE::LoadedCodeDiffers { .. }
+        | BE::InstrumentationUncertain { .. }
         | BE::ActionCountOverflow(_) => CoverTokioClientError::Backend {
             source: Box::new(e),
         },

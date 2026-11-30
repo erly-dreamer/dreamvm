@@ -12,7 +12,7 @@ use erly_symbols::{Atom, NodeName, Pid};
 use crate::cover::blocking::error::CoverClientError;
 use crate::cover::blocking::form_patch::{
     FormPatchModuleState, fp_instrument_modules, fp_reset, fp_snapshot, fp_uncover_all,
-    fp_uncover_cleanup, fp_uncover_fire_and_forget,
+    fp_uncover_fire_and_forget,
 };
 use crate::cover::blocking::native::{
     args_coverage_support, args_get_coverage, args_reset_coverage, args_set_coverage_mode,
@@ -35,10 +35,10 @@ use crate::cover::blocking::types::{
 /// actions have to match the path that actually ran:
 ///
 /// - [`CoverPath::FormPatch`] instruments per module, so every instrumented
-///   module gets its own [`CleanupAction::CoverUncover`] carrying the
-///   original `.beam` bytes the companion reloads. The bytes come from the
-///   per-module state rather than the module filter: only modules that
-///   actually reached `cover_instrument/3` have anything to revert.
+///   module gets its own [`CleanupAction::CoverUncover`] carrying the owner
+///   reference the companion returned for it. The owners come from the
+///   per-module state rather than the module filter: only modules the
+///   companion actually instrumented have anything to revert.
 /// - [`CoverPath::Native`] is node-global `code:set_coverage_mode/1`, which
 ///   only affects code loaded after the call. One
 ///   [`CleanupAction::SetCoverageModeNone`] resets that default so
@@ -53,7 +53,7 @@ pub(crate) fn cleanup_actions_for(
             .iter()
             .map(|s| CleanupAction::CoverUncover {
                 module: s.module.clone(),
-                original_beam: s.original_beam.clone(),
+                owner: s.owner.clone(),
             })
             .collect(),
         CoverPath::Native => vec![CleanupAction::SetCoverageModeNone],
@@ -277,7 +277,7 @@ fn decode_cleanup_now_reply(reply: Term) -> Result<(), CoverClientError> {
 
 /// Probe whether the peer's `erly_companion` supports the form-patch path.
 ///
-/// Uses `erlang:function_exported(erly_companion, cover_instrument, 3)`:
+/// Uses `erlang:function_exported(erly_companion, cover_instrument, 5)`:
 /// returns `true` when the module is loaded and exports the function.
 /// `false` answers "no such export" without distinguishing the two
 /// causes -- the module not being loaded, or a loaded module that lacks
@@ -298,7 +298,7 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         elements: vec![
             Term::Atom(Atom::known("erly_companion")),
             Term::Atom(Atom::known("cover_instrument")),
-            Term::Integer(3),
+            Term::Integer(5),
         ],
         tail: Box::new(Term::Nil),
     };
@@ -330,7 +330,7 @@ pub(crate) fn probe_companion_present<A: Adapter>(
         // the probe cannot tell them apart, so the reason describes the
         // capability as unavailable instead of claiming either.
         Term::Atom(a) if a.as_str() == "false" => Err(CoverClientError::CompanionRequired {
-            reason: "erly_companion:cover_instrument/3 is not available on peer (module not \
+            reason: "erly_companion:cover_instrument/5 is not available on peer (module not \
                      loaded, or loaded without form-patch support; use RequireAnchor to load \
                      a current companion)",
         }),
@@ -404,6 +404,19 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
     /// This prevents leaking the remote anchor process when `Self` is never
     /// constructed and `Drop` therefore never runs. Form-patch partial
     /// instrumentation cleanup is handled inside `begin_after_anchor`.
+    ///
+    /// # Form-patch errors
+    ///
+    /// - [`CoverClientError::AlreadyCovered`]: another session covers a
+    ///   module in the filter on this peer.
+    /// - [`CoverClientError::LoadedCodeDiffers`]: a module's loaded code
+    ///   differs from its object file on the peer's code path, which the
+    ///   session would restore at the end.
+    /// - [`CoverClientError::InstrumentationUncertain`]: without an anchor,
+    ///   the connection failed while a module was being instrumented, so the
+    ///   peer may be running the instrumented module. Nothing is rolled back
+    ///   for it. With an anchor, the anchor holds that module's teardown and
+    ///   `begin` runs it before returning the transport error.
     // erly-no-badrpc-check: the match arms here are on config.anchor_policy
     // (an enum) and begin_after_anchor's Result, not on a raw RPC reply Term.
     // When the coverage-support probe is needed, its reply is immediately
@@ -535,16 +548,15 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
                 vec![]
             }
             CoverPath::FormPatch => {
-                match fp_instrument_modules(rpc, adapter, &modules, config.mode, timeout) {
+                let anchor = anchor_pid.as_ref().map(|(pid, _)| pid);
+                match fp_instrument_modules(rpc, adapter, &modules, config.mode, anchor, timeout) {
                     Ok(states) => states,
-                    Err((partial_items, instrument_err)) => {
+                    Err((acknowledged, instrument_err)) => {
                         // Some modules were instrumented before the failure.
                         // Best-effort uncover so we don't leak counter arrays on
                         // the peer. The reply is ignored; errors here are secondary
                         // to the original instrument_err.
-                        if !partial_items.is_empty() {
-                            let _ = fp_uncover_cleanup(rpc, adapter, &partial_items, timeout);
-                        }
+                        let _ = fp_uncover_all(rpc, adapter, &acknowledged, timeout);
                         return Err(instrument_err);
                     }
                 }
@@ -612,10 +624,11 @@ impl<'a, A: Adapter> CoverSession<'a, A> {
 
     /// Zero the counters in place.
     ///
-    /// On the form-patch path, reset re-runs `cover_instrument` to create a
-    /// fresh counter array. `counters` has no bulk-zero API; re-instrumenting
-    /// is the simplest correct choice (the source is pre-printed in the module
-    /// state; companion recompiles and reloads with fresh counters at zero).
+    /// On the form-patch path, reset reloads each module's instrumented
+    /// source with a fresh counter array. `counters` has no bulk-zero API;
+    /// reloading is the simplest correct choice (the source is pre-printed
+    /// in the module state; the companion recompiles and reloads with fresh
+    /// counters at zero). It fails for a module this session no longer owns.
     pub fn reset(&mut self, timeout: Duration) -> Result<(), CoverClientError> {
         match self.resolved_path {
             CoverPath::Native => native_reset(self.rpc, self.adapter, &self.instrumented, timeout),

@@ -542,13 +542,10 @@ fn charlist(s: &str) -> Term {
 
 fn encode_action(action: CleanupAction) -> Term {
     match action {
-        CleanupAction::CoverUncover {
-            module,
-            original_beam,
-        } => Term::Tuple(vec![
+        CleanupAction::CoverUncover { module, owner } => Term::Tuple(vec![
             Term::Atom(Atom::known("cover_uncover")),
             Term::Atom(module),
-            Term::Binary(original_beam),
+            Term::Reference(owner),
         ]),
         CleanupAction::SetCoverageModeNone => Term::Atom(Atom::known("set_coverage_mode_none")),
         CleanupAction::StopTracer => Term::Atom(Atom::known("stop_tracer")),
@@ -723,18 +720,22 @@ mod encode_action_tests {
     //! `crates/erly-anchor/src/encoding.rs` tests.
     use super::*;
 
+    fn test_owner() -> erly_symbols::Ref {
+        erly_symbols::Ref::new(Atom::known("peer@host"), 1, &[7, 8, 9]).expect("valid reference")
+    }
+
     #[test]
     fn encode_cover_uncover() {
         let action = CleanupAction::CoverUncover {
             module: Atom::known("my_module"),
-            original_beam: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            owner: test_owner(),
         };
         let term = encode_action(action);
         match &term {
             Term::Tuple(elems) if elems.len() == 3 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a == &Atom::known("cover_uncover")));
                 assert!(matches!(&elems[1], Term::Atom(a) if a == &Atom::known("my_module")));
-                assert!(matches!(&elems[2], Term::Binary(b) if b == &[0xDE, 0xAD, 0xBE, 0xEF]));
+                assert!(matches!(&elems[2], Term::Reference(r) if r == &test_owner()));
             }
             other => panic!("expected 3-tuple, got {other:?}"),
         }

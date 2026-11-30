@@ -115,6 +115,17 @@
 //! compile and hot-load instrumented modules; the native path needs OTP 27+.
 //! Set [`CoverConfig::companion_required_for_form_patch`] to fail fast when the
 //! companion is absent rather than discovering it mid-instrumentation.
+//!
+//! Form-patch coverage of a module belongs to one session at a time on a peer:
+//! a second session that tries to cover it gets
+//! [`CoverClientError::AlreadyCovered`], and reset and teardown never touch
+//! another session's counters. Teardown reloads the module's object file from
+//! the peer's code path, so a module whose loaded code differs from that file
+//! (for example one hot-loaded with `code:load_binary/3`) is refused with
+//! [`CoverClientError::LoadedCodeDiffers`] instead of being replaced by
+//! different code at the end. In `Line` and `LineCounters` modes, a line
+//! reached through several instrumented sites reports the sum of their
+//! counts, saturating at `u64::MAX`.
 #[cfg(feature = "blocking")]
 mod cluster;
 mod error;

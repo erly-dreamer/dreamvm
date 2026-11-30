@@ -491,7 +491,7 @@ fn native_line_counters_mode_snapshot_has_call_counts() {
 //
 // Form-patch works on already-loaded modules: `begin` with CoverPath::FormPatch
 // calls `code:get_object_code`, rewrites the AST via `erly-erl-rewrite`, then
-// ships the instrumented source to `erly_companion:cover_instrument/3`.  No
+// ships the instrumented source to `erly_companion:cover_instrument/5`.  No
 // reload is required after begin -- the companion reloads the instrumented module
 // as part of cover_instrument.
 //

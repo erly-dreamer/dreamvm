@@ -3,11 +3,8 @@
 //! Flow per module:
 //!
 //! 1. RPC `code:get_object_code(Module)` -> `{Module, Binary, Filename}` or
-//!    `error`. Capture `Binary` (the original `.beam`) for use by `cover_uncover`
-//!    later. This is the object file found on the peer's code path. OTP's
-//!    `cover` likewise instruments the file on disk and reloads it with
-//!    `code:load_file/1` on stop, so a module whose loaded code differs from
-//!    that file is restored to the file's code.
+//!    `error`. `Binary` is the object file found on the peer's code path;
+//!    the companion keeps it to restore the module on uncover.
 //! 2. Parse `Binary` via `erly-beam-format` -> `DebugInfo::Erlang { abstract_code, .. }`.
 //!    Unwrap `{raw_abstract_v1, Forms}` wrapper when present (beam_lib compat shape).
 //! 3. `erly_syntax::erl_ast::parse_forms(forms_term)` -> `Module`.
@@ -15,21 +12,27 @@
 //!    instrumented `Module`. The closure records a site->location table.
 //! 5. `erly_syntax::erl_ast::print_module(&module)` -> Erlang source `String` (round-trips
 //!    the instrumented AST back to source).
-//! 6. RPC `erly_companion:cover_instrument(Module, Source::binary, NumSites)` ->
-//!    `{ok, Module}` | `{error, Reason}`.
+//! 6. RPC `erly_companion:cover_instrument(Module, Source, NumSites, Binary,
+//!    Anchor)` -> `{ok, Owner}` | `{error, Reason}`. Under one peer-side lock
+//!    the companion refuses a module another session owns or whose loaded
+//!    code differs from `Binary` (uncover would otherwise end on different
+//!    code), registers the owner's teardown with the anchor, and only then
+//!    publishes the counter array and loads the instrumented code.
 //!
 //! Snapshot (`cover_read`):
 //!   RPC `erly_companion:cover_read(Module, NumSites)` -> `{ok, [Count]}` (1-based).
 //!   Map counts back via the site table to build `ModuleCoverage`.
 //!
-//! Reset:
-//!   Re-runs `cover_instrument` to create a fresh counter array. `counters` has no
-//!   bulk-zero API; re-instrumenting is the cheapest correct choice (the source was
-//!   already printed; companion recompiles and reloads).
+//! Reset (`cover_reset`):
+//!   RPC `erly_companion:cover_reset(Module, Source, NumSites, Owner)` reloads
+//!   the instrumented source with a fresh counter array. `counters` has no
+//!   bulk-zero API; reloading the already-printed source is the cheapest
+//!   correct choice.
 //!
 //! Uncover (`cover_uncover`):
-//!   RPC `erly_companion:cover_uncover(Module, OriginalBin)` -> `ok` | `{error, _}`.
-//!   Best-effort on `Drop`.
+//!   RPC `erly_companion:cover_uncover(Module, Owner)` -> `ok` | `{error, _}`.
+//!   Best-effort on `Drop`. Reset and uncover act only for the session's
+//!   owner, so they never touch another session's coverage.
 //!
 //! `Line` / `LineCounters` on FormPatch use `InstrumentSite::EveryLine` from
 //! `erly-erl-rewrite`: one bump per unique source line per body sequence.
@@ -46,7 +49,7 @@ use crate::deps::erly_erl_rewrite::{
 };
 use crate::deps::erly_rpc::{PendingId, Rpc, take_badrpc_reason};
 use erly_etf::{Term, into_binary, into_tuple};
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid, Ref};
 
 use crate::cover::blocking::error::CoverClientError;
 use crate::cover::blocking::types::{
@@ -81,28 +84,16 @@ pub(crate) struct SiteInfo {
     pub generated: bool,
 }
 
-/// Slim cleanup item returned by `fp_instrument_modules` on partial failure.
-///
-/// `fp_uncover_all` (called for normal end/reset paths) needs the full
-/// `FormPatchModuleState`. On a partial-instrumentation error path, only
-/// the module atom and the original `.beam` bytes are required to call
-/// `cover_uncover`, so the failure path moves those out of each state and
-/// drops the source and site table.
+/// The instrumented source and site table for one module, ready to load.
 #[derive(Debug)]
-pub(crate) struct FormPatchCleanupItem {
-    /// Module atom.
-    pub module: Atom,
-    /// Original `.beam` bytes needed by `cover_uncover`.
-    pub original_beam: Vec<u8>,
-}
-
-impl From<FormPatchModuleState> for FormPatchCleanupItem {
-    fn from(state: FormPatchModuleState) -> Self {
-        Self {
-            module: state.module,
-            original_beam: state.original_beam,
-        }
-    }
+pub(crate) struct InstrumentedModule {
+    /// Instrumented Erlang source (for re-instrumentation on `reset`).
+    pub source: String,
+    /// Number of counter sites emitted.
+    pub num_sites: u32,
+    /// Site->location table; index `i` maps counter slot `i` to its source
+    /// location.
+    pub site_table: Vec<SiteInfo>,
 }
 
 /// Everything retained for one instrumented module on the form-patch path.
@@ -110,12 +101,13 @@ impl From<FormPatchModuleState> for FormPatchCleanupItem {
 pub(crate) struct FormPatchModuleState {
     /// Module atom.
     pub module: Atom,
-    /// Original `.beam` bytes captured from `code:get_object_code/1`.
-    pub original_beam: Vec<u8>,
+    /// The reference the companion returned when this session started
+    /// covering `module`. Reset and uncover act only for this owner; the
+    /// companion keeps the original object code under it.
+    pub owner: Ref,
     /// Instrumented Erlang source (for re-instrumentation on `reset`).
     pub source: String,
-    /// Number of counter sites emitted; at most `i32::MAX`, so it travels
-    /// as a 32-bit ETF integer.
+    /// Number of counter sites emitted.
     pub num_sites: u32,
     /// Site->location table; index `i` maps counter slot `i` to its source
     /// location.
@@ -325,23 +317,20 @@ pub(crate) fn build_instrument_pass(
     Ok((pass, site_table))
 }
 
-/// Run the instrumentation pipeline for one Erlang-origin module and
-/// return the `FormPatchModuleState`.
+/// Run the instrumentation pipeline for one Erlang-origin module.
 ///
-/// Pure (no I/O): takes the original `.beam` bytes and their decoded
-/// `Dbgi` payload (shared with the language router so the container is
-/// parsed once per module), does the rewrite, returns the state
-/// including the printed source.
+/// Pure (no I/O): takes the module's decoded `Dbgi` payload (shared with the
+/// language router so the container is parsed once per module), does the
+/// rewrite, and returns the printed source with its site table.
 pub(crate) fn instrument_module(
     module_atom: Atom,
-    original_beam: Vec<u8>,
     dbgi: crate::deps::erly_beam_format::DebugInfo,
     mode: CoverageMode,
-) -> Result<FormPatchModuleState, CoverClientError> {
+) -> Result<InstrumentedModule, CoverClientError> {
     // Step 2: extract abstract forms from the decoded Dbgi payload.
     let forms_term = abstract_forms_from_dbgi(&module_atom, dbgi)?;
     // Steps 3-5: parse, instrument, print.
-    rewrite_forms(module_atom, original_beam, forms_term, mode)
+    rewrite_forms(module_atom, forms_term, mode)
 }
 
 /// Parse a module's abstract forms, run the Instrument pass, and print the
@@ -352,16 +341,15 @@ pub(crate) fn instrument_module(
 /// them instead of on the caller's thread, whose stack may be smaller.
 fn rewrite_forms(
     module_atom: Atom,
-    original_beam: Vec<u8>,
     forms_term: Term,
     mode: CoverageMode,
-) -> Result<FormPatchModuleState, CoverClientError> {
+) -> Result<InstrumentedModule, CoverClientError> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("cover-form-patch".to_owned())
             .stack_size(crate::deps::READER_STACK_SIZE)
             .spawn_scoped(scope, || {
-                rewrite_forms_here(module_atom.clone(), original_beam, forms_term, mode)
+                rewrite_forms_here(module_atom.clone(), forms_term, mode)
             })
             .map_err(|e| CoverClientError::InstrumentationFailed {
                 module: module_atom.clone(),
@@ -375,10 +363,9 @@ fn rewrite_forms(
 
 fn rewrite_forms_here(
     module_atom: Atom,
-    original_beam: Vec<u8>,
     forms_term: Term,
     mode: CoverageMode,
-) -> Result<FormPatchModuleState, CoverClientError> {
+) -> Result<InstrumentedModule, CoverClientError> {
     let erl_module: ErlModule =
         crate::deps::erly_erl_ast::parse_forms(forms_term).map_err(|e| {
             CoverClientError::InstrumentationFailed {
@@ -408,21 +395,10 @@ fn rewrite_forms_here(
         .into_inner()
         .expect("Mutex not poisoned");
 
-    if i32::try_from(site_table.len()).is_err() {
-        return Err(CoverClientError::InstrumentationFailed {
-            module: module_atom,
-            reason: format!(
-                "{} coverage sites exceed the counter limit",
-                site_table.len()
-            ),
-        });
-    }
     let num_sites = site_table.len() as u32;
     let source = crate::deps::erly_erl_ast::print_module(&instrumented);
 
-    Ok(FormPatchModuleState {
-        module: module_atom,
-        original_beam,
+    Ok(InstrumentedModule {
         source,
         num_sites,
         site_table,
@@ -727,67 +703,135 @@ pub(crate) fn rpc_get_object_code<A: crate::deps::erly_erldist::Adapter>(
     })
 }
 
-/// The site count as the companion's integer argument.
-fn site_count_term(num_sites: u32) -> Term {
-    Term::Integer(i32::try_from(num_sites).expect("instrumentation bounds the site count"))
+/// Call `erly_companion:Function(Args)` and return its reply, mapping a
+/// `{badrpc, _}` envelope to [`CoverClientError::BadRpc`].
+fn companion_call<A: crate::deps::erly_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    function: &str,
+    args: Vec<Term>,
+    context: &'static str,
+    timeout: Duration,
+) -> Result<Term, CoverClientError> {
+    let args = Term::List {
+        elements: args,
+        tail: Box::new(Term::Nil),
+    };
+    let (pending_id, msg) = rpc.call(a("erly_companion"), a(function), args);
+    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
+        source: Box::new(e),
+    })?;
+    let mut reply = drive_pending(adapter, rpc, pending_id, timeout, context)?;
+    if let Some(reason) = take_badrpc_reason(&mut reply) {
+        return Err(CoverClientError::BadRpc {
+            call: context,
+            reason: Box::new(reason),
+        });
+    }
+    Ok(reply)
 }
 
-/// `erly_companion:cover_instrument(Module, SourceBinary, NumSites)` ->
-/// `{ok, Module}` | `{error, Reason}`.
+/// The reason of an `{error, Reason}` reply.
+fn error_reason(reply: &Term) -> Option<&Term> {
+    match reply {
+        Term::Tuple(elems)
+            if elems.len() == 2 && matches!(&elems[0], Term::Atom(e) if e.as_str() == "error") =>
+        {
+            Some(&elems[1])
+        }
+        _ => None,
+    }
+}
+
+/// `erly_companion:cover_instrument(Module, Source, NumSites, OriginalBin,
+/// Anchor)` -> `{ok, Owner}` | `{error, Reason}`.
+///
+/// The companion checks ownership, compares the loaded code with
+/// `original_beam`, registers the owner's teardown with `anchor`, and
+/// publishes, all under one lock. Every `{error, _}` reply means nothing was
+/// published.
 pub(crate) fn rpc_cover_instrument<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     module: &Atom,
-    source: &str,
-    num_sites: u32,
+    instrumented: &InstrumentedModule,
+    original_beam: &[u8],
+    anchor: Option<&Pid>,
+    timeout: Duration,
+) -> Result<Ref, CoverClientError> {
+    const CONTEXT: &str = "erly_companion:cover_instrument/5";
+    let reply = companion_call(
+        rpc,
+        adapter,
+        "cover_instrument",
+        vec![
+            Term::Atom(module.clone()),
+            Term::Binary(instrumented.source.as_bytes().to_vec()),
+            Term::Integer(instrumented.num_sites as i32),
+            Term::Binary(original_beam.to_vec()),
+            anchor.map_or_else(|| Term::Atom(a("undefined")), |pid| Term::Pid(pid.clone())),
+        ],
+        CONTEXT,
+        timeout,
+    )?;
+    if let Term::Tuple(elems) = &reply
+        && let [Term::Atom(ok), Term::Reference(owner)] = elems.as_slice()
+        && ok.as_str() == "ok"
+    {
+        return Ok(owner.clone());
+    }
+    match error_reason(&reply) {
+        Some(Term::Atom(reason)) if reason.as_str() == "already_covered" => {
+            Err(CoverClientError::AlreadyCovered {
+                module: module.clone(),
+            })
+        }
+        Some(Term::Atom(reason)) if reason.as_str() == "loaded_code_differs" => {
+            Err(CoverClientError::LoadedCodeDiffers {
+                module: module.clone(),
+            })
+        }
+        Some(reason) => Err(CoverClientError::InstrumentationFailed {
+            module: module.clone(),
+            reason: format!("{CONTEXT} error: {:?}", erly_etf::describe_term(reason)),
+        }),
+        None => Err(CoverClientError::UnexpectedReply {
+            context: CONTEXT,
+            term: erly_etf::describe_term(&reply),
+        }),
+    }
+}
+
+/// `erly_companion:cover_reset(Module, Source, NumSites, Owner)` -> `ok` |
+/// `{error, Reason}`: reload this owner's module with a fresh counter array.
+fn rpc_cover_reset<A: crate::deps::erly_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    state: &FormPatchModuleState,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
-    let args = Term::List {
-        elements: vec![
-            Term::Atom(module.clone()),
-            Term::Binary(source.as_bytes().to_vec()),
-            site_count_term(num_sites),
-        ],
-        tail: Box::new(Term::Nil),
-    };
-    let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_instrument"), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
-    let mut reply = drive_pending(
-        adapter,
+    const CONTEXT: &str = "erly_companion:cover_reset/4";
+    let reply = companion_call(
         rpc,
-        pending_id,
+        adapter,
+        "cover_reset",
+        vec![
+            Term::Atom(state.module.clone()),
+            Term::Binary(state.source.as_bytes().to_vec()),
+            Term::Integer(state.num_sites as i32),
+            Term::Reference(state.owner.clone()),
+        ],
+        CONTEXT,
         timeout,
-        "erly_companion:cover_instrument/3",
     )?;
-    if let Some(reason) = take_badrpc_reason(&mut reply) {
-        return Err(CoverClientError::BadRpc {
-            call: "erly_companion:cover_instrument/3",
-            reason: Box::new(reason),
-        });
-    }
-    match &reply {
-        Term::Tuple(elems) if elems.len() == 2 => match (&elems[0], &elems[1]) {
-            (Term::Atom(ok), Term::Atom(mod_atom)) if ok.as_str() == "ok" && mod_atom == module => {
-                Ok(())
-            }
-            (Term::Atom(err), reason) if err.as_str() == "error" => {
-                Err(CoverClientError::InstrumentationFailed {
-                    module: module.clone(),
-                    reason: format!(
-                        "erly_companion:cover_instrument/3 error: {:?}",
-                        erly_etf::describe_term(reason)
-                    ),
-                })
-            }
-            _ => Err(CoverClientError::UnexpectedReply {
-                context: "erly_companion:cover_instrument/3",
-                term: erly_etf::describe_term(&reply),
-            }),
-        },
+    match (&reply, error_reason(&reply)) {
+        (Term::Atom(ok), _) if ok.as_str() == "ok" => Ok(()),
+        (_, Some(reason)) => Err(CoverClientError::InstrumentationFailed {
+            module: state.module.clone(),
+            reason: format!("{CONTEXT} error: {:?}", erly_etf::describe_term(reason)),
+        }),
         _ => Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cover_instrument/3",
+            context: CONTEXT,
             term: erly_etf::describe_term(&reply),
         }),
     }
@@ -805,7 +849,7 @@ pub(crate) fn rpc_cover_read<A: crate::deps::erly_erldist::Adapter>(
     timeout: Duration,
 ) -> Result<Vec<u64>, CoverClientError> {
     let args = Term::List {
-        elements: vec![Term::Atom(module.clone()), site_count_term(num_sites)],
+        elements: vec![Term::Atom(module.clone()), Term::Integer(num_sites as i32)],
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_read"), args);
@@ -906,89 +950,38 @@ fn parse_count_list(
     Ok(counts)
 }
 
-/// `erly_companion:cover_uncover(Module, OriginalBin)` -> `ok` | error.
+/// `erly_companion:cover_uncover(Module, Owner)` -> `ok` | `{error, _}`:
+/// reload the object code captured at start and erase the bindings, only
+/// for this owner.
 pub(crate) fn rpc_cover_uncover<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
-    module: &Atom,
-    original_beam: &[u8],
+    state: &FormPatchModuleState,
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
-    let args = Term::List {
-        elements: vec![
-            Term::Atom(module.clone()),
-            Term::Binary(original_beam.to_vec()),
-        ],
-        tail: Box::new(Term::Nil),
-    };
-    let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_uncover"), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
-    let mut reply = drive_pending(
-        adapter,
+    const CONTEXT: &str = "erly_companion:cover_uncover/2";
+    let reply = companion_call(
         rpc,
-        pending_id,
+        adapter,
+        "cover_uncover",
+        uncover_args(state),
+        CONTEXT,
         timeout,
-        "erly_companion:cover_uncover/2",
     )?;
-    if let Some(reason) = take_badrpc_reason(&mut reply) {
-        return Err(CoverClientError::BadRpc {
-            call: "erly_companion:cover_uncover/2",
-            reason: Box::new(reason),
-        });
-    }
     match &reply {
         Term::Atom(ok) if ok.as_str() == "ok" => Ok(()),
         _ => Err(CoverClientError::UnexpectedReply {
-            context: "erly_companion:cover_uncover/2",
+            context: CONTEXT,
             term: erly_etf::describe_term(&reply),
         }),
     }
 }
 
-/// Check whether `{cover, Module}` is already present in the peer's
-/// `persistent_term` -- i.e. some cover session already instrumented this
-/// module. RPCs `persistent_term:get({cover, Module}, undefined)`: an
-/// `undefined` reply means not-instrumented; anything else means another
-/// session (or stale leftover from a crashed session) owns the counter
-/// array, so we surface `AlreadyCovered` rather than overwriting its
-/// `persistent_term` key and corrupting both sessions' counts. Called only
-/// on the begin path, NOT on reset (reset knowingly re-instruments its own
-/// module).
-///
-/// This refuses a session that is already visible; it claims nothing. Two
-/// sessions that begin covering the same module on the same peer at the
-/// same time can both pass the check, and the later `cover_instrument`
-/// replaces the earlier one's counters.
-pub(crate) fn rpc_check_not_instrumented<A: crate::deps::erly_erldist::Adapter>(
-    rpc: &mut Rpc,
-    adapter: &mut A,
-    module: &Atom,
-    timeout: Duration,
-) -> Result<(), CoverClientError> {
-    let key = Term::Tuple(vec![Term::Atom(a("cover")), Term::Atom(module.clone())]);
-    let args = Term::List {
-        elements: vec![key, Term::Atom(a("undefined"))],
-        tail: Box::new(Term::Nil),
-    };
-    let (pending_id, msg) = rpc.call(a("persistent_term"), a("get"), args);
-    adapter.send(msg).map_err(|e| CoverClientError::Adapter {
-        source: Box::new(e),
-    })?;
-    let mut reply = drive_pending(adapter, rpc, pending_id, timeout, "persistent_term:get/2")?;
-    if let Some(reason) = take_badrpc_reason(&mut reply) {
-        return Err(CoverClientError::BadRpc {
-            call: "persistent_term:get/2",
-            reason: Box::new(reason),
-        });
-    }
-    match &reply {
-        Term::Atom(undef) if undef.as_str() == "undefined" => Ok(()),
-        _ => Err(CoverClientError::AlreadyCovered {
-            module: module.clone(),
-        }),
-    }
+fn uncover_args(state: &FormPatchModuleState) -> Vec<Term> {
+    vec![
+        Term::Atom(state.module.clone()),
+        Term::Reference(state.owner.clone()),
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,11 +1085,10 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     module_atom: Atom,
-    original_beam: Vec<u8>,
     dbgi: crate::deps::erly_beam_format::DebugInfo,
     mode: CoverageMode,
     timeout: Duration,
-) -> Result<FormPatchModuleState, CoverClientError> {
+) -> Result<InstrumentedModule, CoverClientError> {
     let (version, metadata, specs) = match dbgi {
         crate::deps::erly_beam_format::DebugInfo::Elixir {
             version,
@@ -1141,7 +1133,7 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
     let forms_term = rpc_elixir_debug_info(rpc, adapter, &module_atom, elixir_data, timeout)?;
 
     // Parse, instrument, and print, as on the Erlang path.
-    rewrite_forms(module_atom, original_beam, forms_term, mode)
+    rewrite_forms(module_atom, forms_term, mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,71 +1149,52 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
 ///    - Erlang modules: parse locally and rewrite via the Instrument pass.
 ///    - Elixir modules: RPC `elixir_erl:debug_info(erlang_v1, ...)` on the
 ///      peer to obtain Erlang forms, then follow the same Instrument pass.
-/// 3. `erly_companion:cover_instrument/3` to compile + load on the peer.
+/// 3. `erly_companion:cover_instrument/5` to claim, compile, and load on the
+///    peer. With an `anchor`, the companion registers the module's teardown
+///    with it before publishing.
 ///
 /// Returns one `FormPatchModuleState` per successfully instrumented module.
 ///
-/// On error, returns `Err((cleanup_items, err))` where `cleanup_items` holds
-/// every module that may be instrumented on the peer: those acknowledged
-/// before the failure, plus the failing module when its `cover_instrument`
-/// outcome is unknown (the reply was lost or unreadable after the peer may
-/// have loaded it). The caller is responsible for calling
-/// `fp_uncover_cleanup` on those items to avoid leaking instrumentation
-/// state on the remote node.
+/// On error, returns `Err((acknowledged, err))` where `acknowledged` holds
+/// the modules instrumented before the failure; the caller uncovers them
+/// with `fp_uncover_all`. A failing module whose start request went out
+/// but whose outcome is unknown is never uncovered blindly. With an anchor,
+/// the anchor holds its teardown if the start published. Without one, the
+/// error is [`CoverClientError::InstrumentationUncertain`].
 pub(crate) fn fp_instrument_modules<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     modules: &[Atom],
     mode: CoverageMode,
+    anchor: Option<&Pid>,
     timeout: Duration,
-) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchCleanupItem>, CoverClientError)> {
+) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchModuleState>, CoverClientError)> {
     let mut states: Vec<FormPatchModuleState> = Vec::with_capacity(modules.len());
     for module in modules {
-        match fp_instrument_module(rpc, adapter, module, mode, timeout) {
+        match fp_instrument_module(rpc, adapter, module, mode, anchor, timeout) {
             Ok(state) => states.push(state),
-            Err((uncertain, err)) => {
-                let cleanup = states
-                    .into_iter()
-                    .map(FormPatchCleanupItem::from)
-                    .chain(uncertain)
-                    .collect();
-                return Err((cleanup, err));
-            }
+            Err(err) => return Err((states, err)),
         }
     }
     Ok(states)
 }
 
 /// Instrument one module for [`fp_instrument_modules`].
-///
-/// On error, also returns the module's cleanup item when the peer may have
-/// loaded the instrumented code.
 fn fp_instrument_module<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
     module: &Atom,
     mode: CoverageMode,
+    anchor: Option<&Pid>,
     timeout: Duration,
-) -> Result<FormPatchModuleState, (Option<FormPatchCleanupItem>, CoverClientError)> {
-    let untouched = |e| (None, e);
-
-    // Refuse to race another session's visible instrumentation of this
-    // module. Begin-path only; reset re-instruments.
-    rpc_check_not_instrumented(rpc, adapter, module, timeout).map_err(untouched)?;
-
-    // Original .beam bytes.
-    let original_beam = rpc_get_object_code(rpc, adapter, module, timeout).map_err(untouched)?;
+) -> Result<FormPatchModuleState, CoverClientError> {
+    let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)?;
 
     // Parse the container and decode the Dbgi chunk once; the decoded
     // payload both routes language selection and feeds the selected branch.
-    let failed = |reason: String| {
-        (
-            None,
-            CoverClientError::InstrumentationFailed {
-                module: module.clone(),
-                reason,
-            },
-        )
+    let failed = |reason: String| CoverClientError::InstrumentationFailed {
+        module: module.clone(),
+        reason,
     };
     let parsed =
         ParsedBeam::parse(&original_beam).map_err(|e| failed(format!("beam parse error: {e}")))?;
@@ -1234,39 +1207,44 @@ fn fp_instrument_module<A: crate::deps::erly_erldist::Adapter>(
 
     // Rewrite and print. Route to the Elixir path when the Dbgi chunk uses
     // the elixir_erl backend.
-    let state = if matches!(
+    let instrumented = if matches!(
         dbgi,
         crate::deps::erly_beam_format::DebugInfo::Elixir { .. }
     ) {
-        instrument_module_elixir(
-            rpc,
-            adapter,
-            module.clone(),
-            original_beam,
-            dbgi,
-            mode,
-            timeout,
-        )
+        instrument_module_elixir(rpc, adapter, module.clone(), dbgi, mode, timeout)?
     } else {
-        instrument_module(module.clone(), original_beam, dbgi, mode)
-    }
-    .map_err(untouched)?;
+        instrument_module(module.clone(), dbgi, mode)?
+    };
 
-    // Companion compile + load. A typed `{error, _}` reply means the
-    // companion left the module and its counter binding as they were. Any
-    // other failure may follow a completed load whose reply was lost, so the
-    // module is returned for cleanup.
     match rpc_cover_instrument(
         rpc,
         adapter,
         module,
-        &state.source,
-        state.num_sites,
+        &instrumented,
+        &original_beam,
+        anchor,
         timeout,
     ) {
-        Ok(()) => Ok(state),
-        Err(err @ CoverClientError::InstrumentationFailed { .. }) => Err((None, err)),
-        Err(err) => Err((Some(state.into()), err)),
+        Ok(owner) => Ok(FormPatchModuleState {
+            module: module.clone(),
+            owner,
+            source: instrumented.source,
+            num_sites: instrumented.num_sites,
+            site_table: instrumented.site_table,
+        }),
+        // The companion answered: nothing was published.
+        Err(
+            err @ (CoverClientError::InstrumentationFailed { .. }
+            | CoverClientError::AlreadyCovered { .. }
+            | CoverClientError::LoadedCodeDiffers { .. }),
+        ) => Err(err),
+        // The anchor holds the teardown the companion registered before
+        // publishing, if it published.
+        Err(err) if anchor.is_some() => Err(err),
+        Err(err) => Err(CoverClientError::InstrumentationUncertain {
+            module: module.clone(),
+            source: Box::new(err),
+        }),
     }
 }
 
@@ -1294,12 +1272,12 @@ pub(crate) fn fp_snapshot<A: crate::deps::erly_erldist::Adapter>(
     Ok(snap)
 }
 
-/// Reset all instrumented modules by re-instrumenting (creates a fresh counter array).
+/// Reset all instrumented modules by reloading them with fresh counter arrays.
 ///
-/// Re-running `cover_instrument` is the simplest correct reset: `counters` has no
-/// bulk-zero API, and re-using the same pre-printed source avoids re-running the
-/// full AST pipeline. The companion re-creates the counter array and reloads the
-/// module, so all counters start at zero.
+/// Reloading the instrumented source is the simplest correct reset: `counters`
+/// has no bulk-zero API, and re-using the same pre-printed source avoids
+/// re-running the full AST pipeline. The companion re-creates the counter
+/// array and reloads the module, so all counters start at zero.
 pub(crate) fn fp_reset<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -1307,14 +1285,7 @@ pub(crate) fn fp_reset<A: crate::deps::erly_erldist::Adapter>(
     timeout: Duration,
 ) -> Result<(), CoverClientError> {
     for state in states {
-        rpc_cover_instrument(
-            rpc,
-            adapter,
-            &state.module,
-            &state.source,
-            state.num_sites,
-            timeout,
-        )?;
+        rpc_cover_reset(rpc, adapter, state, timeout)?;
     }
     Ok(())
 }
@@ -1322,7 +1293,6 @@ pub(crate) fn fp_reset<A: crate::deps::erly_erldist::Adapter>(
 /// Uncover all instrumented modules (best-effort: continues even on error).
 ///
 /// Returns the first error encountered, or `Ok(())` if all uncovered cleanly.
-/// Used by `end()` where errors are surfaced; the `Drop` path ignores the result.
 pub(crate) fn fp_uncover_all<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -1331,34 +1301,7 @@ pub(crate) fn fp_uncover_all<A: crate::deps::erly_erldist::Adapter>(
 ) -> Result<(), CoverClientError> {
     let mut first_err: Option<CoverClientError> = None;
     for state in states {
-        let r = rpc_cover_uncover(rpc, adapter, &state.module, &state.original_beam, timeout);
-        if let Err(e) = r
-            && first_err.is_none()
-        {
-            first_err = Some(e);
-        }
-    }
-    match first_err {
-        None => Ok(()),
-        Some(e) => Err(e),
-    }
-}
-
-/// Uncover modules from a partial-failure cleanup item list (best-effort).
-///
-/// Called by `fp_instrument_modules` error-handling callers. Uses the slim
-/// `FormPatchCleanupItem` type so the caller does not need to clone the full
-/// `FormPatchModuleState` just to send `cover_uncover` on failure.
-pub(crate) fn fp_uncover_cleanup<A: crate::deps::erly_erldist::Adapter>(
-    rpc: &mut Rpc,
-    adapter: &mut A,
-    items: &[FormPatchCleanupItem],
-    timeout: Duration,
-) -> Result<(), CoverClientError> {
-    let mut first_err: Option<CoverClientError> = None;
-    for item in items {
-        let r = rpc_cover_uncover(rpc, adapter, &item.module, &item.original_beam, timeout);
-        if let Err(e) = r
+        if let Err(e) = rpc_cover_uncover(rpc, adapter, state, timeout)
             && first_err.is_none()
         {
             first_err = Some(e);
@@ -1378,10 +1321,7 @@ pub(crate) fn fp_uncover_fire_and_forget<A: crate::deps::erly_erldist::Adapter>(
 ) {
     for state in states {
         let args = Term::List {
-            elements: vec![
-                Term::Atom(state.module.clone()),
-                Term::Binary(state.original_beam.clone()),
-            ],
+            elements: uncover_args(state),
             tail: Box::new(Term::Nil),
         };
         let (_pending_id, msg) = rpc.call(a("erly_companion"), a("cover_uncover"), args);
@@ -1397,7 +1337,7 @@ pub(crate) fn fp_uncover_fire_and_forget<A: crate::deps::erly_erldist::Adapter>(
 mod tests {
     use dreamvm_test_support::otp_harness::mock::MockAdapter;
     use erly_dist::Adapter as _;
-    use erly_symbols::Atom;
+    use erly_symbols::{Atom, Pid};
 
     use super::*;
     use crate::deps::erly_rpc::LocalCaller;
@@ -1431,7 +1371,7 @@ mod tests {
             &mut rpc,
             pending_id,
             Duration::from_millis(50),
-            "erly_companion:cover_instrument/3",
+            "erly_companion:cover_instrument/5",
         )
         .expect_err("no reply must time out");
         assert!(
@@ -1458,7 +1398,7 @@ mod tests {
             &mut rpc,
             pending_id,
             Duration::from_secs(2),
-            "erly_companion:cover_instrument/3",
+            "erly_companion:cover_instrument/5",
         )
         .expect_err("closed channel must surface NodeDown");
         assert!(
@@ -1628,69 +1568,96 @@ mod tests {
     static BOOL_OPS_BEAM: &[u8] =
         include_bytes!("../../../../erly-syntax/tests/fixtures/bool_ops.beam");
 
-    /// Replies for the visible-binding check and the object-code fetch.
-    fn bool_ops_pre_instrument_replies() -> Vec<Term> {
-        vec![
-            Term::Atom(Atom::known("undefined")),
-            Term::Tuple(vec![
-                Term::Atom(Atom::known("bool_ops")),
-                Term::Binary(BOOL_OPS_BEAM.to_vec()),
-                Term::Binary(b"/bool_ops.beam".to_vec()),
-            ]),
-        ]
+    /// The object-code reply for `bool_ops`.
+    fn bool_ops_object_code_reply() -> Term {
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("bool_ops")),
+            Term::Binary(BOOL_OPS_BEAM.to_vec()),
+            Term::Binary(b"/bool_ops.beam".to_vec()),
+        ])
     }
 
-    /// A lost `cover_instrument` reply may follow a completed load, so the
-    /// module is handed back for cleanup.
-    #[test]
-    fn lost_instrument_reply_returns_the_module_for_cleanup() {
-        let mut rpc = test_rpc();
-        let (mut adapter, _sent) =
-            MockAdapter::replies_then_drop(bool_ops_pre_instrument_replies());
-
-        let (cleanup, error) = fp_instrument_modules(
-            &mut rpc,
-            &mut adapter,
+    fn instrument_bool_ops(
+        adapter: &mut MockAdapter,
+        anchor: Option<&Pid>,
+    ) -> (Vec<FormPatchModuleState>, CoverClientError) {
+        fp_instrument_modules(
+            &mut test_rpc(),
+            adapter,
             &[Atom::known("bool_ops")],
             CoverageMode::Function,
+            anchor,
             Duration::from_secs(2),
         )
-        .unwrap_err();
+        .unwrap_err()
+    }
 
+    /// Without an anchor, a lost `cover_instrument` reply leaves the peer's
+    /// state unknown. It is reported as such rather than handed to a blind
+    /// uncover that would reload code even if nothing was instrumented.
+    #[test]
+    fn lost_unanchored_instrument_reply_is_uncertain() {
+        let (mut adapter, _sent) =
+            MockAdapter::replies_then_drop(vec![bool_ops_object_code_reply()]);
+
+        let (acknowledged, error) = instrument_bool_ops(&mut adapter, None);
+
+        assert!(acknowledged.is_empty());
+        match error {
+            CoverClientError::InstrumentationUncertain { module, source } => {
+                assert_eq!(module.as_str(), "bool_ops");
+                assert!(
+                    matches!(*source, CoverClientError::NodeDown { .. }),
+                    "got {source:?}"
+                );
+            }
+            other => panic!("expected an uncertain outcome, got {other:?}"),
+        }
+    }
+
+    /// With an anchor, the companion registered the teardown before
+    /// publishing, so a lost reply is the transport error and the anchor
+    /// settles the outcome.
+    #[test]
+    fn lost_anchored_instrument_reply_is_left_to_the_anchor() {
+        let anchor = Pid::new(Atom::known("peer@host"), 42, 0, 1);
+        let (mut adapter, _sent) =
+            MockAdapter::replies_then_drop(vec![bool_ops_object_code_reply()]);
+
+        let (acknowledged, error) = instrument_bool_ops(&mut adapter, Some(&anchor));
+
+        assert!(acknowledged.is_empty());
         assert!(
             matches!(error, CoverClientError::NodeDown { .. }),
             "got {error:?}"
         );
-        let modules: Vec<&str> = cleanup.iter().map(|item| item.module.as_str()).collect();
-        assert_eq!(modules, ["bool_ops"]);
-        assert_eq!(cleanup[0].original_beam, BOOL_OPS_BEAM);
     }
 
-    /// A typed refusal leaves the module as it was, so nothing needs cleanup.
+    /// The companion's typed refusals keep their meaning.
     #[test]
-    fn refused_instrumentation_needs_no_cleanup() {
-        let mut rpc = test_rpc();
-        let mut replies = bool_ops_pre_instrument_replies();
-        replies.push(Term::Tuple(vec![
-            Term::Atom(Atom::known("error")),
-            Term::Atom(Atom::known("compile")),
-        ]));
-        let (mut adapter, _sent) = MockAdapter::new(replies);
+    fn companion_refusals_are_typed() {
+        for (reason, expected) in [
+            ("already_covered", "AlreadyCovered"),
+            ("loaded_code_differs", "LoadedCodeDiffers"),
+        ] {
+            let (mut adapter, _sent) = MockAdapter::new(vec![
+                bool_ops_object_code_reply(),
+                Term::Tuple(vec![
+                    Term::Atom(Atom::known("error")),
+                    Term::Atom(Atom::known(reason)),
+                ]),
+            ]);
 
-        let (cleanup, error) = fp_instrument_modules(
-            &mut rpc,
-            &mut adapter,
-            &[Atom::known("bool_ops")],
-            CoverageMode::Function,
-            Duration::from_secs(2),
-        )
-        .unwrap_err();
+            let (_, error) = instrument_bool_ops(&mut adapter, None);
 
-        assert!(
-            matches!(error, CoverClientError::InstrumentationFailed { .. }),
-            "got {error:?}"
-        );
-        assert!(cleanup.is_empty());
+            let matched = match &error {
+                CoverClientError::AlreadyCovered { module } => ("AlreadyCovered", module),
+                CoverClientError::LoadedCodeDiffers { module } => ("LoadedCodeDiffers", module),
+                other => panic!("{reason}: got {other:?}"),
+            };
+            assert_eq!(matched.0, expected);
+            assert_eq!(matched.1.as_str(), "bool_ops");
+        }
     }
 
     // ---- Module AST builders (no OTP dependency) ----
@@ -2103,6 +2070,23 @@ mod tests {
         assert_eq!(lc.line, 3);
         assert!(lc.hit);
         assert_eq!(lc.call_count, Some(5));
+    }
+
+    /// Sites on the same line sum their counts, saturating rather than
+    /// overflowing.
+    #[test]
+    fn map_line_snapshot_same_line_counts_saturate() {
+        let sites = make_sites(&[("go", 0, 0, 3), ("go", 0, 0, 3)]);
+        let counts = vec![u64::MAX, 2];
+        let mc = map_snapshot(
+            Atom::known("satmod"),
+            &counts,
+            &sites,
+            CoverageMode::LineCounters,
+        );
+        let lines = &mc.functions[0].line_coverage;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].call_count, Some(u64::MAX));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Public types for the `erly-anchor` crate.
 
 use erly_etf::Term;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Ref};
 
 // ---------------------------------------------------------------------------
 // CleanupAction
@@ -15,7 +15,7 @@ use erly_symbols::Atom;
 /// Erlang code cannot be injected.
 ///
 /// Wire encoding:
-/// - `CoverUncover { module, original_beam }` -> `{cover_uncover, module, original_beam}`
+/// - `CoverUncover { module, owner }` -> `{cover_uncover, module, owner}`
 /// - `SetCoverageModeNone` -> `set_coverage_mode_none`
 /// - `StopTracer` -> `stop_tracer`
 /// - `UnregisterName(n)` -> `{unregister_name, n}`
@@ -24,9 +24,11 @@ use erly_symbols::Atom;
 #[derive(Debug, Clone)]
 pub enum CleanupAction {
     /// Revert erly's *form-patch* coverage instrumentation for one module,
-    /// via `erly_companion:cover_uncover(Module, OriginalBeam)`: the
-    /// companion reloads the captured original `.beam` bytes and erases the
-    /// module's `{cover, Module}` `persistent_term` counter ref.
+    /// via `erly_companion:cover_uncover(Module, Owner)`: the companion
+    /// reloads the original object code it kept for `owner` and erases the
+    /// module's `{cover, Module}` `persistent_term` counter ref. It does
+    /// nothing for a module `owner` no longer covers and refuses one another
+    /// session covers.
     ///
     /// This is deliberately not a call into OTP's `cover` module. `cover`
     /// exports no per-module uncover at any arity, and `cover:stop/1` takes
@@ -36,10 +38,9 @@ pub enum CleanupAction {
     CoverUncover {
         /// Module whose instrumentation is reverted.
         module: Atom,
-        /// Original `.beam` bytes, captured via `code:get_object_code/1`
-        /// before instrumentation. Sent to the peer as a binary; on the
-        /// peer side it is a refc binary, not a per-action copy.
-        original_beam: Vec<u8>,
+        /// The owner reference the companion returned when it started
+        /// covering `module`.
+        owner: Ref,
     },
 
     /// `code:set_coverage_mode(none)` — turn off OTP's *native* coverage

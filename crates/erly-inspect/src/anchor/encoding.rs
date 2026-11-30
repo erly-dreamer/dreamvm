@@ -14,7 +14,7 @@ use crate::anchor::types::CleanupAction;
 
 /// Encode one [`CleanupAction`] into its companion wire shape.
 ///
-/// - `CoverUncover { module, original_beam }` -> `{cover_uncover, module, original_beam}`
+/// - `CoverUncover { module, owner }` -> `{cover_uncover, module, owner}`
 /// - `SetCoverageModeNone` -> `set_coverage_mode_none`
 /// - `StopTracer` -> `stop_tracer`
 /// - `UnregisterName(n)` -> `{unregister_name, n}`
@@ -22,13 +22,10 @@ use crate::anchor::types::CleanupAction;
 /// - `Apply { module, function, args }` -> `{apply, module, function, args_list}`
 fn encode_action(action: CleanupAction) -> Term {
     match action {
-        CleanupAction::CoverUncover {
-            module,
-            original_beam,
-        } => Term::Tuple(vec![
+        CleanupAction::CoverUncover { module, owner } => Term::Tuple(vec![
             atom("cover_uncover"),
             Term::Atom(module),
-            Term::Binary(original_beam),
+            Term::Reference(owner),
         ]),
         CleanupAction::SetCoverageModeNone => atom("set_coverage_mode_none"),
         CleanupAction::StopTracer => atom("stop_tracer"),
@@ -190,22 +187,26 @@ fn charlist(s: &str) -> Term {
 mod tests {
     use super::*;
 
+    fn test_owner() -> erly_symbols::Ref {
+        erly_symbols::Ref::new(Atom::known("peer@host"), 1, &[7, 8, 9]).expect("valid reference")
+    }
+
     /// `CoverUncover` encodes to the companion's `cover_uncover/2` shape,
-    /// carrying the original `.beam` bytes as a binary. The companion needs
-    /// the bytes to reload the pre-instrumentation module; a module atom
-    /// alone (the shape this variant replaced) could not revert anything.
+    /// carrying the owner reference the companion returned when it
+    /// instrumented the module; the companion keeps the original object
+    /// code under that owner.
     #[test]
     fn encode_cover_uncover() {
         let action = CleanupAction::CoverUncover {
             module: Atom::known("my_module"),
-            original_beam: vec![0xDE, 0xAD, 0xBE, 0xEF],
+            owner: test_owner(),
         };
         let term = encode_action(action);
         match &term {
             Term::Tuple(elems) if elems.len() == 3 => {
                 assert!(matches!(&elems[0], Term::Atom(a) if a.as_str() == "cover_uncover"));
                 assert!(matches!(&elems[1], Term::Atom(a) if a.as_str() == "my_module"));
-                assert!(matches!(&elems[2], Term::Binary(b) if b == &[0xDE, 0xAD, 0xBE, 0xEF]));
+                assert!(matches!(&elems[2], Term::Reference(r) if r == &test_owner()));
             }
             other => panic!("expected 3-tuple, got {other:?}"),
         }
