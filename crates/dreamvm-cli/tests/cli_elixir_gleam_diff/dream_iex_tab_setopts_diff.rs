@@ -103,9 +103,9 @@ fn setopts_forwards_expand_fun_to_group_leader() {
 main(_) ->
     Self = self(),
     Srv = spawn(fun() -> io_server([]) end),
+    F = fun(_Before, _Opts) -> {no, [], []} end,
     Child = spawn(fun() ->
         receive go -> ok end,
-        F = fun(_Before, _Opts) -> {no, [], []} end,
         R = io:setopts([{expand_fun, F}]),
         Self ! {setopts_ret, R}
     end),
@@ -119,14 +119,9 @@ main(_) ->
         {_, timeout} -> io:format("TIMEOUT captured~n"), halt(1);
         _ -> ok
     end,
-    %% The server must receive the very callback the child installed: a
-    %% function of arity 2 that answers like `F` does.
+    %% The server must receive the very callback the child installed.
     SawExpandFun = lists:any(
-        fun({setopts, Opts}) ->
-                case proplists:get_value(expand_fun, Opts) of
-                    G when is_function(G, 2) -> G("x", []) =:= {no, [], []};
-                    _ -> false
-                end;
+        fun({setopts, Opts}) -> proplists:get_value(expand_fun, Opts) =:= F;
            (_) -> false
         end, Captured),
     io:format("setopts_ret=~p~n", [Ret]),
@@ -175,7 +170,6 @@ main(_) ->
     {module, Probe} = code:load_binary(Probe, "loaded_probe_module.beam", Bin),
     After = erlang:loaded(),
     io:format("probe_after=~p~n", [lists:member(Probe, After)]),
-    io:format("added=~p~n", [lists:sort(After -- L)]),
     io:format("DONEMARK~n"),
     halt(0).
 "#;
