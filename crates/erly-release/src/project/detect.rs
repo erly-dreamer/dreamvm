@@ -1,4 +1,4 @@
-//! Combined `detect` entry point for `erly-project`.
+//! Combined `detect` entry point for project detection.
 //!
 //! Tries each per-tool detector in order: `gleam.toml -> mix.exs ->
 //! rebar.config`. Gleam goes first because a Gleam package can sit inside

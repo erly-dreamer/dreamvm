@@ -1,4 +1,4 @@
-//! Error type for `erly-project-lock`.
+//! Error type for the lock-file parsers.
 //!
 //! All variants carry enough context for a caller to locate the problem
 //! in the source file. Parsers never panic on user-supplied input; every

@@ -104,14 +104,17 @@ fn live_mix() {
         Err(e) => return skip_unless_parse_regression("live_mix", e),
     };
 
-    assert_eq!(tree.root.name, "mix_demo");
+    assert_eq!(tree.roots[0].name, "mix_demo");
     // At minimum: jason and plug as direct deps.
-    let names: Vec<&str> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
+    let names: Vec<&str> = tree.roots[0]
+        .children
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(names.contains(&"jason"), "jason not found in {names:?}");
     assert!(names.contains(&"plug"), "plug not found in {names:?}");
 
-    let plug = tree
-        .root
+    let plug = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "plug")
@@ -142,11 +145,10 @@ fn live_rebar3() {
         Err(e) => return skip_unless_parse_regression("live_rebar3", e),
     };
 
-    assert_eq!(tree.root.name, "probe_demo");
-    assert!(matches!(tree.root.source, SourceTag::ProjectApp));
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert!(matches!(tree.roots[0].source, SourceTag::ProjectApp));
 
-    let cowboy = tree
-        .root
+    let cowboy = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "cowboy")
@@ -178,8 +180,12 @@ fn live_gleam_tree() {
         Err(e) => return skip_unless_parse_regression("live_gleam_tree", e),
     };
 
-    assert_eq!(tree.root.name, "probe_demo");
-    let names: Vec<&str> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    let names: Vec<&str> = tree.roots[0]
+        .children
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(names.contains(&"gleam_stdlib"), "gleam_stdlib not found");
     assert!(names.contains(&"wisp"), "wisp not found");
 }

@@ -62,7 +62,8 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
 /// Accepts both real UTF-8 box-drawing characters and the `\x{NNNN}` literal
 /// escape form (produced when the Erlang VM runs in Latin-1 locale); both
 /// forms are decoded via `latin1_escape::decode_latin1_escapes`
-/// before parsing.
+/// before parsing. Umbrella output, one `==> app` section per child app,
+/// yields one root per section.
 pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     // Strip ANSI escape sequences before decoding. Mix's interactive output
     // wraps bright/dim sequences around tokens like ` *override*` via
@@ -76,30 +77,35 @@ pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
         !l.trim().is_empty() && !l.trim_start().starts_with("Resolving ")
     });
 
-    if lines.is_empty() {
+    // `deps.tree` is a recursive task: in an umbrella, Mix runs it in each
+    // child app and prints a `==> app` header before that app's tree. Each
+    // section between headers is one tree whose first row is its root.
+    let mut roots = Vec::new();
+    for section in lines.split(|line| line.text.starts_with("==> ")) {
+        let Some(root_line) = section.first() else {
+            continue;
+        };
+        let (children, _) = parse_mix_children(section, 1, 0)?;
+        // Mix's plain format does not emit a version or source tag on the
+        // root line. We synthesise `ProjectApp` to mirror rebar3's explicit
+        // tag and use `VersionSpec::None` rather than an empty requirement.
+        roots.push(DepNode {
+            name: root_line.text.trim().to_string(),
+            version: VersionSpec::None,
+            source: SourceTag::ProjectApp,
+            is_override: false,
+            children,
+        });
+    }
+
+    if roots.is_empty() {
         return Err(ParseError {
             tool: ToolKind::Mix,
             line: 0,
             detail: "empty input".into(),
         });
     }
-
-    // First line is always the project root (no branch prefix).
-    let root_name = lines[0].text.trim().to_string();
-    let (children, _) = parse_mix_children(&lines, 1, 0)?;
-
-    // Mix's plain format does not emit a version or source tag on the root
-    // line. We synthesise `ProjectApp` to mirror rebar3's explicit tag and
-    // use `VersionSpec::None` rather than an empty requirement string.
-    let root_node = DepNode {
-        name: root_name,
-        version: VersionSpec::None,
-        source: SourceTag::ProjectApp,
-        is_override: false,
-        children,
-    };
-
-    Ok(DepTree { root: root_node })
+    Ok(DepTree { roots })
 }
 
 // ---------------------------------------------------------------------------

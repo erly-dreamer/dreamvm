@@ -1,4 +1,4 @@
-//! Public data types for `erly-project-probe`.
+//! Public data types for the dependency probe.
 //!
 //! All types are plain data (`Send + Sync + 'static`) with no I/O.
 
@@ -7,12 +7,15 @@ use std::path::PathBuf;
 /// The resolved dependency tree returned by each build-tool wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepTree {
-    /// The project's own root entry, read verbatim from the first line of
-    /// the tool's output. Umbrella Mix and multi-app rebar3 projects are
-    /// reported as the umbrella / workspace name (whatever the tool emits
-    /// at the root line); the per-app structure is reflected through the
-    /// `children` chain rather than a synthetic container.
-    pub root: DepNode,
+    /// The project's own apps, one tree per app, in the order the tool
+    /// prints them.
+    ///
+    /// A single-app project has one root. A rebar3 project with several
+    /// apps (`apps/*`) prints one root row per app, and the dependencies
+    /// that rebar3 attributes to the project follow the last of them. A Mix
+    /// umbrella prints one `==> app` section per child app, and each
+    /// section becomes a root. Gleam always reports one root.
+    pub roots: Vec<DepNode>,
 }
 
 /// A single node in the dependency tree.
@@ -34,7 +37,7 @@ pub struct DepNode {
 ///
 /// Mix `deps.tree` reports the *requirement* declared in `mix.exs` (e.g.
 /// `~> 1.4`), not the resolved/pinned version. The locked version requires
-/// reading `mix.lock`, which is out of scope for this crate. rebar3 and
+/// reading `mix.lock` (see [`crate::project_lock`]). rebar3 and
 /// gleam report the resolved pinned version. The Mix root line and Mix
 /// path-deps emit no version at all; those cases use `None`. Callers
 /// must handle all three shapes.
@@ -85,6 +88,10 @@ pub enum SourceTag {
     /// Mix's root line emits no source tag and the parser synthesises this
     /// to keep the root-node shape uniform across tools.
     ProjectApp,
+    /// The tool's output names no source for this dependency. `gleam deps
+    /// tree` prints only `name vX.Y.Z`, although Gleam dependencies can come
+    /// from Hex, git, or a local path; `manifest.toml` records which.
+    Unreported,
     /// Verbatim tag string for source tags not yet classified (e.g. a
     /// future Mix `"hex package, override"`).
     Unknown(String),

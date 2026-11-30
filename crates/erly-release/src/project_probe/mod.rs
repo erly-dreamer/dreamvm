@@ -15,7 +15,7 @@
 //!
 //! let text = "my_app\n|-- jason ~> 1.4 (Hex package)\n`-- plug ~> 1.16 (Hex package)\n";
 //! let tree = parse_mix_deps_tree(text).unwrap();
-//! assert_eq!(tree.root.children.len(), 2);
+//! assert_eq!(tree.roots[0].children.len(), 2);
 //! ```
 //!
 //! Run the tool against a live project:
@@ -25,7 +25,7 @@
 //! use erly_release::project_probe::mix_deps_tree;
 //!
 //! let tree = mix_deps_tree(Path::new("/path/to/my_mix_project")).unwrap();
-//! println!("root: {}", tree.root.name);
+//! println!("root: {}", tree.roots[0].name);
 //! ```
 //!
 //! ## Background
@@ -34,7 +34,7 @@
 //! (Erlang), or gleam (Gleam). Each can print its resolved dependency
 //! tree to stdout. Rather than re-implement dependency resolution in
 //! Rust (each tool has its own lockfile format, override rules, and
-//! source-tag grammar), this crate asks the tool itself to resolve and
+//! source-tag grammar), this module asks the tool itself to resolve and
 //! then parses what it prints.
 //!
 //! If you are coming from Rust and have not worked with BEAM build
@@ -57,12 +57,12 @@
 //! - [`ProbeError`] / [`ParseError`] - typed errors for subprocess and
 //!   parse failures.
 //!
-//! ## Related crates
+//! ## Related modules
 //!
-//! - `erly-project` - filesystem-only project discovery (which tool,
-//!   which root, which source files). This crate adds the subprocess
-//!   layer: given a `Project` from `erly-project`, call [`probe_deps`]
-//!   to get its dependency tree.
+//! - [`crate::project`] - filesystem-only project discovery (which tool,
+//!   which root, which source files). This module adds the subprocess
+//!   layer: given a [`Project`] from [`crate::project::detect`], call
+//!   [`probe_deps`] to get its dependency tree.
 //!
 //! ## Runtime stance and limitations
 //!
@@ -94,8 +94,7 @@ pub use types::{DepNode, DepTree, ResolvedDep, SourceTag, ToolKind, VersionSpec}
 // Public re-exports: error types.
 pub use error::{ParseError, ProbeError};
 
-// Public re-export: the project description `probe_deps` takes, so a
-// caller needs no direct `erly-project` dependency to build one.
+// Public re-export: the project description `probe_deps` takes.
 pub use crate::project::Project;
 
 // Public re-exports: subprocess wrappers.

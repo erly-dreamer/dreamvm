@@ -1,4 +1,4 @@
-//! Public data types for `erly-project`.
+//! Public data types for project detection.
 //!
 //! All types are plain data (`Send + Sync + 'static`). No live handles,
 //! no async, no salsa. Callers read these values and drive their own I/O.
@@ -30,8 +30,8 @@ pub struct App {
 ///
 /// We surface *declared* shape (what the manifest says), not *resolved*
 /// shape (what a build / fetch produced). Tool builders that want resolved
-/// versions read the lock file (`erly-project-lock`) or shell out to the
-/// build tool (`erly-project-probe`); this crate reports what is written in
+/// versions read the lock file (`project_lock`) or shell out to the
+/// build tool (`project_probe`); detection reports what is written in
 /// `mix.exs`, `rebar.config`, or `gleam.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dep {
@@ -55,7 +55,7 @@ pub struct Dep {
     pub source: DepSource,
     /// Resolved location on disk, if the dep has been fetched/built.
     ///
-    /// This crate reports declared shape, not resolved shape, so `root` is
+    /// Detection reports declared shape, not resolved shape, so `root` is
     /// always `None` on values returned by [`super::detect`]. The field is
     /// retained because callers that resolve (driving a build, reading
     /// `deps/` or `_build/.../lib/`) populate it on the values they hand
@@ -70,7 +70,7 @@ pub struct Dep {
 /// `project_probe` (`SourceTag`) and `project_lock` (`PackageSource`)
 /// modules, narrowed to what a static scan of the manifest
 /// can determine without resolving. The `Unknown` variant catches source
-/// kinds this crate does not model in detail, so a source a build tool adds
+/// kinds detection does not model in detail, so a source a build tool adds
 /// in a future release surfaces here rather than causing a detection error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepSource {

@@ -86,8 +86,10 @@ pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
 /// `{name} v{version}` for the root.
 ///
 /// The Gleam tree format does not emit source information for dependencies;
-/// only `name vversion` is present. All deps are therefore tagged as
-/// `SourceTag::Hex` because Hex is the only package source Gleam supports.
+/// only `name vversion` is present. Gleam dependencies can come from Hex,
+/// git, or a local path, so every dependency is tagged
+/// [`SourceTag::Unreported`]; `manifest.toml` records the actual source.
+/// The tree always has exactly one root.
 pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     let lines = numbered_lines(text, |l| !l.trim().is_empty());
 
@@ -111,7 +113,9 @@ pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
         children,
     };
 
-    Ok(DepTree { root: root_node })
+    Ok(DepTree {
+        roots: vec![root_node],
+    })
 }
 
 /// Parse the text output of `gleam deps list`.
@@ -270,9 +274,7 @@ fn parse_gleam_dep_line(line: Line<'_>) -> Result<(String, VersionSpec, SourceTa
     };
 
     let (name, version) = parse_name_version(after_prefix, line)?;
-    // Gleam's tree format carries no source information; Hex is the only
-    // package source Gleam supports, so all deps are tagged as Hex.
-    Ok((name, VersionSpec::Pinned(version), SourceTag::Hex))
+    Ok((name, VersionSpec::Pinned(version), SourceTag::Unreported))
 }
 
 /// Strip gleam continuation indent from the start of a line.

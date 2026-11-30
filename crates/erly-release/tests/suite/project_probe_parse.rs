@@ -47,12 +47,11 @@ fn parse_mix_demo_oracle() {
     let text = read_oracle("mix_demo.deps_tree.txt");
     let tree = parse_mix_deps_tree(&text).expect("oracle should parse");
 
-    assert_eq!(tree.root.name, "mix_demo");
+    assert_eq!(tree.roots[0].name, "mix_demo");
     // Direct deps: jason and plug (alphabetical in mix output).
-    assert_eq!(tree.root.children.len(), 2);
+    assert_eq!(tree.roots[0].children.len(), 2);
 
-    let jason = tree
-        .root
+    let jason = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "jason")
@@ -61,8 +60,7 @@ fn parse_mix_demo_oracle() {
     assert!(matches!(jason.source, SourceTag::Hex));
     assert!(jason.children.is_empty(), "jason has no transitive deps");
 
-    let plug = tree
-        .root
+    let plug = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "plug")
@@ -96,13 +94,13 @@ fn parse_rebar3_demo_oracle() {
     let text = read_oracle("rebar3_demo.tree.txt");
     let tree = parse_rebar3_tree(&text).expect("oracle should parse");
 
-    assert_eq!(tree.root.name, "probe_demo");
-    assert_eq!(tree.root.version, VersionSpec::Pinned("0.1.0".into()));
-    assert!(matches!(tree.root.source, SourceTag::ProjectApp));
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert_eq!(tree.roots[0].version, VersionSpec::Pinned("0.1.0".into()));
+    assert!(matches!(tree.roots[0].source, SourceTag::ProjectApp));
 
     // Direct dep: cowboy.
-    assert_eq!(tree.root.children.len(), 1);
-    let cowboy = &tree.root.children[0];
+    assert_eq!(tree.roots[0].children.len(), 1);
+    let cowboy = &tree.roots[0].children[0];
     assert_eq!(cowboy.name, "cowboy");
     assert_eq!(cowboy.version, VersionSpec::Pinned("2.12.0".into()));
     assert!(matches!(cowboy.source, SourceTag::Hex));
@@ -133,26 +131,30 @@ fn parse_gleam_demo_tree_oracle() {
     let text = read_oracle("gleam_demo.deps_tree.txt");
     let tree = parse_gleam_deps_tree(&text).expect("oracle should parse");
 
-    assert_eq!(tree.root.name, "probe_demo");
-    assert_eq!(tree.root.version, VersionSpec::Pinned("1.0.0".into()));
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert_eq!(tree.roots[0].version, VersionSpec::Pinned("1.0.0".into()));
 
     // Total node count: 1 root + 68 dep lines in the oracle = 69 nodes.
     // Packages that appear as transitive deps of multiple parents are counted
     // once per appearance (the tree preserves the tool's view).
     assert_eq!(
-        count_tree_nodes(&tree.root),
+        count_tree_nodes(&tree.roots[0]),
         69,
         "total node count mismatch"
     );
 
     // Direct deps: gleam_stdlib, gleeunit, wisp -- exactly three.
     assert_eq!(
-        tree.root.children.len(),
+        tree.roots[0].children.len(),
         3,
         "root should have exactly 3 direct deps"
     );
 
-    let direct_names: Vec<&str> = tree.root.children.iter().map(|n| n.name.as_str()).collect();
+    let direct_names: Vec<&str> = tree.roots[0]
+        .children
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
     assert!(
         direct_names.contains(&"gleam_stdlib"),
         "gleam_stdlib missing from direct deps"
@@ -166,17 +168,15 @@ fn parse_gleam_demo_tree_oracle() {
         "wisp missing from direct deps"
     );
 
-    let stdlib = tree
-        .root
+    let stdlib = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "gleam_stdlib")
         .expect("gleam_stdlib not found");
     assert_eq!(stdlib.version, VersionSpec::Pinned("0.71.0".into()));
-    assert!(matches!(stdlib.source, SourceTag::Hex));
+    assert!(matches!(stdlib.source, SourceTag::Unreported));
 
-    let gleeunit = tree
-        .root
+    let gleeunit = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "gleeunit")
@@ -190,8 +190,7 @@ fn parse_gleam_demo_tree_oracle() {
     );
     assert_eq!(gleeunit.children[0].name, "gleam_stdlib");
 
-    let wisp = tree
-        .root
+    let wisp = tree.roots[0]
         .children
         .iter()
         .find(|n| n.name == "wisp")

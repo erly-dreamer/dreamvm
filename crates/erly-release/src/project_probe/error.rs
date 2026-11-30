@@ -1,4 +1,4 @@
-//! Error types for `erly-project-probe`.
+//! Error types for the dependency probe.
 
 use std::io;
 use std::path::PathBuf;

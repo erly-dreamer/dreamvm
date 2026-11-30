@@ -122,18 +122,28 @@ pub fn parse_rebar3_tree(text: &str) -> Result<DepTree, ParseError> {
         });
     }
 
-    // rebar3 tree: root line has no indent, then children are indented.
-    // The root is always the project app.
-    let root_node = build_rebar3_tree(&lines, 0)?;
-    Ok(DepTree { root: root_node })
-}
-
-/// Build a DepNode subtree from `lines` starting at `start`.
-/// The first line is the root of this subtree; its children follow.
-fn build_rebar3_tree(lines: &[Line<'_>], start: usize) -> Result<DepNode, ParseError> {
-    let root_depth = rebar3_line_depth(lines[start].text);
-    let (root, _) = build_rebar3_subtree(lines, start, root_depth)?;
-    Ok(root)
+    // rebar3 prints one unindented row per project app
+    // (`rebar_prv_deps_tree:print_deps_tree/3`), each followed by its
+    // indented children.
+    let mut roots = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let depth = rebar3_line_depth(lines[i].text);
+        if depth != 0 {
+            return Err(ParseError {
+                tool: ToolKind::Rebar3,
+                line: lines[i].number,
+                detail: format!(
+                    "expected a project app row at depth 0, got depth {depth}: {:?}",
+                    lines[i].text
+                ),
+            });
+        }
+        let (root, next) = build_rebar3_subtree(&lines, i, 0)?;
+        roots.push(root);
+        i = next;
+    }
+    Ok(DepTree { roots })
 }
 
 /// Build a subtree rooted at `lines[start]` with `root_depth`.

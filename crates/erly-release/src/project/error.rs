@@ -1,4 +1,4 @@
-//! Error type for `erly-project`.
+//! Error type for project detection.
 
 use std::io;
 use std::path::PathBuf;

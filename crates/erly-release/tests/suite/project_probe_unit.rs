@@ -15,15 +15,15 @@ use erly_release::project_probe::{
 fn mix_parse_simple_tree() {
     let input = "my_app\n|-- jason ~> 1.4 (Hex package)\n`-- plug ~> 1.16 (Hex package)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    assert_eq!(tree.root.name, "my_app");
-    assert_eq!(tree.root.children.len(), 2);
+    assert_eq!(tree.roots[0].name, "my_app");
+    assert_eq!(tree.roots[0].children.len(), 2);
 
-    let jason = &tree.root.children[0];
+    let jason = &tree.roots[0].children[0];
     assert_eq!(jason.name, "jason");
     assert_eq!(jason.version, VersionSpec::Requirement("~> 1.4".into()));
     assert!(matches!(jason.source, SourceTag::Hex));
 
-    let plug = &tree.root.children[1];
+    let plug = &tree.roots[0].children[1];
     assert_eq!(plug.name, "plug");
     assert_eq!(plug.version, VersionSpec::Requirement("~> 1.16".into()));
     assert!(matches!(plug.source, SourceTag::Hex));
@@ -38,8 +38,8 @@ fn mix_parse_with_transitives() {
         "    `-- telemetry ~> 0.4.3 or ~> 1.0 (Hex package)\n",
     );
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    assert_eq!(tree.root.children.len(), 1);
-    let plug = &tree.root.children[0];
+    assert_eq!(tree.roots[0].children.len(), 1);
+    let plug = &tree.roots[0].children[0];
     assert_eq!(plug.name, "plug");
     assert_eq!(plug.children.len(), 2);
     assert_eq!(plug.children[0].name, "mime");
@@ -74,9 +74,9 @@ fn mix_root_has_no_version_or_source_tag() {
     // VersionSpec::None and SourceTag::ProjectApp.
     let input = "my_app\n|-- jason ~> 1.4 (Hex package)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    assert_eq!(tree.root.name, "my_app");
-    assert_eq!(tree.root.version, VersionSpec::None);
-    assert!(matches!(tree.root.source, SourceTag::ProjectApp));
+    assert_eq!(tree.roots[0].name, "my_app");
+    assert_eq!(tree.roots[0].version, VersionSpec::None);
+    assert!(matches!(tree.roots[0].source, SourceTag::ProjectApp));
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn mix_git_dep_with_rev_classified_as_git() {
     // pinned. See Elixir `lib/mix/lib/mix/scm/git.ex:15-21`.
     let input = "my_app\n|-- gleam (https://github.com/foo/bar.git - main)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     assert_eq!(dep.name, "gleam");
     match &dep.source {
         SourceTag::Git { url, ref_ } => {
@@ -101,7 +101,7 @@ fn mix_git_dep_without_rev_classified_as_git() {
     // Mix.SCM.Git.format/1 emits the bare redacted URI when no rev is pinned.
     let input = "my_app\n|-- gleam (https://github.com/foo/bar.git)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     match &dep.source {
         SourceTag::Git { url, ref_ } => {
             assert_eq!(url.as_deref(), Some("https://github.com/foo/bar.git"));
@@ -116,7 +116,7 @@ fn mix_git_dep_with_userinfo_redacted_preserved() {
     // Mix already redacts user:password via redact_uri/1; we keep it verbatim.
     let input = "my_app\n|-- gleam (https://****:****@gitlab.com/foo/bar.git - v1)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     match &dep.source {
         SourceTag::Git { url, ref_ } => {
             assert_eq!(
@@ -135,7 +135,7 @@ fn mix_relative_path_dep_still_classified_as_path() {
     // (no URI scheme, contains `/` or `.`) classify as Path.
     let input = "my_app\n|-- local (./deps/local)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     assert_eq!(dep.name, "local");
     match &dep.source {
         SourceTag::Path(p) => assert_eq!(p.to_str(), Some("./deps/local")),
@@ -149,7 +149,7 @@ fn mix_file_uri_source_tag_is_path_not_git() {
     // uses only the git-capable URI schemes handled by redact_uri/1.
     let input = "my_app\n|-- local (file:///tmp/local_dep)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     match &dep.source {
         SourceTag::Path(p) => assert_eq!(p.to_str(), Some("file:///tmp/local_dep")),
         other => panic!("expected Path, got {other:?}"),
@@ -160,7 +160,7 @@ fn mix_file_uri_source_tag_is_path_not_git() {
 fn rebar3_hg_repo_classified_as_hg_not_git() {
     let input = "└─ my_app─0.1.0 (project app)\n   └─ hg_dep─1.0.0 (hg repo)\n";
     let tree = parse_rebar3_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     assert!(
         matches!(dep.source, SourceTag::Hg { .. }),
         "expected Hg, got {:?}",
@@ -177,7 +177,7 @@ fn rebar3_verbose_git_url_populates_source_url() {
     let input = "└─ my_app─0.1.0 (project app)\n   \
         └─ cowboy─2.10.0 (https://github.com/ninenines/cowboy.git)\n";
     let tree = parse_rebar3_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     match &dep.source {
         SourceTag::Git { url, ref_ } => {
             assert_eq!(
@@ -196,7 +196,7 @@ fn rebar3_verbose_scp_style_git_url_populates_source_url() {
     let input = "└─ my_app─0.1.0 (project app)\n   \
         └─ dep─1.0.0 (git@github.com:foo/bar.git)\n";
     let tree = parse_rebar3_tree(input).expect("should parse");
-    let dep = &tree.root.children[0];
+    let dep = &tree.roots[0].children[0];
     match &dep.source {
         SourceTag::Git { url, ref_ } => {
             assert_eq!(url.as_deref(), Some("git@github.com:foo/bar.git"));
@@ -224,12 +224,12 @@ fn rebar3_parse_simple_tree() {
     // Using already-decoded UTF-8 box-drawing chars.
     let input = "└─ probe_demo─0.1.0 (project app)\n   └─ cowboy─2.12.0 (hex package)\n";
     let tree = parse_rebar3_tree(input).expect("should parse");
-    assert_eq!(tree.root.name, "probe_demo");
-    assert_eq!(tree.root.version, VersionSpec::Pinned("0.1.0".into()));
-    assert!(matches!(tree.root.source, SourceTag::ProjectApp));
-    assert_eq!(tree.root.children.len(), 1);
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert_eq!(tree.roots[0].version, VersionSpec::Pinned("0.1.0".into()));
+    assert!(matches!(tree.roots[0].source, SourceTag::ProjectApp));
+    assert_eq!(tree.roots[0].children.len(), 1);
 
-    let cowboy = &tree.root.children[0];
+    let cowboy = &tree.roots[0].children[0];
     assert_eq!(cowboy.name, "cowboy");
     assert_eq!(cowboy.version, VersionSpec::Pinned("2.12.0".into()));
     assert!(matches!(cowboy.source, SourceTag::Hex));
@@ -244,8 +244,8 @@ fn rebar3_parse_with_transitives() {
         "      └─ ranch─1.8.0 (hex package)\n",
     );
     let tree = parse_rebar3_tree(input).expect("should parse");
-    assert_eq!(tree.root.name, "probe_demo");
-    let cowboy = &tree.root.children[0];
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    let cowboy = &tree.roots[0].children[0];
     assert_eq!(cowboy.name, "cowboy");
     assert_eq!(cowboy.children.len(), 2);
     assert_eq!(cowboy.children[0].name, "cowlib");
@@ -260,9 +260,9 @@ fn rebar3_parse_latin1_escaped_input() {
         "   \\x{2514}\\x{2500} cowboy\\x{2500}2.12.0 (hex package)\n",
     );
     let tree = parse_rebar3_tree(input).expect("should parse latin1-escaped input");
-    assert_eq!(tree.root.name, "probe_demo");
-    assert_eq!(tree.root.children.len(), 1);
-    assert_eq!(tree.root.children[0].name, "cowboy");
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert_eq!(tree.roots[0].children.len(), 1);
+    assert_eq!(tree.roots[0].children[0].name, "cowboy");
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn rebar3_parse_with_progress_lines_stripped() {
         "└─ probe_demo─0.1.0 (project app)\n",
     );
     let tree = parse_rebar3_tree(input).expect("should parse");
-    assert_eq!(tree.root.name, "probe_demo");
+    assert_eq!(tree.roots[0].name, "probe_demo");
 }
 
 // ---------------------------------------------------------------------------
@@ -312,14 +312,15 @@ fn rebar3_malformed_branch_prefix_errors_without_stripping_content() {
 fn gleam_tree_parse_simple() {
     let input = "probe_demo v1.0.0\n├── gleam_stdlib v0.71.0\n└── gleeunit v1.9.0\n";
     let tree = parse_gleam_deps_tree(input).expect("should parse");
-    assert_eq!(tree.root.name, "probe_demo");
-    assert_eq!(tree.root.version, VersionSpec::Pinned("1.0.0".into()));
-    assert_eq!(tree.root.children.len(), 2);
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert_eq!(tree.roots[0].version, VersionSpec::Pinned("1.0.0".into()));
+    assert_eq!(tree.roots[0].children.len(), 2);
 
-    let stdlib = &tree.root.children[0];
+    let stdlib = &tree.roots[0].children[0];
     assert_eq!(stdlib.name, "gleam_stdlib");
     assert_eq!(stdlib.version, VersionSpec::Pinned("0.71.0".into()));
-    assert!(matches!(stdlib.source, SourceTag::Hex));
+    // `gleam deps tree` prints no source; a Gleam dep may be Hex, git, or path.
+    assert!(matches!(stdlib.source, SourceTag::Unreported));
 }
 
 #[test]
@@ -330,7 +331,7 @@ fn gleam_tree_parse_with_transitives() {
         "    └── gleam_stdlib v0.71.0\n",
     );
     let tree = parse_gleam_deps_tree(input).expect("should parse");
-    let wisp = &tree.root.children[0];
+    let wisp = &tree.roots[0].children[0];
     assert_eq!(wisp.name, "wisp");
     assert_eq!(wisp.children.len(), 1);
     assert_eq!(wisp.children[0].name, "gleam_stdlib");
@@ -506,15 +507,15 @@ fn rebar3_parse_with_continuation_glyph() {
         "   └─ ranch─1.8.0 (hex package)\n",
     );
     let tree = parse_rebar3_tree(input).expect("should parse tree with │ continuation");
-    assert_eq!(tree.root.name, "probe_demo");
-    assert_eq!(tree.root.children.len(), 2);
+    assert_eq!(tree.roots[0].name, "probe_demo");
+    assert_eq!(tree.roots[0].children.len(), 2);
 
-    let cowboy = &tree.root.children[0];
+    let cowboy = &tree.roots[0].children[0];
     assert_eq!(cowboy.name, "cowboy");
     assert_eq!(cowboy.children.len(), 1);
     assert_eq!(cowboy.children[0].name, "cowlib");
 
-    let ranch = &tree.root.children[1];
+    let ranch = &tree.roots[0].children[1];
     assert_eq!(ranch.name, "ranch");
     assert!(ranch.children.is_empty());
 }
@@ -529,11 +530,11 @@ fn rebar3_parse_with_continuation_glyph_latin1_escaped() {
         "   \\x{2514}\\x{2500} ranch\\x{2500}1.8.0 (hex package)\n",
     );
     let tree = parse_rebar3_tree(input).expect("should parse latin1-escaped tree with │");
-    assert_eq!(tree.root.children.len(), 2);
-    assert_eq!(tree.root.children[0].name, "cowboy");
-    assert_eq!(tree.root.children[0].children.len(), 1);
-    assert_eq!(tree.root.children[0].children[0].name, "cowlib");
-    assert_eq!(tree.root.children[1].name, "ranch");
+    assert_eq!(tree.roots[0].children.len(), 2);
+    assert_eq!(tree.roots[0].children[0].name, "cowboy");
+    assert_eq!(tree.roots[0].children[0].children.len(), 1);
+    assert_eq!(tree.roots[0].children[0].children[0].name, "cowlib");
+    assert_eq!(tree.roots[0].children[1].name, "ranch");
 }
 
 // ---------------------------------------------------------------------------
@@ -549,7 +550,7 @@ fn mix_parse_ansi_override_dep_sets_flag() {
     let ansi_override = "\x1b[1m *override*\x1b[0m";
     let input = format!("my_app\n|-- jason ~> 1.4 (Hex package){ansi_override}\n");
     let tree = parse_mix_deps_tree(&input).expect("should parse ANSI-decorated override dep");
-    let jason = &tree.root.children[0];
+    let jason = &tree.roots[0].children[0];
     assert_eq!(jason.name, "jason");
     assert!(
         jason.is_override,
@@ -576,7 +577,7 @@ fn rebar3_parse_no_dash_separator_errors() {
 fn mix_parse_override_dep_sets_flag() {
     let input = "my_app\n|-- jason ~> 1.4 (Hex package) *override*\n";
     let tree = parse_mix_deps_tree(input).expect("should parse override dep");
-    let jason = &tree.root.children[0];
+    let jason = &tree.roots[0].children[0];
     assert_eq!(jason.name, "jason");
     assert!(
         jason.is_override,
@@ -589,7 +590,7 @@ fn mix_parse_non_override_dep_flag_is_false() {
     let input = "my_app\n|-- jason ~> 1.4 (Hex package)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
     assert!(
-        !tree.root.children[0].is_override,
+        !tree.roots[0].children[0].is_override,
         "non-override dep should have is_override=false"
     );
 }
@@ -599,7 +600,7 @@ fn mix_root_is_override_false() {
     let input = "my_app\n|-- jason ~> 1.4 (Hex package)\n";
     let tree = parse_mix_deps_tree(input).expect("should parse");
     assert!(
-        !tree.root.is_override,
+        !tree.roots[0].is_override,
         "root node is_override should be false"
     );
 }
@@ -750,4 +751,45 @@ fn gleam_rows_need_a_name_and_a_version() {
     parse_gleam_deps_tree("probe_demo v\n").expect_err("root without a version");
     parse_gleam_deps_tree("probe_demo v1.0.0\n\u{251C}\u{2500}\u{2500}  v1.0.0\n")
         .expect_err("dependency without a name");
+}
+
+// ---------------------------------------------------------------------------
+// Several project apps: one root per app
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebar3_multi_app_project_has_one_root_per_app() {
+    // `rebar3 tree` output for a project with `apps/bar` and `apps/foo`; the
+    // project's own dependencies follow the last app row.
+    let input = concat!(
+        "===> Verifying dependencies...\n",
+        "\u{251C}\u{2500} bar\u{2500}0.1.0 (project app)\n",
+        "\u{2514}\u{2500} foo\u{2500}0.1.0 (project app)\n",
+        "   \u{2514}\u{2500} cowboy\u{2500}2.12.0 (hex package)\n",
+    );
+    let tree = parse_rebar3_tree(input).expect("should parse");
+    let names: Vec<&str> = tree.roots.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["bar", "foo"]);
+    assert!(tree.roots.iter().all(|r| r.source == SourceTag::ProjectApp));
+    assert!(tree.roots[0].children.is_empty());
+    assert_eq!(tree.roots[1].children[0].name, "cowboy");
+}
+
+#[test]
+fn rebar3_indented_first_row_errors() {
+    let input = "   \u{2514}\u{2500} cowboy\u{2500}2.12.0 (hex package)\n";
+    let err = parse_rebar3_tree(input).expect_err("no project app row");
+    assert_eq!(err.line, 1);
+}
+
+#[test]
+fn mix_umbrella_has_one_root_per_child_app() {
+    // `mix deps.tree --format=plain` in an umbrella prints a `==> app`
+    // header before each child's tree.
+    let input = "==> bar\nbar\n==> foo\nfoo\n`-- jason ~> 1.4 (Hex package)\n";
+    let tree = parse_mix_deps_tree(input).expect("should parse");
+    let names: Vec<&str> = tree.roots.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["bar", "foo"]);
+    assert!(tree.roots[0].children.is_empty());
+    assert_eq!(tree.roots[1].children[0].name, "jason");
 }
