@@ -57,6 +57,7 @@ TIME_ESTIMATE = re.compile(
     rf"({NUMBER})\s+({UNIT})\s*\]"
 )
 MIN_RUNNING_PERCENT = 99.0
+OTP_ZIP_POLICIES = {"deflated", "boot-beams-stored"}
 
 
 class ReportError(ValueError):
@@ -87,14 +88,18 @@ def _clean_lines(text: str) -> list[str]:
 def _milliseconds(value: str, unit: str) -> float:
     number = float(value)
     if unit == "ns":
-        return number / 1_000_000.0
-    if unit in {"us", "µs", "μs"}:
-        return number / 1_000.0
-    if unit == "ms":
-        return number
-    if unit == "s":
-        return number * 1_000.0
-    raise ReportError(f"unsupported Criterion time unit {unit!r}")
+        milliseconds = number / 1_000_000.0
+    elif unit in {"us", "µs", "μs"}:
+        milliseconds = number / 1_000.0
+    elif unit == "ms":
+        milliseconds = number
+    elif unit == "s":
+        milliseconds = number * 1_000.0
+    else:
+        raise ReportError(f"unsupported Criterion time unit {unit!r}")
+    if not math.isfinite(milliseconds):
+        raise ReportError(f"Criterion time {value} {unit} is not finite")
+    return milliseconds
 
 
 def parse_criterion_estimates(
@@ -162,8 +167,7 @@ def build_report(
 
     if not isinstance(subject, dict):
         raise ReportError("subject provenance must be a JSON object")
-    if subject.get("otp_zip_policy") not in {"deflated", "boot-beams-stored"}:
-        raise ReportError("subject provenance has an unknown or missing otp_zip_policy")
+    _require_zip_policy(subject)
     estimates = parse_criterion_estimates(texts, rows)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -171,6 +175,11 @@ def build_report(
         "criterion_estimates_ms": estimates,
         "subject": subject,
     }
+
+
+def _require_zip_policy(subject: dict[str, Any]) -> None:
+    if subject.get("otp_zip_policy") not in OTP_ZIP_POLICIES:
+        raise ReportError("subject provenance has an unknown or missing otp_zip_policy")
 
 
 def _require_sha256(value: Any, field: str) -> str:
@@ -329,11 +338,9 @@ def _validate_spot_base(report: dict[str, Any]) -> None:
             "production-default spot report must use schema version "
             f"{SPOT_SCHEMA_VERSION}"
         )
-    if set(report.get("rows_ms", {})) != {SPOT_INTEGRATED_ROW} or set(
-        report.get("criterion_estimates_ms", {})
-    ) != {SPOT_INTEGRATED_ROW}:
-        raise ReportError("production-default spot report must contain only its integrated row")
     _validate_criterion_payload(report)
+    if set(report["rows_ms"]) != {SPOT_INTEGRATED_ROW}:
+        raise ReportError("production-default spot report must contain only its integrated row")
     _validate_spot_subject(report["subject"])
 
 
@@ -420,6 +427,88 @@ def _require_consistent_summary(summary: Any, samples: list[float], field: str) 
         actual = _validated_number(summary[name], f"{field} {name}")
         if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
             raise ReportError(f"{field} has an inconsistent {name}")
+
+
+PERF_EVENTS = ("instructions", "cycles", "task-clock")
+RESOURCE_FIELDS = (
+    "wall_ms_median",
+    "minor_faults_median",
+    "major_faults_median",
+    "max_rss_kb",
+)
+
+
+def _validate_perf_evidence(perf: Any, label: str, *, require_repeats: bool) -> None:
+    """Validate parse_perf_stat output; spot evidence must carry every repeat record."""
+
+    allowed = {*PERF_EVENTS, "repeat_observations"}
+    if (
+        not isinstance(perf, dict)
+        or not set(PERF_EVENTS) <= set(perf) <= allowed
+        or (require_repeats and "repeat_observations" not in perf)
+    ):
+        raise ReportError(f"{label} has an invalid shape")
+    for event in PERF_EVENTS:
+        if _validated_number(perf[event], f"{label} {event}") <= 0:
+            raise ReportError(f"{label} {event} must be positive")
+    if "repeat_observations" not in perf:
+        return
+    repeats = perf["repeat_observations"]
+    if (
+        not isinstance(repeats, dict)
+        or not repeats
+        or (require_repeats and set(repeats) != set(PERF_EVENTS))
+        or not set(repeats) <= set(PERF_EVENTS)
+    ):
+        raise ReportError(f"{label} repeat observations have an invalid shape")
+    for event, observations in repeats.items():
+        if not isinstance(observations, list) or not observations:
+            raise ReportError(f"{label} {event} repeat observations must be non-empty")
+        for observation in observations:
+            observation = _require_exact_keys(
+                observation,
+                {"event", "relative_standard_deviation_percent", "running_percent"},
+                f"{label} {event} repeat observation",
+            )
+            raw_event = _require_nonempty_string(
+                observation["event"], f"{label} {event} raw event"
+            )
+            if _logical_perf_event(raw_event) != event:
+                raise ReportError(f"{label} {event} repeat observation changed events")
+            _validated_number(
+                observation["relative_standard_deviation_percent"],
+                f"{label} {event} relative standard deviation",
+            )
+            running = _validated_number(
+                observation["running_percent"], f"{label} {event} running percent"
+            )
+            if not MIN_RUNNING_PERCENT <= running <= 100:
+                raise ReportError(f"{label} {event} has invalid running percent")
+
+
+def _validate_resource_evidence(resources: Any, label: str, repetitions: int) -> None:
+    resources = _require_exact_keys(resources, {"repetitions", *RESOURCE_FIELDS}, label)
+    count = resources["repetitions"]
+    if isinstance(count, bool) or not isinstance(count, int) or count != repetitions:
+        raise ReportError(f"{label} require {repetitions} repetitions")
+    for field in RESOURCE_FIELDS:
+        value = _validated_number(resources[field], f"{label} {field}")
+        if field in {"wall_ms_median", "max_rss_kb"} and value <= 0:
+            raise ReportError(f"{label} {field} must be positive")
+
+
+def _validate_full_evidence(report: dict[str, Any]) -> None:
+    evidence = report.get("full_evidence")
+    if evidence is None:
+        if "full_evidence" in report:
+            raise ReportError("full_evidence must not be null")
+        return
+    evidence = _require_exact_keys(evidence, {"perf", "resources"}, "full evidence")
+    repetitions = report["subject"].get("wall_repetitions")
+    if isinstance(repetitions, bool) or not isinstance(repetitions, int) or repetitions <= 0:
+        raise ReportError("subject wall_repetitions must be a positive integer")
+    _validate_perf_evidence(evidence["perf"], "full evidence perf", require_repeats=False)
+    _validate_resource_evidence(evidence["resources"], "full evidence resources", repetitions)
 
 
 def _validate_wall_payload(report: dict[str, Any]) -> None:
@@ -512,8 +601,10 @@ def decode_report(payload: str) -> dict[str, Any]:
         raise ReportError(f"cold-start report must use schema version {SCHEMA_VERSION}")
     if not isinstance(report.get("subject"), dict):
         raise ReportError("cold-start report is missing its subject")
+    _require_zip_policy(report["subject"])
     _validate_criterion_payload(report)
     _validate_wall_payload(report)
+    _validate_full_evidence(report)
     return report
 
 
@@ -795,6 +886,15 @@ def parse_perf_stat(text: str) -> dict[str, Any]:
                     "running_percent": percentage,
                 }
             )
+    partial = [
+        event
+        for event in expected
+        if event in repeat_observations and len(repeat_observations[event]) != rows[event]
+    ]
+    if partial:
+        raise ReportError(
+            "perf repeat variance is missing for some counted rows: " + ", ".join(partial)
+        )
     not_counted = [
         event for event in expected if rows[event] == 0 and unavailable[event]
     ]
@@ -846,10 +946,13 @@ def add_full_evidence(report: dict[str, Any], perf: str, resources: str) -> dict
         "perf": parse_perf_stat(perf),
         "resources": parse_resource_summary(resources),
     }
-    return decoded
+    return decode_report(encode_report(decoded))
 
 
 def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
+    for field in SPOT_OPTIONAL_FIELDS:
+        if field in report and report[field] is None:
+            raise ReportError(f"production-default spot {field} must not be null")
     diagnostic = report.get("production_diagnostic")
     if diagnostic is not None:
         diagnostic = _require_exact_keys(
@@ -944,6 +1047,12 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
         for sequence, observation in enumerate(observations, 1):
             if not isinstance(observation, dict) or set(observation) != WALL_OBSERVATION_FIELDS:
                 raise ReportError("production-default spot wall observation has an invalid shape")
+            for index_field in ("sequence", "repetition"):
+                index = observation[index_field]
+                if isinstance(index, bool) or not isinstance(index, int):
+                    raise ReportError(
+                        f"production-default spot wall {index_field} must be an integer"
+                    )
             if observation["sequence"] != sequence:
                 raise ReportError("production-default spot wall sequence is not contiguous")
             if observation["row"] != SPOT_PROCESS_ROW:
@@ -962,62 +1071,14 @@ def _validate_spot_optional_payloads(report: dict[str, Any]) -> None:
         evidence = _require_exact_keys(
             evidence, {"perf", "resources"}, "production-default spot full evidence"
         )
-        perf = _require_exact_keys(
-            evidence["perf"],
-            {"instructions", "cycles", "task-clock", "repeat_observations"},
-            "production-default spot perf",
+        _validate_perf_evidence(
+            evidence["perf"], "production-default spot perf", require_repeats=True
         )
-        for event in ("instructions", "cycles", "task-clock"):
-            if _validated_number(perf[event], f"spot perf {event}") <= 0:
-                raise ReportError(f"spot perf {event} must be positive")
-        repeats = _require_exact_keys(
-            perf["repeat_observations"],
-            {"instructions", "cycles", "task-clock"},
-            "production-default spot perf repeat observations",
-        )
-        for event, observations in repeats.items():
-            if not isinstance(observations, list) or not observations:
-                raise ReportError(f"spot perf {event} repeat observations must be non-empty")
-            for observation in observations:
-                observation = _require_exact_keys(
-                    observation,
-                    {"event", "relative_standard_deviation_percent", "running_percent"},
-                    f"spot perf {event} repeat observation",
-                )
-                raw_event = _require_nonempty_string(observation["event"], f"spot perf {event} raw event")
-                if _logical_perf_event(raw_event) != event:
-                    raise ReportError(f"spot perf {event} repeat observation changed events")
-                _validated_number(
-                    observation["relative_standard_deviation_percent"],
-                    f"spot perf {event} relative standard deviation",
-                )
-                running = _validated_number(
-                    observation["running_percent"], f"spot perf {event} running percent"
-                )
-                if not MIN_RUNNING_PERCENT <= running <= 100:
-                    raise ReportError(f"spot perf {event} has invalid running percent")
-        resources = _require_exact_keys(
+        _validate_resource_evidence(
             evidence["resources"],
-            {
-                "repetitions",
-                "wall_ms_median",
-                "minor_faults_median",
-                "major_faults_median",
-                "max_rss_kb",
-            },
             "production-default spot resources",
+            SPOT_REPETITIONS,
         )
-        if resources["repetitions"] != SPOT_REPETITIONS:
-            raise ReportError("production-default spot resources require ten repetitions")
-        for field in (
-            "wall_ms_median",
-            "minor_faults_median",
-            "major_faults_median",
-            "max_rss_kb",
-        ):
-            value = _validated_number(resources[field], f"spot resource {field}")
-            if field in {"wall_ms_median", "max_rss_kb"} and value <= 0:
-                raise ReportError(f"spot resource {field} must be positive")
 
     post_binary = report.get("post_measurement_binary")
     if post_binary is not None:
@@ -1084,8 +1145,8 @@ def add_spot_wall(
     checked: list[dict[str, Any]] = []
     samples: list[float] = []
     for sequence, observation in enumerate(observations, 1):
-        if not isinstance(observation, dict):
-            raise ReportError("production-default spot wall observation must be an object")
+        if not isinstance(observation, dict) or set(observation) != WALL_OBSERVATION_FIELDS:
+            raise ReportError("production-default spot wall observation has an invalid shape")
         elapsed = _non_negative_number(
             observation.get("milliseconds"), f"spot wall observation {sequence}"
         )
@@ -1129,7 +1190,7 @@ def add_spot_binary_verification(report: dict[str, Any], binary: Path) -> dict[s
     try:
         path = binary.resolve(strict=True)
         payload = path.read_bytes()
-        size = path.stat().st_size
+        size = len(payload)
     except OSError as error:
         raise ReportError(f"cannot verify post-measurement binary: {error}") from error
     decoded["post_measurement_binary"] = {

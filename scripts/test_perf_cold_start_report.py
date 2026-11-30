@@ -134,6 +134,12 @@ class CriterionParserTests(unittest.TestCase):
             parse_criterion_estimates([output], [ROWS[0]])
 
 
+class CriterionOverflowTests(unittest.TestCase):
+    def test_overflowing_estimates_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ReportError, "not finite"):
+            parse_criterion_rows([row(ROWS[0], "1", "2", "1e999", "s")], [ROWS[0]])
+
+
 class ReportTests(unittest.TestCase):
     def test_report_round_trip(self) -> None:
         output = row(ROWS[0], "1", "2", "3", "ms")
@@ -202,6 +208,12 @@ class ReportTests(unittest.TestCase):
 
 
 class ProductionDefaultSpotTests(unittest.TestCase):
+    def test_decode_requires_a_known_otp_zip_policy(self) -> None:
+        report = build_report([row(ROWS[0], "1", "2", "3", "ms")], [ROWS[0]], subject())
+        del report["subject"]["otp_zip_policy"]
+        with self.assertRaisesRegex(ReportError, "otp_zip_policy"):
+            decode_report(encode_report(report))
+
     def fixture(self, name: str) -> str:
         return (FIXTURES / name).read_text(encoding="utf-8")
 
@@ -374,6 +386,42 @@ class ProductionDefaultSpotTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReportError, "top-level shape"):
             decode_spot_report(encode_report(historical))
+
+    def test_non_mapping_rows_are_typed_errors(self) -> None:
+        for field in ("rows_ms", "criterion_estimates_ms"):
+            report = self.base()
+            report[field] = 7
+            with self.assertRaisesRegex(ReportError, field):
+                decode_spot_report(encode_report(report))
+
+    def test_wall_indices_must_be_integers(self) -> None:
+        for field in ("sequence", "repetition"):
+            report = self.complete()
+            report["production_wall"]["observations"][1][field] = 2.0
+            with self.assertRaisesRegex(ReportError, f"{field} must be an integer"):
+                decode_spot_report(encode_report(report), complete=True)
+        report = self.complete()
+        report["production_wall"]["observations"][0]["sequence"] = True
+        with self.assertRaisesRegex(ReportError, "sequence must be an integer"):
+            decode_spot_report(encode_report(report), complete=True)
+
+    def test_null_sections_are_rejected(self) -> None:
+        report = self.complete()
+        report["production_wall"] = None
+        with self.assertRaisesRegex(ReportError, "production_wall must not be null"):
+            decode_spot_report(encode_report(report), complete=True)
+
+    def test_wall_constructor_rejects_extra_observation_fields(self) -> None:
+        observations = parse_wall_observations_tsv(self.fixture("wall.tsv"))
+        observations[0]["extra"] = 1
+        base = add_spot_diagnostic(self.base(), self.fixture("diagnostic.jsonl"))
+        with self.assertRaisesRegex(ReportError, "invalid shape"):
+            add_spot_wall(base, observations)
+
+    def test_spot_perf_rows_without_repeat_variance_are_rejected(self) -> None:
+        perf = self.fixture("perf.csv") + "5,,cpu_atom/instructions/u,1000000,100.00,\n"
+        with self.assertRaisesRegex(ReportError, "repeat variance is missing"):
+            parse_perf_stat(perf)
 
 
 def trace_event(target: str, **fields: object) -> str:
@@ -626,6 +674,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(set(report["full_evidence"]), {"perf", "resources"})
         self.assertEqual(report["full_evidence"]["resources"]["max_rss_kb"], 99.0)
         self.assertEqual(decode_report(encode_report(report)), report)
+
+    def test_present_full_evidence_is_validated_on_decode(self) -> None:
+        perf = "\n".join(
+            [
+                "100,,instructions:u,1000,100.00,",
+                "200,,cycles:u,1000,100.00,",
+                "10,msec,task-clock:u,1000,100.00,",
+            ]
+        )
+        resources = (
+            '{"repetitions":3,"wall_ms_median":4.5,'
+            '"minor_faults_median":6,"major_faults_median":0,"max_rss_kb":99}'
+        )
+        report = add_full_evidence(self.report(), perf, resources)
+        report["full_evidence"]["perf"]["cycles"] = -1
+        with self.assertRaisesRegex(ReportError, "finite non-negative"):
+            decode_report(encode_report(report))
+        report = add_full_evidence(self.report(), perf, resources)
+        report["full_evidence"]["resources"] = None
+        with self.assertRaisesRegex(ReportError, "invalid shape"):
+            decode_report(encode_report(report))
+        with self.assertRaisesRegex(ReportError, "require 3 repetitions"):
+            add_full_evidence(
+                self.report(), perf, resources.replace('"repetitions":3', '"repetitions":4')
+            )
 
 
 if __name__ == "__main__":
