@@ -579,8 +579,7 @@ pub(crate) fn render_expected_values<'a, E: 'a>(
 /// Parse the `[tools] erlang = "X.Y"` line from `mise.toml` in the workspace
 /// root and return the version string (e.g. `"28.3"`).
 ///
-/// Uses a minimal regex-free parse: look for a line matching
-/// `erlang = "<version>"` in the `[tools]` section.
+/// Reads `mise.toml` as TOML and takes `[tools].erlang`.
 pub(crate) fn read_pinned_otp_version(workspace_root: &Path) -> Result<String, String> {
     let mise_path = workspace_root.join("mise.toml");
     let text = std::fs::read_to_string(&mise_path)

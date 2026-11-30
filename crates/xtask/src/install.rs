@@ -38,9 +38,8 @@
 //! `erts/etc/unix/start_erl.src` which reads: `read -r ERTS_VSN VSN _ < "$DataFile"`.
 //!
 //! DREAM sets `<erts_vsn>` to the ERTS version that ships with the pinned
-//! OTP (read from the mise install tree at
-//! `~/.local/share/mise/installs/erlang/<otp_vsn>/releases/start_erl.data`)
-//! and `<release_vsn>` to the DREAM release version.
+//! OTP (the pair recorded in `dreamvm_host_runtime::config_pins`) and
+//! `<release_vsn>` to the DREAM release version.
 //!
 //! ## `releases/<vsn>/OTP_VERSION`
 //!
@@ -153,19 +152,96 @@ fn workspace_version() -> Result<String, String> {
 }
 
 fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
-    // Locate the release binary.
+    check_release_label(vsn)?;
+    // Resolve every input before the first write, so a missing binary, shim or
+    // version leaves the install root untouched.
     let bin_src = locate_release_binary()?;
-
-    // Resolve pinned OTP version from mise.toml.
+    let epmd_shim_src = locate_epmd_shim()?;
     let otp_vsn = read_mise_otp_version()?;
-    // Derive ERTS version for the pinned OTP from the mise install tree.
-    let erts_vsn = erts_vsn_for_otp(&otp_vsn);
+    let erts_vsn = erts_vsn_for_otp(&otp_vsn)?;
 
-    // Install root: <prefix>/<vsn>/
     let root = prefix.join(vsn);
     eprintln!("install: root = {}", root.display());
+    install_release(&root, vsn, &otp_vsn, &erts_vsn, &bin_src, &epmd_shim_src)?;
 
-    // Create directory tree.
+    eprintln!();
+    eprintln!("install: DREAM {vsn} installed at {}", root.display());
+    eprintln!(
+        "install: to use: export PATH=\"{}:$PATH\"",
+        root.join("bin").display()
+    );
+    Ok(())
+}
+
+/// Check both source files, then publish the tree. Nothing is written when an
+/// input is unusable; a later failure names its step and the state it left.
+fn install_release(
+    root: &Path,
+    vsn: &str,
+    otp_vsn: &str,
+    erts_vsn: &str,
+    bin_src: &Path,
+    epmd_shim_src: &Path,
+) -> Result<(), String> {
+    require_readable_file(bin_src, "release binary")?;
+    require_readable_file(epmd_shim_src, "epmd shim")?;
+    let mut step = "creating the directory tree";
+    publish_tree(
+        root,
+        vsn,
+        otp_vsn,
+        erts_vsn,
+        bin_src,
+        epmd_shim_src,
+        &mut step,
+    )
+    .map_err(|e| {
+        format!(
+            "install failed while {step}: {e}\n\
+             {} may be partially populated; fix the cause and rerun the install",
+            root.display()
+        )
+    })
+}
+
+/// A source must be a regular file this process can read, so a directory or
+/// unreadable file is refused before the first write rather than mid-publish.
+fn require_readable_file(path: &Path, what: &str) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("{what} {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{what} {} is not a regular file", path.display()));
+    }
+    fs::File::open(path).map_err(|e| format!("{what} {} is not readable: {e}", path.display()))?;
+    Ok(())
+}
+
+/// The release label becomes one directory name and the `start_erl.data`
+/// release field, so it must be a single non-empty token with no separators.
+fn check_release_label(vsn: &str) -> Result<(), String> {
+    let bad = vsn.is_empty()
+        || vsn == "."
+        || vsn == ".."
+        || vsn
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_whitespace());
+    if bad {
+        return Err(format!(
+            "invalid release version {vsn:?}: it must be one non-empty token with no \
+             path separators or whitespace"
+        ));
+    }
+    Ok(())
+}
+
+fn publish_tree(
+    root: &Path,
+    vsn: &str,
+    otp_vsn: &str,
+    erts_vsn: &str,
+    bin_src: &Path,
+    epmd_shim_src: &Path,
+    step: &mut &'static str,
+) -> Result<(), String> {
     let bin_dir = root.join("bin");
     let erts_bin_dir = root.join(format!("erts-{erts_vsn}")).join("bin");
     let releases_dir = root.join("releases");
@@ -179,9 +255,9 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
     // 1. Install the binary under its real name. The executable then creates
     //    its own compatibility links, keeping this layout on the same
     //    canonical basename list as `dreamvm link`.
+    *step = "copying the dreamvm launcher (the previous launcher may be replaced)";
     let dreamvm_dst = bin_dir.join("dreamvm");
-    let legacy_layout = !dreamvm_dst.exists();
-    fs::copy(&bin_src, &dreamvm_dst).map_err(|e| {
+    fs::copy(bin_src, &dreamvm_dst).map_err(|e| {
         format!(
             "cannot copy {} -> {}: {e}",
             bin_src.display(),
@@ -195,13 +271,14 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
         dreamvm_dst.display()
     );
 
-    prepare_legacy_compat_entries(&bin_dir, &dreamvm_dst, legacy_layout)?;
+    *step = "creating compatibility links in bin/";
+    remove_superseded_erl(&bin_dir, &dreamvm_dst)?;
     install_compat_links(&dreamvm_dst, &bin_dir)?;
 
     // 2. Copy the epmd shim script to bin/epmd.
-    let epmd_shim_src = locate_epmd_shim()?;
+    *step = "copying the epmd shim";
     let epmd_dst = bin_dir.join("epmd");
-    fs::copy(&epmd_shim_src, &epmd_dst).map_err(|e| format!("cannot copy epmd shim: {e}"))?;
+    fs::copy(epmd_shim_src, &epmd_dst).map_err(|e| format!("cannot copy epmd shim: {e}"))?;
     set_executable(&epmd_dst)?;
     eprintln!(
         "install: epmd shim {} -> {}",
@@ -211,6 +288,7 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
 
     // 3. erts-<erts_vsn>/bin/: symlinks back into ../../../bin/.
     //    OTP boot scripts look at $ROOTDIR/erts-<erts_vsn>/bin/erl.
+    *step = "linking erts-*/bin entries";
     for name in ["erl", "erlc", "epmd"] {
         let target = PathBuf::from("../../bin").join(name);
         let dst = erts_bin_dir.join(name);
@@ -222,73 +300,33 @@ fn run_install(prefix: &Path, vsn: &str) -> Result<(), String> {
     //    emulator binary and boot script.  Format: "<erts_vsn> <release_vsn>\n".
     //    OTP reference: erts/etc/common/erlexec.c get_start_erl_data();
     //    erts/etc/unix/start_erl.src `read -r ERTS_VSN VSN _ < "$DataFile"`.
+    *step = "writing the release metadata files";
     let start_erl_data_file = releases_dir.join("start_erl.data");
-    let start_erl_content = format!("{erts_vsn} {vsn}\n");
-    fs::write(&start_erl_data_file, &start_erl_content)
+    fs::write(&start_erl_data_file, format!("{erts_vsn} {vsn}\n"))
         .map_err(|e| format!("cannot write start_erl.data: {e}"))?;
     eprintln!("install: {}", start_erl_data_file.display());
 
     // 5. releases/<vsn>/OTP_VERSION -- read by mix, kerl, mise, and asdf to
     //    discover the OTP version.  Content: the pinned OTP version string
-    //    followed by a single newline (e.g. "29.0.5\n"), matching the format
+    //    followed by a single newline (e.g. "29.1.2\n"), matching the format
     //    written by OTP's own build system.
     let otp_version_file = releases_vsn_dir.join("OTP_VERSION");
-    let otp_version_content = format!("{otp_vsn}\n");
-    fs::write(&otp_version_file, &otp_version_content)
+    fs::write(&otp_version_file, format!("{otp_vsn}\n"))
         .map_err(|e| format!("cannot write OTP_VERSION: {e}"))?;
     eprintln!("install: {}", otp_version_file.display());
-
-    // Summary.
-    eprintln!();
-    eprintln!("install: DREAM {vsn} installed at {}", root.display());
-    eprintln!(
-        "install: to use: export PATH=\"{}:$PATH\"",
-        bin_dir.display()
-    );
     Ok(())
 }
 
-/// Remove entries created by the older hybrid installer before asking the
-/// current binary to create its canonical compatibility links.
+/// Remove a regular `bin/erl` that is a copy of the binary being installed.
 ///
-/// The old installer copied the DREAM binary to `bin/erl` and symlinked some
-/// other names to a system OTP. A tree with no `bin/dreamvm` has the old owned
-/// shape and is migrated. In an existing current layout, a regular `bin/erl`
-/// is removed only when its bytes match the binary being installed. Other
-/// regular files remain a hard error in `dreamvm link`.
-fn prepare_legacy_compat_entries(
-    bin_dir: &Path,
-    dreamvm: &Path,
-    legacy_layout: bool,
-) -> Result<(), String> {
-    let legacy_erl = bin_dir.join("erl");
-    if legacy_erl.is_file() && !legacy_erl.is_symlink() {
-        // Before `bin/dreamvm` existed, this installer owned a regular
-        // `bin/erl` containing the DREAM binary. Remove that known legacy
-        // shape even across version upgrades; otherwise remove a regular file
-        // only when it is byte-identical to the binary just installed.
-        if legacy_layout || files_equal(&legacy_erl, dreamvm)? {
-            fs::remove_file(&legacy_erl).map_err(|e| {
-                format!(
-                    "cannot remove legacy DREAM binary {}: {e}",
-                    legacy_erl.display()
-                )
-            })?;
-        }
-    }
-
-    // Remove only symlinks made by the former best-effort system-tool graft;
-    // preserve regular files. All three are DREAM entries now, and
-    // install_compat_links recreates them against the current executable.
-    for name in ["run_erl", "to_erl", "erl_call"] {
-        let path = bin_dir.join(name);
-        if path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            fs::remove_file(&path)
-                .map_err(|e| format!("cannot remove legacy symlink {}: {e}", path.display()))?;
-        }
+/// The older installer published the DREAM binary under that name. Any other
+/// regular file is the operator's and stays; `dreamvm link` then reports it.
+/// Symlinks are replaced by that same link command.
+fn remove_superseded_erl(bin_dir: &Path, dreamvm: &Path) -> Result<(), String> {
+    let erl = bin_dir.join("erl");
+    if erl.is_file() && !erl.is_symlink() && files_equal(&erl, dreamvm)? {
+        fs::remove_file(&erl)
+            .map_err(|e| format!("cannot remove old DREAM binary {}: {e}", erl.display()))?;
     }
     Ok(())
 }
@@ -307,8 +345,9 @@ fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
     Ok(left_bytes == right_bytes)
 }
 
-/// Delegate compatibility-link creation to the installed executable. This
-/// makes `dreamvm-cli::link_cmd::COMPAT_BASENAMES` the sole basename list.
+/// Delegate compatibility-link creation to the installed executable. Its
+/// `link` command takes the basename list from `dreamvm-host-runtime`
+/// (`DREAM_COMPAT_COMMANDS`), so it is not duplicated here.
 fn install_compat_links(dreamvm: &Path, bin_dir: &Path) -> Result<(), String> {
     let status = Command::new(dreamvm)
         .args(["link", "--force"])
@@ -324,10 +363,8 @@ fn install_compat_links(dreamvm: &Path, bin_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Read the pinned OTP version from `mise.toml` in the workspace root.
-///
-/// Parses the `erlang = "<vsn>"` line in the `[tools]` section without
-/// pulling in a TOML parser (keeping xtask deps minimal).
+/// Read the pinned OTP version from `mise.toml` in the workspace root (the
+/// `[tools].erlang` entry, parsed as TOML by `read_pinned_otp_version`).
 ///
 /// OTP reference: the pinned version is the canonical reference implementation
 /// for DREAM's differential tests (ADR 0008); `mise.toml` is the single source
@@ -336,54 +373,24 @@ pub(crate) fn read_mise_otp_version() -> Result<String, String> {
     read_pinned_otp_version(&workspace_root()?)
 }
 
-/// Derive the ERTS version for the given OTP version.
+/// The ERTS version that ships with the given OTP release.
 ///
-/// Reads `releases/start_erl.data` from the mise install tree for the OTP
-/// version to get the authoritative ERTS version.  Falls back to an inline
-/// table for known OTP releases when the mise install tree is not present.
+/// Only the `mise.toml`-pinned release is known: its OTP/ERTS pair lives once in
+/// `dreamvm_host_runtime::config_pins`. Any other release is an error, because a
+/// guessed ERTS directory name would silently break `start_erl.data` boot paths.
 ///
-/// OTP reference: `erts/etc/unix/start_erl.src` reads
-/// `read -r ERTS_VSN VSN _ < "$DataFile"` where `DataFile` is
-/// `$ROOTDIR/releases/start_erl.data`.  The ERTS version drives the
-/// `$ROOTDIR/erts-<ERTS_VSN>/bin/erlexec` path used at boot.
-pub(crate) fn erts_vsn_for_otp(otp_vsn: &str) -> String {
-    // Try to read from the mise install tree first -- authoritative.
-    if let Ok(home) = std::env::var("HOME") {
-        let data_file = PathBuf::from(&home)
-            .join(".local/share/mise/installs/erlang")
-            .join(otp_vsn)
-            .join("releases/start_erl.data");
-        if let Ok(content) = fs::read_to_string(&data_file)
-            && let Some(erts) = content.split_whitespace().next()
-            && !erts.is_empty()
-        {
-            return erts.to_string();
-        }
-    }
-
-    // Fall back to the inline table for known OTP releases.
-    // Source: `erts/etc/unix/start_erl.src` in the OTP source tree at
-    // `~/github/erlang/otp` pinned to the tagged release.
-    // Verified: `cat ~/.local/share/mise/installs/erlang/<vsn>/releases/start_erl.data`
-    match otp_vsn {
-        v if v.starts_with("29.") => "17.0.1".to_string(),
-        v if v.starts_with("28.") => "16.0".to_string(),
-        v if v.starts_with("27.") => "15.0".to_string(),
-        v if v.starts_with("26.") => "14.0".to_string(),
-        _ => {
-            // Unknown OTP version: derive a best-guess ERTS version from the
-            // OTP major.  This will be wrong for precise paths but is better
-            // than failing -- callers that need precision should ensure the
-            // mise install tree is present.
-            let major: u32 = otp_vsn
-                .split('.')
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(29);
-            // OTP 29 = ERTS 17; each OTP major increments ERTS major by ~1.
-            let erts_major = major.saturating_sub(12);
-            format!("{erts_major}.0")
-        }
+/// OTP reference: `erts/etc/unix/start_erl.src` reads the first token of
+/// `$ROOTDIR/releases/start_erl.data` as the ERTS version and boots through
+/// `$ROOTDIR/erts-<ERTS_VSN>/bin/erlexec`.
+pub(crate) fn erts_vsn_for_otp(otp_vsn: &str) -> Result<String, String> {
+    use dreamvm_host_runtime::config_pins::{PINNED_ERTS_VERSION, PINNED_OTP_VERSION};
+    if otp_vsn == PINNED_OTP_VERSION {
+        Ok(PINNED_ERTS_VERSION.to_owned())
+    } else {
+        Err(format!(
+            "mise.toml pins OTP {otp_vsn}, but the installer only knows the ERTS version for \
+             OTP {PINNED_OTP_VERSION}; update `dreamvm_host_runtime::config_pins` with the bump"
+        ))
     }
 }
 
@@ -466,68 +473,81 @@ fn set_executable(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn legacy_hybrid_entries_are_removed_without_touching_regular_helpers() {
+    fn bin_with(dreamvm: &[u8], erl: &[u8]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let root = tempfile::TempDir::new().expect("temp install root");
         let bin = root.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        let dreamvm = bin.join("dreamvm");
-        fs::write(&dreamvm, b"new dreamvm").unwrap();
-        fs::write(bin.join("erl"), b"old dreamvm").unwrap();
-        std::os::unix::fs::symlink("/system/run_erl", bin.join("run_erl")).unwrap();
-        fs::write(bin.join("to_erl"), b"operator-owned helper").unwrap();
+        let dreamvm_path = bin.join("dreamvm");
+        fs::write(&dreamvm_path, dreamvm).unwrap();
+        fs::write(bin.join("erl"), erl).unwrap();
+        (root, bin, dreamvm_path)
+    }
 
-        prepare_legacy_compat_entries(&bin, &dreamvm, true).unwrap();
-
+    #[test]
+    fn a_regular_erl_is_removed_only_when_it_is_a_copy_of_the_new_binary() {
+        let (_root, bin, dreamvm) = bin_with(b"dreamvm", b"dreamvm");
+        remove_superseded_erl(&bin, &dreamvm).unwrap();
         assert!(!bin.join("erl").exists());
-        assert!(bin.join("run_erl").symlink_metadata().is_err());
+
+        let (_root, bin, dreamvm) = bin_with(b"dreamvm", b"operator-owned erl");
+        remove_superseded_erl(&bin, &dreamvm).unwrap();
+        assert_eq!(fs::read(bin.join("erl")).unwrap(), b"operator-owned erl");
+    }
+
+    #[test]
+    fn symlinked_entries_are_left_for_the_link_command() {
+        let (_root, bin, dreamvm) = bin_with(b"dreamvm", b"x");
+        fs::remove_file(bin.join("erl")).unwrap();
+        std::os::unix::fs::symlink("/system/erl", bin.join("erl")).unwrap();
+        std::os::unix::fs::symlink("/system/run_erl", bin.join("run_erl")).unwrap();
+        remove_superseded_erl(&bin, &dreamvm).unwrap();
+        assert!(bin.join("erl").symlink_metadata().is_ok());
+        assert!(bin.join("run_erl").symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn an_unusable_shim_leaves_an_existing_install_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join("0.1.0");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::write(root.join("bin/dreamvm"), b"previous launcher").unwrap();
+        let launcher = dir.path().join("new-dreamvm");
+        fs::write(&launcher, b"new launcher").unwrap();
+        let shim_dir = dir.path().join("epmd_shim.sh");
+        fs::create_dir(&shim_dir).unwrap();
+
+        let err = install_release(&root, "0.1.0", "29.1.2", "17.1.1", &launcher, &shim_dir)
+            .expect_err("a directory is not a shim");
+        assert!(err.contains("not a regular file"), "{err}");
         assert_eq!(
-            fs::read(bin.join("to_erl")).unwrap(),
-            b"operator-owned helper"
+            fs::read(root.join("bin/dreamvm")).unwrap(),
+            b"previous launcher"
         );
     }
 
     #[test]
-    fn current_layout_preserves_a_different_regular_erl() {
-        let root = tempfile::TempDir::new().expect("temp install root");
-        let bin = root.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        let dreamvm = bin.join("dreamvm");
-        fs::write(&dreamvm, b"dreamvm").unwrap();
-        fs::write(bin.join("erl"), b"operator-owned erl").unwrap();
-
-        prepare_legacy_compat_entries(&bin, &dreamvm, false).unwrap();
-
-        assert_eq!(fs::read(bin.join("erl")).unwrap(), b"operator-owned erl");
+    fn bad_release_labels_are_refused_by_the_install_command_before_any_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for bad in ["a/b", "..", "a b"] {
+            let args = [
+                "--prefix".to_owned(),
+                dir.path().display().to_string(),
+                "--vsn".to_owned(),
+                bad.to_owned(),
+            ];
+            let err = cmd_install(&args).expect_err("bad label");
+            assert!(err.contains("invalid release version"), "{bad:?}: {err}");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     // --- erts_vsn_for_otp ---
 
-    /// OTP 29.x maps to ERTS 17.0.1 (the version shipping with OTP 29.0.1).
-    ///
-    /// Verified: `cat ~/.local/share/mise/installs/erlang/29.0.1/releases/start_erl.data`
-    /// outputs `17.0.1 29`.
-    /// OTP source: `erts/etc/unix/start_erl.src` reads the first whitespace-
-    /// separated token as ERTS_VSN.
     #[test]
-    fn erts_vsn_for_otp_29_is_17_0_1() {
-        // Read from the mise install tree if present; otherwise rely on the
-        // inline fallback table.  The assertion covers both paths.
-        let erts = erts_vsn_for_otp("29.0.1");
-        assert_eq!(erts, "17.0.1", "OTP 29.0.1 must map to ERTS 17.0.1");
-    }
-
-    /// OTP 28.x falls back to ERTS 16.x when the mise install is absent.
-    #[test]
-    fn erts_vsn_for_otp_28_fallback_starts_with_16() {
-        // We cannot guarantee OTP 28 is installed in the mise tree, so we
-        // test the fallback table directly by using a version we know is not
-        // installed (a synthetic patch that will never exist in the tree).
-        let erts = erts_vsn_for_otp("28.999.999");
-        assert!(
-            erts.starts_with("16."),
-            "OTP 28.x fallback must start with 16, got {erts}"
-        );
+    fn the_pinned_otp_maps_to_its_exact_erts_and_others_are_refused() {
+        assert_eq!(erts_vsn_for_otp("29.1.2").as_deref(), Ok("17.1.1"));
+        let err = erts_vsn_for_otp("29.0.1").expect_err("unpinned release");
+        assert!(err.contains("29.0.1"), "{err}");
     }
 
     // --- OTP_VERSION file content ---

@@ -135,7 +135,14 @@ subsequent `dreamvm build` runs.
   `$HOME/.local/share/dream/<version>/` by default) when testing OTP-shaped
   `bin/` and `erts-*/bin/` layouts with `include_erts: false`. See
   [Mix releases](../reference/operations/mix-releases.md) for the complete
-  release contract.
+  release contract. `--vsn <label>` replaces the default (the workspace
+  version) and must be a single token without `/`, `\`, or whitespace, because
+  it names the install directory and the release field in `start_erl.data`. The
+  command checks the release binary, the `epmd` shim, and the pinned versions
+  before writing anything. A failure after that reports the step that failed
+  and that the tree may be partially populated; fix the cause and rerun it.
+  It leaves a regular `bin/erl` it did not install alone, and `dreamvm link`
+  then reports it.
 - **Running `epmd`:** the installed `bin/epmd` forwards to an external daemon.
   It uses `$ERL_EPMD_PATH` when set, then the first `epmd` on `PATH`, then the
   newest Erlang that mise has installed. It never selects itself.
