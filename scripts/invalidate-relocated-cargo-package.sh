@@ -31,7 +31,9 @@ if [[ ! -d "$target_dir" ]]; then
     echo "error: Cargo target directory does not exist: $target_dir" >&2
     exit 1
 fi
-if [[ "$pending_marker" != "$target_dir/"* ]]; then
+# Compare resolved paths so `..` components and symlinks cannot place the
+# marker outside the target.
+if [[ "$(realpath -m -- "$pending_marker")" != "$(realpath -m -- "$target_dir")/"* ]]; then
     echo "error: pending marker must be inside the Cargo target: $pending_marker" >&2
     exit 1
 fi

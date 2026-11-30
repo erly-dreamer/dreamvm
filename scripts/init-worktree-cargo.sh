@@ -44,7 +44,8 @@ if [ ! -f "${GIT_PATH}" ]; then
     exit 0
 fi
 
-# Derive a unique, stable name from the worktree directory.  Route the
+# Derive a stable name from the worktree directory (worktree directory names
+# must be unique per user, as the target path is built from the name alone).  Route the
 # target-dir onto the on-disk home filesystem, NOT /tmp: /tmp is a tmpfs
 # (RAM-backed), and a full workspace target is ~40-60G, so building there
 # eats active memory and a few parallel agents can exhaust it.  The home fs
@@ -84,8 +85,9 @@ target-dir = "${TARGET_DIR}"
 
 [env]
 # Keep test and tool scratch space off RAM-backed /tmp. Direct cargo commands
-# inherit this setting; the justfile applies the same policy in every checkout.
-TMPDIR = "${TMP_DIR}"
+# inherit this setting, overriding any TMPDIR already in the environment; the
+# justfile applies the same policy in every checkout.
+TMPDIR = { value = "${TMP_DIR}", force = true }
 EOF
 
 # Mark the file skip-worktree in the local worktree index so that
@@ -94,8 +96,8 @@ EOF
 # commands overwrite it). This is a local-only index
 # flag; it does not affect other checkouts or the committed file on main.
 # update-index applies one marking mode per call, so clear and set separately.
-git -C "${REPO_ROOT}" update-index --no-assume-unchanged .cargo/config.toml 2>/dev/null || true
-git -C "${REPO_ROOT}" update-index --skip-worktree .cargo/config.toml 2>/dev/null || true
+git -C "${REPO_ROOT}" update-index --no-assume-unchanged .cargo/config.toml
+git -C "${REPO_ROOT}" update-index --skip-worktree .cargo/config.toml
 
 # Keep the writer and the pre-build check on one contract. This catches a
 # future naming/path change here before an agent starts compiling.

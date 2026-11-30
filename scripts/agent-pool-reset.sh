@@ -83,7 +83,7 @@ target-dir = "$slot_target"
 xtask = "run --quiet -p xtask --"
 
 [env]
-TMPDIR = "$slot_tmp"
+TMPDIR = { value = "$slot_tmp", force = true }
 EOF
     git update-index --no-assume-unchanged .cargo/config.toml
     git update-index --skip-worktree .cargo/config.toml
@@ -200,6 +200,11 @@ for key in "${!foreign_build_packages[@]}"; do
         "$slot_target/$profile/build/$package"
     do
         [[ -d "$artifact_dir" ]] || continue
+        # Cargo names these `<package>-<16 hex digits>`; a longer package name
+        # sharing the prefix (`<package>-other-<hash>`) is not this package.
+        if [[ "$artifact_dir" != */"$package" ]]; then
+            [[ "${artifact_dir##*/}" =~ ^"$package"-[0-9a-f]{16}$ ]] || continue
+        fi
         find "$artifact_dir" -mindepth 1 -delete
         rmdir "$artifact_dir"
     done

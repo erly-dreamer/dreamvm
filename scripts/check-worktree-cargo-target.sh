@@ -81,6 +81,12 @@ configured_tmp="$(awk '
         value = $0
         sub(/^[^=]*=[[:space:]]*/, "", value)
         sub(/[[:space:]]*#.*/, "", value)
+        # Accept both `TMPDIR = "dir"` and `TMPDIR = { value = "dir", force = true }`.
+        if (value ~ /^\{/) {
+            if (!match(value, /value[[:space:]]*=[[:space:]]*"[^"]*"/)) exit
+            value = substr(value, RSTART, RLENGTH)
+            sub(/^[^=]*=[[:space:]]*/, "", value)
+        }
         gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", value)
         print value
         exit

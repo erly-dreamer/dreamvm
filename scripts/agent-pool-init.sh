@@ -74,7 +74,7 @@ target-dir = "$slot_target"
 xtask = "run --package xtask --"
 
 [env]
-TMPDIR = "$slot_tmp"
+TMPDIR = { value = "$slot_tmp", force = true }
 EOF
 
     # Mark the file skip-worktree so git status, stash, reset --hard, merge, and
