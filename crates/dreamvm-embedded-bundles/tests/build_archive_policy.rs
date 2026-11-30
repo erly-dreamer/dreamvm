@@ -144,6 +144,18 @@ fn stamp_identity_includes_the_policy() {
     assert!(hybrid.ends_with("boot-beams-stored\n"));
 }
 
+#[cfg(unix)]
+#[test]
+fn stamp_identity_keeps_distinct_non_utf8_roots_distinct() {
+    use std::os::unix::ffi::OsStrExt;
+    let first = PathBuf::from(std::ffi::OsStr::from_bytes(b"/otp/\xff"));
+    let second = PathBuf::from(std::ffi::OsStr::from_bytes(b"/otp/\xfe"));
+    assert_ne!(
+        archive_stamp(7, &first, "29.0.5", 11, OtpZipPolicy::Deflated),
+        archive_stamp(7, &second, "29.0.5", 11, OtpZipPolicy::Deflated)
+    );
+}
+
 #[test]
 fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() {
     let fixture = fixture();

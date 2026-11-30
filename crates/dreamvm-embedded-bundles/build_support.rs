@@ -154,12 +154,13 @@ pub(crate) fn archive_stamp_named(
     script_hash: u64,
     root: &Path,
     version: &str,
-    licenses_mtime: u128,
+    licenses_key: u64,
     policy_str: &str,
 ) -> String {
     format!(
-        "h{script_hash:016x}\n{}\n{version}\n{licenses_mtime}\n{policy_str}\n",
-        root.display(),
+        "h{script_hash:016x}\n{:?}\n{version}\n{licenses_key}\n{policy_str}\n",
+        // Debug escapes non-UTF-8 path bytes, so distinct roots stay distinct.
+        root,
     )
 }
 
@@ -168,10 +169,10 @@ pub(crate) fn archive_stamp(
     script_hash: u64,
     root: &Path,
     version: &str,
-    licenses_mtime: u128,
+    licenses_key: u64,
     policy: OtpZipPolicy,
 ) -> String {
-    archive_stamp_named(script_hash, root, version, licenses_mtime, policy.as_str())
+    archive_stamp_named(script_hash, root, version, licenses_key, policy.as_str())
 }
 
 /// Per-application directories packed whole, beside the flat `ebin`.
