@@ -91,6 +91,7 @@ run_chunked(Target, ChunkSize, ControlPath, HoldMs, Mode)
 
 chunk_loop(Target, ChunkSize, Spawned, Control, HoldMs) ->
     Authorized = read_authorization(Control, ChunkSize),
+    true = Authorized > 0,
     Remaining = Target - Spawned,
     ThisChunk = erlang:min(Authorized, Remaining),
     spawn_ready(ThisChunk),
@@ -106,6 +107,7 @@ chunk_loop(Target, ChunkSize, Spawned, Control, HoldMs) ->
 
 payload_chunk_loop(Target, ChunkSize, Spawned, Control, HoldMs, Mode) ->
     Authorized = read_authorization(Control, ChunkSize),
+    true = Authorized > 0,
     Remaining = Target - Spawned,
     ThisChunk = erlang:min(Authorized, Remaining),
     spawn_payload_ready(ThisChunk, Mode, Spawned + 1),
@@ -191,6 +193,7 @@ spawn_payload_ready(N, Mode, Seed) when N > 0 ->
             ExpectedDigest = 4 * Seed + 484,
             receive
                 {dreamvm_process_density_payload, Pid, 0, ExpectedDigest} -> ok
+            after 2000 -> erlang:error(payload_probe_timeout)
             end;
         _ ->
             %% Neither non-map payload pins an exact digest ahead of time:
@@ -203,6 +206,7 @@ spawn_payload_ready(N, Mode, Seed) when N > 0 ->
             receive
                 {dreamvm_process_density_payload, Pid, ExpectedLength, Digest}
                   when is_integer(Digest), Digest >= 0 -> ok
+            after 2000 -> erlang:error(payload_probe_timeout)
             end
     end,
     ok = wait_until_waiting(Pid, 2000),

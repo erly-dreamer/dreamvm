@@ -36,8 +36,8 @@ churn(R, Size, Acc) when R > 0 ->
     %% Build a large list and sum it (forces the whole list live at once).
     L = lists:seq(1, Size),
     SumL = lists:sum(L),
-    %% Build a large map and fold its values via maps:values/1 (native BIF)
-    %% + a hand-rolled sum, so the workload runs on the minimal headless
+    %% Build a large map and sum its values via maps:values/1 (native BIF)
+    %% and lists:sum/1, so the workload runs on the minimal headless
     %% `dream run` path without OTP stdlib auto-load (maps:fold/3 is the
     %% Erlang-level maps.beam body that needs the OTP module loaded).
     M = build_map(Size, #{}),
@@ -70,6 +70,6 @@ minor_gcs(Pid) ->
     {garbage_collection, Info} = process_info(Pid, garbage_collection),
     get_minor(Info).
 
-get_minor([]) -> 0;
+get_minor([]) -> erlang:error(minor_gcs_missing);
 get_minor([{minor_gcs, N} | _]) -> N;
 get_minor([_ | Rest]) -> get_minor(Rest).

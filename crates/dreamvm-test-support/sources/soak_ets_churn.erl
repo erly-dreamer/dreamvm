@@ -27,9 +27,8 @@ run(Rounds, KeySpace) when Rounds > 0, KeySpace > 0 ->
     Ord = ets:new(soak_ord, [ordered_set, public]),
     Bag = ets:new(soak_bag, [bag, public]),
     Checksum = churn(Rounds, KeySpace, Set, Ord, Bag, 0),
-    %% Steady-state residency check: after the final round each table should
-    %% hold exactly the keys inserted in that last round and not yet deleted.
-    %% churn/6 deletes everything it inserts each round, so all three end empty.
+    %% Residency check: churn/6 deletes everything it inserts each round, so
+    %% all three tables must be empty after the final round.
     OrderedOk = ordered_walk_ascending(Ord),
     SetSize = ets:info(Set, size),
     OrdSize = ets:info(Ord, size),

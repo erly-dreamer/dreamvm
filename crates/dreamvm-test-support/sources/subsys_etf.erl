@@ -10,8 +10,8 @@
 run(Iters) ->
     Term = build_term(),
     Bin = term_to_binary(Term),
-    {Crc, Ok} = loop(Iters, Term, {0, true}),
-    {byte_size(Bin), Crc, Ok}.
+    {Crc, true} = loop(Iters, Term, {0, true}),
+    {byte_size(Bin), Crc, true}.
 
 loop(0, _Term, Acc) ->
     Acc;
@@ -24,8 +24,8 @@ loop(N, Term, {_Crc, OkAcc}) ->
 encode_only(Iters) ->
     encode_loop(Iters, build_term(), 0, 0, true).
 
-encode_loop(0, _Term, Size, Done, PrefixOk) ->
-    {Size, Done, PrefixOk};
+encode_loop(0, _Term, Size, Done, true) ->
+    {Size, Done, true};
 encode_loop(N, Term, _Size, Done, PrefixOkAcc) ->
     Bin = term_to_binary(Term),
     PrefixOk = case Bin of
@@ -40,8 +40,8 @@ decode_only(Iters) ->
     Bin = term_to_binary(Term),
     decode_loop(Iters, Bin, 0, true).
 
-decode_loop(0, Bin, Done, ShapeOk) ->
-    {byte_size(Bin), Done, ShapeOk};
+decode_loop(0, Bin, Done, true) ->
+    {byte_size(Bin), Done, true};
 decode_loop(N, Bin, Done, ShapeOkAcc) ->
     Decoded = binary_to_term(Bin),
     ShapeOk = case Decoded of
