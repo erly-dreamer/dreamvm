@@ -131,7 +131,9 @@ Available when `features = ["grains", "tokio"]` are active.
 - `fn on_passivate<'ctx>(ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
   invoked immediately before clean passivation or live migration freeze. Skipped
   when a zombie incarnation is evicted due to `StaleEpoch`, `MinorityPartition`,
-  or `LeaseExpired`.
+  or `LeaseExpired`. If it returns `Err`, or the passivation snapshot cannot be
+  written, the grain keeps running with its unsaved state and a blocking
+  passivation request returns the error; only a fenced activation stops.
 - `fn on_reminder<'ctx>(reminder: ReminderDelivery, ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
   invoked when a durable `ReminderId` fires. Returning `Err` leaves the reminder
   unacknowledged for retry.
@@ -304,7 +306,8 @@ configurations without Tokio:
   forces immediate clean passivation (invoking `on_passivate` and writing a
   fenced snapshot when durable). Passivation needs the same admission as a
   turn: a `PartitionPolicy::Consistency` grain without its quorum lease returns
-  the refusal, keeps its activation, and writes nothing.
+  the refusal, keeps its activation, and writes nothing. A failed passivation
+  returns its error and keeps the grain running with its unsaved state.
 - `evict_without_passivate_blocking(self: &Arc<Self>, key: &GrainKey, timeout: Duration) -> Result<(), GrainError>`:
   drops the in-memory resident immediately without calling `on_passivate` or
   writing a snapshot (used to test ungraceful crash recovery), and returns once

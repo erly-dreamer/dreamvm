@@ -1118,7 +1118,9 @@ pub trait SyncGrainSpec: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Propagates storage or application passivation errors.
+    /// An error, like a failed passivation snapshot, cancels the passivation: the grain
+    /// keeps running with its unsaved state, and a blocking passivation request returns
+    /// the error. A fenced activation stops instead.
     fn on_passivate(_ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
         Ok(())
     }
@@ -1656,6 +1658,12 @@ pub trait GrainSpec: Send + Sync + 'static {
     /// Optional lifecycle hook invoked right before clean idle passivation.
     ///
     /// Never called when a zombie activation is evicted due to [`StaleEpoch`] or lease expiry.
+    ///
+    /// # Errors
+    ///
+    /// An error, like a failed passivation snapshot, cancels the passivation: the grain
+    /// keeps running with its unsaved state, mail that arrived meanwhile runs next, and a
+    /// blocking passivation request returns the error. A fenced activation stops instead.
     fn on_passivate<'ctx>(
         _ctx: &'ctx GrainCtx<Self>,
     ) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self> {
@@ -3225,64 +3233,75 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
         if !self.alive.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        self.swap_state_for(LocalTurnMode::Primary)?;
-        // The hook sees the state it persists: the main copy, or this activation's branch.
-        *self
-            .ctx
-            .turn_mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) =
-            activation_turn_mode(LocalTurnMode::Primary, self.branch);
-        G::on_passivate(&self.ctx)?;
-        if matches!(
-            self.ctx.options.durability,
-            DurabilityMode::Snapshot | DurabilityMode::Journal
-        ) {
-            let state_bytes = {
-                let s = self
-                    .ctx
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                encode_grain_bytes(&*s)?
-            };
-            if let Some(branch_id) = self.branch {
-                self.ctx.host.persist_minority_branch_snapshot(
-                    self.ctx.store.as_ref(),
-                    &self.ctx.key,
-                    branch_id,
-                    self.ctx.options.schema,
-                    state_bytes,
-                    current_epoch_ms(),
-                )?;
-            } else {
-                let last_seq = self
-                    .ctx
-                    .cursor
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .last_turn_seq();
-                let dedup = self
-                    .ctx
-                    .dedup_ring
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let snap = build_snapshot_record(
-                    self.ctx.epoch,
-                    last_seq,
-                    self.ctx.options.schema,
-                    SnapshotPayloadKind::PortableEtf,
-                    state_bytes,
-                    &dedup,
-                );
-                drop(dedup);
-                self.ctx.store.put_snapshot(
-                    &self.ctx.key,
-                    self.ctx.epoch.as_u64(),
-                    &snap,
-                    last_seq,
-                )?;
+        // A passivation that fails keeps the activation serving with its unsaved state, and
+        // the caller gets the error; only a fenced activation stops.
+        let persisted = (|| -> Result<(), GrainError> {
+            self.swap_state_for(LocalTurnMode::Primary)?;
+            // The hook sees the state it persists: the main copy, or this activation's branch.
+            *self
+                .ctx
+                .turn_mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
+                activation_turn_mode(LocalTurnMode::Primary, self.branch);
+            G::on_passivate(&self.ctx)?;
+            if matches!(
+                self.ctx.options.durability,
+                DurabilityMode::Snapshot | DurabilityMode::Journal
+            ) {
+                let state_bytes = {
+                    let s = self
+                        .ctx
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    encode_grain_bytes(&*s)?
+                };
+                if let Some(branch_id) = self.branch {
+                    self.ctx.host.persist_minority_branch_snapshot(
+                        self.ctx.store.as_ref(),
+                        &self.ctx.key,
+                        branch_id,
+                        self.ctx.options.schema,
+                        state_bytes,
+                        current_epoch_ms(),
+                    )?;
+                } else {
+                    let last_seq = self
+                        .ctx
+                        .cursor
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .last_turn_seq();
+                    let dedup = self
+                        .ctx
+                        .dedup_ring
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let snap = build_snapshot_record(
+                        self.ctx.epoch,
+                        last_seq,
+                        self.ctx.options.schema,
+                        SnapshotPayloadKind::PortableEtf,
+                        state_bytes,
+                        &dedup,
+                    );
+                    drop(dedup);
+                    self.ctx.store.put_snapshot(
+                        &self.ctx.key,
+                        self.ctx.epoch.as_u64(),
+                        &snap,
+                        last_seq,
+                    )?;
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = persisted {
+            self.alive.store(true, Ordering::Release);
+            self.ctx.note_local_error(&err);
+            self.retire_if_fenced();
+            return Err(err);
         }
         self.ctx
             .host
@@ -3696,26 +3715,32 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                     .unwrap_or_else(PoisonError::into_inner)
                     .record(key, Arc::from(reply_bytes.as_slice()));
             }
+            // The replayed turns are committed, so a failed snapshot is retried after the
+            // next committed turn instead of failing the activation.
             if no_more_replay && ctx.snapshot_on_commit.swap(false, Ordering::AcqRel) {
-                let state_bytes = {
-                    let s = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    encode_grain_bytes(&*s)?
-                };
-                let dedup = ctx
-                    .dedup_ring
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let snap = build_snapshot_record(
-                    epoch,
-                    committed_seq,
-                    options.schema,
-                    SnapshotPayloadKind::PortableEtf,
-                    state_bytes,
-                    &dedup,
-                );
-                drop(dedup);
-                self.store
-                    .put_snapshot(&key, epoch.as_u64(), &snap, committed_seq)?;
+                let written = (|| {
+                    let state_bytes = {
+                        let s = ctx.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        encode_grain_bytes(&*s)?
+                    };
+                    let dedup = ctx
+                        .dedup_ring
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let snap = build_snapshot_record(
+                        epoch,
+                        committed_seq,
+                        options.schema,
+                        SnapshotPayloadKind::PortableEtf,
+                        state_bytes,
+                        &dedup,
+                    );
+                    drop(dedup);
+                    Ok(self
+                        .store
+                        .put_snapshot(&key, epoch.as_u64(), &snap, committed_seq)?)
+                })();
+                defer_failed_snapshot(&key, written, &ctx.snapshot_retry)?;
             }
         }
 
@@ -4617,22 +4642,27 @@ async fn wake_and_replay_async<G: GrainSpec>(
                 .unwrap_or_else(PoisonError::into_inner)
                 .record(key, Arc::from(reply_bytes.as_slice()));
         }
+        // The replayed turns are committed, so a failed snapshot is retried after the next
+        // committed turn instead of failing the activation.
         if no_more_replay && snapshot_on_commit.swap(false, Ordering::AcqRel) {
-            let state_bytes = {
-                let s = state.lock().unwrap_or_else(PoisonError::into_inner);
-                encode_grain_bytes(&*s)?
-            };
-            let dedup = dedup_ring.lock().unwrap_or_else(PoisonError::into_inner);
-            let snap = build_snapshot_record(
-                epoch,
-                committed_seq,
-                options.schema,
-                SnapshotPayloadKind::PortableEtf,
-                state_bytes,
-                &dedup,
-            );
-            drop(dedup);
-            store.put_snapshot(key, epoch.as_u64(), &snap, committed_seq)?;
+            let written = (|| {
+                let state_bytes = {
+                    let s = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    encode_grain_bytes(&*s)?
+                };
+                let dedup = dedup_ring.lock().unwrap_or_else(PoisonError::into_inner);
+                let snap = build_snapshot_record(
+                    epoch,
+                    committed_seq,
+                    options.schema,
+                    SnapshotPayloadKind::PortableEtf,
+                    state_bytes,
+                    &dedup,
+                );
+                drop(dedup);
+                Ok(store.put_snapshot(key, epoch.as_u64(), &snap, committed_seq)?)
+            })();
+            defer_failed_snapshot(key, written, &snapshot_on_commit)?;
         }
     }
 
@@ -5692,38 +5722,50 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     }
                     .await;
 
+                    // A passivation that fails keeps the activation serving with its unsaved
+                    // state, and the mail that arrived meanwhile runs next; only a fenced
+                    // activation stops.
                     if let Err(err) = pass_res {
-                        abort_actor_waiters(&err, &mut rx, &mut handed_back, &mut in_flight_turns);
-                        for env in forwarder.abort_freeze() {
-                            abort_envelope(env, &err);
-                        }
-                        resolve_all(done_resp, Err(err));
-                        return;
-                    }
-
-                    while let Ok(late_env) = rx.try_recv() {
-                        let _ = forwarder.route_incoming(late_env);
-                    }
-                    match forwarder.finish_passivation_snapshot(
-                        key.clone(),
-                        epoch,
-                        current_epoch_ms(),
-                        options.drain_window,
-                    ) {
-                        PassivationOutcome::Passivated { .. } => {
-                            host.record_passivation(&key, epoch);
-                            host.remove_async_resident(&key, epoch, activation);
-                            rx.close();
-                            // Re-route any ultra-late envelopes that slipped into `rx` right before `close()`!
-                            while let Some(late) = rx.recv().await {
-                                host.reroute_late_envelope(&key, late);
+                        if is_fence_error(&err) {
+                            abort_actor_waiters(
+                                &err,
+                                &mut rx,
+                                &mut handed_back,
+                                &mut in_flight_turns,
+                            );
+                            for env in forwarder.abort_freeze() {
+                                abort_envelope(env, &err);
                             }
-                            resolve_all(done_resp, Ok(Vec::new()));
+                            resolve_all(done_resp, Err(err));
                             return;
                         }
-                        PassivationOutcome::ReactivateLocal { drained } => {
-                            handed_back.extend(drained);
-                            resolve_all(done_resp, Ok(Vec::new()));
+                        handed_back.extend(forwarder.abort_freeze());
+                        resolve_all(done_resp, Err(err));
+                    } else {
+                        while let Ok(late_env) = rx.try_recv() {
+                            let _ = forwarder.route_incoming(late_env);
+                        }
+                        match forwarder.finish_passivation_snapshot(
+                            key.clone(),
+                            epoch,
+                            current_epoch_ms(),
+                            options.drain_window,
+                        ) {
+                            PassivationOutcome::Passivated { .. } => {
+                                host.record_passivation(&key, epoch);
+                                host.remove_async_resident(&key, epoch, activation);
+                                rx.close();
+                                // Re-route any ultra-late envelopes that slipped into `rx` right before `close()`!
+                                while let Some(late) = rx.recv().await {
+                                    host.reroute_late_envelope(&key, late);
+                                }
+                                resolve_all(done_resp, Ok(Vec::new()));
+                                return;
+                            }
+                            PassivationOutcome::ReactivateLocal { drained } => {
+                                handed_back.extend(drained);
+                                resolve_all(done_resp, Ok(Vec::new()));
+                            }
                         }
                     }
                 } else {
@@ -9306,7 +9348,8 @@ impl GrainHost {
     /// # Errors
     ///
     /// Returns [`GrainError`] if passivation fails, and [`GrainError::GrainNotFound`] when
-    /// the activation stopped before it could take the request.
+    /// the activation stopped before it could take the request. A failed passivation
+    /// leaves the grain running with its unsaved state, unless the failure fenced it.
     pub fn passivate_grain_blocking(
         self: &Arc<Self>,
         key: &GrainKey,

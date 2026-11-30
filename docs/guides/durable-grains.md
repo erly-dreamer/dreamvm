@@ -267,7 +267,9 @@ dropped at once; see [failed BEAM turns](#failed-beam-turns).)
   or compacts the journal into a fresh snapshot when the current turn commits
   (`DurabilityMode::Journal`). The journaled turn is durable once it commits, so
   a failed compaction does not fail it: the call keeps its reply and the next
-  committed turn writes the snapshot. A turn that fails drops its request.
+  committed turn writes the snapshot. The same holds when the turn is replayed
+  as the grain wakes: the activation still starts. A turn that fails drops its
+  request.
 - `ctx.schedule_reminder(name, schedule, payload)` and
   `ctx.cancel_reminder(reminder_id)`: manage durable `OneShot` and `Repeating`
   timers. Journal replay passes the original reminder metadata and firing time,

@@ -3830,9 +3830,10 @@ mod async_lifecycle {
         }
     }
 
-    /// A call queued while the passivation hook runs gets the hook's error when it fails.
+    /// A failed passivation hook returns its error to the passivation, and the activation
+    /// keeps serving: a call queued while the hook ran then runs on the unsaved state.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_passivation_fails_queued_calls_with_its_error() {
+    async fn failed_passivation_runs_queued_calls() {
         let (_atoms, host) = standalone_host();
         host.register_grain::<FailingPassivate>(Arc::new(InMemoryGrainStore::new()))
             .expect("register");
@@ -3857,7 +3858,7 @@ mod async_lifecycle {
         HOOK_RELEASE.notify_one();
 
         assert_eq!(passivating.await.expect("join"), Err(hook_error()));
-        assert_eq!(queued.await, Err(hook_error()));
+        assert_eq!(queued.await, Ok(3));
     }
 
     /// Async grains report the turns they completed in the live hot-grain list.
@@ -4044,9 +4045,96 @@ fn sync_failed_turn_drops_its_snapshot_request() {
     assert_eq!(stored_snapshot(&store, grain.key()), None);
 }
 
+/// A turn replayed on wake asks for a snapshot that then fails: the turn is committed, so
+/// the activation still starts, and the next commit writes the snapshot.
+#[test]
+fn sync_failed_snapshot_after_replay_keeps_the_activation() {
+    let (_atoms, host) = standalone_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<JournalPersister>(store.clone())
+        .expect("register");
+    let grain = host
+        .sync_grain::<JournalPersister>("replayed")
+        .expect("grain reference");
+    let timeout = Duration::from_secs(1);
+    let fail_next_snapshot = || {
+        store.faults().inject(
+            Some(FaultOp::PutSnapshot),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::FailIo("snapshot write failed".into()),
+        );
+    };
+
+    // Leave a committed turn that asked for a snapshot only in the journal.
+    fail_next_snapshot();
+    assert_eq!(grain.call_blocking((5, true), timeout), Ok(5));
+    host.evict_without_passivate_blocking(grain.key(), timeout)
+        .expect("evict");
+    assert_eq!(stored_snapshot(&store, grain.key()), None);
+
+    fail_next_snapshot();
+    assert_eq!(grain.call_blocking((1, false), timeout), Ok(6));
+    assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
+}
+
+/// A grain that keeps its state in snapshots alone: a call adds to the count.
+struct SnapshotCounter;
+
+impl SyncGrainSpec for SnapshotCounter {
+    const GRAIN_TYPE: &'static str = "sync_snapshot_counter";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+}
+
+/// A passivation whose snapshot fails returns the error and keeps the activation serving
+/// with its unsaved state; a later passivation saves it.
+#[test]
+fn sync_failed_passivation_keeps_serving() {
+    let (_atoms, host) = standalone_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<SnapshotCounter>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<SnapshotCounter>("s").expect("ref");
+    let timeout = Duration::from_secs(1);
+
+    assert_eq!(grain.call_blocking(5, timeout), Ok(5));
+    store.faults().inject(
+        Some(FaultOp::PutSnapshot),
+        Some(grain.key().clone()),
+        1,
+        FaultAction::FailIo("snapshot write failed".into()),
+    );
+    assert!(host.passivate_grain_blocking(grain.key(), timeout).is_err());
+    assert_eq!(grain.call_blocking(1, timeout), Ok(6));
+    host.passivate_grain_blocking(grain.key(), timeout)
+        .expect("passivate");
+    assert_eq!(
+        stored_snapshot(&store, grain.key()).map(|(_, n)| n),
+        Some(6)
+    );
+}
+
 #[cfg(feature = "tokio")]
 mod async_deferred_snapshot {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use dreamvm_core_actor::grain::{
         DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions, InMemoryGrainStore,
@@ -4105,5 +4193,89 @@ mod async_deferred_snapshot {
         assert_eq!(grain.call((5, true)).await, Ok(5));
         assert_eq!(grain.call((1, false)).await, Ok(6));
         assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
+    }
+
+    /// As [`super::sync_failed_snapshot_after_replay_keeps_the_activation`], for an async
+    /// grain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_failed_snapshot_after_replay_keeps_the_activation() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncJournalPersister>(store.clone())
+            .expect("register");
+        let grain = host
+            .grain::<AsyncJournalPersister>("replayed")
+            .expect("ref");
+        let timeout = Duration::from_secs(1);
+        let fail_next_snapshot = || {
+            store.faults().inject(
+                Some(FaultOp::PutSnapshot),
+                Some(grain.key().clone()),
+                1,
+                FaultAction::FailIo("snapshot write failed".into()),
+            );
+        };
+
+        fail_next_snapshot();
+        assert_eq!(grain.call((5, true)).await, Ok(5));
+        host.evict_without_passivate_blocking(grain.key(), timeout)
+            .expect("evict");
+        assert_eq!(stored_snapshot(&store, grain.key()), None);
+
+        fail_next_snapshot();
+        assert_eq!(grain.call((1, false)).await, Ok(6));
+        assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
+    }
+
+    /// The async twin of [`super::SnapshotCounter`].
+    struct AsyncSnapshotCounter;
+
+    impl GrainSpec for AsyncSnapshotCounter {
+        const GRAIN_TYPE: &'static str = "async_snapshot_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    /// As [`super::sync_failed_passivation_keeps_serving`], for an async grain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_failed_passivation_keeps_serving() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncSnapshotCounter>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncSnapshotCounter>("s").expect("ref");
+        let timeout = Duration::from_secs(1);
+
+        assert_eq!(grain.call(5).await, Ok(5));
+        store.faults().inject(
+            Some(FaultOp::PutSnapshot),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::FailIo("snapshot write failed".into()),
+        );
+        assert!(host.passivate_grain_blocking(grain.key(), timeout).is_err());
+        assert_eq!(grain.call(1).await, Ok(6));
+        host.passivate_grain_blocking(grain.key(), timeout)
+            .expect("passivate");
+        assert_eq!(
+            stored_snapshot(&store, grain.key()).map(|(_, n)| n),
+            Some(6)
+        );
     }
 }
