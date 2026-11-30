@@ -12,9 +12,11 @@ pub struct DepTree {
     ///
     /// A single-app project has one root. A rebar3 project with several
     /// apps (`apps/*`) prints one root row per app, and the dependencies
-    /// that rebar3 attributes to the project follow the last of them. A Mix
-    /// umbrella prints one `==> app` section per child app, and each
-    /// section becomes a root. Gleam always reports one root.
+    /// that rebar3 attributes to the project follow the last of them. A
+    /// rebar3 project with no app of its own (only dependencies, such as
+    /// `_checkouts` apps) prints just its dependency rows, and each of those
+    /// becomes a root. A Mix umbrella prints one `==> app` section per child
+    /// app, and each section becomes a root. Gleam always reports one root.
     pub roots: Vec<DepNode>,
 }
 

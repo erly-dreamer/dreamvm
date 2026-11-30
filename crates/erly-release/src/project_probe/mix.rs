@@ -3,11 +3,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::error::{ParseError, ProbeError, decode_stdout};
-use super::rebar3::strip_ansi;
+use super::error::{ParseError, ProbeError};
 use super::scm_url::has_scm_uri_scheme;
 use super::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
-use super::{Line, numbered_lines};
+use super::{Line, clean_lines, numbered_lines, run_tool};
 
 // Depth cap: correctness bound, not a security limit (trust model: user's own
 // toolchain).  Real-world dep trees top out well below this; at 128 levels the
@@ -26,31 +25,14 @@ const PARSER_DEPTH_CAP: usize = 128;
 /// inspect `stderr` to distinguish "not a Mix project" (stderr contains
 /// "Could not find a Mix.Project") from genuine resolution failures.
 pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
-    let output = Command::new("mix")
-        .args(["deps.tree", "--format=plain"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| ProbeError::Spawn {
-            tool: ToolKind::Mix,
-            source: e,
-        })?;
-
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(ProbeError::NonZeroExit {
-            tool: ToolKind::Mix,
-            code: output.status.code(),
-            stdout,
-            stderr,
-        });
-    }
-
-    let stdout = decode_stdout(ToolKind::Mix, output.stdout)?;
-    // `parse_mix_deps_tree` strips ANSI itself -- it is a public pure
-    // parser and cannot assume a pre-stripped input -- so stripping here
-    // as well was a second full traversal of the same text.
+    let stdout = run_tool(ToolKind::Mix, mix_command(), root)?;
     parse_mix_deps_tree(&stdout).map_err(ProbeError::from)
+}
+
+fn mix_command() -> Command {
+    let mut command = Command::new("mix");
+    command.args(["deps.tree", "--format=plain"]);
+    command
 }
 
 // ---------------------------------------------------------------------------
@@ -65,15 +47,12 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
 /// before parsing. Umbrella output, one `==> app` section per child app,
 /// yields one root per section.
 pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
-    // Strip ANSI escape sequences before decoding. Mix's interactive output
-    // wraps bright/dim sequences around tokens like ` *override*` via
-    // IO.ANSI.format/1; the pure parser should not require the caller to
-    // pre-strip, and the subprocess wrapper relies on this pass.
-    let ansi_clean = strip_ansi(text);
-    // Decode any \x{NNNN} sequences.
-    let decoded = super::latin1_escape::decode_latin1_escapes(&ansi_clean);
-
-    let lines = numbered_lines(&decoded, |l| {
+    // Strip ANSI escape sequences and decode any \x{NNNN} sequences. Mix's
+    // interactive output wraps bright/dim sequences around tokens like
+    // ` *override*` via IO.ANSI.format/1; the pure parser should not require
+    // the caller to pre-strip, and the subprocess wrapper relies on this pass.
+    let cleaned = clean_lines(text);
+    let lines = numbered_lines(cleaned.iter().map(String::as_str), |l| {
         !l.trim().is_empty() && !l.trim_start().starts_with("Resolving ")
     });
 
@@ -378,4 +357,44 @@ fn parse_mix_source_tag(tag: &str) -> SourceTag {
     }
 
     SourceTag::Unknown(tag.to_string())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latin1_locale_output_reaches_the_parser_as_utf8() {
+        if !super::super::tests::tool_available("mix") {
+            eprintln!("mix not on PATH -- skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("caf");
+        let dep = dir.path().join("d\u{e9}p/lib1");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(
+            app.join("mix.exs"),
+            "defmodule Caf.MixProject do\n  use Mix.Project\n  def project, do: [app: :caf, version: \"0.1.0\", deps: [{:lib1, path: \"../d\u{e9}p/lib1\"}]]\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dep.join("mix.exs"),
+            "defmodule Lib1.MixProject do\n  use Mix.Project\n  def project, do: [app: :lib1, version: \"0.1.0\"]\nend\n",
+        )
+        .unwrap();
+
+        // Under the C locale the VM writes Latin-1 unless the wrapper asks
+        // for Unicode standard output.
+        let mut command = mix_command();
+        command.env("LC_ALL", "C").env("LANG", "C");
+        let stdout = run_tool(ToolKind::Mix, command, &app).expect("mix deps.tree");
+        let tree = parse_mix_deps_tree(&stdout).expect("should parse");
+        assert_eq!(
+            tree.roots[0].children[0].source,
+            SourceTag::Path("../d\u{e9}p/lib1".into())
+        );
+    }
 }

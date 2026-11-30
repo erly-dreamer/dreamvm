@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::error::{ParseError, ProbeError, decode_stdout};
+use super::error::{ParseError, ProbeError};
 use super::types::{DepNode, DepTree, ResolvedDep, SourceTag, ToolKind, VersionSpec};
-use super::{Line, numbered_lines};
+use super::{Line, numbered_lines, run_tool};
 
 // Depth cap: correctness bound, not a security limit (trust model: user's own
 // toolchain).  Real-world dep trees top out well below this; at 128 levels the
@@ -22,27 +22,9 @@ const PARSER_DEPTH_CAP: usize = 128;
 /// Progress output (`Resolving versions`) goes to stderr. If the command
 /// exits non-zero, returns `ProbeError::NonZeroExit`.
 pub fn gleam_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
-    let output = Command::new("gleam")
-        .args(["deps", "tree"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| ProbeError::Spawn {
-            tool: ToolKind::Gleam,
-            source: e,
-        })?;
-
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(ProbeError::NonZeroExit {
-            tool: ToolKind::Gleam,
-            code: output.status.code(),
-            stdout,
-            stderr,
-        });
-    }
-
-    let stdout = decode_stdout(ToolKind::Gleam, output.stdout)?;
+    let mut command = Command::new("gleam");
+    command.args(["deps", "tree"]);
+    let stdout = run_tool(ToolKind::Gleam, command, root)?;
     parse_gleam_deps_tree(&stdout).map_err(ProbeError::from)
 }
 
@@ -51,27 +33,9 @@ pub fn gleam_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
 /// Returns a flat list of all resolved packages. Progress output goes to
 /// stderr. If the command exits non-zero, returns `ProbeError::NonZeroExit`.
 pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
-    let output = Command::new("gleam")
-        .args(["deps", "list"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| ProbeError::Spawn {
-            tool: ToolKind::Gleam,
-            source: e,
-        })?;
-
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(ProbeError::NonZeroExit {
-            tool: ToolKind::Gleam,
-            code: output.status.code(),
-            stdout,
-            stderr,
-        });
-    }
-
-    let stdout = decode_stdout(ToolKind::Gleam, output.stdout)?;
+    let mut command = Command::new("gleam");
+    command.args(["deps", "list"]);
+    let stdout = run_tool(ToolKind::Gleam, command, root)?;
     parse_gleam_deps_list(&stdout).map_err(ProbeError::from)
 }
 
@@ -91,7 +55,7 @@ pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
 /// [`SourceTag::Unreported`]; `manifest.toml` records the actual source.
 /// The tree always has exactly one root.
 pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
-    let lines = numbered_lines(text, |l| !l.trim().is_empty());
+    let lines = numbered_lines(text.lines(), |l| !l.trim().is_empty());
 
     if lines.is_empty() {
         return Err(ParseError {

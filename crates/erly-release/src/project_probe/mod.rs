@@ -71,12 +71,18 @@
 //! output in memory, with no timeout; a caller that needs a deadline runs
 //! the tool itself and hands the captured text to the pure parser. The
 //! pure parsers are standalone and need no I/O. The relevant build tool
-//! must be on `PATH` for the subprocess wrappers. A successful run whose
-//! stdout is not valid UTF-8 is reported as [`ProbeError::Parse`].
+//! must be on `PATH` for the subprocess wrappers. Mix and rebar3 run with
+//! `-kernel standard_io_encoding unicode` appended to `ERL_FLAGS`, so their
+//! output is UTF-8 under any locale (including `LC_ALL=C`). A successful run
+//! whose stdout is still not valid UTF-8 is reported as
+//! [`ProbeError::Parse`].
 //!
 //! Version reporting differs per tool: Mix reports the requirement from
 //! `mix.exs` (e.g. `~> 1.4`), not the locked version; rebar3 and gleam
 //! report the resolved pinned version.
+
+use std::path::Path;
+use std::process::Command;
 
 pub mod error;
 pub mod types;
@@ -108,6 +114,50 @@ pub use gleam::{parse_gleam_deps_list, parse_gleam_deps_tree};
 pub use mix::parse_mix_deps_tree;
 pub use rebar3::parse_rebar3_tree;
 
+/// Run a build-tool `command` in `root` and return its stdout as text.
+///
+/// Mix and rebar3 run on the Erlang VM, which writes standard output in the
+/// locale's encoding (Latin-1 under `LC_ALL=C`). Those children get
+/// `-kernel standard_io_encoding unicode` appended to any `ERL_FLAGS` the
+/// caller set, so their output is UTF-8 whatever the locale. The parsers
+/// read names, versions, and paths out of the text, so stdout that is still
+/// not UTF-8 is a parse error at its line rather than replacement text.
+fn run_tool(tool: ToolKind, mut command: Command, root: &Path) -> Result<String, ProbeError> {
+    if matches!(tool, ToolKind::Mix | ToolKind::Rebar3) {
+        let mut flags = std::env::var_os("ERL_FLAGS").unwrap_or_default();
+        if !flags.is_empty() {
+            flags.push(" ");
+        }
+        flags.push("-kernel standard_io_encoding unicode");
+        command.env("ERL_FLAGS", flags);
+    }
+    let output = command
+        .current_dir(root)
+        .output()
+        .map_err(|source| ProbeError::Spawn { tool, source })?;
+
+    if !output.status.success() {
+        return Err(ProbeError::NonZeroExit {
+            tool,
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    decode_stdout(tool, output.stdout)
+}
+
+fn decode_stdout(tool: ToolKind, stdout: Vec<u8>) -> Result<String, ProbeError> {
+    String::from_utf8(stdout).map_err(|e| {
+        let valid = &e.as_bytes()[..e.utf8_error().valid_up_to()];
+        ProbeError::Parse {
+            tool,
+            line: 1 + valid.iter().filter(|&&b| b == b'\n').count(),
+            detail: "output is not valid UTF-8".into(),
+        }
+    })
+}
+
 /// One output line a tree parser reads, with its 1-based number in the
 /// tool's output so parse errors point at the line the tool printed.
 #[derive(Clone, Copy)]
@@ -116,10 +166,14 @@ struct Line<'a> {
     text: &'a str,
 }
 
-/// The lines of `text` that `keep` accepts, numbered by their position in
-/// `text` rather than among the kept lines.
-fn numbered_lines(text: &str, keep: impl Fn(&str) -> bool) -> Vec<Line<'_>> {
-    text.lines()
+/// The `lines` that `keep` accepts, numbered by their position among all
+/// `lines` rather than among the kept ones.
+fn numbered_lines<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<Line<'a>> {
+    lines
+        .into_iter()
         .enumerate()
         .filter(|(_, text)| keep(text))
         .map(|(index, text)| Line {
@@ -127,4 +181,45 @@ fn numbered_lines(text: &str, keep: impl Fn(&str) -> bool) -> Vec<Line<'_>> {
             text,
         })
         .collect()
+}
+
+/// Strip ANSI sequences and decode `\x{NNNN}` escapes one physical line at
+/// a time, so a decoded escape such as `\x{000A}` never shifts the line
+/// numbers of the rows after it.
+fn clean_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| latin1_escape::decode_latin1_escapes(&rebar3::strip_ansi(line)))
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// Whether `tool` runs on this machine; tests that drive a real build
+    /// tool skip without it.
+    pub(crate) fn tool_available(tool: &str) -> bool {
+        Command::new(tool)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn non_utf8_stdout_is_a_parse_error_at_its_line() {
+        let err = decode_stdout(ToolKind::Mix, b"my_app\n|-- bad\xff\n".to_vec()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProbeError::Parse {
+                    tool: ToolKind::Mix,
+                    line: 2,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
+    }
 }

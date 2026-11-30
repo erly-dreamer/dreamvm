@@ -730,6 +730,10 @@ fn mix_error_line_counts_skipped_lines() {
         "Resolving Hex dependencies...\n\nmy_app\n|-- jason ~> 1.4 (Hex package)\n|-- broken\n";
     let err = parse_mix_deps_tree(input).expect_err("row without a source tag");
     assert_eq!(err.line, 5);
+    // A decoded `\x{000A}` escape on a progress row adds no physical line.
+    let escaped = "Resolving Hex\\x{000A}dependencies...\nmy_app\n|-- jason ~> 1.4 (Hex package)\n|-- broken\n";
+    let err = parse_mix_deps_tree(escaped).expect_err("row without a source tag");
+    assert_eq!(err.line, 4);
 }
 
 #[test]
@@ -737,6 +741,10 @@ fn rebar3_error_line_counts_skipped_lines() {
     let input = "===> Verifying dependencies...\n\u{2514}\u{2500} app\u{2500}0.1.0 (project app)\n\n   \u{2514}\u{2500} broken\n";
     let err = parse_rebar3_tree(input).expect_err("malformed row");
     assert_eq!(err.line, 4);
+    // A decoded `\x{000A}` escape on a progress row adds no physical line.
+    let escaped = "===> fetching\\x{000A}more\n\u{2514}\u{2500} app\u{2500}0.1.0 (project app)\n   \u{2514}\u{2500} broken\n";
+    let err = parse_rebar3_tree(escaped).expect_err("malformed row");
+    assert_eq!(err.line, 3);
 }
 
 #[test]
@@ -776,9 +784,27 @@ fn rebar3_multi_app_project_has_one_root_per_app() {
 }
 
 #[test]
-fn rebar3_indented_first_row_errors() {
-    let input = "   \u{2514}\u{2500} cowboy\u{2500}2.12.0 (hex package)\n";
-    let err = parse_rebar3_tree(input).expect_err("no project app row");
+fn rebar3_dependency_only_project_roots_are_its_dependencies() {
+    // `rebar3 tree` for a project with no app of its own and a single
+    // `_checkouts` dependency.
+    let input = concat!(
+        "\x1b[0;32m===> Verifying dependencies...\n",
+        "\x1b[0m\x1b[0;32m===> App demo_dep is a checkout dependency and cannot be locked.\n",
+        "\x1b[0m   \u{2514}\u{2500} demo_dep\u{2500}0.1.0 (checkout app)\n",
+    );
+    let tree = parse_rebar3_tree(input).expect("should parse");
+    assert_eq!(tree.roots.len(), 1);
+    assert_eq!(tree.roots[0].name, "demo_dep");
+    assert_eq!(tree.roots[0].source, SourceTag::CheckoutApp);
+}
+
+#[test]
+fn rebar3_dependency_row_before_the_project_app_errors() {
+    let input = concat!(
+        "   \u{2514}\u{2500} cowboy\u{2500}2.12.0 (hex package)\n",
+        "\u{2514}\u{2500} app\u{2500}0.1.0 (project app)\n",
+    );
+    let err = parse_rebar3_tree(input).expect_err("dependency row above the app row");
     assert_eq!(err.line, 1);
 }
 

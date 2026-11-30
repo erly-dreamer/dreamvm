@@ -4,11 +4,10 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::process::Command;
 
-use super::error::{ParseError, ProbeError, decode_stdout};
-use super::latin1_escape::decode_latin1_escapes;
+use super::error::{ParseError, ProbeError};
 use super::scm_url::has_scm_uri_scheme;
 use super::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
-use super::{Line, numbered_lines};
+use super::{Line, clean_lines, numbered_lines, run_tool};
 
 const REBAR3_EMPTY_INPUT_DETAIL: &str = "empty input (possibly not a rebar3 project)";
 
@@ -53,31 +52,7 @@ pub fn rebar3_tree_verbose(root: &Path) -> Result<DepTree, ProbeError> {
 }
 
 fn run_rebar3_tree(root: &Path, verbose: bool) -> Result<DepTree, ProbeError> {
-    let mut command = Command::new("rebar3");
-    command.arg("tree");
-    if verbose {
-        command.arg("--verbose");
-    }
-    let output = command
-        .current_dir(root)
-        .output()
-        .map_err(|e| ProbeError::Spawn {
-            tool: ToolKind::Rebar3,
-            source: e,
-        })?;
-
-    if !output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(ProbeError::NonZeroExit {
-            tool: ToolKind::Rebar3,
-            code: output.status.code(),
-            stdout,
-            stderr,
-        });
-    }
-
-    let raw = decode_stdout(ToolKind::Rebar3, output.stdout)?;
+    let raw = run_tool(ToolKind::Rebar3, rebar3_command(verbose), root)?;
 
     // Delegate all strip+decode+filter work to parse_rebar3_tree (single source
     // of truth). The "not a rebar3 project" signal is exit-zero-with-empty-
@@ -96,6 +71,15 @@ fn run_rebar3_tree(root: &Path, verbose: bool) -> Result<DepTree, ProbeError> {
     })
 }
 
+fn rebar3_command(verbose: bool) -> Command {
+    let mut command = Command::new("rebar3");
+    command.arg("tree");
+    if verbose {
+        command.arg("--verbose");
+    }
+    command
+}
+
 // ---------------------------------------------------------------------------
 // Pure parser
 // ---------------------------------------------------------------------------
@@ -107,10 +91,8 @@ fn run_rebar3_tree(root: &Path, verbose: bool) -> Result<DepTree, ProbeError> {
 /// before grammar matching. Real UTF-8 box-drawing characters in the input
 /// pass through unchanged.
 pub fn parse_rebar3_tree(text: &str) -> Result<DepTree, ParseError> {
-    let stripped = strip_ansi(text);
-    let decoded = decode_latin1_escapes(&stripped);
-
-    let lines = numbered_lines(&decoded, |l| {
+    let cleaned = clean_lines(text);
+    let lines = numbered_lines(cleaned.iter().map(String::as_str), |l| {
         !l.trim_start().starts_with("===>") && !l.trim().is_empty()
     });
 
@@ -122,24 +104,27 @@ pub fn parse_rebar3_tree(text: &str) -> Result<DepTree, ParseError> {
         });
     }
 
-    // rebar3 prints one unindented row per project app
-    // (`rebar_prv_deps_tree:print_deps_tree/3`), each followed by its
-    // indented children.
+    // rebar3 prints one unindented row per project app, each followed by its
+    // indented children, then the project's own dependencies one level in
+    // (`rebar_prv_deps_tree:print_deps_tree/3`). A project with no app of its
+    // own prints only those dependency rows, which become the roots.
+    let has_project_app = lines.iter().any(|line| rebar3_line_depth(line.text) == 0);
+    let root_depth = if has_project_app { 0 } else { 1 };
     let mut roots = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let depth = rebar3_line_depth(lines[i].text);
-        if depth != 0 {
+        if depth != root_depth {
             return Err(ParseError {
                 tool: ToolKind::Rebar3,
                 line: lines[i].number,
                 detail: format!(
-                    "expected a project app row at depth 0, got depth {depth}: {:?}",
+                    "expected a top-level row at depth {root_depth}, got depth {depth}: {:?}",
                     lines[i].text
                 ),
             });
         }
-        let (root, next) = build_rebar3_subtree(&lines, i, 0)?;
+        let (root, next) = build_rebar3_subtree(&lines, i, root_depth)?;
         roots.push(root);
         i = next;
     }
@@ -439,6 +424,34 @@ mod tests {
         // Escape-free text -- every non-interactive tool run and every
         // committed fixture -- is handed straight back, not copied.
         assert!(matches!(strip_ansi(input), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn latin1_locale_output_reaches_the_parser_as_utf8() {
+        if !super::super::tests::tool_available("rebar3") {
+            eprintln!("rebar3 not on PATH -- skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("rebar.config"), "{deps, []}.\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/r.app.src"),
+            "{application, r, [{vsn, \"1.0-caf\u{e9}\"}, {applications, [kernel, stdlib]}]}.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/r.erl"), "-module(r).\n").unwrap();
+
+        // Under the C locale the VM writes Latin-1 unless the wrapper asks
+        // for Unicode standard output.
+        let mut command = rebar3_command(false);
+        command.env("LC_ALL", "C").env("LANG", "C");
+        let stdout = run_tool(ToolKind::Rebar3, command, dir.path()).expect("rebar3 tree");
+        let tree = parse_rebar3_tree(&stdout).expect("should parse");
+        assert_eq!(
+            tree.roots[0].version,
+            VersionSpec::Pinned("1.0-caf\u{e9}".into())
+        );
     }
 
     #[test]
