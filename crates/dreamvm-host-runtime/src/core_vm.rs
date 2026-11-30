@@ -929,6 +929,107 @@ fn total_dir_reductions(dir: &dreamvm_core_actor::PidSlotDirectory) -> u64 {
         .fold(0u64, u64::wrapping_add)
 }
 
+/// Checks import declarations against linked BIFs and, when `cs` is given, the
+/// modules it has loaded or can autoload. An autoloadable module's exports are
+/// read from its `.beam` without installing it; one that does not parse counts as
+/// missing.
+pub(crate) fn verify_beam_imports<'a>(
+    cs: Option<&CodeServer>,
+    atoms: &AtomTable,
+    declarations: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
+) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
+    use dreamvm_core_bif::CoreBifRegistration;
+    use dreamvm_nif::BeamExportMismatch;
+
+    let linked = || dreamvm_core_code::inventory::iter::<CoreBifRegistration>.into_iter();
+    let mut mismatches = Vec::new();
+    for (module, function, arity) in declarations {
+        if dreamvm_bif_stdlib::is_canonical_bif(module, function, arity)
+            || usize::try_from(arity).is_ok_and(|ar| {
+                dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, ar)
+            })
+            || linked().any(|r| {
+                r.is_public && r.module == module && r.function == function && r.arity == arity
+            })
+        {
+            continue;
+        }
+
+        let mut available_arities: Vec<u32> = Vec::new();
+        if dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, 0) {
+            available_arities.push(0);
+        }
+        for reg in linked() {
+            if reg.is_public && reg.module == module && reg.function == function {
+                available_arities.push(reg.arity);
+            }
+        }
+        let mut module_exists = linked().any(|r| r.is_public && r.module == module);
+
+        if let Some(cs) = cs {
+            let mod_atom = atoms.intern(module);
+            let fun_atom = atoms.intern(function);
+            if let Ok(arity_u8) = u8::try_from(arity)
+                && cs.resolve_export(mod_atom, fun_atom, arity_u8).is_some()
+            {
+                continue;
+            }
+            let exports_of = |table: &[dreamvm_core_code::FunLabelDesc]| {
+                table
+                    .iter()
+                    .filter(|exp| exp.fun_atom == fun_atom)
+                    .map(|exp| exp.arity)
+                    .collect::<Vec<_>>()
+            };
+            if let Some(code_mod) = cs.get_active(mod_atom) {
+                module_exists = true;
+                available_arities.extend(exports_of(&code_mod.exports_table));
+            } else if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, module)
+                && let Ok(parsed) = dreamvm_core_code::beam_loader::load_beam_module_with(
+                    &bytes,
+                    atoms,
+                    cs.load_options(),
+                )
+            {
+                module_exists = true;
+                available_arities.extend(exports_of(&parsed.exports_table));
+                if available_arities.contains(&arity) {
+                    continue;
+                }
+            }
+        }
+
+        available_arities.sort_unstable();
+        available_arities.dedup();
+        let (module, function) = (module.to_owned(), function.to_owned());
+        mismatches.push(if !available_arities.is_empty() {
+            BeamExportMismatch::ArityMismatch {
+                module,
+                function,
+                expected_arity: arity,
+                available_arities,
+            }
+        } else if module_exists {
+            BeamExportMismatch::MissingExport {
+                module,
+                function,
+                arity,
+            }
+        } else {
+            BeamExportMismatch::MissingModule {
+                module,
+                function,
+                arity,
+            }
+        });
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
+    }
+}
+
 /// How often a threaded call checks its turn limit while it waits.
 const MULTI_TURN_LIMIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -2115,99 +2216,17 @@ impl VmIsolate {
 
     /// Verifies that every `(module, function, arity)` import declaration is exported
     /// by a loaded module, an autoloadable `.beam` module on [`CodePath`], or a linked BIF.
+    /// It reads an autoloadable module's exports without loading it.
     ///
     /// # Errors
     ///
     /// Returns [`dreamvm_nif::BeamExportVerificationError`] listing all missing modules, missing
     /// exports, and arity mismatches.
     pub fn verify_beam_module_exports<'a>(
-        &mut self,
+        &self,
         declarations: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
     ) -> Result<(), dreamvm_nif::BeamExportVerificationError> {
-        let mut mismatches = Vec::new();
-        for (module, function, arity) in declarations {
-            if dreamvm_bif_stdlib::is_canonical_bif(module, function, arity)
-                || usize::try_from(arity).is_ok_and(|ar| {
-                    dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, ar)
-                })
-                || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
-                    .into_iter()
-                    .any(|r| {
-                        r.is_public
-                            && r.module == module
-                            && r.function == function
-                            && r.arity == arity
-                    })
-            {
-                continue;
-            }
-
-            let mod_atom = self.atoms.intern(module);
-            if self.code_server().active_id_of(mod_atom).is_none()
-                && let Some(bytes) = self.code_server().fetch_autoload_bytes(mod_atom, module)
-            {
-                let _ = self.load_bytes(&bytes, &format!("{module}.beam"));
-            }
-
-            let cs = self.code_server();
-            let fun_atom = self.atoms.intern(function);
-            if let Ok(arity_u8) = u8::try_from(arity)
-                && cs.resolve_export(mod_atom, fun_atom, arity_u8).is_some()
-            {
-                continue;
-            }
-
-            let mut available_arities: Vec<u32> = Vec::new();
-            if dreamvm_core_exec::beam_ops::is_standalone_erlang_export(module, function, 0) {
-                available_arities.push(0);
-            }
-            for reg in dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration> {
-                if reg.is_public && reg.module == module && reg.function == function {
-                    available_arities.push(reg.arity);
-                }
-            }
-            let mut module_exists =
-                dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
-                    .into_iter()
-                    .any(|r| r.is_public && r.module == module);
-
-            if let Some(code_mod) = cs.get_active(mod_atom) {
-                module_exists = true;
-                for exp in &code_mod.exports_table {
-                    if exp.fun_atom == fun_atom {
-                        available_arities.push(exp.arity);
-                    }
-                }
-            }
-            available_arities.sort_unstable();
-            available_arities.dedup();
-
-            if !available_arities.is_empty() {
-                mismatches.push(dreamvm_nif::BeamExportMismatch::ArityMismatch {
-                    module: module.to_owned(),
-                    function: function.to_owned(),
-                    expected_arity: arity,
-                    available_arities,
-                });
-            } else if module_exists {
-                mismatches.push(dreamvm_nif::BeamExportMismatch::MissingExport {
-                    module: module.to_owned(),
-                    function: function.to_owned(),
-                    arity,
-                });
-            } else {
-                mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
-                    module: module.to_owned(),
-                    function: function.to_owned(),
-                    arity,
-                });
-            }
-        }
-        if mismatches.is_empty() {
-            Ok(())
-        } else {
-            Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
-        }
+        verify_beam_imports(Some(&self.code_server()), &self.atoms, declarations)
     }
 
     /// Preloads DREAM's embedded boot/kernel support `.beam` modules (`dreamvm_user_io`,
@@ -6105,7 +6124,7 @@ short_timer() -> receive never -> ok after 5 -> 7 end.
     fn standalone_erlang_is_alive_is_accepted_by_export_verifier_and_virtual_node_sandbox() {
         use crate::script_sandbox::{SandboxSurface, ScriptEvalError, ScriptSandboxBuilder};
 
-        let mut vm = VmIsolate::new();
+        let vm = VmIsolate::new();
         assert!(
             vm.verify_beam_module_exports([("erlang", "is_alive", 0)])
                 .is_ok(),

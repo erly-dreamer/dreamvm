@@ -1,12 +1,16 @@
 //! `VmIsolate` entry points: what a call reports when the guest halts during
-//! startup or runs past its turn limit.
+//! startup or runs past its turn limit, and how export verification treats
+//! modules on the code path.
 
 #![cfg(feature = "beam")]
 #![forbid(unsafe_code)]
 
 use std::time::{Duration, Instant};
 
-use dreamvm_host_runtime::core_vm::{ExecOutcome, IsolateBootError, VmIsolate, VmIsolateConfig};
+use dreamvm_host_runtime::core_vm::{
+    CodePath, ExecOutcome, IsolateBootError, VmIsolate, VmIsolateConfig,
+};
+use dreamvm_nif::BeamExportMismatch;
 use dreamvm_test::toolchain::OtpOraclePool;
 use erly_etf::Term;
 
@@ -97,4 +101,50 @@ fn threaded_call_past_its_turn_limit_stops_and_reaps_the_call() {
             .expect("query spinner"),
         ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("undefined")))
     );
+}
+
+const EXPORT_PROBE_ERL: &str = r"
+-module(export_probe).
+-export([f/0]).
+
+f() -> ok.
+";
+
+#[test]
+fn export_verification_reads_code_path_modules_without_loading_them() {
+    let dir = tempfile::tempdir().expect("temp code dir");
+    std::fs::write(
+        dir.path().join("export_probe.beam"),
+        compile(EXPORT_PROBE_ERL),
+    )
+    .expect("write export_probe.beam");
+    std::fs::write(dir.path().join("unparsable.beam"), b"not a beam file")
+        .expect("write unparsable.beam");
+    let mut vm = VmIsolate::new();
+    vm.configure_code_path(CodePath::from_dirs(vec![dir.path().to_path_buf()]));
+
+    vm.verify_beam_module_exports([("export_probe", "f", 0)])
+        .expect("export_probe:f/0 is on the code path");
+    let err = vm
+        .verify_beam_module_exports([("export_probe", "f", 1), ("unparsable", "f", 0)])
+        .expect_err("a wrong arity and an unparsable module fail");
+    assert_eq!(
+        err.mismatches,
+        vec![
+            BeamExportMismatch::ArityMismatch {
+                module: "export_probe".to_owned(),
+                function: "f".to_owned(),
+                expected_arity: 1,
+                available_arities: vec![0],
+            },
+            BeamExportMismatch::MissingModule {
+                module: "unparsable".to_owned(),
+                function: "f".to_owned(),
+                arity: 0,
+            },
+        ]
+    );
+    // Verification reads the module's exports; it does not install it.
+    let module = vm.atoms().intern("export_probe");
+    assert!(vm.code_server().active_id_of(module).is_none());
 }

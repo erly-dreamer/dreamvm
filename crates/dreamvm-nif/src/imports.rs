@@ -202,8 +202,8 @@ pub fn registered_beam_module_imports() -> impl Iterator<Item = &'static BeamMod
 /// Why a declared `#[beam_module]` import failed export verification against a VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BeamExportMismatch {
-    /// Target module is neither loaded nor discoverable on the VM's code path,
-    /// and no linked BIF provides `module:function/arity`.
+    /// Target module is not loaded, has no `.beam` on the VM's code path that
+    /// parses, and no linked BIF provides `module:function/arity`.
     MissingModule {
         /// Target module name.
         module: String,

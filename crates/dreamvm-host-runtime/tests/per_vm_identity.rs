@@ -250,7 +250,7 @@ async fn standalone_vm_agrees_on_is_alive_export_and_callability() {
         }])
         .expect("standalone Node::verify_beam_module_exports_for(erlang:is_alive/0)");
 
-    let mut standalone_core = dreamvm_host_runtime::core_vm::VmIsolate::new();
+    let standalone_core = dreamvm_host_runtime::core_vm::VmIsolate::new();
     standalone_core
         .verify_beam_module_exports([("erlang", "is_alive", 0)])
         .expect("standalone VmIsolate::verify_beam_module_exports(erlang:is_alive/0)");

@@ -1735,121 +1735,13 @@ impl CoreNodeInner {
                     .or_else(|| self.attached_code_view.as_ref().map(|v| v.current())),
                 CorePoolBackend::Native(_) => None,
             };
-
-            let mut mismatches = Vec::new();
-            for decl in declarations {
-                if dreamvm_bif_stdlib::is_canonical_bif(decl.module, decl.function, decl.arity)
-                    || usize::try_from(decl.arity).is_ok_and(|arity| {
-                        dreamvm_core_exec::beam_ops::is_standalone_erlang_export(
-                            decl.module,
-                            decl.function,
-                            arity,
-                        )
-                    })
-                    || dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
-                        .into_iter()
-                        .any(|r| {
-                            r.is_public
-                                && r.module == decl.module
-                                && r.function == decl.function
-                                && r.arity == decl.arity
-                        })
-                {
-                    continue;
-                }
-
-                let Some(ref cs) = cs_view else {
-                    mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
-                        module: decl.module.to_owned(),
-                        function: decl.function.to_owned(),
-                        arity: decl.arity,
-                    });
-                    continue;
-                };
-
-                let mod_atom = self.atoms.intern(decl.module);
-                let fun_atom = self.atoms.intern(decl.function);
-
-                if let Ok(arity_u8) = u8::try_from(decl.arity)
-                    && cs.resolve_export(mod_atom, fun_atom, arity_u8).is_some()
-                {
-                    continue;
-                }
-
-                let mut available_arities: Vec<u32> = Vec::new();
-                if dreamvm_core_exec::beam_ops::is_standalone_erlang_export(
-                    decl.module,
-                    decl.function,
-                    0,
-                ) {
-                    available_arities.push(0);
-                }
-                for reg in
-                    dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
-                {
-                    if reg.is_public && reg.module == decl.module && reg.function == decl.function {
-                        available_arities.push(reg.arity);
-                    }
-                }
-                let mut module_exists =
-                    dreamvm_core_code::inventory::iter::<dreamvm_core_bif::CoreBifRegistration>
-                        .into_iter()
-                        .any(|r| r.is_public && r.module == decl.module);
-
-                if let Some(code_mod) = cs.get_active(mod_atom) {
-                    module_exists = true;
-                    for exp in &code_mod.exports_table {
-                        if exp.fun_atom == fun_atom {
-                            available_arities.push(exp.arity);
-                        }
-                    }
-                } else if let Some(bytes) = cs.fetch_autoload_bytes(mod_atom, decl.module)
-                    && let Ok(parsed) = dreamvm_core_code::beam_loader::load_beam_module_with(
-                        &bytes,
-                        &self.atoms,
-                        cs.load_options(),
-                    )
-                {
-                    module_exists = true;
-                    for exp in &parsed.exports_table {
-                        if exp.fun_atom == fun_atom {
-                            available_arities.push(exp.arity);
-                        }
-                    }
-                    if available_arities.contains(&decl.arity) {
-                        continue;
-                    }
-                }
-
-                available_arities.sort_unstable();
-                available_arities.dedup();
-
-                if !available_arities.is_empty() {
-                    mismatches.push(dreamvm_nif::BeamExportMismatch::ArityMismatch {
-                        module: decl.module.to_owned(),
-                        function: decl.function.to_owned(),
-                        expected_arity: decl.arity,
-                        available_arities,
-                    });
-                } else if module_exists {
-                    mismatches.push(dreamvm_nif::BeamExportMismatch::MissingExport {
-                        module: decl.module.to_owned(),
-                        function: decl.function.to_owned(),
-                        arity: decl.arity,
-                    });
-                } else {
-                    mismatches.push(dreamvm_nif::BeamExportMismatch::MissingModule {
-                        module: decl.module.to_owned(),
-                        function: decl.function.to_owned(),
-                        arity: decl.arity,
-                    });
-                }
-            }
-            if mismatches.is_empty() {
-                Ok(())
-            } else {
-                Err(dreamvm_nif::BeamExportVerificationError::new(mismatches))
-            }
+            crate::core_vm::verify_beam_imports(
+                cs_view.as_deref(),
+                &self.atoms,
+                declarations
+                    .into_iter()
+                    .map(|decl| (decl.module, decl.function, decl.arity)),
+            )
         }
     }
 
