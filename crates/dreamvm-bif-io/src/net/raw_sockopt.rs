@@ -171,6 +171,28 @@ pub fn raw_getsockopt_into(
     raw_getsockopt_into_ordinal(fd.as_fd().as_raw_fd(), level, optname, buf)
 }
 
+/// `getsockopt(2)` with null value and length pointers, which OTP's native
+/// get issues for a zero size; the kernel answers success or an errno such
+/// as `EFAULT`.
+pub(crate) fn raw_getsockopt_probe_ordinal(fd: i32, level: i32, optname: i32) -> io::Result<()> {
+    // SAFETY: null value and length pointers are passed to the kernel, which
+    // validates user pointers itself and writes nothing through them.
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            level,
+            optname,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ret >= 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 pub(crate) fn raw_getsockopt_into_ordinal(
     fd: i32,
     level: i32,

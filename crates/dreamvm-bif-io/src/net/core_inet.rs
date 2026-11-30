@@ -725,6 +725,11 @@ impl CoreSocketBacking {
         }
     }
 
+    /// `getsockopt(2)` with no value buffer, as OTP's zero-size native get.
+    fn getsockopt_probe(&self, level: i32, optname: i32) -> io::Result<()> {
+        crate::net::raw_sockopt::raw_getsockopt_probe_ordinal(self.as_raw_fd(), level, optname)
+    }
+
     fn getsockopt_into(&self, level: i32, optname: i32, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Owned(sock) => raw_getsockopt_into(sock.as_fd(), level, optname, buf),
@@ -6631,7 +6636,8 @@ fn execute_setopt_target<'call>(
                 }
                 1003 => {
                     // OTP `esock_setopt_otp_ctrl_proc` checks the caller first.
-                    if res.owner_pid() != RawWord::NIL && env.self_pid != res.owner_pid() {
+                    let owner = res.owner_pid();
+                    if owner != RawWord::NIL && env.self_pid != owner {
                         return alloc_error_invalid(env, "not_owner");
                     }
                     if val_w.as_pid().is_none() {
@@ -6733,7 +6739,8 @@ fn execute_setopt_target<'call>(
                 }
                 1009 => {
                     // OTP `esock_setopt_otp_meta`: only the controller sets meta.
-                    if res.owner_pid() != RawWord::NIL && env.self_pid != res.owner_pid() {
+                    let owner = res.owner_pid();
+                    if owner != RawWord::NIL && env.self_pid != owner {
                         return alloc_error_invalid(env, "not_owner");
                     }
                     let Ok(row) = dreamvm_core_heap::ets_full::DetachedRow::from_heap_mut(
@@ -6759,6 +6766,16 @@ fn execute_setopt_target<'call>(
             BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
         }
     }
+}
+
+/// The native-endian `int` at the start of a zero-filled getsockopt buffer,
+/// read whatever length the kernel returned, as OTP's `esock_getopt_int`
+/// reads its zero-initialized `int`.
+fn leading_i32(buf: &[u8]) -> i32 {
+    let mut int = [0u8; 4];
+    let n = buf.len().min(4);
+    int[..n].copy_from_slice(&buf[..n]);
+    i32::from_ne_bytes(int)
 }
 
 fn execute_getopt_target<'call>(
@@ -6842,7 +6859,9 @@ fn execute_getopt_target<'call>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .rcvctrlbuf;
-            let mut buf = vec![0u8; usize::try_from(size).unwrap_or(1024)];
+            // Only the returned bytes are decoded, so the crate's I/O cap
+            // bounds the buffer without changing the answer.
+            let mut buf = vec![0u8; usize::try_from(size).unwrap_or(1024).min(MAX_INET_IO_BYTES)];
             let got = {
                 let guard = res
                     .inner
@@ -6881,7 +6900,7 @@ fn execute_getopt_target<'call>(
                     return alloc_io_error(env.ctx, env.atoms, &e);
                 }
             }
-            let value = i32::from_ne_bytes(buf);
+            let value = leading_i32(&buf);
             let val_w = match kind {
                 ("ip", "multicast_if") => {
                     let [a, b, c, d] = buf.map(|byte| RawWord::small(i64::from(byte)));
@@ -6923,25 +6942,14 @@ fn execute_getopt_target<'call>(
                 }
             };
             let val_w = match opt.shape {
-                OptShape::Bool => {
-                    let [b0, b1, b2, b3] = *buf.get(..4).unwrap_or(&[0, 0, 0, 0]) else {
-                        return BifRet::err(BifErr::BadArg);
-                    };
-                    let v = i32::from_ne_bytes([b0, b1, b2, b3]);
-                    RawWord::atom(if v != 0 { ATOM_TRUE } else { ATOM_FALSE })
-                }
-                OptShape::Int => {
-                    let [b0, b1, b2, b3] = *buf.get(..4).unwrap_or(&[0, 0, 0, 0]) else {
-                        return BifRet::err(BifErr::BadArg);
-                    };
-                    let v = i32::from_ne_bytes([b0, b1, b2, b3]);
-                    alloc_i64_word(&mut env.ctx.heap, i64::from(v))
-                }
+                OptShape::Bool => RawWord::atom(if leading_i32(&buf) != 0 {
+                    ATOM_TRUE
+                } else {
+                    ATOM_FALSE
+                }),
+                OptShape::Int => alloc_i64_word(&mut env.ctx.heap, i64::from(leading_i32(&buf))),
                 OptShape::Uint => {
-                    let [b0, b1, b2, b3] = *buf.get(..4).unwrap_or(&[0, 0, 0, 0]) else {
-                        return BifRet::err(BifErr::BadArg);
-                    };
-                    let v = u32::from_ne_bytes([b0, b1, b2, b3]);
+                    let v = u32::from_ne_bytes(leading_i32(&buf).to_ne_bytes());
                     alloc_u64_word(&mut env.ctx.heap, u64::from(v))
                 }
                 OptShape::Str { strip_nul, .. } => {
@@ -6961,16 +6969,22 @@ fn execute_getopt_target<'call>(
             let spec_w = native_spec_w.unwrap_or(RawWord::atom(env.atoms.intern("integer")));
             // OTP `esock_getopt_native`: a size, `integer`, `boolean`, or a
             // binary that is both the input value and the buffer size.
-            let spec_bin = read_bin_bytes(&env.ctx.heap, spec_w);
-            let mut buf = if let Some(n) = read_int_i64(&env.ctx.heap, spec_w) {
-                vec![0u8; usize::try_from(n).unwrap_or(4).clamp(1, 4096)]
-            } else if let Some(bin) = spec_bin {
-                bin
-            } else if atom_eq(env.atoms, spec_w, "integer") || atom_eq(env.atoms, spec_w, "boolean")
-            {
-                vec![0u8; 4]
-            } else {
-                return alloc_nif_invalid(env.ctx, env.atoms, "value");
+            // A size is a C `int` in OTP; the kernel rejects a negative one,
+            // and zero probes the option with no buffer at all.
+            let size = read_int_i64(&env.ctx.heap, spec_w);
+            let mut buf = match size.map(i32::try_from) {
+                Some(Ok(n)) if n < 0 => return alloc_error_atom(env.ctx, env.atoms, "einval"),
+                Some(Ok(n)) => vec![0u8; usize::try_from(n).unwrap_or(0).min(MAX_INET_IO_BYTES)],
+                Some(Err(_)) => return alloc_nif_invalid(env.ctx, env.atoms, "value"),
+                None => match read_bin_bytes(&env.ctx.heap, spec_w) {
+                    Some(bin) => bin,
+                    None if atom_eq(env.atoms, spec_w, "integer")
+                        || atom_eq(env.atoms, spec_w, "boolean") =>
+                    {
+                        vec![0u8; 4]
+                    }
+                    None => return alloc_nif_invalid(env.ctx, env.atoms, "value"),
+                },
             };
             let got_len = {
                 let guard = res
@@ -6980,27 +6994,27 @@ fn execute_getopt_target<'call>(
                 let Some(sock) = guard.as_ref() else {
                     return alloc_error_atom(env.ctx, env.atoms, "closed");
                 };
+                if buf.is_empty() && size.is_some() {
+                    return match sock.getsockopt_probe(level, opt) {
+                        Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
+                        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+                    };
+                }
                 match sock.getsockopt_into(level, opt, &mut buf) {
                     Ok(len) => len,
                     Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
                 }
             };
+            // OTP `esock_getopt_bool_opt` and `esock_getopt_int_opt`.
             if atom_eq(env.atoms, spec_w, "boolean") {
-                let [b0, b1, b2, b3] = *buf.get(..4).unwrap_or(&[0, 0, 0, 0]) else {
-                    return BifRet::err(BifErr::BadArg);
-                };
-                let b = i32::from_ne_bytes([b0, b1, b2, b3]) != 0;
+                let b = leading_i32(&buf) != 0;
                 return alloc_ok_tuple(
                     env.ctx,
                     RawWord::atom(if b { ATOM_TRUE } else { ATOM_FALSE }),
                 );
             }
-            if atom_eq(env.atoms, spec_w, "integer") && got_len >= 4 {
-                let [b0, b1, b2, b3] = *buf.get(..4).unwrap_or(&[0, 0, 0, 0]) else {
-                    return BifRet::err(BifErr::BadArg);
-                };
-                let n = i32::from_ne_bytes([b0, b1, b2, b3]);
-                let iw = alloc_i64_word(&mut env.ctx.heap, i64::from(n));
+            if atom_eq(env.atoms, spec_w, "integer") {
+                let iw = alloc_i64_word(&mut env.ctx.heap, i64::from(leading_i32(&buf)));
                 return alloc_ok_tuple(env.ctx, iw);
             }
             let slice = buf.get(..got_len).unwrap_or(&[]);
@@ -11493,6 +11507,70 @@ mod tests {
             )
             .unwrap();
             assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "einval")]);
+        });
+    }
+
+    #[test]
+    fn native_getopt_sizes_follow_otp_and_pktoptions_stays_bounded() {
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+            let s = adopt(
+                env,
+                reg,
+                sock,
+                libc::AF_INET,
+                libc::SOCK_STREAM,
+                libc::IPPROTO_TCP,
+            );
+            let (socket, native) = (atom(env, "socket"), atom(env, "native"));
+            let sndbuf = RawWord::small(i64::from(libc::SO_SNDBUF));
+            let get = |env: &mut CoreBifEnv<'_, '_, '_>, spec: RawWord| {
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_getopt_5,
+                    [s, socket, sndbuf, native, spec]
+                )
+                .unwrap()
+            };
+            let binary_len = |env: &CoreBifEnv<'_, '_, '_>, w: RawWord| {
+                read_bin_bytes(&env.ctx.heap, elems(env, w)[1]).map(|b| b.len())
+            };
+            // Zero probes with no buffer, which Linux refuses for this option.
+            let got = get(env, RawWord::small(0));
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "efault")]);
+            let got = get(env, RawWord::small(-1));
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "einval")]);
+            let got = get(env, RawWord::small(2));
+            assert_eq!(binary_len(env, got), Some(2));
+            let got = get(env, RawWord::small(8));
+            assert_eq!(binary_len(env, got), Some(4));
+            let got = get(env, RawWord::small(1 << 40));
+            assert_eq!(elems(env, got), [atom(env, "invalid"), atom(env, "value")]);
+            let integer = atom(env, "integer");
+            let got = get(env, integer);
+            assert!(elems(env, got)[1].as_small().is_some_and(|n| n > 0));
+
+            // A huge control-buffer size must not decide the allocation.
+            let (otp, zero) = (atom(env, "otp"), RawWord::small(0));
+            let huge = RawWord::small(1 << 40);
+            assert_eq!(
+                nif!(
+                    env,
+                    cbif_prim_socket_nif_setopt_5,
+                    [s, otp, RawWord::small(1006), huge, zero]
+                ),
+                Ok(RawWord::atom(ATOM_OK))
+            );
+            let ip = RawWord::small(i64::from(libc::IPPROTO_IP));
+            let pktoptions = RawWord::small(i64::from(libc::IP_PKTOPTIONS));
+            let (value, undefined) = (atom(env, "value"), atom(env, "undefined"));
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_getopt_5,
+                [s, ip, pktoptions, value, undefined]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
         });
     }
 }
