@@ -27,9 +27,10 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 ///
 /// # What the scan reads
 ///
-/// Mix evaluates `mix.exs` and calls its `project/0` function. The scan
-/// drops comments and reads the literal keyword list that a zero-arity
-/// `def project` returns, taking these keys from it:
+/// Mix evaluates `mix.exs` and calls `project/0` on the module that declares
+/// `use Mix.Project`. The scan drops comments and reads the literal keyword
+/// list that module's zero-arity `def project` returns, taking these keys
+/// from it:
 ///
 /// - `app:` - an atom literal (`:my_app` or `:"my-app"`) names the project.
 ///   Without one, the directory name does.
@@ -56,11 +57,12 @@ pub fn detect_mix(root: &Path) -> Result<Option<Project>, ProjectError> {
 
     let content = std::fs::read_to_string(&mix_exs).map_err(|e| io_err(mix_exs.clone(), e))?;
     let code = strip_comments(&content);
-    let keywords = project_keywords(&code);
+    let module = project_module(&code);
+    let keywords = project_keywords(module);
 
     let project = match umbrella(root, keywords.as_deref()) {
-        Some(umbrella) => load_umbrella(root, &code, keywords.as_deref(), &umbrella)?,
-        None => load_single_app(root, &code, keywords.as_deref())?,
+        Some(umbrella) => load_umbrella(root, module, keywords.as_deref(), &umbrella)?,
+        None => load_single_app(root, module, keywords.as_deref())?,
     };
 
     Ok(Some(project))
@@ -74,6 +76,46 @@ type Keyword<'a> = (&'a str, &'a str);
 /// The value of the first `key` entry, as Elixir's `Keyword.get/2` reads it.
 fn keyword<'a>(keywords: &[Keyword<'a>], key: &str) -> Option<&'a str> {
     keywords.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// The body of the module that declares `use Mix.Project`, the module whose
+/// `project/0` Mix calls, so helper modules elsewhere in `mix.exs` are not
+/// read. The whole of `code` when no module declares it.
+fn project_module(code: &str) -> &str {
+    let mut previous = "";
+    for (start, word) in WordScan::new(code) {
+        let after_defmodule = previous == "defmodule";
+        previous = word;
+        if let Some(body) = after_defmodule
+            .then(|| block_body(&code[start..]))
+            .flatten()
+            .filter(|body| uses_mix_project(body))
+        {
+            return body;
+        }
+    }
+    code
+}
+
+/// The text between the first block-opening `do` in `s` and its matching
+/// `end`.
+fn block_body(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let (start, _) = WordScan::new(s)
+        .find(|&(start, word)| word == "do" && bytes.get(start + 2) != Some(&b':'))?;
+    let body = &s[start + 2..];
+    Some(&body[..matching_end(body)?])
+}
+
+/// Whether `s` contains `use Mix.Project`.
+fn uses_mix_project(s: &str) -> bool {
+    WordScan::new(s).any(|(start, word)| {
+        let rest = s[start + word.len()..].trim_start();
+        word == "use"
+            && rest.strip_prefix("Mix.Project").is_some_and(|after| {
+                !after.starts_with(|c: char| c == '.' || c == '_' || c.is_ascii_alphanumeric())
+            })
+    })
 }
 
 /// The keyword list a zero-arity `project` function returns, in source
@@ -234,7 +276,7 @@ fn load_umbrella(
             .ok()
             .and_then(|content| {
                 let child_code = strip_comments(&content);
-                let child_keywords = project_keywords(&child_code)?;
+                let child_keywords = project_keywords(project_module(&child_code))?;
                 keyword(&child_keywords, "app").and_then(atom_literal)
             })
             .unwrap_or_else(|| dir_name.clone());
@@ -468,9 +510,12 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
             Some(path) => DepSource::Path(PathBuf::from(path)),
             None => DepSource::Unknown("path".to_string()),
         }
-    } else if option("in_umbrella") == Some("true") {
+    } else if let Some(value) = option("in_umbrella").filter(|v| !matches!(*v, "false" | "nil")) {
         // `Mix.SCM.Path` resolves an in-umbrella dep to its sibling directory.
-        DepSource::Path(PathBuf::from(format!("../{name}")))
+        match value {
+            "true" => DepSource::Path(PathBuf::from(format!("../{name}"))),
+            _ => DepSource::Unknown("in_umbrella".to_string()),
+        }
     } else {
         DepSource::Registry
     };
@@ -485,13 +530,16 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
 
 // -- literals -----------------------------------------------------------------
 
-/// Parse a `key: value` keyword pair, returning `(key, value)` trimmed.
-/// Only matches the Elixir `key: value` form (atom key without a leading `:`).
+/// Parse a `key: value` keyword pair, returning `(key, value)` with the
+/// value trimmed. Only matches the Elixir keyword form: an identifier key
+/// (optionally ending in `?` or `!`) directly followed by `:` and then
+/// whitespace, which may be a line break.
 fn split_keyword(part: &str) -> Option<Keyword<'_>> {
-    let (key, value) = part.split_once(": ")?;
-    let key = key.trim();
-    let key_ok = !key.is_empty() && key.bytes().all(is_ident_byte);
-    key_ok.then(|| (key, value.trim()))
+    let (key, value) = part.split_once(':')?;
+    let ident = key.strip_suffix(['?', '!']).unwrap_or(key);
+    let key_ok = !ident.is_empty() && ident.bytes().all(is_ident_byte);
+    let spaced = value.starts_with(|c: char| c.is_whitespace());
+    (key_ok && spaced).then(|| (key, value.trim()))
 }
 
 /// The atom named by `s` when all of `s` is an atom literal: `:name` (with
@@ -704,7 +752,7 @@ mod tests {
     /// The `app:` atom literal of `src`'s project keyword list.
     fn app_name(src: &str) -> Option<String> {
         let code = strip_comments(src);
-        let keywords = project_keywords(&code)?;
+        let keywords = project_keywords(project_module(&code))?;
         keyword(&keywords, "app").and_then(atom_literal)
     }
 
@@ -717,13 +765,14 @@ mod tests {
 
     fn is_umbrella(root: &Path, src: &str) -> bool {
         let code = strip_comments(src);
-        umbrella(root, project_keywords(&code).as_deref()).is_some()
+        umbrella(root, project_keywords(project_module(&code)).as_deref()).is_some()
     }
 
     /// Dependencies declared in `src`, as `detect_mix` reads them.
     fn parse_deps(src: &str) -> Vec<Dep> {
         let code = strip_comments(src);
-        declared_deps(&code, project_keywords(&code).as_deref())
+        let module = project_module(&code);
+        declared_deps(module, project_keywords(module).as_deref())
     }
 
     // app name -----------------------------------------------------------------
@@ -1292,5 +1341,57 @@ mod tests {
         write(dir.path(), "apps/alpha/mix.exs", &child_mix_exs("alpha"));
         let project = detect_mix(dir.path()).unwrap().unwrap();
         assert_eq!(app_names(&project), ["solo"]);
+    }
+
+    #[test]
+    fn detect_mix_reads_the_module_that_uses_mix_project() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "defmodule Helper do\n  def project, do: [app: :wrong, apps_path: \"apps\"]\n  defp deps, do: [{:wrong_dep, \"~> 1.0\"}]\nend\n\n\
+             defmodule Right.MixProject do\n  use Mix.Project\n  def project, do: [app: :right, deps: deps()]\n  defp deps, do: [{:right_dep, \"~> 1.0\"}]\nend\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["right"]);
+        let deps: Vec<&str> = project.deps.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(deps, ["right_dep"]);
+    }
+
+    #[test]
+    fn detect_mix_keyword_values_may_start_on_the_next_line() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project do\n  [\n    apps_path:\n      \"components\",\n    apps:\n      [:alpha]\n  ]\nend\n",
+        );
+        write(
+            dir.path(),
+            "components/alpha/mix.exs",
+            &child_mix_exs("alpha"),
+        );
+        write(
+            dir.path(),
+            "components/bravo/mix.exs",
+            &child_mix_exs("bravo"),
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["alpha"]);
+
+        let deps = parse_deps(&deps_src("[{:x, [path:\n   \"../x\"]}]"));
+        assert_eq!(deps[0].source, DepSource::Path(PathBuf::from("../x")));
+    }
+
+    #[test]
+    fn parse_deps_in_umbrella_needs_a_literal_true() {
+        let deps = parse_deps(&deps_src(
+            "[{:a, in_umbrella: @enabled}, {:b, \"~> 1.0\", in_umbrella: false}]",
+        ));
+        assert_eq!(
+            dep(&deps, "a").source,
+            DepSource::Unknown("in_umbrella".to_string())
+        );
+        assert_eq!(dep(&deps, "b").source, DepSource::Registry);
     }
 }
