@@ -94,6 +94,69 @@ mod tests {
         assert!(!link.exists(), "--list must not create the symlink");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn displacement_inspects_every_entry_before_moving_any() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("erl"), b"erts").unwrap();
+        std::fs::create_dir(tmp.path().join("erlc")).unwrap();
+
+        let error = super::displace_erts_programs(tmp.path(), false).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(tmp.path().join("erl").is_file(), "erl must not have moved");
+        assert!(!tmp.path().join("erl.erts-displaced").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displacement_refuses_a_sidecar_that_is_not_a_regular_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("erl"), b"erts").unwrap();
+        std::fs::create_dir(super::displaced_path(tmp.path(), "erl")).unwrap();
+
+        let error = super::displace_erts_programs(tmp.path(), false).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displacement_reports_inspection_errors_instead_of_skipping() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let not_a_directory = tmp.path().join("bin");
+        std::fs::write(&not_a_directory, b"").unwrap();
+
+        let error = super::displace_erts_programs(&not_a_directory, false).unwrap_err();
+        assert!(error.contains("cannot inspect"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displacement_dry_run_marks_only_names_it_would_displace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("erl"), b"erts").unwrap();
+        std::fs::write(super::displaced_path(tmp.path(), "erlc"), b"erts").unwrap();
+
+        let planned = super::displace_erts_programs(tmp.path(), true).unwrap();
+        assert_eq!(planned, vec![("erl", true), ("erlc", false)]);
+        assert!(tmp.path().join("erl").is_file(), "dry run must not move");
+
+        let planned = super::displace_erts_programs(tmp.path(), false).unwrap();
+        assert_eq!(planned, vec![("erl", false), ("erlc", false)]);
+        assert!(super::displaced_path(tmp.path(), "erl").is_file());
+    }
+
+    #[test]
+    fn missing_bundled_erts_is_distinct_from_an_unreadable_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("releases")).unwrap();
+        std::fs::write(tmp.path().join("releases/start_erl.data"), "15.0 1.0\n").unwrap();
+        let error = super::bundled_erts_bin(tmp.path()).unwrap_err();
+        assert!(error.contains("no bundled ERTS"), "{error}");
+
+        std::fs::create_dir_all(tmp.path().join("erts-15.0/bin")).unwrap();
+        assert!(super::bundled_erts_bin(tmp.path()).is_ok());
+    }
+
     #[test]
     fn entry_path_uses_the_platform_executable_suffix() {
         let directory = std::path::Path::new("commands");
@@ -439,7 +502,9 @@ pub struct LinkArgs {
     #[arg(long)]
     pub force: bool,
 
-    /// Print what would be created without touching the filesystem (dry-run).
+    /// Show what would be created, displaced or replaced, without changing anything (dry-run).
+    ///
+    /// Reads the target directory and the current executable.
     #[arg(long)]
     pub list: bool,
 }
@@ -496,22 +561,6 @@ pub(crate) fn run(args: &LinkArgs) -> ExitCode {
         return revert_overlay(&dir, args.list);
     }
 
-    // A plain directory gets every basename DREAM dispatches. A release's
-    // bundled ERTS gets exactly the programs that ERTS itself shipped:
-    // inventing `mix` or `iex` entries beside `beam.smp` would misdescribe
-    // what the release contains.
-    let names: Vec<&str> = if args.release_root.is_some() {
-        match displace_erts_programs(&dir, args.list) {
-            Ok(names) => names,
-            Err(message) => {
-                eprintln!("dreamvm link: {message}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        COMPAT_BASENAMES.to_vec()
-    };
-
     let executable = match std::env::current_exe().and_then(|path| path.canonicalize()) {
         Ok(path) => path,
         Err(error) => {
@@ -537,18 +586,32 @@ pub(crate) fn run(args: &LinkArgs) -> ExitCode {
         }
     };
 
-    // A release-root dry run has already reported what it would displace, and
-    // the entry that replaces it follows from that. Probing the still-present
-    // ERTS program would only report it as an unowned file in the way.
-    if args.release_root.is_some() && args.list {
-        for name in names {
-            println!("{name}: would create -> {}", target.display());
+    // A plain directory gets every basename DREAM dispatches. A release's
+    // bundled ERTS gets exactly the programs that ERTS itself shipped:
+    // inventing `mix` or `iex` entries beside `beam.smp` would misdescribe
+    // what the release contains. The replacement executable is resolved
+    // first so a failure there leaves the release untouched.
+    let planned: Vec<(&str, bool)> = if args.release_root.is_some() {
+        match displace_erts_programs(&dir, args.list) {
+            Ok(planned) => planned,
+            Err(message) => {
+                eprintln!("dreamvm link: {message}");
+                return ExitCode::FAILURE;
+            }
         }
-        return ExitCode::SUCCESS;
-    }
+    } else {
+        COMPAT_BASENAMES.iter().map(|&name| (name, false)).collect()
+    };
 
     let mut had_error = false;
-    for &name in &names {
+    for &(name, will_displace) in &planned {
+        // A dry run has reported what it would displace; the entry that
+        // replaces it follows from that, and probing the still-present ERTS
+        // program would only report it as an unowned file in the way.
+        if will_displace {
+            println!("{name}: would create -> {}", target.display());
+            continue;
+        }
         let path = entry_path(&dir, name);
         #[cfg(unix)]
         let outcome = create_symlink(&path, &target, args.force, args.list);
@@ -608,7 +671,12 @@ fn bundled_erts_bin(release_root: &Path) -> Result<PathBuf, String> {
     let bin = release_root
         .join(format!("erts-{erts_version}"))
         .join("bin");
-    if !bin.is_dir() {
+    let is_dir = match std::fs::metadata(&bin) {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("cannot inspect {}: {error}", bin.display())),
+    };
+    if !is_dir {
         return Err(format!(
             "{} has no bundled ERTS at {}; a release built without bundled ERTS already \
              selects DREAM from PATH, so no overlay is needed",
@@ -621,23 +689,41 @@ fn bundled_erts_bin(release_root: &Path) -> Result<PathBuf, String> {
 }
 
 /// Move each ERTS program DREAM can stand in for out of the way, and report
-/// the names whose entries should now be created.
+/// each name whose entry should now be created. The flag is true for a name a
+/// dry run would displace (its entry does not exist yet).
 ///
-/// Already-displaced names are reported without being moved again, so the
-/// overlay is idempotent and a second run never buries a DREAM entry under
-/// the displaced suffix.
-fn displace_erts_programs(bin: &Path, list: bool) -> Result<Vec<&'static str>, String> {
-    let mut names = Vec::new();
+/// Every entry is inspected before the first is moved, and a failed move puts
+/// the earlier ones back, so the directory is either fully displaced or
+/// unchanged. Already-displaced names are reported without being moved again,
+/// so the overlay is idempotent and a second run never buries a DREAM entry
+/// under the displaced suffix.
+fn displace_erts_programs(bin: &Path, list: bool) -> Result<Vec<(&'static str, bool)>, String> {
+    let mut planned = Vec::new();
+    let mut moves = Vec::new();
     for &name in COMPAT_BASENAMES {
         let entry = entry_path(bin, name);
         let displaced = displaced_path(bin, name);
-        if displaced.exists() {
-            names.push(name);
-            continue;
+        match std::fs::symlink_metadata(&displaced) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                planned.push((name, false));
+                continue;
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not a regular file; refusing to reuse it as the displaced {name}",
+                    displaced.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("cannot inspect {}: {error}", displaced.display()));
+            }
         }
-        let Ok(metadata) = std::fs::symlink_metadata(&entry) else {
+        let metadata = match std::fs::symlink_metadata(&entry) {
+            Ok(metadata) => metadata,
             // This ERTS does not ship the program. Nothing to stand in for.
-            continue;
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("cannot inspect {}: {error}", entry.display())),
         };
         if !metadata.file_type().is_file() {
             return Err(format!(
@@ -645,28 +731,45 @@ fn displace_erts_programs(bin: &Path, list: bool) -> Result<Vec<&'static str>, S
                 entry.display()
             ));
         }
-        if list {
-            println!("{name}: would displace -> {}", displaced.display());
-            names.push(name);
-            continue;
-        }
-        std::fs::rename(&entry, &displaced).map_err(|error| {
-            format!(
-                "cannot displace {} to {}: {error}",
-                entry.display(),
-                displaced.display()
-            )
-        })?;
-        println!("{name}: displaced -> {}", displaced.display());
-        names.push(name);
+        planned.push((name, list));
+        moves.push((name, entry, displaced));
     }
-    if names.is_empty() {
+    if planned.is_empty() {
         return Err(format!(
             "{} contains none of DREAM's compatibility programs",
             bin.display()
         ));
     }
-    Ok(names)
+
+    let mut done: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
+    for (name, entry, displaced) in moves {
+        if list {
+            println!("{name}: would displace -> {}", displaced.display());
+            continue;
+        }
+        if let Err(error) = std::fs::rename(&entry, &displaced) {
+            let mut message = format!(
+                "cannot displace {} to {}: {error}",
+                entry.display(),
+                displaced.display()
+            );
+            for (_, original, moved) in done.iter().rev() {
+                if let Err(restore) = std::fs::rename(moved, original) {
+                    message.push_str(&format!(
+                        "; also could not restore {} from {}: {restore}",
+                        original.display(),
+                        moved.display()
+                    ));
+                }
+            }
+            return Err(message);
+        }
+        done.push((name, entry, displaced));
+    }
+    for (name, _, displaced) in &done {
+        println!("{name}: displaced -> {}", displaced.display());
+    }
+    Ok(planned)
 }
 
 /// Put the displaced ERTS programs back and remove DREAM's entries.
