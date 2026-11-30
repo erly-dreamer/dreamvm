@@ -495,7 +495,9 @@ the grain's state while an outer turn awaits an outbound
 `:dreamvm_grain.put_state/1`, reload the latest state with
 `:dreamvm_grain.state/0` (and return `{reply, Reply}`), or return
 `{call_and_continue, Target, Req, Timeout, Tag}` to resume inside
-`handle_continue({Tag, OutRes}, LatestState)`. If the state revision changed
+`handle_continue({Tag, OutRes}, LatestState)`. A module without
+`handle_continue/2` fails the turn with `{error, missing_handle_continue}`
+before the outbound call is made. If the state revision changed
 while the outer call was suspended and the handler tries to overwrite it with a
 stale 3-tuple `{reply, Reply, StaleState}`, DREAM rejects the lost update with
 `{error, {reentrant_state_conflict, StartRev, CurrentRev}}`.

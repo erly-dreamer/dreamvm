@@ -525,6 +525,18 @@ handle_call({hold, GatePid}, _From, S) ->
     {reply, released, S}.
 "#;
 
+    let no_continue_erl = r#"
+-module(no_continue_grain).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3]).
+
+activate(_Id, _Restored) ->
+    {ok, none}.
+
+handle_call(forward, _From, _S) ->
+    {call_and_continue, {interleave_guard_grain, <<"I-nc">>}, {fast_add, 1}, 3000, forwarded}.
+"#;
+
     let driver_erl = r#"
 -module(state_rev_driver).
 -export([run/0]).
@@ -583,6 +595,13 @@ run() ->
     {error, {reentrant_state_conflict, IStart, ICur}} = SlowRes,
     true = (ICur > IStart),
     125 = dreamvm_grain:call({interleave_guard_grain, <<"I-1">>}, get),
+
+    %% 7. `{call_and_continue, ...}` without `handle_continue/2` fails the turn before the
+    %%    outbound call: the target never sees the request.
+    ok = dreamvm_grain:register_type(no_continue_grain, #{durability => none}),
+    {error, missing_handle_continue} =
+        dreamvm_grain:call({no_continue_grain, <<"nc">>}, forward),
+    100 = dreamvm_grain:call({interleave_guard_grain, <<"I-nc">>}, get),
     ok.
 "#;
 
@@ -592,6 +611,7 @@ run() ->
             ("reentrant_guard_grain", guard_grain_erl),
             ("interleave_guard_grain", interleave_erl),
             ("interleave_helper_grain", helper_erl),
+            ("no_continue_grain", no_continue_erl),
             ("state_rev_driver", driver_erl),
         ],
     );

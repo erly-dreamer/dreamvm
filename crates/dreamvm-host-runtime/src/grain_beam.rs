@@ -5239,7 +5239,8 @@ fn impl_actor_finish_replay_turn<'call>(
     }
 }
 
-/// Mark a BEAM grain actor ready to process queued inbound envelopes.
+/// Mark a BEAM grain actor ready to process queued inbound envelopes. Returns `stop` when
+/// the activation is gone (aborted while it booted), so its process exits.
 ///
 /// stability: internal
 fn impl_actor_mark_ready<'call>(
@@ -5250,10 +5251,10 @@ fn impl_actor_mark_ready<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     let Some((host, atoms, dir, _, _)) = host_and_vm_for_bif(env) else {
-        return env.ret_atom_str("ok");
+        return env.ret_atom_str("stop");
     };
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
-        return env.ret_atom_str("ok");
+        return env.ret_atom_str("stop");
     };
     // The envelopes queued before the actor was ready are signalled while the cell stays
     // locked: a call admitted once `ready` is set cannot signal ahead of them.

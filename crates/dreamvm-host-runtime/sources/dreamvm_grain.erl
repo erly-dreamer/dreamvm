@@ -525,8 +525,11 @@ info(Target) ->
                 )
             of
                 ok ->
-                    _ = '__actor_mark_ready__'(InitToken),
-                    actor_loop(InitToken, Module, ReentrancyMode);
+                    %% `stop`: the activation was aborted while it booted.
+                    case '__actor_mark_ready__'(InitToken) of
+                        ok -> actor_loop(InitToken, Module, ReentrancyMode);
+                        stop -> ok
+                    end;
                 {error, FailReason} ->
                     _ = '__actor_fail_boot__'(InitToken, FailReason),
                     ok
@@ -864,11 +867,12 @@ invoke_turn_callback(Module, reminder, RemMap, _From, State) ->
         false -> noreply_keep_state
     end.
 
+%% Without a continuation handler the turn fails before the outbound call is made.
 normalize_callback_result(Module, {call_and_continue, Target, OutReq, Timeout, Tag}) ->
-    OutRes = call(Target, OutReq, Timeout),
-    LatestState = state(),
     case erlang:function_exported(Module, handle_continue, 2) of
         true ->
+            OutRes = call(Target, OutReq, Timeout),
+            LatestState = state(),
             normalize_callback_result(Module, Module:handle_continue({Tag, OutRes}, LatestState));
         false ->
             {turn_error, missing_handle_continue}
