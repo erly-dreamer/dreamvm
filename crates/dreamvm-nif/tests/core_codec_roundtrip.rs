@@ -633,3 +633,44 @@ fn malformed_detached_slab_leaves_destination_heap_unchanged() {
         assert!(after.3 > before.3, "resource custody taken");
     }
 }
+
+/// `bytes` shifted right by one bit inside a buffer one byte longer, the root
+/// binary under `<<_:1, B:Len/binary, _:7>>`.
+fn shifted_by_one_bit(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0_u8; bytes.len() + 1];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i] |= b >> 1;
+        out[i + 1] |= b << 7;
+    }
+    out
+}
+
+#[test]
+fn whole_byte_binary_at_a_bit_offset_decodes_as_bytes_and_text() {
+    use dreamvm_core_heap::binary::alloc_sub_bin_raw;
+
+    let atoms = AtomTable::with_bootstrap();
+    // Inline heap binary and off-heap refc binary roots.
+    for text in ["abc".to_owned(), "z".repeat(100)] {
+        let mut region = RegionOwner::with_capacity(1024, 0);
+        let (sub, _) = region
+            .with_heap_mut(|hm| {
+                let root = alloc_binary_raw(hm, &shifted_by_one_bit(text.as_bytes()));
+                alloc_sub_bin_raw(hm, 0, 1, root, 0, text.len()).expect("sub-binary")
+            })
+            .expect("heap scope");
+        region
+            .with_turn_read(sub, |read, bw| {
+                let scratch = TurnByteScratch::new();
+                let dec = TurnDecoder::new(read, &atoms, &scratch);
+                assert_eq!(dec.decode::<String>(bw).expect("String"), text);
+                assert_eq!(
+                    dec.decode::<Bytes>(bw).expect("Bytes").as_slice(),
+                    text.as_bytes()
+                );
+                assert_eq!(dec.decode::<&[u8]>(bw).expect("&[u8]"), text.as_bytes());
+                assert_eq!(dec.decode::<&str>(bw).expect("&str"), text);
+            })
+            .expect("turn read");
+    }
+}

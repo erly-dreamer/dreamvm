@@ -92,8 +92,12 @@ let labels = HashMap::from([(Bytes::from(b"ready".to_vec()), "ready")]);
 assert_eq!(labels.get(b"ready".as_slice()), Some(&"ready"));
 ```
 
-Decoding `Bytes` or `String` copies into Rust-owned storage; `&[u8]` and `&str`
-borrow directly from the turn's binary backing without copying.
+Decoding `Bytes` or `String` copies into Rust-owned storage. `&[u8]` and `&str`
+borrow large binaries without copying; small binaries, and binaries that start
+at a bit offset inside another binary (such as `B` after
+`<<_:1, B:3/binary, _:7>> = Bin`), are copied once into storage that lasts for
+the current turn. Every one of these types accepts any binary, wherever it
+starts.
 
 ## Detached arbitrary terms (`OwnedTerm`)
 

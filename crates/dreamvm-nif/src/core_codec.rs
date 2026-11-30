@@ -36,6 +36,7 @@ use dreamvm_core_heap::bigint::{
 };
 use dreamvm_core_heap::binary::{
     BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, alloc_sub_bin_raw, read_binary,
+    read_binary_bytes_any_offset,
 };
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdRef, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
@@ -902,21 +903,26 @@ impl<'a, 'turn> TurnDecoder<'a, 'turn> {
 
     /// Borrow a BEAM binary as `&'a [u8]`: zero-copy when backed by an
     /// off-heap `RefcBin`, or pinned into [`TurnByteScratch`] when backed by an
-    /// inline `<= 64`-byte `HDR_HEAP_BIN`.
+    /// inline `<= 64`-byte `HDR_HEAP_BIN` or by a sub-binary that starts at a
+    /// bit offset.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreDecodeError::WrongType`] if `word` is not a byte-aligned binary.
+    /// Returns [`CoreDecodeError::WrongType`] if `word` is not a binary (a
+    /// bitstring whose length is a whole number of bytes).
     #[inline]
     pub fn decode_bytes(&self, word: BrandWord<'turn>) -> Result<&'a [u8], CoreDecodeError> {
         match read_binary(self.read, word) {
             Some(BinView::Borrowed(slice)) => Ok(slice),
             Some(BinView::Inline { buf, len }) => Ok(self.scratch.pin_inline(&buf[..len as usize])),
             Some(BinView::Owned(vec)) => Ok(self.scratch.pin_inline(&vec)),
-            None => Err(CoreDecodeError::WrongType {
-                expected: "binary",
-                actual: describe_word_kind(self.read, word),
-            }),
+            None => match read_binary_bytes_any_offset(self.read, word) {
+                Some(bytes) => Ok(self.scratch.pin_inline(&bytes)),
+                None => Err(CoreDecodeError::WrongType {
+                    expected: "binary",
+                    actual: describe_word_kind(self.read, word),
+                }),
+            },
         }
     }
 
@@ -2790,12 +2796,13 @@ impl<'a> BeamDecode<'a> for String {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let view = read_binary(dec.read, word).ok_or_else(|| CoreDecodeError::WrongType {
-            expected: "UTF-8 binary",
-            actual: describe_word_kind(dec.read, word),
+        let bytes = read_binary_bytes_any_offset(dec.read, word).ok_or_else(|| {
+            CoreDecodeError::WrongType {
+                expected: "UTF-8 binary",
+                actual: describe_word_kind(dec.read, word),
+            }
         })?;
-        let s = core::str::from_utf8(view.as_slice()).map_err(|_| CoreDecodeError::InvalidUtf8)?;
-        Ok(s.to_owned())
+        String::from_utf8(bytes).map_err(|_| CoreDecodeError::InvalidUtf8)
     }
 }
 
@@ -2829,11 +2836,13 @@ impl<'a> BeamDecode<'a> for Bytes {
         dec: &TurnDecoder<'a, 'turn>,
         word: BrandWord<'turn>,
     ) -> Result<Self, CoreDecodeError> {
-        let view = read_binary(dec.read, word).ok_or_else(|| CoreDecodeError::WrongType {
-            expected: "binary",
-            actual: describe_word_kind(dec.read, word),
+        let bytes = read_binary_bytes_any_offset(dec.read, word).ok_or_else(|| {
+            CoreDecodeError::WrongType {
+                expected: "binary",
+                actual: describe_word_kind(dec.read, word),
+            }
         })?;
-        Ok(Bytes::from(view.as_slice().to_vec()))
+        Ok(Bytes::from(bytes))
     }
 }
 
