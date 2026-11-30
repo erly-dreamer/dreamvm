@@ -328,11 +328,8 @@ fn run(cmd: &mut Command, who: &str) -> Vec<String> {
         "{who} failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         out.status
     );
-    // Select rows from each stream on its own so a record cut off at the end
-    // of stdout never fuses with the start of stderr.
-    let mut rows = observable_rows(&stdout);
-    rows.extend(observable_rows(&stderr));
-    rows
+    // The verdict rows are the guest's stdout; stderr is diagnostics only.
+    observable_rows(&stdout)
 }
 
 #[test]
@@ -401,9 +398,13 @@ fn dream_logger_handler_runtime_matches_otp() {
         otp.iter().any(|l| l == "HALT_TYPE=halt") && otp.iter().any(|l| l == "HALTFILE halt 71"),
         "OTP reference: logger_disk_log_h halt-log file set / type changed:\n{otp:#?}"
     );
+    let wc1 = (1..=8)
+        .flat_map(|n| format!("payload-{n:04}\n").into_bytes())
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     assert!(
-        otp.iter()
-            .any(|l| l.starts_with("WCBYTES wc.1 <<112,97,121,108,111,97,100,45,48,48,48,49,10,")),
+        otp.iter().any(|l| *l == format!("WCBYTES wc.1 <<{wc1}>>")),
         "OTP reference: logger_disk_log_h wrap-log formatted content changed:\n{otp:#?}"
     );
     assert!(

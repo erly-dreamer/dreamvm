@@ -14,17 +14,19 @@ const CORPUS: &str = include_str!("../support/map_query_corpus.erl");
 const MODULE: &str = "map_query_corpus";
 const ITERATIONS: i64 = 1000;
 const SLOT_EXIT_NOISE: i64 = 5;
+const LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// `(context_switches, reductions)` per loop name.
 type Loops = BTreeMap<String, (i64, i64)>;
 
 fn run_eval(otp_root: &Path, dir: &Path, eval: &str) -> (String, String) {
-    let otp = Command::new(support::tool_bin(otp_root, "erl"))
-        .args(["-noshell", "-pa"])
-        .arg(dir)
-        .args(["-eval", eval])
-        .output()
-        .expect("run OTP erl");
+    let otp = support::output_bounded(
+        Command::new(support::tool_bin(otp_root, "erl"))
+            .args(["-noshell", "-pa"])
+            .arg(dir)
+            .args(["-eval", eval]),
+        LEG_BOUND,
+    );
     assert!(
         otp.status.success(),
         "OTP eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -32,15 +34,16 @@ fn run_eval(otp_root: &Path, dir: &Path, eval: &str) -> (String, String) {
         String::from_utf8_lossy(&otp.stdout),
         String::from_utf8_lossy(&otp.stderr)
     );
-    let dream = Command::new(support::dream_bin())
-        .arg("erl")
-        .args(["-noshell", "-pa"])
-        .arg(dir)
-        .args(["-eval", eval])
-        .env("DREAMVM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("run dreamvm erl");
+    let dream = support::output_bounded(
+        Command::new(support::dream_bin())
+            .arg("erl")
+            .args(["-noshell", "-pa"])
+            .arg(dir)
+            .args(["-eval", eval])
+            .env("DREAMVM_OTP_ROOT", otp_root)
+            .env("RUST_LOG", "off"),
+        LEG_BOUND,
+    );
     assert!(
         dream.status.success(),
         "DREAM eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",

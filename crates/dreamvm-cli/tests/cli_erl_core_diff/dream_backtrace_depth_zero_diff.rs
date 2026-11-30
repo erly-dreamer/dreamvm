@@ -77,3 +77,11 @@ fn dream_backtrace_depth_zero_keeps_one_frame_like_otp() {
          DREAM output:\n{dream}\n---\nOTP output:\n{otp}"
     );
 }
+
+#[test]
+fn module_name_normalizer_handles_non_ascii_text_before_the_token() {
+    assert_eq!(
+        support::normalize_escript_module_names("\u{2192}foo__escript__1__2__3__4 x"),
+        "\u{2192}SCRIPT_MODULE x"
+    );
+}

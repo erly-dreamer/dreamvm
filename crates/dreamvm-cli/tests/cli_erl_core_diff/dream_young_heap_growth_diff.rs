@@ -106,7 +106,7 @@ fn traced_runs(otp: &std::path::Path) -> (Vec<String>, Vec<String>) {
     (otp_out, dream_out)
 }
 
-/// Factor bound between DREAM and OTP collection counts / peak heap size.
+/// Factor bound between DREAM and OTP collection counts / sampled heap size.
 const GC_FACTOR: u64 = 4;
 
 fn value(lines: &[String], tag: &str) -> u64 {
@@ -135,7 +135,7 @@ fn a_garbage_churning_process_grows_its_young_heap_and_collects_within_a_factor_
     );
     assert!(
         dream_heap > 0 && dream_heap <= otp_heap * GC_FACTOR,
-        "DREAM's peak young heap ({dream_heap}) exceeded bound against OTP's ({otp_heap}): {dream_out:?}"
+        "DREAM's largest sampled young heap size ({dream_heap}) exceeded the bound against OTP's ({otp_heap}): {dream_out:?}"
     );
     assert!(
         dream_gcs <= otp_gcs * GC_FACTOR,

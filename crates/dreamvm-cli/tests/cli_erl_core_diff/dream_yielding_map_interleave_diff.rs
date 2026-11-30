@@ -1,6 +1,7 @@
 //! Large map BIFs and `binary_to_term/1` of a large map yield cooperatively
-//! under `+S 1` so a sibling process runs and collects the builder's heap
-//! mid-call. Key and value results are checked exactly; map results are
+//! under `+S 1`: a sibling process runs twice between the builder's `inside`
+//! and `finished` marks around the call, and its collection request to the
+//! builder succeeds. The marks bracket the whole wrapper, not only the BIF. Key and value results are checked exactly; map results are
 //! compared by size and a hash of their sorted entries.
 
 #[allow(unused_imports)]
@@ -113,6 +114,22 @@ map_facts(M) ->
 
 type Rows = BTreeMap<(String, String), (String, String)>;
 
+/// `result={<size>,<digest or true>}`: both fields must be present.
+fn valid_result(result: &str) -> bool {
+    let Some(body) = result
+        .strip_prefix("result={")
+        .and_then(|r| r.strip_suffix('}'))
+    else {
+        return false;
+    };
+    let Some((size, tail)) = body.split_once(',') else {
+        return false;
+    };
+    !size.is_empty()
+        && size.bytes().all(|b| b.is_ascii_digit())
+        && (tail == "true" || (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())))
+}
+
 /// Rows must be well formed and unique, and cover exactly the declared
 /// `(engine, op)` cases.
 fn parse(output: &str) -> Result<Rows, String> {
@@ -126,6 +143,9 @@ fn parse(output: &str) -> Result<Rows, String> {
         else {
             return Err(format!("malformed row: {line:?}"));
         };
+        if !valid_result(&result) {
+            return Err(format!("malformed result: {line:?}"));
+        }
         if rows.insert((engine, op), (result, sibling)).is_some() {
             return Err(format!("duplicate row: {line:?}"));
         }
@@ -146,7 +166,7 @@ fn parse(output: &str) -> Result<Rows, String> {
 }
 
 #[test]
-fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
+fn a_sibling_runs_and_collects_around_a_large_map_bif_call_like_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
@@ -208,15 +228,19 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
 fn the_row_parser_rejects_duplicate_malformed_and_missing_cases() {
     let all: String = ["cold from_list", "cold keys"]
         .iter()
-        .map(|c| format!("INTERLEAVE {c} result=r sibling_ran_inside=true\n"))
+        .map(|c| format!("INTERLEAVE {c} result={{1,2}} sibling_ran_inside=true\n"))
         .chain(
             OPS.iter()
-                .map(|o| format!("INTERLEAVE hot {o} result=r sibling_ran_inside=true\n")),
+                .map(|o| format!("INTERLEAVE hot {o} result={{1,2}} sibling_ran_inside=true\n")),
         )
         .collect();
     assert_eq!(parse(&all).unwrap().len(), 8);
-    let dup = "INTERLEAVE hot keys result=r sibling_ran_inside=true\n";
+    let dup = "INTERLEAVE hot keys result={{1,2}} sibling_ran_inside=true\n";
     assert!(parse(&format!("{all}{dup}")).is_err());
     assert!(parse(&format!("{all}INTERLEAVE hot\n")).is_err());
+    let empty = all.replace("hot merge result={1,2}", "hot merge result=");
+    assert!(parse(&empty).is_err());
+    let empty = all.replace("hot merge result={1,2}", "hot merge ");
+    assert!(parse(&empty).is_err());
     assert!(parse(dup).is_err());
 }

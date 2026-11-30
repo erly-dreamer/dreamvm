@@ -310,11 +310,8 @@ fn run(cmd: &mut Command, who: &str) -> Vec<String> {
         "{who} failed: {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
         out.status
     );
-    // Select rows from each stream on its own so a record cut off at the end
-    // of stdout never fuses with the start of stderr.
-    let mut rows = extract_rows(&stdout);
-    rows.extend(extract_rows(&stderr));
-    rows
+    // The verdict rows are the guest's stdout; stderr is diagnostics only.
+    extract_rows(&stdout)
 }
 
 /// Check for a specific row in the output.

@@ -16,14 +16,23 @@ const ITERATIONS: i64 = 1000;
 const SLOT_EXIT_NOISE: i64 = 5;
 const SLOT_BUDGET: i64 = 4000;
 const RETRY_EXITS: i64 = ITERATIONS / 8;
-const LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+/// Per-leg bounds. The loop legs finish in seconds; each signal leg must outlast
+/// the guest's own 30 s kill wait and 5 s ticker wait plus startup, and the
+/// two legs together stay under the nextest cap.
+const LOOP_LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+const SIGNAL_LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(80);
 /// The loops the corpus declares; each engine must report exactly these.
 const LOOP_NAMES: [&str; 4] = ["compare_ge", "compare_lt", "from_list_3", "next_3"];
 
 /// `(context_switches, reductions)` per loop name.
 type Loops = BTreeMap<String, (i64, i64)>;
 
-fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String) {
+fn run_eval(
+    otp_root: &Path,
+    eval: &str,
+    single_sched: bool,
+    bound: std::time::Duration,
+) -> (String, String) {
     let dir = tempdir("yielding-bif-slot-exit");
     support::erlc(
         &otp_root.join("bin").join("erlc"),
@@ -38,7 +47,7 @@ fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String)
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", eval]);
-    let otp = support::output_bounded(&mut otp_cmd, LEG_BOUND);
+    let otp = support::output_bounded(&mut otp_cmd, bound);
     assert!(
         otp.status.success(),
         "OTP eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -58,7 +67,7 @@ fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String)
         .args(["-eval", eval])
         .env("DREAMVM_OTP_ROOT", otp_root)
         .env("RUST_LOG", "off");
-    let dream = support::output_bounded(&mut dream_cmd, LEG_BOUND);
+    let dream = support::output_bounded(&mut dream_cmd, bound);
     assert!(
         dream.status.success(),
         "DREAM eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -110,7 +119,12 @@ fn short_yielding_bif_calls_stay_in_the_slot_like_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:loops(), halt()."), false);
+    let (otp, dream) = run_eval(
+        otp.root(),
+        &format!("{MODULE}:loops(), halt()."),
+        false,
+        LOOP_LEG_BOUND,
+    );
     let otp = parse(&otp).unwrap_or_else(|e| panic!("OTP oracle output: {e}"));
     let dream = parse(&dream).unwrap_or_else(|e| panic!("DREAM output: {e}"));
     let mut failures = Vec::new();
@@ -148,6 +162,7 @@ fn short_yielding_bif_calls_stay_in_the_slot_like_otp() {
         otp_root_from_env_or_canonical().as_path(),
         parity_eval,
         false,
+        LOOP_LEG_BOUND,
     );
     let expected_res =
         "RES={[{{k,1},1},{{k,2},2},{{k,3},3}],{{k,1},1,{{k,2},2,{{k,3},3,none}}},true,false}";
@@ -175,7 +190,12 @@ fn a_kill_and_a_second_process_are_served_during_a_long_build_like_otp() {
     let Some(otp) = support::canonical_otp() else {
         return;
     };
-    let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:signals(), halt()."), true);
+    let (otp, dream) = run_eval(
+        otp.root(),
+        &format!("{MODULE}:signals(), halt()."),
+        true,
+        SIGNAL_LEG_BOUND,
+    );
     let signal_lines = |s: &str| -> Vec<String> {
         s.lines()
             .map(str::trim)

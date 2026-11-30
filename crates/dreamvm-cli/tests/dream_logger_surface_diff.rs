@@ -539,7 +539,7 @@ fn dream_logger_surface_matches_otp() {
 
 /// The `(key, expected-OTP-value)` baselines for the edges probe. Each row is
 /// deterministic across runs and host TZ, so it is pinned to its exact OTP
-/// 29.1.2 string -- this both proves DREAM matches OTP *and* guards against a
+/// 29.1.2 string. That proves DREAM matches OTP and guards against a
 /// broken reference passing a vacuous `dream == otp`.
 const EDGE_BASELINES: &[(&str, &str)] = &[
     // truncation

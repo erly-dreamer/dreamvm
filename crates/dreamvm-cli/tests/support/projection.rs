@@ -22,7 +22,7 @@ pub fn normalize_escript_module_names(s: &str) -> String {
         let before_marker = &rest[..marker_pos];
         let stem_start = before_marker
             .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .map(|i| i + 1)
+            .map(|i| i + before_marker[i..].chars().next().map_or(1, char::len_utf8))
             .unwrap_or(0);
         // Walk forward from just after the marker over four `N__`-shaped
         // numeric groups (the pid + three counters).
