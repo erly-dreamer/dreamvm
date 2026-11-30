@@ -5,9 +5,9 @@
 //! Proves zero-alloc `CoreBifRegistration` / `CoreBifEnv` / `SharedColdResourceTable`
 //! peripheral BIFs across `crypto`, `zstd`, `zlib`, `re`, `jiffy`, `asn1`, `password`,
 //! `os_mon`, `persistent_term`, `counters`, `atomics`, `prim_buffer`, `lists`, `maps`,
-//! `os`, `code`, `erts_internal`, and `erlang` execute real OTP 29.0.5 `.beam` modules
+//! `os`, `code`, `erts_internal`, and `erlang` execute real pinned-OTP `.beam` modules
 //! identically across BOTH `dreamvm-core-exec` (Interpreter) and `dreamvm-core-jit`
-//! (Cranelift JIT) against stock OTP 29.0.5!
+//! (Cranelift JIT) against the stock pinned OTP.
 
 #[path = "common/micro_oracle_harness.rs"]
 mod micro_oracle_harness;
@@ -249,14 +249,14 @@ fn wave4_peripheral_bifs_match_otp29_across_interp_and_cranelift_jit() {
     let scratch = ScratchDir::new();
     let probe_bytes = compile_erl_fixture(scratch.path(), "wave4_periph_probe", PROBE_ERL);
 
-    // 1. Capture ground-truth result on stock OTP 29.0.5 C BEAM.
+    // 1. Capture ground-truth result on the stock pinned OTP C BEAM.
     let otp_expected = eval_on_stock_otp(
         scratch.path(),
         "wave4_periph_probe",
         "otp_differential_suite",
     );
 
-    // 2. Load real OTP 29.0.5 `.beam` modules into MicroCoreHarness and run on BOTH Interp & JIT.
+    // 2. Load real pinned-OTP `.beam` modules into MicroCoreHarness and run on BOTH Interp & JIT.
     let mut h = MicroCoreHarness::new();
     for stdlib_mod in [
         "proplists",
@@ -288,7 +288,7 @@ fn wave4_peripheral_bifs_match_otp29_across_interp_and_cranelift_jit() {
     assert_eq!(
         erly_etf::compare_terms_exact(&dual_val, &otp_expected),
         core::cmp::Ordering::Equal,
-        "Interp + Cranelift JIT must match stock OTP 29.0.5 across all Wave 4.1 peripheral BIFs:\nleft:  {dual_val:?}\nright: {otp_expected:?}"
+        "Interp + Cranelift JIT must match the stock pinned OTP across all Wave 4.1 peripheral BIFs:\nleft:  {dual_val:?}\nright: {otp_expected:?}"
     );
 
     // 3. Verify DREAM-native peripheral extensions (`jiffy`, `Elixir.Bcrypt`, `prim_buffer`, `OriginAlloc` `erlang:memory/0`) across BOTH Interp & JIT.

@@ -3,7 +3,7 @@
 
 //! Bucket-A pure-BEAM (formerly `dreamvm-interp/tests/*.rs`) `.beam` differential suites replayed
 //! across BOTH `dreamvm-core-exec` (Interpreter) and `dreamvm-core-jit` (Cranelift JIT)
-//! against OTP 29.0.5 (`ADR 0008`).
+//! against the pinned OTP (`ADR 0008`).
 //!
 //! ## Classification of all 42 retired `dreamvm-interp/tests/*.rs` files
 //!
@@ -170,7 +170,7 @@ fn run_erl_eval(eval: &str, extra_args: &[&std::path::Path]) -> Vec<u8> {
     let out = dreamvm_test::toolchain::output_bounded(&mut cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
-        "OTP 29.0.5 erl failed: stdout={} stderr={}",
+        "pinned OTP erl failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -638,7 +638,7 @@ fn suite_04_native_records_and_records_bifs() {
         parse("{7, 99}")
     );
 
-    // Live OTP 29.0.5 differential on repeated native-record updates & canonical `{}` probes
+    // Live pinned-OTP differential on repeated native-record updates & canonical `{}` probes
     // (note: `canonical_empty_tuple_pterm_info` calls Wave 4 `persistent_term`).
     const FIXED_ROWS: [(&str, i64, &str); 8] = [
         ("update_register_fixed", 1, "{0, 1, 1, 99}"),
@@ -1249,7 +1249,7 @@ fn suite_06_fun_roundtrip_apply() {
         int(30)
     );
 
-    // Patched duplicate/unused `FunT` rows differential against live OTP 29.0.5
+    // Patched duplicate/unused `FunT` rows differential against the live pinned OTP
     let patched =
         with_duplicate_and_unused_funt_rows(&shared_fixture_bytes("fun_roundtrip_apply_test"));
     let tmp = ScratchDir::new();
@@ -1320,7 +1320,7 @@ fn suite_06_fun_roundtrip_apply() {
     assert_eq!(decoded.old_index, 0);
     assert_eq!(decoded.index, 37);
     let dream_obs = format!("{{43,43,0,37,\"{display}\",37,43,0,37}}");
-    assert_eq!(dream_obs, otp_obs, "patched FunT must match OTP 29.0.5");
+    assert_eq!(dream_obs, otp_obs, "patched FunT must match the pinned OTP");
 }
 
 #[test]
@@ -1905,7 +1905,7 @@ fn suite_20_to_29_process_receive_hamt_and_introspection() {
         parse("[a, b]")
     );
 
-    // 24. `packed_map_queries` (64-key HAMT differential vs live OTP 29.0.5)
+    // 24. `packed_map_queries` (64-key HAMT differential vs the live pinned OTP)
     let tmp = ScratchDir::new();
     let mo_path = tmp.path().join("map_ops_test.beam");
     let mo_out = tmp.path().join("map_ops.etf");

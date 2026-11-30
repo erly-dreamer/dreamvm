@@ -9,12 +9,12 @@
 # hand-edited value is overwritten on the next regeneration; the verify mode
 # (`gen-all-oracles`) byte-compares without writing.
 #
-# Pinned baseline: OTP 29.0.5 (the `[provenance]` block below; the test asserts
-# this exact version). The per-entry comment blocks are human-authored prose
-# (the OTP citation + scope notes) and are read through verbatim by the
-# regenerator -- only the value strings are machine-authored. Older comments may
-# still read "Verified against OTP 28.3" from when the value was first captured;
-# the committed value itself now comes from the 29.0.5 drive regardless.
+# Pinned baseline: the OTP version in the `[provenance]` block below, which the
+# test asserts. The per-entry comment blocks are human-authored prose (the OTP
+# citation + scope notes) and are read through verbatim by the regenerator --
+# only the value strings are machine-authored. A comment's "Verified against
+# OTP <version>" or "All values OTP <version>" records the OTP release the entry
+# was first checked against; every committed value comes from the pinned OTP.
 #
 # IMPORTANT: oracle values are the committed proof. If DREAM diverges from this
 # oracle, fix DREAM, not the value. On an OTP bump, re-run the command above and
@@ -25,9 +25,9 @@
 # extended deserialiser). This allows one oracle file to cover multiple
 # fixtures without multiple files.
 #
-# v0.1 scope: integer-valued return entries and exception entries. Atom-valued
-# return entries (compare/guards fixtures) require parse_term_notation atom
-# support, which lands at v0.2.
+# A value entry carries `expected_value`; an exception entry carries
+# `expected_exception` (the class) and `expected_reason`. Stacktraces are not
+# recorded.
 
 [provenance]
 otp_version = "29.1.2"
@@ -1523,7 +1523,7 @@ expected_value = "{failed,99}"
 
 # A bignum accumulator misses the native fixnum specialization after the first
 # field match. The JIT tier test observes that runtime deoptimization directly;
-# this public binary-input row pins the replayed value to C BEAM on OTP 29.0.5.
+# this public binary-input row pins the replayed value to C BEAM on the pinned OTP.
 [[entries]]
 name = "jit_bitmatch_sum32_bignum_accumulator"
 fixture = "jit_bitmatch"
@@ -3271,7 +3271,8 @@ scheduled = true
 # encode key ordering, float formatting (~p shortest), string escaping, decode
 # int-vs-float, surrogate pairs, whitespace, and the decode error reason
 # shapes. `json.beam` (otp/json) is added to the code path by both the DREAM
-# test (oracle.rs) and the generator (oracle/interp.rs). All values OTP 29.0.5.
+# test (interp_oracle_dual_engine_otp29.rs) and the generator (oracle/interp.rs).
+# All values OTP 29.0.5.
 #
 # OTP source: lib/stdlib/src/json.erl
 #   encode_value/2 + do_encode_map/2 (the `Key := Value <- Map` comprehension,
@@ -3533,7 +3534,8 @@ scheduled = true
 # uri_string_differential fixture: OTP `uri_string` (RFC 3986)
 # parse/recompose/normalize/percent-coding byte/structural differential.
 # Drives the committed otp/uri_string.beam (+ its pure-Erlang deps
-# binary/unicode/unicode_util/sets/string/proplists, loaded by oracle.rs).
+# binary/unicode/unicode_util/sets/string/proplists, loaded by
+# interp_oracle_dual_engine_otp29.rs).
 # The host-classification path routes through the inet address parsers
 # (inet:parse_ipv4strict_address/1, parse_ipv6strict_address/1), which are
 # dreamvm-bif-inet BIFs added this lane -- before them, recompose/normalize/
@@ -3759,7 +3761,8 @@ scheduled = true
 # mime_decode_to_string/1, round-trip identity, and the four distinct error
 # shapes (badarg / badarith / function_clause / missing_padding).
 #
-# `otp/base64.beam` (OTP 29.0.5 stdlib-8.0) is pre-loaded by oracle.rs.
+# `otp/base64.beam` (the pinned OTP's stdlib module) is pre-loaded by
+# interp_oracle_dual_engine_otp29.rs.
 # All values OTP 29.0.5.
 #
 # OTP source: lib/stdlib/src/base64.erl
@@ -4111,7 +4114,8 @@ scheduled = true
 #   decode/3 with proplist object / custom null / custom float / custom string
 #   / custom array / nested object+array / rest-tail shape.
 #
-# `otp/json.beam` (OTP 29.0.5) is pre-loaded by oracle.rs (same block as the
+# `otp/json.beam` (the pinned OTP's module) is pre-loaded by
+# interp_oracle_dual_engine_otp29.rs (same block as the
 # json_differential entries). All values OTP 29.0.5.
 #
 # OTP source: lib/stdlib/src/json.erl

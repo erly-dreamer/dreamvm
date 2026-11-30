@@ -99,6 +99,6 @@ fn all_8_bucket_c_beam_fixtures_match_otp29_across_interp_and_cranelift_jit() {
         failures.join("\n")
     );
     eprintln!(
-        "bucket_c_dual_engine_oracle: {total_cases}/{total_cases} entries across 8 modules matched Interp == Cranelift JIT == OTP 29.0.5"
+        "bucket_c_dual_engine_oracle: {total_cases}/{total_cases} entries across 8 modules matched Interp == Cranelift JIT == pinned OTP"
     );
 }
