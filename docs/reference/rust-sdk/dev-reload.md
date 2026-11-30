@@ -97,8 +97,12 @@ The source scanner follows the library's module tree from its root file
 (`[lib] path`, or `src/lib.rs`) the way `rustc` does. A type's digest covers
 every local type reachable through its fields at any depth. Because the derive
 looks the digest up by type name, types with the same name in different
-modules share one digest, so an edit to either quarantines both. A module file
-the scanner cannot read or parse stops the build with its location.
+modules share one digest, so an edit to either quarantines both. A module whose
+file a `#[cfg_attr(..., path = "...")]` selects is scanned in every file it may
+come from, and `include!("file.rs")` is followed. A module file the scanner
+cannot read or parse, an `include!` whose path is not a string literal, or an
+inline module whose directory depends on `cfg_attr` stops the build with its
+location, since types it hides would escape the layout check.
 
 ### Native functions across generations
 

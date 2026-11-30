@@ -384,8 +384,10 @@ struct ScannedTypeDecl {
 ///
 /// # Errors
 ///
-/// Returns a diagnostic naming the module file that cannot be read or parsed;
-/// a signature computed without it would miss that file's types.
+/// Returns a diagnostic naming the module file that cannot be read or parsed,
+/// or the `include!` or `cfg_attr`-placed module the scan cannot follow; a
+/// signature computed without it would miss its types. A module whose file a
+/// `cfg_attr` path selects is scanned in every candidate file.
 pub fn scan_crate_type_layout_hashes(
     lib_root: &Path,
 ) -> Result<BTreeMap<String, u64>, DevCompileDiagnostic> {
@@ -455,21 +457,84 @@ fn scan_module_file(
             format!("cannot parse this module: {e}"),
         )
     })?;
-    let file_dir = file.parent().unwrap_or(Path::new("."));
-    collect_items_type_decls(&ast.items, prefix, file_dir, child_dir, visited, out)
+    let at = ModuleSite {
+        file,
+        path_base: file.parent().unwrap_or(Path::new(".")).to_path_buf(),
+        child_dir: child_dir.to_path_buf(),
+    };
+    collect_items_type_decls(&ast.items, prefix, &at, visited, out)
 }
 
-/// Collects the type declarations of `items` in module `prefix`. A `#[path]`
-/// on a child module is relative to `path_base`; a child without one lives in
-/// `child_dir`.
+/// Where the items of one module come from: the source `file` they are in, the
+/// directory a child module's `#[path]` is relative to, and the directory a
+/// child module without one lives in.
+struct ModuleSite<'a> {
+    file: &'a Path,
+    path_base: PathBuf,
+    child_dir: PathBuf,
+}
+
+/// The `#[path = "..."]` values on a module: the one that applies everywhere,
+/// and those that apply under a `#[cfg_attr(...)]` condition.
+fn module_path_attrs(attrs: &[syn::Attribute]) -> (Option<String>, Vec<String>) {
+    fn conditional(meta: &syn::Meta, out: &mut Vec<String>) {
+        match meta {
+            syn::Meta::NameValue(_) => out.extend(path_value(meta)),
+            syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+                let parser =
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+                if let Ok(nested) = list.parse_args_with(parser) {
+                    // The first element is the condition.
+                    for meta in nested.iter().skip(1) {
+                        conditional(meta, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn path_value(meta: &syn::Meta) -> Option<String> {
+        let syn::Meta::NameValue(nv) = meta else {
+            return None;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(path),
+            ..
+        }) = &nv.value
+        else {
+            return None;
+        };
+        nv.path.is_ident("path").then(|| path.value())
+    }
+    let mut always = None;
+    let mut when = Vec::new();
+    for attr in attrs {
+        match path_value(&attr.meta) {
+            Some(path) => always = Some(path),
+            None => conditional(&attr.meta, &mut when),
+        }
+    }
+    (always, when)
+}
+
+/// Collects the type declarations of `items` in module `prefix`.
 fn collect_items_type_decls(
     items: &[syn::Item],
     prefix: &str,
-    path_base: &Path,
-    child_dir: &Path,
+    at: &ModuleSite<'_>,
     visited: &mut std::collections::BTreeSet<PathBuf>,
     out: &mut Vec<ScannedTypeDecl>,
 ) -> Result<(), DevCompileDiagnostic> {
+    let unscannable = |span: proc_macro2::Span, message: String| {
+        let start = span.start();
+        DevCompileDiagnostic {
+            file: at.file.display().to_string(),
+            line: start.line,
+            column: start.column + 1,
+            message,
+            rendered: String::new(),
+        }
+    };
     for item in items {
         match item {
             syn::Item::Struct(s) => {
@@ -531,40 +596,96 @@ fn collect_items_type_decls(
             syn::Item::Mod(m) => {
                 let name = syn::ext::IdentExt::unraw(&m.ident).to_string();
                 let nested = format!("{prefix}::{name}");
-                let path_attr = m.attrs.iter().find_map(|attr| {
-                    let syn::Meta::NameValue(nv) = &attr.meta else {
-                        return None;
-                    };
-                    let syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(path),
-                        ..
-                    }) = &nv.value
-                    else {
-                        return None;
-                    };
-                    nv.path.is_ident("path").then(|| path.value())
-                });
+                let (always, when) = module_path_attrs(&m.attrs);
                 if let Some((_, inner)) = &m.content {
+                    if always.is_none() && !when.is_empty() {
+                        return Err(unscannable(
+                            m.ident.span(),
+                            format!(
+                                "the layout scan cannot follow inline module `{name}`, whose \
+                                 directory depends on `cfg_attr`; give it an unconditional \
+                                 `#[path]` or move its child modules inline"
+                            ),
+                        ));
+                    }
                     let dir =
-                        path_attr.map_or_else(|| child_dir.join(&name), |p| path_base.join(p));
-                    collect_items_type_decls(inner, &nested, &dir, &dir, visited, out)?;
+                        always.map_or_else(|| at.child_dir.join(&name), |p| at.path_base.join(p));
+                    let inline = ModuleSite {
+                        file: at.file,
+                        path_base: dir.clone(),
+                        child_dir: dir,
+                    };
+                    collect_items_type_decls(inner, &nested, &inline, visited, out)?;
                     continue;
                 }
                 // A file named by `#[path]`, or `name/mod.rs`, owns the
                 // directory it is in; `name.rs` keeps its children in `name/`.
-                let (file, grandchild_dir) = if let Some(p) = path_attr {
-                    let file = path_base.join(p);
+                // Under a `cfg_attr` path, every file the module may come from
+                // is scanned.
+                let named = |p: &String| {
+                    let file = at.path_base.join(p);
                     let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
                     (file, dir)
-                } else if child_dir.join(format!("{name}.rs")).is_file() {
-                    (child_dir.join(format!("{name}.rs")), child_dir.join(&name))
-                } else {
-                    (child_dir.join(&name).join("mod.rs"), child_dir.join(&name))
                 };
+                let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+                if let Some(p) = &always {
+                    candidates.push(named(p));
+                } else {
+                    candidates.extend(when.iter().map(named));
+                    candidates.push((
+                        at.child_dir.join(format!("{name}.rs")),
+                        at.child_dir.join(&name),
+                    ));
+                    candidates.push((
+                        at.child_dir.join(&name).join("mod.rs"),
+                        at.child_dir.join(&name),
+                    ));
+                }
                 // A module whose file is absent is configured out; `rustc`
                 // reports one that is not.
-                if file.is_file() {
-                    scan_module_file(&file, &grandchild_dir, &nested, visited, out)?;
+                for (file, grandchild_dir) in candidates {
+                    if file.is_file() {
+                        scan_module_file(&file, &grandchild_dir, &nested, visited, out)?;
+                    }
+                }
+            }
+            syn::Item::Macro(m) if m.mac.path.is_ident("include") => {
+                let Ok(path) = m.mac.parse_body::<syn::LitStr>() else {
+                    return Err(unscannable(
+                        m.mac
+                            .path
+                            .get_ident()
+                            .map_or_else(proc_macro2::Span::call_site, syn::Ident::span),
+                        "the layout scan cannot follow an `include!` whose path is not a \
+                         string literal, so types it brings in would escape layout checks \
+                         across reloads"
+                            .to_owned(),
+                    ));
+                };
+                let file = at
+                    .file
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(path.value());
+                if visited.insert(file.clone()) {
+                    let src = std::fs::read_to_string(&file).map_err(|e| {
+                        unscannable(
+                            path.span(),
+                            format!("cannot read included {}: {e}", file.display()),
+                        )
+                    })?;
+                    let ast = syn::parse_file(&src).map_err(|e| {
+                        unscannable(
+                            path.span(),
+                            format!("cannot parse included {}: {e}", file.display()),
+                        )
+                    })?;
+                    let included = ModuleSite {
+                        file: &file,
+                        path_base: at.path_base.clone(),
+                        child_dir: at.child_dir.clone(),
+                    };
+                    collect_items_type_decls(&ast.items, prefix, &included, visited, out)?;
                 }
             }
             _ => {}
@@ -1402,6 +1523,48 @@ mod tests {
         assert_ne!(before["Outer"], after_deep["Outer"]);
         std::fs::write(root.join("elsewhere.rs"), "pub struct Moved(pub i8);\n").unwrap();
         assert_ne!(after_deep["Outer"], scan(&leaf.lib_root)["Outer"]);
+    }
+
+    #[test]
+    fn a_same_size_edit_in_a_cfg_attr_path_module_changes_the_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(
+            &lib,
+            "#[cfg_attr(unix, path = \"linux.rs\")]\n#[cfg_attr(windows, path = \"windows.rs\")]\n\
+             mod detail;\npub struct Outer(pub detail::Inner);\n",
+        )
+        .unwrap();
+        let inner = |ty: &str| format!("#[repr(transparent)]\npub struct Inner(pub {ty});\n");
+        std::fs::write(dir.path().join("linux.rs"), inner("u32")).unwrap();
+        let before = scan(&lib)["Outer"];
+        // Same size and alignment, but a payload of 0 is no longer valid.
+        std::fs::write(dir.path().join("linux.rs"), inner("core::num::NonZeroU32")).unwrap();
+        assert_ne!(before, scan(&lib)["Outer"]);
+    }
+
+    #[test]
+    fn included_source_is_scanned_and_an_unresolvable_include_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib.rs");
+        std::fs::write(
+            &lib,
+            "include!(\"parts.rs\");\npub struct Outer(pub Part);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("parts.rs"), "pub struct Part(pub u32);\n").unwrap();
+        let before = scan(&lib)["Outer"];
+        std::fs::write(dir.path().join("parts.rs"), "pub struct Part(pub i32);\n").unwrap();
+        assert_ne!(before, scan(&lib)["Outer"]);
+
+        std::fs::write(
+            &lib,
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\npub struct Outer(pub u8);\n",
+        )
+        .unwrap();
+        let diag = scan_crate_type_layout_hashes(&lib).unwrap_err();
+        assert_eq!((diag.line, diag.column), (1, 1), "{diag:?}");
+        assert!(diag.message.contains("include!"), "{diag:?}");
     }
 
     #[test]
