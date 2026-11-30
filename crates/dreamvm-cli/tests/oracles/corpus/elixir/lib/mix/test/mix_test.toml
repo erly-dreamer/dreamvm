@@ -66,11 +66,11 @@ name = "mix_test.exs"
 [suite.dream]
 "MixTest: test debug" = "ok"
 "MixTest: test env" = "ok"
-"MixTest: test install :config and :system_env" = "failed"
+"MixTest: test install :config and :system_env" = "ok"
 "MixTest: test install :config_path" = "ok"
-"MixTest: test install :config_path and runtime config" = "failed"
+"MixTest: test install :config_path and runtime config" = "ok"
 "MixTest: test install :config_path that does not exist" = "ok"
-"MixTest: test install :config_path with application name" = "failed"
+"MixTest: test install :config_path with application name" = "ok"
 "MixTest: test install :lockfile merging" = "ok"
 "MixTest: test install :lockfile that does not exist" = "ok"
 "MixTest: test install :lockfile with application name" = "ok"
@@ -84,77 +84,10 @@ name = "mix_test.exs"
 "MixTest: test install in_install_project" = "ok"
 "MixTest: test install in_install_project recompile" = "ok"
 "MixTest: test install install after errors" = "ok"
-"MixTest: test install installed?" = "failed"
+"MixTest: test install installed?" = "ok"
 "MixTest: test install using restore dir" = "ok"
-"MixTest: test install using restore dir removes consolidated files when not needed" = "failed"
+"MixTest: test install using restore dir removes consolidated files when not needed" = "ok"
 "MixTest: test install with runtime: false" = "ok"
 "MixTest: test install with start_applications: false" = "ok"
 "MixTest: test install works with same deps twice" = "ok"
 "MixTest: test shell" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "MixTest: test install :config and :system_env"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "MixTest: test install :config_path and runtime config"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "MixTest: test install :config_path with application name"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "MixTest: test install installed?"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "MixTest: test install using restore dir removes consolidated files when not needed"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""

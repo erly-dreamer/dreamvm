@@ -36,7 +36,7 @@ name = "callbacks_test.exs"
 
 [suite.otp]
 "ExUnit.CallbacksTest: test callbacks run custom code with context" = "ok"
-"ExUnit.CallbacksTest: test doesn't choke on dead supervisor" = "failed"
+"ExUnit.CallbacksTest: test doesn't choke on dead supervisor" = "ok"
 "ExUnit.CallbacksTest: test doesn't choke on on_exit errors" = "ok"
 "ExUnit.CallbacksTest: test doesn't choke on setup errors" = "ok"
 "ExUnit.CallbacksTest: test doesn't choke on setup_all errors" = "ok"
@@ -56,7 +56,7 @@ name = "callbacks_test.exs"
 
 [suite.dream]
 "ExUnit.CallbacksTest: test callbacks run custom code with context" = "ok"
-"ExUnit.CallbacksTest: test doesn't choke on dead supervisor" = "failed"
+"ExUnit.CallbacksTest: test doesn't choke on dead supervisor" = "ok"
 "ExUnit.CallbacksTest: test doesn't choke on on_exit errors" = "ok"
 "ExUnit.CallbacksTest: test doesn't choke on setup errors" = "ok"
 "ExUnit.CallbacksTest: test doesn't choke on setup_all errors" = "ok"

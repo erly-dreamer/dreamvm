@@ -21,11 +21,9 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8632 cases. **8403 actually compared**, of which 8278 agree with C BEAM. 156 suites are fully compared and fully agreeing.
+191 suites, 8632 cases. **8600 actually compared**, of which 8522 agree with C BEAM. 166 suites are fully compared and fully agreeing.
 
-**229 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
-
-**2 of those entries are partial record(s): the suite has a file, but the run behind it aborted.** Coverage counts them because a suite DREAM cannot finish is data about the suite and belongs in the corpus. Nothing else does: they report no agreement, no divergence, and `cargo xtask corpus run` will not compare against them.
+**32 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -113,7 +111,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `macro_test.exs` | `lib/elixir/test/elixir/macro_test.exs` | 174 | 174 | 174 | 0 | 0 |
 | `map_set_test.exs` | `lib/elixir/test/elixir/map_set_test.exs` | 44 | 44 | 44 | 0 | 0 |
 | `map_test.exs` | `lib/elixir/test/elixir/map_test.exs` | 102 | 102 | 102 | 0 | 0 |
-| `descr_test.exs` (did not finish) | `lib/elixir/test/elixir/module/types/descr_test.exs` | 147 | 0 | 0 | 0 | 147 |
+| `descr_test.exs` | `lib/elixir/test/elixir/module/types/descr_test.exs` | 147 | 147 | 147 | 0 | 0 |
 | `expr_test.exs` | `lib/elixir/test/elixir/module/types/expr_test.exs` | 137 | 137 | 137 | 0 | 0 |
 | `helpers_test.exs` | `lib/elixir/test/elixir/module/types/helpers_test.exs` | 4 | 4 | 4 | 0 | 0 |
 | `infer_test.exs` | `lib/elixir/test/elixir/module/types/infer_test.exs` | 15 | 15 | 15 | 0 | 0 |
@@ -161,12 +159,12 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `register_test.exs` | `lib/ex_unit/test/ex_unit/register_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `runner_stats_test.exs` | `lib/ex_unit/test/ex_unit/runner_stats_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `supervised_test.exs` | `lib/ex_unit/test/ex_unit/supervised_test.exs` | 14 | 14 | 14 | 0 | 0 |
-| `ex_unit_test.exs` (did not finish) | `lib/ex_unit/test/ex_unit_test.exs` | 50 | 0 | 0 | 0 | 50 |
+| `ex_unit_test.exs` | `lib/ex_unit/test/ex_unit_test.exs` | 50 | 50 | 50 | 0 | 0 |
 | `aliases_test.exs` | `lib/mix/test/mix/aliases_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `cli_test.exs` | `lib/mix/test/mix/cli_test.exs` | 14 | 14 | 14 | 0 | 0 |
 | `converger_test.exs` | `lib/mix/test/mix/dep/converger_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `lock_test.exs` | `lib/mix/test/mix/dep/lock_test.exs` | 5 | 5 | 5 | 0 | 0 |
-| `dep_test.exs` | `lib/mix/test/mix/dep_test.exs` | 50 | 50 | 40 | 10 | 0 |
+| `dep_test.exs` | `lib/mix/test/mix/dep_test.exs` | 50 | 50 | 50 | 0 | 0 |
 | `generator_test.exs` | `lib/mix/test/mix/generator_test.exs` | 29 | 29 | 29 | 0 | 0 |
 | `installer_test.exs` | `lib/mix/test/mix/local/installer_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `local_test.exs` | `lib/mix/test/mix/local_test.exs` | 2 | 2 | 2 | 0 | 0 |
@@ -181,24 +179,24 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `lock_test.exs` | `lib/mix/test/mix/sync/lock_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `pubsub_test.exs` | `lib/mix/test/mix/sync/pubsub_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `task_test.exs` | `lib/mix/test/mix/task_test.exs` | 20 | 20 | 20 | 0 | 0 |
-| `app.config_test.exs` | `lib/mix/test/mix/tasks/app.config_test.exs` | 8 | 8 | 7 | 1 | 0 |
+| `app.config_test.exs` | `lib/mix/test/mix/tasks/app.config_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `app.start_test.exs` | `lib/mix/test/mix/tasks/app.start_test.exs` | 8 | 8 | 8 | 0 | 0 |
-| `app.tree_test.exs` | `lib/mix/test/mix/tasks/app.tree_test.exs` | 8 | 8 | 7 | 1 | 0 |
+| `app.tree_test.exs` | `lib/mix/test/mix/tasks/app.tree_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `archive_test.exs` | `lib/mix/test/mix/tasks/archive_test.exs` | 13 | 13 | 2 | 11 | 0 |
 | `clean_test.exs` | `lib/mix/test/mix/tasks/clean_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `cmd_test.exs` | `lib/mix/test/mix/tasks/cmd_test.exs` | 7 | 7 | 7 | 0 | 0 |
-| `compile.app_test.exs` | `lib/mix/test/mix/tasks/compile.app_test.exs` | 8 | 8 | 7 | 1 | 0 |
-| `compile.elixir_test.exs` | `lib/mix/test/mix/tasks/compile.elixir_test.exs` | 57 | 57 | 56 | 1 | 0 |
+| `compile.app_test.exs` | `lib/mix/test/mix/tasks/compile.app_test.exs` | 8 | 8 | 8 | 0 | 0 |
+| `compile.elixir_test.exs` | `lib/mix/test/mix/tasks/compile.elixir_test.exs` | 57 | 57 | 57 | 0 | 0 |
 | `compile.erlang_test.exs` | `lib/mix/test/mix/tasks/compile.erlang_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `compile.leex_test.exs` | `lib/mix/test/mix/tasks/compile.leex_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `compile.yecc_test.exs` | `lib/mix/test/mix/tasks/compile.yecc_test.exs` | 4 | 4 | 4 | 0 | 0 |
-| `compile_test.exs` | `lib/mix/test/mix/tasks/compile_test.exs` | 20 | 20 | 19 | 1 | 0 |
+| `compile_test.exs` | `lib/mix/test/mix/tasks/compile_test.exs` | 20 | 20 | 20 | 0 | 0 |
 | `deps.git_test.exs` | `lib/mix/test/mix/tasks/deps.git_test.exs` | 33 | 33 | 33 | 0 | 0 |
 | `deps.path_test.exs` | `lib/mix/test/mix/tasks/deps.path_test.exs` | 2 | 2 | 2 | 0 | 0 |
 | `deps.tree_test.exs` | `lib/mix/test/mix/tasks/deps.tree_test.exs` | 10 | 10 | 10 | 0 | 0 |
 | `deps_test.exs` | `lib/mix/test/mix/tasks/deps_test.exs` | 45 | 45 | 45 | 0 | 0 |
 | `do_test.exs` | `lib/mix/test/mix/tasks/do_test.exs` | 11 | 11 | 11 | 0 | 0 |
-| `escript_test.exs` | `lib/mix/test/mix/tasks/escript_test.exs` | 17 | 17 | 16 | 1 | 0 |
+| `escript_test.exs` | `lib/mix/test/mix/tasks/escript_test.exs` | 17 | 17 | 17 | 0 | 0 |
 | `eval_test.exs` | `lib/mix/test/mix/tasks/eval_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `format_test.exs` | `lib/mix/test/mix/tasks/format_test.exs` | 55 | 55 | 55 | 0 | 0 |
 | `help_test.exs` | `lib/mix/test/mix/tasks/help_test.exs` | 24 | 24 | 24 | 0 | 0 |
@@ -206,47 +204,20 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `loadconfig_test.exs` | `lib/mix/test/mix/tasks/loadconfig_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `local_test.exs` | `lib/mix/test/mix/tasks/local_test.exs` | 1 | 1 | 1 | 0 | 0 |
 | `new_test.exs` | `lib/mix/test/mix/tasks/new_test.exs` | 10 | 10 | 10 | 0 | 0 |
-| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 10 | 0 | 0 |
-| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 10 | 1 | 0 |
+| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 2 | 8 | 0 |
+| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 1 | 10 | 0 |
 | `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 9 | 9 | 0 | 0 |
-| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 15 | 0 | 0 |
+| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 4 | 11 | 0 |
 | `release.init_test.exs` | `lib/mix/test/mix/tasks/release.init_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 21 | 21 | 2 | 19 | 0 |
-| `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 7 | 1 | 0 |
+| `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 8 | 0 | 0 |
 | `source_test.exs` | `lib/mix/test/mix/tasks/source_test.exs` | 10 | 10 | 8 | 2 | 0 |
 | `test_test.exs` | `lib/mix/test/mix/tasks/test_test.exs` | 40 | 40 | 40 | 0 | 0 |
 | `will_recompile_test.exs` | `lib/mix/test/mix/tasks/will_recompile_test.exs` | 2 | 2 | 2 | 0 | 0 |
-| `xref_test.exs` | `lib/mix/test/mix/tasks/xref_test.exs` | 71 | 71 | 19 | 52 | 0 |
-| `umbrella_test.exs` | `lib/mix/test/mix/umbrella_test.exs` | 27 | 27 | 25 | 2 | 0 |
+| `xref_test.exs` | `lib/mix/test/mix/tasks/xref_test.exs` | 71 | 71 | 71 | 0 | 0 |
+| `umbrella_test.exs` | `lib/mix/test/mix/umbrella_test.exs` | 27 | 27 | 26 | 1 | 0 |
 | `utils_test.exs` | `lib/mix/test/mix/utils_test.exs` | 35 | 35 | 35 | 0 | 0 |
-| `mix_test.exs` | `lib/mix/test/mix_test.exs` | 27 | 27 | 22 | 5 | 0 |
-
-## Suites that did not finish
-
-An engine stopped part way through each of these, so the suite has a partial
-record instead of a baseline. The cases it reached are kept in the file because
-they are real measurements, but the run measured nothing end to end: none of it
-is counted as agreement anywhere on this page. The abort itself carries a
-register classification, exactly as a divergence does.
-
-### `descr_test.exs`
-
-`lib/elixir/test/elixir/module/types/descr_test.exs`
-
-- `dream` stopped: **timeout**, after 0 case(s).
-
-**ADDRESS.** DREAM never starts the first test when the suite's stdout is a file, as the recorder gives it;
-the same run with stdout on a pipe finishes in seconds. The old trace-only invocation hangs the
-same way, so the cause is in the VM at the integration base, not in the recorder.
-### `ex_unit_test.exs`
-
-`lib/ex_unit/test/ex_unit_test.exs`
-
-- `cbeam` stopped: **timeout**, after 16 case(s).
-
-**ADDRESS.** The suite runs nested ExUnit runs and is not stable on either engine at the integration base:
-C BEAM timed out here, and the same run on DREAM sometimes stalls after a few cases. Re-record
-when it runs to completion.
+| `mix_test.exs` | `lib/mix/test/mix_test.exs` | 27 | 27 | 27 | 0 | 0 |
 
 ## Divergences
 
@@ -450,31 +421,6 @@ Worth revisiting if it turns up again: the order is not private, because
 `inspect/1` output on a map is text users and tests compare, and this case is
 what a suite asserting that text looks like.
 
-### `dep_test.exs`
-
-`lib/mix/test/mix/dep_test.exs`
-
-- **`Mix.DepTest: test nested deps with convergence and managers`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test only handling converges and diverges when only is not in_upper`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test only handling does not conflict on valid subsets on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test only handling does not conflict with optional deps on nested deps (reverse order)`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test only handling does not conflict with valid only in both parent and child on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test only handling selects only prod dependencies on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test targets handling conflicts on invalid only subset on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test targets handling converges and diverges when only is not in_upper`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test targets handling does not conflict on valid subsets on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.DepTest: test targets handling does not conflict with valid only in both parent and child on nested deps`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
 ### `release_test.exs`
 
 `lib/mix/test/mix/release_test.exs`
@@ -484,20 +430,6 @@ DREAM `runtime_tools` is served from the in-binary archive rooted at the virtual
 `/__dream_embedded_otp__`, whose entries are `.beam` bytes rather than a
 directory tree, so the copied application arrives without its `priv/`. The
 assertion that fails is `File.exists?(<release_lib>/runtime_tools-2.4/priv)`.
-
-### `app.config_test.exs`
-
-`lib/mix/test/mix/tasks/app.config_test.exs`
-
-- **`Mix.Tasks.App.ConfigTest: test does not validate the Elixir version with requirement when disabled`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
-### `app.tree_test.exs`
-
-`lib/mix/test/mix/tasks/app.tree_test.exs`
-
-- **`Mix.Tasks.App.TreeTest: test shows the application tree`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
 
 ### `archive_test.exs`
 
@@ -526,54 +458,106 @@ at the integration base and not yet isolated.
 - **`Mix.Tasks.ArchiveTest: test archive.install from Git`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
 at the integration base and not yet isolated.
 
-### `compile.app_test.exs`
+### `profile.cprof_test.exs`
 
-`lib/mix/test/mix/tasks/compile.app_test.exs`
+`lib/mix/test/mix/tasks/profile.cprof_test.exs`
 
-- **`Mix.Tasks.Compile.AppTest: test accepts only regexes without a reference`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
-### `compile.elixir_test.exs`
-
-`lib/mix/test/mix/tasks/compile.elixir_test.exs`
-
-- **`Mix.Tasks.Compile.ElixirTest: test does not recompiles project if cwd changes and --no-check-cwd is given`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
-### `compile_test.exs`
-
-`lib/mix/test/mix/tasks/compile_test.exs`
-
-- **`Mix.Tasks.CompileTest: test loads Mix config with --erl-config`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
-### `escript_test.exs`
-
-`lib/mix/test/mix/tasks/escript_test.exs`
-
-- **`Mix.Tasks.EscriptTest: test generate escript`** - ADDRESS. An escript built by `mix escript.build` cannot see its applications' paths or
-`priv` directories. Both cases build an escript and then RUN it, comparing its
-own output:
-
-  --app-paths  {true, true, true} on OTP, {true, false, false} here
-  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
-
-so inside the escript the first application resolves and the others do not,
-and `:code.priv_dir/1` fails for an application whose `priv` was archived.
-
-ADDRESS, and the archive is the thing to check first: an escript embeds its
-applications as a zip archive that the code server reads through
-`erl_prim_loader`, and both symptoms are what a partially-populated or
-differently-laid-out archive produces. The `--app-paths` result is the sharper
-probe of the two because it says one application is found and two are not,
-which is a layout question rather than an all-or-nothing one.
+- **`Mix.Tasks.Profile.CprofTest: test .profile/2 returns the return value of the function call`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test Module matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test Module.function matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test Module.function/arity matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test filters based on limit`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.CprofTest: test warmup`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
 
 ### `profile.eprof_test.exs`
 
 `lib/mix/test/mix/tasks/profile.eprof_test.exs`
 
+- **`Mix.Tasks.Profile.EprofTest: test .profile/2 returns the return value of the function call`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test Module matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test Module.function matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test Module.function/arity matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test filters based on count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
 - **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
 at the integration base and not yet isolated.
+- **`Mix.Tasks.Profile.EprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test sorts based on the calls count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test warmup`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+
+### `profile.tprof_test.exs`
+
+`lib/mix/test/mix/tasks/profile.tprof_test.exs`
+
+- **`Mix.Tasks.Profile.TprofTest: test .profile/2 returns the return value of the function call`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test aggregates totals over all processes`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test errors on incompatible options`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test filters based on calls count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test filters based on memory`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test sorts based on calls count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test sorts based on memory usage`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.TprofTest: test warmup`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
+`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
+call raises UndefinedFunctionError. C BEAM has no such module.
 
 ### `release_test.exs`
 
@@ -880,13 +864,6 @@ separates: pin the root for the VM's lifetime, and decide what an
 embedded-OTP DREAM should answer, since a root a user cannot `File.cp_r` from
 cannot serve `include_erts`.
 
-### `run_test.exs`
-
-`lib/mix/test/mix/tasks/run_test.exs`
-
-- **`Mix.Tasks.RunTest: test run rewrites System.argv`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
 ### `source_test.exs`
 
 `lib/mix/test/mix/tasks/source_test.exs`
@@ -894,115 +871,6 @@ at the integration base and not yet isolated.
 - **`Mix.Tasks.SourceTest: test source --open opens __FILE__ and __LINE__`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
 at the integration base and not yet isolated.
 - **`Mix.Tasks.SourceTest: test source --open without editor`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
-### `xref_test.exs`
-
-`lib/mix/test/mix/tasks/xref_test.exs`
-
-- **`Mix.Tasks.XrefTest: test calls/1 returns all function calls`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test calls/1 returns function call inside expanded macro`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref callers MODULE callers: gives nice error for quotable but invalid callers spec`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref callers MODULE filter by compile-connected label with fail-above`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref callers MODULE handles aliases`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref callers MODULE handles imports`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref callers MODULE no argument gives error`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref callers MODULE prints callers of specified Module`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph bad min_cycle_label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph basic usage`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_label greater than actual length`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph cycles with min_cycle_size matching actual length`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph dot with cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph exclude one`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph exclude one from linear case`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph exclude one with source from linear case`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph filter by compile-connected label with fail-above`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph filter by runtime label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph generates reports considering siblings inside umbrellas`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph generates reports from the umbrella root`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph group with directly dependent files and cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph group with multiple unconnected files`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph invalid exclude`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph invalid sink`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph json with cycle`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph multiple groups`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph multiple sinks`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph multiple sinks with only nodes`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph only nodes with compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph sink`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph sink and source`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph sink with compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph sink with compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph source with compile direct label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph source with compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph sources`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph stats`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph stats with compile-connected label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph unknown format`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph unknown label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph with dynamic module`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph with export to a custom file`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref graph with export to stdout`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref trace FILE fails if above limit per label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref trace FILE filters per label`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref trace FILE ignores dependencies from patterns and guards`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref trace FILE shows labelled traces`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref trace FILE shows module with `@behaviour` calling `behaviour_info/1``** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`Mix.Tasks.XrefTest: test mix xref trace FILE shows traces for module callbacks`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
 at the integration base and not yet isolated.
 
 ### `umbrella_test.exs`
@@ -1021,21 +889,4 @@ records DREAM's small-map iteration order differing from C BEAM's
 that is the cause, this entry and the `ex_unit` formatter entry are the same
 finding seen twice, and this one is the more consequential of the pair because
 build order is not only about how a value prints.
-- **`Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-
-### `mix_test.exs`
-
-`lib/mix/test/mix_test.exs`
-
-- **`MixTest: test install :config and :system_env`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`MixTest: test install :config_path and runtime config`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`MixTest: test install :config_path with application name`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`MixTest: test install installed?`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-- **`MixTest: test install using restore dir removes consolidated files when not needed`** - ADDRESS. Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
 

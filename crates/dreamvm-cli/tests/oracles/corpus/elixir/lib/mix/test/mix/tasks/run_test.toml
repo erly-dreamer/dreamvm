@@ -52,31 +52,4 @@ name = "run_test.exs"
 "Mix.Tasks.RunTest: test rewrite System.argv without file arg with opts" = "ok"
 "Mix.Tasks.RunTest: test run errors on missing files" = "ok"
 "Mix.Tasks.RunTest: test run requires files before evaling commands" = "ok"
-"Mix.Tasks.RunTest: test run rewrites System.argv" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "Mix.Tasks.RunTest: test run rewrites System.argv"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
+"Mix.Tasks.RunTest: test run rewrites System.argv" = "ok"

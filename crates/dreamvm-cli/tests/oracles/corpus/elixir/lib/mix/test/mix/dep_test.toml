@@ -102,7 +102,7 @@ name = "dep_test.exs"
 "Mix.DepTest: test mix dep with system_env set" = "ok"
 "Mix.DepTest: test nested deps come first" = "ok"
 "Mix.DepTest: test nested deps with convergence" = "ok"
-"Mix.DepTest: test nested deps with convergence and managers" = "failed"
+"Mix.DepTest: test nested deps with convergence and managers" = "ok"
 "Mix.DepTest: test nested deps with convergence and optional dependencies" = "ok"
 "Mix.DepTest: test nested deps with optional dependencies and cousin conflict" = "ok"
 "Mix.DepTest: test nested deps with optional dependencies and cousin conflict (reverse order)" = "ok"
@@ -110,15 +110,15 @@ name = "dep_test.exs"
 "Mix.DepTest: test nested optional deps are never added" = "ok"
 "Mix.DepTest: test only handling conflicts on invalid only subset on nested deps" = "ok"
 "Mix.DepTest: test only handling conflicts on nested deps" = "ok"
-"Mix.DepTest: test only handling converges and diverges when only is not in_upper" = "failed"
+"Mix.DepTest: test only handling converges and diverges when only is not in_upper" = "ok"
 "Mix.DepTest: test only handling converges and diverges when only is not specified" = "ok"
-"Mix.DepTest: test only handling does not conflict on valid subsets on nested deps" = "failed"
+"Mix.DepTest: test only handling does not conflict on valid subsets on nested deps" = "ok"
 "Mix.DepTest: test only handling does not conflict with optional deps on nested deps" = "ok"
-"Mix.DepTest: test only handling does not conflict with optional deps on nested deps (reverse order)" = "failed"
-"Mix.DepTest: test only handling does not conflict with valid only in both parent and child on nested deps" = "failed"
+"Mix.DepTest: test only handling does not conflict with optional deps on nested deps (reverse order)" = "ok"
+"Mix.DepTest: test only handling does not conflict with valid only in both parent and child on nested deps" = "ok"
 "Mix.DepTest: test only handling extracts deps matching environment" = "ok"
 "Mix.DepTest: test only handling fetches parent deps matching specified env" = "ok"
-"Mix.DepTest: test only handling selects only prod dependencies on nested deps" = "failed"
+"Mix.DepTest: test only handling selects only prod dependencies on nested deps" = "ok"
 "Mix.DepTest: test overrides are not required when there are no conflicts" = "ok"
 "Mix.DepTest: test overrides are required when there are conflicts" = "ok"
 "Mix.DepTest: test pass dependencies to remote converger in defined order" = "ok"
@@ -128,129 +128,12 @@ name = "dep_test.exs"
 "Mix.DepTest: test remote converger" = "ok"
 "Mix.DepTest: test remote converger is not invoked if deps diverge" = "ok"
 "Mix.DepTest: test remote converger is not invoked if deps graph has cycles" = "ok"
-"Mix.DepTest: test targets handling conflicts on invalid only subset on nested deps" = "failed"
+"Mix.DepTest: test targets handling conflicts on invalid only subset on nested deps" = "ok"
 "Mix.DepTest: test targets handling conflicts on nested deps" = "ok"
-"Mix.DepTest: test targets handling converges and diverges when only is not in_upper" = "failed"
-"Mix.DepTest: test targets handling does not conflict on valid subsets on nested deps" = "failed"
+"Mix.DepTest: test targets handling converges and diverges when only is not in_upper" = "ok"
+"Mix.DepTest: test targets handling does not conflict on valid subsets on nested deps" = "ok"
 "Mix.DepTest: test targets handling does not conflict with optional deps on nested deps" = "ok"
-"Mix.DepTest: test targets handling does not conflict with valid only in both parent and child on nested deps" = "failed"
+"Mix.DepTest: test targets handling does not conflict with valid only in both parent and child on nested deps" = "ok"
 "Mix.DepTest: test targets handling extracts deps matching target" = "ok"
 "Mix.DepTest: test targets handling fetches parent deps matching specified target" = "ok"
 "Mix.DepTest: test use requirements for dependencies" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "Mix.DepTest: test nested deps with convergence and managers"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test only handling converges and diverges when only is not in_upper"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test only handling does not conflict on valid subsets on nested deps"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test only handling does not conflict with optional deps on nested deps (reverse order)"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test only handling does not conflict with valid only in both parent and child on nested deps"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test only handling selects only prod dependencies on nested deps"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test targets handling conflicts on invalid only subset on nested deps"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test targets handling converges and diverges when only is not in_upper"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test targets handling does not conflict on valid subsets on nested deps"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""
-
-[[suite.divergence]]
-case = "Mix.DepTest: test targets handling does not conflict with valid only in both parent and child on nested deps"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
-"""

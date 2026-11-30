@@ -86,7 +86,7 @@ name = "umbrella_test.exs"
 "Mix.UmbrellaTest: test reconsolidates after path dependency changes" = "ok"
 "Mix.UmbrellaTest: test reconsolidates using umbrella child information on shared _build" = "ok"
 "Mix.UmbrellaTest: test reconsolidates using umbrella parent information on shared _build" = "ok"
-"Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation" = "failed"
+"Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation" = "ok"
 "Mix.UmbrellaTest: test reloads app in app cache if .app changes" = "ok"
 "Mix.UmbrellaTest: test reverifies when path dependency is added" = "ok"
 "Mix.UmbrellaTest: test umbrella app dir and the app name defined in mix.exs should be equal" = "ok"
@@ -127,14 +127,4 @@ records DREAM's small-map iteration order differing from C BEAM's
 that is the cause, this entry and the `ex_unit` formatter entry are the same
 finding seen twice, and this one is the more consequential of the pair because
 build order is not only about how a value prints.
-"""
-
-[[suite.divergence]]
-case = "Mix.UmbrellaTest: test recursively compiles umbrella with protocol consolidation"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-Runs on both engines and disagrees; DREAM passed this case in the previous recording. New
-at the integration base and not yet isolated.
 """

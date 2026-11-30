@@ -60,7 +60,7 @@ name = "escript_test.exs"
 "Mix.Tasks.EscriptTest: test escript invalid main module" = "ok"
 "Mix.Tasks.EscriptTest: test escript.install from Git (with MIX_OS_DEPS_COMPILE_PARTITION_COUNT=1)" = "ok"
 "Mix.Tasks.EscriptTest: test escript.install from Git (with MIX_OS_DEPS_COMPILE_PARTITION_COUNT=2)" = "failed"
-"Mix.Tasks.EscriptTest: test generate escript" = "failed"
+"Mix.Tasks.EscriptTest: test generate escript" = "ok"
 "Mix.Tasks.EscriptTest: test generate escript with --no-compile option" = "ok"
 "Mix.Tasks.EscriptTest: test generate escript with Erlang and deps" = "ok"
 "Mix.Tasks.EscriptTest: test generate escript with Erlang main module" = "ok"
@@ -71,44 +71,3 @@ name = "escript_test.exs"
 "Mix.Tasks.EscriptTest: test generate escript with priv" = "ok"
 "Mix.Tasks.EscriptTest: test generate escript with runtime config" = "ok"
 "Mix.Tasks.EscriptTest: test generate escript without protocol consolidation" = "ok"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "Mix.Tasks.EscriptTest: test generate escript"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-An escript built by `mix escript.build` cannot see its applications' paths or
-`priv` directories. Both cases build an escript and then RUN it, comparing its
-own output:
-
-  --app-paths  {true, true, true} on OTP, {true, false, false} here
-  --list-priv  {:ok, [~c"hello"]} on OTP, :error here
-
-so inside the escript the first application resolves and the others do not,
-and `:code.priv_dir/1` fails for an application whose `priv` was archived.
-
-ADDRESS, and the archive is the thing to check first: an escript embeds its
-applications as a zip archive that the code server reads through
-`erl_prim_loader`, and both symptoms are what a partially-populated or
-differently-laid-out archive produces. The `--app-paths` result is the sharper
-probe of the two because it says one application is found and two are not,
-which is a layout question rather than an all-or-nothing one.
-"""
