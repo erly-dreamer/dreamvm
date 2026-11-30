@@ -60,15 +60,12 @@ pub struct DevArgs {
     #[arg(long, default_value_t = 0)]
     pub overlay_port: u16,
 
-    /// Open the application URL in the system browser once ready.
-    #[arg(long)]
-    pub open: bool,
-
     /// Automatically force source builds for `RustlerPrecompiled` dependencies.
     #[arg(long)]
     pub force_build: bool,
 
-    /// Validate topology, prebuild leaf Rust crates, verify dev hooks once, and exit cleanly.
+    /// Run the build steps `dreamvm dev` performs before startup, then exit without starting the
+    /// application.
     #[arg(long)]
     pub once: bool,
 
@@ -660,7 +657,7 @@ pub fn format_reload_report_banner(report: &DevCrateReloadReport) -> String {
 /// Action selected by the 3-rung `config/*.exs` reload classifier.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ConfigReloadRung {
-    /// Rung 1 (`< 10 ms`, zero restarts): `application:set_env/3` + `Mod:config_change(Changed, New, Removed)`.
+    /// Rung 1 (no restarts): `application:set_env/3` + `Mod:config_change(Changed, New, Removed)`.
     Rung1LiveConfigChange {
         /// OTP application name.
         app: String,
@@ -671,7 +668,7 @@ pub enum ConfigReloadRung {
         /// Removed configuration keys.
         removed: Vec<String>,
     },
-    /// Rung 2 (`< 25 ms`): targeted `application:stop(App)` -> `set_env` -> `application:ensure_all_started(App)`.
+    /// Rung 2: targeted `application:stop(App)` -> `set_env` -> `application:ensure_all_started(App)`.
     Rung2TargetedAppBounce {
         /// OTP application name.
         app: String,
@@ -2574,6 +2571,7 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
         TerminalShortcut::ReloadChanged => {
             if let Some(session) = session_opt {
                 let mut reloaded = 0usize;
+                let mut problems = Vec::new();
                 let leaves = match discover_leaf_rust_crates(&session.project_root) {
                     Ok(leaves) => leaves,
                     Err(err) => {
@@ -2581,17 +2579,32 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
                     }
                 };
                 for leaf in leaves {
-                    if let Ok(cdylib_path) = build_dev_leaf_cdylib(
+                    let name = &leaf.package_name;
+                    let built = build_dev_leaf_cdylib(
                         &leaf,
                         &session.dream_crates_dir,
                         &session.work_dir,
                         &session.cargo_target_dir,
-                    ) && let Ok(report) = session
-                        .registry
-                        .load_crate_generation(&leaf.package_name, &cdylib_path)
-                    {
-                        notify_live_vm_after_rust_reload(&session, &leaf.package_name, &report);
-                        reloaded += 1;
+                    );
+                    let cdylib_path = match built {
+                        Ok(path) => path,
+                        Err(diags) => {
+                            let first = diags.first().map_or_else(String::new, |d| {
+                                format!(" at {}:{}: {}", d.file, d.line, d.message)
+                            });
+                            problems.push(format!("`{name}` did not build{first}"));
+                            continue;
+                        }
+                    };
+                    match session.registry.load_crate_generation(name, &cdylib_path) {
+                        Ok(report) => {
+                            let failed = notify_live_vm_after_rust_reload(&session, name, &report);
+                            reloaded += 1;
+                            if let Some(note) = nif_load_failure_note(&failed) {
+                                problems.push(format!("`{name}` loaded, but {note}"));
+                            }
+                        }
+                        Err(err) => problems.push(format!("`{name}` did not load: {err}")),
                     }
                 }
                 if let Some(live) = session.live_vm_handle() {
@@ -2602,7 +2615,12 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
                         Duration::from_secs(5),
                     );
                 }
-                format!("[dreamvm dev] [r] reloaded {reloaded} native crate(s)")
+                let mut message = format!("[dreamvm dev] [r] reloaded {reloaded} native crate(s)");
+                for problem in problems {
+                    message.push_str("; ");
+                    message.push_str(&problem);
+                }
+                message
             } else {
                 FORCE_OUTER_REBUILD_REQUESTED.store(true, Ordering::Release);
                 "[dreamvm dev] [r] scheduled reload".to_owned()
@@ -2701,27 +2719,40 @@ pub fn execute_terminal_shortcut(shortcut: TerminalShortcut) -> String {
             let editor = std::env::var("VISUAL")
                 .or_else(|_| std::env::var("EDITOR"))
                 .ok();
-            match (editor, loc) {
-                (Some(ed), Some((file, line))) => {
-                    let _ = Command::new(&ed).arg(format!("+{line}")).arg(&file).spawn();
-                    format!("[dreamvm dev] [o] opened {file}:{line} in `{ed}`")
-                }
-                (_, Some((file, line))) => {
-                    format!("[dreamvm dev] [o] latest root error at {file}:{line} ($EDITOR unset)")
-                }
-                _ => "[dreamvm dev] [o] workspace is clean (no active compile errors)".to_owned(),
-            }
+            open_error_in_editor(editor.as_deref(), loc)
         }
     }
 }
 
+/// Opens the latest recorded compile error in `editor` for the `[o]` shortcut, and says what
+/// happened.
+fn open_error_in_editor(editor: Option<&str>, location: Option<(String, usize)>) -> String {
+    match (editor, location) {
+        (Some(ed), Some((file, line))) => {
+            match Command::new(ed).arg(format!("+{line}")).arg(&file).spawn() {
+                Ok(_) => format!("[dreamvm dev] [o] opened {file}:{line} in `{ed}`"),
+                Err(err) => format!(
+                    "[dreamvm dev] [o] cannot start `{ed}` ({err}); latest root error at {file}:{line}"
+                ),
+            }
+        }
+        (None, Some((file, line))) => {
+            format!("[dreamvm dev] [o] latest root error at {file}:{line} ($EDITOR unset)")
+        }
+        (_, None) => "[dreamvm dev] [o] no compile error recorded".to_owned(),
+    }
+}
+
+/// Tells the live VM about a reloaded crate and reruns the Rustler `load` callback of each
+/// module the crate touched. Returns the modules whose callback refused the new generation.
 fn notify_live_vm_after_rust_reload(
     session: &GlobalDevSession,
     crate_name: &str,
     report: &DevCrateReloadReport,
-) {
+) -> Vec<String> {
+    let mut failed = Vec::new();
     let Some(live) = session.live_vm_handle() else {
-        return;
+        return failed;
     };
     if let Some(ref cv) = live.code_view {
         let cs_live = cv.current();
@@ -2741,19 +2772,36 @@ fn notify_live_vm_after_rust_reload(
         }
         for mod_name in touched_mods {
             let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 8);
-            let _ = lease.on_module_load(
+            let outcome = lease.on_module_load(
                 &mod_name,
                 RawWord::nil(),
                 &mut owner,
                 RawWord::small(0),
                 true,
             );
+            if matches!(outcome, Some(Err(_))) {
+                failed.push(mod_name);
+            }
         }
     }
+    failed
+}
+
+/// Names the modules whose NIF `load` callback refused a reloaded crate, if any did.
+fn nif_load_failure_note(failed: &[String]) -> Option<String> {
+    if failed.is_empty() {
+        return None;
+    }
+    let modules = failed
+        .iter()
+        .map(|m| format!("`{m}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("the NIF `load` callback refused it for {modules}"))
 }
 
 fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("dreamvm-dev-keys".into())
         .spawn(move || {
             let stdin = std::io::stdin();
@@ -2761,7 +2809,13 @@ fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
             while !stop.load(Ordering::Acquire) {
                 line.clear();
                 match stdin.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(err) => {
+                        eprintln!(
+                            "[dreamvm dev] keyboard shortcuts stopped: cannot read stdin ({err})"
+                        );
+                        break;
+                    }
                     Ok(_) => {
                         for ch in line.trim().chars() {
                             if let Some(sc) = parse_terminal_shortcut(ch) {
@@ -2773,6 +2827,11 @@ fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
                 }
             }
         });
+    if let Err(err) = spawned {
+        eprintln!(
+            "[dreamvm dev] keyboard shortcuts are unavailable: cannot start their reader ({err})"
+        );
+    }
 }
 
 // ============================================================================
@@ -2808,7 +2867,14 @@ pub fn run(mut args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
     let overlay = if args.no_overlay {
         None
     } else {
-        DevOverlayServer::start(args.overlay_port).ok()
+        DevOverlayServer::start(args.overlay_port)
+            .inspect_err(|err| {
+                eprintln!(
+                    "[dreamvm dev] cannot start the error overlay on port {} ({err}); continuing without it",
+                    args.overlay_port
+                );
+            })
+            .ok()
     };
     if let Some(ov) = &overlay {
         eprintln!(
@@ -2922,6 +2988,7 @@ fn run_beam_outer(
             }
         },
     };
+    let mut compile_errors = Vec::new();
     for leaf in &leaves {
         eprintln!(
             "[dreamvm dev] prebuilding leaf Rust crate `{}`...",
@@ -2943,12 +3010,7 @@ fn run_beam_outer(
                         .unwrap_or_else(PoisonError::into_inner)
                         .insert(leaf.manifest_path.clone(), cdylib_path.clone());
                 }) {
-                Ok(report) => {
-                    if let Some(ov) = &overlay {
-                        ov.clear();
-                    }
-                    eprintln!("{}", format_reload_report_banner(&report));
-                }
+                Ok(report) => eprintln!("{}", format_reload_report_banner(&report)),
                 Err(err) => {
                     eprintln!("dreamvm dev: failed to load `{}`: {err}", leaf.package_name);
                     if args.once {
@@ -2957,17 +3019,20 @@ fn run_beam_outer(
                 }
             },
             Err(diags) => {
-                if let Some(ov) = &overlay {
-                    ov.publish_errors("Rust", diags.clone());
-                }
                 for d in &diags {
                     eprintln!("  {}:{}:{}: {}", d.file, d.line, d.column, d.message);
                 }
                 if args.once {
                     return ExitCode::FAILURE;
                 }
+                compile_errors.extend(diags);
             }
         }
+    }
+    if let Some(ov) = &overlay
+        && !compile_errors.is_empty()
+    {
+        ov.publish_errors("Rust", compile_errors);
     }
 
     // A dependency's crate otherwise compiles when its NIF first loads, which
@@ -3014,20 +3079,6 @@ fn run_beam_outer(
         }
     }
 
-    if args.once {
-        if let Err(err) = sync_companion_modules_to_dev_ebin(root, &leaves) {
-            eprintln!("dreamvm dev: {err}");
-            return ExitCode::FAILURE;
-        }
-        eprintln!(
-            "[dreamvm dev] verified {:?} topology at {} ({} leaf Rust crate(s))",
-            tool,
-            root.display(),
-            leaves.len()
-        );
-        return ExitCode::from(EXIT_SUCCESS);
-    }
-
     let companion_ebin = match sync_companion_modules_to_dev_ebin(root, &leaves) {
         Ok(ebin) => ebin,
         Err(err) => {
@@ -3036,19 +3087,34 @@ fn run_beam_outer(
         }
     };
 
-    // Precompile Gleam / Rebar3 projects before booting the persistent in-process `VmIsolate`!
-    match tool {
-        BeamBuildTool::Gleam => {
-            if !precompile_succeeds("gleam", root, "build") {
-                return ExitCode::FAILURE;
-            }
-        }
-        BeamBuildTool::Rebar3 => {
-            if !precompile_succeeds("rebar3", root, "compile") {
-                return ExitCode::FAILURE;
-            }
-        }
-        BeamBuildTool::Mix { .. } | BeamBuildTool::DreamManifest => {}
+    // Precompile Gleam / Rebar3 projects before booting the persistent in-process `VmIsolate`.
+    // Mix compiles its sources when the VM starts.
+    let beam_build = match tool {
+        BeamBuildTool::Gleam => Some(("gleam", "build")),
+        BeamBuildTool::Rebar3 => Some(("rebar3", "compile")),
+        BeamBuildTool::Mix { .. } | BeamBuildTool::DreamManifest => None,
+    };
+    if let Some((tool_name, subcmd)) = beam_build
+        && !precompile_succeeds(tool_name, root, subcmd)
+    {
+        return ExitCode::FAILURE;
+    }
+
+    if args.once {
+        let companions = if companion_ebin.is_some() {
+            " and their companion modules"
+        } else {
+            ""
+        };
+        let built_beam = beam_build
+            .map(|(tool_name, subcmd)| format!(", ran `{tool_name} {subcmd}`"))
+            .unwrap_or_default();
+        eprintln!(
+            "[dreamvm dev] --once: built {} leaf Rust crate(s){companions}{built_beam} in {}; the VM was not started",
+            leaves.len(),
+            root.display(),
+        );
+        return ExitCode::from(EXIT_SUCCESS);
     }
 
     // The watcher, its build subprocesses and the VM all resolve paths from the project directory.
@@ -3443,6 +3509,7 @@ fn beam_outer_watch_loop(
                 eprintln!("[dreamvm dev] cannot discover Rust crates: {err} - retrying");
                 Vec::new()
             });
+            let mut compile_errors = Vec::new();
             for leaf in &leaves {
                 match build_dev_leaf_cdylib(
                     leaf,
@@ -3480,15 +3547,16 @@ fn beam_outer_watch_loop(
                                     }
                                 }
                             }
-                            notify_live_vm_after_rust_reload(session, &leaf.package_name, &report);
-                            if let Some(ov) = overlay {
-                                ov.clear();
+                            let failed = notify_live_vm_after_rust_reload(
+                                session,
+                                &leaf.package_name,
+                                &report,
+                            );
+                            let mut banner = format_reload_report_banner(&report);
+                            if let Some(note) = nif_load_failure_note(&failed) {
+                                banner.push_str(", but ");
+                                banner.push_str(&note);
                             }
-                            *session
-                                .last_error_location
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = None;
-                            let banner = format_reload_report_banner(&report);
                             eprintln!("{banner}");
                             *session
                                 .last_verdict
@@ -3497,20 +3565,30 @@ fn beam_outer_watch_loop(
                         }
                     }
                     Err(diags) => {
-                        if let Some(ov) = overlay {
-                            ov.publish_errors("Rust", diags.clone());
-                        }
                         if let Some(first) = diags.first() {
-                            *session
-                                .last_error_location
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner) =
-                                Some((first.file.clone(), first.line));
                             eprintln!(
                                 "[dreamvm dev] Rust compile error ({}:{}:{}): {} — keeping previous generation active",
                                 first.file, first.line, first.column, first.message
                             );
                         }
+                        compile_errors.extend(diags);
+                    }
+                }
+            }
+            // Publish once for the whole batch, so a later crate's clean build does not hide an
+            // earlier crate's error.
+            if !leaves.is_empty() {
+                *session
+                    .last_error_location
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = compile_errors
+                    .first()
+                    .map(|first| (first.file.clone(), first.line));
+                if let Some(ov) = overlay {
+                    if compile_errors.is_empty() {
+                        ov.clear();
+                    } else {
+                        ov.publish_errors("Rust", compile_errors);
                     }
                 }
             }
@@ -3853,7 +3931,7 @@ fn run_rust_outer(
 
     if args.once {
         eprintln!(
-            "[dreamvm dev] verified RustOuter binary `{bin_name}` at {}",
+            "[dreamvm dev] --once: built `{bin_name}` at {}; it was not started",
             bin_path.display()
         );
         return ExitCode::from(EXIT_SUCCESS);
@@ -5144,7 +5222,6 @@ mod rust_outer_supervisor_tests {
             port: None,
             no_overlay: true,
             overlay_port: 0,
-            open: false,
             force_build: false,
             once: false,
             runner_args: Vec::new(),
@@ -6111,6 +6188,29 @@ mod config_reload_baseline_tests {
 #[cfg(test)]
 mod watcher_and_project_tests {
     use super::*;
+
+    #[test]
+    fn editor_shortcut_reports_what_actually_happened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_editor = tmp.path().join("no-such-editor");
+        let location = Some(("lib/broken.rs".to_owned(), 7));
+
+        let msg = open_error_in_editor(missing_editor.to_str(), location.clone());
+        assert!(
+            msg.contains("cannot start") && msg.contains("lib/broken.rs:7"),
+            "a failed spawn must not claim the file opened: {msg}"
+        );
+        assert!(!msg.contains("opened"), "{msg}");
+
+        let msg = open_error_in_editor(None, location);
+        assert!(msg.contains("$EDITOR unset"), "{msg}");
+
+        let msg = open_error_in_editor(Some("true"), None);
+        assert_eq!(
+            msg, "[dreamvm dev] [o] no compile error recorded",
+            "no recorded error is not a claim that the workspace compiles"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

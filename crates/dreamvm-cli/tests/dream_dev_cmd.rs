@@ -1818,6 +1818,65 @@ fn once_fails_when_a_forced_dependency_build_fails() {
     );
 }
 
+/// `--once` runs the BEAM build `dreamvm dev` runs before startup, so a Gleam
+/// compile error fails it instead of being reported as a verified project.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn once_fails_when_the_gleam_build_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = tmp.path();
+    std::fs::write(
+        project.join("gleam.toml"),
+        "name = \"broken_app\"\nversion = \"1.0.0\"\ntarget = \"erlang\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("src/broken_app.gleam"),
+        "pub fn main() { let x = }\n",
+    )
+    .unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    cmd.args(["dev", "--once", "--no-overlay"])
+        .arg(project)
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(60));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a broken Gleam build must fail --once:\n{stderr}"
+    );
+    assert!(stderr.contains("`gleam build` failed"), "{stderr}");
+}
+
+/// A requested overlay that cannot bind its port is reported, and `dreamvm dev`
+/// carries on without it.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn an_overlay_port_in_use_is_reported() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+    let port = taken.local_addr().unwrap().port();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("mix.exs"),
+        "defmodule Busy.MixProject do\n  use Mix.Project\nend\n",
+    )
+    .unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    cmd.args(["dev", "--once", "--overlay-port", &port.to_string()])
+        .arg(tmp.path())
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(60));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("cannot start the error overlay on port {port}")),
+        "{stderr}"
+    );
+}
+
 /// Writes `files` into a fresh `config/` directory.
 fn config_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");

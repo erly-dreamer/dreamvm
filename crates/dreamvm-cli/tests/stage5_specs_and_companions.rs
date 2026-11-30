@@ -346,7 +346,7 @@ fn dev_once_builds_the_rust_binary_from_a_nested_cargo_manifest() {
         "dreamvm dev --once failed:\nstderr:\n{stderr}"
     );
     assert!(
-        stderr.contains("verified RustOuter binary `nested_outer`"),
+        stderr.contains("--once: built `nested_outer` at"),
         "{stderr}"
     );
 }
@@ -392,8 +392,5 @@ fn dev_once_builds_a_virtual_workspace_binary_with_the_project_context() {
         out.status.success(),
         "dreamvm dev --once failed:\nstderr:\n{stderr}"
     );
-    assert!(
-        stderr.contains("verified RustOuter binary `server`"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("--once: built `server` at"), "{stderr}");
 }
