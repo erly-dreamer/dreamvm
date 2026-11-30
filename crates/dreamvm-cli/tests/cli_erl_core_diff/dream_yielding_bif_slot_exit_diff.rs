@@ -16,6 +16,9 @@ const ITERATIONS: i64 = 1000;
 const SLOT_EXIT_NOISE: i64 = 5;
 const SLOT_BUDGET: i64 = 4000;
 const RETRY_EXITS: i64 = ITERATIONS / 8;
+const LEG_BOUND: std::time::Duration = std::time::Duration::from_secs(75);
+/// The loops the corpus declares; each engine must report exactly these.
+const LOOP_NAMES: [&str; 4] = ["compare_ge", "compare_lt", "from_list_3", "next_3"];
 
 /// `(context_switches, reductions)` per loop name.
 type Loops = BTreeMap<String, (i64, i64)>;
@@ -31,12 +34,11 @@ fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String)
     if single_sched {
         otp_cmd.args(["+S", "1:1"]);
     }
-    let otp = otp_cmd
+    otp_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
-        .args(["-eval", eval])
-        .output()
-        .expect("run OTP erl");
+        .args(["-eval", eval]);
+    let otp = support::output_bounded(&mut otp_cmd, LEG_BOUND);
     assert!(
         otp.status.success(),
         "OTP eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -50,14 +52,13 @@ fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String)
     if single_sched {
         dream_cmd.env("DREAMVM_SCHEDULERS", "1");
     }
-    let dream = dream_cmd
+    dream_cmd
         .args(["-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", eval])
         .env("DREAMVM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("run dreamvm erl");
+        .env("RUST_LOG", "off");
+    let dream = support::output_bounded(&mut dream_cmd, LEG_BOUND);
     assert!(
         dream.status.success(),
         "DREAM eval failed: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -71,13 +72,13 @@ fn run_eval(otp_root: &Path, eval: &str, single_sched: bool) -> (String, String)
     )
 }
 
-/// `LOOP <name> context_switches=<n> reductions=<n>` lines.
-fn parse(output: &str) -> Loops {
-    output
-        .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix("LOOP ")?;
-            let mut fields = rest.split_whitespace();
+/// `LOOP <name> context_switches=<n> reductions=<n>` lines. A malformed or
+/// duplicated record is an error rather than being skipped.
+fn parse(output: &str) -> Result<Loops, String> {
+    let mut loops = Loops::new();
+    for line in output.lines().filter(|l| l.starts_with("LOOP ")) {
+        let mut fields = line["LOOP ".len()..].split_whitespace();
+        let record = (|| {
             let name = fields.next()?.to_owned();
             let switches = fields
                 .next()?
@@ -85,9 +86,23 @@ fn parse(output: &str) -> Loops {
                 .parse()
                 .ok()?;
             let reductions = fields.next()?.strip_prefix("reductions=")?.parse().ok()?;
-            Some((name, (switches, reductions)))
-        })
-        .collect()
+            fields
+                .next()
+                .is_none()
+                .then_some((name, (switches, reductions)))
+        })();
+        let (name, counts) = record.ok_or_else(|| format!("malformed record: {line:?}"))?;
+        if loops.insert(name.clone(), counts).is_some() {
+            return Err(format!("duplicate record for {name}"));
+        }
+    }
+    if loops.keys().map(String::as_str).ne(LOOP_NAMES) {
+        return Err(format!(
+            "expected loops {LOOP_NAMES:?}, got {:?}",
+            loops.keys()
+        ));
+    }
+    Ok(loops)
 }
 
 #[test]
@@ -96,19 +111,19 @@ fn short_yielding_bif_calls_stay_in_the_slot_like_otp() {
         return;
     };
     let (otp, dream) = run_eval(otp.root(), &format!("{MODULE}:loops(), halt()."), false);
-    let (otp, dream) = (parse(&otp), parse(&dream));
-    assert_eq!(
-        otp.keys().collect::<Vec<_>>(),
-        dream.keys().collect::<Vec<_>>(),
-        "both engines must report every loop"
-    );
-    assert!(!otp.is_empty(), "the OTP oracle printed no loops");
+    let otp = parse(&otp).unwrap_or_else(|e| panic!("OTP oracle output: {e}"));
+    let dream = parse(&dream).unwrap_or_else(|e| panic!("DREAM output: {e}"));
     let mut failures = Vec::new();
     for (name, (otp_switches, _)) in &otp {
         let (switches, reductions) = dream[name];
         if otp_switches.abs() > SLOT_EXIT_NOISE {
             failures.push(format!(
                 "{name}: the OTP oracle itself moved context_switches by {otp_switches}"
+            ));
+        }
+        if switches < -SLOT_EXIT_NOISE || reductions < 0 {
+            failures.push(format!(
+                "{name}: DREAM delta outside the noise domain (switches={switches}, reductions={reductions})"
             ));
         }
         if switches > SLOT_EXIT_NOISE + RETRY_EXITS + reductions / SLOT_BUDGET {
@@ -133,6 +148,16 @@ fn short_yielding_bif_calls_stay_in_the_slot_like_otp() {
         otp_root_from_env_or_canonical().as_path(),
         parity_eval,
         false,
+    );
+    let expected_res =
+        "RES={[{{k,1},1},{{k,2},2},{{k,3},3}],{{k,1},1,{{k,2},2,{{k,3},3,none}}},true,false}";
+    assert!(
+        otp_res.lines().any(|l| l == expected_res),
+        "OTP oracle must print the pinned RES row: {otp_res}"
+    );
+    assert!(
+        dream_res.lines().any(|l| l == expected_res),
+        "DREAM must print the pinned RES row: {dream_res}"
     );
     assert_eq!(
         dream_res.trim(),
@@ -174,4 +199,25 @@ fn a_kill_and_a_second_process_are_served_during_a_long_build_like_otp() {
         dream_lines, otp_lines,
         "signal and fairness lines must match OTP\nDREAM:\n{dream}\nOTP:\n{otp}"
     );
+}
+
+#[test]
+fn the_loop_parser_rejects_duplicate_malformed_and_missing_records() {
+    let row = |n: &str| format!("LOOP {n} context_switches=0 reductions=9\n");
+    let full: String = LOOP_NAMES.iter().map(|n| row(n)).collect();
+    assert_eq!(parse(&full).unwrap().len(), LOOP_NAMES.len());
+    assert!(parse(&format!("{full}{}", row("next_3"))).is_err());
+    assert!(
+        parse(&format!(
+            "{full}LOOP next_3 context_switches=x reductions=1\n"
+        ))
+        .is_err()
+    );
+    assert!(
+        parse(&format!(
+            "{full}LOOP extra context_switches=0 reductions=1 z\n"
+        ))
+        .is_err()
+    );
+    assert!(parse(&row("next_3")).is_err());
 }
