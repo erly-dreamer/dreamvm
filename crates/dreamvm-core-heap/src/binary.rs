@@ -762,6 +762,33 @@ pub fn read_binary<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     word: BrandWord<'turn>,
 ) -> Option<BinView<'a>> {
+    let (root_tail, byte_off, byte_len) = aligned_bin_window(read, word)?;
+    extract_bytes_from_root_tail(root_tail, read.bins(), byte_off, byte_len)
+}
+
+/// Reads bytes `from..from + len` of the binary [`read_binary`] accepts,
+/// extracting only that range: off-heap bytes stay [`BinView::Borrowed`] and a
+/// literal `HeapBin` unpacks just the requested span. Returns `None` when the
+/// range extends past the binary.
+pub fn read_binary_range<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    word: BrandWord<'turn>,
+    from: usize,
+    len: usize,
+) -> Option<BinView<'a>> {
+    let (root_tail, byte_off, byte_len) = aligned_bin_window(read, word)?;
+    if from.checked_add(len)? > byte_len {
+        return None;
+    }
+    extract_bytes_from_root_tail(root_tail, read.bins(), byte_off + from, len)
+}
+
+/// The root binary tail, byte offset and byte length of a byte-aligned
+/// whole-byte binary or sub-binary.
+fn aligned_bin_window<'a>(
+    read: &'a TurnRead<'a, '_>,
+    word: BrandWord<'_>,
+) -> Option<(&'a [RawWord], usize, usize)> {
     let w = word.raw().0;
     if (w & TAG_MASK) != TAG_BOXED {
         return None;
@@ -770,10 +797,7 @@ pub fn read_binary<'a, 'turn>(
     let tail = read.space_slice(w).get(idx..)?;
     let hdr = tail.first()?.0;
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => {
-            let len = RawWord::header_payload(hdr);
-            extract_bytes_from_root_tail(tail, read.bins(), 0, len)
-        }
+        HDR_HEAP_BIN | HDR_REFC_BIN => Some((tail, 0, RawWord::header_payload(hdr))),
         HDR_SUB_BIN => {
             let sub = tail.get(..4)?;
             let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
@@ -785,12 +809,7 @@ pub fn read_binary<'a, 'turn>(
                 return None;
             }
             let orig_tail = read.space_slice(orig).get((orig >> 5) as usize..)?;
-            extract_bytes_from_root_tail(
-                orig_tail,
-                read.bins(),
-                sub[2].0 as usize,
-                sub[3].0 as usize,
-            )
+            Some((orig_tail, sub[2].0 as usize, sub[3].0 as usize))
         }
         _ => None,
     }
@@ -1068,6 +1087,35 @@ mod tests {
             .with_turn_read(extracted, |read, bw| {
                 assert_eq!(offheap_buffer_ptr(read, bw), None);
                 assert_eq!(read_bits_be_u64(read, bw, 0, 29), Some(expected));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn read_binary_range_extracts_only_the_requested_bytes() {
+        let mut owner = RegionOwner::with_capacity(256, 256);
+        let payload: Vec<u8> = (0..120u8).collect();
+        let ((refc, sub, small), _) = owner
+            .with_heap_mut(|heap| {
+                let refc = alloc_binary_raw(heap, &payload);
+                let sub = sub_binary_slice_raw(heap, refc, 10, 100).unwrap();
+                (refc, sub, alloc_binary_raw(heap, &payload[..40]))
+            })
+            .unwrap();
+        owner
+            .with_turn_read(refc, |read, refc_bw| {
+                let view = read_binary_range(read, refc_bw, 5, 50).unwrap();
+                assert!(matches!(view, BinView::Borrowed(_)));
+                assert_eq!(view.as_slice(), &payload[5..55]);
+                let sub_bw = read.brand(sub);
+                let view = read_binary_range(read, sub_bw, 90, 10).unwrap();
+                assert_eq!(view.as_slice(), &payload[100..110]);
+                assert!(read_binary_range(read, sub_bw, 91, 10).is_none());
+                let small_bw = read.brand(small);
+                let view = read_binary_range(read, small_bw, 33, 7).unwrap();
+                assert_eq!(view.as_slice(), &payload[33..40]);
+                assert!(read_binary_range(read, small_bw, 40, 0).is_some());
+                assert!(read_binary_range(read, small_bw, 41, 0).is_none());
             })
             .unwrap();
     }

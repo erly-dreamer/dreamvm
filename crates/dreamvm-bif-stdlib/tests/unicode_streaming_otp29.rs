@@ -688,3 +688,169 @@ fn malformed_scalar_across_a_window_edge_keeps_its_error_position() {
         );
     }
 }
+
+fn alloc_enc_tuple(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    kind: &str,
+    endian: &str,
+) -> RawWord {
+    let (kind, endian) = (
+        RawWord::atom(atoms.intern(kind)),
+        RawWord::atom(atoms.intern(endian)),
+    );
+    owner
+        .with_bif_ctx(|ctx| ctx.heap.alloc_tuple(&[kind, endian]))
+        .unwrap()
+        .0
+}
+
+/// A UTF-32 scalar completed across two leaves shifts the second leaf's code
+/// units off its window edges; a unit cut by a window edge waits for the next
+/// window, including `<<254,255,0,0>>`, whose first three bytes cannot end
+/// chardata.
+#[test]
+fn utf32_units_misaligned_with_window_edges_decode_whole() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let enc = alloc_enc_tuple(&mut owner, &atoms, "utf32", "little");
+    let mut second = vec![0u8];
+    for _ in 0..32_765 {
+        second.extend_from_slice(&[65, 0, 0, 0]);
+    }
+    second.extend_from_slice(&[254, 255, 0, 0, 65, 0, 0, 0]);
+    let first = alloc_bin(&mut owner, &[0, 0, 0]);
+    let second = alloc_bin(&mut owner, &second);
+    let data = alloc_list(&mut owner, &[first, second]);
+    let mut expected = vec![0u32];
+    expected.extend(std::iter::repeat_n(65, 32_765));
+    expected.extend([0xFFFE, 65]);
+    for budget in [1, 64] {
+        let (list, _) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_list",
+            &[data, enc],
+            budget,
+        );
+        assert_eq!(smalls(&owner, list), expected, "budget {budget}");
+        let (bin, _) = call_uni_steps(
+            &mut owner,
+            &atoms,
+            &ets,
+            "characters_to_binary",
+            &[data, enc],
+            budget,
+        );
+        let utf8: String = expected.iter().filter_map(|&c| char::from_u32(c)).collect();
+        assert_eq!(read_bin(&owner, bin).as_deref(), Some(utf8.as_bytes()));
+    }
+}
+
+/// `characters_to_binary/3` converts between any encodings in bounded steps.
+#[test]
+fn characters_to_binary_3_converts_large_input_in_steps() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let utf8 = RawWord::atom(atoms.intern("utf8"));
+    let utf16 = RawWord::atom(atoms.intern("utf16"));
+    let latin1 = RawWord::atom(atoms.intern("latin1"));
+    let utf32le = alloc_enc_tuple(&mut owner, &atoms, "utf32", "little");
+    let text = "a\u{e9}\u{20ac}\u{1F600}".repeat(20_000);
+    let bin = alloc_bin(&mut owner, text.as_bytes());
+
+    let (res, steps) = call_uni_steps(
+        &mut owner,
+        &atoms,
+        &ets,
+        "characters_to_binary",
+        &[bin, utf8, utf16],
+        8,
+    );
+    assert!(steps > 1);
+    let expected: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(read_bin(&owner, res), Some(expected.clone()));
+
+    let wide = alloc_bin(&mut owner, &expected);
+    let (res, steps) = call_uni_steps(
+        &mut owner,
+        &atoms,
+        &ets,
+        "characters_to_binary",
+        &[wide, utf16, utf32le],
+        8,
+    );
+    assert!(steps > 1);
+    let expected: Vec<u8> = text
+        .chars()
+        .flat_map(|c| u32::from(c).to_le_bytes())
+        .collect();
+    assert_eq!(read_bin(&owner, res), Some(expected));
+
+    // Latin-1 output stops at the first scalar above 255, keeping the rest of the leaf.
+    let narrow_text = "a\u{e9}".repeat(60_000) + "\u{20ac}z";
+    let narrow = alloc_bin(&mut owner, narrow_text.as_bytes());
+    let (res, steps) = call_uni_steps(
+        &mut owner,
+        &atoms,
+        &ets,
+        "characters_to_binary",
+        &[narrow, utf8, latin1],
+        8,
+    );
+    assert!(steps > 1);
+    let (tag, prefix, rest) = read_tuple3(&owner, res);
+    assert_eq!(tag, RawWord::atom(dreamvm_core_word::ATOM_ERROR));
+    let expected: Vec<u8> = "a\u{e9}"
+        .repeat(60_000)
+        .chars()
+        .map(|c| u8::try_from(u32::from(c)).unwrap())
+        .collect();
+    assert_eq!(read_bin(&owner, prefix), Some(expected));
+    assert_eq!(
+        read_bin(&owner, rest).as_deref(),
+        Some("\u{20ac}z".as_bytes())
+    );
+}
+
+/// A whole-byte sub-binary at a bit offset decodes like an aligned one.
+#[test]
+fn unaligned_binary_leaf_decodes_like_an_aligned_one() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let ets = Arc::new(EtsRegistry::new());
+    let mut owner = RegionOwner::with_capacity(4 * 1024 * 1024, 4096);
+    let text = "\u{e9}\u{20ac}x".repeat(40_000);
+    // `text` shifted one bit right, after a leading 1 bit.
+    let mut shifted = vec![0u8; text.len() + 1];
+    for (i, &b) in text.as_bytes().iter().enumerate() {
+        shifted[i] |= b >> 1;
+        shifted[i + 1] |= b << 7;
+    }
+    shifted[0] |= 0x80;
+    let backing = alloc_bin(&mut owner, &shifted);
+    let leaf = owner
+        .with_bif_ctx(|ctx| {
+            dreamvm_core_heap::binary::sub_bitstring_slice_raw(
+                &mut ctx.heap,
+                backing,
+                1,
+                text.len() * 8,
+            )
+            .unwrap()
+        })
+        .unwrap()
+        .0;
+    let z = RawWord::small(i64::from(b'z'));
+    let data = alloc_list(&mut owner, &[leaf, z]);
+    let (res, steps) = call_uni_steps(&mut owner, &atoms, &ets, "characters_to_binary", &[data], 8);
+    assert!(steps > 1);
+    assert_eq!(read_bin(&owner, res), Some(format!("{text}z").into_bytes()));
+    let (res, _) = call_uni_steps(&mut owner, &atoms, &ets, "characters_to_list", &[leaf], 8);
+    assert_eq!(
+        smalls(&owner, res),
+        text.chars().map(u32::from).collect::<Vec<_>>()
+    );
+}

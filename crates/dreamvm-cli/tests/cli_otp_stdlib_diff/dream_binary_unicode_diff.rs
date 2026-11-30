@@ -452,6 +452,22 @@ main(_) ->
          erlang:phash2(unicode:characters_to_list(Cut(N, <<240, 159, 152>>)))})
      || N <- [131065, 131066, 131067, 131068, 200000]],
     Pr("big_inc", erlang:phash2(unicode:characters_to_list(Cut(300000, <<226, 130>>)))),
+    %% A scalar completed across leaves leaves the second leaf's UTF-32 units
+    %% off the slice edges; `<<254,255,0>>` alone could not end the input.
+    U32 = [<<0, 0, 0>>, <<0, (binary:copy(<<65, 0, 0, 0>>, 32765))/binary,
+                         254, 255, 0, 0, 65, 0, 0, 0>>],
+    Pr("big_utf32le_split", {erlang:phash2(unicode:characters_to_list(U32, {utf32, little})),
+                             erlang:phash2(unicode:characters_to_binary(U32, {utf32, little}))}),
+    Pr("big_ctb3_utf16", erlang:phash2(unicode:characters_to_binary(Big, utf8, {utf16, little}))),
+    Pr("big_ctb3_utf32", erlang:phash2(unicode:characters_to_binary(
+        unicode:characters_to_binary(Big, utf8, utf16), utf16, utf32))),
+    Pr("big_ctb3_latin1_err", erlang:phash2(unicode:characters_to_binary(
+        [Cut(200000, <<195, 169>>), <<226, 130, 172, $z>>], utf8, latin1))),
+    Shifted = erts_debug:unaligned_bitstring(Big, 1),
+    Pr("big_unaligned", {erlang:phash2(unicode:characters_to_binary([Shifted, $z])),
+                         erlang:phash2(unicode:characters_to_list(Shifted, utf8)),
+                         erlang:phash2(unicode:characters_to_binary(
+                             erts_debug:unaligned_bitstring(Cut(200000, <<255, $x>>), 3)))}),
 
     %% --- unicode:bom_to_encoding/1 ---
     Pr("bom_utf8",     unicode:bom_to_encoding(<<239, 187, 191, 104, 105>>)),
