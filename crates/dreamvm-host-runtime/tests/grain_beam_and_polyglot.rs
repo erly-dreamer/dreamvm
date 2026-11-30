@@ -1143,10 +1143,12 @@ verify_storm_after_sweep() ->
         })
         .collect();
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "upgrade_and_rewrite_v2");
-    // The rewrite kept exactly the seeded turns, now at schema 2, beside a schema-2 snapshot.
+    // The rewrite kept exactly the seeded turns, now at schema 2, beside a schema-2 snapshot
+    // where there was one. A journal-only grain stays without a snapshot.
     for (id, turns) in seeded {
         let rewritten: Vec<(u64, u32)> = turns.iter().map(|&(seq, _)| (seq, 2)).collect();
-        assert_eq!(stored_turns(id), (Some(2), rewritten), "rewritten {id}");
+        let snapshot = (id == "a2").then_some(2);
+        assert_eq!(stored_turns(id), (snapshot, rewritten), "rewritten {id}");
     }
     assert_eval_ok(&mut vm, "upcast_rem_storm_driver", "wake_strict_v2");
 
@@ -3438,7 +3440,8 @@ const REPLAY_PROBE_ERL: &str = r#"
 -module(replay_probe).
 -behaviour(dreamvm_grain).
 -export([activate/2, handle_call/3, handle_cast/2]).
--export([register/0, work/0, get/0, boom/0, nested/0, nested_state/0, pings/0, runs/1]).
+-export([register/0, work/0, get/0, boom/0, guarded/0, nested/0, nested_state/0, pings/0,
+         runs/1]).
 
 activate(_Id, fresh) -> {ok, 0};
 activate(_Id, {snapshot, S}) -> {ok, S}.
@@ -3458,6 +3461,11 @@ handle_call(nested, _From, _S) ->
     end),
     {reply, R, R};
 handle_call(boom, _From, _S) -> erlang:error(boom);
+handle_call(guarded, _From, _S) ->
+    R = try dreamvm_grain:effect(first, fun() -> bump(guarded), 7 end)
+        catch _:_ -> caught
+        end,
+    {reply, R, R};
 handle_call(get, _From, S) -> {reply, S}.
 
 handle_cast(ping, N) -> {noreply, N + 1}.
@@ -3472,6 +3480,7 @@ register() ->
 work() -> dreamvm_grain:call({replay_probe, <<"w">>}, get).
 get() -> dreamvm_grain:call({replay_probe, <<"n">>}, get).
 boom() -> dreamvm_grain:call({replay_probe, <<"b">>}, get).
+guarded() -> dreamvm_grain:call({replay_probe, <<"g">>}, get).
 nested() -> dreamvm_grain:call({replay_probe, <<"x">>}, nested).
 nested_state() -> dreamvm_grain:call({replay_probe, <<"x">>}, get).
 pings() -> dreamvm_grain:call({replay_probe, <<"pings">>}, get).
@@ -3615,6 +3624,31 @@ fn beam_committed_replay_runs_no_live_effects() {
         "{outcome:?}"
     );
     assert_error(outcome);
+}
+
+/// A recorded effect result that no longer decodes fails the replay as diverged, even when
+/// the callback catches what the effect returned, rather than replaying it on other results.
+#[test]
+fn beam_unreadable_recorded_effect_fails_the_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut vm, _host, store) = replay_probe_vm(tmp.path());
+
+    // A version byte with nothing after it is not a term.
+    seed_replay_probe_turn(&store, "g", "guarded", &[vec![131]], true);
+    let diverged = Term::Tuple(vec![
+        Term::Atom(Atom::known("replay_diverged")),
+        Term::SmallInteger(1),
+    ]);
+    assert_tuple(
+        vm.run_scheduled_etf("replay_probe", "guarded", &[])
+            .expect("guarded"),
+        &[Term::Atom(Atom::known("error")), diverged],
+    );
+    assert_eq!(
+        replay_probe_runs(&mut vm, "guarded"),
+        0,
+        "the effect ran live in place of its recorded result"
+    );
 }
 
 /// An effect is one journal boundary: a cast inside its fun runs with the fun, and replay

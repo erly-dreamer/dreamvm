@@ -436,11 +436,11 @@ rewrite_beam_batch(
     GrainType,
     Module,
     TargetSchema,
-    [{RawIdBin, IdTerm, Epoch, SnapOpt, JournalItems} = Item | Rest],
+    [{RawIdBin, Epoch, SnapOpt, JournalItems} = Item | Rest],
     Acc
 ) ->
     Committed =
-        case upcast_rewrite_item(Module, IdTerm, TargetSchema, SnapOpt, JournalItems) of
+        case upcast_rewrite_item(Module, TargetSchema, SnapOpt, JournalItems) of
             {ok, UpSnapOpt, UpJournal} ->
                 '__bif_rewrite_commit_item__'(GrainType, RawIdBin, Epoch, UpSnapOpt, UpJournal);
             {error, _} = UpErr ->
@@ -454,21 +454,17 @@ rewrite_beam_batch(
         {error, _} = Err ->
             %% The batch stops here: release the records loaded for the items it never committed.
             ok = '__bif_rewrite_release__'(
-                GrainType, [{Id, Ep} || {Id, _, Ep, _, _} <- [Item | Rest]]
+                GrainType, [{Id, Ep} || {Id, Ep, _, _} <- [Item | Rest]]
             ),
             Err
     end.
 
-upcast_rewrite_item(Module, IdTerm, TargetSchema, SnapOpt, JournalItems) ->
+%% A grain with only a journal keeps having no snapshot: its entries are upcast alone.
+upcast_rewrite_item(Module, TargetSchema, SnapOpt, JournalItems) ->
     SnapRes =
         case SnapOpt of
-            none when JournalItems =:= [] ->
-                {ok, none};
             none ->
-                case invoke_activate(Module, IdTerm, fresh) of
-                    {ok, InitState} -> {ok, {some, InitState}};
-                    {error, _} = E -> E
-                end;
+                {ok, none};
             {some, SnapSchema, SnapTerm} ->
                 case upcast_state_chain(Module, SnapSchema, TargetSchema, SnapTerm) of
                     {ok, UpState} -> {ok, {some, UpState}};
