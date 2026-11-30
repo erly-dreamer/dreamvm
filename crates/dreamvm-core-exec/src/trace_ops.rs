@@ -2414,11 +2414,9 @@ fn remove_message(env: &mut InterpTurnEnv<'_, '_>, kctx: Option<&mut KernelTurnC
         .get(abs)
         .copied()
         .unwrap_or(RawWord::nil());
-    let (arrived, arrived_causal) = env.mailbox.remove_at_cursor_with_prio_seq_and_causal(
-        env.msg_head,
-        env.save_cursor,
-        env.prio_save_cursor,
-    );
+    let (arrived, arrived_causal) = env
+        .mailbox
+        .remove_at_cursor_with_seq_and_causal(env.msg_head, env.save_cursor);
 
     let Some(kc) = kctx else {
         return;

@@ -806,6 +806,9 @@ pub struct MailboxQueue {
     pub entries: Vec<RawWord, OriginAlloc<Processes>>,
     pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
     unread_count: u32,
+    /// Length of the priority prefix: the first `prio_count` unread messages
+    /// from `msg_head` are priority messages, in arrival order.
+    prio_count: u32,
     /// The rarely used side tables, behind one pointer so the actor's cold half
     /// stays within its 512-byte budget.
     side: Option<Box<MailboxSide>>,
@@ -846,6 +849,7 @@ impl MailboxQueue {
             entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
             markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
             unread_count: 0,
+            prio_count: 0,
             side: None,
         }
     }
@@ -855,6 +859,7 @@ impl MailboxQueue {
         entries: &[RawWord],
         markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
         unread_count: u32,
+        prio_count: u32,
     ) -> Self {
         let mut vec = Vec::with_capacity_in(entries.len(), OriginAlloc::new());
         vec.extend_from_slice(entries);
@@ -862,6 +867,7 @@ impl MailboxQueue {
             entries: vec,
             markers,
             unread_count,
+            prio_count,
             side: None,
         }
     }
@@ -870,6 +876,13 @@ impl MailboxQueue {
     #[must_use]
     pub const fn unread_count_raw(&self) -> u32 {
         self.unread_count
+    }
+
+    /// The number of priority messages queued ahead of the ordinary unread ones.
+    #[inline(always)]
+    #[must_use]
+    pub const fn prio_count(&self) -> u32 {
+        self.prio_count
     }
 
     fn side_mut(&mut self) -> &mut MailboxSide {
@@ -1019,28 +1032,20 @@ impl MailboxQueue {
         }
     }
 
-    /// Inserts a priority message ahead of normal unread messages (`[msg_head .. msg_head + prio_count)`).
-    pub fn push_priority(
-        &mut self,
-        msg_head: u32,
-        prio_count: &mut u16,
-        save_cursor: &mut u32,
-        msg: RawWord,
-    ) {
-        self.push_priority_with_seq(msg_head, prio_count, save_cursor, msg, None);
+    /// Inserts a priority message ahead of normal unread messages (after the queued priority messages).
+    pub fn push_priority(&mut self, msg_head: u32, save_cursor: &mut u32, msg: RawWord) {
+        self.push_priority_with_seq(msg_head, save_cursor, msg, None);
     }
 
     pub fn push_priority_with_seq(
         &mut self,
         msg_head: u32,
-        prio_count: &mut u16,
         save_cursor: &mut u32,
         msg: RawWord,
         seq_tok: Option<DetachedSeqTraceToken>,
     ) {
         self.push_priority_token(
             msg_head,
-            prio_count,
             save_cursor,
             msg,
             seq_tok.map(MessageSeqToken::Token),
@@ -1050,7 +1055,6 @@ impl MailboxQueue {
     pub fn push_priority_with_seq_and_causal(
         &mut self,
         msg_head: u32,
-        prio_count: &mut u16,
         save_cursor: &mut u32,
         msg: RawWord,
         seq_tok: Option<DetachedSeqTraceToken>,
@@ -1058,7 +1062,6 @@ impl MailboxQueue {
     ) {
         self.push_priority_token_with_causal(
             msg_head,
-            prio_count,
             save_cursor,
             msg,
             seq_tok.map(MessageSeqToken::Token),
@@ -1070,19 +1073,17 @@ impl MailboxQueue {
     pub fn push_priority_token(
         &mut self,
         msg_head: u32,
-        prio_count: &mut u16,
         save_cursor: &mut u32,
         msg: RawWord,
         seq_tok: Option<MessageSeqToken>,
     ) {
-        self.push_priority_token_with_causal(msg_head, prio_count, save_cursor, msg, seq_tok, None);
+        self.push_priority_token_with_causal(msg_head, save_cursor, msg, seq_tok, None);
     }
 
     /// [`Self::push_priority_token`] also recording an explicit [`MessageCausalToken`] (`Token` or `Preserve`).
     pub fn push_priority_token_with_causal(
         &mut self,
         msg_head: u32,
-        prio_count: &mut u16,
         save_cursor: &mut u32,
         msg: RawWord,
         seq_tok: Option<MessageSeqToken>,
@@ -1090,7 +1091,7 @@ impl MailboxQueue {
     ) {
         let mut ins_abs = msg_head as usize;
         let mut seen_prio = 0usize;
-        let target_prio = *prio_count as usize;
+        let target_prio = self.prio_count as usize;
         while ins_abs < self.entries.len() && seen_prio < target_prio {
             if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
                 seen_prio += 1;
@@ -1120,7 +1121,7 @@ impl MailboxQueue {
         if let Some(ctok) = causal_tok {
             self.side_mut().causal_tokens.push((ins_abs as u32, ctok));
         }
-        *prio_count = prio_count.saturating_add(1);
+        self.prio_count += 1;
         for m in &mut self.markers {
             if m.active && (m.abs_idx as usize) >= ins_abs {
                 m.abs_idx = m.abs_idx.saturating_add(1);
@@ -1134,23 +1135,17 @@ impl MailboxQueue {
 
     /// Puts back `msgs`, which a Rust home took from this mailbox but has not
     /// received, in order ahead of the ordinary unread messages and behind any
-    /// priority ones (`[msg_head .. msg_head + prio_count)`).
+    /// priority ones.
     ///
     /// A same-pid BEAM apply receives from the process's whole unread mailbox,
     /// including mail its Rust home buffered for a later `recv`.
-    pub fn return_unread(
-        &mut self,
-        msg_head: u32,
-        prio_count: u16,
-        save_cursor: &mut u32,
-        msgs: &[RawWord],
-    ) {
+    pub fn return_unread(&mut self, msg_head: u32, save_cursor: &mut u32, msgs: &[RawWord]) {
         if msgs.is_empty() {
             return;
         }
         let mut ins_abs = msg_head as usize;
         let mut seen_prio = 0usize;
-        while ins_abs < self.entries.len() && seen_prio < prio_count as usize {
+        while ins_abs < self.entries.len() && seen_prio < self.prio_count as usize {
             if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
                 seen_prio += 1;
             }
@@ -1193,24 +1188,7 @@ impl MailboxQueue {
 
     #[inline(always)]
     pub fn pop_front(&mut self, msg_head: &mut u32, save_cursor: &mut u32) -> Option<RawWord> {
-        let mut dummy_prio = 0u16;
-        self.pop_front_with_prio(msg_head, save_cursor, &mut dummy_prio)
-    }
-
-    #[inline(always)]
-    pub fn pop_front_with_prio(
-        &mut self,
-        msg_head: &mut u32,
-        save_cursor: &mut u32,
-        prio_count: &mut u16,
-    ) -> Option<RawWord> {
-        let popped = self.take_front(msg_head, save_cursor);
-        *prio_count = if popped.is_some() {
-            prio_count.saturating_sub(1)
-        } else {
-            0
-        };
-        popped.map(|(w, _)| w)
+        self.take_front(msg_head, save_cursor).map(|(w, _)| w)
     }
 
     /// Removes the oldest unread message with the side tokens queued for it,
@@ -1235,6 +1213,7 @@ impl MailboxQueue {
                         MessageCausalToken::Reset
                     };
                     self.unread_count = self.unread_count.saturating_sub(1);
+                    self.prio_count = self.prio_count.saturating_sub(1);
                     self.note_shrunk();
                     *msg_head = idx as u32;
                     *save_cursor = 0;
@@ -1244,6 +1223,7 @@ impl MailboxQueue {
             }
         }
         self.unread_count = 0;
+        self.prio_count = 0;
         *msg_head = self.entries.len() as u32;
         self.reclaim_if_drained(msg_head);
         None
@@ -1296,14 +1276,8 @@ impl MailboxQueue {
     /// that starts too early only scans messages its pattern cannot match, while
     /// one that starts too late could skip its reply.
     #[inline]
-    pub fn use_marker_by_ref(
-        &self,
-        ref_id: u64,
-        msg_head: u32,
-        prio_count: u16,
-        save_cursor: &mut u32,
-    ) {
-        if prio_count > 0 {
+    pub fn use_marker_by_ref(&self, ref_id: u64, msg_head: u32, save_cursor: &mut u32) {
+        if self.prio_count > 0 {
             *save_cursor = 0;
             return;
         }
@@ -1348,18 +1322,7 @@ impl MailboxQueue {
 
     #[inline(always)]
     pub fn remove_at_cursor(&mut self, msg_head: &mut u32, save_cursor: &mut u32) {
-        let mut dummy_prio = 0u16;
-        self.remove_at_cursor_with_prio(msg_head, save_cursor, &mut dummy_prio);
-    }
-
-    #[inline(always)]
-    pub fn remove_at_cursor_with_prio(
-        &mut self,
-        msg_head: &mut u32,
-        save_cursor: &mut u32,
-        prio_count: &mut u16,
-    ) {
-        let _ = self.remove_at_cursor_with_prio_and_seq(msg_head, save_cursor, prio_count);
+        let _ = self.remove_at_cursor_with_seq(msg_head, save_cursor);
     }
 
     #[inline]
@@ -1372,22 +1335,20 @@ impl MailboxQueue {
     }
 
     #[inline]
-    pub fn remove_at_cursor_with_prio_and_seq(
+    pub fn remove_at_cursor_with_seq(
         &mut self,
         msg_head: &mut u32,
         save_cursor: &mut u32,
-        prio_count: &mut u16,
     ) -> Option<MessageSeqToken> {
-        self.remove_at_cursor_with_prio_seq_and_causal(msg_head, save_cursor, prio_count)
+        self.remove_at_cursor_with_seq_and_causal(msg_head, save_cursor)
             .0
     }
 
     #[inline]
-    pub fn remove_at_cursor_with_prio_seq_and_causal(
+    pub fn remove_at_cursor_with_seq_and_causal(
         &mut self,
         msg_head: &mut u32,
         save_cursor: &mut u32,
-        prio_count: &mut u16,
     ) -> (Option<MessageSeqToken>, MessageCausalToken) {
         let abs = (*msg_head as usize) + (*save_cursor as usize);
         let Some(slot) = self
@@ -1400,13 +1361,13 @@ impl MailboxQueue {
         *slot = MAILBOX_TOMBSTONE;
         let arrived_seq = self.take_seq_token_at(abs as u32);
         let arrived_causal = self.take_causal_token_at(abs as u32);
-        if *prio_count > 0 {
+        if self.prio_count > 0 {
             let non_tomb_before = self
                 .entries
                 .get(*msg_head as usize..abs)
                 .map_or(0, |s| s.iter().filter(|&&w| w != MAILBOX_TOMBSTONE).count());
-            if non_tomb_before < (*prio_count as usize) {
-                *prio_count = prio_count.saturating_sub(1);
+            if non_tomb_before < self.prio_count as usize {
+                self.prio_count -= 1;
             }
         }
         self.unread_count = self.unread_count.saturating_sub(1);
@@ -1470,6 +1431,7 @@ impl MailboxQueue {
             }
             *msg_head = 0;
             self.unread_count = 0;
+            self.prio_count = 0;
         } else if head_usize >= 1024 && head_usize >= self.entries.len() / 2 {
             let drained = *msg_head;
             let new_len = self.entries.len() - head_usize;
@@ -3031,12 +2993,11 @@ pub struct ActorHot {
     pub save_cursor: u32,         // 0x3C..0x40 (4 B)
 
     // --- Cache Line 1 (64 B = 0x40..0x80): Inline X0..X5 Register File & Run-Queue Links ---
-    pub x: [RawWord; 6],       // 0x40..0x70 (48 B)
-    pub y_top: u32,            // 0x70..0x74 (4 B)
-    pub x_live: u16,           // 0x74..0x76 (2 B)
-    pub prio_save_cursor: u16, // 0x76..0x78 (2 B)
-    pub run_link_prev: u32,    // 0x78..0x7C (4 B)
-    pub run_link_next: u32,    // 0x7C..0x80 (4 B)
+    pub x: [RawWord; 6],    // 0x40..0x70 (48 B)
+    pub y_top: u32,         // 0x70..0x74 (4 B)
+    pub x_live: u16,        // 0x74..0x76 (2 B), then 2 B padding
+    pub run_link_prev: u32, // 0x78..0x7C (4 B)
+    pub run_link_next: u32, // 0x7C..0x80 (4 B)
 }
 
 pub const ACTOR_HOT_BYTE_SIZE: usize = core::mem::size_of::<ActorHot>();
@@ -3409,6 +3370,7 @@ pub struct ActorSliceCheckpoint {
     pub mailbox_entries: Box<[RawWord]>,
     pub mailbox_markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
     pub mailbox_unread_count: u32,
+    pub mailbox_prio_count: u32,
     mailbox_side: Option<Box<MailboxSide>>,
     pub monitors_raw: Box<[(u64, RawWord, u32)]>,
     pub links: Box<[RawWord]>,
@@ -3454,6 +3416,7 @@ impl Clone for ActorSliceCheckpoint {
             mailbox_entries: self.mailbox_entries.clone(),
             mailbox_markers: self.mailbox_markers,
             mailbox_unread_count: self.mailbox_unread_count,
+            mailbox_prio_count: self.mailbox_prio_count,
             mailbox_side: self.mailbox_side.clone(),
             monitors_raw: self.monitors_raw.clone(),
             links: self.links.clone(),
@@ -3528,6 +3491,7 @@ impl Actor {
             mailbox_entries: self.exec.mailbox.entries[..].into(),
             mailbox_markers: self.exec.mailbox.markers,
             mailbox_unread_count: self.exec.mailbox.unread_count,
+            mailbox_prio_count: self.exec.mailbox.prio_count,
             mailbox_side: self.exec.mailbox.side.clone(),
             monitors_raw,
             links: self.exec.links[..].into(),
@@ -3628,6 +3592,7 @@ impl Actor {
             .extend_from_slice(&ckpt.mailbox_entries);
         self.exec.mailbox.markers = ckpt.mailbox_markers;
         self.exec.mailbox.unread_count = ckpt.mailbox_unread_count;
+        self.exec.mailbox.prio_count = ckpt.mailbox_prio_count;
         self.exec.mailbox.side = ckpt.mailbox_side.clone();
 
         self.exec.monitors.clear();
@@ -3718,7 +3683,6 @@ impl Actor {
                 x: [RawWord::nil(); 6],
                 y_top: 0,
                 x_live: 1,
-                prio_save_cursor: 0,
                 run_link_prev: u32::MAX,
                 run_link_next: u32::MAX,
             },
@@ -3786,7 +3750,6 @@ impl Actor {
                 x: [RawWord::nil(); 6],
                 y_top: 0,
                 x_live: 0,
-                prio_save_cursor: 0,
                 run_link_prev: u32::MAX,
                 run_link_next: u32::MAX,
             },
@@ -5186,22 +5149,51 @@ mod tests {
     #[test]
     fn removing_a_stale_mailbox_cursor_preserves_positions() {
         let mut mailbox = MailboxQueue::new();
+        mailbox.prio_count = 1;
         let mut head = 0;
         let mut cursor = 0;
-        let mut priority = 1;
         assert_eq!(
             mailbox
-                .remove_at_cursor_with_prio_seq_and_causal(&mut head, &mut cursor, &mut priority,)
+                .remove_at_cursor_with_seq_and_causal(&mut head, &mut cursor)
                 .1,
             MessageCausalToken::Reset
         );
-        assert_eq!((head, cursor, priority), (0, 0, 1));
+        assert_eq!((head, cursor, mailbox.prio_count()), (0, 0, 1));
 
         mailbox.push_back(RawWord::small(1));
         cursor = 2;
-        mailbox.remove_at_cursor_with_prio_seq_and_causal(&mut head, &mut cursor, &mut priority);
-        assert_eq!((head, cursor, priority), (0, 2, 1));
+        mailbox.remove_at_cursor_with_seq_and_causal(&mut head, &mut cursor);
+        assert_eq!((head, cursor, mailbox.prio_count()), (0, 2, 1));
         assert_eq!(mailbox.unread_len(head), 1);
+    }
+
+    #[test]
+    fn priority_messages_past_u16_max_stay_in_arrival_order() {
+        // More queued priority messages than a 16-bit count can describe,
+        // followed by one ordinary message.
+        let queued = usize::from(u16::MAX) + 1;
+        let mut entries: Vec<RawWord> = (0..queued as i64).map(RawWord::small).collect();
+        entries.push(RawWord::small(-1));
+        let mut mailbox = MailboxQueue::from_snapshot_parts(
+            &entries,
+            [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
+            entries.len() as u32,
+            queued as u32,
+        );
+        let (mut head, mut cursor) = (0, 0);
+        mailbox.push_priority(head, &mut cursor, RawWord::small(queued as i64));
+
+        for n in 0..=queued as i64 {
+            assert_eq!(
+                mailbox.pop_front(&mut head, &mut cursor),
+                Some(RawWord::small(n))
+            );
+        }
+        assert_eq!(mailbox.prio_count(), 0);
+        assert_eq!(
+            mailbox.pop_front(&mut head, &mut cursor),
+            Some(RawWord::small(-1))
+        );
     }
 
     #[test]
@@ -5219,14 +5211,14 @@ mod tests {
         mailbox.bind_marker(inner, 0x2_0007);
         mailbox.markers.swap(outer, inner);
 
-        mailbox.use_marker_by_ref(0x1_0007, 0, 0, &mut cursor);
+        mailbox.use_marker_by_ref(0x1_0007, 0, &mut cursor);
         assert_eq!(cursor, 1, "the reply may sit right after the outer marker");
     }
 
     #[test]
     fn front_pops_retire_the_seq_token_of_the_message_they_take() {
         let mut mailbox = MailboxQueue::new();
-        let (mut head, mut cursor, mut priority) = (0, 0, 0);
+        let (mut head, mut cursor) = (0, 0);
         // Only the first message carries a sequential trace mark; enough follow
         // it that popping past the first 1024 compacts the queue.
         mailbox.push_back_preserving(RawWord::small(0), true);
@@ -5239,19 +5231,11 @@ mod tests {
                 .is_some()
         );
         for _ in 1..1024 {
-            assert!(
-                mailbox
-                    .pop_front_with_prio(&mut head, &mut cursor, &mut priority)
-                    .is_some()
-            );
+            assert!(mailbox.pop_front(&mut head, &mut cursor).is_some());
         }
         assert_eq!(head, 0, "the drained prefix was compacted away");
         assert!(!mailbox.has_seq_tokens());
-        let (seq, _) = mailbox.remove_at_cursor_with_prio_seq_and_causal(
-            &mut head,
-            &mut cursor,
-            &mut priority,
-        );
+        let (seq, _) = mailbox.remove_at_cursor_with_seq_and_causal(&mut head, &mut cursor);
         assert!(seq.is_none(), "message 1024 was sent without a mark");
     }
 

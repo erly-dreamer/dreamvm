@@ -155,7 +155,6 @@ pub fn poll_actor_turn_with_code(
                 reductions_left: &mut actor.hot.reds,
                 msg_head: &mut actor.hot.msg_head,
                 save_cursor: &mut actor.hot.save_cursor,
-                prio_save_cursor: &mut actor.hot.prio_save_cursor,
                 heap: &mut actor.exec.heap,
                 gc_reductions: &mut actor.exec.gc_reductions,
                 mailbox: &mut actor.exec.mailbox,

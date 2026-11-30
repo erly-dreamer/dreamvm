@@ -791,7 +791,6 @@ fn with_synced_env<R>(
             reductions_left: &mut actor.reds,
             msg_head: &mut actor.msg_head,
             save_cursor: &mut actor.save_cursor,
-            prio_save_cursor: &mut actor.prio_save_cursor,
             heap: &mut ctx.rust_env.exec.heap,
             gc_reductions: &mut ctx.rust_env.exec.gc_reductions,
             mailbox: &mut ctx.rust_env.exec.mailbox,
@@ -2786,7 +2785,6 @@ pub extern "C" fn rt_recv_marker(
                 ctx.rust_env.exec.mailbox.use_marker_by_ref(
                     ref_id,
                     actor.msg_head,
-                    actor.prio_save_cursor,
                     &mut actor.save_cursor,
                 );
             }
@@ -2918,11 +2916,7 @@ pub extern "C" fn rt_remove_message(
             .rust_env
             .exec
             .mailbox
-            .remove_at_cursor_with_prio_and_seq(
-                &mut actor.msg_head,
-                &mut actor.save_cursor,
-                &mut actor.prio_save_cursor,
-            );
+            .remove_at_cursor_with_seq(&mut actor.msg_head, &mut actor.save_cursor);
         if let Some(cold) = ctx.rust_env.exec.cold_suspended.as_mut()
             && cold.save_calls > 0
         {

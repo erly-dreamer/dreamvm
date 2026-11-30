@@ -832,12 +832,10 @@ fn drive_home_turn(
         unread,
     }) = apply_req
     {
-        actor.exec.mailbox.return_unread(
-            actor.hot.msg_head,
-            actor.hot.prio_save_cursor,
-            &mut actor.hot.save_cursor,
-            &unread,
-        );
+        actor
+            .exec
+            .mailbox
+            .return_unread(actor.hot.msg_head, &mut actor.hot.save_cursor, &unread);
         return enter_same_pid_beam_apply(
             sched_id,
             actor,

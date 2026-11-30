@@ -1293,13 +1293,8 @@ fn push_self_exit_message(env: &mut InterpTurnEnv<'_, '_>, reason: DetachedTerm,
         ],
     );
     if priority {
-        env.mailbox.push_priority_with_seq(
-            *env.msg_head,
-            env.prio_save_cursor,
-            env.save_cursor,
-            tup,
-            None,
-        );
+        env.mailbox
+            .push_priority_with_seq(*env.msg_head, env.save_cursor, tup, None);
     } else {
         env.mailbox.push_back(tup);
     }
@@ -1345,7 +1340,7 @@ fn push_link_exit_noproc(
     );
     if priority {
         env.mailbox
-            .push_priority(*env.msg_head, env.prio_save_cursor, env.save_cursor, tup);
+            .push_priority(*env.msg_head, env.save_cursor, tup);
     } else {
         env.mailbox.push_back(tup);
     }
@@ -1837,7 +1832,6 @@ fn fold_self_alias_signal(
     if priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
         env.mailbox.push_priority_with_seq_and_causal(
             *env.msg_head,
-            env.prio_save_cursor,
             env.save_cursor,
             msg_w,
             seq_token,
@@ -7939,7 +7933,7 @@ fn enqueue_immediate_down(
     let down = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top + 2);
     if priority {
         env.mailbox
-            .push_priority(*env.msg_head, env.prio_save_cursor, env.save_cursor, down);
+            .push_priority(*env.msg_head, env.save_cursor, down);
     } else {
         env.mailbox.push_back(down);
     }
@@ -10399,7 +10393,6 @@ impl SchedulerShard {
                             reductions_left: &mut actor.hot.reds,
                             msg_head: &mut actor.hot.msg_head,
                             save_cursor: &mut actor.hot.save_cursor,
-                            prio_save_cursor: &mut actor.hot.prio_save_cursor,
                             heap: &mut actor.exec.heap,
                             gc_reductions: &mut actor.exec.gc_reductions,
                             mailbox: &mut actor.exec.mailbox,
@@ -11966,7 +11959,6 @@ impl SchedulerShard {
             if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
                 actor.exec.mailbox.push_priority_with_seq(
                     actor.hot.msg_head,
-                    &mut actor.hot.prio_save_cursor,
                     &mut actor.hot.save_cursor,
                     msg_word,
                     seq_token,
@@ -13154,7 +13146,6 @@ pub struct ActorBootSnapshot {
     pub x: [RawWord; 6],
     pub y_top: u32,
     pub x_live: u16,
-    pub prio_save_cursor: u16,
     pub x_ext: Vec<RawWord>,
     pub old_words: Vec<RawWord>,
     pub bins: Vec<Option<Arc<dreamvm_core_heap::region::TrackedBinBox>>>,
@@ -13165,6 +13156,7 @@ pub struct ActorBootSnapshot {
     pub mailbox_markers:
         [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
     pub mailbox_unread_count: u32,
+    pub mailbox_prio_count: u32,
     pub monitors: Vec<MonitorEntry>,
     pub links: Vec<RawWord>,
     pub active_mod_id: u32,
@@ -13194,7 +13186,6 @@ pub struct RestoredActorInput {
     pub x: [RawWord; 6],
     pub y_top: u32,
     pub x_live: u16,
-    pub prio_save_cursor: u16,
     pub x_ext: Vec<RawWord>,
     pub old_space: dreamvm_core_heap::OldSpace,
     pub bins: Vec<Option<Arc<dreamvm_core_heap::region::TrackedBinBox>>>,
@@ -13205,6 +13196,7 @@ pub struct RestoredActorInput {
     pub mailbox_markers:
         [dreamvm_core_actor::RecvMarkerSlot; dreamvm_core_actor::RECV_MARKER_SLOTS],
     pub mailbox_unread_count: u32,
+    pub mailbox_prio_count: u32,
     pub monitors: Vec<MonitorEntry>,
     pub links: Vec<RawWord>,
     pub module: Arc<CodeModule>,
@@ -13746,7 +13738,6 @@ impl SimCluster {
                     x: actor.hot.x,
                     y_top: actor.hot.y_top,
                     x_live: actor.hot.x_live,
-                    prio_save_cursor: actor.hot.prio_save_cursor,
                     x_ext: actor.exec.x_ext.to_vec(),
                     old_words: actor.exec.heap.old.as_slice().to_vec(),
                     bins,
@@ -13756,6 +13747,7 @@ impl SimCluster {
                     mailbox_entries: actor.exec.mailbox.entries.to_vec(),
                     mailbox_markers: actor.exec.mailbox.markers,
                     mailbox_unread_count: actor.exec.mailbox.unread_count_raw(),
+                    mailbox_prio_count: actor.exec.mailbox.prio_count(),
                     monitors: actor.exec.monitors.to_vec(),
                     links: actor.exec.links.to_vec(),
                     active_mod_id: beam.active_mod_id,
@@ -13813,6 +13805,7 @@ impl SimCluster {
                 &item.mailbox_entries,
                 item.mailbox_markers,
                 item.mailbox_unread_count,
+                item.mailbox_prio_count,
             );
             let mut monitors = Vec::with_capacity_in(item.monitors.len(), OriginAlloc::new());
             monitors.extend_from_slice(&item.monitors);
@@ -13879,7 +13872,6 @@ impl SimCluster {
                     x: item.x,
                     y_top: item.y_top,
                     x_live: item.x_live,
-                    prio_save_cursor: item.prio_save_cursor,
                     run_link_prev: u32::MAX,
                     run_link_next: u32::MAX,
                 },
@@ -16941,7 +16933,6 @@ fn with_signal_env<R>(
             reductions_left: &mut actor.hot.reds,
             msg_head: &mut actor.hot.msg_head,
             save_cursor: &mut actor.hot.save_cursor,
-            prio_save_cursor: &mut actor.hot.prio_save_cursor,
             heap: &mut actor.exec.heap,
             gc_reductions: &mut actor.exec.gc_reductions,
             mailbox: &mut actor.exec.mailbox,

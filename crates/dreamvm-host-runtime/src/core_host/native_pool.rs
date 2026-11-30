@@ -996,7 +996,6 @@ fn drive_home_turn(
                     // next receive.
                     actor.exec.mailbox.return_unread(
                         actor.hot.msg_head,
-                        actor.hot.prio_save_cursor,
                         &mut actor.hot.save_cursor,
                         &unread,
                     );
@@ -1085,7 +1084,6 @@ fn drive_home_turn(
                             .collect();
                         actor.exec.mailbox.return_unread(
                             actor.hot.msg_head,
-                            actor.hot.prio_save_cursor,
                             &mut actor.hot.save_cursor,
                             &unread,
                         );

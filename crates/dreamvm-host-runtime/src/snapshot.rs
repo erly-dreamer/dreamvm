@@ -315,7 +315,6 @@ struct ActorBootRecord {
     x: [RawWord; 6],
     y_top: u32,
     x_live: u16,
-    prio_save_cursor: u16,
     x_ext: Vec<RawWord>,
     old_words: WordsBacking,
     bin_slots: Vec<Option<u32>>,
@@ -325,6 +324,7 @@ struct ActorBootRecord {
     mailbox_entries: Vec<RawWord>,
     mailbox_markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
     mailbox_unread_count: u32,
+    mailbox_prio_count: u32,
     monitors: Vec<MonitorEntry>,
     links: Vec<RawWord>,
     active_mod_id: u32,
@@ -1552,7 +1552,6 @@ impl VmIsolate {
                 x: a.x,
                 y_top: a.y_top,
                 x_live: a.x_live,
-                prio_save_cursor: a.prio_save_cursor,
                 x_ext: a.x_ext,
                 old_words: WordsBacking::Shared(Arc::from(a.old_words)),
                 bin_slots,
@@ -1562,6 +1561,7 @@ impl VmIsolate {
                 mailbox_entries: a.mailbox_entries,
                 mailbox_markers: a.mailbox_markers,
                 mailbox_unread_count: a.mailbox_unread_count,
+                mailbox_prio_count: a.mailbox_prio_count,
                 monitors: a.monitors,
                 links: a.links,
                 active_mod_id: a.active_mod_id,
@@ -2022,7 +2022,6 @@ impl VmIsolate {
                     x: a.x,
                     y_top: a.y_top,
                     x_live: a.x_live,
-                    prio_save_cursor: a.prio_save_cursor,
                     x_ext: a.x_ext.clone(),
                     old_space: a.old_words.to_old_space(),
                     bins,
@@ -2032,6 +2031,7 @@ impl VmIsolate {
                     mailbox_entries: a.mailbox_entries.clone(),
                     mailbox_markers: a.mailbox_markers,
                     mailbox_unread_count: a.mailbox_unread_count,
+                    mailbox_prio_count: a.mailbox_prio_count,
                     monitors: a.monitors.clone(),
                     links: a.links.clone(),
                     module: mod_arc,
@@ -2458,7 +2458,6 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
     }
     write_u32(out, a.y_top);
     out.extend_from_slice(&a.x_live.to_le_bytes());
-    out.extend_from_slice(&a.prio_save_cursor.to_le_bytes());
     write_words(out, &a.x_ext);
 
     write_u32(out, a.bin_slots.len() as u32);
@@ -2479,6 +2478,7 @@ fn encode_actor_meta(out: &mut Vec<u8>, a: &ActorBootRecord) {
         write_bool(out, m.active);
     }
     write_u32(out, a.mailbox_unread_count);
+    write_u32(out, a.mailbox_prio_count);
 
     write_u32(out, a.monitors.len() as u32);
     for m in &a.monitors {
@@ -2585,7 +2585,6 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
     }
     let y_top = cur.read_u32()?;
     let x_live = cur.read_u16()?;
-    let prio_save_cursor = cur.read_u16()?;
     let x_ext = cur.read_words()?;
 
     let bs_len = cur.read_len(1)?;
@@ -2608,6 +2607,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
         m.active = cur.read_bool()?;
     }
     let mailbox_unread_count = cur.read_u32()?;
+    let mailbox_prio_count = cur.read_u32()?;
 
     let mon_len = cur.read_len(20)?;
     let mut monitors = Vec::with_capacity(mon_len);
@@ -2722,7 +2722,6 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
         x,
         y_top,
         x_live,
-        prio_save_cursor,
         x_ext,
         old_words: WordsBacking::Static(&[]),
         bin_slots,
@@ -2732,6 +2731,7 @@ fn decode_actor_meta(cur: &mut SnapReader<'_>) -> Result<ActorBootRecord, Snapsh
         mailbox_entries,
         mailbox_markers,
         mailbox_unread_count,
+        mailbox_prio_count,
         monitors,
         links,
         active_mod_id,

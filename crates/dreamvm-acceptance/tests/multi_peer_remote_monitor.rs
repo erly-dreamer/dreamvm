@@ -287,13 +287,11 @@ impl MonitorNode {
             if flush {
                 let mut mh = actor.hot.msg_head;
                 let mut sc = (idx - start) as u32;
-                let mut psc = actor.hot.prio_save_cursor;
                 let _ = actor
                     .exec
                     .mailbox
-                    .remove_at_cursor_with_prio_and_seq(&mut mh, &mut sc, &mut psc);
+                    .remove_at_cursor_with_seq(&mut mh, &mut sc);
                 actor.hot.msg_head = mh;
-                actor.hot.prio_save_cursor = psc;
             }
             false
         } else {
@@ -311,13 +309,11 @@ impl MonitorNode {
             if let Some(down) = parse_down_message(&atoms, actor, msg) {
                 let mut mh = actor.hot.msg_head;
                 let mut sc = (idx - start) as u32;
-                let mut psc = actor.hot.prio_save_cursor;
                 let _ = actor
                     .exec
                     .mailbox
-                    .remove_at_cursor_with_prio_and_seq(&mut mh, &mut sc, &mut psc);
+                    .remove_at_cursor_with_seq(&mut mh, &mut sc);
                 actor.hot.msg_head = mh;
-                actor.hot.prio_save_cursor = psc;
                 self.active_out.remove(&down.mon_ref_id);
                 return Some(down);
             }

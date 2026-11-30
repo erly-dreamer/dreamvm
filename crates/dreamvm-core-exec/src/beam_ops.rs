@@ -9066,7 +9066,6 @@ pub fn execute_beam_mfa(
                 reductions_left: &mut actor.hot.reds,
                 msg_head: &mut actor.hot.msg_head,
                 save_cursor: &mut actor.hot.save_cursor,
-                prio_save_cursor: &mut actor.hot.prio_save_cursor,
                 heap: &mut actor.exec.heap,
                 gc_reductions: &mut actor.exec.gc_reductions,
                 mailbox: &mut actor.exec.mailbox,
@@ -9161,12 +9160,8 @@ pub fn exec_recv_marker(env: &mut InterpTurnEnv<'_, '_>, insn: Insn) {
         2 => {
             let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
             if let Some(ref_id) = read_local_ref_id(env.heap, r_w) {
-                env.mailbox.use_marker_by_ref(
-                    ref_id,
-                    *env.msg_head,
-                    *env.prio_save_cursor,
-                    env.save_cursor,
-                );
+                env.mailbox
+                    .use_marker_by_ref(ref_id, *env.msg_head, env.save_cursor);
             }
         }
         _ => {

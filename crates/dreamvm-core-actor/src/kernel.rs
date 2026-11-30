@@ -5799,7 +5799,6 @@ pub fn enqueue_exit_tuple_ext(
     if priority {
         actor.exec.mailbox.push_priority_with_seq(
             actor.hot.msg_head,
-            &mut actor.hot.prio_save_cursor,
             &mut actor.hot.save_cursor,
             tup,
             seq_token,
@@ -5900,7 +5899,6 @@ pub fn enqueue_down_typed_tuple(
     if priority {
         observer.exec.mailbox.push_priority_token_with_causal(
             observer.hot.msg_head,
-            &mut observer.hot.prio_save_cursor,
             &mut observer.hot.save_cursor,
             down_tuple,
             preserve_token.then_some(crate::MessageSeqToken::Preserve),
@@ -6182,7 +6180,6 @@ pub fn fold_signal_into_actor(
             if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
                 actor.exec.mailbox.push_priority_with_seq(
                     actor.hot.msg_head,
-                    &mut actor.hot.prio_save_cursor,
                     &mut actor.hot.save_cursor,
                     msg_word,
                     seq_token,
@@ -6233,7 +6230,6 @@ pub fn fold_signal_into_actor(
             if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
                 actor.exec.mailbox.push_priority_with_seq_and_causal(
                     actor.hot.msg_head,
-                    &mut actor.hot.prio_save_cursor,
                     &mut actor.hot.save_cursor,
                     msg_word,
                     seq_token,

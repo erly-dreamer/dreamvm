@@ -67,7 +67,6 @@ pub struct InterpTurnEnv<'a, 'code> {
     pub reductions_left: &'a mut u32,
     pub msg_head: &'a mut u32,
     pub save_cursor: &'a mut u32,
-    pub prio_save_cursor: &'a mut u16,
     pub heap: &'a mut RegionOwner,
     /// What the collections run since the scheduler last billed them cost
     /// ([`dreamvm_core_actor::ActorColdExec::gc_reductions`]).
