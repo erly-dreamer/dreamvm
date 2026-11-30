@@ -77,7 +77,7 @@ both DREAM and the `mise.toml`-pinned C BEAM:
 
 ```console
 # Run the same compiled module on stock OTP and DREAM
-erl -noshell -pa _build/test/lib/my_app/ebin \
+mise exec -- erl -noshell -pa _build/test/lib/my_app/ebin \
   -eval 'io:format("~p~n", [my_app:compute(42)]), init:stop(0).'
 dreamvm erl -noshell -pa _build/test/lib/my_app/ebin \
   -eval 'io:format("~p~n", [my_app:compute(42)]), init:stop(0).'

@@ -283,7 +283,7 @@ Match on `ImportError` (for declared imports) or `EvalError` (for `eval` and
 match orders::total_blocking(node, "ord-1".to_owned(), Duration::from_secs(2)) {
     Ok(total) => println!("{} cents", total.cents),
     Err(ImportError::Raised(exception)) => {
-        // Class (error, exit, or throw), reason, and stacktrace stay structured.
+        // Class (error, exit, or throw) and reason stay structured.
         eprintln!("raised: {exception}");
     }
     Err(error) => eprintln!("call failed: {error}"),
@@ -293,7 +293,7 @@ match orders::total_blocking(node, "ord-1".to_owned(), Duration::from_secs(2)) {
 ```
 
 The most common failure variants are `Raised` (the BEAM function raised an
-exception, keeping its class, reason, and stacktrace intact), `Timeout` (an
+exception, keeping its class and reason intact), `Timeout` (an
 isolated call's deadline elapsed and its helper process was killed), `Undef`
 (the target module or function is not exported), `Decode` (the returned term
 did not match the Rust type), and `Unavailable` (the VM was compiled without a

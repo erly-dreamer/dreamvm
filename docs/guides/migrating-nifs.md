@@ -90,7 +90,8 @@ degrades the other:
 - **Normal callbacks (`#[rustler::nif]`):** execute directly on the calling
   BEAM process's scheduler thread using a temporary per-call arena, avoiding
   off-scheduler staging overhead. Keep normal bodies short and non-blocking,
-  and report long loops with `env.consume_timeslice(...)` where appropriate.
+  and report long loops with `rustler::schedule::consume_timeslice(env, percent)`
+  where appropriate.
 - **Dirty callbacks (`schedule = "DirtyCpu"` or `"DirtyIo"`):** detach owned
   inputs from the calling process heap and run to completion under a bounded
   dirty-pool permit off the normal scheduler threads, parking only the calling

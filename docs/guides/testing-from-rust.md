@@ -168,7 +168,7 @@ Replay a committed TOML oracle captured from stock OTP with `replay`:
 
 ```rust,no_run
 # use dreamvm_test::{Vm, replay};
-# const FACTORIAL_BEAM: &[u8] = &[];
+# const FACTORIAL_BEAM: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../dreamvm-test-support/fixtures/factorial.beam"));
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
 # let oracle_path = "tests/oracles/factorial_fact.oracle";
 let mut vm = Vm::new();
@@ -220,7 +220,7 @@ fails if runs disagree:
 
 ```rust,no_run
 # use dreamvm_test::{SimVm, assert_deterministic_across_seeds};
-# const FACTORIAL_BEAM: &[u8] = &[];
+# const FACTORIAL_BEAM: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../dreamvm-test-support/fixtures/factorial.beam"));
 let outcome = assert_deterministic_across_seeds(&[1, 2, 3], 4, |sim: &mut SimVm| {
     sim.load_beam(FACTORIAL_BEAM).expect("load factorial");
     sim.call::<i64, i64>("factorial", "fact", &[12], 500)

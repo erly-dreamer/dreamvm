@@ -56,7 +56,7 @@ stalls the scheduler thread directly.
 let async_proc = node.spawn_process_blocking(ProcessSpec::async_task(|mut ctx| async move {
     while let Some(delivery) = ctx.recv::<Job>().await {
         if let Delivery::Call { msg, from } = delivery {
-            let _ = ctx.reply(from, JobResult { value: msg.input * 2 });
+            let _ = ctx.reply(from, JobResult { value: msg.input.saturating_mul(2) });
         }
     }
     Ok(())
@@ -107,7 +107,7 @@ let thread_proc = node.spawn_process_blocking(ProcessSpec::thread(|mut ctx| {
     while let Some(delivery) = ctx.recv::<Job>() {
         if let Delivery::Call { msg, from } = delivery {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            let _ = ctx.reply(from, JobResult { value: msg.input * 2 });
+            let _ = ctx.reply(from, JobResult { value: msg.input.saturating_mul(2) });
         }
     }
     Ok(())
