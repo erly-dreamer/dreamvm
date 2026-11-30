@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn cli_flattens_runner_commands_and_workstation_commands() {
-        let init_cli = Cli::try_parse_from(["dreamvm", "init", "--yes"]).expect("init parses");
+        let init_cli = Cli::try_parse_from(["dreamvm", "init", "--force"]).expect("init parses");
         assert!(matches!(init_cli.command, Command::Init(_)));
 
         let cfg_cli = Cli::try_parse_from(["dreamvm", "config", "effective", "--json"])

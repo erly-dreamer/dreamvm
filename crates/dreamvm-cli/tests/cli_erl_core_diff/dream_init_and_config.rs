@@ -22,7 +22,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
     std::fs::write(root.join("native/src/lib.rs"), "").unwrap();
 
     dreamvm_cli()
-        .args(["init", "--yes"])
+        .arg("init")
         .arg(root)
         .assert()
         .success()
@@ -58,7 +58,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
 
     // Second `dreamvm init` without `--force` must refuse to overwrite:
     dreamvm_cli()
-        .args(["init", "--yes"])
+        .arg("init")
         .arg(root)
         .assert()
         .failure()
@@ -66,7 +66,7 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
 
     // `--force` overwrites cleanly:
     dreamvm_cli()
-        .args(["init", "--yes", "--force"])
+        .args(["init", "--force"])
         .arg(root)
         .assert()
         .success();
@@ -78,6 +78,37 @@ fn dreamvm_init_detects_mix_and_cargo_refuses_overwrite_without_force_and_update
         .assert()
         .success()
         .stdout(predicate::str::contains("ok: dreamvm.toml valid"));
+}
+
+#[test]
+fn dreamvm_init_that_fails_preparing_the_sdk_can_be_run_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndreamvm = \"=0.1.0-dev\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "").unwrap();
+    std::fs::create_dir_all(root.join(".cargo")).unwrap();
+    std::fs::write(root.join(".cargo/config.toml"), "patch = 1\n").unwrap();
+
+    dreamvm_cli()
+        .arg("init")
+        .arg(root)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("`patch`"));
+    assert!(
+        !root.join("dreamvm.toml").exists(),
+        "a failed init must not leave a starter that blocks the retry"
+    );
+
+    std::fs::write(root.join(".cargo/config.toml"), "").unwrap();
+    dreamvm_cli().arg("init").arg(root).assert().success();
+    assert!(root.join("dreamvm.toml").is_file());
+    assert!(root.join("Cargo.lock").is_file(), "the lock is seeded");
 }
 
 #[test]

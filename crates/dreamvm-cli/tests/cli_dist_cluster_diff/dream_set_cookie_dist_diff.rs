@@ -340,7 +340,7 @@ impl PeerGuard {
                 .stderr(Stdio::null()),
         )?;
         let registered = format!("name {node} at port ");
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         loop {
             if peer.try_wait()?.is_some() {
                 return Err(std::io::Error::other("peer node exited before registering"));
@@ -367,7 +367,7 @@ impl PeerGuard {
 /// Runs `cmd` to completion within a bound and returns its stdout, requiring a
 /// clean exit so a printed result row cannot outlive a failed run.
 fn stdout_of(cmd: &mut Command) -> String {
-    let out = support::output_bounded(cmd, Duration::from_secs(30));
+    let out = support::output_bounded(cmd, Duration::from_secs(20));
     assert!(
         out.status.success(),
         "{cmd:?} failed ({:?})\nstdout: {}\nstderr: {}",

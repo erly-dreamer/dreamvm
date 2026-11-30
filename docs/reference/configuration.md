@@ -18,8 +18,8 @@ $ dreamvm config effective --profile prod
 ```
 
 `dreamvm init` auto-detects your project layout, writes a commented
-`dreamvm.toml`, sets up `.cargo/config.toml` SDK patches when a Cargo manifest
-is present, and adds `/dreamvm.local.toml`, `/.dreamvm/`, and `/build/` to
+`dreamvm.toml`, sets up `.cargo/config.toml` SDK patches when a Cargo project
+is present (and this `dreamvm` carries its bundled source), and adds `/dreamvm.local.toml`, `/.dreamvm/`, and `/build/` to
 `.gitignore`. A minimal mixed Elixir and Rust manifest looks like this:
 
 ```toml
