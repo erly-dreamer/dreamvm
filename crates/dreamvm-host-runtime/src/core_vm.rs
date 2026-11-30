@@ -2071,7 +2071,7 @@ impl VmIsolate {
         crate::grain_host::GrainHost::shutdown_standalone_for_atoms(Arc::as_ptr(&self.atoms), None);
         self.shared_cs.resources.fence_all_native_callables();
         self.drain_resource_finalizers();
-        let _ = self.shared_cs.resources.drain_finalizers();
+        let _ = self.shared_cs.resources.close();
         self.os_signals.take();
         match halted {
             Some(status) => VmIsolateShutdownOutcome::Halted { status },

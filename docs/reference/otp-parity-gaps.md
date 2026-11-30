@@ -123,14 +123,6 @@ Every known live deviation follows, grouped by classification.
   not on DREAM. `binary:referenced_byte_size/1` and the virtual binary heap
   already use the resource's OTP allocation size on both.
 
-- **Rust resources returned to BEAM more than once are not equal.** When a
-  Rust `Resource<T>` is sent or returned to Erlang or Elixir code several
-  times, each copy arrives as a different reference. The copies do not
-  match with `=:=`, act as different map keys, and hash differently with
-  `erlang:phash2/1`. OTP treats every term for one resource as equal. Until
-  this is fixed, encode the resource once and pass that one term around, or
-  give the resource an explicit id field and compare by that id.
-
 - **References decoded with a third id print DREAM's own parts.** A reference
   that arrives through `binary_to_term/1` or distribution keeps its three wire
   ids, but `ref_to_list/1` and `erts_internal:term_to_string/1,2` print the

@@ -5527,7 +5527,7 @@ impl<T: ResourceState> BeamEncode for CoreResource<T> {
     fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
         sink.write_cold_resource(
             |tbl| self.alloc_in_cold_table(tbl),
-            |shared| self.alloc_in_shared_cold_table(shared),
+            |shared| self.shared_cold_ref(shared),
         )
     }
 }

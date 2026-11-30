@@ -23,12 +23,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, ColdResourceLookupError, ColdResourceTable,
     FinalizerDrainStats, ResourceArc as HeapResourceArc, ResourceLayoutMeta, ResourceMonitor,
-    SharedColdResourceTable, alloc_untracked_cold_handle_in_heap, read_cold_handle,
+    SharedColdResourceTable, WeakColdRef, alloc_untracked_cold_handle_in_heap, read_cold_handle,
     read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::region::{HeapMut, TurnRead};
@@ -819,6 +819,7 @@ pub struct CoreResourceInner<T: ResourceState> {
     count: Option<&'static AtomicUsize>,
     leaked_count: Option<&'static AtomicUsize>,
     owner_registration: Mutex<Option<CoreOwnerRegistration>>,
+    links: Mutex<Links>,
 }
 
 static GLOBAL_PANICKED_DESTRUCTORS: AtomicUsize = AtomicUsize::new(0);
@@ -856,6 +857,7 @@ impl<T: ResourceState> CoreResourceInner<T> {
             count: None,
             leaked_count: None,
             owner_registration: Mutex::new(None),
+            links: Mutex::new(Links::default()),
         }
     }
 
@@ -881,6 +883,7 @@ impl<T: ResourceState> CoreResourceInner<T> {
             count: Some(count),
             leaked_count: Some(leaked_count),
             owner_registration: Mutex::new(None),
+            links: Mutex::new(Links::default()),
         }
     }
 
@@ -1102,10 +1105,42 @@ impl<T: ResourceState> CoreResourceBacking<T> {
     }
 }
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The custody that Rust handles hold on an object's [`SharedColdResourceTable`]
+/// slots: at most one [`ColdRef`] per table. Every handle of one object shares
+/// the one hold, so a slot, and with it the object's BEAM identity in that
+/// table, lives for as long as Rust holds the object. This is OTP's
+/// `enif_keep_resource`: native holders count like terms do.
+struct RustHold {
+    keeps: Mutex<Vec<ColdRef>>,
+}
+
+/// Locators the object keeps for its hold and for every slot it was published
+/// in. When the last handle drops, the hold goes with it; a handle created later
+/// from a term starts a new hold that adopts each slot still alive.
+///
+/// Lock order is `links` then `keeps`. No table call runs and no [`ColdRef`]
+/// drops while either is held.
+#[derive(Default)]
+struct Links {
+    hold: Weak<RustHold>,
+    slots: Vec<WeakColdRef>,
+}
+
 /// Typed, reference-counted resource handle backed by `dreamvm-core-heap`'s
 /// [`ColdResourceTable`] (`HDR_COLD_HANDLE`) with zero `dreamvm-term` dependency.
+///
+/// Encoding one resource into a [`SharedColdResourceTable`] yields the same BEAM
+/// term every time while the resource lives there: while a handle exists, or
+/// while some term for it does.
 pub struct CoreResource<T: ResourceState> {
     inner: CoreResourceBacking<T>,
+    hold: Arc<RustHold>,
 }
 
 impl<T: ResourceState> Clone for CoreResource<T> {
@@ -1113,7 +1148,117 @@ impl<T: ResourceState> Clone for CoreResource<T> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            hold: Arc::clone(&self.hold),
         }
+    }
+}
+
+impl<T: ResourceState> CoreResource<T> {
+    /// Builds every handle: joins the object's live hold, or starts a new one
+    /// that adopts every slot of the object that is still alive. The flag tells
+    /// whether the object had a holder: a hold, or a slot that some term keeps.
+    fn attach(inner: CoreResourceBacking<T>) -> (Self, bool) {
+        let (hold, had_holder) = {
+            let mut links = lock_unpoisoned(&inner.inner_ref().links);
+            match links.hold.upgrade() {
+                Some(hold) => (hold, true),
+                None => {
+                    let keeps: Vec<ColdRef> = links
+                        .slots
+                        .iter()
+                        .filter_map(WeakColdRef::upgrade)
+                        .collect();
+                    links.slots.retain(|slot| !slot.is_dead());
+                    let had_holder = !keeps.is_empty();
+                    let hold = Arc::new(RustHold {
+                        keeps: Mutex::new(keeps),
+                    });
+                    links.hold = Arc::downgrade(&hold);
+                    (hold, had_holder)
+                }
+            }
+        };
+        (Self { inner, hold }, had_holder)
+    }
+
+    /// The custody naming this resource in `table`, for writing a BEAM term.
+    ///
+    /// Every call returns a custody of the same slot while the resource lives
+    /// in `table`, so every BEAM term for one resource is equal, as OTP requires
+    /// of NIF resource terms. The first call, or the first after
+    /// [`SharedColdResourceTable::retire_handle`] retired the slot, allocates it.
+    pub fn shared_cold_ref(&self, table: &SharedColdResourceTable) -> ColdRef {
+        let table_id = table.table_id();
+        let (kept, dropped_tables) = {
+            let mut keeps = lock_unpoisoned(&self.hold.keeps);
+            let dropped_tables: Vec<ColdRef> =
+                keeps.extract_if(.., |keep| keep.table_dropped()).collect();
+            let kept = keeps
+                .iter()
+                .find(|keep| keep.table_id() == table_id)
+                .cloned();
+            (kept, dropped_tables)
+        };
+        drop(dropped_tables);
+        match kept {
+            Some(kept) if table.is_live(kept.id()) => kept,
+            stale => {
+                let fresh = self.alloc_in_shared_cold_table(table);
+                self.publish(table_id, stale, fresh)
+            }
+        }
+    }
+
+    /// Publishes `fresh` as the object's slot in table `table_id` unless another
+    /// thread published one since this thread saw `stale` (`None` when it saw
+    /// no slot). Returns the published slot; a losing `fresh` is dropped, which
+    /// retires its slot before any term could name it.
+    fn publish(&self, table_id: usize, stale: Option<ColdRef>, fresh: ColdRef) -> ColdRef {
+        let mut released = Vec::new();
+        let published = {
+            let mut links = lock_unpoisoned(&self.inner.inner_ref().links);
+            let mut keeps = lock_unpoisoned(&self.hold.keeps);
+            let current = keeps.iter().position(|keep| keep.table_id() == table_id);
+            let winner = match (current, &stale) {
+                (Some(idx), Some(stale)) if keeps[idx].same_custody(stale) => {
+                    released.push(core::mem::replace(&mut keeps[idx], fresh.clone()));
+                    None
+                }
+                (Some(idx), _) => Some(keeps[idx].clone()),
+                (None, _) => {
+                    keeps.push(fresh.clone());
+                    None
+                }
+            };
+            match winner {
+                Some(winner) => {
+                    released.push(fresh);
+                    winner
+                }
+                None => {
+                    links.slots.retain(|slot| !slot.is_dead());
+                    links.slots.push(fresh.downgrade());
+                    fresh
+                }
+            }
+        };
+        drop(released);
+        drop(stale);
+        published
+    }
+
+    /// Inserts a new slot for this resource into `table` and returns its first custody.
+    fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdRef {
+        let erased = self.inner.erased_arc();
+        let layout = self.inner.inner_ref().layout;
+        let (cold, keep) = table.alloc_erased_resource_arc_sized_with_layout(
+            erased,
+            Some(Box::new(run_inner_dtor::<T>)),
+            0,
+            layout,
+        );
+        drop(keep);
+        cold
     }
 }
 
@@ -1162,26 +1307,26 @@ impl<T: ResourceState> Clone for WeakCoreResource<T> {
 }
 
 impl<T: ResourceState> WeakCoreResource<T> {
-    /// Attempt to upgrade to a strong [`CoreResource<T>`] if the allocation is
-    /// still alive.
+    /// Attempt to upgrade to a strong [`CoreResource<T>`] while the resource
+    /// lives: while a strong handle exists, or while a BEAM term in a
+    /// [`SharedColdResourceTable`] holds it. An allocation that only awaits its
+    /// finalizer does not upgrade.
     #[must_use]
     pub fn upgrade(&self) -> Option<CoreResource<T>> {
-        match &self.inner {
-            WeakCoreResourceBacking::Local(w) => w.upgrade().map(|arc| CoreResource {
-                inner: CoreResourceBacking::Local(arc),
-            }),
+        let inner = match &self.inner {
+            WeakCoreResourceBacking::Local(w) => CoreResourceBacking::Local(w.upgrade()?),
             WeakCoreResourceBacking::Reborrowed {
                 erased,
                 stored_layout,
                 reborrow,
-            } => erased.upgrade().map(|arc| CoreResource {
-                inner: CoreResourceBacking::Reborrowed {
-                    erased: arc,
-                    stored_layout: *stored_layout,
-                    reborrow: *reborrow,
-                },
-            }),
-        }
+            } => CoreResourceBacking::Reborrowed {
+                erased: erased.upgrade()?,
+                stored_layout: *stored_layout,
+                reborrow: *reborrow,
+            },
+        };
+        let (resource, had_holder) = CoreResource::attach(inner);
+        had_holder.then_some(resource)
     }
 }
 
@@ -1272,7 +1417,7 @@ impl<T: ResourceState> ColdResourceArc<T> {
                 reborrow: *reborrow,
             },
         };
-        CoreResource { inner }
+        CoreResource::attach(inner).0
     }
 
     /// Borrow `&T` under the resource's lock.
@@ -1303,19 +1448,24 @@ impl<T: NifResource> CoreResource<T> {
     /// automatically.
     #[must_use]
     pub fn new(value: T) -> Self {
-        let res = Self {
-            inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_counted(
+        let res = Self::new_counted(value);
+        if let Some(owner) = CoreResourceOwner::current() {
+            let _ = res.track_auto_owner(&owner);
+        }
+        res
+    }
+
+    fn new_counted(value: T) -> Self {
+        Self::attach(CoreResourceBacking::Local(Arc::new(
+            CoreResourceInner::new_counted(
                 value,
                 T::RESOURCE_NAME,
                 T::LAYOUT_HASH,
                 T::live_count(),
                 T::leaked_destructors(),
-            ))),
-        };
-        if let Some(owner) = CoreResourceOwner::current() {
-            let _ = res.track_auto_owner(&owner);
-        }
-        res
+            ),
+        )))
+        .0
     }
 
     fn track_auto_owner(&self, owner: &CoreResourceOwner) -> Result<(), ResourceOwnerError> {
@@ -1350,15 +1500,7 @@ impl<T: CoreOnOwnerDown> CoreResource<T> {
     /// Returns [`ResourceOwnerError::VmStopped`] or
     /// [`ResourceOwnerError::OwnerExited`].
     pub fn new_owned(value: T, owner: &CoreResourceOwner) -> Result<Self, ResourceOwnerError> {
-        let resource = Self {
-            inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_counted(
-                value,
-                T::RESOURCE_NAME,
-                T::LAYOUT_HASH,
-                T::live_count(),
-                T::leaked_destructors(),
-            ))),
-        };
+        let resource = Self::new_counted(value);
         resource.track_owner(owner)?;
         Ok(resource)
     }
@@ -1399,9 +1541,10 @@ impl<T: ResourceState> CoreResource<T> {
     /// registration.
     #[must_use]
     pub fn new_unregistered(value: T) -> Self {
-        Self {
-            inner: CoreResourceBacking::Local(Arc::new(CoreResourceInner::new_unregistered(value))),
-        }
+        Self::attach(CoreResourceBacking::Local(Arc::new(
+            CoreResourceInner::new_unregistered(value),
+        )))
+        .0
     }
 
     /// Downgrade to a non-owning [`WeakCoreResource<T>`].
@@ -1538,113 +1681,6 @@ impl<T: ResourceState> CoreResource<T> {
         id
     }
 
-    /// Insert a strong handle into a [`SharedColdResourceTable`], returning the slot's custody.
-    ///
-    /// The slot lives while some custody does: a term holding the handle, or a
-    /// [`ColdResourceArc<T>`]. Dropping the last one retires the slot and queues its finalizer.
-    pub fn alloc_in_shared_cold_table(&self, table: &SharedColdResourceTable) -> ColdRef {
-        let erased = self.inner.erased_arc();
-        let layout = self.inner.inner_ref().layout;
-        let (cold, keep) = table.alloc_erased_resource_arc_sized_with_layout(
-            erased,
-            Some(Box::new(run_inner_dtor::<T>)),
-            0,
-            layout,
-        );
-        drop(keep);
-        cold
-    }
-
-    /// Insert into `table` AND return an active [`ColdResourceArc<T>`] keep-ref
-    /// whose [`Drop`] gates finalizer execution and [`ResourceMonitor`] firing.
-    pub fn alloc_with_keep_in_cold_table(
-        &self,
-        table: &mut ColdResourceTable,
-    ) -> (ColdHandleId, ColdResourceArc<T>) {
-        match &self.inner {
-            CoreResourceBacking::Local(arc) => {
-                let (id, keep_arc) = table.alloc_resource_arc_with_layout(
-                    Arc::clone(arc),
-                    Some(Box::new(run_inner_dtor::<T>)),
-                    arc.layout,
-                );
-                (
-                    id,
-                    ColdResourceArc {
-                        keep_arc: ColdKeepBacking::Local(keep_arc),
-                    },
-                )
-            }
-            CoreResourceBacking::Reborrowed {
-                erased,
-                stored_layout,
-                reborrow,
-            } => {
-                let (id, keep) = table.alloc_erased_resource_arc_with_layout(
-                    Arc::clone(erased),
-                    Some(Box::new(run_inner_dtor::<T>)),
-                    *stored_layout,
-                );
-                (
-                    id,
-                    ColdResourceArc {
-                        keep_arc: ColdKeepBacking::Reborrowed {
-                            keep,
-                            stored_layout: *stored_layout,
-                            reborrow: *reborrow,
-                        },
-                    },
-                )
-            }
-        }
-    }
-
-    /// Insert into `table` (`SharedColdResourceTable`) AND return an active
-    /// [`ColdResourceArc<T>`] keep-ref.
-    pub fn alloc_with_keep_in_shared_cold_table(
-        &self,
-        table: &SharedColdResourceTable,
-    ) -> (ColdHandleId, ColdResourceArc<T>) {
-        match &self.inner {
-            CoreResourceBacking::Local(arc) => {
-                let (cold, keep_arc) = table.alloc_resource_arc_sized_with_layout(
-                    Arc::clone(arc),
-                    Some(Box::new(run_inner_dtor::<T>)),
-                    0,
-                    arc.layout,
-                );
-                (
-                    cold.id(),
-                    ColdResourceArc {
-                        keep_arc: ColdKeepBacking::Local(keep_arc),
-                    },
-                )
-            }
-            CoreResourceBacking::Reborrowed {
-                erased,
-                stored_layout,
-                reborrow,
-            } => {
-                let (cold, keep) = table.alloc_erased_resource_arc_sized_with_layout(
-                    Arc::clone(erased),
-                    Some(Box::new(run_inner_dtor::<T>)),
-                    0,
-                    *stored_layout,
-                );
-                (
-                    cold.id(),
-                    ColdResourceArc {
-                        keep_arc: ColdKeepBacking::Reborrowed {
-                            keep,
-                            stored_layout: *stored_layout,
-                            reborrow: *reborrow,
-                        },
-                    },
-                )
-            }
-        }
-    }
-
     /// Allocate a slot in `table` and write its 2-word `HDR_COLD_HANDLE` boxed
     /// representation (`[header(Resource, generation), slot_idx]`) into `heap`.
     pub fn alloc_boxed_in_heap(
@@ -1667,7 +1703,7 @@ impl<T: ResourceState> CoreResource<T> {
     }
 
     fn resolve_erased_keep(
-        erased_keep: HeapResourceArc<dyn Any + Send + Sync + 'static>,
+        erased_keep: &HeapResourceArc<dyn Any + Send + Sync + 'static>,
         stored_layout: ResourceLayoutMeta,
         expected: ResourceLayoutMeta,
     ) -> Result<CoreResourceBacking<T>, ColdResourceLookupError> {
@@ -1719,10 +1755,10 @@ impl<T: ResourceState> CoreResource<T> {
         let res = table
             .get_erased_resource_arc_checked_layout(id.slot_idx, id.generation, expected)
             .and_then(|(erased_keep, stored)| {
-                Self::resolve_erased_keep(erased_keep, stored, expected)
+                Self::resolve_erased_keep(&erased_keep, stored, expected)
             });
         match res {
-            Ok(inner) => Ok(Self { inner }),
+            Ok(inner) => Ok(Self::attach(inner).0),
             Err(ColdResourceLookupError::MissingOrRetired) => Err(ResourceError::AlreadyClosed),
             Err(ColdResourceLookupError::StaleDevResource {
                 type_name,
@@ -1837,13 +1873,18 @@ impl<T: ResourceState> CoreResource<T> {
             return Err(ResourceError::AlreadyClosed);
         }
         let expected = Self::expected_dev_layout();
+        // The looked-up custody stays in hand until `attach` has adopted the slot.
         let res = table
             .get_erased_resource_arc_checked_layout(id.slot_idx, id.generation, expected)
-            .and_then(|(erased_keep, stored)| {
-                Self::resolve_erased_keep(erased_keep, stored, expected)
+            .and_then(|(custody, stored)| {
+                Self::resolve_erased_keep(&custody, stored, expected).map(|inner| (inner, custody))
             });
         match res {
-            Ok(inner) => Ok(Self { inner }),
+            Ok((inner, custody)) => {
+                let resource = Self::attach(inner).0;
+                drop(custody);
+                Ok(resource)
+            }
             Err(ColdResourceLookupError::StaleDevResource {
                 type_name,
                 old_gen,
@@ -2122,5 +2163,249 @@ mod tests {
                 .expect("canonical custom conversion");
         assert_eq!(observed_custom, canonical_custom);
         assert_eq!(observed_custom.serial(), expected_serial);
+    }
+
+    /// Resource term identity: every term for one live object names one slot.
+    mod identity {
+        use super::*;
+
+        fn decode(table: &SharedColdResourceTable, id: ColdHandleId) -> CoreResource<u64> {
+            CoreResource::from_shared_cold_table(table, id).expect("a live slot decodes")
+        }
+
+        fn kept_tables(resource: &CoreResource<u64>) -> usize {
+            lock_unpoisoned(&resource.hold.keeps).len()
+        }
+
+        #[test]
+        fn encodes_clones_and_decoded_handles_name_one_slot() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(7_u64);
+            let first = resource.shared_cold_ref(&table);
+            assert!(resource.shared_cold_ref(&table).same_custody(&first));
+            assert!(
+                resource
+                    .clone()
+                    .shared_cold_ref(&table)
+                    .same_custody(&first)
+            );
+            let decoded = decode(&table, first.id());
+            assert!(decoded.shared_cold_ref(&table).same_custody(&first));
+
+            let other = CoreResource::new_unregistered(7_u64);
+            assert_ne!(other.shared_cold_ref(&table).id(), first.id());
+            assert_eq!(table.live_count(), 2);
+        }
+
+        #[test]
+        fn a_rust_handle_keeps_the_slot_after_every_term_drops() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(1_u64);
+            let id = resource.shared_cold_ref(&table).id();
+            // No term holds the slot now; serialized bytes still revive it.
+            assert!(table.is_live(id));
+            let revived = table
+                .custody(id)
+                .expect("old bytes revive while Rust holds");
+            drop(revived);
+            assert_eq!(resource.shared_cold_ref(&table).id(), id);
+
+            // A handle decoded from the term reaches the same value.
+            let decoded = decode(&table, id);
+            decoded.with_value_mut(|v| *v = 41).expect("open");
+            assert_eq!(resource.with_value(|v| *v), Ok(41));
+        }
+
+        #[test]
+        fn concurrent_first_encodes_publish_one_slot() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(2_u64);
+            let first = resource.alloc_in_shared_cold_table(&table);
+            let second = resource.alloc_in_shared_cold_table(&table);
+            let (first_id, second_id) = (first.id(), second.id());
+            let a = resource.publish(table.table_id(), None, first);
+            let b = resource.publish(table.table_id(), None, second);
+            assert_eq!((a.id(), b.id()), (first_id, first_id));
+            assert!(!table.is_live(second_id), "the losing slot retires");
+            assert_eq!(table.live_count(), 1);
+            assert_eq!(kept_tables(&resource), 1);
+        }
+
+        #[test]
+        fn a_term_decoded_while_the_last_hold_dies_keeps_the_slot() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(3_u64);
+            let term = resource.shared_cold_ref(&table);
+            let id = term.id();
+            // The last handle is going: its hold's count is zero, its keeps not yet dropped.
+            let CoreResource { inner, hold } = resource;
+            drop(inner);
+            let dying = Arc::try_unwrap(hold).ok().expect("one handle");
+            let revived = decode(&table, id);
+            drop(term);
+            drop(dying);
+            assert!(table.is_live(id), "the new hold adopted the slot");
+            assert_eq!(revived.shared_cold_ref(&table).id(), id);
+            assert_eq!(revived.with_value(|v| *v), Ok(3));
+        }
+
+        #[test]
+        fn a_dead_object_stays_dead_while_its_finalizer_waits() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(4_u64);
+            let term = resource.shared_cold_ref(&table);
+            let id = term.id();
+            let weak = resource.downgrade();
+            let CoreResource { inner, hold } = resource;
+            drop(inner);
+            let dying = Arc::try_unwrap(hold).ok().expect("one handle");
+            drop(dying);
+            drop(term);
+            assert_eq!(
+                table.pending_count(),
+                1,
+                "the finalizer still holds the payload"
+            );
+            assert!(weak.upgrade().is_none());
+            assert!(
+                table.custody(id).is_none(),
+                "old bytes decode to a plain reference"
+            );
+            assert!(matches!(
+                CoreResource::<u64>::from_shared_cold_table(&table, id),
+                Err(ResourceError::AlreadyClosed)
+            ));
+            assert_eq!(table.drain_finalizers().drained_resources, 1);
+        }
+
+        #[test]
+        fn a_weak_handle_upgrades_while_a_term_holds_the_object() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(5_u64);
+            let term = resource.shared_cold_ref(&table);
+            let weak = resource.downgrade();
+            drop(resource);
+            let upgraded = weak.upgrade().expect("a term holds the object");
+            assert!(upgraded.shared_cold_ref(&table).same_custody(&term));
+        }
+
+        #[test]
+        fn each_table_slot_dies_with_its_last_custody() {
+            let a = SharedColdResourceTable::new();
+            let b = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(6_u64);
+            let in_a = resource.shared_cold_ref(&a);
+            let in_b = resource.shared_cold_ref(&b);
+            let (a_id, b_id) = (in_a.id(), in_b.id());
+            drop(resource);
+            drop(in_a);
+            assert!(a.custody(a_id).is_none(), "B's term does not keep A's slot");
+            drop(in_b);
+            assert!(a.custody(a_id).is_none());
+            assert!(b.custody(b_id).is_none());
+            assert_eq!(a.pending_count() + b.pending_count(), 2);
+            assert!(
+                a.custody(a_id).is_none(),
+                "B's queue does not revive A's bytes"
+            );
+            a.drain_finalizers();
+            b.drain_finalizers();
+        }
+
+        #[test]
+        fn an_explicitly_retired_slot_is_never_handed_out_again() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(7_u64);
+            let term = resource.shared_cold_ref(&table);
+            let retired = term.id();
+            assert!(table.retire_handle(retired));
+            // Steer the next allocation to the retired slot's shard so the new
+            // custody reuses its index under a new generation.
+            let fillers: Vec<ColdRef> = (1..32).map(|n| table.alloc_resource(n)).collect();
+            let next = resource.shared_cold_ref(&table);
+            assert_eq!(next.id().slot_idx, retired.slot_idx);
+            assert_ne!(next.id(), retired);
+            // The retired generation's last custody drops after the replacement.
+            drop(term);
+            assert!(table.is_live(next.id()));
+            assert!(resource.shared_cold_ref(&table).same_custody(&next));
+            assert_eq!(kept_tables(&resource), 1);
+            drop(fillers);
+        }
+
+        #[test]
+        fn closing_the_value_keeps_the_identity() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(8_u64);
+            let term = resource.shared_cold_ref(&table);
+            let id = term.id();
+            resource.close();
+            assert_eq!(resource.shared_cold_ref(&table).id(), id);
+            let decoded = decode(&table, id);
+            assert_eq!(
+                decoded.with_value(|v| *v),
+                Err(ResourceError::AlreadyClosed)
+            );
+            drop((resource, decoded, term));
+            assert!(table.custody(id).is_none());
+        }
+
+        #[test]
+        fn a_monitor_survives_while_rust_holds_the_resource() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(9_u64);
+            let term = resource.shared_cold_ref(&table);
+            let id = term.id();
+            let monitor = ResourceMonitor {
+                pid_raw: RawWord::pid(10, 1),
+                ref_raw: RawWord::small(11),
+            };
+            assert!(table.add_monitor(id.slot_idx, id.generation, monitor));
+            drop(term);
+            assert_eq!(table.drain_finalizers().demonitored, Vec::new());
+            assert_eq!(resource.shared_cold_ref(&table).id(), id);
+            drop(resource);
+            assert_eq!(table.drain_finalizers().demonitored, vec![monitor]);
+        }
+
+        #[test]
+        fn a_dropped_tables_keep_is_pruned_by_the_next_encode() {
+            let resource = CoreResource::new_unregistered(10_u64);
+            let gone = SharedColdResourceTable::new();
+            drop(resource.shared_cold_ref(&gone));
+            drop(gone);
+            let table = SharedColdResourceTable::new();
+            let _term = resource.shared_cold_ref(&table);
+            assert_eq!(kept_tables(&resource), 1);
+            assert_eq!(
+                lock_unpoisoned(&resource.inner.inner_ref().links)
+                    .slots
+                    .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn concurrent_encodes_and_decodes_name_one_slot_while_a_handle_lives() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(12_u64);
+            let id = resource.shared_cold_ref(&table).id();
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        for _ in 0..2_000 {
+                            let handle = decode(&table, id);
+                            let term = handle.clone().shared_cold_ref(&table);
+                            assert_eq!(term.id(), id);
+                            drop(handle);
+                            assert_eq!(resource.shared_cold_ref(&table).id(), id);
+                            drop(term);
+                        }
+                    });
+                }
+            });
+            assert!(table.is_live(id));
+            assert_eq!(table.live_count(), 1);
+        }
     }
 }

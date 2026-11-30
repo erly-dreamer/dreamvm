@@ -171,8 +171,8 @@ fn panicking_destructor_and_poison_are_contained_without_aborting_drain() {
         panic_on_drop: false,
     });
 
-    let cold1 = r_panic.alloc_in_shared_cold_table(&shared_table);
-    let cold2 = r_ok.alloc_in_shared_cold_table(&shared_table);
+    let cold1 = r_panic.shared_cold_ref(&shared_table);
+    let cold2 = r_ok.shared_cold_ref(&shared_table);
     drop(r_panic);
     drop(r_ok);
 

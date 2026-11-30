@@ -216,6 +216,19 @@ fn open_session(owner: &ResourceOwner) -> Result<Resource<Session>, ResourceOwne
 }
 ```
 
+BEAM code sees one resource as one term for as long as the resource lives,
+however often Rust encodes it. Two replies carrying the same `Resource<T>`
+compare equal with `=:=`, act as one map key, hash alike with
+`erlang:phash2/1`, and serialize to the same `term_to_binary` bytes, while two
+different resources stay unequal. A resource lives while a `Resource<T>`
+handle or a BEAM term for it exists, so `binary_to_term` on saved bytes gives
+back the same resource while Rust still holds it, even after BEAM collected
+every earlier copy. Once the last handle and term are gone, the bytes decode
+to a plain reference that no longer decodes as the resource. `close` does not
+end the identity: later terms stay equal to earlier ones, and decoding one
+gives a handle whose accessors return `ResourceError::AlreadyClosed`. This is
+how OTP treats NIF resource terms.
+
 `with_value` and `with_value_mut` hold the resource guard while the closure
 runs, so keep closures short and non-reentrant. `close` drops the inner state
 once and causes later accesses to return `ResourceError::AlreadyClosed`; locks

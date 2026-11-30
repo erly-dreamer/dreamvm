@@ -792,6 +792,11 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "convergence_mixed_target",
     "native_boundary_mixed",
     "opaque_fun_probe",
+    // Native resource term identity across replies from a Rust service:
+    // equality, ordering, map keys, phash2, term_to_binary bytes, revival from
+    // bytes while only Rust holds the resource, and staleness after release.
+    // Source: sources/resource_identity_probe.erl.
+    "resource_identity_probe",
     "process_import_order_rules",
     "sim_cluster_contract",
     "sim_on_load_active",

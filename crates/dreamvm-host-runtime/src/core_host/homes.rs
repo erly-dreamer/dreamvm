@@ -1241,7 +1241,7 @@ pub(crate) struct CoreNodeInner {
     #[cfg(feature = "beam-core")]
     pub(crate) subsystems: Option<Arc<HostBeamSubsystems>>,
     /// Set by [`CoreVm::attach`]: the runtime that owns the shared resource
-    /// table closes its native callables and drains its finalizers.
+    /// table closes its native callables and closes the table.
     pub(crate) attached: bool,
     pub(crate) external_native_hooks: std::sync::OnceLock<()>,
     pub(crate) boot_reports: Mutex<Vec<Box<dyn std::any::Any + Send + Sync>>>,
@@ -2246,7 +2246,7 @@ impl CoreNodeInner {
         }
         if !self.attached {
             self.resources.fence_all_native_callables();
-            let _ = self.resources.drain_finalizers();
+            let _ = self.resources.close();
         }
         // Dropping the claim restores the default action of every signal.
         self.signal_traps
