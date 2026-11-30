@@ -93,6 +93,14 @@ with a short wait such as `receive after 1 -> ok end`. Prefer that to
 the simulated nodes' code path. Outside simulation, `dreamvm_sim:is_active/0` returns
 `false` and mutating calls return `{error, not_in_simulation}`.
 
+Simulated nodes carry no OTP library code beyond the built-ins and the
+`dreamvm_sim` helper, so a call to a function that OTP defines in Erlang rather
+than as a built-in raises `undef`. `erlang:suspend_process/1,2`,
+`erlang:resume_process/1`, and `erlang:spawn/2` are examples. They are wrappers
+in OTP's `erlang.beam`. Add the directory that holds it (`erts-*/ebin` in your
+OTP install) to `--pa` and they behave as on a real node: suspending another
+process returns `true`, and suspending the calling process raises `badarg`.
+
 ## Automatic counterexample shrinking and `.sim.cbor` replay
 
 When a seed fails, `dreamvm test --sim` minimizes the failing schedule before
