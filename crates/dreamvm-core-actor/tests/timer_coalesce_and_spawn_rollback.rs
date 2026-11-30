@@ -180,3 +180,31 @@ fn cr6_pid_slot_spawn_rollback_and_panicking_admission_conserves_slots() {
         assert!(table.get(pid).is_none());
     }
 }
+
+#[test]
+fn late_advance_past_a_full_rotation_fires_every_due_timer() {
+    let mut wheel = LocalTimerWheel::new(0);
+    let early = RawWord::local_pid(0, 1, 1).0;
+    let later = RawWord::local_pid(0, 1, 2).0;
+    let future = RawWord::local_pid(0, 1, 3).0;
+    let rotation = dreamvm_core_actor::WHEEL_SLOTS as u64;
+    // The first deadline shares a bucket with the wheel's current tick; the
+    // scheduler wakes after both deadlines, more than a rotation later.
+    wheel.schedule_at(rotation, early);
+    wheel.schedule_at(rotation + 4, later);
+    wheel.schedule_at(rotation + 500, future);
+
+    let mut expired = Vec::new();
+    wheel.advance_to(rotation + 104, &mut expired);
+    expired.sort_by_key(|w| w.0);
+    assert_eq!(expired, vec![RawWord(early), RawWord(later)]);
+    assert_eq!(wheel.earliest_active_deadline(), Some(rotation + 500));
+    assert_eq!(wheel.next_deadline_hint_ms, rotation + 500);
+}
+
+#[test]
+fn a_timer_at_the_largest_deadline_is_still_reported() {
+    let mut wheel = LocalTimerWheel::new(0);
+    wheel.schedule_at(u64::MAX, RawWord::local_pid(0, 1, 1).0);
+    assert_eq!(wheel.earliest_active_deadline(), Some(u64::MAX));
+}

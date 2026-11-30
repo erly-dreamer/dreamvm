@@ -682,7 +682,9 @@ impl LocalTimerWheel {
                 }
             }
         }
-        if best == u64::MAX { None } else { Some(best) }
+        // `active_count > 0` means some scanned entry set `best`, even when its
+        // deadline is `u64::MAX`.
+        Some(best)
     }
 
     pub fn advance_to(&mut self, target_ms: u64, expired_pids: &mut Vec<RawWord>) {
@@ -691,35 +693,26 @@ impl LocalTimerWheel {
         {
             return;
         }
-        let steps = (target_ms - self.current_ms).min(WHEEL_SLOTS as u64);
-        let first_step = u64::from(self.next_deadline_hint_ms > self.current_ms);
-        for step in first_step..=steps {
-            let tick = if step == steps {
-                target_ms
-            } else {
-                self.current_ms + step
-            };
-            let slot = (tick as usize) & WHEEL_MASK;
-            let bit_mask = 1u64 << (slot & 63);
-            if (self.non_empty_mask[slot >> 6] & bit_mask) == 0 {
-                continue;
-            }
-            let bucket = &mut self.buckets[slot];
-            let mut expired_in_bucket = 0u32;
-            for (idx, entry) in bucket.entries.iter_mut().enumerate() {
-                if entry.active != 0 && entry.deadline_ms <= target_ms {
-                    entry.active = 0;
-                    entry.next_free = bucket.free_head;
-                    bucket.free_head = idx as u32;
-                    expired_in_bucket += 1;
-                    self.active_count = self.active_count.saturating_sub(1);
-                    expired_pids.push(RawWord(entry.target_pid));
+        let span = target_ms - self.current_ms;
+        if span >= WHEEL_SLOTS as u64 {
+            // A full rotation or more: every bucket can hold a due entry.
+            for word_idx in 0..WHEEL_MASK_WORDS {
+                let mut bits = self.non_empty_mask[word_idx];
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    self.expire_bucket((word_idx << 6) | bit, target_ms, expired_pids);
                 }
             }
-            if expired_in_bucket > 0 {
-                bucket.active_in_bucket = bucket.active_in_bucket.saturating_sub(expired_in_bucket);
-                if bucket.active_in_bucket == 0 {
-                    self.non_empty_mask[slot >> 6] &= !bit_mask;
+        } else {
+            // Visit each tick in `(current_ms, target_ms]`, plus `current_ms` itself
+            // when an entry due then is still waiting.
+            let first_tick =
+                self.current_ms + u64::from(self.next_deadline_hint_ms > self.current_ms);
+            for tick in first_tick..=target_ms {
+                let slot = (tick as usize) & WHEEL_MASK;
+                if self.non_empty_mask[slot >> 6] & (1u64 << (slot & 63)) != 0 {
+                    self.expire_bucket(slot, target_ms, expired_pids);
                 }
             }
         }
@@ -728,6 +721,28 @@ impl LocalTimerWheel {
             self.next_deadline_hint_ms = u64::MAX;
         } else if self.next_deadline_hint_ms <= target_ms {
             self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
+        }
+    }
+
+    /// Fires every active entry in `slot` whose deadline is at or before `target_ms`.
+    fn expire_bucket(&mut self, slot: usize, target_ms: u64, expired_pids: &mut Vec<RawWord>) {
+        let bucket = &mut self.buckets[slot];
+        let mut expired_in_bucket = 0u32;
+        for (idx, entry) in bucket.entries.iter_mut().enumerate() {
+            if entry.active != 0 && entry.deadline_ms <= target_ms {
+                entry.active = 0;
+                entry.next_free = bucket.free_head;
+                bucket.free_head = idx as u32;
+                expired_in_bucket += 1;
+                expired_pids.push(RawWord(entry.target_pid));
+            }
+        }
+        if expired_in_bucket > 0 {
+            self.active_count = self.active_count.saturating_sub(expired_in_bucket as usize);
+            bucket.active_in_bucket = bucket.active_in_bucket.saturating_sub(expired_in_bucket);
+            if bucket.active_in_bucket == 0 {
+                self.non_empty_mask[slot >> 6] &= !(1u64 << (slot & 63));
+            }
         }
     }
 
