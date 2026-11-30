@@ -87,6 +87,10 @@ pub const DEFAULT_RECV_CHUNK_BYTES: usize = 64 * 1024;
 /// Messages one `sendmmsg` call decodes and submits (OTP's `ESOCK_MMSG_MAX`,
 /// equal to Linux's `UIO_MAXIOV` batch cap).
 const SENDMMSG_BATCH_MAX: usize = 1024;
+/// Data and control bytes one `recvmmsg` call may reserve across its batch
+/// (`256 MiB`): room for 1024 maximum-size UDP datagrams with their control
+/// buffers.
+const RECVMMSG_BACKING_MAX: usize = 4 * MAX_INET_IO_BYTES;
 
 /// The readiness a waiting operation needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +235,13 @@ impl CoreSocketCounters {
     fn read_partial(&self, bytes: usize) {
         self.read_byte.fetch_add(bytes as u64, Ordering::Relaxed);
         raise_max(&self.read_pkg_max, bytes as u64);
+    }
+
+    /// `bytes` of full buffers a zero-length stream receive read before it
+    /// failed. OTP credits each full buffer (`recv_check_full_maybe_done`) and
+    /// folds none into the packet maximum.
+    fn read_buffered(&self, bytes: usize) {
+        self.read_byte.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// The `bytes` of a call that completes a receive.
@@ -562,19 +573,20 @@ impl Default for CoreSocketRcvBuf {
 
 impl CoreSocketRcvBuf {
     /// The buffers and bytes per buffer a zero-length receive reads, bounded
-    /// like an explicit request: at most 1024 buffers of at most
-    /// [`MAX_INET_IO_BYTES`] each.
+    /// like an explicit request: each buffer and all of them together hold at
+    /// most [`MAX_INET_IO_BYTES`], in at most 1024 buffers.
     fn plan(self) -> (usize, usize) {
         let (count, size) = match self {
             Self::Single(size) => (1, size),
             Self::Multi { count, size } => (count, size),
         };
-        (
-            usize::try_from(count).unwrap_or(1).clamp(1, 1024),
-            usize::try_from(size)
-                .unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
-                .clamp(1, MAX_INET_IO_BYTES),
-        )
+        let size = usize::try_from(size)
+            .unwrap_or(DEFAULT_RECV_CHUNK_BYTES)
+            .clamp(1, MAX_INET_IO_BYTES);
+        let count = usize::try_from(count)
+            .unwrap_or(1)
+            .clamp(1, (MAX_INET_IO_BYTES / size).min(1024));
+        (count, size)
     }
 }
 
@@ -5192,7 +5204,9 @@ fn cbif_prim_socket_nif_recv_4_now<'ctx, 'call, 'vm>(
                 alloc_received(env, &res, select_ref, bin)
             }
             ReadNow::Error(reason, bytes) => {
-                if !bytes.is_empty() {
+                if req_len == 0 {
+                    res.counters.read_buffered(bytes.len());
+                } else if !bytes.is_empty() {
                     res.counters.read_partial(bytes.len());
                 }
                 res.counters.read_failed();
@@ -5361,9 +5375,10 @@ enum ReadNow {
 }
 
 /// Stream receive. `Length == 0` reads up to the `{otp, rcvbuf}` plan of
-/// `reads` buffers of `size` bytes, ending at the first short read (OTP's
-/// `recv_check_full_maybe_done`); `Length > 0` collects exactly that many bytes
-/// or stops when the socket would block.
+/// `reads` buffers of `size` bytes (at most [`MAX_INET_IO_BYTES`] in all),
+/// ending at the first short read (OTP's `recv_check_full_maybe_done`);
+/// `Length > 0` collects exactly that many bytes or stops when the socket
+/// would block.
 fn read_stream_now(
     fd: i32,
     want: usize,
@@ -5442,8 +5457,7 @@ fn read_stream_now(
     let closed = |output: TrackedBinVec| ReadNow::Error("closed", output.to_vec());
     if want == 0 {
         'reads: for _ in 0..reads {
-            // The whole result stays within one explicit request's bound.
-            let mut remaining = size.min(MAX_INET_IO_BYTES - output.len());
+            let mut remaining = size;
             while remaining > 0 {
                 let take = remaining.min(chunk_cap);
                 match recv_into(&mut output, take) {
@@ -5776,6 +5790,16 @@ fn receive_messages_now<'call>(
             },
         )
     };
+    // OTP sizes one pool for the whole batch and stops the emulator when it
+    // cannot allocate it; DREAM answers `{error, enomem}` above a fixed cap.
+    if let Some(count) = batch
+        && buf_sz
+            .checked_add(ctrl_sz)
+            .and_then(|entry| entry.checked_mul(count))
+            .is_none_or(|backing| backing > RECVMMSG_BACKING_MAX)
+    {
+        return alloc_error_atom(env.ctx, env.atoms, "enomem");
+    }
     let poll = atom_eq(env.atoms, ref_v.raw(), "zero");
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_v.raw());
     res.counters.read_tried();
@@ -8724,18 +8748,17 @@ mod tests {
     #[test]
     fn a_configured_receive_plan_is_bounded_like_an_explicit_request() {
         let huge = 1_i64 << 40;
+        let multi = |count, size| CoreSocketRcvBuf::Multi { count, size }.plan();
         assert_eq!(
             CoreSocketRcvBuf::Single(huge).plan(),
             (1, MAX_INET_IO_BYTES)
         );
-        assert_eq!(
-            CoreSocketRcvBuf::Multi {
-                count: huge,
-                size: huge
-            }
-            .plan(),
-            (1024, MAX_INET_IO_BYTES)
-        );
+        assert_eq!(multi(huge, huge), (1, MAX_INET_IO_BYTES));
+        // All the buffers of one zero-length stream receive together stay
+        // within the explicit-request bound.
+        assert_eq!(multi(huge, 64 * 1024), (1024, 64 * 1024));
+        assert_eq!(multi(1024, 1024 * 1024), (64, 1024 * 1024));
+        assert_eq!(multi(2, 8192), (2, 8192));
         assert_eq!(CoreSocketRcvBuf::default().plan(), (1, 8192));
     }
 
@@ -11700,6 +11723,109 @@ mod tests {
                 Ok(atom(env, "select"))
             );
             assert_eq!(info_counter(env, l, "acc_waits"), 0);
+        });
+    }
+
+    /// Sets the `{otp, Opt}` option numbered `opt` on `sock`.
+    fn set_otp_option(env: &mut CoreBifEnv<'_, '_, '_>, sock: RawWord, opt: i64, value: RawWord) {
+        let (otp, zero) = (atom(env, "otp"), RawWord::small(0));
+        assert_eq!(
+            nif!(
+                env,
+                cbif_prim_socket_nif_setopt_5,
+                [sock, otp, RawWord::small(opt), value, zero]
+            ),
+            Ok(RawWord::atom(ATOM_OK))
+        );
+    }
+
+    /// `{otp, rcvbuf}` and `{otp, rcvctrlbuf}` accept sizes no host could
+    /// allocate; a receive that takes its size from them still completes.
+    #[test]
+    fn receives_without_a_length_bound_their_configured_buffers() {
+        with_socket_env(|env, reg| {
+            let (peer, local) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let s = adopt(
+                env,
+                reg,
+                Socket::from(local),
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM,
+                0,
+            );
+            let unallocatable = RawWord::small(1 << 59);
+            set_otp_option(env, s, 1004, unallocatable);
+            set_otp_option(env, s, 1006, unallocatable);
+            let (zero, poll) = (RawWord::small(0), atom(env, "zero"));
+
+            peer.send(b"from").unwrap();
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvfrom_safe_4,
+                [s, zero, zero, poll]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+
+            // Default data size, explicit control size.
+            peer.send(b"data").unwrap();
+            let sixteen = RawWord::small(16);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvmsg_5,
+                [s, zero, sixteen, zero, poll]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+
+            // Explicit data size, default control size.
+            peer.send(b"ctrl").unwrap();
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvmsg_5,
+                [s, sixteen, zero, zero, poll]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+        });
+    }
+
+    /// A `recvmmsg` batch whose data and control backing exceeds the batch
+    /// cap answers `{error, enomem}` before allocating; a batch of full-size
+    /// UDP datagrams fits.
+    #[test]
+    fn recvmmsg_rejects_batch_backing_beyond_its_cap() {
+        with_socket_env(|env, reg| {
+            let (_peer, local) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            let s = adopt(
+                env,
+                reg,
+                Socket::from(local),
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM,
+                0,
+            );
+            let (zero, poll) = (RawWord::small(0), atom(env, "zero"));
+            let vlen = RawWord::small(1024);
+            let mib = RawWord::small(1024 * 1024);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvmmsg_6,
+                [s, vlen, mib, zero, zero, poll]
+            )
+            .unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "enomem")]);
+            assert_eq!(info_counter(env, s, "read_tries"), 0);
+
+            let datagram = RawWord::small(65535);
+            let got = nif!(
+                env,
+                cbif_prim_socket_nif_recvmmsg_6,
+                [s, vlen, datagram, zero, zero, poll]
+            );
+            if cfg!(any(target_os = "linux", target_os = "android")) {
+                assert_eq!(got, Ok(atom(env, "timeout")));
+            }
         });
     }
 

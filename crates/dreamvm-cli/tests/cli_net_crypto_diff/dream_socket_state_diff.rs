@@ -144,16 +144,26 @@ main(_) ->
         close([A, C, LS]),
         R
       end),
-    %% Bytes a fixed-length receive read before the peer closed are counted.
+    %% Bytes a receive read before the peer closed are counted. A
+    %% fixed-length receive also records them as a packet maximum; a
+    %% zero-length one that filled its first `{otp, rcvbuf}` buffer does not.
     p("recv_closed_after_partial", fun() ->
         {LS, C, A} = tcp_pair(),
         ok = socket:send(C, <<"abc">>),
         ok = socket:close(C),
-        R = {socket:recv(A, 10, 5000),
-             maps:with([read_byte, read_pkg, read_fails],
-                       maps:get(counters, socket:info(A)))},
+        R = {socket:recv(A, 10, 5000), read_counters(A)},
         close([A, LS]),
         R
+      end),
+    p("recv_zero_closed_after_full_buffer", fun() ->
+        {LS, C, A} = tcp_pair(),
+        ok = socket:setopt(A, {otp, rcvbuf}, {2, 8192}),
+        ok = socket:send(C, binary:copy(<<"z">>, 8192)),
+        ok = socket:shutdown(C, write),
+        timer:sleep(20),
+        {Result, Counters} = {socket:recv(A, 0, 5000), read_counters(A)},
+        close([A, C, LS]),
+        {size_of_error(Result), Counters}
       end),
     p("open_invalid", fun() ->
         [socket:open(bogus, stream, tcp), socket:open(inet, bogus, tcp)]
@@ -237,6 +247,13 @@ traffic() ->
 
 loopback(Port) -> #{family => inet, addr => {127, 0, 0, 1}, port => Port}.
 
+read_counters(S) ->
+    maps:with([read_byte, read_pkg, read_pkg_max, read_fails],
+              maps:get(counters, socket:info(S))).
+
+size_of_error({error, {Reason, B}}) when is_binary(B) -> {error, {Reason, byte_size(B)}};
+size_of_error(Other) -> Other.
+
 size_of({ok, B}) when is_binary(B) -> {ok, byte_size(B)};
 size_of(Other) -> Other.
 
@@ -297,7 +314,7 @@ fn dream_socket_state_matches_otp() {
     };
     let script = support::executable_tempfile("socket-state", ".escript", DRIVER);
     let stock = run(false, &script, &otp);
-    assert_eq!(stock.len(), 23, "OTP driver output:\n{}", stock.join("\n"));
+    assert_eq!(stock.len(), 24, "OTP driver output:\n{}", stock.join("\n"));
     assert!(
         !stock.iter().any(|l| l.contains("|setup_failed|")),
         "a probe could not set up its sockets on OTP:\n{}",
