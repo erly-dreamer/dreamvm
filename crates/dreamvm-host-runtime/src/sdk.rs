@@ -4669,6 +4669,7 @@ where
                 node_clone,
                 raw_pid,
                 parent,
+                trap_exit,
                 service,
                 hibernation,
                 inspect_fn,
@@ -4879,11 +4880,15 @@ async fn query_self_is_sensitive(
 }
 
 #[allow(clippy::too_many_lines)]
+/// Runs a serialized typed service; `trap_exit` is the value its
+/// [`TypedGenServer::trap_exit`] hook returned once at startup.
+#[allow(clippy::too_many_arguments)]
 async fn run_serialized_service_loop<S: TypedGenServer>(
     core_ctx: CoreAsyncCtx,
     node: Node,
     self_pid: RawWord,
     parent: Option<RawWord>,
+    trap_exit: bool,
     initial_service: S,
     hibernation: Option<TypedHibernation<S>>,
     inspect_fn: Option<TypedStateInspectFn<S>>,
@@ -4916,7 +4921,7 @@ async fn run_serialized_service_loop<S: TypedGenServer>(
     let atom_exit = inner.atoms.intern("EXIT");
     static ATOM_ALIAS_KEY: dreamvm_nif::core_codec::CachedAtomKey =
         dreamvm_nif::core_codec::CachedAtomKey::new("alias");
-    let parent_exit = S::trap_exit()
+    let parent_exit = trap_exit
         .then_some(parent)
         .flatten()
         .filter(|&p| p != self_pid)

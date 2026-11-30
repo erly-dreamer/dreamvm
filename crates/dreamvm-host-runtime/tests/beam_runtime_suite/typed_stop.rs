@@ -319,6 +319,10 @@ fn a_parent_shutdown_runs_terminate_only_when_the_service_traps_exits_like_otp()
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// How often the serialized service's `trap_exit` hook was consulted.
+static SERIALIZED_TRAP_EXIT_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// [`ParentLinked`] with an asynchronous call handler, so it runs on the
 /// serialized service loop.
 struct SerializedParentLinked {
@@ -330,8 +334,10 @@ impl TypedGenServer for SerializedParentLinked {
     type Cast = NoMessage;
     type Info = NoMessage;
 
+    /// Traps exits on the first call only, so a start that consults the hook
+    /// again sees a different answer.
     fn trap_exit() -> bool {
-        true
+        SERIALIZED_TRAP_EXIT_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
     }
 
     fn terminate(self, _reason: OwnedTerm, context: &mut ServiceContext<'_>) {
@@ -485,6 +491,11 @@ fn a_suspended_service_still_terminates_on_its_parent_exit_like_otp() {
             "{service}"
         );
     }
+    assert_eq!(
+        SERIALIZED_TRAP_EXIT_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a start reads the trap_exit hook once"
+    );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
