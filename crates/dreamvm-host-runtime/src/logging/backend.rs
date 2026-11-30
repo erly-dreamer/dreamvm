@@ -225,6 +225,7 @@ impl Default for Backend {
 
 /// Installs a fresh backend as the logging service of `context`, a VM's
 /// newly built context.
+#[cfg(any(test, feature = "beam-core"))]
 pub(crate) fn install_vm_backend(context: &dreamvm_resources::vm_settings::VmContext) {
     let _ = context
         .services()
@@ -306,8 +307,9 @@ pub fn emit(event: LogEvent) {
 }
 
 /// A snapshot of the current VM's recent log events (oldest-first), empty on a
-/// thread that runs no VM. From another thread, read the VM's own [`Backend`],
-/// such as [`VmIsolate::logging_backend`](crate::core_vm::VmIsolate::logging_backend).
+/// thread that runs no VM. From another thread, read the VM's own [`Backend`]
+/// through [`Vm::logging_backend`](crate::Vm::logging_backend) or
+/// [`VmIsolate::logging_backend`](crate::core_vm::VmIsolate::logging_backend).
 ///
 /// Returns owned clones so the caller does not hold the ring lock.
 pub fn recent_events() -> Vec<LogEvent> {

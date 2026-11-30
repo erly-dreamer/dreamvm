@@ -7842,6 +7842,18 @@ pub(crate) struct HostBeamSubsystems {
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
 }
 
+/// The log backend of a VM whose BEAM subsystems this node installed.
+#[cfg(all(feature = "beam-core", feature = "logging"))]
+impl CoreNodeInner {
+    pub(crate) fn logging_backend(&self) -> Option<Arc<crate::logging::Backend>> {
+        self.subsystems
+            .as_ref()?
+            .vm_context
+            .services()
+            .logging_arc()
+    }
+}
+
 #[cfg(feature = "beam-core")]
 impl HostBeamSubsystems {
     fn with_ext<R>(

@@ -50,8 +50,9 @@
 //! # Main entry points
 //!
 //! - [`Backend`] holds the per-VM ring, level thresholds, and Rust handler
-//!   registry; [`VmIsolate::logging_backend`](crate::core_vm::VmIsolate::logging_backend)
-//!   returns a VM's backend, and [`backend::emit`] and [`recent_events`] drive
+//!   registry; [`Vm::logging_backend`](crate::Vm::logging_backend) and
+//!   [`VmIsolate::logging_backend`](crate::core_vm::VmIsolate::logging_backend)
+//!   return a VM's backend, and [`backend::emit`] and [`recent_events`] drive
 //!   the current VM's backend.
 //! - [`init`] / [`init_with_target`] install an idempotent default `tracing`
 //!   subscriber (text or JSON, stderr or file, optional size rotation).

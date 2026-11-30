@@ -11801,6 +11801,17 @@ impl Vm {
         Ok((out, shutdown))
     }
 
+    /// The logging backend this VM records OTP logger events into: its ring
+    /// of recent events, level thresholds, and Rust handlers. Any thread can
+    /// read it, including the one that started the VM.
+    ///
+    /// `None` for a VM that runs no BEAM code, which keeps no log ring.
+    #[cfg(all(feature = "beam-core", feature = "logging"))]
+    #[must_use]
+    pub fn logging_backend(&self) -> Option<Arc<crate::logging::Backend>> {
+        self.node.core.inner.logging_backend()
+    }
+
     /// The lower [`CoreVm`] this VM owns, for runtime layers such as
     /// distribution that attach to its process directory and subsystem hooks.
     ///

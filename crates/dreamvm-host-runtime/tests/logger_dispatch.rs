@@ -60,3 +60,42 @@ fn emit_log_event_bif_reaches_the_vm_ring() {
     assert!(marked(dreamvm_host_runtime::logging::recent_events()).is_empty());
     let _ = vm.stop();
 }
+
+#[test]
+fn an_sdk_vm_ring_is_readable_from_the_host_thread() {
+    use dreamvm_host_runtime::{Vm, VmConfig};
+    use dreamvm_nif::core_codec::OwnedTerm;
+
+    let _ = dreamvm_host_runtime::logging::core_bif_link_anchor();
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(
+                dreamvm_test_support::fixtures::fixture_bytes("logger_calls").to_vec(),
+            ),
+    )
+    .expect("VM boots");
+    let returned: OwnedTerm = vm
+        .node()
+        .eval_blocking(
+            "logger_calls",
+            "call_emit_log_event",
+            &[] as &[OwnedTerm],
+            std::time::Duration::from_secs(10),
+        )
+        .expect("logger_calls runs");
+    assert_eq!(returned.as_atom(), Some(Atom::known("ok")));
+
+    let backend = vm
+        .logging_backend()
+        .expect("a BEAM VM records its log events");
+    let recorded: Vec<_> = backend
+        .recent_events()
+        .into_iter()
+        .filter(|event| event.message.contains(MARKER))
+        .collect();
+    assert_eq!(recorded.len(), 1, "the VM's ring holds the event once");
+    assert_eq!(recorded[0].level, Level::Error);
+    let _ = vm.stop_blocking();
+}
