@@ -62,7 +62,9 @@ impl IsolateQuotaKind {
 /// or refusing an allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsolateQuotaAuditEvent {
-    /// Emitted once when total live bytes cross 90% of `max_total_bytes`.
+    /// Emitted once per account when total live bytes first reach 90% of
+    /// `max_total_bytes`, rounded up. A hook installed after that crossing does not
+    /// see it.
     MemorySoftWatermark {
         used_bytes: usize,
         max_total_bytes: usize,
@@ -277,6 +279,8 @@ impl IsolateQuotaAccount {
         &self.quota
     }
 
+    /// Installs the callback for later events. Events are not replayed, so a hook
+    /// installed after the soft watermark was crossed never receives it.
     pub fn set_audit_hook(&self, hook: Option<IsolateQuotaAuditFn>) {
         *self
             .audit_hook
@@ -347,11 +351,9 @@ impl IsolateQuotaAccount {
         if self.quota.max_total_bytes == usize::MAX {
             return None;
         }
-        let soft = self
-            .quota
-            .max_total_bytes
-            .saturating_div(10)
-            .saturating_mul(9);
+        let max = self.quota.max_total_bytes;
+        // 90%, rounded up, without overflow.
+        let soft = max - max / 10;
         if soft > 0
             && new_total >= soft
             && !self.soft_watermark_emitted.swap(true, Ordering::AcqRel)
@@ -858,6 +860,31 @@ mod tests {
         account.record_ets_bin_retain(128);
         assert_eq!(account.ets_live_bytes(), 160);
         assert_eq!(account.snapshot().total_bytes(), account.total_live_bytes());
+    }
+
+    #[test]
+    fn soft_watermark_is_ninety_percent_rounded_up_even_for_small_caps() {
+        let crossing = |max_total_bytes: usize, steps: &[usize]| {
+            let account = IsolateQuotaAccount::new(IsolateMemoryQuota {
+                max_total_bytes,
+                ..IsolateMemoryQuota::default()
+            });
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&seen);
+            account.set_audit_hook(Some(Arc::new(move |event| {
+                if let IsolateQuotaAuditEvent::MemorySoftWatermark { used_bytes, .. } = event {
+                    sink.lock().unwrap().push(used_bytes);
+                }
+            })));
+            for &bytes in steps {
+                account.record_cat_alloc(CAT_PROCESSES, bytes);
+            }
+            seen.lock().unwrap().clone()
+        };
+        // 90% of 19 is 17.1: 17 bytes stay below it, the 18th crosses it, once.
+        assert_eq!(crossing(19, &[17, 1, 1]), [18]);
+        // 90% of 5 is 4.5: a cap under ten bytes still has a watermark.
+        assert_eq!(crossing(5, &[4, 1]), [5]);
     }
 
     #[test]
