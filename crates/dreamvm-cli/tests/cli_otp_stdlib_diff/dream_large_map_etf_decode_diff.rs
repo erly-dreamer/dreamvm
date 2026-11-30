@@ -38,10 +38,13 @@ main([Name, File]) ->
     Sibling ! stop,
     Ticks = receive {ticks, T} -> T after 5000 -> -1 end,
     ets:delete(Phase),
-    Outs = [in_out || {out, _} <- Events],
-    Ins = [in_out || {in, _} <- Events],
-    Balanced = (length(Outs) =:= length(Ins)) andalso (Outs =:= Ins) andalso (length(Outs) >= 1),
+    Balanced = Events =/= [] andalso paired(Events),
     io:format("RESULT=~w~n", [{Op, Digest, Balanced, Ticks > 0}]).
+
+%% Every schedule-out is followed, in arrival order, by its schedule-in.
+paired([]) -> true;
+paired([{out, _}, {in, _} | Rest]) -> paired(Rest);
+paired(_) -> false.
 
 invoke(from_list, Input) -> maps:from_list(Input);
 invoke(from_keys, Input) -> maps:from_keys(Input, ok);

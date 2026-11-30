@@ -14,13 +14,6 @@ use std::time::Duration;
 const WALL: Duration = Duration::from_secs(30);
 const MODULE: &str = "system_flag_surface";
 
-fn compact(output: &str) -> String {
-    output
-        .chars()
-        .filter(|character| !character.is_ascii_whitespace())
-        .collect()
-}
-
 fn compare_entry(entry: &str) {
     let Some(otp) = support::canonical_otp() else {
         return;
@@ -66,8 +59,8 @@ fn compare_entry(entry: &str) {
         dream.stderr
     );
     assert_eq!(
-        compact(&dream.stdout),
-        compact(&oracle.stdout),
+        dream.stdout.trim_end(),
+        oracle.stdout.trim_end(),
         "system_flag_surface {entry} differs\nDREAM stderr:\n{}\nC BEAM stderr:\n{}",
         dream.stderr,
         oracle.stderr
