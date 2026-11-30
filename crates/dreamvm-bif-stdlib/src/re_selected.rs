@@ -133,7 +133,7 @@ pub(crate) fn run_engine(
                 Engine::Pcre2(program) => program,
                 Engine::Fancy(_) => unreachable!("nonempty flags preserve the regex backend"),
             });
-            super::re_pcre2::run_selected(program, nonempty, subject, subject_str, options, count)
+            super::re_pcre2::run_selected(program, nonempty, subject, options, count)
         }
     }
 }

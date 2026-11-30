@@ -258,7 +258,7 @@ impl Engine {
         match self {
             Self::Fancy(_) => fallback,
             #[cfg(feature = "c-pcre2")]
-            Self::Pcre2(_) => fallback,
+            Self::Pcre2(program) => program.unicode(),
         }
     }
 
@@ -273,7 +273,7 @@ impl Engine {
         match self {
             Self::Fancy(regex) => sorted_group_names(regex),
             #[cfg(feature = "c-pcre2")]
-            Self::Pcre2(program) => program.sorted_names().to_vec(),
+            Self::Pcre2(program) => program.sorted_names(),
         }
     }
 }

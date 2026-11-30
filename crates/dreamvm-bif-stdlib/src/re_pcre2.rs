@@ -32,11 +32,13 @@
 //! (`\Q...\E`, `\g{name}`, a literal `[` inside a class, `extended`, `$`/`\Z`
 //! end-anchors, `\R`), so those rewrites are not applied here. The pattern is
 //! passed through with only: leading newline/BSR control verbs (`(*CR)` etc.),
-//! `(?U)` for `ungreedy` and the `no_auto_capture` group demotion. A native
-//! candidate-start assertion anchors top-level matches at the requested offset.
+//! and the inline options `(?J)` for `dupnames`, `(?U)` for `ungreedy` and
+//! `(?n)` for `no_auto_capture`. A native candidate-start assertion anchors
+//! top-level matches at the requested offset. Compile errors carry PCRE2's own
+//! message, with the offset mapped back through these insertions to the
+//! caller's pattern bytes.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::selected::{Capture, RunResult, WorkerFailure};
@@ -44,25 +46,29 @@ use pcre2::bytes::{Regex, RegexBuilder};
 
 use super::{
     BsrMode, CaptureKey, CaptureSpec, CompileFlags, NewlineConvention, RegexError, RunOptions,
-    rewrite_no_auto_capture,
 };
 
 /// A compiled PCRE2 program carried by an `re` MP's magic ref (the `Pcre2`
-/// variant of [`super::Engine`]). Precomputes the sorted name list and a
-/// name->group-index map so `{capture, all_names}` / named-group capture specs
-/// and `re:inspect(MP, namelist)` resolve without re-walking PCRE2's name table.
+/// variant of [`super::Engine`]). Precomputes PCRE2's name table so
+/// `{capture, all_names}` / named-group capture specs and
+/// `re:inspect(MP, namelist)` resolve against a positional ovector
+/// (`CaptureLocations` has no name accessor).
 pub(crate) struct Pcre2Program {
     regex: Regex,
-    /// Named groups in the SORTED order OTP/PCRE2 reports (`re:inspect` namelist,
-    /// `{capture, all_names}`); PCRE2 stores its name table sorted.
-    sorted_names: Vec<String>,
-    /// Named-group -> group indices, for `{capture, [Name|...]}` lookups against
-    /// a positional ovector (`CaptureLocations` has no name accessor). A name
-    /// maps to MULTIPLE indices under `dupnames`; the lookup picks the first
-    /// PARTICIPATING group among them, matching PCRE2's by-name substring rule.
-    name_to_index: HashMap<String, Vec<usize>>,
-    /// Whether the pattern was compiled with PCRE2_UTF (`unicode`). Drives the
-    /// empty-match char-step in `global`/`notempty` and `list` capture decoding.
+    /// `(name, group index)` for every named group, sorted by name and then
+    /// index as PCRE2's name table is. A name repeats under `dupnames` or an
+    /// inline `(?J)`; a by-name lookup picks the first PARTICIPATING group
+    /// among its entries, matching PCRE2's by-name substring rule.
+    names: Vec<(String, usize)>,
+    /// Whether the `dupnames` compile option was given. OTP coalesces a
+    /// repeated name into one `namelist` / `all_names` entry only then
+    /// (`erl_bif_re.c` tests `PCRE2_DUPNAMES` in the compile options, which an
+    /// inline `(?J)` does not set).
+    dupnames: bool,
+    /// Whether PCRE2_UTF is in effect, from the `unicode` option or a leading
+    /// `(*UTF)`. Drives the empty-match char-step. A directive-only UTF program
+    /// keeps a non-Unicode `re_pattern` tuple, so DREAM does not pre-validate
+    /// the subject; PCRE2 does, and its UTF errors raise `badarg` as in OTP.
     unicode: bool,
     /// Effective compiled newline; `None` is the accepted NUL directive.
     newline: Option<NewlineConvention>,
@@ -75,11 +81,16 @@ impl Pcre2Program {
         self.regex.captures_len().saturating_sub(1) as i64
     }
 
-    /// The sorted named-group list for `re:inspect(MP, namelist)`.
-    pub(super) fn sorted_names(&self) -> &[String] {
-        &self.sorted_names
+    /// The sorted named-group list for `re:inspect(MP, namelist)` and
+    /// `{capture, all_names}`, with repeats coalesced under `dupnames`.
+    pub(super) fn sorted_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.names.iter().map(|(name, _)| name.clone()).collect();
+        if self.dupnames {
+            names.dedup();
+        }
+        names
     }
-    #[cfg(test)]
+
     pub(super) fn unicode(&self) -> bool {
         self.unicode
     }
@@ -89,19 +100,23 @@ impl Pcre2Program {
     }
 }
 
-/// Do the compile flags demand PCRE2 unconditionally (a construct `fancy-regex`
-/// cannot express faithfully even when the pattern itself parses)? Used by
-/// `super::compile_engine` to route BEFORE trying `fancy-regex`.
+/// Should the compile flags route straight to PCRE2, before `fancy-regex` is
+/// tried? Used by `super::compile_engine`.
 ///
-/// - `{newline, cr|any}` -- no engine equivalent (fancy `notsup`).
-/// - strict `{newline, crlf}` -- fancy only approximates (bare CR/LF leak in).
-/// - `dupnames` -- routed here so PCRE2 answers by-name lookups natively. The
-///   default path also honours it, through DREAM's own pattern-derived name
-///   table (`super::pattern_group_names`), so this is a fidelity preference
-///   rather than the only way to get it.
+/// Required, because `fancy-regex` cannot express them faithfully:
+/// - `{newline, cr|any}`: no engine equivalent (fancy `notsup`).
+/// - strict `{newline, crlf}`: fancy only approximates (bare CR/LF leak in).
+///
+/// Preferred, because PCRE2 is OTP's own engine:
+/// - `dupnames`: PCRE2 owns the name table natively. The default path also
+///   honours it, through DREAM's own pattern-derived name table
+///   (`super::pattern_group_names`).
+/// - `match_limit` / `match_limit_recursion`: PCRE2 counts the same limits
+///   OTP does, unless the flags also need a rewrite only the `fancy-regex`
+///   path performs (`dollar_endonly`, `notbol`, `noteol`).
 ///
 /// `{newline, lf}` and `{newline, anycrlf}` are EXACT on fancy, so they are NOT
-/// forced here -- they keep the fast pure-Rust path.
+/// forced here; they keep the fast pure-Rust path.
 pub(super) fn flags_need_pcre2(flags: &CompileFlags) -> bool {
     flags.dupnames
         || matches!(
@@ -109,7 +124,6 @@ pub(super) fn flags_need_pcre2(flags: &CompileFlags) -> bool {
             NewlineConvention::Cr | NewlineConvention::Any | NewlineConvention::CrLf
         )
         || ((flags.match_limit.is_some() || flags.match_limit_recursion.is_some())
-            && !flags.firstline
             && !flags.dollar_endonly
             && !flags.notbol
             && !flags.noteol)
@@ -119,20 +133,13 @@ pub(super) fn flags_need_pcre2(flags: &CompileFlags) -> bool {
 /// [`RegexError`] channel as the fancy path so the selected result continuation
 /// renders `{ErrString, Position}` and the run path degrades honestly.
 pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Program, RegexError> {
-    // `firstline` (PCRE2_FIRSTLINE) and `dollar_endonly` (PCRE2_DOLLAR_ENDONLY)
-    // are compile OPTIONS the `pcre2` crate's builder does not expose, and PCRE2
-    // has no in-pattern verb for either. They normally run on the fancy path
-    // (which supports them); a pattern only reaches PCRE2 when it ALSO carries a
-    // C-only construct, an extremely rare combination. Rather than silently drop
-    // the option (a wrong match), raise an honest `Unsupported` -- on the run
-    // path that degrades to `nomatch`, never a wrong answer.
-    if flags.firstline {
-        return Err(RegexError::Unsupported(
-            "firstline is not supported by the DREAM c-pcre2 backend when \
-             combined with a PCRE2-only construct",
-            0,
-        ));
-    }
+    // `dollar_endonly` (PCRE2_DOLLAR_ENDONLY) is a compile OPTION the `pcre2`
+    // crate's builder does not expose, and PCRE2 has no in-pattern verb for
+    // it. It normally runs on the fancy path (which supports it); a pattern
+    // only reaches PCRE2 when it ALSO carries a C-only construct, an extremely
+    // rare combination. Rather than silently drop the option (a wrong match),
+    // raise an honest `Unsupported`. `firstline` needs no compile option: the
+    // matcher bounds candidate starts (`RunOptions::firstline_limit`).
     if flags.dollar_endonly {
         return Err(RegexError::Unsupported(
             "dollar_endonly is not supported by the DREAM c-pcre2 backend when \
@@ -141,9 +148,17 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         ));
     }
 
-    let native_pattern = native_pattern(pattern_str, flags)?;
+    let (native_pattern, native_origin) = native_pattern(pattern_str, flags)?;
+    let original_offset = |native: usize| {
+        native_origin.as_ref().map_or(native, |origin| {
+            origin
+                .get(native)
+                .copied()
+                .unwrap_or(pattern_str.chars().count())
+        })
+    };
     let prepared = prepare_pattern(&native_pattern, flags);
-    let (unicode, newline, _) = leading_metadata(&prepared, flags);
+    let (unicode, newline, _) = leading_metadata(&prepared.source, flags);
     let has_run_limits = flags.match_limit.is_some_and(|n| n > 0)
         || flags.match_limit_recursion.is_some_and(|n| n > 0);
     let mut builder = RegexBuilder::new();
@@ -160,31 +175,31 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
         .ucp(flags.ucp)
         .utf(flags.unicode)
         .jit_if_available(!has_run_limits);
+    let build = |prepared: &Prepared| {
+        builder
+            .build(&prepared.source)
+            .map_err(|error| from_pcre2(&error, |at| original_offset(prepared.native_offset(at))))
+    };
     if flags.anchored {
         // Validate the original body before wrapping it in our group.
         let mut original_flags = flags.clone();
         original_flags.anchored = false;
-        drop(
-            builder
-                .build(&prepare_pattern(&native_pattern, &original_flags))
-                .map_err(from_pcre2)?,
-        );
+        drop(build(&prepare_pattern(&native_pattern, &original_flags))?);
     }
-    let regex = builder.build(&prepared).map_err(from_pcre2)?;
+    let regex = build(&prepared)?;
 
-    let mut sorted_names: Vec<String> = regex.capture_names().iter().flatten().cloned().collect();
-    sorted_names.sort();
-    let mut name_to_index: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, name) in regex.capture_names().iter().enumerate() {
-        if let Some(n) = name {
-            name_to_index.entry(n.clone()).or_default().push(idx);
-        }
-    }
+    let mut names: Vec<(String, usize)> = regex
+        .capture_names()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| Some((name.clone()?, index)))
+        .collect();
+    names.sort();
 
     Ok(Pcre2Program {
         regex,
-        sorted_names,
-        name_to_index,
+        names,
+        dupnames: flags.dupnames,
         unicode,
         newline,
     })
@@ -193,12 +208,14 @@ pub(super) fn compile(pattern_str: &str, flags: &CompileFlags) -> Result<Pcre2Pr
 /// The selected byte scanner represents each original byte as Latin-1 for
 /// the Rust engine. Restore those bytes before PCRE2's UTF-8 `str` builder;
 /// non-UTF8 byte patterns use explicit byte escapes, including inside quotes.
+/// Escaping also returns, for each native byte, the original pattern byte it
+/// came from, so compile error offsets name the caller's bytes.
 fn native_pattern<'a>(
     source: &'a str,
     flags: &CompileFlags,
-) -> Result<std::borrow::Cow<'a, str>, RegexError> {
+) -> Result<(Cow<'a, str>, Option<Vec<usize>>), RegexError> {
     if flags.unicode {
-        return Ok(std::borrow::Cow::Borrowed(source));
+        return Ok((Cow::Borrowed(source), None));
     }
     let mut bytes = Vec::new();
     bytes
@@ -210,22 +227,25 @@ fn native_pattern<'a>(
         })?);
     }
     match String::from_utf8(bytes) {
-        Ok(source) => Ok(std::borrow::Cow::Owned(source)),
+        Ok(source) => Ok((Cow::Owned(source), None)),
         Err(error) => {
             if leading_metadata(source, flags).0 {
-                return Err(RegexError::Pcre2(
-                    "UTF-8 error in pattern".to_owned(),
-                    error.utf8_error().valid_up_to(),
-                ));
+                return Err(RegexError::Utf8(error.utf8_error().valid_up_to()));
             }
             let bytes = error.into_bytes();
             let mut escaped = String::new();
+            let capacity = bytes.len().checked_mul(16).ok_or(RegexError::Allocation)?;
             escaped
-                .try_reserve(bytes.len().checked_mul(16).ok_or(RegexError::Allocation)?)
+                .try_reserve(capacity)
+                .map_err(|_| RegexError::Allocation)?;
+            let mut origin = Vec::new();
+            origin
+                .try_reserve(capacity)
                 .map_err(|_| RegexError::Allocation)?;
             let mut quoted = false;
             let mut position = 0;
             while position < bytes.len() {
+                let start = position;
                 let byte = bytes[position];
                 if byte >= 128 {
                     if quoted {
@@ -241,13 +261,11 @@ fn native_pattern<'a>(
                     }
                 } else if byte == b'\\' && position + 1 < bytes.len() {
                     let next = bytes[position + 1];
-                    if (!quoted && next == b'Q') || (quoted && next == b'E') {
-                        quoted = !quoted;
+                    let toggles = if quoted { next == b'E' } else { next == b'Q' };
+                    if toggles || (!quoted && next < 128) {
+                        quoted ^= toggles;
                         escaped.push('\\');
-                        escaped.push(char::from(next));
-                        position += 1;
-                    } else if !quoted && next < 128 {
-                        escaped.push('\\');
+                        origin.resize(escaped.len(), start);
                         escaped.push(char::from(next));
                         position += 1;
                     } else if quoted {
@@ -256,9 +274,12 @@ fn native_pattern<'a>(
                 } else {
                     escaped.push(char::from(byte));
                 }
+                // Generated escape text shares its source byte's origin; a
+                // copied pair's second byte keeps its own.
+                origin.resize(escaped.len(), position);
                 position += 1;
             }
-            Ok(std::borrow::Cow::Owned(escaped))
+            Ok((Cow::Owned(escaped), Some(origin)))
         }
     }
 }
@@ -308,10 +329,38 @@ fn leading_metadata<'source>(
     (unicode, newline, source)
 }
 
+/// A PCRE2 source string with the text DREAM inserted around the caller's
+/// native pattern recorded, so a compile error offset maps back to it.
+struct Prepared {
+    source: String,
+    /// Bytes of control verbs inserted ahead of the caller's own directives.
+    head: usize,
+    /// Bytes of the caller's leading directives, copied unchanged.
+    directives: usize,
+    /// Bytes of inline options and anchoring inserted after those directives.
+    options: usize,
+    /// Byte length of the caller's native pattern.
+    native_len: usize,
+}
+
+impl Prepared {
+    /// The native pattern offset for an offset into [`Self::source`]. An
+    /// offset inside inserted text maps to where that text was inserted.
+    fn native_offset(&self, at: usize) -> usize {
+        let at = at.saturating_sub(self.head);
+        if at <= self.directives {
+            return at;
+        }
+        (at.saturating_sub(self.options)).clamp(self.directives, self.native_len)
+    }
+}
+
 /// Build the PCRE2 source string: leading newline/BSR control verbs, then the
-/// `ungreedy`/`anchored`/`no_auto_capture` transforms, then the (otherwise
-/// untouched) user pattern. See the module note on why nothing else is rewritten.
-fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
+/// caller's own leading directives, then inline options for
+/// `dupnames`/`ungreedy`/`no_auto_capture` and the `anchored` wrapper, then
+/// the otherwise untouched user pattern. See the module note on why nothing
+/// else is rewritten.
+fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> Prepared {
     let mut out = String::with_capacity(pattern_str.len() + 24);
     // Newline convention as a leading control verb (must precede the pattern).
     // Emit one explicitly even for `lf` so the result is independent of the
@@ -330,8 +379,8 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
     }
     // The safe wrapper exposes no match-option argument. PCRE2's native
     // start directive sets exactly PCRE2_NOTEMPTY in pcre2_match, preserving
-    // alternatives, captures and user start directives (OTP 29.0.5
-    // pcre2_compile.c::pso_list and pcre2_match.c).
+    // alternatives, captures and user start directives (`pcre2_compile.c`
+    // `pso_list` and `pcre2_match.c`).
     if flags.notempty {
         out.push_str("(*NOTEMPTY)");
     }
@@ -346,37 +395,37 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
             let _ = write!(out, "(*LIMIT_DEPTH={n})");
         }
     }
+    let head = out.len();
     // Keep the original start directives ahead of inline flags and the
     // candidate-start assertion. The metadata parser also identifies their
     // exact extent without reinterpreting ordinary control verbs.
     let (_, newline, body) = leading_metadata(pattern_str, flags);
-    out.push_str(&pattern_str[..pattern_str.len() - body.len()]);
-    // `dupnames` -> the inline `(?J)` option so PCRE2 ACCEPTS duplicate named
-    // groups and records each in its name table. The `pcre2` crate's builder
-    // does not expose the PCRE2_DUPNAMES compile option, but `(?J)` at the
-    // pattern start is the equivalent enabler. Capture-by-name is resolved by
-    // DREAM itself (scan `capture_names()` + ovector for the first participating
-    // group -- `build_captures_term`), so the result matches OTP regardless of
-    // PCRE2's own by-name substring rule.
+    let directives = pattern_str.len() - body.len();
+    out.push_str(&pattern_str[..directives]);
+    let options_start = out.len();
+    // The `pcre2` crate's builder exposes none of PCRE2_DUPNAMES,
+    // PCRE2_UNGREEDY or PCRE2_NO_AUTO_CAPTURE, so each becomes its inline
+    // option at the pattern start: `(?J)` accepts duplicate named groups and
+    // records each in the name table, `(?U)` swaps greediness and `(?n)`
+    // stops plain groups capturing. Capture-by-name is resolved by DREAM itself
+    // (`Pcre2Program::names` + the ovector, in `build_captures`), so the result
+    // matches OTP regardless of PCRE2's own by-name substring rule.
     if flags.dupnames {
         out.push_str("(?J)");
     }
-    // `ungreedy` -> the inline `(?U)` option (PCRE2 native).
     if flags.swap_greed {
         out.push_str("(?U)");
+    }
+    if flags.no_auto_capture {
+        out.push_str("(?n)");
     }
     if flags.anchored {
         // Anchor top-level attempts at the current search offset. Recursive
         // calls retain PCRE2's normal internal starting positions.
         out.push_str(r"(?(R)|\G)(?:");
     }
-    // `no_auto_capture` -> demote unnamed `(` to `(?:` (reuse the fancy path's
-    // transform; it is engine-agnostic text surgery).
-    if flags.no_auto_capture {
-        out.push_str(&rewrite_no_auto_capture(body));
-    } else {
-        out.push_str(body);
-    }
+    let options = out.len() - options_start;
+    out.push_str(body);
     if flags.anchored {
         // An orphan \E is ignored by PCRE2 and closes an unterminated \Q.
         // Always enter a comment before its exact compiled newline, which
@@ -391,16 +440,32 @@ fn prepare_pattern(pattern_str: &str, flags: &CompileFlags) -> String {
         });
         out.push(')');
     }
-    out
+    Prepared {
+        source: out,
+        head,
+        directives,
+        options,
+        native_len: pattern_str.len(),
+    }
 }
 
 /// Map a `pcre2::Error` into the shared [`RegexError`] channel. A genuine
 /// compile error surfaces as `RegexError::Pcre2(msg, offset)` -> `{error,
 /// {Charlist, Position}}` (and `badarg` on the run path); it is NOT the honest
-/// `Unsupported` degrade.
-fn from_pcre2(e: pcre2::Error) -> RegexError {
-    let offset = e.offset().unwrap_or(0);
-    RegexError::Pcre2(e.to_string(), offset)
+/// `Unsupported` degrade. The message is PCRE2's own text, as OTP reports it,
+/// without the `pcre2` crate's display prefix; `original_offset` maps the
+/// offset in the prepared source back to the caller's pattern.
+fn from_pcre2(error: &pcre2::Error, original_offset: impl Fn(usize) -> usize) -> RegexError {
+    let text = error.to_string();
+    let prefix = match error.offset() {
+        Some(offset) => format!("PCRE2: error compiling pattern at offset {offset}: "),
+        None => "PCRE2: error compiling pattern: ".to_owned(),
+    };
+    let message = text
+        .strip_prefix(prefix.as_str())
+        .unwrap_or(&text)
+        .to_owned();
+    RegexError::Pcre2(message, original_offset(error.offset().unwrap_or(0)))
 }
 
 // ---------------------------------------------------------------------------
@@ -412,53 +477,53 @@ fn from_pcre2(e: pcre2::Error) -> RegexError {
 /// Byte offsets into the raw subject.
 type Spans = Vec<Option<(usize, usize)>>;
 
+/// A match outcome that ends the run before any spans are shaped.
+type Settled = Result<RunResult, WorkerFailure>;
+
+const PCRE2_ERROR_UTF8_ERR21: libc::c_int = -23;
+const PCRE2_ERROR_UTF8_ERR1: libc::c_int = -3;
+const PCRE2_ERROR_BADUTFOFFSET: libc::c_int = -36;
 const PCRE2_ERROR_MATCHLIMIT: libc::c_int = -47;
 const PCRE2_ERROR_DEPTHLIMIT: libc::c_int = -53;
 
 /// Read the group spans of the match at `pos` (fills the provided ovector).
-/// Returns `Err(RunResult::MatchLimit | RunResult::MatchLimitRecursion)` when
-/// libpcre2 reports `PCRE2_ERROR_MATCHLIMIT` (`-47`) or `PCRE2_ERROR_DEPTHLIMIT`
-/// (`-53`).
+/// libpcre2 errors settle the run as OTP's `re_run` does (`erl_bif_re.c`):
+/// `PCRE2_ERROR_MATCHLIMIT` and `PCRE2_ERROR_DEPTHLIMIT` report the limit,
+/// invalid UTF-8 in the subject or a start offset inside a character raises
+/// `badarg`, and any other error (heap limit, recursion loop) is no match.
 fn spans_at(
     prog: &Pcre2Program,
     subject: &[u8],
     locs: &mut pcre2::bytes::CaptureLocations,
     pos: usize,
-) -> Result<Option<Spans>, RunResult> {
+) -> Result<Option<Spans>, Settled> {
     match prog.regex.captures_read_at(locs, subject, pos) {
         Ok(Some(_)) => Ok(Some((0..locs.len()).map(|i| locs.get(i)).collect())),
         Ok(None) => Ok(None),
-        Err(err) if err.code() == PCRE2_ERROR_MATCHLIMIT => Err(RunResult::MatchLimit),
-        Err(err) if err.code() == PCRE2_ERROR_DEPTHLIMIT => Err(RunResult::MatchLimitRecursion),
-        Err(_) => Ok(None),
+        Err(err) => match err.code() {
+            PCRE2_ERROR_MATCHLIMIT => Err(Ok(RunResult::MatchLimit)),
+            PCRE2_ERROR_DEPTHLIMIT => Err(Ok(RunResult::MatchLimitRecursion)),
+            PCRE2_ERROR_UTF8_ERR21..=PCRE2_ERROR_UTF8_ERR1 | PCRE2_ERROR_BADUTFOFFSET => {
+                Err(Err(WorkerFailure::Badarg))
+            }
+            _ => Ok(None),
+        },
     }
 }
 
-/// Step one character past byte offset `at`: one UTF-8 char under `unicode`
-/// (using the validated `subject_str` if available), else one byte. `None` at EOS.
-fn next_char_pos(
-    subject: &[u8],
-    subject_str: Option<&str>,
-    at: usize,
-    unicode: bool,
-) -> Option<usize> {
-    if at >= subject.len() {
-        return None;
-    }
-    if unicode {
-        if let Some(s) = subject_str {
-            s.get(at..)
-                .and_then(|suffix| suffix.chars().next())
-                .map(|c| at + c.len_utf8())
-        } else {
-            std::str::from_utf8(&subject[at..])
-                .ok()
-                .and_then(|s| s.chars().next())
-                .map(|c| at + c.len_utf8())
-        }
-    } else {
-        Some(at + 1)
-    }
+/// Step one character past byte offset `at`: one UTF-8 char under `unicode`,
+/// else one byte. `None` at EOS. `at` is a match boundary in a subject PCRE2
+/// has already validated as UTF-8, so the lead byte gives the width.
+fn next_char_pos(subject: &[u8], at: usize, unicode: bool) -> Option<usize> {
+    let lead = *subject.get(at)?;
+    let width = match lead {
+        _ if !unicode => 1,
+        0xf0.. => 4,
+        0xe0.. => 3,
+        0xc0.. => 2,
+        _ => 1,
+    };
+    Some(at + width)
 }
 
 /// Let PCRE2 try nonempty alternatives before advancing the search. As on
@@ -467,10 +532,9 @@ fn first_match(
     prog: &Pcre2Program,
     nonempty: Option<&Pcre2Program>,
     subject: &[u8],
-    subject_str: Option<&str>,
     locs: &mut pcre2::bytes::CaptureLocations,
     opts: &RunOptions,
-) -> Result<Option<Spans>, RunResult> {
+) -> Result<Option<Spans>, Settled> {
     let start = opts.offset;
     let mut spans = if opts.notempty {
         let Some(ne) = nonempty else {
@@ -495,7 +559,7 @@ fn first_match(
         if opts.anchored {
             return Ok(None);
         }
-        let Some(next) = next_char_pos(subject, subject_str, start, prog.unicode) else {
+        let Some(next) = next_char_pos(subject, start, prog.unicode) else {
             return Ok(None);
         };
         match spans_at(prog, subject, locs, next)? {
@@ -516,15 +580,23 @@ pub(super) fn run_selected(
     prog: &Pcre2Program,
     nonempty: Option<&Pcre2Program>,
     subject: &[u8],
-    subject_str: Option<&str>,
     opts: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
-    if opts.match_limit == Some(0) {
-        return Ok(RunResult::MatchLimit);
-    }
-    if opts.match_limit_recursion == Some(0) {
-        return Ok(RunResult::MatchLimitRecursion);
+    if opts.match_limit == Some(0) || opts.match_limit_recursion == Some(0) {
+        // PCRE2 checks the subject's UTF-8 and the start offset before it
+        // counts any limit, so those errors win over a zero limit.
+        if prog.unicode
+            && std::str::from_utf8(subject)
+                .map_or(true, |subject| !subject.is_char_boundary(opts.offset))
+        {
+            return Err(WorkerFailure::Badarg);
+        }
+        return Ok(if opts.match_limit == Some(0) {
+            RunResult::MatchLimit
+        } else {
+            RunResult::MatchLimitRecursion
+        });
     }
     let spec = resolve_spec(&opts.capture_spec, prog);
     let mut locs = prog.regex.capture_locations();
@@ -543,7 +615,7 @@ pub(super) fn run_selected(
             let spans = match spans_at(prog, subject, &mut locs, pos) {
                 Ok(Some(s)) => s,
                 Ok(None) => break,
-                Err(limit_res) => return Ok(limit_res),
+                Err(settled) => return settled,
             };
             let Some((start, end)) = spans[0] else { break };
             if super::selected::capture_capacity(count)
@@ -561,7 +633,7 @@ pub(super) fn run_selected(
                 output.push(captures);
             }
             if empty {
-                match next_char_pos(subject, subject_str, end, prog.unicode) {
+                match next_char_pos(subject, end, prog.unicode) {
                     Some(next) => pos = next,
                     None => break,
                 }
@@ -580,10 +652,18 @@ pub(super) fn run_selected(
             }
         });
     }
-    let spans = match first_match(prog, nonempty, subject, subject_str, &mut locs, opts) {
+    let spans = match first_match(prog, nonempty, subject, &mut locs, opts) {
+        Ok(Some(s))
+            if opts
+                .firstline_limit
+                .zip(s[0])
+                .is_some_and(|(limit, (start, _))| start > limit) =>
+        {
+            return Ok(RunResult::Nomatch);
+        }
         Ok(Some(s)) => s,
         Ok(None) => return Ok(RunResult::Nomatch),
-        Err(limit_res) => return Ok(limit_res),
+        Err(settled) => return settled,
     };
     if super::selected::capture_capacity(count)
         .is_some_and(|capacity| participating(&spans) > capacity)
@@ -609,24 +689,26 @@ pub(super) fn run_selected(
 // Capture shaping
 // ---------------------------------------------------------------------------
 
-/// Resolve `{capture, all_names}` to the concrete sorted-name `Named` spec (or
+/// Resolve `{capture, all_names}` to one key per sorted name-table entry (or
 /// `None` for a pattern with no named groups), mirroring
-/// `super::resolve_capture_spec`. Other specs pass through.
+/// `super::resolve_capture_spec`. Under `dupnames` a repeated name is one
+/// by-name key; otherwise each entry keeps its own group index, as OTP's
+/// `erl_bif_re.c` builds the specification. Other specs pass through.
 fn resolve_spec<'a>(spec: &'a CaptureSpec, prog: &Pcre2Program) -> Cow<'a, CaptureSpec> {
     match spec {
-        CaptureSpec::AllNames => {
-            if prog.sorted_names.is_empty() {
-                Cow::Owned(CaptureSpec::None)
-            } else {
-                Cow::Owned(CaptureSpec::Named(
-                    prog.sorted_names
-                        .iter()
-                        .cloned()
-                        .map(CaptureKey::Name)
-                        .collect(),
-                ))
-            }
-        }
+        CaptureSpec::AllNames if prog.names.is_empty() => Cow::Owned(CaptureSpec::None),
+        CaptureSpec::AllNames if prog.dupnames => Cow::Owned(CaptureSpec::Named(
+            prog.sorted_names()
+                .into_iter()
+                .map(CaptureKey::Name)
+                .collect(),
+        )),
+        CaptureSpec::AllNames => Cow::Owned(CaptureSpec::Named(
+            prog.names
+                .iter()
+                .map(|&(_, index)| CaptureKey::Index(index))
+                .collect(),
+        )),
         other => Cow::Borrowed(other),
     }
 }
@@ -681,10 +763,17 @@ fn build_captures(
         CaptureSpec::Named(keys) => {
             for key in keys {
                 let span = match key {
-                    CaptureKey::Name(name) => prog
-                        .name_to_index
-                        .get(name)
-                        .and_then(|indices| indices.iter().find_map(|&i| span_of(i))),
+                    CaptureKey::Name(name) => {
+                        let mut entries = prog.names.iter().filter(|(entry, _)| entry == name);
+                        // Without the `dupnames` option OTP looks a repeated
+                        // name (an inline `(?J)`) up as a unique substring,
+                        // which fails, so it reports the name as unset.
+                        if prog.dupnames || entries.clone().nth(1).is_none() {
+                            entries.find_map(|&(_, index)| span_of(index))
+                        } else {
+                            None
+                        }
+                    }
                     CaptureKey::Index(index) => span_of(*index),
                 };
                 results.push(capture(span));
@@ -708,8 +797,7 @@ mod tests {
     ) {
         let program = compile(source, &flags)
             .unwrap_or_else(|_| panic!("fixture compilation failed: {source}"));
-        let result =
-            run_selected(&program, None, subject, None, &options, None).expect("engine result");
+        let result = run_selected(&program, None, subject, &options, None).expect("engine result");
         let capture = |capture: &Capture| {
             let span = capture.span.unwrap_or((0, 0));
             match capture.ty {
