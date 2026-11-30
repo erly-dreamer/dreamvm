@@ -65,7 +65,8 @@ fn live_dashboard_os_data_page_renders() {
     let out = curl_get(port, &ca_pem, "/dashboard/os_mon");
     let body = String::from_utf8_lossy(&out.stdout);
     let err = String::from_utf8_lossy(&out.stderr);
-    let head = &body[..body.len().min(4000)];
+    // Cut on a character boundary: the lossy body can hold multibyte text.
+    let head: String = body.chars().take(4000).collect();
     assert!(
         out.status.success(),
         "GET /dashboard/os_mon failed (exit {:?}).\nerr:{err}\nbody(head):{head}",

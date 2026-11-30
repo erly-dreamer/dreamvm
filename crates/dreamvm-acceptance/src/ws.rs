@@ -525,7 +525,7 @@ impl WsClient {
         Ok(WsFrame { opcode, payload })
     }
 
-    /// Read frames until `pred` returns true. The whole search, not each read,
+    /// Read text frames until `pred` returns true (other frames are skipped). The whole search, not each read,
     /// shares one [`SEARCH_DEADLINE`]; it also stops after `budget` frames.
     ///
     /// # Errors
@@ -545,9 +545,14 @@ impl WsClient {
                 .read_frame(remaining)
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
-            let text = frame.text();
-            if pred(&text) {
-                return Ok(text.into_owned());
+            // Only a text data frame with strictly valid UTF-8 can match.
+            if frame.opcode != WsOpcode::Text {
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(&frame.payload)
+                && pred(text)
+            {
+                return Ok(text.to_owned());
             }
         }
         Err(format!(

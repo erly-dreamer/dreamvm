@@ -50,7 +50,7 @@ use std::time::Duration;
 
 mod harness;
 
-use dreamvm_acceptance::ws::PhxMsg;
+use dreamvm_acceptance::ws::{PhxMsg, WsOpcode};
 use harness::start_single_daemon_no_dist_with_acceptance_app;
 use harness::tls_client::{WsClient, https_get, ws_connect};
 
@@ -90,9 +90,17 @@ async fn read_until(
             .read_frame(remaining)
             .await
             .unwrap_or_else(|e| panic!("{label}: WS read frame failed: {e}"));
-        let text = frame.text();
-        if pred(&text) {
-            return text.into_owned();
+        // Only a text data frame with strictly valid UTF-8 can carry a protocol
+        // message; anything else is not the awaited frame.
+        let text = match (frame.opcode, std::str::from_utf8(&frame.payload)) {
+            (WsOpcode::Text, Ok(text)) => text,
+            (opcode, _) => {
+                eprintln!("{label}: skipping a non-text or invalid frame ({opcode:?})");
+                continue;
+            }
+        };
+        if pred(text) {
+            return text.to_owned();
         }
         eprintln!("{label}: not the awaited frame: {text}");
     }

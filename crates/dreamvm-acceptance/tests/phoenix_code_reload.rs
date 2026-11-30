@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod harness;
 
+use dreamvm_acceptance::https::{HttpResponse, parse_http_response};
 use dreamvm_acceptance::prerequisite::unavailable;
 use dreamvm_test::toolchain::free_port;
 
@@ -166,32 +167,64 @@ fn start_server(
     }
 }
 
-fn http_get(port: u16) -> std::io::Result<String> {
+/// One `GET /api/reload`, bounded as a whole by `deadline`: the connect, the
+/// write and every read draw their timeout from the time left, so a stalled
+/// server cannot hold the caller past it. The response is read to EOF and framed
+/// (`Connection: close`), so a truncated one is an error.
+fn http_get(port: u16, deadline: Instant) -> Result<HttpResponse, String> {
+    let left = |what: &str| {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(format!("request deadline passed before {what}"))
+        } else {
+            Ok(left)
+        }
+    };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(250))?;
-    stream.set_read_timeout(Some(Duration::from_secs(20)))?;
-    stream.write_all(
-        b"GET /api/reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
-    )?;
-    let mut response = String::new();
-    stream.read_to_string(&mut response)?;
-    Ok(response)
+    let mut stream =
+        TcpStream::connect_timeout(&address, left("connect")?.min(Duration::from_millis(250)))
+            .map_err(|e| format!("connect: {e}"))?;
+    stream
+        .set_write_timeout(Some(left("write")?))
+        .map_err(|e| format!("write timeout: {e}"))?;
+    stream
+        .write_all(
+            b"GET /api/reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n\r\n",
+        )
+        .map_err(|e| format!("write: {e}"))?;
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        stream
+            .set_read_timeout(Some(left("read")?))
+            .map_err(|e| format!("read timeout: {e}"))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
+    parse_http_response(&raw)
 }
 
 fn wait_for_generation(server: &mut Server, port: u16, generation: &str) {
-    let expected_generation = format!("\"generation\":\"{generation}\"");
-    let expected_resource = format!("\"resource\":\"{generation}\"");
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut last_response = String::new();
     while Instant::now() < deadline {
-        if let Ok(response) = http_get(port) {
-            if response.starts_with("HTTP/1.1 200")
-                && response.contains(&expected_generation)
-                && response.contains(&expected_resource)
-            {
-                return;
+        let request_deadline = deadline.min(Instant::now() + Duration::from_secs(20));
+        match http_get(port, request_deadline) {
+            Ok(response) => {
+                let json: Option<serde_json::Value> = serde_json::from_slice(&response.body).ok();
+                if response.status == 200
+                    && json.as_ref().is_some_and(|j| {
+                        j["generation"] == generation && j["resource"] == generation
+                    })
+                {
+                    return;
+                }
+                last_response = format!("{} {}", response.status, response.body_string());
             }
-            last_response = response;
+            Err(e) => last_response = format!("request failed: {e}"),
         }
         if server
             .child

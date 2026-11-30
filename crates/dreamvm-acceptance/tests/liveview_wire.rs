@@ -26,13 +26,14 @@
 //!
 //! ## Differential oracle
 //!
-//! The asserted shapes are taken from driving the *same* protocol against the
-//! `mise`-pinned OTP 29 + Bandit on the identical acceptance app. The join
-//! reply is `{"status":"ok","response":{"liveview_version":"1.1.30",
+//! The asserted shapes were captured from driving the *same* protocol against
+//! the `mise`-pinned OTP 29 + Bandit on the acceptance app. The join
+//! reply is `{"status":"ok","response":{"liveview_version":"<version>",
 //! "rendered":{"0":"0","1":"1","2":{...},"p":{...},"s":1}}}`; the event reply
 //! is `{"status":"ok","response":{}}` followed by a `diff` push `{"0":"1"}`.
-//! The protocol is deterministic given the same app, so DREAM must produce the
-//! byte-equivalent `rendered` dynamic for the counter and the same diff shape.
+//! The assertions below decode the messages and check only the fields named
+//! there (not the version), so DREAM must produce the same `rendered` dynamic
+//! for the counter and the same diff shape.
 //!
 //! ## Gating
 //!
@@ -177,29 +178,44 @@ fn liveview_socket_join_render_and_event_diff() {
             .expect("liveview: increment event send must succeed");
 
         // The event reply (status ok, empty response) and the diff push can
-        // arrive in either order under the scheduler; accept both.
-        let ev_reply = ws
-            .read_until(16, "liveview-event", |t| {
-                t.contains("\"phx_reply\"") && t.contains(&format!("\"{ev_ref}\""))
-            })
-            .await
-            .expect("liveview event reply");
-        eprintln!("liveview: event reply = {ev_reply}");
-        assert!(
-            ev_reply.contains("\"status\":\"ok\""),
-            "liveview: increment event reply must be status ok; got: {ev_reply}"
+        // arrive in either order under the scheduler, so one receive phase
+        // collects both before either is judged.
+        let deadline = std::time::Instant::now() + dreamvm_acceptance::ws::SEARCH_DEADLINE;
+        let (mut ev_reply, mut diff) = (None, None);
+        for _ in 0..16 {
+            if ev_reply.is_some() && diff.is_some() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let frame = ws
+                .read_frame(remaining)
+                .await
+                .unwrap_or_else(|e| panic!("liveview: event phase read failed: {e}"));
+            let Ok(msg) = frame.phx() else { continue };
+            if msg.is_reply_to(&topic, ev_ref) {
+                ev_reply = Some(msg);
+            } else if msg.topic == topic && msg.event == "diff" {
+                diff = Some(msg);
+            }
+        }
+        let ev_reply = ev_reply.expect("liveview: no event reply within the frame budget");
+        eprintln!("liveview: event reply = {ev_reply:?}");
+        let ev_response = ev_reply
+            .ok_response()
+            .unwrap_or_else(|e| panic!("liveview: increment event must be status ok: {e}"));
+        assert_eq!(
+            *ev_response,
+            serde_json::json!({}),
+            "liveview: increment event reply must carry an empty response"
         );
 
         // The increment broadcasts {:bump, 1} on PubSub; the LiveView's
         // handle_info re-renders and pushes a diff whose dynamic 0 is "1".
-        let diff = ws
-            .read_until(16, "liveview-diff", |t| t.contains("\"diff\""))
-            .await
-            .expect("liveview diff push");
-        eprintln!("liveview: diff push = {diff}");
-        assert!(
-            diff.contains("\"0\":\"1\""),
-            "liveview: counter diff must set dynamic 0 to \"1\" after increment; got: {diff}"
+        let diff = diff.expect("liveview: no diff push for the increment within the frame budget");
+        eprintln!("liveview: diff push = {diff:?}");
+        assert_eq!(
+            diff.payload["0"], "1",
+            "liveview: counter diff on {topic} must set dynamic 0 to \"1\" after increment; got: {diff:?}"
         );
 
         let _ = ws.close().await;

@@ -105,7 +105,7 @@ pub async fn https_get(
 /// than its declared length, a malformed or conflicting `Content-Length`, both
 /// framings at once, or a chunked body without its terminal chunk and trailer
 /// terminator.
-pub(crate) fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
+pub fn parse_http_response(buf: &[u8]) -> Result<HttpResponse, String> {
     if buf.is_empty() {
         return Err(
             "server closed TLS stream without writing any bytes (handshake completed, \
@@ -198,7 +198,9 @@ fn content_length(headers: &[(String, String)]) -> Result<Option<usize>, String>
                 .parse()
                 .map_err(|e| format!("invalid Content-Length {part:?}: {e}"))?;
             if declared.is_some_and(|d| d != len) {
-                return Err(format!("conflicting Content-Length declarations: {value:?}"));
+                return Err(format!(
+                    "conflicting Content-Length declarations: {value:?}"
+                ));
             }
             declared = Some(len);
         }
@@ -287,9 +289,11 @@ mod tests {
         let ok = format!("{}hello", head("Content-Length: 5\r\n"));
         assert_eq!(parse_http_response(ok.as_bytes()).unwrap().body, b"hello");
         let short = format!("{}hel", head("Content-Length: 5\r\n"));
-        assert!(parse_http_response(short.as_bytes())
-            .unwrap_err()
-            .contains("truncated body"));
+        assert!(
+            parse_http_response(short.as_bytes())
+                .unwrap_err()
+                .contains("truncated body")
+        );
     }
 
     #[test]
@@ -303,7 +307,10 @@ mod tests {
             let raw = format!("{}hello", head(bad));
             assert!(parse_http_response(raw.as_bytes()).is_err(), "{bad}");
         }
-        let same = format!("{}hello", head("Content-Length: 5\r\nContent-Length: 5\r\n"));
+        let same = format!(
+            "{}hello",
+            head("Content-Length: 5\r\nContent-Length: 5\r\n")
+        );
         assert_eq!(parse_http_response(same.as_bytes()).unwrap().body, b"hello");
     }
 
@@ -311,7 +318,12 @@ mod tests {
     fn chunked_body_needs_its_terminal_chunk_and_trailer_end() {
         assert_eq!(dechunk(b"3\r\nabc\r\n0\r\n\r\n").unwrap(), b"abc");
         assert_eq!(dechunk(b"3\r\nabc\r\n0\r\nX: y\r\n\r\n").unwrap(), b"abc");
-        for bad in [&b""[..], b"3\r\nabc\r\n", b"3\r\nabc\r\n0\r\n", b"3\r\nabc\r\n0\r\nX: y\r\n"] {
+        for bad in [
+            &b""[..],
+            b"3\r\nabc\r\n",
+            b"3\r\nabc\r\n0\r\n",
+            b"3\r\nabc\r\n0\r\nX: y\r\n",
+        ] {
             assert!(dechunk(bad).is_err(), "{bad:?}");
         }
     }
