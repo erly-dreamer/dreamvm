@@ -1762,3 +1762,52 @@ fn dev_starts_every_rebar3_umbrella_application_and_names_a_failed_start() {
         "a failed application start must be named\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn once_fails_when_a_forced_dependency_build_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let project = tmp.path();
+    std::fs::write(
+        project.join("mix.exs"),
+        "defmodule ForcedDep.MixProject do\n  use Mix.Project\nend\n",
+    )
+    .unwrap();
+    // A Rustler crate that builds only a `cdylib`, which DREAM cannot link.
+    let crate_dir = project.join("deps/legacy_nif/native/legacy_nif");
+    std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"legacy_nif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [lib]\ncrate-type = [\"cdylib\"]\n",
+    )
+    .unwrap();
+    std::fs::write(crate_dir.join("src/lib.rs"), "").unwrap();
+
+    let run = |force: bool| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+        cmd.args(["dev", "--once", "--no-overlay"]);
+        if force {
+            cmd.arg("--force-build");
+        }
+        output_bounded(cmd.arg(project), Duration::from_secs(60))
+    };
+    let forced = run(true);
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    assert!(
+        !forced.status.success(),
+        "a failed forced build must fail:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("legacy_nif") && stderr.contains("rlib"),
+        "{stderr}"
+    );
+
+    // Without `--force-build` the dependency is not built at startup.
+    let plain = run(false);
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+}

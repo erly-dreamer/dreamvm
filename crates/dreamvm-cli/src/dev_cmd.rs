@@ -227,6 +227,9 @@ struct GlobalDevSession {
     work_dir: PathBuf,
     cargo_target_dir: PathBuf,
     registry: Arc<DevReloadRegistry>,
+    /// Libraries the startup prebuild built, by crate manifest, which the
+    /// first `load_nif/2` of each crate loads without running Cargo again.
+    prebuilt: Mutex<HashMap<PathBuf, PathBuf>>,
     last_verdict: Mutex<String>,
     last_error_location: Mutex<Option<(String, usize)>>,
     live_vm: Mutex<Option<LiveVmDevHandle>>,
@@ -366,6 +369,7 @@ fn ensure_global_dev_session(
         work_dir,
         cargo_target_dir,
         registry,
+        prebuilt: Mutex::new(HashMap::new()),
         last_verdict: Mutex::new("initial boot ready".to_owned()),
         last_error_location: Mutex::new(None),
         live_vm: Mutex::new(None),
@@ -478,16 +482,27 @@ pub fn install_dev_hooks_on_core_vm(vm: &VmIsolate) {
                 return None;
             };
 
-            eprintln!(
-                "[dreamvm dev] compiling Rust crate `{}` for `{mod_name}`...",
-                leaf.package_name
-            );
-            match build_dev_leaf_cdylib(
-                &leaf,
-                &session.dream_crates_dir,
-                &session.work_dir,
-                &session.cargo_target_dir,
-            ) {
+            let prebuilt = session
+                .prebuilt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&leaf.manifest_path);
+            let built = match prebuilt {
+                Some(cdylib_path) => Ok(cdylib_path),
+                None => {
+                    eprintln!(
+                        "[dreamvm dev] compiling Rust crate `{}` for `{mod_name}`...",
+                        leaf.package_name
+                    );
+                    build_dev_leaf_cdylib(
+                        &leaf,
+                        &session.dream_crates_dir,
+                        &session.work_dir,
+                        &session.cargo_target_dir,
+                    )
+                }
+            };
+            match built {
                 Ok(cdylib_path) => {
                     match session
                         .registry
@@ -2803,7 +2818,13 @@ fn run_beam_outer(
             Ok(cdylib_path) => match session
                 .registry
                 .load_crate_generation(&leaf.package_name, &cdylib_path)
-            {
+                .inspect(|_| {
+                    session
+                        .prebuilt
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(leaf.manifest_path.clone(), cdylib_path.clone());
+                }) {
                 Ok(report) => {
                     if let Some(ov) = &overlay {
                         ov.clear();
@@ -2835,23 +2856,42 @@ fn run_beam_outer(
     // blocks that load; with `--force-build`, build them now so the load finds
     // an up-to-date build.
     if FORCE_BUILD_PRECOMPILED.load(Ordering::Acquire) {
-        let dependencies = dependency_leaf_crates(root).unwrap_or_else(|err| {
-            eprintln!("dreamvm dev: {err}");
-            Vec::new()
-        });
+        let dependencies = match dependency_leaf_crates(root) {
+            Ok(dependencies) => dependencies,
+            Err(err) => {
+                eprintln!("dreamvm dev: {err}");
+                if args.once {
+                    return ExitCode::FAILURE;
+                }
+                Vec::new()
+            }
+        };
         for leaf in &dependencies {
             eprintln!(
                 "[dreamvm dev] prebuilding dependency Rust crate `{}`...",
                 leaf.package_name
             );
-            let built = build_dev_leaf_cdylib(
+            match build_dev_leaf_cdylib(
                 leaf,
                 &session.dream_crates_dir,
                 &session.work_dir,
                 &session.cargo_target_dir,
-            );
-            for d in built.err().iter().flatten() {
-                eprintln!("  {}:{}:{}: {}", d.file, d.line, d.column, d.message);
+            ) {
+                Ok(cdylib_path) => {
+                    session
+                        .prebuilt
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(leaf.manifest_path.clone(), cdylib_path);
+                }
+                Err(diags) => {
+                    for d in &diags {
+                        eprintln!("  {}:{}:{}: {}", d.file, d.line, d.column, d.message);
+                    }
+                    if args.once {
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
         }
     }
