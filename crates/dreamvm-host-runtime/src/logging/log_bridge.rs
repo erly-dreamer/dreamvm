@@ -124,11 +124,26 @@ pub fn event_for(record: &Record, context: Vec<(String, String)>) -> LogEvent {
 /// Code-generator crates narrate every function they compile at `info`; the IR
 /// of each function is 17 to 28 KiB on stderr per run. Only their warnings and
 /// errors are diagnostics. `DREAMVM_JIT_DUMP_DIR` writes the IR to files on
-/// request. The crate is the target's first `::` segment, so an application
-/// target that merely starts with the same letters is not filtered.
+/// request. The crate is the target's first `::` segment and must name one
+/// of the code generator crates DREAM links, so an application crate with a
+/// similar name is not filtered.
 fn is_code_generator_narration(target: &str, level: LogLevel) -> bool {
     let krate = target.split("::").next().unwrap_or(target);
-    level > LogLevel::Warn && (krate.starts_with("cranelift_") || krate == "regalloc2")
+    level > LogLevel::Warn
+        && matches!(
+            krate,
+            "cranelift_assembler_x64"
+                | "cranelift_bforest"
+                | "cranelift_bitset"
+                | "cranelift_codegen"
+                | "cranelift_control"
+                | "cranelift_entity"
+                | "cranelift_frontend"
+                | "cranelift_module"
+                | "cranelift_native"
+                | "cranelift_object"
+                | "regalloc2"
+        )
 }
 
 impl Log for DreamLogBridge {
@@ -225,7 +240,7 @@ mod tests {
     #[test]
     fn code_generator_narration_is_not_a_diagnostic() {
         assert!(is_code_generator_narration(
-            "cranelift_jit::backend",
+            "cranelift_codegen::context",
             LogLevel::Info
         ));
         assert!(is_code_generator_narration(
@@ -233,7 +248,7 @@ mod tests {
             LogLevel::Debug
         ));
         assert!(!is_code_generator_narration(
-            "cranelift_jit::backend",
+            "cranelift_codegen::context",
             LogLevel::Warn
         ));
         assert!(!is_code_generator_narration(
@@ -242,7 +257,12 @@ mod tests {
         ));
         // Application targets that share a prefix with a compiler crate name
         // are not compiler narration.
-        for target in ["craneliftish::loader", "regalloc_service", "cranelift"] {
+        for target in [
+            "craneliftish::loader",
+            "cranelift_tools::loader",
+            "regalloc_service",
+            "cranelift",
+        ] {
             assert!(
                 !is_code_generator_narration(target, LogLevel::Info),
                 "{target}"

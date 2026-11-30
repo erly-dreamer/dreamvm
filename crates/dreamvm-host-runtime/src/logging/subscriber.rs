@@ -24,9 +24,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
 
@@ -94,16 +95,13 @@ pub fn init(format: Format, default_directive: &str) -> bool {
 /// Returns `true` if this call installed the subscriber, `false` if a global
 /// subscriber was already set (idempotent no-op). Never panics on the
 /// already-set case, so embedders that install their own subscriber are
-/// unaffected, and an already-set subscriber is detected before the file
-/// target is opened, so a declined call creates no file and prints nothing.
+/// unaffected. The file target is opened when the installed subscriber first
+/// writes, so a declined call creates no file and prints nothing.
 ///
 /// Only the `tracing` subscriber is installed. The Rust `log` facade is left
 /// to [`DreamLogBridge`](crate::logging::DreamLogBridge), which forwards
 /// `log` records into the VM backend and on to this subscriber.
 pub fn init_with_target(format: Format, default_directive: &str, file: Option<FileTarget>) -> bool {
-    if tracing::dispatcher::has_been_set() {
-        return false;
-    }
     let filter = build_filter(default_directive);
     let registry = tracing_subscriber::registry().with(filter);
 
@@ -112,7 +110,10 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
     // text.
     let ansi = target.is_none();
     let writer = match target {
-        Some(t) => open_writer(&t),
+        Some(target) => BoxMakeWriter::new(DeferredFile {
+            target,
+            writer: OnceLock::new(),
+        }),
         // Default to STDERR, not stdout: stdout is the running program's output
         // contract (an `escript`/`-eval` result, a compat-tool's emitted bytes),
         // and VM/error logs must never pollute it. This mirrors OTP, which sends
@@ -135,6 +136,23 @@ pub fn init_with_target(format: Format, default_directive: &str, file: Option<Fi
         ),
     };
     result.is_ok()
+}
+
+/// A file target opened on the first write, so only the subscriber that wins
+/// global installation creates the file or reports that it is unwritable.
+struct DeferredFile {
+    target: FileTarget,
+    writer: OnceLock<BoxMakeWriter>,
+}
+
+impl<'a> MakeWriter<'a> for DeferredFile {
+    type Writer = <BoxMakeWriter as MakeWriter<'a>>::Writer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.writer
+            .get_or_init(|| open_writer(&self.target))
+            .make_writer()
+    }
 }
 
 /// Open the resolved [`FileTarget`] into a boxed `MakeWriter`.
@@ -309,6 +327,11 @@ mod tests {
             fn log(&self, _: &log::Record<'_>) {}
             fn flush(&self) {}
         }
+        // A scoped dispatcher that has come and gone leaves the global slot
+        // free.
+        drop(tracing::subscriber::set_default(
+            tracing_subscriber::registry(),
+        ));
         // The runner installs DREAM's `log` bridge before this subscriber; an
         // owned `log` facade must not turn a successful install into `false`.
         log::set_boxed_logger(Box::new(Discard)).expect("first log logger in this process");
