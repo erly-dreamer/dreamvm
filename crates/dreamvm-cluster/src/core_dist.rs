@@ -3630,7 +3630,7 @@ impl CoreDistPeer {
                 let peer_atom = self.peer_link_word(atoms);
                 let mut down_slab = slab;
                 let obj_w = if from_proc.as_atom().is_some() {
-                    // OTP 29.0.5: monitoring `{RegName, PeerNode}` delivers `{RegName, PeerNode}` in `'DOWN'`.
+                    // The pinned OTP: monitoring `{RegName, PeerNode}` delivers `{RegName, PeerNode}` in `'DOWN'`.
                     alloc_slab_tuple(&mut down_slab, &[from_proc, peer_atom])
                 } else if read_external_pid_parts(&down_slab.as_turn_read(), from_proc).is_ok() {
                     from_proc
@@ -3818,7 +3818,7 @@ impl CoreDistPeer {
                     // (`erts_dsig_send_spawn_reply`), so receiving it is traced.
                     let seq_token =
                         tok_w.and_then(|t| parse_seq_token(&slab, t, dir.seq_reset_epoch()));
-                    // Build OTP 29.0.5 4-tuple `{ReplyTag, ReqRef, ok | error, Result}` inside `slab`!
+                    // Build the pinned OTP 4-tuple `{ReplyTag, ReqRef, ok | error, Result}` inside `slab`!
                     let mut reply_slab = slab;
                     let reply_tag_w = match policy.as_ref().and_then(|p| p.reply_tag.as_ref()) {
                         Some(det_tag) => {

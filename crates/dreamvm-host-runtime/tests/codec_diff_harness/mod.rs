@@ -2,7 +2,7 @@
 //!
 //! Compiles an Erlang driver with the pinned `erlc`, boots `VmIsolate`, loads the
 //! driver `.beam`, calls `Module:run/1` with each selector atom on DREAM, and
-//! asserts the returned binary's hex matches the committed OTP 29.0.5 reference.
+//! asserts the returned binary's hex matches the committed the pinned OTP reference.
 
 #![allow(dead_code)]
 
@@ -68,7 +68,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Run a `Probe` on `VmIsolate` (`dreamvm_host_runtime::core_vm::VmIsolate`) against the OTP 29.0.5 reference.
+/// Run a `Probe` on `VmIsolate` (`dreamvm_host_runtime::core_vm::VmIsolate`) against the pinned OTP reference.
 pub fn run_probe_hex(probe: Probe) {
     let Some(otp_root) = support::otp_root(file!()) else {
         return;
@@ -129,7 +129,7 @@ pub fn run_probe_hex(probe: Probe) {
 
     assert!(
         failures.is_empty(),
-        "{} diverged from OTP 29.0.5:\n{}",
+        "{} diverged from the pinned OTP:\n{}",
         probe.diverge_label,
         failures.join("\n")
     );

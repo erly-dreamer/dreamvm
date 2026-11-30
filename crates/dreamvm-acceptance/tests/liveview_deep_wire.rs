@@ -31,7 +31,7 @@
 //! ## Differential contract
 //!
 //! Every asserted shape was captured by running the identical protocol against
-//! OTP 29.0.5 + Bandit on the pinned acceptance app. DREAM must produce the
+//! The pinned OTP + Bandit on the pinned acceptance app. DREAM must produce the
 //! same event types, the same status fields, and the same wire array structure.
 //! Payload content that depends on dynamic state (timestamps, pids) is
 //! shape-checked, not byte-matched.
@@ -166,7 +166,7 @@ async fn lv_join(
 /// After a successful phx_join on the LV socket, send phx_leave and assert
 /// the server acknowledges with phx_reply status "ok".
 ///
-/// OTP 29.0.5 / Phoenix 1.8.7 / Bandit oracle:
+/// The pinned OTP / Phoenix 1.8.7 / Bandit oracle:
 ///   send:  ["4","6","lv:<id>","phx_leave",{}]
 ///   recv:  ["4","6","lv:<id>","phx_reply",{"response":{},"status":"ok"}]
 ///
@@ -238,7 +238,7 @@ fn liveview_phx_leave_acknowledged() {
 /// ref), Phoenix LV V2 protocol bundles the events into the `phx_reply`
 /// response's `diff.e` array -- NOT a separate server-push frame.
 ///
-/// OTP 29.0.5 oracle wire shape (handle_event path):
+/// The pinned OTP oracle wire shape (handle_event path):
 /// phx_reply:
 /// {"response":{"diff":{"e":[["push-echo",{"echoed":"hello-from-test"}]]}},"status":"ok"}
 ///
@@ -326,7 +326,7 @@ fn liveview_push_event_in_reply_diff_e_key() {
 /// When `push_event/3` is called from a `handle_info` callback (no client ref),
 /// Phoenix LV V2 sends a separate "diff" push frame with null ref.
 ///
-/// OTP 29.0.5 oracle wire shape (handle_info path):
+/// The pinned OTP oracle wire shape (handle_info path):
 ///   [join_ref, null, "lv:<id>", "diff", {"e":[["server-push",{"from_server":"sv1"}]]}]
 ///
 /// No phx_reply is sent in this case -- only the server-initiated diff push.
@@ -410,7 +410,7 @@ fn liveview_push_event_server_push_diff_frame() {
 /// a push_event in the same handle_event callback. Both must appear in a
 /// single phx_reply diff.
 ///
-/// OTP 29.0.5 oracle: after sending push_and_bump, a phx_reply arrives:
+/// The pinned OTP oracle: after sending push_and_bump, a phx_reply arrives:
 ///   {"response":{"diff":{"0":"1","e":[["push-and-bump",{"n":1}]]}},"status":"ok"}
 ///
 /// The "0" key is the counter diff and "e" is the push_event events array.
@@ -500,7 +500,7 @@ fn liveview_push_event_and_diff_in_single_reply() {
 /// When a LiveView process crashes (deliberate `raise`), the LV channel server
 /// must push a `phx_error` frame to the client.
 ///
-/// OTP 29.0.5 oracle:
+/// The pinned OTP oracle:
 ///   ["join_ref", null, "lv:<id>", "phx_error", {}]
 ///
 /// The second element is null (server-initiated), and the payload is an empty
@@ -575,7 +575,7 @@ fn liveview_phx_error_on_crash() {
 /// The LiveView JS client periodically sends a heartbeat by joining the
 /// "phoenix" topic. The server must reply with phx_reply status "ok".
 ///
-/// OTP 29.0.5 oracle:
+/// The pinned OTP oracle:
 ///   send:  [null, "hb1", "phoenix", "heartbeat", {}]
 ///   recv:  [null, "hb1", "phoenix", "phx_reply", {"response":{},"status":"ok"}]
 ///
@@ -642,7 +642,7 @@ fn liveview_heartbeat_acknowledged() {
 /// After a successful phx_join on the /socket UserSocket (PingChannel topic),
 /// send phx_leave and assert the server acknowledges.
 ///
-/// OTP 29.0.5 oracle:
+/// The pinned OTP oracle:
 ///   send:  ["jref1","lref1","ping:test","phx_leave",{}]
 ///   recv:  ["jref1","lref1","ping:test","phx_reply",{"response":{},"status":"ok"}]
 ///
@@ -716,7 +716,7 @@ fn channel_phx_leave_acknowledged() {
 // ---------------------------------------------------------------------------
 
 /// Verify the full `rendered` payload structure from the initial phx_join.
-/// OTP 29.0.5 oracle for PageLive:
+/// The pinned OTP oracle for PageLive:
 ///   {
 ///     "0": "0",          -- counter dynamic (mount default)
 ///     "1": "1",          -- present-count dynamic
@@ -819,7 +819,7 @@ fn liveview_rendered_diff_structure() {
 /// `presence_diff` handle_info, re-renders the present-count, and pushes a
 /// diff whose "1" dynamic (present-count) increments by 1.
 ///
-/// OTP 29.0.5 oracle: after connecting a second WS:
+/// The pinned OTP oracle: after connecting a second WS:
 ///   diff push on WS-1: {"1": "2"}  -- present-count from 1 to 2
 ///   (order: "1" is the second dynamic slot in PageLive's render/1)
 ///

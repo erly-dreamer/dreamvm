@@ -1,5 +1,5 @@
 //! End-to-end OS subprocess (`{spawn_executable, ...}`, `packet: 2`, `exit_status`),
-//! `nouse_stdio`, `stderr_to_stdout`, `line`, `eof`, `closed`, and OTP 29.0.5 differential suite
+//! `nouse_stdio`, `stderr_to_stdout`, `line`, `eof`, `closed`, and the pinned OTP differential suite
 //! for `dreamvm_bif_io::core_port_host`.
 
 use std::process::{Command, Stdio};
@@ -445,7 +445,7 @@ fn parse_open_port_raw_terms_and_otp_differential() {
     let msgs = wait_for_msgs(&mut owner, &dir, &mut wheel, 2, Duration::from_secs(2));
     assert!(msgs.len() >= 2);
 
-    // OTP 29.0.5 differential oracle check for `{spawn_executable, "/bin/echo"}` with `exit_status`.
+    // The pinned OTP differential oracle check for `{spawn_executable, "/bin/echo"}` with `exit_status`.
     if let Some(otp) = discover_otp() {
         let erl = otp.executable("erl").unwrap();
         let out = Command::new(erl)
@@ -551,7 +551,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
     assert_eq!(info.input_bytes, 10);
     host.close_port(line_port, host.atoms.normal).unwrap();
 
-    // Verify directly against live OTP 29.0.5 `erl`!
+    // Verify directly against live the pinned OTP `erl`!
     if let Some(otp) = discover_otp() {
         let erl = otp.executable("erl").unwrap();
         let out = Command::new(erl)

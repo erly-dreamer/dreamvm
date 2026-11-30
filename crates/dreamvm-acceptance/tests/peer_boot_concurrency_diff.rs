@@ -28,7 +28,7 @@
 //! One `dreamvm` daemon (the origin) runs a test-compiled driver that calls
 //! `peer:start_link/1` for a default-dist child and reports whether the child
 //! connected back: the call returns `{ok, Pid, Node}` and the origin's
-//! `erlang:nodes()` then lists the child node. This is what OTP 29.0.5 does for
+//! `erlang:nodes()` then lists the child node. This is what the pinned OTP does for
 //! the same call (`{ok, Pid, Node}`, child a real connected node).
 //!
 //! # Self-skip convention

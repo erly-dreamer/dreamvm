@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Differential & integration tests for `dreamvm-bif-file::core_file` against pinned OTP 29.0.5.
+//! Differential & integration tests for `dreamvm-bif-file::core_file` against pinned OTP.
 
 use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
@@ -74,14 +74,14 @@ fn alloc_atom_list(ctx: &mut BifCtx<'_>, atoms: &AtomTable, names: &[&str]) -> R
 #[test]
 fn core_file_full_lifecycle_and_otp29_posix_parity() {
     let otp = OtpInstallation::discover().expect("discover OTP installation");
-    otp.require_pinned_version().expect("pinned OTP 29.0.5");
+    otp.require_pinned_version().expect("pinned OTP");
 
     let dir = tempfile::tempdir().unwrap();
     let otp_probe = dir.path().join("otp_probe.bin");
     let dream_a = dir.path().join("dream_a.bin");
     let dream_b = dir.path().join("dream_b.bin");
 
-    // 1. Differential oracle in OTP 29.0.5 `prim_file`
+    // 1. Differential oracle in the pinned OTP `prim_file`
     let otp_stdout = run_erl_eval(
         &otp,
         &format!(
@@ -280,7 +280,7 @@ fn call_file_ret(
 #[test]
 fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
     let otp = OtpInstallation::discover().expect("discover OTP installation");
-    otp.require_pinned_version().expect("pinned OTP 29.0.5");
+    otp.require_pinned_version().expect("pinned OTP");
 
     let dir = tempfile::tempdir().unwrap();
     let probe = dir.path().join("cal.bin");
@@ -294,7 +294,7 @@ fn core_file_otp29_name2native_loader_eisdir_ipread_and_resource_reclaim() {
     )
     .unwrap();
 
-    // 1. Live OTP 29.0.5 oracle for internal_name2native, eisdir,
+    // 1. Live the pinned OTP oracle for internal_name2native, eisdir,
     //    read_file_info {time, bogus} ordering, altname, and ipread_s32bu_p32bu.
     let otp_stdout = run_erl_eval(
         &otp,

@@ -520,7 +520,7 @@ fn p_printable_range_is_latin1_by_default() {
 
 #[test]
 fn tp_under_default_printable_range_is_also_latin1() {
-    // Verified against OTP 29.0.5: `~tp` formats with `encoding => unicode`,
+    // Verified against the pinned OTP: `~tp` formats with `encoding => unicode`,
     // but `io_lib_pretty::printable_list/4`'s unicode clause defers to
     // `io_lib:printable_list/1` -> `io:printable_range/0`, which is `latin1`
     // by default (the `unicode` codepoint range is reached only under

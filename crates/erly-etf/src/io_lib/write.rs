@@ -1206,7 +1206,7 @@ mod tests {
     // prints `#Fun<`, the defining module atom, `.`, `fe->old_index`, `.`,
     // `fe->old_uniq`, `>`. The wire NEW_FUN_EXT OldIndex/OldUniq fields
     // (decode.rs:711-713) carry exactly those values. `~p` and `~w` render
-    // identically. Differential against OTP 29.0.5:
+    // identically. Differential against the pinned OTP:
     // `io:format("~p",[fun(X)->X+N end])` -> `#Fun<clop.42.130099583>`.
     #[test]
     fn local_closure_renders_otp_module_index_uniq() {
@@ -1238,7 +1238,7 @@ mod tests {
     // under the Unicode range but not under Latin-1. OTP's `io_lib_pretty.erl`
     // only consults the range for the `t`-modified controls (`~tp`), and plain
     // `~p` is always Latin-1 regardless of the host range. Differential against
-    // OTP 29.0.5 `io_lib:format`:
+    // The pinned OTP `io_lib:format`:
     //   +pc unicode, "~tp", [[20013]]  -> "\"中\""  (codepoints [34,20013,34])
     //   +pc latin1,  "~tp", [[20013]]  -> "[20013]"
     //   +pc unicode, "~p",  [[20013]]  -> "[20013]" (plain ~p ignores the range)

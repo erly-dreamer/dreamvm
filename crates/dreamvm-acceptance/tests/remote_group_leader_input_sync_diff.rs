@@ -304,7 +304,7 @@ fn remote_group_leader_input_is_synchronous_like_c_beam() {
     );
 
     println!(
-        "remote group-leader io:get_line: 3/3 probes match C BEAM (OTP 29.0.5) -- \
+        "remote group-leader io:get_line: 3/3 probes match C BEAM (pinned OTP) -- \
          data (charlist routed back), eof (genuine remote eof), err ({{error,_}} returned as value)."
     );
 }

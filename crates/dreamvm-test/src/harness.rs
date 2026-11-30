@@ -1389,7 +1389,7 @@ fn parse_atom(name: &str) -> Result<erly_symbols::Atom, ParseError> {
 ///
 /// A `<<"...">>` string segment is a sequence of default-sized (8-bit) binary
 /// segments, so each character contributes its low byte. Verified on the pinned
-/// OTP 29.0.5: `<<"é">>` is `<<233>>` and `<<"\377">>` is `<<255>>`. The source
+/// The pinned OTP: `<<"é">>` is `<<233>>` and `<<"\377">>` is `<<255>>`. The source
 /// file's `utf8` encoding decides how bytes become characters; it does not make
 /// the segment itself UTF-8, which is what `<<"é"/utf8>>` (`<<195,169>>`) asks
 /// for.

@@ -1,5 +1,5 @@
 //! Differential oracle for the `erlang:trace/3` flag-atom surface against
-//! OTP 29.0.5 (ADR 0008).
+//! The pinned OTP (ADR 0008).
 //!
 //! Exercises `dreamvm_core_exec::trace_ops::flags`, which defines:
 //!   1. which atoms `erlang:trace/3` accepts in its `FlagList` (anything

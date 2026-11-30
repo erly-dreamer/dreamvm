@@ -1,4 +1,4 @@
-//! Pinned OTP 29.0.5 ML-DSA cross-verification evidence.
+//! Pinned the pinned OTP ML-DSA cross-verification evidence.
 //!
 //! The fixtures contain real OTP public/private encodings and OTP signatures.
 //! The selected RustCrypto provider verifies OTP signatures and signs with OTP

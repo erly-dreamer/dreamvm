@@ -1,4 +1,4 @@
-//! OTP 29.0.5 differential & zip-bomb test suite for `dreamvm_etf::core_wire`.
+//! The pinned OTP differential & zip-bomb test suite for `dreamvm_etf::core_wire`.
 
 use std::process::{Command, Stdio};
 
@@ -165,7 +165,7 @@ fn otp_differential_compressed_and_minor_version_and_deterministic() {
         assert_eq!(cur.raw(), RawWord::NIL);
     });
 
-    // 2. `minor_version: 1` vs `minor_version: 2` byte-for-byte differential against OTP 29.0.5.
+    // 2. `minor_version: 1` vs `minor_version: 2` byte-for-byte differential against the pinned OTP.
     let mv_atom = RawWord::atom(atoms.intern("hello_latin1"));
     let (mv_tup, _) = owner
         .with_heap_mut(|h| {
@@ -209,10 +209,16 @@ fn otp_differential_compressed_and_minor_version_and_deterministic() {
         &otp,
         "erlang:term_to_binary({hello_latin1, 3.25}, [{minor_version, 2}])",
     );
-    assert_eq!(mv1_bytes, otp_mv1, "minor_version=1 must match OTP 29.0.5");
-    assert_eq!(mv2_bytes, otp_mv2, "minor_version=2 must match OTP 29.0.5");
+    assert_eq!(
+        mv1_bytes, otp_mv1,
+        "minor_version=1 must match the pinned OTP"
+    );
+    assert_eq!(
+        mv2_bytes, otp_mv2,
+        "minor_version=2 must match the pinned OTP"
+    );
 
-    // 3. `deterministic` map encoding byte-for-byte match against OTP 29.0.5.
+    // 3. `deterministic` map encoding byte-for-byte match against the pinned OTP.
     let ka = RawWord::atom(atoms.intern("alpha"));
     let kz = RawWord::atom(atoms.intern("zeta"));
     let k1 = RawWord::small(1);
@@ -248,7 +254,7 @@ fn otp_differential_compressed_and_minor_version_and_deterministic() {
     );
     assert_eq!(
         det_bytes, otp_det,
-        "deterministic map must match OTP 29.0.5"
+        "deterministic map must match the pinned OTP"
     );
 }
 
@@ -492,7 +498,7 @@ fn otp_differential_compressed_levels_used_tail_and_lying_declared_len() {
         assert_eq!(comp.get(1).copied(), Some(TAG_COMPRESSED));
 
         // 2. `[used]` with compressed tag `80` + trailing bytes (`<<Comp/binary, "tail">>`):
-        // verify exact `bytes_consumed` matches live OTP 29.0.5 `binary_to_term(..., [used])`!
+        // verify exact `bytes_consumed` matches live the pinned OTP `binary_to_term(..., [used])`!
         let mut with_tail = comp.clone();
         with_tail.extend_from_slice(b"tail_unused_bytes");
         let hex_with_tail = encode_hex(&with_tail);
@@ -548,7 +554,7 @@ fn otp_differential_compressed_levels_used_tail_and_lying_declared_len() {
         );
 
         // 3. Lying `declared_len = 4` (when actual inflated <= max_decompressed_bytes) -> `BadArg`,
-        // matching OTP 29.0.5 `badarg`, and `declared_len == 0` -> `BadArg`.
+        // matching the pinned OTP `badarg`, and `declared_len == 0` -> `BadArg`.
         let mut lying_small = comp.clone();
         lying_small[2..6].copy_from_slice(&4u32.to_be_bytes());
         assert_eq!(
@@ -589,7 +595,7 @@ fn otp_differential_safe_all_atom_positions_and_known_node_unseen_creation() {
     };
 
     // 1. Known node atom `"known_peer@localhost"` with UNSEEN `creation = 7` MUST SUCCEED
-    // under `[safe]` for `NEW_PID_EXT`, `V4_PORT_EXT`, and `NEWER_REFERENCE_EXT`, matching OTP 29.0.5!
+    // under `[safe]` for `NEW_PID_EXT`, `V4_PORT_EXT`, and `NEWER_REFERENCE_EXT`, matching the pinned OTP!
     let known_ext_cases = [
         // NEW_PID_EXT (88)
         "erlang:term_to_binary(erlang:binary_to_term(<<131, 88, 119, 20, \"known_peer@localhost\", 1:32, 0:32, 7:32>>, [safe]))",
@@ -646,7 +652,7 @@ fn otp_differential_safe_all_atom_positions_and_known_node_unseen_creation() {
     );
     let fun_sz = (unk_new_fun.len() - body_start) as u32;
     unk_new_fun[body_start..body_start + 4].copy_from_slice(&fun_sz.to_be_bytes());
-    // (i) DIST_HEADER (68) must be rejected by `binary_to_term` (both safe and unsafe) per OTP 29.0.5!
+    // (i) DIST_HEADER (68) must be rejected by `binary_to_term` (both safe and unsafe) per the pinned OTP!
     let dist_hdr_frame = b"\x83\x44\x00\x77\x02ok";
 
     let reject_slices: &[&[u8]] = &[
@@ -757,7 +763,7 @@ fn otp_differential_overflow_ptr_bigints_and_local_vs_wide_ext_refs() {
     assert_eq!(otp_v1_reencoded, seed_wire);
 
     // 2. Wide 4-word `HDR_EXTERNAL_ID` reference (`5` `u32` IDs via `erly_bridge`) encodes all 5 words
-    // cleanly in both V1 and V2 and decodes in OTP 29.0.5!
+    // cleanly in both V1 and V2 and decodes in the pinned OTP!
     let peer_atom: Atom = "peer_v4nc@localhost".parse().expect("valid atom");
     let wide_ref =
         ErlyRef::new(peer_atom, 9, &[0x11, 0x22, 0x33, 0x44, 0x55]).expect("5-word erly Ref");

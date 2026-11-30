@@ -637,7 +637,7 @@ pub(crate) fn crypt(
 mod tests {
     use super::*;
 
-    // OTP 29.0.5 deterministic type-1 cipher for the committed RSA-2048 key.
+    // The pinned OTP deterministic type-1 cipher for the committed RSA-2048 key.
     const E_HEX: &str = "010001";
     const N_HEX: &str = "BDB7E80BBEEC6C71D7FECD6ACACDC51BF3B5F49C5B29A32E7FC7DCDFF81C4862\
 13904BAA6DBAF54265785887B64D9981983C27788D5C49FB8262ADE857B3F8A8F\

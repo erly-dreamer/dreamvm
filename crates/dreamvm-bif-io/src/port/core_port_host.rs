@@ -3474,7 +3474,7 @@ pub fn parse_core_open_port_args(
                     if lo == 0 || hi == 0 || lo == usize::MAX || hi == usize::MAX {
                         return Err(CorePortErr::BadOpt);
                     }
-                    // OTP 29.0.5 clamps `Low` to `High` when `Low > High`.
+                    // The pinned OTP clamps `Low` to `High` when `Low > High`.
                     opts.high_watermark = hi;
                     opts.low_watermark = lo.min(hi);
                 } else {

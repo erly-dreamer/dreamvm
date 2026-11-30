@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-/// Deepest zero-based BER recursion depth accepted by pinned OTP 29.0.5.
+/// Deepest zero-based BER recursion depth accepted by pinned OTP.
 ///
 /// OTP's x86_64 NIF stack guard accepts 511 constructed wrappers and rejects
 /// the next child. Since DREAM's parser is iterative, this explicit bound

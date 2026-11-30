@@ -5,7 +5,7 @@
 //! the loaded NIF despite a BEAM stub in the source.
 //! Every hash and cipher returned by `crypto:supports/1` has
 //! a metadata entry. A generated public-MFA differential compares the complete
-//! advertised inventory and every map against pinned OTP 29.0.5.
+//! advertised inventory and every map against pinned OTP.
 //!
 //! ## `cipher_info/1`
 //!

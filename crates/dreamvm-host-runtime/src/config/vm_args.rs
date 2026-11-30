@@ -1725,7 +1725,7 @@ mod tests {
     fn plus_fnu_bad_warning_suffix_pushes_to_unknown() {
         // A `u`/`a` base with a suffix that is not `w|i|e` is rejected: OTP's
         // `case 'u':`/`case 'a':` default arm prints "bad type of warnings ..."
-        // and `erts_usage()`-aborts (verified vs OTP 29.0.5: `erl +fnuz` ->
+        // and `erts_usage()`-aborts (verified vs the pinned OTP: `erl +fnuz` ->
         // "bad type of warnings for wrongly coded filename: z"). DREAM downgrades
         // the abort to the unrecognised-flag warning.
         let args = parse("+fnuz\n");
@@ -1739,7 +1739,7 @@ mod tests {
     fn plus_fnl_carries_no_warning_mode_and_ignores_trailing() {
         // Latin-1 has no wrongly-coded concept: OTP's `case 'l':` sets the
         // encoding WITHOUT reading a suffix and ignores any trailing characters
-        // (verified vs OTP 29.0.5: `erl +fnl`, `+fnlw`, `+fnlx` all report
+        // (verified vs the pinned OTP: `erl +fnl`, `+fnlw`, `+fnlx` all report
         // `latin1`). DREAM matches: the base is Latin1 and no warning mode is
         // carried (the channel is irrelevant for latin1).
         for flag in ["+fnl\n", "+fnlw\n", "+fnlx\n"] {

@@ -63,7 +63,7 @@ pub(crate) fn hash_atoms() -> Vec<Atom> {
     // Mirrors the algorithms wired in the selected hash NIFs
     // (including blake2b, blake2s, md4, shake128, and shake256).
     //
-    // shake128/shake256: OTP 29.0.5 includes both in crypto:supports(hashs).
+    // shake128/shake256: the pinned OTP includes both in crypto:supports(hashs).
     // They are also accepted by crypto:hash/2 (returning 16 / 32-byte defaults)
     // and by crypto:hash_xof/3 (caller-specified length). Probed live; see
     // selected streaming hash and XOF providers for the implementation.
@@ -130,7 +130,7 @@ pub(crate) fn cipher_atoms() -> Vec<Atom> {
     //   aes_{128,192,256}_gcm, sm4_gcm, chacha20_poly1305: GCM
     //   aes_{128,192,256}_ccm, sm4_ccm: CCM
     // OTP's add_cipher_aliases/1 derives generic key-length aliases from
-    // these provider names. OTP 29.0.5 has no generic `aes_ofb` alias.
+    // these provider names. the pinned OTP has no generic `aes_ofb` alias.
     //
     // This list is built directly (no per-atom OnceLock): `supports` is a cold
     // path and `Atom::from_utf8` interns globally, so the atoms are canonical
@@ -366,7 +366,7 @@ pub(crate) fn rsa_opt_atoms() -> Vec<Atom> {
 pub(crate) fn kem_atoms() -> Vec<Atom> {
     // ML-KEM (FIPS 203 post-quantum KEM), backed by `crypto:generate_key(mlkem*,
     // [])` + `crypto:encapsulate_key/2` + `crypto:decapsulate_key/3` in
-    // `mlkem.rs` (RustCrypto `ml-kem`, byte-exact with OTP 29.0.5 -- see the
+    // `mlkem.rs` (RustCrypto `ml-kem`, byte-exact with the pinned OTP -- see the
     // differential KAT in `tests/mlkem_kat.rs`). Matches the three atoms OTP
     // advertises in `crypto:supports(kems)`: mlkem512, mlkem768, mlkem1024.
     //

@@ -1,4 +1,4 @@
-//! End-to-end 2-node `CoreDistPeer` <-> `CoreDistPeer` + OTP 29.0.5 differential suite.
+//! End-to-end 2-node `CoreDistPeer` <-> `CoreDistPeer` + the pinned OTP differential suite.
 
 use std::process::{Command, Stdio};
 
@@ -615,7 +615,7 @@ fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
         .exec
         .heap
         .with_turn_read(spawn_reply_msg, |read, bw| {
-            // OTP 29.0.5 delivers a 4-tuple `{spawn_reply, ReqRef, ok, Pid}`.
+            // The pinned OTP delivers a 4-tuple `{spawn_reply, ReqRef, ok, Pid}`.
             assert_eq!(read.tuple_arity(bw), Some(4));
             assert_eq!(
                 atoms_a
@@ -982,7 +982,7 @@ fn dop_exit_tt_13_18_remote_down_object_fidelity_and_demonitor_gate() {
     actor_b.hot.save_cursor = sc_b;
 
     // 3. Remote `{RegName, PeerNode}` monitor -> unregistered target synthesizes `DOP_MONITOR_P_EXIT`
-    // and delivers `{'DOWN', Ref, process, {RegName, 'tt_b@localhost'}, noproc}` (matching OTP 29.0.5)!
+    // and delivers `{'DOWN', Ref, process, {RegName, 'tt_b@localhost'}, noproc}` (matching the pinned OTP)!
     let reg_mon_ref = CoreDistPeer::alloc_monitor_ref_id();
     let missing_name = atoms_a.intern("missing_remote_srv");
     peer_a

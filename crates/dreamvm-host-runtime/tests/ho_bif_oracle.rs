@@ -1,6 +1,6 @@
 //! Higher-order BIF differential oracle test (ADR 0008).
 //!
-//! Exercises 98 entries against pinned OTP 29.0.5 across the full fun-driven
+//! Exercises 98 entries against pinned OTP across the full fun-driven
 //! `lists` and `maps` surface. The first 40 entries (the `build_vm` /
 //! `ho_bif_oracle` fixture) established baseline coverage of `lists:map/2`,
 //! `foldl/3`, `foldr/3`, `filter/2`, `foreach/2`, `filtermap/2`, `all/2`,
@@ -143,7 +143,7 @@ fn lists_map_empty() {
 }
 
 /// lists:map(fun(X) -> -X end, [1,2,3]) = [-1,-2,-3]
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_map_negate() {
     let mut vm = build_vm();
@@ -160,7 +160,7 @@ fn lists_map_negate() {
 // ---------------------------------------------------------------------------
 
 /// lists:foldl(fun(X, A) -> X+A end, 0, [1,2,3,4]) = 10
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_foldl_sum() {
     let mut vm = build_vm();
@@ -185,7 +185,7 @@ fn lists_foldl_empty() {
 }
 
 /// lists:foldl(fun(X, A) -> X*A end, 1, [1,2,3,4,5]) = 120
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_foldl_product() {
     let mut vm = build_vm();
@@ -198,7 +198,7 @@ fn lists_foldl_product() {
 // ---------------------------------------------------------------------------
 
 /// lists:foldr(fun(X, A) -> X+A end, 0, [1,2,3,4]) = 10
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_foldr_sum() {
     let mut vm = build_vm();
@@ -215,7 +215,7 @@ fn lists_foldr_sum() {
 // ---------------------------------------------------------------------------
 
 /// lists:filter(fun(X) -> X rem 2 == 0 end, [1,2,3,4,5]) = [2,4]
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_filter_evens() {
     let mut vm = build_vm();
@@ -256,7 +256,7 @@ fn lists_filter_all() {
 // ---------------------------------------------------------------------------
 
 /// lists:foreach(fun(X) -> X end, [1,2,3]) = ok
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_foreach_returns_ok() {
     let mut vm = build_vm();
@@ -274,7 +274,7 @@ fn lists_foreach_returns_ok() {
 
 /// lists:filtermap(fun(X) when X rem 2==0 -> {true, X*10}; (_) -> false end, [1,2,3,4,5])
 /// = [20, 40]
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_filtermap_doubles() {
     let mut vm = build_vm();
@@ -291,7 +291,7 @@ fn lists_filtermap_doubles() {
 // ---------------------------------------------------------------------------
 
 /// lists:all(fun(X) -> X > 0 end, [1,2,3]) = true
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_all_true() {
     let mut vm = build_vm();
@@ -320,7 +320,7 @@ fn lists_all_false_short_circuit() {
 // ---------------------------------------------------------------------------
 
 /// lists:any(fun(X) -> X > 2 end, [1,2,3]) = true
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn lists_any_true() {
     let mut vm = build_vm();
@@ -350,7 +350,7 @@ fn lists_any_false() {
 
 /// maps:map(fun(_K, V) -> V*2 end, #{1 => 10, 2 => 20}) = #{1 => 20, 2 => 40}
 /// Fixture returns {maps:get(1,M), maps:get(2,M)} = {20, 40}.
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn maps_map_double_values() {
     let mut vm = build_vm();
@@ -388,7 +388,7 @@ fn maps_map_empty() {
 // ---------------------------------------------------------------------------
 
 /// map_size(maps:filter(fun(_K, V) -> V > 15 end, #{1=>10, 2=>20, 3=>30})) = 2
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn maps_filter_keeps_large() {
     let mut vm = build_vm();
@@ -417,7 +417,7 @@ fn maps_filter_empty_result() {
 // ---------------------------------------------------------------------------
 
 /// maps:fold(fun(_K, V, Acc) -> Acc + V end, 0, #{1=>10, 2=>20, 3=>30}) = 60
-/// OTP 29.0.5 verified.
+/// The pinned OTP verified.
 #[test]
 fn maps_fold_sum_values() {
     let mut vm = build_vm();
@@ -439,7 +439,7 @@ fn maps_fold_empty() {
 
 // ---------------------------------------------------------------------------
 // #54 yieldable native HO BIFs (trap+resume). RESULTS must be byte-identical
-// to OTP 29.0.5 (verified in the fixture comments) -- the migration only
+// to the pinned OTP (verified in the fixture comments) -- the migration only
 // changes WHEN control returns to the scheduler, never WHAT value is produced.
 // These entries pass before and after the trap+resume conversion (the sync
 // fallback and the trap path compute the same values), which is the
@@ -648,7 +648,7 @@ fn maps_iterator2_fun_keys() {
 // EXPANSION: comprehensive lists + maps HO BIF differential coverage.
 //
 // Driven by the `ho_bif_oracle_ext` fixture. Each entry below compares DREAM's
-// output against the OTP 29.0.5 value documented in the fixture (verified via
+// output against the pinned OTP value documented in the fixture (verified via
 // `erlc +deterministic` + `erl -s <mod> <fn>`). Error cases assert on the
 // CLASS + REASON pair (the behaviourally-significant part), which is exactly
 // where a native HO BIF can silently swallow or mis-shape an exception.

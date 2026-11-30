@@ -341,7 +341,7 @@ fn global_name_conflict_matches_c_beam() {
     );
 
     println!(
-        "global name-conflict diff: DREAM matches C BEAM (OTP 29.0.5) on {} keys -- \
+        "global name-conflict diff: DREAM matches C BEAM (pinned OTP) on {} keys -- \
          first register wins (yes), second rejected (no), registry converges to one \
          consistent owner. token: {dream_str}",
         checked.len(),

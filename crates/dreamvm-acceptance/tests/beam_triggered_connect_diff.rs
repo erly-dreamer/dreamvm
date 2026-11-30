@@ -23,7 +23,7 @@
 //!     (matching OTP: an auto-connect that cannot complete is `pang`, never a
 //!     hang).
 //!
-//! These match OTP 29.0.5 exactly (verified against two real `erl` nodes:
+//! These match the pinned OTP exactly (verified against two real `erl` nodes:
 //! `connect_node -> true`, `ping -> pong`, `nodes() -> [peer]`, unreachable
 //! `ping -> pang`).
 //!

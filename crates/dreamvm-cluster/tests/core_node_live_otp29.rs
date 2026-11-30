@@ -1,4 +1,4 @@
-//! Live TCP socket 2-node cluster & real OTP 29.0.5 `erl` differential tests for `CoreDreamNode`.
+//! Live TCP socket 2-node cluster & real the pinned OTP `erl` differential tests for `CoreDreamNode`.
 
 use std::io::{BufRead, BufReader};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -475,7 +475,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
             otp
         }
         Err(err) if err.is_absent() => {
-            eprintln!("skipping OTP 29.0.5 live distribution test: {err}");
+            eprintln!("skipping the pinned OTP live distribution test: {err}");
             return;
         }
         Err(err) => panic!("invalid OTP installation: {err}"),
@@ -561,7 +561,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
     let otp_node_str = tokio::task::spawn_blocking(move || {
         ready_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("OTP 29.0.5 erl node did not become ready")
+            .expect("The pinned OTP erl node did not become ready")
     })
     .await
     .expect("join ready wait");
@@ -598,7 +598,7 @@ async fn core_node_live_otp29_erl_bidirectional_echo_and_monitor_down() {
         rt.node()
             .connect_node(&otp_node_name)
             .await
-            .expect("connect CoreDreamNode -> OTP 29.0.5 erl")
+            .expect("connect CoreDreamNode -> the pinned OTP erl")
     );
     assert!(rt.node().is_connected(&otp_node_name));
     assert!(

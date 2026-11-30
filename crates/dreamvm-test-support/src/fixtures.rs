@@ -96,7 +96,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dirty_cpu_schedulers_online",
     // Exception-surface differential sweep: every auto-generated exception class
     // caught with C:R:Stk, returning {Class, Reason, {M, F, ArgsOrArity}} so the
-    // reason term and top stacktrace frame can be diffed against OTP 29.0.5.
+    // reason term and top stacktrace frame can be diffed against the pinned OTP.
     // Source: sources/exc_sweep.erl.
     "exc_sweep",
     "exceptions",
@@ -335,7 +335,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Map term-ordering differential: size, then keys in ascending term order,
     // then values in ascending key order, driven through `<`, `lists:sort/1`,
     // `ordsets`, `gb_trees`, `gb_sets`, and ETS `ordered_set`. `check/0` compares
-    // `run/0` against the OTP 29.0.5 result the module carries.
+    // `run/0` against the pinned OTP result the module carries.
     "maps_fold_throw_probe",
     // Public prim_tty init/reinit PTY mode differential with compound options.
     "dream_prim_tty_init_probe",
@@ -582,7 +582,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // branch of gen:format_status/4 -- Mod:format_status(Opt, [PDict, State]) is
     // invoked and its return spliced into sys:get_status's Misc as '$status'. The
     // callback scrubs a secret key to 'GONE'. gss_fs2_driver drives get_state /
-    // replace_state / get_status and self-checks against OTP 29.0.5.
+    // replace_state / get_status and self-checks against the pinned OTP.
     "select_arity_test",
     "trim_test",
     "try_catch_test",
@@ -595,7 +595,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Common Test deep-surface suite (groups/skip/ct:fail/comment/config).
     // Common Test deep-surface suite: exercises groups, an explicit `{skip,_}`
     // return, `ct:fail/1`, `ct:comment/1`, init/end callback ordering (asserted
-    // in-band), `ct:get_config`, and `ct:pal`/`ct:log`. OTP 29.0.5 oracle:
+    // in-band), `ct:get_config`, and `ct:pal`/`ct:log`. the pinned OTP oracle:
     // `ct:run_test/1 -> {5,2,{1,0}}` (5 ok, 2 failed, 1 user-skip of 8 cases).
     // Source: sources/deep_SUITE.erl + the deep_SUITE.cfg require-config file.
     "deep_SUITE",
@@ -617,7 +617,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Common Test comprehensive discovery suite: covers all/0, suite/0, groups/0,
     // init/end_per_{suite,group,testcase}, require'd config, ct:pal/ct:log,
     // ct:comment, ct:fail, erlang:error crash, explicit {skip,_} return, a two-case
-    // group, and a per-testcase timetrap override + over-budget case. OTP 29.0.5
+    // group, and a per-testcase timetrap override + over-budget case. the pinned OTP
     // oracle: `ct:run_test/1 -> {5,3,{1,0}}` (5 ok, 3 failed, 1 user-skip of 9
     // cases, exit 1). Source: sources/discovery_SUITE.erl + discovery_SUITE.cfg.
     "discovery_SUITE",
@@ -625,7 +625,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     "dbg_trace_smoke",
     // Port-tracer lifecycle: new_ports default inheritance and birth/close events.
     "trace_port_lifecycle",
-    // OTP behaviour modules (OTP 29.0.5, stdlib-8.0, kernel-11.0.1).
+    // OTP behaviour modules (the pinned OTP, stdlib-8.0, kernel-11.0.1).
     // seq_trace event surface: a single process with an active token + send/receive/
     // print flags self-sends, receives, and prints, so the node-global system seq
     // tracer collects the `{seq_trace, Label, {send|receive|print, ...}}` events.
@@ -866,7 +866,7 @@ pub fn r3_releases_bytes() -> &'static [u8] {
 /// differential. Each variant maps to one `RELEASES` write transition the
 /// `release_handler` state machine produces, captured by
 /// `sources/r4_make_oracle.escript` running the identical lifecycle on the
-/// pinned OTP 29.0.5.
+/// pinned OTP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum R4ReleasesStep {
     /// `[v2 unpacked, v1 permanent]` -- the post-`set_unpacked` / pre-install

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Differential & integration tests for `dreamvm-bif-inet::core_inet` against pinned OTP 29.0.5.
+//! Differential & integration tests for `dreamvm-bif-inet::core_inet` against pinned OTP.
 
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
@@ -108,9 +108,9 @@ fn read_charlist(heap: &RegionOwner, w: RawWord) -> String {
 #[test]
 fn core_inet_loopback_tcp_udp_and_otp29_parity() {
     let otp = OtpInstallation::discover().expect("discover OTP installation");
-    otp.require_pinned_version().expect("pinned OTP 29.0.5");
+    otp.require_pinned_version().expect("pinned OTP");
 
-    // 1. Differential probe against real OTP 29.0.5 `socket` & `net` modules.
+    // 1. Differential probe against real the pinned OTP `socket` & `net` modules.
     let otp_stdout = run_erl_eval(
         &otp,
         concat!(
@@ -445,9 +445,9 @@ fn alloc_test_local_ref(ctx: &mut BifCtx<'_>, ref_id: u64) -> RawWord {
 #[test]
 fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
     let otp = OtpInstallation::discover().expect("discover OTP installation");
-    otp.require_pinned_version().expect("pinned OTP 29.0.5");
+    otp.require_pinned_version().expect("pinned OTP");
 
-    // 1. Live OTP 29.0.5 probe:
+    // 1. Live the pinned OTP probe:
     //    - `socket:accept(L, nowait)` returns `{select, {select_info, accept, SelectRef}}`
     //      and receives `{'$socket', L, select, SelectRef}` when client connects;
     //    - `socket:recv(A, 0, nowait)` + closing `A` from another process delivers

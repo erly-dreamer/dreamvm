@@ -1088,7 +1088,7 @@ fn concurrent_write_concurrency_stress() {
 
 #[test]
 fn otp29_differential_oracle_matches_core_rehost() {
-    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    let otp = OtpInstallation::discover().expect("discover pinned OTP toolchain");
     otp.require_canonical_beam()
         .expect("OTP toolchain meets canonical BEAM requirement");
     let erl = otp.executable("erl").expect("locate erl executable");
@@ -1317,7 +1317,7 @@ fn otp29_differential_oracle_matches_core_rehost() {
 
 #[test]
 fn carbon_remediation_otp29_edge_cases_and_stdlib_internal_bifs() {
-    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    let otp = OtpInstallation::discover().expect("discover pinned OTP toolchain");
     otp.require_canonical_beam()
         .expect("OTP toolchain meets canonical BEAM requirement");
     let erl = otp.executable("erl").expect("locate erl executable");
@@ -2228,7 +2228,7 @@ fn catree_concurrent_ordered_set_and_fast_match_spec_differential_otp29() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let base_ets = Ets::live_bytes();
 
-    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    let otp = OtpInstallation::discover().expect("discover pinned OTP toolchain");
     otp.require_canonical_beam()
         .expect("OTP toolchain meets canonical BEAM requirement");
     let erl = otp.executable("erl").expect("locate erl executable");
@@ -2417,7 +2417,7 @@ fn fresh_eyes_catree_match_spec_and_multi_stripe_insert_regressions_otp29() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let base_ets = Ets::live_bytes();
 
-    let otp = OtpInstallation::discover().expect("discover pinned OTP 29.0.5 toolchain");
+    let otp = OtpInstallation::discover().expect("discover pinned OTP toolchain");
     otp.require_canonical_beam()
         .expect("OTP toolchain meets canonical BEAM requirement");
     let erl = otp.executable("erl").expect("locate erl executable");

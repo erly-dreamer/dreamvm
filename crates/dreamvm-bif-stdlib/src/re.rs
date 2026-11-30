@@ -702,7 +702,7 @@ fn is_extended_whitespace(c: char) -> bool {
 /// `\Q...\E` (it parse-errors on `\Q`).
 ///
 /// Everything between `\Q` and `\E` is a literal string in PCRE2/OTP (probed
-/// OTP 29.0.5: `re:run("a.b","a\\Q.\\Eb",...)` -> `{match,[{0,3}]}`;
+/// The pinned OTP: `re:run("a.b","a\\Q.\\Eb",...)` -> `{match,[{0,3}]}`;
 /// `re:run("a.+b","\\Qa.+b\\E",...)` -> `{match,[{0,4}]}`). Each quoted char is
 /// re-emitted with metacharacter escaping (`escape_regex_meta`). An
 /// unterminated `\Q` (no closing `\E`) quotes to end-of-pattern, matching PCRE.
@@ -1254,7 +1254,7 @@ impl From<fancy_regex::Error> for RegexError {
 /// - Whole-pattern recursion `(?R)` (and the equivalent `(?0)`): `fancy-regex`
 ///   accepts `(?R)` as a token but does NOT recurse, so a balanced-paren
 ///   pattern like `\((?:[^()]|(?R))*\)` matches the wrong span (probed OTP
-///   29.0.5: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`;
+///   The pinned OTP: `re:run("(a(b)c)", "\\((?:[^()]|(?R))*\\)")` -> `{match,[{0,7}]}`;
 ///   fancy-regex yields `{2,3}`, a silent wrong answer). `(?0)` already fails
 ///   to compile in fancy-regex, but is rejected here too so the honest-error
 ///   boundary is explicit rather than incidental. Subroutine calls (`(?1)`,
@@ -1663,7 +1663,7 @@ fn captures_nothing(spec: &CaptureSpec) -> bool {
 }
 
 /// Reject empty matches inside the engine so it can backtrack to a nonempty
-/// alternative at the same position. OTP 29.0.5 `erl_bif_re.c::parse_options`
+/// alternative at the same position. the pinned OTP `erl_bif_re.c::parse_options`
 /// distinguishes NOTEMPTY from NOTEMPTY_ATSTART. The latter rejects empties
 /// only at the initial search offset; later empty matches remain admissible.
 fn find_match<'t>(
@@ -1731,7 +1731,7 @@ pub(crate) struct RunOptions {
     /// `notempty` -- a match whose whole-match (group 0) span is EMPTY is
     /// rejected; the engine keeps scanning forward for the first NON-empty
     /// match (OTP `erl_bif_re.c` maps it to `PCRE2_NOTEMPTY`). Probed against
-    /// OTP 29.0.5: `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}` (skips
+    /// The pinned OTP: `re:run("baa","a*",[notempty])` -> `{match,[{1,2}]}` (skips
     /// the empty match at offset 0), `re:run("abc","x*",[notempty])` ->
     /// `nomatch` (no non-empty match exists).
     pub(crate) notempty: bool,
@@ -2042,7 +2042,7 @@ mod tests {
     // -- Named backreferences -------------------------------------------------
     // PCRE/OTP accept several backref spellings; `fancy-regex` only reads the
     // `\k<name>` / `\k'name'` / numbered / relative forms natively, so the
-    // brace forms are translated. Ground truth (OTP 29.0.5):
+    // brace forms are translated. Ground truth (the pinned OTP):
     //   re:run("hello hello","(?<w>\\w+) \\g{w}",[{capture,first,list}])
     //     -> {match,["hello hello"]}
     // and identically for \k{w}, \k<w>, \k'w', (?P=w).
@@ -2125,7 +2125,7 @@ mod tests {
     /// whenever the participating twin is the earlier one. DREAM resolves
     /// through its own pattern-derived table instead.
     ///
-    /// OTP 29.0.5:
+    /// The pinned OTP:
     /// `re:run("ab", "(?<x>a)|(?<x>b)", [dupnames, {capture,[x],list}])`
     /// -> `{match, ["a"]}`.
     #[test]

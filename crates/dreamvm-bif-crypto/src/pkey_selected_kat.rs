@@ -1,4 +1,4 @@
-//! Pinned OTP 29.0.5 PSS verification vectors from the retired raw BIF tests.
+//! Pinned the pinned OTP PSS verification vectors from the retired raw BIF tests.
 //! These exercise the selected private sign/verify backend without recreating
 //! a second dispatch table. The public BEAM wrapper is covered separately.
 

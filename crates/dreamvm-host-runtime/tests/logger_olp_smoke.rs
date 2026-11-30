@@ -2,7 +2,7 @@
 //!
 //! ## What is verified
 //!
-//! 1. **`logger_olp.beam` loading**: the OTP 29.0.5 `logger_olp.beam` (a
+//! 1. **`logger_olp.beam` loading**: the pinned OTP `logger_olp.beam` (a
 //!    `gen_server` implementing the kernel overload-protection loop) loads
 //!    into DREAM's `dreamvm-core-code` loader without error.
 //!
@@ -68,7 +68,7 @@ fn logger_olp_beam_loads_cleanly() {
     let atoms = AtomTable::with_bootstrap();
     let bytes = dreamvm_test_support::fixtures::fixture_bytes("otp/logger_olp");
     load_beam_module(bytes, &atoms)
-        .expect("otp/logger_olp.beam (OTP 29.0.5) must load into dreamvm-core-code cleanly");
+        .expect("otp/logger_olp.beam (pinned OTP) must load into dreamvm-core-code cleanly");
 }
 
 #[test]

@@ -26,7 +26,7 @@
 //!   {2,20}: 20*6=120 -> [120, 60]
 //!   {3,30}: 30*6=180 -> [180, 120, 60]
 //!
-//! ## OTP verification (OTP 29.0.5)
+//! ## OTP verification (the pinned OTP)
 //!
 //!   erl -noshell -eval \
 //!     "OT=ets:new(o,[ordered_set]),IT=ets:new(i,[ordered_set]),

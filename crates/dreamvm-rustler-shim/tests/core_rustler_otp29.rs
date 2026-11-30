@@ -987,7 +987,7 @@ fn etf_to_binary_binary_to_term_and_phash2_match_otp29_oracle() {
         .expect("with_bif_ctx");
 
     let hex_in = bytes_to_hex(&etf_bytes);
-    // Ask OTP 29.0.5 to decode DREAM's ETF bytes, compute `erlang:phash2/1`, and build a reply ETF
+    // Ask the pinned OTP to decode DREAM's ETF bytes, compute `erlang:phash2/1`, and build a reply ETF
     // containing a brand-new atom `otp29_unseen_atom_xyz` so we can also test `safe` vs `trusted`!
     let erl_script = format!(
         "Bin = binary:decode_hex(<<\"{hex_in}\">>), \
@@ -1004,7 +1004,7 @@ fn etf_to_binary_binary_to_term_and_phash2_match_otp29_oracle() {
     let otp_phash: u32 = otp_hash_str.parse().expect("u32 phash2");
     assert_eq!(
         dream_phash, otp_phash,
-        "Term::hash_phash2 must match canonical OTP 29.0.5 erlang:phash2/1"
+        "Term::hash_phash2 must match canonical the pinned OTP erlang:phash2/1"
     );
 
     let mut otp_etf_with_trailer = hex_to_bytes(reply_hex);
@@ -1200,7 +1200,7 @@ mod serde_tests {
             })
             .expect("with_bif_ctx");
 
-        // Verify in canonical OTP 29.0.5 that `SerdePetProfile` encoded as a true Elixir struct map
+        // Verify in canonical OTP that `SerdePetProfile` encoded as a true Elixir struct map
         // (`:__struct__ => :'Elixir.CoreSerde.PetProfile'`, `:note => :nil`, `:status => {:ok, 200}`)!
         let hex = bytes_to_hex(&etf_bytes);
         let otp_check = run_canonical_otp_eval(&format!(

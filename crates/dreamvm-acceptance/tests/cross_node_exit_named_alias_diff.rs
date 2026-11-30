@@ -1,9 +1,9 @@
 //! Cross-node `exit/2` (DOP_EXIT2) 2-node differential against a real C BEAM
-//! peer (OTP 29.0.5), over the [`ClusterLab`] [`NodeKind::CBeam`] path -- NAMED
+//! peer (the pinned OTP), over the [`ClusterLab`] [`NodeKind::CBeam`] path -- NAMED
 //! and ALIASED exit targets, in BOTH directions (DREAM->C and C->DREAM).
 //!
 //! One real `dreamvm-cli daemon` (DREAM) and one real `erl -name` C BEAM node
-//! (the pinned mise OTP 29.0.5 `erl`) boot on a shared embedded EPMD. `cluster
+//! (the pinned mise-pinned OTP `erl`) boot on a shared embedded EPMD. `cluster
 //! rpc` then drives a committed driver module (`xnode_exit_driver.erl`, on both
 //! nodes' code paths) on EITHER node over the real dist wire and compares
 //! DREAM's observable result to the genuine C BEAM oracle's. The probes return
@@ -22,7 +22,7 @@
 //!     at a process ALIAS minted on the peer. The aliased target traps the exit
 //!     and reports the same two observables. (`exit/2` accepts a process alias
 //!     as its target in OTP 24+; a `{Name, Node}` tuple instead raises badarg --
-//!     verified against OTP 29.0.5 -- which is why the "named" leg resolves the
+//!     verified against the pinned OTP -- which is why the "named" leg resolves the
 //!     name to a pid rather than passing a name tuple to exit/2.)
 //!
 //!   - `cross_node_priority_kill_matches_cbeam`: the exiting node does
@@ -36,7 +36,7 @@
 //! directions. The C BEAM oracle is additionally pinned to the recorded OTP
 //! 29.0.5 shape so a broken-both-ways match cannot pass silently.
 //!
-//! OTP 29.0.5 oracle (both directions):
+//! The pinned OTP oracle (both directions):
 //!   - `{exit_named_probe, true, custom_named_reason}`
 //!   - `{exit_alias_probe, true, custom_alias_reason}`
 //!
@@ -262,7 +262,7 @@ fn cross_node_exit_named_alias_matches_cbeam() {
 /// trapping priority alias each die with `killed`, which the process linked to
 /// the victim sees.
 ///
-/// OTP 29.0.5 oracle: `{kill_probe, Trap, Via, killed}` for every leg.
+/// The pinned OTP oracle: `{kill_probe, Trap, Via, killed}` for every leg.
 #[test]
 #[ignore = "2-node DREAM + real C BEAM peer daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn cross_node_priority_kill_matches_cbeam() {

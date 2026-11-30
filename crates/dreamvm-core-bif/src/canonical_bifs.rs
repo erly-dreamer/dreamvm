@@ -22,7 +22,7 @@
 //! [`CANONICAL_BIFS`] is the full `bif.tab` set (bif + ubif + hbif) plus the
 //! three special cases, sorted by `(module, function, arity)` for binary
 //! search. Every entry was verified `is_builtin = true` against the live
-//! `mise.toml`-pinned OTP emulator (29.0.5); the set has no false members.
+//! `mise.toml`-pinned OTP emulator; the set has no false members.
 //!
 //! ## Regenerating
 //!
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn erlang_implemented_stdlib_are_not_members() {
         // OTP implements these in Erlang, not as C BIFs -- is_builtin/3 = false.
-        // (Differential-verified against OTP 29.0.5; surfaced by xref.)
+        // (Differential-verified against the pinned OTP; surfaced by xref.)
         assert!(!is_canonical_bif("erlang", "binary_to_integer", 1));
         assert!(!is_canonical_bif("erlang", "binary_to_integer", 2));
         assert!(!is_canonical_bif("erlang", "list_to_integer", 1));

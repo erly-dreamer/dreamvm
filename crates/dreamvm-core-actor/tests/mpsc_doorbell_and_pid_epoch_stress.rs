@@ -13,7 +13,7 @@
 //!    and single-home `SchedulerDoorbell` wakeups.
 //! 4. Active `connect_owner` Home 0 -> Home 3 concurrent race proof (2,000 transfers, 0 stranded
 //!    packets) + cross-scheduler `set_active_mode` wakeup guarantee.
-//! 5. Differential oracle verification against `OTP 29.0.5` (`mise exec -- erl`).
+//! 5. Differential oracle verification against `the pinned OTP` (`mise exec -- erl`).
 
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

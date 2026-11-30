@@ -2,7 +2,7 @@
 //!
 //! Drives an ordinary (non-LiveView) Plug/Phoenix JSON API on a single
 //! dist-less DREAM daemon and differentially confirms a cluster of common
-//! Phoenix/Elixir runtime features against C BEAM (OTP 29.0.5). Every feature
+//! Phoenix/Elixir runtime features against C BEAM (the pinned OTP). Every feature
 //! below produces the identical JSON shape on C BEAM (captured in this test's
 //! assertions):
 //!

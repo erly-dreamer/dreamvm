@@ -840,7 +840,7 @@ fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential
         })
         .unwrap();
 
-    // 2. Differential check against live OTP 29.0.5 `erl` for `BsCreateBin` with `HDR_BIG_INT`
+    // 2. Differential check against live the pinned OTP `erl` for `BsCreateBin` with `HDR_BIG_INT`
     // integer, float, and size operands!
     let erl_out = run_erl(
         "Id = fun(X) -> X end, \
@@ -1077,7 +1077,7 @@ fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_ot
     assert!(zzz < aaa);
 
     // 1. Mixed FlatMap (`<= 32` keys) with `[1.0, zzz, aaa]` vs compound `[{aaa, 1}, {zzz, 1}]`
-    // verified against OTP 29.0.5 `erl` AND `bif_map_get` lookup!
+    // verified against the pinned OTP `erl` AND `bif_map_get` lookup!
     let mut owner = RegionOwner::with_capacity(1024, 64);
     let (top_keys_raw, get_z, get_a, compound_keys_raw) = owner
         .with_bif_ctx(|ctx| {

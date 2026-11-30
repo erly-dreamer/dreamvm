@@ -3713,7 +3713,7 @@ mod tests {
     /// makes `erl -name n` exit 1 on a box whose `resolv.conf` carries `search`
     /// but no `domain`.
     ///
-    /// Verified against the pinned OTP (29.0.5) with `ERL_INET_ETC_DIR` pointed
+    /// Verified against the pinned OTP with `ERL_INET_ETC_DIR` pointed
     /// at each shape: with `domain example.test`, `erl -name n` boots
     /// `n@test-host.example.test`; with `search example.test` alone it
     /// exits 1 with `{'EXIT', nodistribution}` having run no user code.

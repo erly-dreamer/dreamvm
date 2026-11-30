@@ -5364,8 +5364,8 @@ mod tests {
     use super::*;
 
     fn otp_code_path() -> CodePath {
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-            .expect("pinned OTP 29.0.5 required");
+        let otp =
+            dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP required");
         otp.require_canonical_beam().expect("canonical C BEAM");
         let mut dirs = Vec::new();
         for app in [
@@ -5436,8 +5436,8 @@ mod tests {
     #[cfg(feature = "jit")]
     #[test]
     fn core_vm_evals_otp29_expressions_and_io_across_interp_and_jit() {
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-            .expect("pinned OTP 29.0.5 required");
+        let otp =
+            dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP required");
         otp.require_canonical_beam().expect("canonical C BEAM");
         for use_jit in [false, true] {
             let mut vm = VmIsolate::new();
@@ -5473,8 +5473,8 @@ mod tests {
     #[cfg(feature = "jit")]
     #[test]
     fn core_vm_boots_elixir_1_20_3_and_compiles_defmodule_across_interp_and_jit() {
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-            .expect("pinned OTP 29.0.5 required");
+        let otp =
+            dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP required");
         otp.require_canonical_beam().expect("canonical C BEAM");
         let elixir = dreamvm_test::toolchain::ElixirInstallation::discover()
             .expect("pinned Elixir 1.20.3 required");
@@ -5566,8 +5566,8 @@ mod tests {
     #[cfg(feature = "jit")]
     #[test]
     fn core_vm_multi_os_thread_pool_runs_parallel_actors_and_elixir_jit() {
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-            .expect("pinned OTP 29.0.5 required");
+        let otp =
+            dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP required");
         otp.require_canonical_beam().expect("canonical C BEAM");
         let elixir = dreamvm_test::toolchain::ElixirInstallation::discover()
             .expect("pinned Elixir 1.20.3 required");
@@ -5625,8 +5625,8 @@ mod tests {
     #[cfg(feature = "jit")]
     #[test]
     fn core_vm_boot_noshell_io_format_jit() {
-        let otp = dreamvm_test::toolchain::OtpInstallation::discover()
-            .expect("pinned OTP 29.0.5 required");
+        let otp =
+            dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP required");
         otp.require_canonical_beam().expect("canonical C BEAM");
 
         let mut vm = VmIsolate::with_config(VmIsolateConfig {

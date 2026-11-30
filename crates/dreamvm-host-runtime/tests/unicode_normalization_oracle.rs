@@ -2,7 +2,7 @@
 //!
 //! Drives DREAM through the `unicode` / `unicode_util` / `string`
 //! normalization surface and asserts byte/codepoint-exact equality with
-//! pinned OTP 29.0.5 (Unicode 17.0 -- `unicode_util:spec_version()` is
+//! pinned OTP (Unicode 17.0 -- `unicode_util:spec_version()` is
 //! `{17,0}`). Every expected value below was captured from OTP via
 //! `mise exec -- escript`; if DREAM diverges, fix DREAM, not the value.
 //!
@@ -140,7 +140,7 @@ fn assert_norm(vm: &TestVm, label: &str, m: &str, f: &str, args: &[Term], expect
     let got_e = to_expect(&got);
     assert_eq!(
         got_e, expected,
-        "[{label}] {m}:{f} diverged from OTP 29.0.5 (Unicode 17.0)"
+        "[{label}] {m}:{f} diverged from the pinned OTP (Unicode 17.0)"
     );
 }
 
@@ -156,7 +156,7 @@ fn list(items: &[i64]) -> Expect {
 /// A bump here means the committed `unicode_util.beam` fixture drifted from
 /// the pinned OTP; regenerate fixtures and re-verify every case below.
 ///
-/// OTP 29.0.5: `unicode_util:spec_version()` -> `{17,0}`.
+/// The pinned OTP: `unicode_util:spec_version()` -> `{17,0}`.
 #[test]
 fn spec_version_is_unicode_17_0() {
     let vm = build_vm();
@@ -175,7 +175,7 @@ fn spec_version_is_unicode_17_0() {
 // ---------------------------------------------------------------------------
 
 /// e + combining acute (U+0065 U+0301) composes to precomposed é (U+00E9).
-/// OTP 29.0.5: `unicode:characters_to_nfc_list([16#65,16#301])` -> `[233]`.
+/// The pinned OTP: `unicode:characters_to_nfc_list([16#65,16#301])` -> `[233]`.
 #[test]
 fn nfc_list_composes_e_acute() {
     let vm = build_vm();
@@ -190,7 +190,7 @@ fn nfc_list_composes_e_acute() {
 }
 
 /// NFC binary output is the UTF-8 encoding of é.
-/// OTP 29.0.5: `unicode:characters_to_nfc_binary([16#65,16#301])` -> `<<195,169>>`.
+/// The pinned OTP: `unicode:characters_to_nfc_binary([16#65,16#301])` -> `<<195,169>>`.
 #[test]
 fn nfc_binary_composes_e_acute() {
     let vm = build_vm();
@@ -205,7 +205,7 @@ fn nfc_binary_composes_e_acute() {
 }
 
 /// NFC binary from a UTF-8 binary input (not a codepoint list).
-/// OTP 29.0.5: `unicode:characters_to_nfc_binary(<<16#65,16#CC,16#81>>)` -> `<<195,169>>`.
+/// The pinned OTP: `unicode:characters_to_nfc_binary(<<16#65,16#CC,16#81>>)` -> `<<195,169>>`.
 #[test]
 fn nfc_binary_from_utf8_binary_input() {
     let vm = build_vm();
@@ -220,7 +220,7 @@ fn nfc_binary_from_utf8_binary_input() {
 }
 
 /// Singleton: ANGSTROM SIGN (U+212B) composes to A-with-ring-above (U+00C5).
-/// OTP 29.0.5: `unicode:characters_to_nfc_list([16#212B])` -> `[197]`.
+/// The pinned OTP: `unicode:characters_to_nfc_list([16#212B])` -> `[197]`.
 #[test]
 fn nfc_singleton_angstrom_to_a_ring() {
     let vm = build_vm();
@@ -236,7 +236,7 @@ fn nfc_singleton_angstrom_to_a_ring() {
 
 /// Hangul composition (algorithmic): L jamo + V jamo (U+1100 U+1161)
 /// composes to the LV syllable GA (U+AC00).
-/// OTP 29.0.5: `unicode:characters_to_nfc_list([16#1100,16#1161])` -> `[44032]`.
+/// The pinned OTP: `unicode:characters_to_nfc_list([16#1100,16#1161])` -> `[44032]`.
 #[test]
 fn nfc_hangul_lv_composition() {
     let vm = build_vm();
@@ -254,7 +254,7 @@ fn nfc_hangul_lv_composition() {
 /// reorders to cedilla-before-acute, then composes a+cedilla to U+00E1... wait,
 /// it composes a+acute -> á (U+00E1) leaving the cedilla. The OTP-canonical
 /// NFC result is `[225, 807]` (á + combining cedilla).
-/// OTP 29.0.5: `unicode:characters_to_nfc_list([16#61,16#301,16#327])` -> `[225,807]`.
+/// The pinned OTP: `unicode:characters_to_nfc_list([16#61,16#301,16#327])` -> `[225,807]`.
 #[test]
 fn nfc_reorder_then_compose() {
     let vm = build_vm();
@@ -271,7 +271,7 @@ fn nfc_reorder_then_compose() {
 /// Vietnamese stacked marks compose to a single precomposed codepoint.
 /// e + circumflex(ccc=230) + dot-below(ccc=220): the dot-below sorts first
 /// (lower ccc), then the whole sequence composes to U+1EC7 (e-circumflex-dot).
-/// OTP 29.0.5: `unicode:characters_to_nfc_list([16#65,16#302,16#323])` -> `[7879]`.
+/// The pinned OTP: `unicode:characters_to_nfc_list([16#65,16#302,16#323])` -> `[7879]`.
 #[test]
 fn nfc_vietnamese_stacked_marks_compose() {
     let vm = build_vm();
@@ -290,7 +290,7 @@ fn nfc_vietnamese_stacked_marks_compose() {
 // ---------------------------------------------------------------------------
 
 /// Precomposed é (U+00E9) decomposes to e + combining acute.
-/// OTP 29.0.5: `unicode:characters_to_nfd_list([16#E9])` -> `[101,769]`.
+/// The pinned OTP: `unicode:characters_to_nfd_list([16#E9])` -> `[101,769]`.
 #[test]
 fn nfd_list_decomposes_e_acute() {
     let vm = build_vm();
@@ -305,7 +305,7 @@ fn nfd_list_decomposes_e_acute() {
 }
 
 /// NFD binary output is the UTF-8 of the decomposed sequence.
-/// OTP 29.0.5: `unicode:characters_to_nfd_binary([16#E9])` -> `<<101,204,129>>`.
+/// The pinned OTP: `unicode:characters_to_nfd_binary([16#E9])` -> `<<101,204,129>>`.
 #[test]
 fn nfd_binary_decomposes_e_acute() {
     let vm = build_vm();
@@ -320,7 +320,7 @@ fn nfd_binary_decomposes_e_acute() {
 }
 
 /// Singleton ANGSTROM decomposes (canonically) to A + combining ring above.
-/// OTP 29.0.5: `unicode:characters_to_nfd_list([16#212B])` -> `[65,778]`.
+/// The pinned OTP: `unicode:characters_to_nfd_list([16#212B])` -> `[65,778]`.
 #[test]
 fn nfd_singleton_angstrom_decomposes() {
     let vm = build_vm();
@@ -335,7 +335,7 @@ fn nfd_singleton_angstrom_decomposes() {
 }
 
 /// Hangul LV syllable GA (U+AC00) decomposes to L + V jamo.
-/// OTP 29.0.5: `unicode:characters_to_nfd_list([16#AC00])` -> `[4352,4449]`.
+/// The pinned OTP: `unicode:characters_to_nfd_list([16#AC00])` -> `[4352,4449]`.
 #[test]
 fn nfd_hangul_lv_decomposes() {
     let vm = build_vm();
@@ -350,7 +350,7 @@ fn nfd_hangul_lv_decomposes() {
 }
 
 /// Hangul LVT syllable (U+D4DB) decomposes to L + V + T jamo.
-/// OTP 29.0.5: `unicode:characters_to_nfd_list([16#D4DB])` -> `[4369,4465,4534]`.
+/// The pinned OTP: `unicode:characters_to_nfd_list([16#D4DB])` -> `[4369,4465,4534]`.
 #[test]
 fn nfd_hangul_lvt_decomposes() {
     let vm = build_vm();
@@ -366,7 +366,7 @@ fn nfd_hangul_lvt_decomposes() {
 
 /// Canonical reordering: a + acute(ccc=230) + cedilla(ccc=202) reorders to
 /// a + cedilla + acute (lower ccc first), no composition under NFD.
-/// OTP 29.0.5: `unicode:characters_to_nfd_list([16#61,16#301,16#327])` -> `[97,807,769]`.
+/// The pinned OTP: `unicode:characters_to_nfd_list([16#61,16#301,16#327])` -> `[97,807,769]`.
 #[test]
 fn nfd_canonical_reorder_by_combining_class() {
     let vm = build_vm();
@@ -382,7 +382,7 @@ fn nfd_canonical_reorder_by_combining_class() {
 
 /// Vietnamese precomposed U+1EC7 decomposes to e + dot-below + circumflex
 /// (dot-below ccc=220 sorts before circumflex ccc=230).
-/// OTP 29.0.5: `unicode:characters_to_nfd_list([16#1EC7])` -> `[101,803,770]`.
+/// The pinned OTP: `unicode:characters_to_nfd_list([16#1EC7])` -> `[101,803,770]`.
 #[test]
 fn nfd_vietnamese_stacked_marks_reorder() {
     let vm = build_vm();
@@ -418,7 +418,7 @@ fn nfd_string_with_multiple_accents() {
 // ---------------------------------------------------------------------------
 
 /// NFKC of the fi ligature (U+FB01) is the two-char "fi".
-/// OTP 29.0.5: `unicode:characters_to_nfkc_list([16#FB01])` -> `[102,105]`.
+/// The pinned OTP: `unicode:characters_to_nfkc_list([16#FB01])` -> `[102,105]`.
 #[test]
 fn nfkc_fi_ligature_to_fi() {
     let vm = build_vm();
@@ -433,7 +433,7 @@ fn nfkc_fi_ligature_to_fi() {
 }
 
 /// NFKC binary form of the fi ligature.
-/// OTP 29.0.5: `unicode:characters_to_nfkc_binary([16#FB01])` -> `<<102,105>>`.
+/// The pinned OTP: `unicode:characters_to_nfkc_binary([16#FB01])` -> `<<102,105>>`.
 #[test]
 fn nfkc_binary_fi_ligature() {
     let vm = build_vm();
@@ -448,7 +448,7 @@ fn nfkc_binary_fi_ligature() {
 }
 
 /// NFKD of superscript two (U+00B2) is the digit "2".
-/// OTP 29.0.5: `unicode:characters_to_nfkd_list([16#B2])` -> `[50]`.
+/// The pinned OTP: `unicode:characters_to_nfkd_list([16#B2])` -> `[50]`.
 #[test]
 fn nfkd_superscript_two_to_digit() {
     let vm = build_vm();
@@ -463,7 +463,7 @@ fn nfkd_superscript_two_to_digit() {
 }
 
 /// NFKC of FULLWIDTH LATIN CAPITAL A (U+FF21) is "A".
-/// OTP 29.0.5: `unicode:characters_to_nfkc_list([16#FF21])` -> `[65]`.
+/// The pinned OTP: `unicode:characters_to_nfkc_list([16#FF21])` -> `[65]`.
 #[test]
 fn nfkc_fullwidth_a_to_ascii() {
     let vm = build_vm();
@@ -478,7 +478,7 @@ fn nfkc_fullwidth_a_to_ascii() {
 }
 
 /// NFKC of ROMAN NUMERAL NINE (U+2168) is the two-char "IX".
-/// OTP 29.0.5: `unicode:characters_to_nfkc_list([16#2168])` -> `[73,88]`.
+/// The pinned OTP: `unicode:characters_to_nfkc_list([16#2168])` -> `[73,88]`.
 #[test]
 fn nfkc_roman_numeral_nine_to_ix() {
     let vm = build_vm();
@@ -494,7 +494,7 @@ fn nfkc_roman_numeral_nine_to_ix() {
 
 /// The long compatibility decomposition: ARABIC LIGATURE SALLALLAHOU ALAYHE
 /// WASALLAM (U+FDFA) expands to an 18-codepoint sequence under NFKC.
-/// OTP 29.0.5: `length(unicode:characters_to_nfkc_list([16#FDFA]))` -> `18`.
+/// The pinned OTP: `length(unicode:characters_to_nfkc_list([16#FDFA]))` -> `18`.
 #[test]
 fn nfkc_fdfa_long_ligature_expands_to_18() {
     let vm = build_vm();
@@ -528,7 +528,7 @@ fn to_graphemes_zwj_emoji_is_one_cluster() {
 }
 
 /// Two regional indicators form ONE flag grapheme cluster.
-/// OTP 29.0.5: `string:to_graphemes([16#1F1F8,16#1F1EA])` -> `[[127480,127466]]`.
+/// The pinned OTP: `string:to_graphemes([16#1F1F8,16#1F1EA])` -> `[[127480,127466]]`.
 #[test]
 fn to_graphemes_regional_indicators_form_flag() {
     let vm = build_vm();
@@ -564,7 +564,7 @@ fn to_graphemes_combining_marks_cluster_with_base() {
 // ---------------------------------------------------------------------------
 
 /// é (precomposed) and "e + combining acute" are equal under NFC normalization.
-/// OTP 29.0.5: `string:equal([16#E9],[16#65,16#301],false,nfc)` -> `true`.
+/// The pinned OTP: `string:equal([16#E9],[16#65,16#301],false,nfc)` -> `true`.
 #[test]
 fn equal_nfc_precomposed_matches_decomposed() {
     let vm = build_vm();
@@ -584,7 +584,7 @@ fn equal_nfc_precomposed_matches_decomposed() {
 }
 
 /// The same pair under NFD normalization is also equal.
-/// OTP 29.0.5: `string:equal([16#E9],[16#65,16#301],false,nfd)` -> `true`.
+/// The pinned OTP: `string:equal([16#E9],[16#65,16#301],false,nfd)` -> `true`.
 #[test]
 fn equal_nfd_precomposed_matches_decomposed() {
     let vm = build_vm();
@@ -604,7 +604,7 @@ fn equal_nfd_precomposed_matches_decomposed() {
 }
 
 /// Without normalization the same pair is NOT equal (the baseline contrast).
-/// OTP 29.0.5: `string:equal([16#E9],[16#65,16#301])` -> `false`.
+/// The pinned OTP: `string:equal([16#E9],[16#65,16#301])` -> `false`.
 #[test]
 fn equal_plain_precomposed_differs_from_decomposed() {
     let vm = build_vm();
@@ -803,13 +803,13 @@ fn gc_clusters_crlf_and_combining_marks() {
     assert_eq!(
         got,
         vec![vec![13, 10], vec![65, 768, 768], vec![66]],
-        "gc clustering diverged from OTP 29.0.5"
+        "gc clustering diverged from the pinned OTP"
     );
 }
 
 /// `unicode_util:cp/1` codepoint iterator over a UTF-8 binary returns the
 /// codepoints one at a time, recombining multi-byte sequences.
-/// OTP 29.0.5: stepping `cp` over the UTF-8 of `[65,233,128105,20013]`
+/// The pinned OTP: stepping `cp` over the UTF-8 of `[65,233,128105,20013]`
 ///   recovers `[65,233,128105,20013]`.
 #[test]
 fn cp_iterates_utf8_binary_codepoints() {
@@ -821,7 +821,7 @@ fn cp_iterates_utf8_binary_codepoints() {
     assert_eq!(
         got,
         vec![65, 233, 128105, 20013],
-        "cp diverged from OTP 29.0.5"
+        "cp diverged from the pinned OTP"
     );
 }
 
@@ -847,7 +847,7 @@ fn is_whitespace_codepoint_boundary() {
         assert_eq!(
             got,
             Expect::Atom(if expect { "true" } else { "false" }.to_owned()),
-            "is_whitespace({cp:#x}) diverged from OTP 29.0.5"
+            "is_whitespace({cp:#x}) diverged from the pinned OTP"
         );
     }
 }
@@ -884,7 +884,7 @@ fn titlecase_uses_title_specific_mapping() {
         &run_terms(&vm, "unicode_util", "titlecase", &[cps(&[0x1F88])])
             .expect("titlecase prosgegrammeni"),
     );
-    assert_eq!(got, vec![8072], "titlecase diverged from OTP 29.0.5");
+    assert_eq!(got, vec![8072], "titlecase diverged from the pinned OTP");
 }
 
 /// `unicode_util:casefold/1` of the fi ligature folds to "fi" and the
@@ -915,7 +915,7 @@ fn casefold_folds_ligature_and_capital_sharp_s() {
 // ---------------------------------------------------------------------------
 
 /// NFKC of ff ligature (U+FB00) decomposes to "ff".
-/// OTP 29.0.5: `unicode:characters_to_nfkc_list([16#FB00])` -> `[102,102]`.
+/// The pinned OTP: `unicode:characters_to_nfkc_list([16#FB00])` -> `[102,102]`.
 #[test]
 fn nfkc_ff_ligature_to_ff() {
     let vm = build_vm();
@@ -930,7 +930,7 @@ fn nfkc_ff_ligature_to_ff() {
 }
 
 /// NFKC of ffl ligature (U+FB03) decomposes to "ffl".
-/// OTP 29.0.5: `unicode:characters_to_nfkc_list([16#FB03])` -> `[102,102,105]`.
+/// The pinned OTP: `unicode:characters_to_nfkc_list([16#FB03])` -> `[102,102,105]`.
 #[test]
 fn nfkc_ffl_ligature_to_ffl() {
     let vm = build_vm();
@@ -946,7 +946,7 @@ fn nfkc_ffl_ligature_to_ffl() {
 
 /// NFKD of O with double acute (U+0150): compatibility decomposition yields
 /// O (U+004F) + combining double acute (U+030B, ccc=230).
-/// OTP 29.0.5: `unicode:characters_to_nfkd_list([16#0150])` -> `[79,779]`.
+/// The pinned OTP: `unicode:characters_to_nfkd_list([16#0150])` -> `[79,779]`.
 #[test]
 fn nfkd_o_double_acute_decomposes() {
     let vm = build_vm();
@@ -972,7 +972,7 @@ fn nfkd_o_double_acute_decomposes() {
 // `encoding_to_bom/1`.
 
 /// UTF-8 BOM: `<<239,187,191>>` -> `{utf8, 3}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<239,187,191>>)` -> `{utf8,3}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<239,187,191>>)` -> `{utf8,3}`.
 #[test]
 fn bom_to_encoding_utf8_bom() {
     let vm = build_vm();
@@ -993,7 +993,7 @@ fn bom_to_encoding_utf8_bom() {
 }
 
 /// UTF-32 big-endian BOM: `<<0,0,254,255>>` -> `{{utf32,big}, 4}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<0,0,254,255>>)` -> `{{utf32,big},4}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<0,0,254,255>>)` -> `{{utf32,big},4}`.
 #[test]
 fn bom_to_encoding_utf32_be() {
     let vm = build_vm();
@@ -1023,7 +1023,7 @@ fn bom_to_encoding_utf32_be() {
 }
 
 /// UTF-32 little-endian BOM: `<<255,254,0,0>>` -> `{{utf32,little}, 4}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<255,254,0,0>>)` -> `{{utf32,little},4}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<255,254,0,0>>)` -> `{{utf32,little},4}`.
 #[test]
 fn bom_to_encoding_utf32_le() {
     let vm = build_vm();
@@ -1052,7 +1052,7 @@ fn bom_to_encoding_utf32_le() {
 }
 
 /// UTF-16 big-endian BOM: `<<254,255>>` -> `{{utf16,big}, 2}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<254,255>>)` -> `{{utf16,big},2}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<254,255>>)` -> `{{utf16,big},2}`.
 #[test]
 fn bom_to_encoding_utf16_be() {
     let vm = build_vm();
@@ -1081,7 +1081,7 @@ fn bom_to_encoding_utf16_be() {
 }
 
 /// UTF-16 little-endian BOM: `<<255,254>>` -> `{{utf16,little}, 2}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<255,254>>)` -> `{{utf16,little},2}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<255,254>>)` -> `{{utf16,little},2}`.
 #[test]
 fn bom_to_encoding_utf16_le() {
     let vm = build_vm();
@@ -1110,7 +1110,7 @@ fn bom_to_encoding_utf16_le() {
 }
 
 /// No BOM: `<<65,66,67>>` -> `{latin1, 0}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<"ABC">>)` -> `{latin1,0}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<"ABC">>)` -> `{latin1,0}`.
 #[test]
 fn bom_to_encoding_no_bom_returns_latin1_zero() {
     let vm = build_vm();
@@ -1131,7 +1131,7 @@ fn bom_to_encoding_no_bom_returns_latin1_zero() {
 }
 
 /// Empty binary: `<<>>` -> `{latin1, 0}`.
-/// OTP 29.0.5: `unicode:bom_to_encoding(<<>>)` -> `{latin1,0}`.
+/// The pinned OTP: `unicode:bom_to_encoding(<<>>)` -> `{latin1,0}`.
 #[test]
 fn bom_to_encoding_empty_returns_latin1_zero() {
     let vm = build_vm();
@@ -1148,7 +1148,7 @@ fn bom_to_encoding_empty_returns_latin1_zero() {
 
 /// `encoding_to_bom/1` for all standard encodings.
 ///
-/// OTP 29.0.5:
+/// The pinned OTP:
 ///   `encoding_to_bom(utf8)` -> `<<239,187,191>>`
 ///   `encoding_to_bom(unicode)` -> `<<239,187,191>>`
 ///   `encoding_to_bom(utf16)` -> `<<254,255>>`
@@ -1195,7 +1195,7 @@ fn encoding_to_bom_all_encodings() {
         assert_eq!(
             to_expect(&got),
             Expect::Bin(expected_bytes.to_vec()),
-            "encoding_to_bom({label}) diverged from OTP 29.0.5"
+            "encoding_to_bom({label}) diverged from the pinned OTP"
         );
     }
 }
@@ -1207,7 +1207,7 @@ fn encoding_to_bom_all_encodings() {
 /// Extended `unicode_util:is_whitespace/1` matrix covering all the Unicode
 /// whitespace categories.
 ///
-/// OTP 29.0.5 (Unicode 17.0): codepoints in categories Zs/Zl/Zp plus ASCII
+/// The pinned OTP (Unicode 17.0): codepoints in categories Zs/Zl/Zp plus ASCII
 /// control whitespace (0009-000D) and NEL (0085) are whitespace. FEFF (BOM /
 /// ZWNBSP) and ZWSP (200B) are NOT whitespace even though they are
 /// space-adjacent in tables.
@@ -1252,7 +1252,7 @@ fn is_whitespace_extended_matrix() {
         let got_bool = matches!(to_expect(&got), Expect::Atom(ref s) if s == "true");
         assert_eq!(
             got_bool, expected,
-            "is_whitespace({cp:#x}) diverged from OTP 29.0.5 (expected {expected})"
+            "is_whitespace({cp:#x}) diverged from the pinned OTP (expected {expected})"
         );
     }
 }

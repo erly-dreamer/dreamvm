@@ -541,5 +541,5 @@ fn rpc_erpc_full_surface_matches_c_beam() {
         );
     }
 
-    println!("rpc/erpc surface diff: {matched} probes match C BEAM (OTP 29.0.5)");
+    println!("rpc/erpc surface diff: {matched} probes match C BEAM (pinned OTP)");
 }

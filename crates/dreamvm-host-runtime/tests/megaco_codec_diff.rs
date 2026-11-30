@@ -1,5 +1,5 @@
 //! Probe: `megaco`'s message codec encodes byte-identically on DREAM vs C BEAM
-//! (OTP 29.0.5) across all three production encoders -- pretty text, compact
+//! (the pinned OTP) across all three production encoders -- pretty text, compact
 //! text, and BER/ASN.1 -- end-to-end through the real megaco encoder `.beam`s.
 //!
 //! ## What this proves
@@ -19,7 +19,7 @@
 //! The probe builds one `#'MegacoMessage'{}` -- the canonical
 //! ServiceChange(restart, "901 - Cold Boot") "cold boot" transaction a media
 //! gateway sends on startup -- and runs each encoder *on DREAM*, asserting the
-//! bytes are byte-for-byte equal to OTP 29.0.5. Each `run/1` also decodes its
+//! bytes are byte-for-byte equal to the pinned OTP. Each `run/1` also decodes its
 //! own output back through the matching decoder and asserts the decode
 //! reproduces the original message record (a `=` match in the driver that
 //! crashes on mismatch), so the decode path is covered too.
@@ -28,7 +28,7 @@
 //! grammar emitters, the BER encoder covers the asn1-over-H.248 binary path,
 //! and the embedded round-trips cover the text + BER decoders.
 //!
-//! ## OTP source (pinned 29.0.5)
+//! ## OTP source (pinned OTP)
 //!
 //! - `lib/megaco/src/text/megaco_pretty_text_encoder.erl`,
 //!   `megaco_compact_text_encoder.erl`,
@@ -100,7 +100,7 @@ const REFERENCE: &[(&str, &str)] = &[
 ];
 
 /// The canonical megaco ServiceChange "cold boot" message encodes
-/// byte-identically to OTP 29.0.5 through the pretty-text, compact-text, and
+/// byte-identically to the pinned OTP through the pretty-text, compact-text, and
 /// BER encoders running on DREAM (and decodes back to the same record).
 #[test]
 fn megaco_servicechange_encodes_byte_identical_to_otp() {

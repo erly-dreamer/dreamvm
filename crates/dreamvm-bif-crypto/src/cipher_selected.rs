@@ -464,7 +464,7 @@ impl Rc4State {
 // accepted, the feedback register fills byte-by-byte, and a fresh keystream
 // block is enciphered every `bs` bytes (`num` tracks the offset). For a
 // block-aligned input this coincides with full-block CFB. OFB and CTR are the
-// analogous byte-streams. Verified against OTP 29.0.5 for sub-block, block, and
+// analogous byte-streams. Verified against the pinned OTP for sub-block, block, and
 // multi-block inputs.
 
 #[derive(Clone, Copy)]
@@ -1038,7 +1038,7 @@ fn lookup_cipher_descriptor(name: &str) -> Option<CipherDescriptor> {
             iv_len: 16,
             family: Fixed(CipherKind::Aes256Ofb),
         }),
-        // OTP 29.0.5 has no generic `aes_ofb` alias; it falls through to the
+        // The pinned OTP has no generic `aes_ofb` alias; it falls through to the
         // unknown-cipher rejection below, exactly as OTP's provider lookup does.
         "chacha20" => Some(CipherDescriptor {
             key_rule: Exact(32),
