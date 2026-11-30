@@ -34,7 +34,7 @@
 //!   `lookup=[native]` path crashes `inet_gethost_native_sup` on `ssh:connect`.
 //!   Forcing the `file` resolver keeps the probe hermetic (no DNS) on BOTH VMs
 //!   and is honoured identically by OTP, so the differential stays valid. (The
-//!   missing native resolver port is a separate `dreamvm-port` gap, noted in the
+//!   missing native resolver port is a separate port gap, noted in the
 //!   probe lane; it is orthogonal to SFTP.)
 //! - The probe masks the volatile `#file_info{}` fields (times, inode, uid/gid,
 //!   link count, device) and keeps the portable, protocol-meaningful ones

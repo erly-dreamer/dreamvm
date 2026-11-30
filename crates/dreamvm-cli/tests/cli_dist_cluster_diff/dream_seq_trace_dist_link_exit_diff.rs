@@ -17,7 +17,7 @@
 //! path, so the reverse exit always went out as the plain op and the remote
 //! linker observed no token at all.
 //!
-//! The unit tests in `dreamvm-distribution` pin the opcode and the field; only
+//! The distribution unit tests pin the opcode and the field; only
 //! a live tracer can pin the *serial*, because the bump happens on the DREAM
 //! side and is observable only on the peer. That is what this test is for.
 //!

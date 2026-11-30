@@ -3,7 +3,7 @@
 //! Boots the acceptance Phoenix app (now carrying `phoenix_live_dashboard` +
 //! `telemetry_metrics`) on a single dist-less DREAM daemon and drives a real
 //! HTTPS `GET /dashboard/os_mon` against it, asserting the OS-data page boots
-//! and renders the os_mon-backed metrics that `dreamvm-bif-os-mon` serves
+//! and renders the os_mon-backed metrics that `dreamvm-bif-io`'s `os_mon` backend serves
 //! natively from `/proc`.
 //!
 //! ## Why this is deterministic, not flaky

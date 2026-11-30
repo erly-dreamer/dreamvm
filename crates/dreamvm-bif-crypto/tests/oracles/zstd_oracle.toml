@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-bif-zstd: the `zstd` module's NIF leaves.
+# Differential oracle for dreamvm-bif-crypto's zstd BIFs: the `zstd` module's NIF leaves.
 #
 # GENERATED FILE -- do not hand-edit the authored fields. Produced by
 #   cargo xtask gen-zstd-oracle

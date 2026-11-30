@@ -8,7 +8,7 @@
 //! `logger_h_common.beam` / `logger_olp.beam` / `logger_disk_log_h.beam`
 //! bytecode and installs itself only as an *additive* handler
 //! (`dream_ring_buffer`, the option-(a) refactor -- see
-//! `crates/dreamvm-logging`). The handler *runtime* -- the callback contract a
+//! `dreamvm_host_runtime::logging`). The handler *runtime* -- the callback contract a
 //! user handler observes, the file output / rotation `logger_std_h` produces,
 //! and the disk_log wrap-log `logger_disk_log_h` produces -- is therefore
 //! byte-faithful *by construction* only if DREAM's VM primitives (process
@@ -47,7 +47,7 @@
 //!    (sync/drop/flush qlens, filesync interval, max_no_*) are diffed.
 //!
 //! The overload-protection mode machinery (`logger_olp` sync/drop/flush under a
-//! burst) is exercised by `crates/dreamvm-logging/tests/logger_olp_smoke.rs`
+//! burst) is exercised by `crates/dreamvm-host-runtime/tests/logger_olp_smoke.rs`
 //! (its BIF primitives) and is functionally correct here (the handler survives
 //! and renders every event); the *drop accounting under a fixed-time flood*
 //! differs only because DREAM's interpreted dispatch is the documented

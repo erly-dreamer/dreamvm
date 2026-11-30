@@ -42,9 +42,9 @@
 //! ## Why a full daemon boot, not the harness
 //!
 //! The default handler needs the live `logger_sup` tree, which only the full
-//! `application_controller` + `kernel_sup` boot brings up. The
-//! `dreamvm-test-harness` (used by `dreamvm-logging`'s unit tests) loads
-//! fixtures but does not boot that tree, so the lifecycle assertion lives here,
+//! `application_controller` + `kernel_sup` boot brings up. The in-process
+//! test harness (used by the logging unit tests) loads fixtures but does not
+//! boot that tree, so the lifecycle assertion lives here,
 //! at the CLI tier, where `dreamvm daemon --start kernel` runs the real boot.
 //!
 //! ## Skipped when the pinned toolchain is absent

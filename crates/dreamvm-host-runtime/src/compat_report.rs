@@ -85,7 +85,7 @@ pub struct RuntimeCapabilities {
     pub jit: bool,
     /// Tier-1 `.text` object AOT emission and static binding support on this target.
     pub aot: bool,
-    /// Erlang distribution protocol support (`dreamvm-distribution` / `net_kernel`).
+    /// Erlang distribution protocol support (`erly-dist` / `net_kernel`).
     pub distribution: bool,
     /// Source-compatible Rustler NIF bridge (`dreamvm-rustler-shim`).
     pub rustler: bool,

@@ -11,7 +11,7 @@
 %%
 %% Run against the mise-pinned OTP:
 %%
-%%   cd crates/dreamvm-test-fixtures
+%%   cd crates/dreamvm-test-support
 %%   mise exec -- escript sources/r3_make_relup.escript
 %%
 %% which writes:

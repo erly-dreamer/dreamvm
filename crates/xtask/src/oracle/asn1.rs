@@ -1,4 +1,4 @@
-//! `gen-asn1-oracle` subcommand: regenerate the committed `dreamvm-bif-asn1`
+//! `gen-asn1-oracle` subcommand: regenerate the committed `dreamvm-bif-stdlib` asn1
 //! oracle by driving the pinned OTP `asn1rt_nif` NIF.
 //!
 //! # What it does
@@ -670,7 +670,7 @@ fn render_toml(
 
     let mut s = String::new();
     s.push_str(&format!(
-        "# Differential oracle for dreamvm-bif-asn1: BER TLV + PER complete.\n\
+        "# Differential oracle for the asn1rt_nif BIFs: BER TLV + PER complete.\n\
          #\n\
          # GENERATED FILE -- do not hand-edit. Produced by\n\
          #   cargo xtask gen-asn1-oracle\n\

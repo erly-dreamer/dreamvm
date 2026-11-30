@@ -1,7 +1,8 @@
 //! The `dreamvm inspect crashdump <file>` subcommand: read a DREAM CBOR crashdump or
 //! OTP `erl_crash.dump` text file and print it as pretty JSON for operators.
 //!
-//! The CBOR model, writer, reader, and JSON render live in `dreamvm-logging`.
+//! The CBOR model, writer, reader, and JSON render live in
+//! `dreamvm_host_runtime::logging::crashdump`.
 //! OTP text parsing uses `erly-crashdump` directly so each format retains its
 //! native typed projection. [`run`] keeps diagnostics on stderr and writes only
 //! the rendered dump to stdout. Atom-table JSON carries decoded atom identity,

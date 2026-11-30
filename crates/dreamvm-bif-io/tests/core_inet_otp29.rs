@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Differential & integration tests for `dreamvm-bif-inet::core_inet` against pinned OTP.
+//! Differential & integration tests for `dreamvm-bif-io::net::core_inet` against pinned OTP.
 
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};

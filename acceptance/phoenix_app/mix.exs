@@ -37,7 +37,7 @@ defmodule DreamAcceptance.MixProject do
       mod: {DreamAcceptance.Application, []},
       # :os_mon is started so LiveDashboard's OS-data page is enabled and its
       # cpu_sup/memsup/disksup callback resolves (DREAM serves it natively via
-      # the os_mon no-op + dreamvm-bif-os-mon /proc backend).
+      # the os_mon no-op + its native /proc backend in dreamvm-bif-io).
       extra_applications: [:logger, :os_mon]
     ]
   end
@@ -55,7 +55,7 @@ defmodule DreamAcceptance.MixProject do
       # Observability: LiveDashboard drives the os_mon-backed OS-data page over
       # HTTP. It pulls telemetry_metrics; the
       # OS-data page reads cpu_sup/memsup/disksup, served natively by
-      # dreamvm-bif-os-mon. See acceptance/tests/live_dashboard_os_data.rs.
+      # dreamvm-bif-io. See crates/dreamvm-acceptance/tests/live_dashboard_os_data.rs.
       {:phoenix_live_dashboard, "~> 0.8"},
       {:telemetry_metrics, "~> 1.0"}
     ]

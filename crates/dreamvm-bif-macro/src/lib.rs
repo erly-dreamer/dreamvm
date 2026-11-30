@@ -23,7 +23,7 @@
 //! interpolates runtime paths resolved from the consumer's dependency graph at
 //! expansion time: a direct `dreamvm-core-bif` dependency (including a Cargo
 //! rename of it) supplies the component paths, while a consumer depending only
-//! on the `dreamvm`, `dreamvm-native`, or `rustler` facade routes them through
+//! on the `dreamvm` or `rustler` facade routes them through
 //! the facade's `__private` module. Authored callback tokens are emitted
 //! unchanged - the macro never scans or rewrites them.
 

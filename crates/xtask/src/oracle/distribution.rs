@@ -4,7 +4,7 @@
 //! # Why this is not a static wire-byte oracle
 //!
 //! ADR 0008's text mentions "captured EPMD / dist byte streams from a real OTP
-//! node handshake" for `dreamvm-distribution`.  The transport layer is not
+//! node handshake" for DREAM's distribution.  The transport layer is not
 //! reproducible: EPMD port assignment and the handshake challenge nonces differ
 //! on every connection, so a committed byte-for-byte wire oracle would assert
 //! on noise.  The reproducible behaviour is the ETF term encoding/decoding that

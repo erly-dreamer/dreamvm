@@ -37,7 +37,7 @@
 %%
 %% Run against the mise-pinned OTP:
 %%
-%%   cd crates/dreamvm-test-fixtures
+%%   cd crates/dreamvm-test-support
 %%   mise exec -- escript sources/r5b_make_oracle.escript
 %%
 %% IMPORTANT: requires the r5_dist_app `.beam` fixtures to be materialised in an

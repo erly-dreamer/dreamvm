@@ -46,7 +46,7 @@ pub enum Format {
 /// Size-based rotation policy for a [`FileTarget`].
 ///
 /// Knob names mirror OTP's `logger_std_h` wrap-log mode. Both fields must be
-/// `> 0` to mean anything; the resolver in `dreamvm-config` only constructs
+/// `> 0` to mean anything; the resolver in [`crate::config`] only constructs
 /// this when both knobs are present and positive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rotation {
@@ -59,7 +59,7 @@ pub struct Rotation {
 /// A resolved file target for the tracing fmt layer.
 ///
 /// Built by `dreamvm-cli` from the resolved `VmConfig` (the env >
-/// `dreamvm.toml` > default fold lives in `dreamvm-config`). `rotation = None`
+/// `dreamvm.toml` > default fold lives in [`crate::config`]). `rotation = None`
 /// is an unbounded single append file;
 /// `Some(_)` arms size-based rolling.
 #[derive(Debug, Clone, PartialEq, Eq)]

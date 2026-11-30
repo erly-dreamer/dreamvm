@@ -51,7 +51,7 @@ pub fn regen() -> Result<(), String> {
 
     // 4. Test-fixture escript generators -- direct escripts against the pinned OTP
     //    (not xtask subcommands). They generate .oracle files and release artifacts
-    //    in dreamvm-test-fixtures.
+    //    in dreamvm-test-support.
     run_fixture_escripts(&root)?;
 
     // 5. Re-resolve the upstream conformance corpora. This is the only stage

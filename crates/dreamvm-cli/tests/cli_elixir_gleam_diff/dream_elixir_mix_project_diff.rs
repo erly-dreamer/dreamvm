@@ -364,10 +364,8 @@ fn dream_mix_test_telemock_matches_oracle() {
 /// DynamicSupervisor child and assert it restarts with reset state, exercise
 /// `rest_for_one` partial restart, and assert graceful shutdown.
 ///
-/// This is the integration fixture for the `is_process_alive/1` signal-order
-/// divergence pinned at the unit level in
-/// `dreamvm-process` (`observed_alive_is_false_for_a_queued_fatal_link_exit`):
-/// before the fix, a child linked to an exiting ExUnit test process read
+/// This is the integration fixture for an `is_process_alive/1` signal-order
+/// divergence: before the fix, a child linked to an exiting ExUnit test process read
 /// `Process.alive? == true` while a `:shutdown` link-exit sat undrained in its
 /// queue, so `on_exit(fn -> if Process.alive?(pid), do: stop(pid) end)` raced
 /// the late exit and the gen_statem suite was 11/14 on DREAM while 14/14 on OTP.

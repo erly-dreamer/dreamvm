@@ -9,7 +9,7 @@
 //! `net:getservbyname/1,2` / `net:getservbyport/1,2` must work faithfully in
 //! DREAM. DREAM does NOT implement the C `erl_nif` ABI (ADR
 //! 0025); instead it provides a native Rust host for the `prim_net` public API
-//! in `dreamvm-bif-inet::net_nif`, driving the corresponding POSIX syscalls
+//! in `dreamvm-bif-io::net::net_nif`, driving the corresponding POSIX syscalls
 //! (`getaddrinfo(3)`, `getifaddrs(3)`, `getservby*(3)`, `if_name*(3)`,
 //! `gethostname(2)`).
 //!

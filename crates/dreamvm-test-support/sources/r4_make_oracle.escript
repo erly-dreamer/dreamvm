@@ -11,7 +11,7 @@
 %%
 %% Run against the mise-pinned OTP:
 %%
-%%   cd crates/dreamvm-test-fixtures
+%%   cd crates/dreamvm-test-support
 %%   mise exec -- escript sources/r4_make_oracle.escript
 %%
 %% which writes the three byte-snapshots:

@@ -51,7 +51,7 @@
 %%
 %% Run against the mise-pinned OTP:
 %%
-%%   cd crates/dreamvm-test-fixtures
+%%   cd crates/dreamvm-test-support
 %%   mise exec -- escript sources/r6_make_oracle.escript
 
 -mode(compile).

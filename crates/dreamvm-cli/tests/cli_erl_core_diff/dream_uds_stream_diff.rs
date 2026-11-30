@@ -5,7 +5,7 @@
 //! stream socket addressed with `{local, PathBinary}` (the address the caller
 //! passes as `connect/3`'s `Host`, and as the `{ifaddr, _}` listen option).
 //! Real Erlang/Elixir database clients reach a local Postgres/Redis/containerd
-//! this way. Before this lane DREAM's `dreamvm-bif-inet` decoded only IP
+//! this way. Before this lane DREAM's socket BIFs decoded only IP
 //! addresses, so `{local, Path}` fell through to `badarg` on both `connect` and
 //! `listen` -- a hard "fails out of the box" gap.
 //!

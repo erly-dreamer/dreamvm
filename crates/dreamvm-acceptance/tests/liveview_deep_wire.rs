@@ -334,7 +334,7 @@ fn liveview_push_event_in_reply_diff_e_key() {
         assert!(
             reply.contains("\"echoed\":\"hello-from-test\""),
             "push_event payload must contain echoed value in diff.e; got: {reply}\n\
-             Root cause: payload encoding via Jason in the LV channel or dreamvm-bif-maps."
+             Root cause: payload encoding via Jason in the LV channel or the native maps BIFs."
         );
         assert!(
             reply.contains("\"status\":\"ok\""),

@@ -13,7 +13,7 @@
 //! release-extraction path used by `rebar3`/`mix` and `erl_tar:extract` of an
 //! in-memory tarball.
 //!
-//! The driver is now an in-VM port (`dreamvm-port::ram_file`). These tests run
+//! The driver is now an in-VM port (`dreamvm-bif-io::port::ram_file`). These tests run
 //! the real `erl_tar`/`ram_file` Erlang code on DREAM's VM and assert the output
 //! byte-matches OTP-29. Without the driver they fail (DREAM times out and prints
 //! nothing where OTP prints the result).

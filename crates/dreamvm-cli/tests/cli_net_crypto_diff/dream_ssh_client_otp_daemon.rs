@@ -74,7 +74,7 @@
 //!    `ok` ("already loaded") for `crypto`, like the `bcrypt_nif`/`argon2_nif`
 //!    precedent (DREAM ships native crypto BIFs).
 //!
-//! 3. **The active-mode EAGER-framing bug** (CLOSED by #150, `dreamvm-bif-inet`)
+//! 3. **The active-mode EAGER-framing bug** (CLOSED by #150, `dreamvm-bif-io`)
 //!    -- this was the LAST residual, and it had been MISDIAGNOSED as a
 //!    "single-scheduler gen_tcp reader-task starvation dispatch-cliff." The
 //!    active-mode reader framed eagerly on every read, committing every complete
@@ -378,7 +378,7 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
 /// reader-task starvation under load" dispatch-cliff -- and kept the assertion
 /// `#[ignore]`d on that last one. That residual was a MISDIAGNOSIS. The true
 /// remaining cause was the active-mode framing bug fixed in #150
-/// (`dreamvm-bif-inet`): the active-mode socket reader framed EAGERLY on every
+/// (`dreamvm-bif-io`): the active-mode socket reader framed EAGERLY on every
 /// read, extracting every complete frame the read buffer happened to hold and
 /// committing them pre-framed with no regard for the active-mode credit. A later
 /// `setopts({packet,_} | {mode,_})` could then never re-frame those already-

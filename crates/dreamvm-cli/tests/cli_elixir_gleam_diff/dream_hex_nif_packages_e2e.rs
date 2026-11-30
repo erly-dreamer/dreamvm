@@ -21,7 +21,7 @@
 //! branch raised `{password_nif_not_loaded, {Bcrypt.Base, gen_salt, 2}, ...}`
 //! before any NIF stub was reached. The same premature intercept broke
 //! `:argon2_elixir` and the entirely-pure-Elixir `:pbkdf2_elixir`. The existing
-//! `dreamvm-bif-password` unit test drove `BifTable::dispatch` directly and so
+//! password-BIF unit test drove `BifTable::dispatch` directly and so
 //! never exercised the interp intercept -- exactly the layer this e2e covers.
 //! The fix makes the intercept fall through for non-registered MFAs; the
 //! wrapper's LOCAL call into the real NIF stub is served natively by the IR

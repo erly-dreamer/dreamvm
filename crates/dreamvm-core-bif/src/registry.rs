@@ -737,8 +737,8 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
 
 pub const EXT_PROVIDER_BASE: usize = 0x4000_0000;
 
-/// Optional external BIF provider hook (used by `dreamvm-bif-traits::v2_bridge` for long-tail
-/// stateless/yielding/sync-trap v1 `BifRegistration`s).
+/// Optional external BIF provider hook for long-tail stateless, yielding, or sync-trap BIFs
+/// that a crate outside the registry resolves.
 #[derive(Clone, Copy)]
 pub struct ExternalBifProvider {
     pub resolve: fn(module: &str, name: &str, arity: u8, include_private: bool) -> Option<u32>,

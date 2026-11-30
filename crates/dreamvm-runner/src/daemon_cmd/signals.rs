@@ -315,16 +315,21 @@ pub(super) fn daemon_crash_reason(payload: &str) -> Option<String> {
 pub(super) fn crashdump_calling_thread() -> String {
     let current = std::thread::current();
     match current.name() {
-        Some("dreamvm-scheduler" | "dreamvm-core-main") => "scheduler:1".to_string(),
-        Some(name) => name
-            .strip_prefix("dreamvm-scheduler-")
-            .or_else(|| name.strip_prefix("dreamvm-core-worker-"))
-            .and_then(|suffix| suffix.parse::<u32>().ok())
-            .filter(|id| *id > 0)
-            .map(|id| format!("scheduler:{id}"))
-            .unwrap_or_else(|| name.to_string()),
+        Some(name) => calling_thread_label(name),
         None => format!("{:?}", current.id()),
     }
+}
+
+/// OTP numbers schedulers from 1; DREAM's scheduler threads are `dream-sched-<index>`
+/// from 0, and the daemon's main thread counts as the first.
+fn calling_thread_label(name: &str) -> String {
+    if name == "dreamvm-core-main" {
+        return "scheduler:1".to_string();
+    }
+    name.strip_prefix("dream-sched-")
+        .and_then(|index| index.parse::<u32>().ok())
+        .and_then(|index| index.checked_add(1))
+        .map_or_else(|| name.to_string(), |id| format!("scheduler:{id}"))
 }
 
 /// Builds the crash dump both writers share: slogan, system version, calling thread, recent
@@ -621,5 +626,21 @@ pub(crate) fn sd_notify_stopping() {
             _ => return,
         };
         sd_notify_send(&socket_path, b"STOPPING=1\n", "STOPPING=1");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calling_thread_label;
+
+    #[test]
+    fn scheduler_threads_get_otp_scheduler_labels() {
+        assert_eq!(calling_thread_label("dreamvm-core-main"), "scheduler:1");
+        assert_eq!(calling_thread_label("dream-sched-0"), "scheduler:1");
+        assert_eq!(calling_thread_label("dream-sched-3"), "scheduler:4");
+        assert_eq!(
+            calling_thread_label("dreamvm-port-reader"),
+            "dreamvm-port-reader"
+        );
     }
 }

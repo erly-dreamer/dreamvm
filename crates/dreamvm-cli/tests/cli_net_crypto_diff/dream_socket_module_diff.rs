@@ -8,7 +8,7 @@
 //! default, so `socket:open/bind/connect/listen/accept/send/recv/...` must work
 //! faithfully in DREAM. DREAM does NOT implement the C
 //! `erl_nif` ABI (ADR 0025); instead it provides a native Rust host for the
-//! `prim_socket` public API in `dreamvm-bif-inet::socket_nif`.
+//! `prim_socket` public API in `dreamvm-bif-io::net::socket_nif`.
 //!
 //! `socket.erl` calls the `prim_socket` public functions cross-module
 //! (`call_ext`), which the merged BIF table dispatches; those functions locally

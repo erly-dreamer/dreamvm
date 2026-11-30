@@ -2,7 +2,7 @@
 //!
 //! This module owns the CPU-sampler generation, the direct-dispatch fallback
 //! baseline, and monitor configuration. Reading host files and interpreting
-//! counter deltas remain the responsibility of `dreamvm-bif-os-mon`, keeping
+//! counter deltas remain the responsibility of `dreamvm-bif-io`'s `os_mon` BIFs, keeping
 //! this foundation crate sans-I/O and free of OTP policy. Normal interpreter
 //! calls keep their per-caller baseline on the interpreter process instead.
 

@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-bif-asn1: BER TLV + PER complete.
+# Differential oracle for the asn1rt_nif BIFs: BER TLV + PER complete.
 #
 # GENERATED FILE -- do not hand-edit. Produced by
 #   cargo xtask gen-asn1-oracle

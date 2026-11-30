@@ -202,7 +202,7 @@
 //!     expression. Remain spot-check by design.
 //!
 //! Hand-curated (no spot-check generator; conformance via integration tests):
-//!   - dreamvm-distribution / dreamvm-node -- live-node round-trip; handshake
+//!   - dreamvm-cluster -- live-node round-trip; handshake
 //!     nonces are non-reproducible (the canonical `curated` carve-out case).
 //!
 //! When converting a spot-check generator to a full regenerator, follow the

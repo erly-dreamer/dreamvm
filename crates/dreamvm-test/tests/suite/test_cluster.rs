@@ -13,7 +13,7 @@
 //! OS-assigned loopback port, so it needs no external `epmd` and is safe to run
 //! in parallel with sibling clusters. Frame-level fault semantics (drop,
 //! duplicate, reorder) are proven against delivered messages in
-//! `crates/dreamvm-node/tests/local_cluster_embed.rs`; here the fault verbs are
+//! `crates/dreamvm-cluster/tests/local_cluster_embed.rs`; here the fault verbs are
 //! checked for name resolution and capability gating.
 
 use std::time::Duration;

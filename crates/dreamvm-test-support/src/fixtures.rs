@@ -659,7 +659,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // otp/maps.beam preloaded. Source: sources/ho_bif_oracle_ext.erl. OTP 29.0.5.
     "ho_bif_oracle_ext",
     // Exact closure fixture for every `ho_only` row in
-    // dreamvm-bif-lists/tests/oracles/lists_oracle.toml. The test-harness replay
+    // dreamvm-bif-stdlib/tests/oracles/lists_oracle.toml. The test-harness replay
     // dispatches each export through the scheduler and applies the shared exact
     // value/exception assertion. Source: sources/lists_ho_oracle.erl. OTP 29.0.5.
     "lists_ho_oracle",

@@ -1,4 +1,4 @@
-//! Differential oracle for `dreamvm-logging` severity behavior.
+//! Differential oracle for `dreamvm_host_runtime::logging` severity behavior.
 //!
 //! Loads the committed oracle TOML (`tests/oracles/logger_oracle.toml`,
 //! captured against the mise-pinned OTP 29.1.2 via `logger:compare_levels/2`)

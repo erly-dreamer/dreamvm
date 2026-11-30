@@ -5,8 +5,8 @@
 //!
 //! The outbound cross-node `exit/2` -> `DOP_EXIT2`, `link/1` -> `DOP_LINK`,
 //! and `unlink/1` -> `DOP_UNLINK_ID` wiring is proven at the WIRE-CODEC level
-//! (bytes match C BEAM via the shared `erly-erldist` codec + inbound effects in
-//! `dreamvm-distribution/tests/outbound_exit_link.rs`). What that test cannot
+//! (bytes match C BEAM via the shared `erly-dist` codec and its inbound
+//! effects). What those tests cannot
 //! reach -- and what the landing commit flagged as the residual -- is a LIVE
 //! two-daemon differential: a real DREAM node ACTING (issuing the outbound
 //! signal) on a pid hosted by a *second* real DREAM node, with the observable

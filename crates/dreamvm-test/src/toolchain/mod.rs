@@ -924,7 +924,7 @@ pub fn free_port() -> u16 {
 /// A private OTP `epmd` daemon, spawned as a child process and killed when the
 /// guard drops.
 ///
-/// Distinct from `dreamvm-test-epmd`'s in-process guard, which is an *in-process*
+/// Distinct from `dreamvm_test_support::epmd`'s in-process guard, which is an *in-process*
 /// Rust EPMD built on erly's host. This one runs the real `epmd` binary out of
 /// an OTP installation, which is what a C BEAM node under differential test
 /// talks to.

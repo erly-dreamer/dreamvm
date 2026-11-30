@@ -175,7 +175,7 @@ RING_N=1000;  RING_K=50000     # 1000-proc ring, 50k token hops (K decrements pe
 SIEVE_N=16000                  # O(N^2)-ish list sieve; DREAM-heavy. The
                                 # stack-overflow-abort at N>=~9500 (the JIT native
                                 # recursion bounce) is FIXED by the JIT_STACK_RED_ZONE
-                                # guard (dreamvm-jit-cranelift), so the row is back at
+                                # guard (dreamvm-core-jit), so the row is back at
                                 # its intended 16000 -- the size status.md's row-sizing
                                 # note originally wanted but had to reject for the crash.
                                 # Regression guard: dreamvm/tests/sieve_stack_overflow.rs.

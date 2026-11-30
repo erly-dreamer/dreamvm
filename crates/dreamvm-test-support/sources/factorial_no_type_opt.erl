@@ -1,4 +1,4 @@
-%% Type-chunk plumbing control fixture (dreamvm-ir Step 1).
+%% Type-chunk plumbing control fixture.
 %%
 %% Identical factorial logic to factorial.erl, but compiled with
 %% `-compile([no_type_opt])` so the compiler's type-based optimisation pass

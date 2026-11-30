@@ -36,8 +36,7 @@
 //!
 //! All three are the SAME rex/rpc round-trip over dist; the modes differ only
 //! in payload size and reporting emphasis. (The dedicated `gen_rpc`/spawn
-//! `erpc_call` path is exercised by `dreamvm-distribution`'s
-//! `erpc_spawn_reply_roundtrip` correctness test; here the rex `rpc:call`
+//! `erpc_call` path has its own correctness tests; here the rex `rpc:call`
 //! round-trip is the portable lever that works identically against an `erl`
 //! peer for the C-BEAM ratio.)
 //!

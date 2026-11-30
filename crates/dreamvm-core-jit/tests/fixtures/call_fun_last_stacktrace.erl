@@ -1,6 +1,6 @@
 %% Fixture: a polymorphic tail fun-call must leave NO caller frame in the
 %% live stacktrace -- the `call_fun | deallocate | return` triple is fused into
-%% the C BEAM `i_call_fun_last` tail call (see dreamvm-ir `fuse_call_fun_last`).
+%% the C BEAM `i_call_fun_last` tail call.
 %%
 %% `drive/2` invokes `Fun(99)` in tail position inside a `case`. The fun is
 %% polymorphic (two call sites pass different funs), so the compiler emits a
@@ -11,7 +11,7 @@
 %% OTP 29.0.1 yields no such frame.
 %%
 %% Compiled against the mise.toml-pinned OTP (29.0.1); committed pre-built,
-%% NOT a shared dreamvm-test-fixtures entry, untouched by `gen-fixtures`.
+%% NOT a shared dreamvm-test-support fixture, untouched by `gen-fixtures`.
 %%
 %% OTP 29.0.1 oracle (verified live): result() -> clean
 -module(call_fun_last_stacktrace).

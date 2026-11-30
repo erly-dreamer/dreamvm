@@ -12,7 +12,7 @@ description = "Whole-system acceptance support for DREAM clusters and mixed Rust
 # drives the real `dreamvm-cli` *binary* and speaks the wire over real sockets;
 # the in-process oracles consume runtime crates strictly as test-only
 # dev-dependencies. It is excluded from the xtask layer map (the `excluded`
-# set) the same way `dreamvm-test-harness` is. The library half holds the
+# set) the same way `dreamvm-test-support` is. The library half holds the
 # reusable harness building blocks (PKI, EPMD guard, daemon spawn/teardown).
 #
 # Two gating regimes among the integration tests:

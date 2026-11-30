@@ -2,7 +2,7 @@
 //! `json` stdlib module as the oracle.
 //!
 //! `jiffy` is a C-NIF package in the wild; DREAM ships a native Rust kernel for
-//! the `jiffy` module (`dreamvm-bif-jiffy`), so `jiffy:encode/1,2` /
+//! the `jiffy` module (`dreamvm-bif-stdlib`), so `jiffy:encode/1,2` /
 //! `jiffy:decode/1,2` ARE the package on DREAM -- there is no separate wrapper
 //! `.beam` to load. OTP escript has no `jiffy`, but OTP 27+ ships `json`, whose
 //! `decode` also yields maps. This battery is engine-parameterised by its one
@@ -87,6 +87,6 @@ fn dream_jiffy_matches_otp_json() {
     assert_eq!(
         dream, otp,
         "DREAM jiffy decode/encode diverged from the pinned OTP's json module -- a \
-         divergence routes into DREAM's native jiffy kernel (dreamvm-bif-jiffy)"
+         divergence routes into DREAM's native jiffy kernel (dreamvm-bif-stdlib)"
     );
 }

@@ -1,9 +1,9 @@
-//! `gen-logger-oracle` subcommand: spot-check the committed dreamvm-logging
+//! `gen-logger-oracle` subcommand: spot-check the committed dreamvm-host-runtime
 //! level-dispatch oracle against the pinned OTP toolchain.
 //!
 //! # Oracle curation policy
 //!
-//! The oracle file (`crates/dreamvm-logging/tests/oracles/logger_oracle.toml`)
+//! The oracle file (`crates/dreamvm-host-runtime/tests/oracles/logger_oracle.toml`)
 //! is curated and verified against the pinned OTP via `logger:compare_levels/2`
 //! (the public, BEAM-observable severity comparison the `allow/2` gate is built
 //! on). This command does NOT regenerate the file; per ADR 0008 it confirms

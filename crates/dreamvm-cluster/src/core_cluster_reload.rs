@@ -3,8 +3,7 @@
 //! driver.
 //!
 //! Operates directly over `dreamvm-core-word`, `dreamvm-core-heap::etf_wire`,
-//! and `dreamvm-core-code` (`beam_loader` + 2-generation `CodeServer`) without
-//! depending on `dreamvm-loader` or `dreamvm-code-server`.
+//! and `dreamvm-core-code` (`beam_loader` + 2-generation `CodeServer`).
 
 #![forbid(unsafe_code)]
 

@@ -523,11 +523,11 @@ pub struct VmConfig {
     /// `None` means use the `~/.erlang.cookie` default at dist start.
     pub cookie: Option<String>,
     /// File-level code-path directories (`[project] code_paths`, `[beam]` outputs).
-    /// These feed the same `dreamvm-code-server` resolver the CLI fills from
+    /// These feed the same `CodeServer` path resolver the CLI fills from
     /// `-pa`, `-pz`, and `ERL_LIBS`. `dreamvm.toml` sits below those flags and
     /// above the `.boot` `{path,...}` entries in the code-path order.
     pub code_paths: Vec<PathBuf>,
-    /// Logging configuration consumed by `dreamvm-logging::configure`.
+    /// Logging configuration consumed by [`crate::logging::backend::configure`].
     pub logging: LoggingConfig,
     /// Crashdump configuration.
     pub crashdump: CrashdumpConfig,
@@ -626,10 +626,10 @@ const MAX_LOG_RING_CAPACITY: usize = 1 << 20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoggingConfig {
     /// The initial primary threshold. Default `notice`, matching
-    /// `logger_server.erl` and `dreamvm-logging`'s `Threshold` default.
+    /// `logger_server.erl` and the logging backend's `Threshold` default.
     pub level: String,
     /// The ring-buffer capacity (recent-event history). Default mirrors
-    /// `dreamvm-logging::ring::DEFAULT_CAPACITY` (1024).
+    /// [`crate::logging::ring::DEFAULT_CAPACITY`] (1024).
     pub ring_capacity: usize,
     /// Output format: `"text"` (default) or `"json"`.
     ///
@@ -917,12 +917,8 @@ pub struct DistConfig {
     pub port_range: Option<(u16, u16)>,
     /// TLS material for node-to-node distribution (the `-proto_dist inet_tls`
     /// equivalent). `None` means plaintext dist (the default). `Some`
-    /// carries the cert/key/CA PEM paths and verify posture; the boot path
-    /// builds a `dreamvm-distribution` transport config from it and enables
-    /// TLS. This crate deliberately does not depend on
-    /// `dreamvm-distribution`, so it carries the parsed material forward as
-    /// plain data rather than constructing the transport itself, the same
-    /// out-of-domain stance it takes for `[project] code_paths`.
+    /// carries the cert/key/CA PEM paths and verify posture as plain data; the
+    /// daemon's distribution bring-up builds the TLS transport from it.
     pub tls: Option<DistTlsParams>,
     /// The EPMD daemon address (`[node] epmd = "host:port"`; `--epmd-address`).
     /// `None` (the default) selects the standard `127.0.0.1:4369`, matching
@@ -1538,7 +1534,7 @@ pub struct DistTlsParams {
 impl Default for LoggingConfig {
     fn default() -> Self {
         // OTP's default primary level is `notice` (logger_server.erl:420);
-        // the ring capacity mirrors dreamvm-logging::ring::DEFAULT_CAPACITY.
+        // the ring capacity mirrors crate::logging::ring::DEFAULT_CAPACITY.
         LoggingConfig {
             level: "notice".to_string(),
             ring_capacity: 1024,
@@ -2410,8 +2406,8 @@ fn bad_env(variable: &'static str, value: &str, expected: &'static str) -> Confi
 /// flag-to-config seam so the CLI stays a thin shell and the precedence logic
 /// lives in one place. Each field is `None` when the flag was not passed.
 ///
-/// Code paths are split out: `-pa`/`-pz` feed `dreamvm-code-server` directly
-/// (D1's resolver) and are NOT folded into [`VmConfig::code_paths`], which
+/// Code paths are split out: `-pa`/`-pz` feed the `CodeServer` path resolver
+/// directly and are NOT folded into [`VmConfig::code_paths`], which
 /// carries only the `dreamvm.toml [project] code_paths` file-level rung.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliOverrides {

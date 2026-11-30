@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-30T14:03:01Z"
-git_commit       = "940faaf544ff95d56b6e7ef585af5dee344ebdc0"
+generated_at     = "2026-11-30T14:26:37Z"
+git_commit       = "a8a51f8bf4bb65f050513173f6c0988f6e71f9b2"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -112,7 +112,7 @@ exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 export_table_gate = "3a6f5764fa1bbed8d232d883053b2a6682d53fb78128c10bccb05718735a7acd"
 f52_match_spec_and_or = "543ad311405ed84353846f02e9bac6c692e9c7a33010cf25eb6332d8d0b38676"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
-factorial_no_type_opt = "8b50024417497a552c80a936589e10c0e4bf57080a81ca298a272c317c664f1d"
+factorial_no_type_opt = "c7a516b76bfa9453261a15f5160bf7ceef5caa89d43a414681c2284414fdafdb"
 fib = "ee5692f7e8d156c4a589635ce529c0b841a70faec8195498306abc6828547c50"
 fiber_beam_math = "1091787eaae8c37d46bc20c5e282bb6834b99eac6d217f95123bf36028a455bc"
 float_arith = "0e5412de889568708ccd592fe01e06fce3f1b48afe428cc94eb995df75debada"

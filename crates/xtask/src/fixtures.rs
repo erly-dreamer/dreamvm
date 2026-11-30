@@ -2947,7 +2947,7 @@ arith     = \"cafebabe\"\n\
     }
 
     /// A fixtures dir with no manifest yields no escript fixtures (the common
-    /// case for locations like dreamvm / dreamvm-logging).
+    /// case for locations like dreamvm / dreamvm-host-runtime).
     #[test]
     fn read_escript_fixtures_absent_returns_empty() {
         let dir = tempfile::tempdir().expect("tempdir");

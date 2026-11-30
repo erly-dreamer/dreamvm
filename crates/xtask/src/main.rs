@@ -71,7 +71,7 @@
 //!   pinned OTP and rewrite the committed crypto oracle from OTP's actual
 //!   output.
 //! - `gen-asn1-oracle`   : FULL regenerator: rewrite the committed
-//!   dreamvm-bif-asn1 oracle by driving OTP's asn1rt_nif NIF
+//!   dreamvm-bif-stdlib asn1 oracle by driving OTP's asn1rt_nif NIF
 //!   (encode_per_complete/1, decode_ber_tlv/1, encode_ber_tlv/1). The
 //!   provenance carries the command.
 //! - `gen-application-oracle`: PARTIAL regenerator for the committed
@@ -79,7 +79,7 @@
 //!   app-not-loaded / set_env round-trip subset from the pinned OTP; curates the
 //!   state-dependent rest (which_applications, version strings, ENOENT errors).
 //!   The gen-all-oracles sweep runs it in verify-only mode (ADR 0008).
-//! - `gen-logger-oracle` : spot-check the committed dreamvm-logging level
+//! - `gen-logger-oracle` : spot-check the committed dreamvm-host-runtime level
 //!   oracle against the pinned OTP via logger:compare_levels/2 + the allow set.
 //! - `gen-distribution-oracle`: run the committed ETF round-trip suite, the
 //!   reproducible half of the distribution oracle. Handshake nonces are not
@@ -515,7 +515,7 @@ pub(crate) fn usage() {
         "  gen-ets-oracle     regenerate the ETS oracle's deterministic subset from pinned OTP"
     );
     eprintln!("  gen-crypto-oracle  regenerate the crypto:hash oracle from pinned OTP (full)");
-    eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-asn1 oracle from pinned OTP");
+    eprintln!("  gen-asn1-oracle    regenerate the dreamvm-bif-stdlib asn1 oracle from pinned OTP");
     eprintln!(
         "  gen-application-oracle  regenerate the application oracle's deterministic subset (verify in gen-all)"
     );

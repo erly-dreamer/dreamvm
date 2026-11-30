@@ -1541,8 +1541,8 @@ expected_value = "5"
 #
 # NOTE (scope boundary): utf8/float SEGMENT MATCHING is intentionally NOT
 # covered here. OTP emits those as standalone bs_get_utf8 / bs_get_float2
-# opcodes, which A1 deliberately did not model (see dreamvm-ir/src/lib.rs and
-# lower.rs -- the bs_match command set is integer/binary/=:=/skip/get_tail).
+# opcodes, which A1 deliberately did not model (the bs_match command set is
+# integer/binary/=:=/skip/get_tail).
 # Adding them would be new opcode support (an A-tier feature), not a Z3
 # oracle-coverage entry. The construct side (bin_construct below) DOES support
 # utf16/utf32 via bs_create_bin, so those entries are in scope there.
@@ -3537,7 +3537,7 @@ scheduled = true
 # interp_oracle_dual_engine_otp29.rs).
 # The host-classification path routes through the inet address parsers
 # (inet:parse_ipv4strict_address/1, parse_ipv6strict_address/1), which are
-# dreamvm-bif-inet BIFs added this lane -- before them, recompose/normalize/
+# dreamvm-bif-io BIFs added this lane -- before them, recompose/normalize/
 # parse-with-host raised undef (a live BEAM-compat divergence). All values
 # OTP 29.0.5.
 #

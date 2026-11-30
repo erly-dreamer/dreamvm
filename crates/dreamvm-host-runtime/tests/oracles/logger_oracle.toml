@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-logging severity dispatch.
+# Differential oracle for dreamvm-host-runtime logging severity dispatch.
 #
 # Curated against the mise-pinned OTP 29.1.2 via `logger:compare_levels/2` (the
 # public, BEAM-observable severity comparison the `allow/2` gate is built on)

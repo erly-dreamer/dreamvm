@@ -7,10 +7,10 @@
 %% `dreamvm_internal:emit_log_event/1`. The event is serialized in BEAM so
 %% the native bridge never borrows a resident process map.
 %%
-%% The source lives at `crates/dreamvm-logging/sources/dreamvm_log_handler.erl`.
+%% The source lives at `crates/dreamvm-host-runtime/sources/dreamvm_log_handler.erl`.
 %% The compiled `.beam` fixture is regenerated via `cargo xtask gen-fixtures`
 %% against the `mise.toml`-pinned OTP and committed to
-%% `crates/dreamvm-logging/fixtures/dreamvm_log_handler.beam`.
+%% `crates/dreamvm-host-runtime/fixtures/dreamvm_log_handler.beam`.
 %%
 %% OTP logger handler contract (`logger` module doc, `logger:add_handler/3`):
 %%   - `adding_handler/1`   -- called by `logger_server` when the handler is added;

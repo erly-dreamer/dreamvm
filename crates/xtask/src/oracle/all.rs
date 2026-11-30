@@ -61,12 +61,12 @@
 //!                             inlined) and authors expected_value from OTP. The
 //!                             aggregate sweep runs gc-oracle in verify-only
 //!                             mode)
-//!   dreamvm-bif-lists      -- gen-lists-oracle    (lists_oracle.toml; full
+//!   dreamvm-bif-stdlib     -- gen-lists-oracle    (lists_oracle.toml; full
 //!                             regenerator -- drives `apply(lists,'F',[Args])` per
 //!                             entry. The aggregate sweep runs it in verify-only
 //!                             mode. The 10 ho_only entries are the curated
 //!                             carve-out -- their fun is not stored in the TOML)
-//!   dreamvm-bif-maps       -- gen-maps-oracle     (maps_oracle.toml; full
+//!   dreamvm-bif-stdlib     -- gen-maps-oracle     (maps_oracle.toml; full
 //!                             regenerator -- drives each entry's otp_expr (the
 //!                             oracle_tag -> canonical-input/projection harness)
 //!                             per entry. The aggregate sweep runs it in
@@ -101,7 +101,7 @@
 //!                             aggregate sweep runs it in verify-only mode. One
 //!                             curated carve-out: hash_notsup_unknown_atom
 //!                             (DREAM error:notsup vs OTP error:badarg))
-//!   dreamvm-bif-asn1       -- gen-asn1-oracle     (asn1_ber_oracle.toml;
+//!   dreamvm-bif-stdlib     -- gen-asn1-oracle     (asn1_ber_oracle.toml;
 //!                             `gen-asn1-oracle` fully regenerates, but the
 //!                             aggregate sweep here runs it in verify-only mode
 //!                             -- regenerate-in-memory + compare, no write --
@@ -112,10 +112,10 @@
 //!                             dependent entries curated. gen-all-oracles runs
 //!                             it in verify-only mode; consumed by
 //!                             crates/dreamvm/tests/application_oracle_conformance.rs)
-//!   dreamvm-logging        -- gen-logger-oracle   (logger_oracle.toml)
+//!   dreamvm-host-runtime   -- gen-logger-oracle   (logger_oracle.toml)
 //!
 //! Conditionally-live oracles (require external build; skip gracefully when unavailable):
-//!   dreamvm-bif-jiffy      -- gen-jiffy-oracle     (jiffy_oracle.toml; FULL
+//!   dreamvm-bif-stdlib     -- gen-jiffy-oracle     (jiffy_oracle.toml; FULL
 //!                             regenerator -- jiffy is a community NIF, not
 //!                             OTP-bundled, so the pinned reference is the real
 //!                             jiffy NIF built from source at tag 2.0.1; drives
@@ -127,9 +127,8 @@
 //!                             Skips gracefully when git/cc/mise unavailable)
 //!
 //! Hand-curated oracles (no spot-check generator):
-//!   dreamvm-distribution   -- no static oracle file; conformance tested via
+//!   dreamvm-cluster        -- no static oracle file; conformance tested via
 //!                             live-node round-trip integration tests (C2+)
-//!   dreamvm-node           -- no static oracle file; same rationale as above
 //!
 //! See ADR 0008 for the oracle curation policy.
 
@@ -361,7 +360,7 @@ pub fn gen_all_oracles() -> Result<(), String> {
          conformance via live-node round-trip (C2+)"
     );
     eprintln!(
-        "  dreamvm-bif-jiffy     -- gen-jiffy-oracle is a full regenerator in the \
+        "  dreamvm-bif-stdlib    -- gen-jiffy-oracle is a full regenerator in the \
          table above (verify-only here); skips gracefully when git/cc/mise unavailable"
     );
     eprintln!();

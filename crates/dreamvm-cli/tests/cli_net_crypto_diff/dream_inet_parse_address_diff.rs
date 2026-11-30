@@ -32,7 +32,7 @@
 //!    `ipv4_address/1` FIRST and, on a hit, returns the IPv4-mapped IPv6 address
 //!    `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}`. DREAM delegated straight to
 //!    Rust's strict `Ipv6Addr` parser, so a bare IPv4 string answered
-//!    `{error,einval}` instead of the mapped tuple. Fixed in `dreamvm-bif-inet`
+//!    `{error,einval}` instead of the mapped tuple. Fixed in `dreamvm-bif-io`
 //!    (`bif_parse_ipv6_address_1`: try `parse_ipv4_relaxed` first, then
 //!    `to_ipv6_mapped`). The same path backs `inet_parse:ipv6_address/1`.
 //!
@@ -42,7 +42,7 @@
 //!    `call_ext` does). So the real `ip/1` bytecode reached the missing
 //!    `inet_gethost_native` port and crashed
 //!    `{could_not_start_server,inet_gethost_native}` for every string/atom Name.
-//!    Fixed by intercepting `inet:ip/1` whole in `dreamvm-bif-inet`
+//!    Fixed by intercepting `inet:ip/1` whole in `dreamvm-bif-io`
 //!    (`bif_ip_1`), the same stance `gethostbyname/3` already takes.
 //!
 //! Skips when the reference OTP installation is unavailable.

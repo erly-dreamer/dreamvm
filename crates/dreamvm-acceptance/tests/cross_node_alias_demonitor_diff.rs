@@ -17,8 +17,8 @@
 //!   *outbound* `DOP_ALIAS_SEND` (op 33) encode interoperates with a real OTP-29
 //!   node -- the active alias send is delivered to the C owner and, after the C
 //!   owner `unalias/1`es, DREAM's second send is dropped at the (C) receiver.
-//!   This is new coverage beyond `dreamvm-distribution/tests/cbeam_peer.rs`
-//!   (which pins `DOP_REG_SEND`, not `DOP_ALIAS_SEND`). the pinned OTP:
+//!   The other C BEAM peer tests pin `DOP_REG_SEND`, not `DOP_ALIAS_SEND`.
+//!   The pinned OTP:
 //!   `{alias_probe, first, dropped}`.
 //!
 //! - [`cross_node_alias_demonitor_matches_cbeam`] (gated via `just acceptance`):

@@ -6,7 +6,7 @@
 //! DREAM runs OTP's own `logger.beam` / `error_logger.beam` /
 //! `logger_formatter.beam` / `sasl` bytecode and installs itself only as an
 //! *additive* handler (`dream_ring_buffer`, the option-(a) refactor -- see
-//! `crates/dreamvm-logging`). So the formatting, filtering, level comparison and
+//! `dreamvm_host_runtime::logging`). So the formatting, filtering, level comparison and
 //! report shaping are byte-faithful *by construction*: they ARE the OTP modules
 //! executing on DREAM. This battery is the standing differential proof of that,
 //! run once per probe through one escript on each VM:

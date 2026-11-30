@@ -24,7 +24,7 @@
 //! does NOT hit the intercept -- so the local call ran the real bytecode and
 //! crashed `{could_not_start_server,inet_gethost_native}`. `erl_epmd`/`net_adm`
 //! call `gethostbyname/3` as a `call_ext`, so intercepting the public arity-3
-//! BIF directly closes the crash. See `crates/dreamvm-bif-inet/src/udp.rs`.
+//! BIF directly closes the crash. See `crates/dreamvm-bif-io/src/port/inet/udp.rs`.
 //!
 //! ## What is asserted (and why the negative for `names/0`)
 //!

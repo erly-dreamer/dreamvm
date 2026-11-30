@@ -688,7 +688,7 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     // NOTE on the partition mechanism: a bare `erlang:disconnect_node/1` does
     // NOT produce an OBSERVABLE sustained partition between two ClusterLab
     // daemons. They are mutual cluster SEEDS, and the daemon runs a seed
-    // auto-reconnect sweep (`dreamvm-node` `ReconnectBackoff`: a freshly-dropped
+    // auto-reconnect sweep (a freshly-dropped
     // LIVE peer is re-dialed on the very next sweep). So `disconnect_node` severs
     // the dist link for only a sub-second blip before the sweep re-heals it --
     // mnesia never sees a lasting `nodedown`, and `running_db_nodes` never drops

@@ -19,7 +19,7 @@
 %%
 %% This fixture is committed pre-compiled against the mise.toml-pinned OTP
 %% (29.0.1) and lives inside the interp test crate -- it is NOT a shared
-%% `dreamvm-test-fixtures` entry, so it carries no `.provenance.toml` row and
+%% `dreamvm-test-support` fixture, so it carries no `.provenance.toml` row and
 %% is untouched by `cargo xtask gen-fixtures`.
 %%
 %% OTP 29.0.1 oracle (verified live):

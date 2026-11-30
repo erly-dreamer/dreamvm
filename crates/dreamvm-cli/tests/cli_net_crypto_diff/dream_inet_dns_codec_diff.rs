@@ -33,7 +33,7 @@
 //! it with `badarg`, so *every* `inet_res:resolve` / `lookup` crashed before
 //! sending a single packet (`{caught, error, badarg}` from `udp_connect_fam/4`).
 //! OTP returns `{error, econnrefused}` (resolve) / `[]` (lookup) against a dead
-//! server. Fixed in `dreamvm-bif-inet` (`parse_bind_port`: `-1` -> ephemeral
+//! server. Fixed in `dreamvm-bif-io` (`parse_bind_port`: `-1` -> ephemeral
 //! bind). The `resolver_query_path_matches_otp` test guards the fix end-to-end:
 //! a resolve/lookup against a closed localhost port, plus a *live* round-trip
 //! against an in-process canned-answer UDP DNS server (exercising the full

@@ -11,7 +11,7 @@
 //! This is the acceptor path Ranch and Cowboy use, which is Phoenix's HTTPS
 //! stack. Closing the listen socket is how a graceful stop drains an acceptor
 //! pool, so "the pool cannot be shut down" is not a corner case. It is the same
-//! defect `dreamvm-bif-inet` carried on `gen_tcp:accept/1,2`, where it made
+//! defect DREAM's inet driver carried on `gen_tcp:accept/1,2`, where it made
 //! every contended `Mix.Sync.Lock` acquisition hang.
 //!
 //! Three shapes, because the interesting one is easy to miss:

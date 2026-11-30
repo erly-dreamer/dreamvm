@@ -40,7 +40,7 @@ defmodule DreamAcceptanceWeb.Router do
   end
 
   # The OS-data page reads the CPU, memory, and disk metrics supplied by
-  # dreamvm-bif-os-mon. LiveDashboard fetches them during the static mount, so
+  # DREAM's native os_mon backend. LiveDashboard fetches them during the static mount, so
   # the test can inspect a normal HTTP response without opening a live socket.
   scope "/" do
     pipe_through(:browser)

@@ -12,7 +12,7 @@
 //! connect/accept/recv error the async delivery is instead `{'$socket', Socket,
 //! abort, {SelectHandle, Reason}}`.
 //!
-//! DREAM implements this natively in `dreamvm-bif-inet::socket_nif`: the
+//! DREAM implements this natively in `dreamvm-bif-io::net::socket_nif`: the
 //! wait-bearing `prim_socket` ops are non-blocking and arm an off-scheduler
 //! readiness future that delivers the select/abort message, matching OTP's
 //! shapes exactly.

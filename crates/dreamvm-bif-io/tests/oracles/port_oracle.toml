@@ -1,4 +1,4 @@
-# Differential oracle for dreamvm-port.
+# Differential oracle for dreamvm-bif-io's port BIFs.
 #
 # Manually curated against OTP 29.0.5.  Full automated differential testing is
 # constrained for port BIFs: OS-process behaviour is environment-dependent
@@ -34,7 +34,7 @@
 # match C BEAM.  The v0.3 oracle covers return *shapes*; the broader
 # differential (byte-exact output) defers to v0.4.  The deferral engineering
 # reason: hermetic child-process fixtures require committing scripted programs
-# to `crates/dreamvm-test-fixtures/` and setting up the fixture runner, which
+# to `crates/dreamvm-test-support/` and setting up the fixture runner, which
 # is v0.4 scope (the G1 gen_server acceptance chunk will land the runner).
 
 [provenance]

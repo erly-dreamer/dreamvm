@@ -1,4 +1,4 @@
-//! Drift guard for the pinned OTP/ERTS version constants in `dreamvm-config`.
+//! Drift guard for the pinned OTP/ERTS version constants in `dreamvm_host_runtime::config_pins`.
 
 #![cfg(test)]
 

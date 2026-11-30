@@ -1,5 +1,5 @@
 # Differential oracle for the `factorial` fixture's `fact/1`, in the base
-# `OracleFile` shape (dreamvm-test-harness): a `[provenance]` block plus
+# `OracleFile` shape (`dreamvm_test::harness`): a `[provenance]` block plus
 # `[[entries]]`, each carrying `args` and an `expected_value` in term notation.
 #
 # AUTHORED (not machine-generated): `factorial:fact/1` is pure integer

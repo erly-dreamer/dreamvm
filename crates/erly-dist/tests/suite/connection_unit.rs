@@ -5629,7 +5629,7 @@ fn fragments_in_correct_descending_order_reassemble() {
 // only an absolute wire-byte assertion does.
 //
 // Mirrors the dreamvm-side regression test
-// dreamvm-distribution/tests/dist_fragmentation_wire_format.rs
+// dreamvm-cluster/tests/dist_fragmentation_wire_format.rs
 // (first_fragment_matches_otp_wire_format / continuation_fragments_are_bare_frag_cont).
 // ---------------------------------------------------------------------------
 

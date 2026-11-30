@@ -1402,9 +1402,7 @@ fn spawn_daemon(
 // C BEAM peer guard: one real `erl -name` node from the selected OTP,
 // registered against the shared embedded EPMD, killed on drop so a panicking
 // assertion never leaks a `beam.smp`. `bin/erl` exec-chains into `beam.smp`
-// (no fork), so the spawned child PID *is* the VM -- killing it reaps the node
-// (the same contract `dreamvm-distribution/tests/cbeam_peer.rs::ErlNode` relies
-// on).
+// (no fork), so the spawned child PID *is* the VM -- killing it reaps the node.
 // ---------------------------------------------------------------------------
 
 struct CBeamGuard {

@@ -27,7 +27,7 @@
 //!
 //! ## Why an escript differential
 //!
-//! Unit tests in `dreamvm-bif-inet` call the BIF bodies directly and so bypass
+//! Unit tests in `dreamvm-bif-io` call the BIF bodies directly and so bypass
 //! the interpreter's BIF dispatch. This test drives the real bytecode path
 //! (`inet.beam` -> the registered `_tm` intercept) inside `dreamvm escript` and
 //! asserts the stdout matches the pinned OTP on the same script. The literal-IP and
