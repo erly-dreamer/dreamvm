@@ -489,8 +489,9 @@ fn int_term(n: i64) -> Term {
 
 /// `cluster rpc <node> <Mod> <Fun> [--arg ...]`: dial `<node>` as a transient
 /// hidden node and issue a single generic `rpc:call(Mod, Fun, Args)` over the
-/// real dist wire, printing the whole reply term on stdout as `io_lib:write/1`
-/// (`~w`) does. The ClusterLab harness shells out to it.
+/// real dist wire, printing the whole reply term on stdout as `~tw` does
+/// (`io_lib:write/1` in the unicode encoding). The ClusterLab harness shells
+/// out to it.
 async fn probe_rpc(args: RpcArgs) -> u8 {
     let module = match rpc_atom(&args.module, "module") {
         Ok(module) => module,
