@@ -75,20 +75,20 @@ use support::otp_root;
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// `Erlang/OTP <release> [erts-<version>]`, the start of the pinned OTP's
 /// `erlang:system_info(system_version)` banner.
 fn otp_banner_prefix(otp_root: &std::path::Path) -> String {
-    let out = Command::new(support::tool_bin(otp_root, "erl"))
-        .args([
+    let out = support::output_bounded(
+        Command::new(support::tool_bin(otp_root, "erl")).args([
             "-noshell",
             "-eval",
             "io:format(\"~s\", [erlang:system_info(system_version)]), halt().",
-        ])
-        .output()
-        .expect("run OTP erl for its banner");
+        ]),
+        Duration::from_secs(20),
+    );
     let version = String::from_utf8_lossy(&out.stdout).into_owned();
     let end = version
         .find(']')
@@ -124,8 +124,16 @@ fn spawn_dreamvm_cli(
     binary: &std::path::Path,
     args: &[std::ffi::OsString],
 ) -> std::io::Result<(std::process::Child, SharedBuf, DrainHandles)> {
-    let mut child = Command::new(binary)
-        .args(args)
+    let mut command = Command::new(binary);
+    command.args(args);
+    spawn_captured(command)
+}
+
+/// [`spawn_dreamvm_cli`] for a command the caller has already configured.
+fn spawn_captured(
+    mut command: Command,
+) -> std::io::Result<(std::process::Child, SharedBuf, DrainHandles)> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -160,6 +168,135 @@ fn spawn_dreamvm_cli(
         })
     });
     Ok((child, buf, handles))
+}
+
+/// Wait up to `within` for `needle` in the captured output.
+fn wait_for_text(buf: &SharedBuf, needle: &str, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if String::from_utf8_lossy(&buf.lock().unwrap()).contains(needle) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether the shell printed `result` as the value of an evaluation: a line
+/// holding only `result`, or only `result` after a numbered `N> ` prompt.
+fn has_result_line(buf: &SharedBuf, result: &str) -> bool {
+    let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    text.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        let value = match line.split_once("> ") {
+            Some((number, rest)) if number.bytes().all(|b| b.is_ascii_digit()) => rest,
+            _ => line,
+        };
+        value == result
+    })
+}
+
+/// Wait up to `within` for [`has_result_line`].
+fn wait_for_result_line(buf: &SharedBuf, result: &str, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if has_result_line(buf, result) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Send one line to the shell; a failed delivery fails the test.
+fn send_line(stdin: &mut ChildStdin, line: &str) {
+    stdin
+        .write_all(line.as_bytes())
+        .and_then(|()| stdin.write_all(b"\n"))
+        .and_then(|()| stdin.flush())
+        .unwrap_or_else(|error| panic!("deliver {line:?} to the shell: {error}"));
+}
+
+/// Join the drain threads within a bound. They end once every writer of the
+/// pipes is gone, so a thread still running means a process outlived the
+/// child; the output is reported rather than the test hanging.
+fn join_drains(drains: DrainHandles, buf: &SharedBuf) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for handle in drains {
+        while !handle.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "output capture still open 10s after the child ended; got:\n{}",
+                String::from_utf8_lossy(&buf.lock().unwrap())
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = handle.join();
+    }
+}
+
+/// Kill the shell if it is still running, then release its stdin and drain
+/// its output. Stdin stays open until the child is gone, so a closed pipe
+/// never stands in for the shell's own exit.
+fn retire(mut child: Child, stdin: ChildStdin, drains: DrainHandles, buf: &SharedBuf) {
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(stdin);
+    join_drains(drains, buf);
+}
+
+/// Send `q().` and wait up to `within` for the shell to end the process
+/// itself. Returns its exit status, or `None` when it had to be killed.
+fn quit_shell(
+    mut child: Child,
+    mut stdin: ChildStdin,
+    drains: DrainHandles,
+    buf: &SharedBuf,
+    within: Duration,
+) -> Option<ExitStatus> {
+    send_line(&mut stdin, "q().");
+    let deadline = Instant::now() + within;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    retire(child, stdin, drains, buf);
+    status
+}
+
+/// Boot to the shell banner, evaluate `1+1.`, and require its `2` result.
+/// Returns the captured output after retiring the child.
+fn evaluate_one_plus_one(
+    mut child: Child,
+    buf: SharedBuf,
+    drains: DrainHandles,
+    banner: &str,
+) -> String {
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let dump = |buf: &SharedBuf| String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    if !wait_for_text(&buf, banner, Duration::from_secs(30)) {
+        let output = dump(&buf);
+        retire(child, stdin, drains, &buf);
+        panic!("expected the shell banner `{banner}` before input; got:\n{output}");
+    }
+    send_line(&mut stdin, "1+1.");
+    let saw_two = wait_for_result_line(&buf, "2", Duration::from_secs(15));
+    retire(child, stdin, drains, &buf);
+    let output = dump(&buf);
+    assert!(
+        saw_two,
+        "expected a `2` result line after sending `1+1.`; got:\n{output}"
+    );
+    output
 }
 
 /// Smoke test: drive `dreamvm erl` (via `daemon --shell --start kernel`),
@@ -199,44 +336,10 @@ fn dream_erl_evaluates_one_plus_one() {
         args.push(ebin.as_os_str().to_owned());
     }
 
-    let (mut child, buf, drain_handles) =
+    let (child, buf, drain_handles) =
         spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
 
-    // Give the boot 5 seconds before sending input; it has to ensure_all_started
-    // the kernel app, register user_drv, and have the shell process running.
-    std::thread::sleep(Duration::from_secs(5));
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"1+1.\n");
-        let _ = stdin.flush();
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut saw_two = false;
-    while Instant::now() < deadline {
-        {
-            let guard = buf.lock().unwrap();
-            if guard.windows(2).any(|w| w == b"2\r" || w == b"2\n") {
-                saw_two = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    // Join drain threads so `final_buf` includes the last bytes flushed
-    // after the child's write-end of the pipe was closed.
-    for h in drain_handles {
-        let _ = h.join();
-    }
-
-    let final_buf = buf.lock().unwrap().clone();
-    let dump = String::from_utf8_lossy(&final_buf);
-    assert!(
-        saw_two,
-        "expected `2` in `dreamvm erl` output after sending `1+1.\\n`; got:\n{dump}"
-    );
+    let dump = evaluate_one_plus_one(child, buf, drain_handles, &otp_banner_prefix(&otp_root));
     // The boot must be clean of supervisor noise. Real OTP boots silently;
     // DREAM used to log "Supervisor received unexpected message: {'DOWN',
     // ...}" on every shell boot -- kernel_sup's proc_lib-synced on_load
@@ -358,26 +461,18 @@ fn dream_erl_shell_boot_is_free_of_daemon_chatter() {
     }
 
     // Quit cleanly so the dump also captures the shutdown path.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"q().\n");
-        let _ = stdin.flush();
-        std::mem::forget(stdin);
-    }
-    let exit_deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().expect("try_wait").is_none() && Instant::now() < exit_deadline {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    for h in drain_handles {
-        let _ = h.join();
-    }
+    let stdin = child.stdin.take().expect("piped stdin");
+    let exited = quit_shell(child, stdin, drain_handles, &buf, Duration::from_secs(15));
 
     let final_buf = buf.lock().unwrap().clone();
     let dump = String::from_utf8_lossy(&final_buf);
     assert!(
         saw_banner,
         "expected OTP's banner `{banner}` on boot; got:\n{dump}"
+    );
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "`q().` must end the shell with exit 0 on its own, got {exited:?}; output:\n{dump}"
     );
     assert!(
         !dump.contains("dreamvm daemon:"),
@@ -467,29 +562,23 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
     }
 
     // Quit cleanly so the captured output spans the full lifecycle.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"q().\n");
-        let _ = stdin.flush();
-        std::mem::forget(stdin);
-    }
-    let exit_deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().expect("try_wait").is_none() && Instant::now() < exit_deadline {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    for h in drain_handles {
-        let _ = h.join();
-    }
+    let stdin = child.stdin.take().expect("piped stdin");
+    let exited = quit_shell(child, stdin, drain_handles, &buf, Duration::from_secs(15));
 
     let final_buf = buf.lock().unwrap().clone();
     let dump = String::from_utf8_lossy(&final_buf);
 
-    // The banner guard is informational; the chatter assertion is the hard
-    // requirement.
+    // The banner is a required precondition: without it the shell never
+    // started, and the absence checks below would hold trivially.
     assert!(
         saw_banner,
         "precondition: expected the shell banner before q(); got:\n{dump}"
+    );
+    // The shell's own quit ended the process. Checked apart from the absence
+    // predicate: a killed run would also lack the notice.
+    assert!(
+        exited.is_some_and(|status| status.success()),
+        "`q().` must end the shell with exit 0 on its own, got {exited:?}; output:\n{dump}"
     );
     assert!(
         !dump.contains("node terminated"),
@@ -498,60 +587,65 @@ fn dream_erl_node_terminated_is_not_printed_in_shell_mode() {
     );
 }
 
-/// Zero-config smoke: `dreamvm erl` with NO arguments discovers an OTP
-/// installation (via the `erl` on PATH), auto-starts kernel, and gives
-/// a working REPL. This is the Phase 3 DoD from the design doc taken
-/// literally: the user types `dreamvm erl` and gets a shell.
+/// Zero-config smoke: `dreamvm erl` with NO arguments selects an OTP runtime
+/// by itself, auto-starts kernel, and gives a working REPL. This is the
+/// Phase 3 DoD from the design doc taken literally: the user types
+/// `dreamvm erl` and gets a shell.
 ///
-/// Skips when no working `erl` is on `PATH`.
+/// With no explicit root variable and no project configuration, the runtime
+/// is the one embedded in the executable, or else the OTP found through the
+/// `erl` on PATH. The shell reports the root it booted from and the test
+/// accepts exactly those two sources, so an inherited root cannot stand in.
+///
+/// Skips when no pinned OTP is installed.
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_zero_config_evaluates_one_plus_one() {
-    // Discovery probe mirror: skip cleanly when `erl` is absent.
-    let erl_present = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|d| d.join("erl").is_file()));
-    if !erl_present {
-        eprintln!("skip: dream_erl_zero_config requires an `erl` on PATH for OTP discovery");
+    let Some(otp_root) = otp_root() else {
         return;
-    }
-
-    let bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    let args: Vec<std::ffi::OsString> = vec!["erl".into()];
+    };
+    let project = support::tempdir("erl-zero-config");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    command
+        .arg("erl")
+        .current_dir(&*project)
+        .env("PATH", support::toolchain_path(&otp_root))
+        .env_remove("DREAMVM_OTP_ROOT")
+        .env_remove("DREAMVM_CONFIG");
     let (mut child, buf, drain_handles) =
-        spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli erl");
+        spawn_captured(command).expect("failed to spawn dreamvm-cli erl");
+    let mut stdin = child.stdin.take().expect("piped stdin");
 
-    // Discovery adds an `erl` subprocess round-trip on top of the boot;
-    // give it a little longer than the explicit-paths smoke.
-    std::thread::sleep(Duration::from_secs(8));
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"1+1.\n");
-        let _ = stdin.flush();
-    }
+    let booted = wait_for_text(&buf, "Erlang/OTP ", Duration::from_secs(30));
+    send_line(&mut stdin, "1+1.");
+    let saw_two = wait_for_result_line(&buf, "2", Duration::from_secs(15));
+    send_line(&mut stdin, "filename:absname(code:root_dir()).");
+    let root = otp_root
+        .canonicalize()
+        .expect("canonicalize the pinned OTP root");
+    let sources = [
+        "\"/__dream_embedded_otp__\"".to_owned(),
+        format!("\"{}\"", root.display()),
+    ];
+    let saw_root = sources
+        .iter()
+        .any(|source| wait_for_text(&buf, source, Duration::from_secs(15)));
+    retire(child, stdin, drain_handles, &buf);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut saw_two = false;
-    while Instant::now() < deadline {
-        {
-            let guard = buf.lock().unwrap();
-            if guard.windows(2).any(|w| w == b"2\r" || w == b"2\n") {
-                saw_two = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    for h in drain_handles {
-        let _ = h.join();
-    }
-
-    let final_buf = buf.lock().unwrap().clone();
-    let dump = String::from_utf8_lossy(&final_buf);
+    let dump = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    assert!(
+        booted,
+        "expected the shell banner from a zero-config `dreamvm erl`; got:\n{dump}"
+    );
     assert!(
         saw_two,
-        "expected `2` from a zero-config `dreamvm erl` after `1+1.\\n`; got:\n{dump}"
+        "expected a `2` result line from a zero-config `dreamvm erl` after `1+1.`; got:\n{dump}"
+    );
+    assert!(
+        saw_root,
+        "expected the shell to boot from the embedded runtime or the PATH-discovered root {}; \
+         got:\n{dump}",
+        root.display()
     );
 }
 
@@ -563,9 +657,8 @@ fn dream_erl_zero_config_evaluates_one_plus_one() {
 /// hung. This test pins the contract: after `q().`, the process exits
 /// 0 on its own.
 ///
-/// Known red: the exit is right, but the `ok` OTP prints before halting is
-/// lost, like other output written just before `init:stop/0`. That belongs to
-/// the cutover to OTP's own `init:boot/1` and `init:stop/0`.
+/// The `ok` OTP prints before halting is part of the contract: the shell's
+/// result reaches the output before the VM stops.
 #[test]
 #[ignore = "daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_erl_exits_zero_on_q() {
@@ -592,41 +685,20 @@ fn dream_erl_exits_zero_on_q() {
     let (mut child, buf, drain_handles) =
         spawn_dreamvm_cli(&bin, &args).expect("failed to spawn dreamvm-cli");
 
-    // Same boot margin as the eval smoke.
-    std::thread::sleep(Duration::from_secs(5));
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"q().\n");
-        let _ = stdin.flush();
-        // Keep stdin open: a closed pipe is not what ends the process,
-        // the halt is. Dropping it here would mask the bug.
-        std::mem::forget(stdin);
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(s) = child.try_wait().expect("try_wait") {
-            break Some(s);
-        }
-        if Instant::now() > deadline {
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
-
-    let Some(status) = status else {
-        let _ = child.kill();
-        let _ = child.wait();
-        for h in drain_handles {
-            let _ = h.join();
-        }
+    // Wait for the shell before quitting. Stdin stays open until the process
+    // is gone: a closed pipe is not what ends it, the halt is.
+    let banner = otp_banner_prefix(&otp_root);
+    let stdin = child.stdin.take().expect("piped stdin");
+    if !wait_for_text(&buf, &banner, Duration::from_secs(30)) {
         let dump = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
+        retire(child, stdin, drain_handles, &buf);
+        panic!("expected the shell banner `{banner}` before `q().`; got:\n{dump}");
+    }
+    let status = quit_shell(child, stdin, drain_handles, &buf, Duration::from_secs(15));
+    let dump = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
+    let Some(status) = status else {
         panic!("`q().` did not exit the process within 15s of the halt; output:\n{dump}");
     };
-
-    for h in drain_handles {
-        let _ = h.join();
-    }
-    let dump = String::from_utf8_lossy(&buf.lock().unwrap().clone()).into_owned();
     assert!(
         status.success(),
         "`q().` must exit 0, got {status:?}; output:\n{dump}"
@@ -635,11 +707,9 @@ fn dream_erl_exits_zero_on_q() {
     // its synchronous io round-trip BEFORE the VM halts (init:stop/0 is
     // asynchronous; the halt sits behind init's shutdown walk). The
     // scheduler's halt-drain gives the shell its slots, so the `ok` must
-    // be in the captured output -- it was silently dropped when the halt
-    // surfaced at the requesting slot's boundary.
-    let saw_ok = dump.contains("ok\r\n") || dump.contains("ok\n");
+    // be in the captured output.
     assert!(
-        saw_ok,
+        has_result_line(&buf, "ok"),
         "`q().` must print its `ok` result before the VM halts; output:\n{dump}"
     );
 }
@@ -668,42 +738,9 @@ fn erl_symlink_bare_invocation_opens_shell() {
     let erl_path = tmp.path().join("erl");
     symlink(&bin, &erl_path).expect("create erl symlink");
 
-    let (mut child, buf, drain_handles) =
+    let (child, buf, drain_handles) =
         spawn_dreamvm_cli(&erl_path, &[]).expect("failed to spawn erl symlink");
-
-    // Same margin as the zero-config smoke: discovery adds an `erl`
-    // subprocess round-trip on top of the boot.
-    std::thread::sleep(Duration::from_secs(8));
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"1+1.\n");
-        let _ = stdin.flush();
-    }
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut saw_two = false;
-    while Instant::now() < deadline {
-        {
-            let guard = buf.lock().unwrap();
-            if guard.windows(2).any(|w| w == b"2\r" || w == b"2\n") {
-                saw_two = true;
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    for h in drain_handles {
-        let _ = h.join();
-    }
-
-    let final_buf = buf.lock().unwrap().clone();
-    let dump = String::from_utf8_lossy(&final_buf);
-    assert!(
-        saw_two,
-        "expected `2` from a bare `erl` symlink invocation after `1+1.\\n`; got:\n{dump}"
-    );
+    evaluate_one_plus_one(child, buf, drain_handles, "Erlang/OTP ");
 }
 
 // ---------------------------------------------------------------------------
