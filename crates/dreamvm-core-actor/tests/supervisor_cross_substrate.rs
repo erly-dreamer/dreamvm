@@ -25,13 +25,9 @@ use substrate_conformance::StubSubstrate;
 
 type Mb = <StubSubstrate as NodeSubstrate>::Mailbox;
 type Sup = SupervisorHost<Mb>;
-type StartFn = Arc<
-    dyn Fn(
-            &mut StubSubstrate,
-        ) -> Result<Pid, SupervisorHostError<<StubSubstrate as NodeSubstrate>::Error>>
-        + Send
-        + Sync,
->;
+/// A child starter: a pid, or the failure reason OTP would carry in
+/// `{error, Reason}`.
+type StartFn = Arc<dyn Fn(&mut StubSubstrate) -> Result<Pid, Term> + Send + Sync>;
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
@@ -108,7 +104,7 @@ fn start_child(
     start_fn: StartFn,
 ) -> Result<Pid, SupervisorHostError<<StubSubstrate as NodeSubstrate>::Error>> {
     sup.validate_for_start(&s)?;
-    let pid = start_fn(stub)?;
+    let pid = start_fn(stub).expect("first start succeeds");
     starters.store(s.id.clone(), start_fn);
     sup.register_started_child(stub, s, pid.clone())?;
     starters.drain(sup, stub);
@@ -123,7 +119,7 @@ fn start_dynamic_child(
     start_fn: StartFn,
 ) -> Result<Pid, SupervisorHostError<<StubSubstrate as NodeSubstrate>::Error>> {
     sup.validate_for_dynamic_start(&s)?;
-    let pid = start_fn(stub)?;
+    let pid = start_fn(stub).expect("first start succeeds");
     starters.store(s.id.clone(), start_fn);
     sup.register_dynamic_started_child(stub, s, pid.clone())?;
     starters.drain(sup, stub);
@@ -731,7 +727,7 @@ fn register_ignored_child_retains_spec_for_non_temporary() {
     };
     sup.validate_for_start::<<StubSubstrate as NodeSubstrate>::Error>(&s)
         .expect("valid spec");
-    sup.register_ignored_child(&mut stub, s)
+    sup.register_ignored_child::<()>(s)
         .expect("register_ignored_child");
 
     // Spec retained with pid=None.
@@ -767,7 +763,7 @@ fn register_ignored_child_drops_temporary_spec() {
     };
     sup.validate_for_start::<<StubSubstrate as NodeSubstrate>::Error>(&s)
         .expect("valid spec");
-    sup.register_ignored_child(&mut stub, s)
+    sup.register_ignored_child::<()>(s)
         .expect("register_ignored_child");
 
     // Temporary + ignored: spec not stored.
@@ -821,14 +817,8 @@ fn apply_start_outcome_ignored_retains_non_temporary_spec_on_restart() {
 
     // Bridge pops the pending start and feeds back `Ignored`.
     let idx = sup.next_pending_start().expect("restart queued");
-    sup.apply_start_outcome(
-        &mut stub,
-        idx,
-        Ok::<StartOutcome, SupervisorHostError<<StubSubstrate as NodeSubstrate>::Error>>(
-            StartOutcome::Ignored,
-        ),
-    )
-    .expect("apply_start_outcome Ignored");
+    sup.apply_start_outcome(&mut stub, idx, Ok(StartOutcome::Ignored))
+        .expect("apply_start_outcome Ignored");
 
     // Spec retained with pid=None; no monitor, no restart event.
     let which = sup.which_children();
@@ -887,14 +877,8 @@ fn apply_start_outcome_ignored_retains_transient_spec_on_restart() {
     // For a transient child Ignored on restart: non-temporary Ignored keeps
     // the spec. Transient is not temporary, so it should be kept.
     let idx = sup.next_pending_start().expect("restart queued");
-    sup.apply_start_outcome(
-        &mut stub,
-        idx,
-        Ok::<StartOutcome, SupervisorHostError<<StubSubstrate as NodeSubstrate>::Error>>(
-            StartOutcome::Ignored,
-        ),
-    )
-    .expect("apply Ignored to transient restart");
+    sup.apply_start_outcome(&mut stub, idx, Ok(StartOutcome::Ignored))
+        .expect("apply Ignored to transient restart");
 
     // Transient (non-temporary): spec retained as NotRunning.
     assert_eq!(

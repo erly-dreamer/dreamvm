@@ -1,14 +1,12 @@
 //! Child specification metadata for [`SupervisorHost`][crate::supervisor::SupervisorHost].
 //!
-//! This is the **metadata-only** child-spec carried by the substrate-generic
-//! core. The user-facing closure (`start_fn`) lives in the runtime bridges
-//! (such as `dreamvm-host-runtime`), which
-//! store the closures alongside the core and feed pids to it via
+//! This is the **metadata-only** child spec the substrate-generic host keeps.
+//! The code that starts a child lives with the driver, which feeds the
+//! resulting pids in through
 //! [`SupervisorHost::register_started_child`](crate::supervisor::SupervisorHost::register_started_child)
 //! and [`SupervisorHost::apply_start_result`](crate::supervisor::SupervisorHost::apply_start_result).
-//! Splitting the closure out lets the core stay substrate-generic without
-//! committing to a single closure-call shape (the blocking bridge calls a sync
-//! closure; the tokio bridge awaits an async one).
+//! Keeping the starter out lets the host stay runtime-neutral: a driver may
+//! start children synchronously or asynchronously.
 
 use erly_symbols::Ref;
 use erly_symbols::{Atom, Pid};
@@ -95,10 +93,9 @@ pub enum Modules {
 /// Specification metadata for a child process managed by
 /// [`SupervisorHost`][crate::supervisor::SupervisorHost].
 ///
-/// Mirrors OTP `supervisor:child_spec()` **minus** the start MFA -- the
-/// closure that performs the start lives in the runtime bridge (the closure
-/// shape differs between blocking and tokio, but the metadata is shared).
-/// Cloneable so the bridges can keep their own copy alongside the closure.
+/// Mirrors OTP `supervisor:child_spec()` **minus** the start MFA: the code
+/// that starts the child lives with the driver. Cloneable so a driver can
+/// keep its own copy alongside that starter.
 #[derive(Debug, Clone)]
 pub struct ChildSpec {
     /// Unique identifier for this child within the supervisor.
@@ -143,21 +140,46 @@ pub struct ChildSpec {
     pub significant: bool,
 }
 
-/// Live state for a running child managed by the supervisor (internal).
+/// A child spec together with the state of its process (internal).
 #[derive(Debug)]
 pub(crate) struct ChildEntry {
     /// The child spec metadata (defines restart behaviour, id, etc.).
     pub spec: ChildSpec,
-    /// The currently running pid, if the child is alive.
-    pub pid: Option<Pid>,
-    /// Monitor installed for the current pid. Stored alongside the child so
-    /// shutdown paths do not reverse-scan the Ref-to-index dispatch map.
-    pub mon_ref: Option<Ref>,
-    /// `true` when a (re-)start failed and a deferred `try_again_restart` is
-    /// pending for this child (OTP's `{restarting, _}` child-record state,
-    /// `supervisor.erl:1556-1561`). The pid is `None` while restarting; the
-    /// child is retried on the next
-    /// [`SupervisorHost::drive_retries`](crate::supervisor::SupervisorHost::drive_retries)
-    /// tick.
-    pub restarting: bool,
+    /// Whether the child has a process, and the monitor watching it.
+    pub state: ChildState,
+}
+
+/// The process state of a [`ChildEntry`].
+#[derive(Debug)]
+pub(crate) enum ChildState {
+    /// The child runs as `pid`, watched by the supervisor's monitor `mon_ref`.
+    Running {
+        /// The child's pid.
+        pid: Pid,
+        /// The monitor the supervisor holds on `pid`.
+        mon_ref: Ref,
+    },
+    /// A (re-)start failed and a retry is pending (OTP's `{restarting, _}`
+    /// child-record state). The child is retried by
+    /// [`SupervisorHost::drive_retries`](crate::supervisor::SupervisorHost::drive_retries).
+    Restarting,
+    /// The child has no process and no retry is pending (OTP's `undefined`).
+    Stopped,
+}
+
+impl ChildEntry {
+    pub fn pid(&self) -> Option<&Pid> {
+        match &self.state {
+            ChildState::Running { pid, .. } => Some(pid),
+            ChildState::Restarting | ChildState::Stopped => None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, ChildState::Running { .. })
+    }
+
+    pub fn is_restarting(&self) -> bool {
+        matches!(self.state, ChildState::Restarting)
+    }
 }

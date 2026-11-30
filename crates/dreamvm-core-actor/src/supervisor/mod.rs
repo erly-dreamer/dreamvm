@@ -9,11 +9,15 @@
 //! limiting, deferred retry on start failure, and an observability event
 //! stream.
 //!
+//! Applications that run on DREAM supervise their processes with the
+//! `dreamvm` SDK's `dreamvm::process::SupervisorSpec`. Use [`SupervisorHost`]
+//! when you implement [`NodeSubstrate`] for your own runtime and want OTP
+//! supervisor logic on top of it.
+//!
 //! ## Quick start
 //!
 //! The host is generic over [`NodeSubstrate`]:
-//! construct it with your concrete substrate (blocking or tokio) and drive it
-//! from your event loop.
+//! construct it with your substrate and drive it from your event loop.
 //!
 //! ```ignore
 //! use dreamvm_core_actor::supervisor::{
@@ -39,11 +43,6 @@
 //! }
 //! ```
 //!
-//! `dreamvm-host-runtime` (exposed via `dreamvm::process`) provides ready-made
-//! supervisor bridges that own the user `start_fn` closures across DREAM's
-//! process homes. Use [`SupervisorHost`] directly when driving a custom
-//! [`NodeSubstrate`].
-//!
 //! ## Background
 //!
 //! An OTP supervisor is a process that starts, monitors, and restarts child
@@ -60,15 +59,12 @@
 //! the reaction logic, with the mailbox driven by the substrate.
 //!
 //! **Substrate-generic** means the supervisor logic does not depend on a
-//! runtime. The [`NodeSubstrate`] trait
-//! supplies the primitives the host needs (spawn, monitor, deliver exit
-//! signals). The blocking and tokio crates provide concrete substrates; a
-//! bring-your-own-runtime caller implements the trait once and reuses the
-//! host with no porting effort.
+//! runtime. The [`NodeSubstrate`] trait supplies the primitives the host
+//! needs (spawn, monitor, deliver exit signals); a runtime implements the
+//! trait once and reuses the host.
 //!
-//! The user-facing `start_fn` closure that starts each child lives in the
-//! runtime bridges, not in this crate: the closure shape differs between
-//! blocking (synchronous) and tokio (asynchronous), so the core stores only
+//! The code that starts each child stays with the driver, which may start
+//! children synchronously or asynchronously, so the host stores only
 //! [`ChildSpec`] metadata and asks the driver to start children via the
 //! [`SupervisorHost::next_pending_start`] /
 //! [`SupervisorHost::apply_start_result`] protocol.
@@ -93,8 +89,7 @@
 //!
 //! - [`crate::substrate`] - the [`NodeSubstrate`] runtime abstraction this
 //!   host is generic over.
-//! - `dreamvm-host-runtime` (`dreamvm::process`) - blocking, async, and
-//!   scheduler-fiber supervisor bridges over DREAM's process homes.
+//! - `dreamvm::process` - the SDK's supervisors for DREAM processes.
 //! - `erly-inspect` - client-side OTP `supervisor` query codecs for
 //!   inspecting a remote BEAM node's supervisor.
 //!
@@ -111,11 +106,9 @@ mod host;
 mod restart;
 mod spec;
 
-pub use error::{StartError, SupervisorHostError};
+pub use error::SupervisorHostError;
 pub use event::SupervisorEvent;
-pub use host::{
-    ChildCounts, ChildStatus, PendingAwait, StartOutcome, SupervisorHost, WhichChild, killed_term,
-};
+pub use host::{ChildCounts, ChildStatus, PendingAwait, StartOutcome, SupervisorHost, WhichChild};
 pub use restart::{AutoShutdown, RestartStrategy};
 pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};
 
@@ -123,7 +116,7 @@ pub use spec::{ChildSpec, ChildType, Modules, RestartType, Shutdown};
 // consumer needs no direct dependency on the crate that defines them.
 // `NodeSubstrate` and `SubstrateEvent` are the substrate contract every
 // generic method is bounded on; the rest are the payloads carried by
-// `SupervisorEvent`, `PendingAwait` and `killed_term`.
+// `SupervisorEvent` and `PendingAwait`.
 //
 // `NodeSubstrate` is re-exported as an *authoring* surface -- a
 // bring-your-own-runtime caller writes `impl NodeSubstrate for MyNode`

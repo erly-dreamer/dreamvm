@@ -22,11 +22,9 @@ pub enum RestartStrategy {
     RestForOne,
     /// All children are started dynamically from a single shared spec. Each
     /// failed child is restarted independently (like `one_for_one`). Children
-    /// are added via the bridge's `start_dynamic_child` rather than
-    /// `start_child` (the core itself exposes
-    /// [`register_dynamic_started_child`](crate::supervisor::SupervisorHost::register_dynamic_started_child)
-    /// and [`register_started_child`](crate::supervisor::SupervisorHost::register_started_child)
-    /// for the bridge to call after invoking the user closure).
+    /// are added through
+    /// [`register_dynamic_started_child`](crate::supervisor::SupervisorHost::register_dynamic_started_child),
+    /// not [`register_started_child`](crate::supervisor::SupervisorHost::register_started_child).
     SimpleOneForOne,
 }
 

@@ -14,7 +14,6 @@
 //! | `do_restart` / `?report_error(child_terminated,...)` (`supervisor.erl:1427,1439,1442`) | `child_terminated` | `ChildTerminated` |
 //! | `restart(one_for_one,...) / start_error` (`supervisor.erl:1538`) | `start_error` + `{try_again,_}` | `ChildStartError`, then `RestartRetryScheduled` |
 //! | `restart(simple_one_for_one,...) / start_error` (`supervisor.erl:1524`) | same | `ChildStartError`, then `RestartRetryScheduled` |
-//! | `start_children` failure at initial load (`supervisor.erl:1013`) | `start_error` + `{abort,...}` | `ChildStartError` (no retry) |
 //! | `restart/2` intensity exceeded (`supervisor.erl:1488`) | `shutdown, reached_max_restart_intensity` | `MaxRestartIntensityReached` |
 //! | `do_terminate` / `?report_error(shutdown_error,...)` (`supervisor.erl:1593`) | `shutdown_error` | `ShutdownError` |
 //! | `do_auto_shutdown` (`supervisor.erl:1446-1470`) | (no OTP log; supervisor exits `{shutdown,State}`) | `AutoShutdownTriggered` |
@@ -32,13 +31,17 @@ use erly_symbols::{Atom, Pid};
 ///
 /// ## Ordering
 ///
-/// Events are pushed in causal order within a single
-/// [`handle_event`][crate::supervisor::SupervisorHost::handle_event] or
-/// [`drive_retries`][crate::supervisor::SupervisorHost::drive_retries] call. A child that
-/// crashes and is successfully restarted in the same call produces
-/// `ChildTerminated` followed by `ChildRestarted`. A child that crashes and
-/// fails to restart produces `ChildTerminated` followed by `ChildStartError`
-/// followed by `RestartRetryScheduled`.
+/// Events are pushed in causal order, but a restart spans separate driver
+/// steps. A crash fed to
+/// [`handle_event`][crate::supervisor::SupervisorHost::handle_event] pushes
+/// `ChildTerminated` and queues the restart (for a group strategy, after the
+/// siblings' shutdown completes, with any `ShutdownError`s). The restart's
+/// outcome arrives later through
+/// [`apply_start_outcome`][crate::supervisor::SupervisorHost::apply_start_outcome],
+/// which pushes `ChildRestarted` on success or `ChildStartError` followed by
+/// `RestartRetryScheduled` on failure. A retry started by
+/// [`drive_retries`][crate::supervisor::SupervisorHost::drive_retries] reports
+/// its outcome the same way.
 ///
 /// ## No logging
 ///
@@ -46,12 +49,12 @@ use erly_symbols::{Atom, Pid};
 /// meter, or discard each event.
 #[derive(Debug, Clone)]
 pub enum SupervisorEvent {
-    /// A child process was started (or re-started successfully after a deferred
-    /// retry).
+    /// A child process was registered by a first start or an explicit
+    /// `restart_child`.
     ///
     /// Corresponds to OTP `report_progress` (`supervisor.erl:1024,1028`) emitted
-    /// from `do_start_child` on a successful start. Also emitted on a successful
-    /// deferred retry (OTP `try_again_restart` resolved).
+    /// from `do_start_child` on a successful start. Automatic restarts,
+    /// including deferred retries, emit [`ChildRestarted`](Self::ChildRestarted).
     ChildStarted {
         /// The child's spec id.
         id: Atom,
@@ -77,8 +80,8 @@ pub enum SupervisorEvent {
         reason: Term,
     },
 
-    /// A child process was successfully restarted (after a prior
-    /// `ChildTerminated`).
+    /// A child process was successfully restarted automatically, after a
+    /// crash or a deferred retry.
     ///
     /// Corresponds to OTP `report_progress` emitted via `do_start_child` on the
     /// restart path (`supervisor.erl:1531-1534` for `one_for_one`; analogous
@@ -93,29 +96,28 @@ pub enum SupervisorEvent {
         pid: Pid,
     },
 
-    /// The child's `start_fn` returned an error during a (re-)start attempt.
+    /// The child's starter failed during an automatic (re-)start attempt.
     ///
     /// Corresponds to OTP `?report_error(start_error, Error, ...)` emitted from
     /// the `restart/2` clause for `one_for_one` (`supervisor.erl:1538`), the
-    /// `simple_one_for_one` clause (`supervisor.erl:1524`), `restart_multiple_children`
-    /// (group strategies), and the initial `start_children` pass on load
-    /// (`supervisor.erl:1013`).
+    /// `simple_one_for_one` clause (`supervisor.erl:1524`), and
+    /// `start_children` during a group restart (`supervisor.erl:1013`).
     ///
-    /// When the host enters the deferred-retry state after a start failure, this
-    /// event is followed immediately by [`RestartRetryScheduled`].
+    /// It is always followed by [`RestartRetryScheduled`].
     ///
     /// [`RestartRetryScheduled`]: SupervisorEvent::RestartRetryScheduled
     ChildStartError {
         /// The child's spec id.
         id: Atom,
+        /// The starter's failure reason (OTP's `Error` in `{error, Error}`).
+        reason: Term,
     },
 
     /// The child entered the `Restarting` state pending a deferred retry.
     ///
     /// Corresponds to OTP setting the child pid to `{restarting, _}` and casting
     /// `{try_again_restart, Id}` to self (`supervisor.erl:1539`, `1524`). This
-    /// event is pushed after `ChildStartError` when the failure does not
-    /// immediately trip the intensity limit.
+    /// event follows `ChildStartError`.
     ///
     /// The caller should call
     /// [`has_pending_retries`][crate::supervisor::SupervisorHost::has_pending_retries] and
@@ -126,16 +128,16 @@ pub enum SupervisorEvent {
         id: Atom,
     },
 
-    /// A child did not exit with the expected reason during synchronous shutdown
-    /// and was killed (i.e., the child exited with a reason other than `killed`,
-    /// `shutdown`, `{shutdown, _}`, or `normal`).
+    /// A child the supervisor shut down exited with an unexpected reason.
+    ///
+    /// The expected reason is `killed` for a `BrutalKill` child and `shutdown`
+    /// for any other; a non-permanent child may also exit `normal`, `shutdown`
+    /// or `{shutdown, _}`. Any other reason in the child's DOWN produces this
+    /// event, including `killed` from a `Timeout` child escalated to `kill`.
     ///
     /// Corresponds to OTP `?report_error(shutdown_error, OtherReason, ...)` in
-    /// `do_terminate/2` (`supervisor.erl:1593`). OTP reports this when
-    /// `shutdown/1` returns `{error, OtherReason}` after receiving a DOWN with an
-    /// unexpected reason. In the blocking host this fires when a child's DOWN
-    /// carries a reason other than the expected clean-exit set during a
-    /// `do_terminate_one` wait.
+    /// `do_terminate/2` (`supervisor.erl:1593`), reported when `shutdown/1`
+    /// returns `{error, OtherReason}`.
     ShutdownError {
         /// The child's spec id.
         id: Atom,
