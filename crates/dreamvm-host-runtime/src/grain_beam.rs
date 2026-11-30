@@ -1238,23 +1238,26 @@ pub(crate) fn alloc_grain_error_term<'call>(
     env.alloc_tuple(&[err_atom, reason])
 }
 
-fn deliver_detached_to_pid(dir: &PidSlotDirectory, pid: RawWord, payload: DetachedTerm) {
-    let _ = dir.send_signal(
+/// Send `payload` to `pid`; `false` when the process no longer exists.
+fn deliver_detached_to_pid(dir: &PidSlotDirectory, pid: RawWord, payload: DetachedTerm) -> bool {
+    dir.send_signal(
         pid,
         SignalEnvelope::Message {
             from: RawWord::nil(),
             payload,
         },
-    );
+    )
 }
 
+/// Tell the actor at `pid` that envelope `env_id` waits for it; `false` when its process
+/// no longer exists.
 fn deliver_env_signal_to_actor(
     atoms: &AtomTable,
     dir: &PidSlotDirectory,
     pid: RawWord,
     chain_id: ChainId,
     env_id: u64,
-) {
+) -> bool {
     let mut owner = RegionOwner::with_capacity(16, 0);
     let tag = RawWord::atom(atoms.intern("$dreamvm_grain_env"));
     let cid_w = RawWord::small(chain_guard_key(chain_id));
@@ -1263,7 +1266,34 @@ fn deliver_env_signal_to_actor(
         .try_alloc_tuple(&[tag, cid_w, eid_w])
         .expect("tuple fits reserved young");
     let det = DetachedTerm::from_owner(&mut owner, tup);
-    deliver_detached_to_pid(dir, pid, det);
+    deliver_detached_to_pid(dir, pid, det)
+}
+
+/// Signal admitted envelope `env_id` to `actor`, whose cell lock the caller has released.
+/// When its process has exited, the envelope never runs: it is taken back and answered
+/// with [`GrainError::GrainNotFound`] at once, so its caller routes it again rather than
+/// waiting for the activation to be retired.
+fn signal_or_withdraw(
+    host: &GrainHost,
+    atoms: &AtomTable,
+    dir: &PidSlotDirectory,
+    nodes: &NodeIdentityTable,
+    actor: &BeamGrainActor,
+    chain_id: ChainId,
+    env_id: u64,
+) {
+    if deliver_env_signal_to_actor(atoms, dir, actor.pid, chain_id, env_id) {
+        return;
+    }
+    let withdrawn = actor
+        .cell
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .envelopes
+        .remove(&env_id);
+    if let Some(inbound) = withdrawn {
+        fail_inbound(host, atoms, dir, nodes, inbound, GrainError::GrainNotFound);
+    }
 }
 
 /// Signal admitted envelope `env_id` to the actor. A merge gets its own message, which
@@ -2095,7 +2125,7 @@ impl GrainHost {
                 let (chain_id, env_id) = self.insert_beam_envelope(actor, &mut cell, admitted);
                 if cell.ready {
                     drop(cell);
-                    deliver_env_signal_to_actor(&atoms, &dir, actor.pid, chain_id, env_id);
+                    signal_or_withdraw(self, &atoms, &dir, &nodes, actor, chain_id, env_id);
                 } else {
                     cell.pre_ready_env_ids.push((chain_id, env_id));
                 }
@@ -2141,7 +2171,7 @@ impl GrainHost {
                 let (cid, env_id) = self.insert_beam_envelope(actor, &mut cell, admitted);
                 if cell.ready {
                     drop(cell);
-                    deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, env_id);
+                    signal_or_withdraw(self, &atoms, &dir, &nodes, actor, cid, env_id);
                 } else {
                     cell.pre_ready_env_ids.push((cid, env_id));
                 }
@@ -2179,7 +2209,7 @@ impl GrainHost {
                 let (cid, env_id) = self.insert_beam_envelope(actor, &mut cell, admitted);
                 if cell.ready {
                     drop(cell);
-                    deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, env_id);
+                    signal_or_withdraw(self, &atoms, &dir, &nodes, actor, cid, env_id);
                 } else {
                     cell.pre_ready_env_ids.push((cid, env_id));
                 }
@@ -3265,7 +3295,7 @@ fn impl_bif_dispatch_call<'call>(
             );
             if cell.ready {
                 drop(cell);
-                deliver_env_signal_to_actor(&atoms, &dir, target_actor.pid, cid, env_id);
+                signal_or_withdraw(&host, &atoms, &dir, &nodes, &target_actor, cid, env_id);
             } else {
                 cell.pre_ready_env_ids.push((cid, env_id));
             }
@@ -3473,6 +3503,8 @@ fn send_grain_cast(
         );
         if cell.ready {
             drop(cell);
+            // A cast has no caller to answer: one that cannot be signalled waits for the
+            // exited activation to be retired.
             deliver_env_signal_to_actor(atoms, dir, actor.pid, cid, env_id);
         } else {
             cell.pre_ready_env_ids.push((cid, env_id));
@@ -8134,6 +8166,69 @@ run() ->
             GrainError::GrainNotFound,
         );
         assert_eq!(host.directory().lookup(&key), Some(newer));
+    }
+}
+
+#[cfg(test)]
+mod undeliverable_mail_tests {
+    use dreamvm_core_actor::grain::{ChainId, GrainError, GrainKey};
+    use erly_etf::Term;
+
+    use crate::core_vm::ExecOutcome;
+    use crate::grain_host::{GrainEnvelope, GrainHost, ReplyResponder};
+
+    const PROBE: &str = r#"
+-module(undeliverable_probe).
+-export([activate/2, handle_call/3, run/0, kill/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(undeliverable_probe, #{durability => none}),
+    0 = dreamvm_grain:call({undeliverable_probe, <<"k">>}, get),
+    ok.
+
+kill() ->
+    Pid = maps:get(pid, dreamvm_grain:info({undeliverable_probe, <<"k">>})),
+    Ref = erlang:monitor(process, Pid),
+    exit(Pid, kill),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 2000 -> still_running end.
+"#;
+
+    /// A call admitted to an activation whose process has already exited is answered with
+    /// `GrainNotFound` at once, instead of waiting until the activation is retired.
+    #[test]
+    fn a_call_to_an_exited_activation_is_answered_at_once() {
+        let mut vm = super::test_vm::boot_probe("undeliverable_probe", PROBE);
+        let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+        let key = GrainKey::from_static("undeliverable_probe", "k");
+        let actor = host
+            .beam
+            .residents
+            .lock()
+            .expect("residents")
+            .get(&key)
+            .cloned()
+            .expect("the grain is resident");
+        match vm.run_scheduled_etf("undeliverable_probe", "kill", &[]) {
+            Ok(ExecOutcome::Value(Term::Atom(ref a))) if a.as_str() == "ok" => {}
+            other => panic!("kill returned {other:?}"),
+        }
+
+        // The call resolved the activation before its process exited.
+        let (reply, slot) = ReplyResponder::new_sync_pub();
+        host.enqueue_envelope_to_beam_actor(
+            &actor,
+            GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: crate::grain_host::encode_grain_bytes(&()).expect("etf"),
+                reply,
+            },
+        );
+        let answered = slot.0.lock().expect("reply slot").clone();
+        assert_eq!(answered, Some(Err(GrainError::GrainNotFound)));
     }
 }
 
