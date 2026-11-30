@@ -520,7 +520,8 @@ DREAM under standard OTP and Elixir command names:
   `typer`, `run_erl`, `to_erl`, `heart`, `erl_call`
 - **Elixir tools (4):** `elixir`, `elixirc`, `iex`, `mix`
 
-Unix uses relative symbolic links; other platforms create suffixed executables
+A build installs only the names it can run: `erl_call` needs the
+`distribution` feature, and `run_erl` and `to_erl` need Unix. Unix uses relative symbolic links; other platforms create suffixed executables
 (preferring hard links and falling back to copies).
 
 ```console
