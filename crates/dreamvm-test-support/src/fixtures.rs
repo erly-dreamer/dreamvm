@@ -785,6 +785,10 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // sources/fun_order_onload_v2.erl.
     "fun_order_onload_v1",
     "fun_order_onload_v2",
+    // Term order, `=:=` and map keys for funs decoded with another `uniq` or
+    // arity, maps holding the same pairs in different orders, and padded remote
+    // references. Source: sources/term_identity_probe.erl.
+    "term_identity_probe",
     // The application-shaped mixed-loop target: yielding, collecting, receiving
     // and served-process entry points called both by the pure-BEAM differential
     // and by the Rust-side native loop. Source:

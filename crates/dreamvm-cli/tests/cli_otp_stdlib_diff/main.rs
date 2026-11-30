@@ -105,6 +105,7 @@ mod dream_sftp_differential;
 mod dream_snmp_agent_runtime_diff;
 mod dream_stdlib_corners_diff;
 mod dream_stdlib_runtime_tools_diff;
+mod dream_term_identity_diff;
 mod dream_time_calendar_os_diff;
 mod dream_time_offset_monitor_diff;
 mod dream_timeout_never_early_diff;
