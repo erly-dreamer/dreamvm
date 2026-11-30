@@ -2616,8 +2616,17 @@ impl SharedColdResourceTable {
     /// Drains all pending finalizers (and any linked resources retired by those finalizers)
     /// iteratively in `O(1)` stack space, holding zero locks during each `catch_unwind` call.
     pub fn drain_finalizers(&self) -> FinalizerDrainStats {
+        self.drain_finalizers_up_to(usize::MAX)
+    }
+
+    /// [`Self::drain_finalizers`] that runs at most `limit` finalizers and leaves the rest
+    /// pending for a later drain.
+    pub fn drain_finalizers_up_to(&self, limit: usize) -> FinalizerDrainStats {
         let mut stats = FinalizerDrainStats::default();
-        while let Some(mut fin) = self.pop_one_pending() {
+        for _ in 0..limit {
+            let Some(mut fin) = self.pop_one_pending() else {
+                break;
+            };
             let is_res = fin.is_resource();
             let mut monitors = fin.take_monitors();
             stats.demonitored.append(&mut monitors);

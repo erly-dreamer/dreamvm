@@ -1075,15 +1075,19 @@ impl CoreResourceDomain {
         self.drain_callbacks_up_to(usize::MAX)
     }
 
-    /// [`Self::drain_callbacks`] that runs at most `limit` queued callbacks and
-    /// leaves the rest queued for a later drain.
+    /// [`Self::drain_callbacks`] that runs at most `limit` cold-table finalizers
+    /// and queued callbacks together, leaving the rest queued for a later drain.
     pub(crate) fn drain_callbacks_up_to(self: &Arc<Self>, limit: usize) -> CoreCallbackDrainReport {
         let mut report = CoreCallbackDrainReport::default();
         let _caught = CaughtDispatch::new();
         let mut ran = 0;
 
         loop {
-            let table_stats = self.table.drain_finalizers();
+            // Cold-table finalizers and queued callbacks share the budget.
+            let table_stats = self.table.drain_finalizers_up_to(limit - ran);
+            ran += table_stats.drained_resources
+                + table_stats.drained_magic_refs
+                + table_stats.panicked_destructors;
             report.panicked_callbacks += table_stats.panicked_destructors;
             if !table_stats.demonitored.is_empty() {
                 let mut map = self.monitors.lock().unwrap_or_else(|e| e.into_inner());

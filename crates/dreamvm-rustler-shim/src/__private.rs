@@ -1558,11 +1558,26 @@ mod tests {
             drop(resource);
         }
 
+        // Each retired resource needs its cold-table finalizer and then its
+        // destructor callback, and both count against the budget.
         lease.drain_finalizers(2);
-        assert_eq!(destroyed.load(Ordering::SeqCst), 2);
+        assert!(destroyed.load(Ordering::SeqCst) < 3);
         assert!(domain.has_pending_callbacks());
         lease.drain_finalizers(usize::MAX);
         assert_eq!(destroyed.load(Ordering::SeqCst), 3);
+
+        // Plain cold-table finalizers are charged one each.
+        let finalized = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        for value in 0..2_u8 {
+            let finalized = Arc::clone(&finalized);
+            drop(resources.alloc_resource_with_dtor(value, move |_| {
+                finalized.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        lease.drain_finalizers(1);
+        assert_eq!(finalized.load(Ordering::SeqCst), 1);
+        lease.drain_finalizers(usize::MAX);
+        assert_eq!(finalized.load(Ordering::SeqCst), 2);
     }
 
     fn attach_for_load(dev_reload: bool) -> Box<dyn CoreVmRustlerLease> {
