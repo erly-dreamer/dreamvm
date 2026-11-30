@@ -794,12 +794,26 @@ impl NodeVmIdentity for CoreVmNodeIdentity {
     }
 }
 
-/// Installs distribution (when enabled) and `dreamvm_native:spawn_link/2,3` host onto `vm`.
+/// Applies `[logging]` to the VM's log backend: the size of its recent-event
+/// ring, which crash dumps read back, and its primary threshold, the level
+/// OTP's logger starts at.
+fn configure_vm_logging(vm: &VmIsolate, logging: &dreamvm_host_runtime::config::LoggingConfig) {
+    vm.logging_backend().configure(
+        logging.ring_capacity,
+        dreamvm_host_runtime::logging::Threshold::from_atom_name(&logging.level)
+            .unwrap_or_default(),
+    );
+}
+
+/// Installs distribution (when enabled) and `dreamvm_native:spawn_link/2,3` host onto `vm`,
+/// and applies `[logging]` to its log backend.
 pub(crate) fn install_core_vm_subsystems(
     vm: &VmIsolate,
     attachment: CoreDistAttachment,
     tokio_handle: Option<tokio::runtime::Handle>,
+    logging: &dreamvm_host_runtime::config::LoggingConfig,
 ) -> CoreVmSubsystems {
+    configure_vm_logging(vm, logging);
     let (node_name, creation) = ("nonode@nohost".to_owned(), 0);
     let nodes = Arc::clone(&vm.code_server().nodes);
 
@@ -998,7 +1012,12 @@ fn run_cmd_on_core_vm_inner(
         vm.port_host().set_max_ports(port_max);
         vm.dir().set_port_limit(port_max);
     }
-    let _hooks = install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None);
+    let _hooks = install_core_vm_subsystems(
+        &vm,
+        CoreDistAttachment::Unavailable,
+        None,
+        &vm_config.logging,
+    );
     vm.configure_code_path(code_path.clone());
 
     let load_res = match run_target {
@@ -1104,5 +1123,41 @@ fn run_cmd_on_core_vm_inner(
             eprintln!("error: runtime fault: {other}");
             ExitCode::from(EXIT_INTERNAL)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_host_runtime::logging::{Level, LogEvent, Threshold};
+
+    /// `dreamvm run` and the daemon both attach their VM through
+    /// `install_core_vm_subsystems`, which sizes the VM's log ring and sets
+    /// its level from `[logging]`.
+    #[test]
+    fn installing_the_vm_subsystems_applies_the_logging_config() {
+        let vm = VmIsolate::new();
+        let logging = dreamvm_host_runtime::config::LoggingConfig {
+            level: "warning".to_owned(),
+            ring_capacity: 2,
+            ..dreamvm_host_runtime::config::LoggingConfig::default()
+        };
+        let _hooks =
+            install_core_vm_subsystems(&vm, CoreDistAttachment::Unavailable, None, &logging);
+        let backend = vm.logging_backend();
+        for message in ["one", "two", "three"] {
+            backend.emit(LogEvent::new(Level::Error, message, Vec::new()));
+        }
+        let kept: Vec<_> = backend
+            .recent_events()
+            .into_iter()
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(
+            kept,
+            ["two", "three"],
+            "the ring keeps ring_capacity events"
+        );
+        assert_eq!(backend.primary_level(), Threshold::Level(Level::Warning));
     }
 }

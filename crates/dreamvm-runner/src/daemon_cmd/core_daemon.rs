@@ -458,12 +458,14 @@ fn run_core_node_inner(
                         bringup: Arc::new(bringup),
                     },
                     Some(tokio_handle.clone()),
+                    &config.logging,
                 )
             } else {
                 install_core_vm_subsystems(
                     &vm,
                     CoreDistAttachment::OnDemand(Arc::new(bringup)),
                     Some(tokio_handle.clone()),
+                    &config.logging,
                 )
             }
         } else {
@@ -471,6 +473,7 @@ fn run_core_node_inner(
                 &vm,
                 CoreDistAttachment::OnDemand(Arc::new(bringup)),
                 Some(tokio_handle.clone()),
+                &config.logging,
             )
         }
     };
@@ -486,9 +489,9 @@ fn run_core_node_inner(
             &vm,
             CoreDistAttachment::Unavailable,
             Some(tokio_handle.clone()),
+            &config.logging,
         )
     };
-    configure_vm_logging(&vm, &config.logging);
 
     // OTP's `erl_epmd` finds EPMD through the `-epmd_port` init flag
     // (`erl_epmd:get_epmd_port/0`), which erlexec adds from `ERL_EPMD_PORT`
@@ -794,17 +797,6 @@ fn run_core_node_inner(
     )?;
 
     Ok(exit_code)
-}
-
-/// Applies `[logging]` to the VM's log backend: the size of its recent-event
-/// ring, which crash dumps read back, and its primary threshold, the level
-/// OTP's logger starts at.
-fn configure_vm_logging(vm: &VmIsolate, logging: &dreamvm_host_runtime::config::LoggingConfig) {
-    vm.logging_backend().configure(
-        logging.ring_capacity,
-        dreamvm_host_runtime::logging::Threshold::from_atom_name(&logging.level)
-            .unwrap_or_default(),
-    );
 }
 
 /// The boot node's tick settings, completed from the `kernel` environment exactly as
@@ -2583,34 +2575,6 @@ pub(crate) fn halt_code_for_exit(vm: &VmIsolate, code: i32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn logging_config_sizes_the_vm_ring_and_sets_its_level() {
-        use dreamvm_host_runtime::logging::{Level, LogEvent, Threshold};
-
-        let vm = VmIsolate::new();
-        let logging = dreamvm_host_runtime::config::LoggingConfig {
-            level: "warning".to_owned(),
-            ring_capacity: 2,
-            ..dreamvm_host_runtime::config::LoggingConfig::default()
-        };
-        configure_vm_logging(&vm, &logging);
-        let backend = vm.logging_backend();
-        for message in ["one", "two", "three"] {
-            backend.emit(LogEvent::new(Level::Error, message, Vec::new()));
-        }
-        let kept: Vec<_> = backend
-            .recent_events()
-            .into_iter()
-            .map(|e| e.message)
-            .collect();
-        assert_eq!(
-            kept,
-            ["two", "three"],
-            "the ring keeps ring_capacity events"
-        );
-        assert_eq!(backend.primary_level(), Threshold::Level(Level::Warning));
-    }
-
     use super::*;
     use std::sync::atomic::Ordering;
 
