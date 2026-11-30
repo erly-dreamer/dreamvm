@@ -286,6 +286,7 @@ fn write_probe(dir: &Path) -> PathBuf {
 }
 
 /// Run the probe, bounded by [`WALL`], and return sorted `tag=value` lines.
+/// Panics unless the probe exits successfully with at least one tag.
 fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<String> {
     let out = support::output_bounded(cmd.arg(script).arg(ssh_dir), WALL);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -299,9 +300,12 @@ fn run_probe(mut cmd: Command, script: &Path, ssh_dir: &Path, tag: &str) -> Vec<
         .map(str::to_owned)
         .collect();
     lines.sort();
-    if lines.is_empty() {
+    // A probe that raised part way still printed every earlier tag, so a
+    // failed exit must not reach the tag comparison.
+    if !out.status.success() || lines.is_empty() {
         panic!(
-            "{tag} probe produced no tag=value lines (exit={:?})\nstdout:\n{stdout}\nstderr:\n{}",
+            "{tag} probe failed or produced no tag=value lines (exit={:?})\n\
+             stdout:\n{stdout}\nstderr:\n{}",
             out.status.code(),
             String::from_utf8_lossy(&out.stderr),
         );
