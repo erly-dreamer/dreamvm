@@ -230,3 +230,67 @@ fn private_epmd_conflict_preserves_typed_source() {
     );
     assert_eq!(owner.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn named_node_config_debug_redacts_every_cookie() {
+    let peer = NodeName::parse("peer@127.0.0.1").expect("valid node name");
+    let config = NamedNodeConfig::new(
+        NodeName::parse("debug@127.0.0.1").expect("valid node name"),
+        "default-secret",
+    )
+    .peer_cookie(peer, "peer-secret");
+    let shown = format!("{config:?}");
+    assert!(shown.contains("debug@127.0.0.1"), "{shown}");
+    assert!(shown.contains("peer@127.0.0.1"), "{shown}");
+    assert!(!shown.contains("default-secret"), "{shown}");
+    assert!(!shown.contains("peer-secret"), "{shown}");
+}
+
+/// A stray message sent to the membership service's registered name is
+/// dropped, and `dreamvm_cluster:members/0` keeps answering.
+#[test]
+fn membership_service_survives_a_stray_message() {
+    let vm = NamedVm::start_blocking(VmConfig::new(), private_epmd_node("stray@127.0.0.1"))
+        .expect("private named VM boots");
+    vm.node()
+        .send_blocking("__dreamvm_cluster_members", 42_i64)
+        .expect("the membership service is registered");
+    let members: Vec<erly_symbols::Atom> = vm
+        .node()
+        .eval_blocking(
+            "dreamvm_cluster",
+            "members",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("dreamvm_cluster:members/0 answers after a stray message");
+    assert_eq!(
+        members
+            .iter()
+            .map(erly_symbols::Atom::as_str)
+            .collect::<Vec<_>>(),
+        ["stray@127.0.0.1"]
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// QUIC carries its own TLS settings, so a node configured with both
+/// transports is rejected before it registers or listens.
+#[cfg(all(feature = "tls", feature = "quic"))]
+#[test]
+fn tls_and_quic_together_are_rejected() {
+    use dreamvm_cluster::{DistNodeError, NodeQuicConfig, NodeTlsConfig};
+
+    let tls = NodeTlsConfig::mutual_auth("cert.pem", "key.pem", "ca.pem");
+    let err = NamedVm::start_blocking(
+        VmConfig::new(),
+        private_epmd_node("both@127.0.0.1")
+            .tls(tls.clone())
+            .quic(NodeQuicConfig::new(tls)),
+    )
+    .expect_err("tls and quic together must be rejected");
+    assert!(
+        matches!(err, NamedNodeError::Node(DistNodeError::InvalidConfig(_))),
+        "expected InvalidConfig, got {err:?}"
+    );
+}

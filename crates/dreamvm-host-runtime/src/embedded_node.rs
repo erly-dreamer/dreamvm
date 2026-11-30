@@ -24,7 +24,10 @@ use dreamvm_core_heap::etf_wire::VmIdentity;
 use erly_symbols::{Atom, NodeName, Pid, Ref};
 
 use crate::distribution::VmIdentityCell;
-use crate::{BootError, Delivery, Node, ProcessSpec, ShutdownError, ShutdownOutcome, Vm, VmConfig};
+use crate::{
+    BootError, Delivery, Node, ProcessSpec, ShutdownError, ShutdownOutcome, SpawnError, Vm,
+    VmConfig,
+};
 
 /// What a named node reports about the EPMD daemon it registered with.
 /// Private to this crate; callers read it through [`VmNodeExt`].
@@ -41,9 +44,11 @@ struct NamedNodeEpmdReport {
 /// no longer answers.
 pub trait VmNodeExt {
     /// The EPMD address this VM's named node registered with, and whether the
-    /// VM owns that daemon (it then stops when the VM stops, and its port is
-    /// free once stop returns or the VM is dropped). `None` when the VM has no
-    /// named node. Fixed when the VM booted.
+    /// VM owns that daemon. An owned daemon stops with the VM: its port is free
+    /// once stop returns, or once a drop returns outside a current-thread Tokio
+    /// runtime. A drop inside a current-thread runtime only signals the daemon
+    /// to stop, so the port frees later. `None` when the VM has no named node.
+    /// Fixed when the VM booted.
     fn named_node_epmd(&self) -> Option<(SocketAddr, EpmdOwnership)>;
 }
 
@@ -61,7 +66,9 @@ impl VmNodeExt for NamedVm {
     }
 }
 
-/// How long [`VmCluster::start`] waits for every member to see every other.
+/// How long [`VmCluster::start`] waits, once every dial has connected, for
+/// every member to see every other (and, in `hub_tier`, the full membership).
+/// Each dial has its own lookup, connect, and handshake timeouts.
 const MESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deterministic OTP 29.1.2 `dreamvm_cluster.beam` (`-module(dreamvm_cluster). -export([members/0]).`).
@@ -98,7 +105,9 @@ const DREAMVM_CLUSTER_BEAM: &[u8] = &[
 ];
 
 /// The node a [`NamedVm`] runs as.
-#[derive(Clone, Debug)]
+///
+/// Its `Debug` output redacts the cookie and every per-peer cookie.
+#[derive(Clone)]
 pub struct NamedNodeConfig {
     name: NodeName,
     cookie: String,
@@ -113,6 +122,32 @@ pub struct NamedNodeConfig {
     quic: Option<NodeQuicConfig>,
     topology: TopologyPolicy,
     peer_cookies: Vec<(NodeName, String)>,
+}
+
+impl std::fmt::Debug for NamedNodeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const REDACTED: &str = "<redacted>";
+        let mut out = f.debug_struct("NamedNodeConfig");
+        out.field("name", &self.name)
+            .field("cookie", &REDACTED)
+            .field("epmd_strategy", &self.epmd_strategy)
+            .field("epmd_addr", &self.epmd_addr)
+            .field("listen_addr", &self.listen_addr)
+            .field("hidden", &self.hidden)
+            .field("net_ticktime", &self.net_ticktime);
+        #[cfg(feature = "tls")]
+        out.field("tls", &self.tls);
+        #[cfg(feature = "quic")]
+        out.field("quic", &self.quic);
+        let peer_cookies: Vec<(&NodeName, &str)> = self
+            .peer_cookies
+            .iter()
+            .map(|(peer, _)| (peer, REDACTED))
+            .collect();
+        out.field("topology", &self.topology)
+            .field("peer_cookies", &peer_cookies)
+            .finish()
+    }
 }
 
 impl NamedNodeConfig {
@@ -174,7 +209,8 @@ impl NamedNodeConfig {
         self
     }
 
-    /// Runs distribution over TLS.
+    /// Runs distribution over TLS. Set either this or `quic`: starting
+    /// a node with both fails with [`DistNodeError::InvalidConfig`].
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn tls(mut self, tls: NodeTlsConfig) -> Self {
@@ -182,7 +218,9 @@ impl NamedNodeConfig {
         self
     }
 
-    /// Runs distribution over multi-stream QUIC (`inet_quic_dist`).
+    /// Runs distribution over multi-stream QUIC (`inet_quic_dist`), secured by
+    /// the TLS settings inside `quic`. Set either this or `tls`: starting a node
+    /// with both fails with [`DistNodeError::InvalidConfig`].
     #[cfg(feature = "quic")]
     #[must_use]
     pub fn quic(mut self, quic: NodeQuicConfig) -> Self {
@@ -228,6 +266,9 @@ pub enum NamedNodeError {
     /// The node configuration, listener, or EPMD registration failed.
     #[error("{0}")]
     Node(#[from] DistNodeError),
+    /// The process answering `dreamvm_cluster:members/0` did not start.
+    #[error("the cluster membership service did not start: {0}")]
+    Membership(#[source] SpawnError),
 }
 
 /// A VM running as a distributed Erlang node.
@@ -400,6 +441,13 @@ async fn attach(
     vm: &Vm,
     config: &NamedNodeConfig,
 ) -> Result<(Arc<NodeVmHooks>, Arc<CoreDreamNode>, SocketAddr), NamedNodeError> {
+    #[cfg(all(feature = "tls", feature = "quic"))]
+    if config.tls.is_some() && config.quic.is_some() {
+        return Err(DistNodeError::InvalidConfig(
+            "set either tls or quic, not both: QUIC carries its own TLS settings".to_owned(),
+        )
+        .into());
+    }
     let parts = vm
         .core()
         .distribution_parts()
@@ -463,13 +511,17 @@ async fn attach(
         })?;
     hooks.ensure_boot_accepting()?;
     let weak_node = Arc::downgrade(&node);
-    let _ = vm
-        .node()
+    vm.node()
         .spawn_process(
             ProcessSpec::async_task(move |mut ctx| async move {
                 ctx.ready();
-                while let Some(Delivery::Info((req_ref, reply_to))) = ctx.recv::<(Ref, Pid)>().await
-                {
+                // Anyone can send to the registered name, so a message that is
+                // not a membership request is dropped rather than ending the
+                // service. A reply, like `!`, is not acknowledged.
+                while let Some(delivery) = ctx.recv::<(Ref, Pid)>().await {
+                    let Delivery::Info((req_ref, reply_to)) = delivery else {
+                        continue;
+                    };
                     let members: Vec<Atom> = weak_node
                         .upgrade()
                         .map(|n| {
@@ -485,7 +537,8 @@ async fn attach(
             })
             .registered(Atom::known("__dreamvm_cluster_members")),
         )
-        .await;
+        .await
+        .map_err(NamedNodeError::Membership)?;
     vm.core().record_boot_report(NamedNodeEpmdReport {
         address: epmd_addr,
         ownership: epmd_ownership,
@@ -599,14 +652,46 @@ pub enum VmClusterError {
         #[source]
         source: NamedNodeError,
     },
-    /// Two members did not connect before the mesh deadline.
-    #[error("{from} did not connect to {to}")]
-    Mesh {
+    /// A member's dial to another member failed.
+    #[error("{from} could not connect to {to}")]
+    Connect {
         /// The member that dialled.
         from: NodeName,
         /// The member it could not reach.
         to: NodeName,
+        /// The handshake or configuration error, or `None` when the peer could
+        /// not be reached.
+        #[source]
+        source: Option<Box<DistNodeError>>,
     },
+    /// After connecting, a member did not see another before the mesh deadline.
+    #[error("{from} did not see {to} as connected before the mesh deadline")]
+    Mesh {
+        /// The member whose view was incomplete.
+        from: NodeName,
+        /// The member it did not see.
+        to: NodeName,
+    },
+    /// A `hub_tier` member's cluster membership did not reach every member
+    /// before the mesh deadline.
+    #[error(
+        "{node} saw cluster members [{}] before the mesh deadline, not every member",
+        join_names(.members)
+    )]
+    Membership {
+        /// The member whose view was incomplete.
+        node: NodeName,
+        /// The membership it last reported, sorted.
+        members: Vec<NodeName>,
+    },
+}
+
+fn join_names(names: &[NodeName]) -> String {
+    names
+        .iter()
+        .map(NodeName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Several named VMs in one process, connected as a full mesh over one
@@ -632,8 +717,10 @@ impl VmCluster {
     ///
     /// # Errors
     ///
-    /// Returns [`VmClusterError`] when EPMD, a member, or a connection fails;
-    /// members that started are stopped first.
+    /// Returns [`VmClusterError`] when EPMD or a member fails to start, a dial
+    /// fails ([`VmClusterError::Connect`]), or the members do not converge before
+    /// the mesh deadline ([`VmClusterError::Mesh`],
+    /// [`VmClusterError::Membership`]); members that started are stopped first.
     pub async fn start(config: VmClusterConfig) -> Result<Self, VmClusterError> {
         let epmd =
             EpmdLease::start(EpmdStrategy::Private, SocketAddr::from(([127, 0, 0, 1], 0))).await?;
@@ -698,13 +785,16 @@ impl VmCluster {
                 if !should_connect(&from.name(), &to.name()) {
                     continue;
                 }
-                let mesh = || VmClusterError::Mesh {
+                let source = match from.connect(&to.name()).await {
+                    Ok(true) => continue,
+                    Ok(false) => None,
+                    Err(error) => Some(Box::new(error)),
+                };
+                return Err(VmClusterError::Connect {
                     from: from.name(),
                     to: to.name(),
-                };
-                if !from.connect(&to.name()).await.map_err(|_| mesh())? {
-                    return Err(mesh());
-                }
+                    source,
+                });
             }
         }
         let deadline = Instant::now() + MESH_TIMEOUT;
@@ -726,15 +816,16 @@ impl VmCluster {
                 }
             }
             if self.hub_tier.is_some() {
-                while {
-                    let mut m = from.cluster_members();
-                    m.sort();
-                    m != all_names
-                } {
+                loop {
+                    let mut members = from.cluster_members();
+                    members.sort();
+                    if members == all_names {
+                        break;
+                    }
                     if Instant::now() >= deadline {
-                        return Err(VmClusterError::Mesh {
-                            from: from.name(),
-                            to: from.name(),
+                        return Err(VmClusterError::Membership {
+                            node: from.name(),
+                            members,
                         });
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;

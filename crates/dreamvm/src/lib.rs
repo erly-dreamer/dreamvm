@@ -587,10 +587,14 @@ pub mod distribution {
     //! peers that stop answering.
     //!
     //! A start failure is a [`NamedNodeError`] carrying the VM's
-    //! [`BootError`](crate::embed::BootError), an [`EpmdStartError`], or a
-    //! [`DistNodeError`] from the listener or EPMD registration. A cluster
-    //! failure is a [`VmClusterError`] that names the member or the pair of
-    //! members that did not connect.
+    //! [`BootError`](crate::embed::BootError), an [`EpmdStartError`], a
+    //! [`DistNodeError`] from the configuration, listener, or EPMD
+    //! registration (setting both `tls` and `quic` is a configuration error),
+    //! or the [`SpawnError`](crate::process::SpawnError) of the service
+    //! answering `dreamvm_cluster:members/0`. A cluster failure is a
+    //! [`VmClusterError`] naming the member that did not start, the pair whose
+    //! dial failed (with the handshake error as its source), or the member
+    //! whose view of the cluster did not converge before the mesh deadline.
     pub use dreamvm_cluster::{DistNodeError, EpmdOwnership, EpmdStartError, EpmdStrategy};
     #[cfg(feature = "quic")]
     pub use dreamvm_cluster::{NodeQuicConfig, QuicDistStats, QuicTransportTuning};

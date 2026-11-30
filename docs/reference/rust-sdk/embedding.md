@@ -375,8 +375,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   (`TlsVerifyMode::MutualAuth`, `TlsVerifyMode::ServerAuth` under `tls`), and
   multi-stream QUIC via `NodeQuicConfig` (`quic`).
 - Startup failures return `NamedNodeError` wrapping `BootError`,
-  `EpmdStartError`, or `DistNodeError` from listener/registration setup;
-  cluster mesh failures return `VmClusterError`.
+  `EpmdStartError`, `DistNodeError` from configuration, listener, or
+  registration setup (setting both `tls` and `quic` is rejected, because
+  QUIC carries its own TLS settings), or the `SpawnError` of the
+  `dreamvm_cluster:members/0` service. `VmCluster::start` returns
+  `VmClusterError::Member` for a member that did not start, `Connect` for a
+  failed dial (its source is the handshake or configuration error), and
+  `Mesh` or `Membership` when the members do not converge within the mesh
+  deadline, which starts after every dial has connected.
+- `NamedNodeConfig`'s `Debug` output redacts the cookie and per-peer cookies.
 - `NamedVm::stop` and `VmCluster::stop` close listeners, disconnect peers, and
   unregister EPMD names before draining the VM.
 
