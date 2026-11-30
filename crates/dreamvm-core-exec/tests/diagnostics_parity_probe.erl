@@ -6,7 +6,8 @@
          system_architecture/0, system_logger_readback/0,
          trace_modifiers_keep_tracer/0, seq_trace_timestamps/0,
          receive_trace_large_message/0, trace_flag_updates/0,
-         session_destroy_handles/0, logger_self_fallback/0]).
+         session_destroy_handles/0, logger_self_fallback/0,
+         message_false_suppresses/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -252,3 +253,29 @@ logger_self_fallback() ->
     _ = erlang:system_flag(system_logger, Old),
     {logger, dropped} = Result,
     true.
+
+%% A send or receive match spec answering `{message, false}` reports nothing;
+%% with the patterns back on, the same traffic is reported.
+message_false_suppresses() ->
+    Off = [{'_', [], [{message, false}]}],
+    [] = traced_traffic(Off),
+    [_ | _] = traced_traffic(true),
+    _ = erlang:trace_pattern(send, true, []),
+    _ = erlang:trace_pattern('receive', true, []),
+    true.
+
+traced_traffic(Pattern) ->
+    Self = self(),
+    Tracer = spawn(fun() -> forward(Self) end),
+    P = spawn(fun() -> receive go -> Self ! hi, self() ! x, receive x -> ok end end end),
+    _ = erlang:trace_pattern(send, Pattern, []),
+    _ = erlang:trace_pattern('receive', Pattern, []),
+    1 = erlang:trace(P, true, [send, 'receive', {tracer, Tracer}]),
+    P ! go,
+    receive hi -> ok end,
+    Events = collect_events([]),
+    exit(Tracer, kill),
+    Events.
+
+collect_events(Acc) ->
+    receive {event, E} -> collect_events([E | Acc]) after 200 -> Acc end.

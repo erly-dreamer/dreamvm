@@ -1897,7 +1897,8 @@ pub fn emit_send_trace(
                         message = env.saved_words.pop();
                     }
                 }
-                if !outcome.matched {
+                // `{message, false}` reports nothing (`trace_send`, erl_trace.c).
+                if !outcome.matched || outcome.suppress_call {
                     continue;
                 }
                 message
@@ -2128,7 +2129,8 @@ impl Host for EventTraceHost<'_> {
 }
 
 /// Runs a message-event match spec over `args` for a process between turns: `None`
-/// when it does not match, otherwise the `{message, X}` term to append, if any.
+/// when it does not match or answers `{message, false}`, otherwise the
+/// `{message, X}` term to append, if any.
 /// A term the evaluation spilled past young space is moved onto `heap`.
 pub fn eval_event_ms_on_heap(
     heap: &mut RegionOwner,
@@ -2152,7 +2154,7 @@ pub fn eval_event_ms_on_heap(
     if let (Some(ov), Some(word)) = (ov, message.as_mut()) {
         heap.absorb_overflow(ov, from, core::slice::from_mut(word));
     }
-    outcome.matched.then_some(message)
+    (outcome.matched && !outcome.suppress_call).then_some(message)
 }
 
 /// `trace_send` (`erl_trace.c`) for a message a Rust home sent between BEAM

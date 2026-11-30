@@ -154,6 +154,11 @@ fn logger_drops_its_own_fallback_report() {
 }
 
 #[test]
+fn message_false_match_specs_report_nothing() {
+    assert_holds("message_false_suppresses");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");
