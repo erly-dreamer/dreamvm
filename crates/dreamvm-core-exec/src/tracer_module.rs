@@ -381,7 +381,9 @@ fn remove(dir: &PidSlotDirectory, tracer: &ModuleTracer, handle: RawWord, tracee
             caller: tracee,
             session: tracer.session,
             how: false,
-            mask: actor_trace_flags::TF_ACTIVE_MASK | actor_trace_flags::TF_INHERIT_MASK,
+            // Every flag goes, modifiers included, or they would keep the
+            // removed tracer on the process.
+            mask: actor_trace_flags::TF_SESSION_MASK,
             explicit_tracer: None,
             acknowledge: false,
         },
