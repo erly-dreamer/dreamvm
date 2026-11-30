@@ -498,7 +498,7 @@ fn otp_differential_compressed_levels_used_tail_and_lying_declared_len() {
         assert_eq!(comp.get(1).copied(), Some(TAG_COMPRESSED));
 
         // 2. `[used]` with compressed tag `80` + trailing bytes (`<<Comp/binary, "tail">>`):
-        // verify exact `bytes_consumed` matches live the pinned OTP `binary_to_term(..., [used])`!
+        // verify exact `bytes_consumed` matches the live pinned OTP `binary_to_term(..., [used])`!
         let mut with_tail = comp.clone();
         with_tail.extend_from_slice(b"tail_unused_bytes");
         let hex_with_tail = encode_hex(&with_tail);

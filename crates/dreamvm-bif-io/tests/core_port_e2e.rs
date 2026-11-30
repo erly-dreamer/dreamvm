@@ -551,7 +551,7 @@ fn otp_differential_line_bare_cr_crlf_eof_and_list_vs_binary_and_env_false() {
     assert_eq!(info.input_bytes, 10);
     host.close_port(line_port, host.atoms.normal).unwrap();
 
-    // Verify directly against live the pinned OTP `erl`!
+    // Verify directly against the live pinned OTP `erl`!
     if let Some(otp) = discover_otp() {
         let erl = otp.executable("erl").unwrap();
         let out = Command::new(erl)

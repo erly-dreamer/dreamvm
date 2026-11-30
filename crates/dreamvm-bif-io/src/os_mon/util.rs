@@ -437,7 +437,7 @@ mod tests {
         // detailed *aggregate* util_desc carries the ascending list of every
         // CPU's index ([0,1,...]) in the Cpus slot -- NOT the atom `all`. The
         // atom `all` is reserved for the bare (non-detailed) aggregate.
-        // Verified against the live the pinned OTP oracle (util([detailed]) =>
+        // Verified against the live pinned OTP oracle (util([detailed]) =>
         // {[0,1,...,31], ...}).
         let old = vec![cpu(0, 0, 0, 0), cpu(1, 0, 0, 0), cpu(2, 0, 0, 0)];
         let new = vec![cpu(0, 10, 0, 90), cpu(1, 10, 0, 90), cpu(2, 10, 0, 90)];
