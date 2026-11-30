@@ -244,6 +244,20 @@ pub struct WsFrame {
 }
 
 impl WsFrame {
+    /// Decode this frame as a Phoenix v2 message. Only a Text frame whose
+    /// payload is strictly valid UTF-8 can carry one.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message for any other opcode, invalid UTF-8 or a bad envelope.
+    pub fn phx(&self) -> Result<PhxMsg, String> {
+        if self.opcode != WsOpcode::Text {
+            return Err(format!("not a text frame: {:?}", self.opcode));
+        }
+        let text = std::str::from_utf8(&self.payload).map_err(|e| format!("not UTF-8: {e}"))?;
+        PhxMsg::decode(text)
+    }
+
     /// The payload as UTF-8, replacing invalid sequences rather than failing.
     pub fn text(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.payload)
@@ -307,6 +321,16 @@ impl PhxMsg {
     /// Whether this is the `phx_reply` for request `msg_ref` on `topic`.
     pub fn is_reply_to(&self, topic: &str, msg_ref: &str) -> bool {
         self.event == "phx_reply" && self.topic == topic && self.msg_ref.as_deref() == Some(msg_ref)
+    }
+
+    /// Whether this is the successful `pong` reply to ping `msg_ref` sent on
+    /// `topic` under `join_ref`.
+    pub fn is_pong_for(&self, topic: &str, join_ref: &str, msg_ref: &str) -> bool {
+        self.is_reply_to(topic, msg_ref)
+            && self.join_ref.as_deref() == Some(join_ref)
+            && self
+                .ok_response()
+                .is_ok_and(|response| response["pong"] == true)
     }
 
     /// The reply's `response` when its status is `ok`.
@@ -552,7 +576,7 @@ impl WsClient {
                 .read_frame(remaining)
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
-            if let Ok(msg) = PhxMsg::decode(&frame.text())
+            if let Ok(msg) = frame.phx()
                 && pred(&msg)
             {
                 return Ok(msg);
@@ -577,39 +601,6 @@ impl WsClient {
     ) -> Result<PhxMsg, String> {
         self.read_phx_until(budget, label, |m| m.is_reply_to(topic, msg_ref))
             .await
-    }
-
-    /// Mount a LiveView over the open WebSocket by sending `phx_join` with `tokens`.
-    /// Returns the successful reply's response, rendered as JSON text.
-    ///
-    /// # Errors
-    ///
-    /// Returns any send or read error, or the reply when it is not an `ok`
-    /// reply on the join's topic and refs.
-    pub async fn mount_liveview(
-        &mut self,
-        tokens: &LvTokens,
-        port: u16,
-        join_ref: &str,
-        join_id: &str,
-    ) -> Result<String, String> {
-        let topic = format!("lv:{}", tokens.id);
-        let url = format!("https://localhost:{port}/");
-        let join_payload = format!(
-            r#"{{"url":"{url}","params":{{"_csrf_token":"","_mounts":0}},"session":"{}","static":"{}"}}"#,
-            tokens.session, tokens.static_token
-        );
-        let join_msg = format!(r#"["{join_ref}","{join_id}","{topic}","phx_join",{join_payload}]"#);
-        self.send_text(&join_msg).await?;
-        let reply = self
-            .read_reply(16, "mount_liveview", &topic, join_id)
-            .await?;
-        if reply.join_ref.as_deref() != Some(join_ref) {
-            return Err(format!(
-                "mount_liveview: wrong join ref in reply: {reply:?}"
-            ));
-        }
-        reply.ok_response().map(ToString::to_string)
     }
 
     /// Send a CLOSE frame and shut the TLS stream down. Both steps are
@@ -813,6 +804,37 @@ mod tests {
         assert!(PhxMsg::decode(error).unwrap().ok_response().is_err());
         assert!(PhxMsg::decode("[1,2,3]").is_err());
         assert!(PhxMsg::decode("nope").is_err());
+    }
+
+    #[test]
+    fn pong_needs_topic_both_refs_event_status_and_pong() {
+        let pong = r#"["j0","1","ping:load","phx_reply",{"response":{"pong":true},"status":"ok"}]"#;
+        let is = |text: &str| {
+            PhxMsg::decode(text)
+                .unwrap()
+                .is_pong_for("ping:load", "j0", "1")
+        };
+        assert!(is(pong));
+        // The pong spelling and event name appear only inside a decoy payload.
+        assert!(!is(
+            r#"["j0","1","other","diff",{"event":"phx_reply","pong":true}]"#
+        ));
+        assert!(!is(&pong.replace("ping:load\"", "other\"")));
+        assert!(!is(&pong.replace("\"j0\"", "\"j9\"")));
+        assert!(!is(&pong.replace("\"1\"", "\"2\"")));
+        assert!(!is(&pong.replace("\"ok\"", "\"error\"")));
+        assert!(!is(&pong.replace("true", "false")));
+    }
+
+    #[test]
+    fn only_strict_utf8_text_frames_decode() {
+        let json = br#"["j","1","t","phx_reply",{}]"#.to_vec();
+        let frame = |opcode, payload: Vec<u8>| WsFrame { opcode, payload };
+        assert!(frame(WsOpcode::Text, json.clone()).phx().is_ok());
+        assert!(frame(WsOpcode::Binary, json.clone()).phx().is_err());
+        let mut bad = json;
+        bad.insert(2, 0xff);
+        assert!(frame(WsOpcode::Text, bad).phx().is_err());
     }
 
     #[test]

@@ -50,6 +50,7 @@ use std::time::Duration;
 
 mod harness;
 
+use dreamvm_acceptance::ws::PhxMsg;
 use harness::start_single_daemon_no_dist_with_acceptance_app;
 use harness::tls_client::{WsClient, https_get, ws_connect};
 
@@ -96,6 +97,16 @@ async fn read_until(
         eprintln!("{label}: not the awaited frame: {text}");
     }
     panic!("{label}: no matching frame within {budget}-frame budget");
+}
+
+/// The payload of the `server-push` tuple in a diff's `e` list, whose entries
+/// are `[event_name, payload]` pairs.
+fn server_push_payload(diff: &PhxMsg) -> Option<&serde_json::Value> {
+    diff.payload["e"]
+        .as_array()?
+        .iter()
+        .find(|event| event[0] == "server-push")
+        .map(|event| &event[1])
 }
 
 /// Scrape the LV container id + tokens from a dead render HTML page.
@@ -384,7 +395,7 @@ fn liveview_push_event_server_push_diff_frame() {
         // Note: a phx_reply (for the client event) may arrive first; skip it.
         let diff_push = ws
             .read_phx_until(16, "server-push-diff", |m| {
-                m.event == "diff" && m.payload.to_string().contains("\"server-push\"")
+                m.event == "diff" && server_push_payload(m).is_some()
             })
             .await
             .unwrap_or_else(|e| panic!("{e}"));
@@ -399,14 +410,11 @@ fn liveview_push_event_server_push_diff_frame() {
              Root cause: Phoenix.LiveView.Channel push_diff with nil ref path in DREAM."
         );
         assert_eq!(diff_push.topic, topic, "server-push diff topic");
-        let events = &diff_push.payload["e"];
-        assert!(
-            events.to_string().contains("\"server-push\""),
-            "server-push diff must carry the event name under e; got: {diff_push:?}"
-        );
-        assert!(
-            events.to_string().contains("\"from_server\":\"sv1\""),
-            "server-push diff must carry the payload under e; got: {diff_push:?}"
+        assert_eq!(
+            server_push_payload(&diff_push).and_then(|p| p["from_server"].as_str()),
+            Some("sv1"),
+            "server-push diff must carry the payload in the server-push event tuple; \
+             got: {diff_push:?}"
         );
 
         let _ = ws.close().await;
@@ -789,34 +797,40 @@ fn liveview_rendered_diff_structure() {
             .read_reply(16, "diff-structure", &topic, "4")
             .await
             .unwrap_or_else(|e| panic!("{e}"));
-        let join_reply = reply
+        assert_eq!(
+            reply.join_ref.as_deref(),
+            Some("4"),
+            "join reply must echo the join ref; got: {reply:?}"
+        );
+        let response = reply
             .ok_response()
-            .unwrap_or_else(|e| panic!("diff-structure: join must succeed: {e}"))
-            .to_string();
+            .unwrap_or_else(|e| panic!("diff-structure: join must succeed: {e}"));
 
-        eprintln!("liveview_rendered_diff: join_reply = {join_reply}");
+        eprintln!("liveview_rendered_diff: join response = {response}");
 
-        // OTP oracle: "rendered" field must be present.
+        // OTP oracle: the response's "rendered" tree.
+        let rendered = &response["rendered"];
         assert!(
-            join_reply.contains("\"rendered\""),
-            "join reply must contain rendered payload; got: {join_reply}"
+            rendered.is_object(),
+            "join response must contain a rendered tree; got: {response}"
         );
         // Dynamic slot 0 = counter = "0" at mount.
-        assert!(
-            join_reply.contains("\"0\":\"0\""),
-            "rendered must have dynamic slot 0 = counter = \"0\" at mount; got: {join_reply}\n\
+        assert_eq!(
+            rendered["0"], "0",
+            "rendered must have dynamic slot 0 = counter = \"0\" at mount; got: {rendered}\n\
              Root cause: Phoenix.LiveView.Diff.render_live/2 or the slot encoding path."
         );
         // Static parts map "p" must be present.
         assert!(
-            join_reply.contains("\"p\":{") || join_reply.contains("\"p\": {"),
-            "rendered must include a parts map under key \"p\"; got: {join_reply}\n\
+            rendered["p"].is_object(),
+            "rendered must include a parts map under key \"p\"; got: {rendered}\n\
              OTP oracle: the \"p\" key holds {{\"0\":[...], \"1\":[...]}} static arrays."
         );
         // Static fingerprint "s" must be a positive integer.
-        assert!(
-            join_reply.contains("\"s\":1") || join_reply.contains("\"s\": 1"),
-            "rendered must include static fingerprint \"s\":1 (integer); got: {join_reply}\n\
+        assert_eq!(
+            rendered["s"].as_u64(),
+            Some(1),
+            "rendered must include static fingerprint \"s\":1 (integer); got: {rendered}\n\
              OTP oracle: \"s\" is 1 when the full static tree is sent (first mount). \
              Root cause: Phoenix.LiveView.Diff static-tree fingerprinting."
         );

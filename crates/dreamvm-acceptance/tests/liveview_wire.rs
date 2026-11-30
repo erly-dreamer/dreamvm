@@ -145,25 +145,23 @@ fn liveview_socket_join_render_and_event_diff() {
             .expect("liveview: phx_join send must succeed");
 
         let join_reply = ws
-            .read_until(16, "liveview-join", |t| {
-                t.contains("\"phx_reply\"") && t.contains(&format!("\"{join_id}\""))
-            })
+            .read_reply(16, "liveview-join", &topic, join_id)
             .await
             .expect("liveview join reply");
-        eprintln!("liveview: join reply = {join_reply}");
-        assert!(
-            join_reply.contains("\"status\":\"ok\""),
-            "liveview: phx_join reply must be status ok; got: {join_reply}"
+        eprintln!("liveview: join reply = {join_reply:?}");
+        assert_eq!(
+            join_reply.join_ref.as_deref(),
+            Some(join_ref),
+            "liveview: join reply must echo the join ref; got: {join_reply:?}"
         );
-        assert!(
-            join_reply.contains("\"rendered\""),
-            "liveview: phx_join reply must carry a rendered payload; got: {join_reply}"
-        );
+        let response = join_reply
+            .ok_response()
+            .unwrap_or_else(|e| panic!("liveview: phx_join must be status ok: {e}"));
         // The counter's dynamic part 0 renders the mount default "0".
         // OTP oracle: {"rendered":{"0":"0","1":"1",...}}.
-        assert!(
-            join_reply.contains("\"0\":\"0\""),
-            "liveview: rendered counter dynamic must be \"0\" at mount; got: {join_reply}"
+        assert_eq!(
+            response["rendered"]["0"], "0",
+            "liveview: rendered counter dynamic must be \"0\" at mount; got: {response}"
         );
 
         // ------------------------------------------------------------------

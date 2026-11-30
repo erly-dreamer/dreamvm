@@ -244,10 +244,10 @@ async fn one_client(
         let mut got = false;
         for _ in 0..16 {
             let f = ws.read_frame(cfg.read_timeout).await?;
-            let txt = f.text();
-            if txt.contains("\"phx_reply\"") && phoenix_message_ref(&txt) == Some(ref_id) {
-                if !txt.contains("\"pong\":true") {
-                    return Err(format!("ping reply missing pong: {txt}"));
+            let Ok(msg) = f.phx() else { continue };
+            if msg.is_reply_to(&topic, &ref_id.to_string()) {
+                if !msg.is_pong_for(&topic, &join_ref, &ref_id.to_string()) {
+                    return Err(format!("ping reply is not a pong for this join: {msg:?}"));
                 }
                 got = true;
                 break;
@@ -517,13 +517,13 @@ async fn one_client_pipelined(
             .read_frame(cfg.read_timeout)
             .await
             .map_err(|e| format!("pong-read: {e}"))?;
-        let txt = f.text();
-        if !(txt.contains("\"phx_reply\"") && txt.contains("\"pong\":true")) {
-            continue;
-        }
-        let Some(r) = phoenix_message_ref(&txt) else {
+        let Ok(msg) = f.phx() else { continue };
+        let Some(r) = msg.msg_ref.as_deref().and_then(|r| r.parse::<u64>().ok()) else {
             continue;
         };
+        if !msg.is_pong_for(&topic, &join_ref, &r.to_string()) {
+            continue;
+        }
         if let Some(t0) = inflight.remove(&r) {
             samples.push(t0.elapsed().as_micros() as u64);
         }
@@ -1652,8 +1652,7 @@ async fn mount_lv(
     let mut joined = false;
     for _ in 0..16 {
         let frame = ws.read_frame(cfg.read_timeout).await?;
-        let text = frame.text();
-        let Ok(msg) = crate::ws::PhxMsg::decode(&text) else {
+        let Ok(msg) = frame.phx() else {
             continue;
         };
         if msg.is_reply_to(&topic, channel_ref) && msg.join_ref.as_deref() == Some(join_ref) {
@@ -1759,10 +1758,6 @@ fn build_client_config(
     crate::ws::https_client_config(ca_pem, cert_pem, key_pem)
 }
 
-fn phoenix_message_ref(text: &str) -> Option<u64> {
-    crate::ws::PhxMsg::decode(text).ok()?.msg_ref?.parse().ok()
-}
-
 fn contains_quoted_u64(text: &str, expected: u64) -> bool {
     text.split('"')
         .skip(1)
@@ -1776,15 +1771,15 @@ async fn ws_connect(
     query: &str,
     tls: Arc<ClientConfig>,
 ) -> Result<WsClient, String> {
-    let stream = crate::ws::open_tls_with_config(port, tls).await?;
-    ws::upgrade(
-        stream,
-        path,
-        query,
-        "dreamvm-ws-load/0.1",
-        Duration::from_secs(15),
-    )
-    .await
+    // One allowance covers the TCP connect, the TLS handshake and the upgrade.
+    let allowance = Duration::from_secs(15);
+    let attempt = async {
+        let stream = crate::ws::open_tls_with_config(port, tls).await?;
+        ws::upgrade(stream, path, query, "dreamvm-ws-load/0.1", allowance).await
+    };
+    tokio::time::timeout(allowance, attempt)
+        .await
+        .map_err(|_| "timed out connecting and upgrading the WS".to_string())?
 }
 
 // ===========================================================================
@@ -1831,17 +1826,6 @@ mod tests {
         let duration = result.to_json();
         assert!(duration.contains("\"work_limit\":\"duration\""));
         assert!(!duration.contains("roundtrips_per_client"));
-    }
-
-    #[test]
-    fn phoenix_message_ref_reads_the_wire_reference_field() {
-        let reply = r#"["join","42","ping:load","phx_reply",{"response":{"pong":true}}]"#;
-        assert_eq!(phoenix_message_ref(reply), Some(42));
-        assert_eq!(phoenix_message_ref("not-json"), None);
-        assert_eq!(
-            phoenix_message_ref(r#"["join","event","topic","phx_reply",{}]"#),
-            None
-        );
     }
 
     #[test]

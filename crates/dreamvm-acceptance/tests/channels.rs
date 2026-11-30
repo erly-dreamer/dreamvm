@@ -150,6 +150,11 @@ fn channel_join_and_ping_roundtrip() {
             .read_reply(16, "channel_ping", topic, ping_ref)
             .await
             .unwrap_or_else(|e| panic!("channel_ping: no phx_reply for the ping: {e}"));
+        assert_eq!(
+            reply.join_ref.as_deref(),
+            Some(join_ref),
+            "channel_ping: reply must echo the join ref; got: {reply:?}"
+        );
         let response = reply
             .ok_response()
             .unwrap_or_else(|e| panic!("channel_ping: {e}"));
