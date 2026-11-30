@@ -67,8 +67,12 @@
 //! ## Runtime stance and limitations
 //!
 //! The subprocess wrappers are blocking (`std::process::Command`); no
-//! async runtime. The pure parsers are standalone and need no I/O. The
-//! relevant build tool must be on `PATH` for the subprocess wrappers.
+//! async runtime. Each waits for the tool to exit and keeps its whole
+//! output in memory, with no timeout; a caller that needs a deadline runs
+//! the tool itself and hands the captured text to the pure parser. The
+//! pure parsers are standalone and need no I/O. The relevant build tool
+//! must be on `PATH` for the subprocess wrappers. A successful run whose
+//! stdout is not valid UTF-8 is reported as [`ProbeError::Parse`].
 //!
 //! Version reporting differs per tool: Mix reports the requirement from
 //! `mix.exs` (e.g. `~> 1.4`), not the locked version; rebar3 and gleam
@@ -104,3 +108,24 @@ pub use rebar3::{rebar3_tree, rebar3_tree_verbose};
 pub use gleam::{parse_gleam_deps_list, parse_gleam_deps_tree};
 pub use mix::parse_mix_deps_tree;
 pub use rebar3::parse_rebar3_tree;
+
+/// One output line a tree parser reads, with its 1-based number in the
+/// tool's output so parse errors point at the line the tool printed.
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    number: usize,
+    text: &'a str,
+}
+
+/// The lines of `text` that `keep` accepts, numbered by their position in
+/// `text` rather than among the kept lines.
+fn numbered_lines(text: &str, keep: impl Fn(&str) -> bool) -> Vec<Line<'_>> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, text)| keep(text))
+        .map(|(index, text)| Line {
+            number: index + 1,
+            text,
+        })
+        .collect()
+}

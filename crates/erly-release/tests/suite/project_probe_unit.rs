@@ -718,3 +718,36 @@ fn gleam_depth_cap_errors() {
         "error should mention depth: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Parse errors report the line number the tool printed
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mix_error_line_counts_skipped_lines() {
+    let input =
+        "Resolving Hex dependencies...\n\nmy_app\n|-- jason ~> 1.4 (Hex package)\n|-- broken\n";
+    let err = parse_mix_deps_tree(input).expect_err("row without a source tag");
+    assert_eq!(err.line, 5);
+}
+
+#[test]
+fn rebar3_error_line_counts_skipped_lines() {
+    let input = "===> Verifying dependencies...\n\u{2514}\u{2500} app\u{2500}0.1.0 (project app)\n\n   \u{2514}\u{2500} broken\n";
+    let err = parse_rebar3_tree(input).expect_err("malformed row");
+    assert_eq!(err.line, 4);
+}
+
+#[test]
+fn gleam_error_line_counts_skipped_lines() {
+    let input = "probe_demo v1.0.0\n\n\u{251C}\u{2500}\u{2500} broken\n";
+    let err = parse_gleam_deps_tree(input).expect_err("row without a version");
+    assert_eq!(err.line, 3);
+}
+
+#[test]
+fn gleam_rows_need_a_name_and_a_version() {
+    parse_gleam_deps_tree("probe_demo v\n").expect_err("root without a version");
+    parse_gleam_deps_tree("probe_demo v1.0.0\n\u{251C}\u{2500}\u{2500}  v1.0.0\n")
+        .expect_err("dependency without a name");
+}

@@ -3,10 +3,11 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::error::{ParseError, ProbeError};
+use super::error::{ParseError, ProbeError, decode_stdout};
 use super::rebar3::strip_ansi;
 use super::scm_url::has_scm_uri_scheme;
 use super::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
+use super::{Line, numbered_lines};
 
 // Depth cap: correctness bound, not a security limit (trust model: user's own
 // toolchain).  Real-world dep trees top out well below this; at 128 levels the
@@ -45,7 +46,7 @@ pub fn mix_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = decode_stdout(ToolKind::Mix, output.stdout)?;
     // `parse_mix_deps_tree` strips ANSI itself -- it is a public pure
     // parser and cannot assume a pre-stripped input -- so stripping here
     // as well was a second full traversal of the same text.
@@ -66,17 +67,14 @@ pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     // Strip ANSI escape sequences before decoding. Mix's interactive output
     // wraps bright/dim sequences around tokens like ` *override*` via
     // IO.ANSI.format/1; the pure parser should not require the caller to
-    // pre-strip. The subprocess wrapper also strips, so this is a no-op in the
-    // common path.
+    // pre-strip, and the subprocess wrapper relies on this pass.
     let ansi_clean = strip_ansi(text);
     // Decode any \x{NNNN} sequences.
     let decoded = super::latin1_escape::decode_latin1_escapes(&ansi_clean);
 
-    let lines: Vec<&str> = decoded
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter(|l| !l.trim_start().starts_with("Resolving "))
-        .collect();
+    let lines = numbered_lines(&decoded, |l| {
+        !l.trim().is_empty() && !l.trim_start().starts_with("Resolving ")
+    });
 
     if lines.is_empty() {
         return Err(ParseError {
@@ -87,7 +85,7 @@ pub fn parse_mix_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     }
 
     // First line is always the project root (no branch prefix).
-    let root_name = lines[0].trim().to_string();
+    let root_name = lines[0].text.trim().to_string();
     let (children, _) = parse_mix_children(&lines, 1, 0)?;
 
     // Mix's plain format does not emit a version or source tag on the root
@@ -201,14 +199,15 @@ fn is_mix_branch_prefix_at(bytes: &[u8], i: usize) -> bool {
 /// Returns `(children_vec, next_index)` where `next_index` is the first line
 /// after this group (at depth <= parent_depth or end of slice).
 fn parse_mix_children(
-    lines: &[&str],
+    lines: &[Line<'_>],
     start: usize,
     parent_depth: usize,
 ) -> Result<(Vec<DepNode>, usize), ParseError> {
     if parent_depth >= PARSER_DEPTH_CAP {
         return Err(ParseError {
             tool: ToolKind::Mix,
-            line: start + 1,
+            // The row that would nest one level too deep.
+            line: lines[start - 1].number,
             detail: format!(
                 "nesting depth limit exceeded ({PARSER_DEPTH_CAP}): input is likely \
                  corrupt or artificially constructed"
@@ -221,14 +220,14 @@ fn parse_mix_children(
 
     while i < lines.len() {
         let line = lines[i];
-        let depth = mix_line_depth(line);
+        let depth = mix_line_depth(line.text);
 
         if depth < target_depth {
             // Shallower level: stop, hand back control.
             break;
         }
         if depth == target_depth {
-            let (name, version, source, is_override) = parse_mix_dep_line(line, i + 1)?;
+            let (name, version, source, is_override) = parse_mix_dep_line(line.text, line.number)?;
             let (sub_children, next) = parse_mix_children(lines, i + 1, target_depth)?;
             children.push(DepNode {
                 name,
@@ -244,10 +243,10 @@ fn parse_mix_children(
             // this shape; surface a typed error so format drift is detectable.
             return Err(ParseError {
                 tool: ToolKind::Mix,
-                line: i + 1,
+                line: line.number,
                 detail: format!(
-                    "depth gap: expected depth {target_depth}, got {depth} at line {}: {line:?}",
-                    i + 1
+                    "depth gap: expected depth {target_depth}, got {depth}: {:?}",
+                    line.text
                 ),
             });
         }

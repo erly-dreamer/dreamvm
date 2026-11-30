@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::process::Command;
 
-use super::error::{ParseError, ProbeError};
+use super::error::{ParseError, ProbeError, decode_stdout};
 use super::latin1_escape::decode_latin1_escapes;
 use super::scm_url::has_scm_uri_scheme;
 use super::types::{DepNode, DepTree, SourceTag, ToolKind, VersionSpec};
+use super::{Line, numbered_lines};
 
 const REBAR3_EMPTY_INPUT_DETAIL: &str = "empty input (possibly not a rebar3 project)";
 
@@ -76,7 +77,7 @@ fn run_rebar3_tree(root: &Path, verbose: bool) -> Result<DepTree, ProbeError> {
         });
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let raw = decode_stdout(ToolKind::Rebar3, output.stdout)?;
 
     // Delegate all strip+decode+filter work to parse_rebar3_tree (single source
     // of truth). The "not a rebar3 project" signal is exit-zero-with-empty-
@@ -109,11 +110,9 @@ pub fn parse_rebar3_tree(text: &str) -> Result<DepTree, ParseError> {
     let stripped = strip_ansi(text);
     let decoded = decode_latin1_escapes(&stripped);
 
-    let lines: Vec<&str> = decoded
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("===>"))
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    let lines = numbered_lines(&decoded, |l| {
+        !l.trim_start().starts_with("===>") && !l.trim().is_empty()
+    });
 
     if lines.is_empty() {
         return Err(ParseError {
@@ -131,30 +130,22 @@ pub fn parse_rebar3_tree(text: &str) -> Result<DepTree, ParseError> {
 
 /// Build a DepNode subtree from `lines` starting at `start`.
 /// The first line is the root of this subtree; its children follow.
-fn build_rebar3_tree(lines: &[&str], start: usize) -> Result<DepNode, ParseError> {
-    if lines.is_empty() {
-        return Err(ParseError {
-            tool: ToolKind::Rebar3,
-            line: start + 1,
-            detail: "no lines to parse".into(),
-        });
-    }
-
-    let root_depth = rebar3_line_depth(lines[start]);
+fn build_rebar3_tree(lines: &[Line<'_>], start: usize) -> Result<DepNode, ParseError> {
+    let root_depth = rebar3_line_depth(lines[start].text);
     let (root, _) = build_rebar3_subtree(lines, start, root_depth)?;
     Ok(root)
 }
 
 /// Build a subtree rooted at `lines[start]` with `root_depth`.
 fn build_rebar3_subtree(
-    lines: &[&str],
+    lines: &[Line<'_>],
     start: usize,
     root_depth: usize,
 ) -> Result<(DepNode, usize), ParseError> {
     if root_depth >= PARSER_DEPTH_CAP {
         return Err(ParseError {
             tool: ToolKind::Rebar3,
-            line: start + 1,
+            line: lines[start].number,
             detail: format!(
                 "nesting depth limit exceeded ({PARSER_DEPTH_CAP}): input is likely \
                  corrupt or artificially constructed"
@@ -162,14 +153,14 @@ fn build_rebar3_subtree(
         });
     }
     let root_line = lines[start];
-    let (name, version, source) = parse_rebar3_node_line(root_line, start + 1)?;
+    let (name, version, source) = parse_rebar3_node_line(root_line.text, root_line.number)?;
 
     let mut children = Vec::new();
     let mut i = start + 1;
 
     while i < lines.len() {
         let line = lines[i];
-        let depth = rebar3_line_depth(line);
+        let depth = rebar3_line_depth(line.text);
 
         if depth <= root_depth {
             break;
@@ -182,12 +173,11 @@ fn build_rebar3_subtree(
             // Depth gap: valid rebar3 output never produces this shape.
             return Err(ParseError {
                 tool: ToolKind::Rebar3,
-                line: i + 1,
+                line: line.number,
                 detail: format!(
-                    "depth gap: expected depth {}, got {depth} at line {}: {:?}",
+                    "depth gap: expected depth {}, got {depth}: {:?}",
                     root_depth + 1,
-                    i + 1,
-                    lines[i]
+                    line.text
                 ),
             });
         }

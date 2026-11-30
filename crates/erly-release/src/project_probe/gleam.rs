@@ -3,8 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use super::error::{ParseError, ProbeError};
+use super::error::{ParseError, ProbeError, decode_stdout};
 use super::types::{DepNode, DepTree, ResolvedDep, SourceTag, ToolKind, VersionSpec};
+use super::{Line, numbered_lines};
 
 // Depth cap: correctness bound, not a security limit (trust model: user's own
 // toolchain).  Real-world dep trees top out well below this; at 128 levels the
@@ -41,7 +42,7 @@ pub fn gleam_deps_tree(root: &Path) -> Result<DepTree, ProbeError> {
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = decode_stdout(ToolKind::Gleam, output.stdout)?;
     parse_gleam_deps_tree(&stdout).map_err(ProbeError::from)
 }
 
@@ -70,7 +71,7 @@ pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = decode_stdout(ToolKind::Gleam, output.stdout)?;
     parse_gleam_deps_list(&stdout).map_err(ProbeError::from)
 }
 
@@ -88,7 +89,7 @@ pub fn gleam_deps_list(root: &Path) -> Result<Vec<ResolvedDep>, ProbeError> {
 /// only `name vversion` is present. All deps are therefore tagged as
 /// `SourceTag::Hex` because Hex is the only package source Gleam supports.
 pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let lines = numbered_lines(text, |l| !l.trim().is_empty());
 
     if lines.is_empty() {
         return Err(ParseError {
@@ -99,7 +100,7 @@ pub fn parse_gleam_deps_tree(text: &str) -> Result<DepTree, ParseError> {
     }
 
     // First line: root node. Format: `name v1.0.0` (no prefix, no indent).
-    let (root_name, root_version) = parse_gleam_root_line(lines[0], 1)?;
+    let (root_name, root_version) = parse_name_version(lines[0].text.trim(), lines[0])?;
 
     let (children, _) = build_gleam_children(&lines, 1, 0)?;
     let root_node = DepNode {
@@ -161,20 +162,19 @@ pub fn parse_gleam_deps_list(text: &str) -> Result<Vec<ResolvedDep>, ParseError>
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Parse the root line of `gleam deps tree` output: `name vX.Y.Z`.
-fn parse_gleam_root_line(line: &str, line_num: usize) -> Result<(String, String), ParseError> {
-    let line = line.trim();
-    // Format: `{name} v{version}` -- always emitted by gleam.
-    if let Some(space_pos) = line.find(" v") {
-        let name = line[..space_pos].to_string();
-        let version = line[space_pos + 2..].to_string(); // skip " v"
-        return Ok((name, version));
+/// Split a `gleam deps tree` row body, `{name} v{version}`, which gleam
+/// prints for the root and every dependency. Both parts must be nonempty.
+fn parse_name_version(body: &str, line: Line<'_>) -> Result<(String, String), ParseError> {
+    match body.split_once(" v") {
+        Some((name, version)) if !name.is_empty() && !version.is_empty() => {
+            Ok((name.to_string(), version.to_string()))
+        }
+        _ => Err(ParseError {
+            tool: ToolKind::Gleam,
+            line: line.number,
+            detail: format!("expected `name vX.Y.Z` in: {:?}", line.text),
+        }),
     }
-    Err(ParseError {
-        tool: ToolKind::Gleam,
-        line: line_num,
-        detail: format!("expected `name vX.Y.Z` on root line, got: {line:?}"),
-    })
 }
 
 /// Recursively build children at `target_depth` starting from `start`.
@@ -185,14 +185,15 @@ fn parse_gleam_root_line(line: &str, line_num: usize) -> Result<(String, String)
 /// index at or shallower than `parent_depth` (i.e. past this group), mirroring
 /// `parse_mix_children`. Single-pass: no separate `count_gleam_subtree` walk.
 fn build_gleam_children(
-    lines: &[&str],
+    lines: &[Line<'_>],
     start: usize,
     parent_depth: usize,
 ) -> Result<(Vec<DepNode>, usize), ParseError> {
     if parent_depth >= PARSER_DEPTH_CAP {
         return Err(ParseError {
             tool: ToolKind::Gleam,
-            line: start + 1,
+            // The row that would nest one level too deep.
+            line: lines[start - 1].number,
             detail: format!(
                 "nesting depth limit exceeded ({PARSER_DEPTH_CAP}): input is likely \
                  corrupt or artificially constructed"
@@ -205,14 +206,14 @@ fn build_gleam_children(
 
     while i < lines.len() {
         let line = lines[i];
-        let depth = gleam_line_depth(line);
+        let depth = gleam_line_depth(line.text);
 
         if depth < target_depth {
             // Shallower level: stop, hand back control.
             break;
         }
         if depth == target_depth {
-            let (name, version, source) = parse_gleam_dep_line(line, i + 1)?;
+            let (name, version, source) = parse_gleam_dep_line(line)?;
             let (sub_children, next) = build_gleam_children(lines, i + 1, target_depth)?;
             children.push(DepNode {
                 name,
@@ -226,10 +227,10 @@ fn build_gleam_children(
             // Depth gap: valid gleam output never produces this shape.
             return Err(ParseError {
                 tool: ToolKind::Gleam,
-                line: i + 1,
+                line: line.number,
                 detail: format!(
-                    "depth gap: expected depth {target_depth}, got {depth} at line {}: {line:?}",
-                    i + 1
+                    "depth gap: expected depth {target_depth}, got {depth}: {:?}",
+                    line.text
                 ),
             });
         }
@@ -251,12 +252,9 @@ fn gleam_line_depth(line: &str) -> usize {
 /// Parse a non-root gleam dep tree line.
 ///
 /// Format: `{indent}{├── or └── }{name} v{version}`
-fn parse_gleam_dep_line(
-    line: &str,
-    line_num: usize,
-) -> Result<(String, VersionSpec, SourceTag), ParseError> {
+fn parse_gleam_dep_line(line: Line<'_>) -> Result<(String, VersionSpec, SourceTag), ParseError> {
     // Strip the indent prefix (continuation chars).
-    let content = strip_gleam_indent(line);
+    let content = strip_gleam_indent(line.text);
 
     // Strip branch prefix.
     let after_prefix = if let Some(rest) = content.strip_prefix("├── ") {
@@ -266,32 +264,15 @@ fn parse_gleam_dep_line(
     } else {
         return Err(ParseError {
             tool: ToolKind::Gleam,
-            line: line_num,
-            detail: format!("expected gleam branch prefix in: {line:?}"),
+            line: line.number,
+            detail: format!("expected gleam branch prefix in: {:?}", line.text),
         });
     };
 
-    // Format: `name vX.Y.Z` -- gleam always emits a version.
-    if let Some(pos) = after_prefix.find(" v") {
-        let name = after_prefix[..pos].to_string();
-        let version = after_prefix[pos + 2..].to_string();
-        if version.is_empty() {
-            return Err(ParseError {
-                tool: ToolKind::Gleam,
-                line: line_num,
-                detail: format!("empty version after `v` in: {line:?}"),
-            });
-        }
-        // Gleam's tree format carries no source information; Hex is the only
-        // package source Gleam supports, so all deps are tagged as Hex.
-        return Ok((name, VersionSpec::Pinned(version), SourceTag::Hex));
-    }
-
-    Err(ParseError {
-        tool: ToolKind::Gleam,
-        line: line_num,
-        detail: format!("expected `name vX.Y.Z` in: {line:?}"),
-    })
+    let (name, version) = parse_name_version(after_prefix, line)?;
+    // Gleam's tree format carries no source information; Hex is the only
+    // package source Gleam supports, so all deps are tagged as Hex.
+    Ok((name, VersionSpec::Pinned(version), SourceTag::Hex))
 }
 
 /// Strip gleam continuation indent from the start of a line.

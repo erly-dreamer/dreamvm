@@ -53,6 +53,22 @@ pub struct ParseError {
     pub detail: String,
 }
 
+/// Decode a successful run's stdout for parsing.
+///
+/// The parsers read names, versions, and paths out of this text, so bytes
+/// that are not UTF-8 surface as a parse error at their line rather than
+/// being replaced with U+FFFD.
+pub(super) fn decode_stdout(tool: ToolKind, stdout: Vec<u8>) -> Result<String, ProbeError> {
+    String::from_utf8(stdout).map_err(|e| {
+        let valid = &e.as_bytes()[..e.utf8_error().valid_up_to()];
+        ProbeError::Parse {
+            tool,
+            line: 1 + valid.iter().filter(|&&b| b == b'\n').count(),
+            detail: "output is not valid UTF-8".into(),
+        }
+    })
+}
+
 impl From<ParseError> for ProbeError {
     fn from(e: ParseError) -> Self {
         ProbeError::Parse {
@@ -60,5 +76,26 @@ impl From<ParseError> for ProbeError {
             line: e.line,
             detail: e.detail,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_utf8_stdout_is_a_parse_error_at_its_line() {
+        let err = decode_stdout(ToolKind::Mix, b"my_app\n|-- bad\xff\n".to_vec()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ProbeError::Parse {
+                    tool: ToolKind::Mix,
+                    line: 2,
+                    ..
+                }
+            ),
+            "got {err:?}"
+        );
     }
 }
