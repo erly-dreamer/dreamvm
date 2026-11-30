@@ -7,7 +7,7 @@
 //! `logger_formatter` uses, so a unicode atom prints as itself.
 
 use erly_etf::Term as EtfTerm;
-use erly_etf::io_lib::{PrintableRange, format_with_printable_range, write_unicode};
+use erly_etf::io_lib::{PrintableRange, format, format_with_printable_range, write_unicode};
 
 use crate::logging::level::Level;
 
@@ -161,38 +161,17 @@ pub fn render_report(report: &EtfTerm) -> String {
 
 fn render_chardata(value: &EtfTerm) -> String {
     match value {
-        EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         EtfTerm::Atom(atom) => atom.as_str().to_owned(),
         EtfTerm::Nil => String::new(),
-        EtfTerm::List { .. } => chardata_list(value).unwrap_or_else(|| write_unicode(value)),
+        // OTP's logger formats `{string, Chardata}` with `~ts`: nested lists,
+        // UTF-8 binaries (each binary decoded on its own, falling back to one
+        // character per byte), and a binary tail. Anything else renders as a
+        // term.
+        EtfTerm::Binary(_) | EtfTerm::List { .. } => {
+            format("~ts", std::slice::from_ref(value)).unwrap_or_else(|_| write_unicode(value))
+        }
         _ => write_unicode(value),
     }
-}
-
-/// Flatten `unicode:chardata()`: a possibly nested list of code points and
-/// UTF-8 binaries whose tail may be a binary. `None` when the term is not
-/// valid chardata, so the caller can render it as a term instead.
-fn chardata_list(value: &EtfTerm) -> Option<String> {
-    let mut text = String::new();
-    // Each entry is a term and whether it sits in a tail position, where a
-    // code point is not allowed.
-    let mut pending = vec![(value, false)];
-    while let Some((term, is_tail)) = pending.pop() {
-        match term {
-            EtfTerm::Nil => {}
-            EtfTerm::Binary(bytes) => text.push_str(std::str::from_utf8(bytes).ok()?),
-            EtfTerm::List { elements, tail } => {
-                pending.push((tail, true));
-                pending.extend(elements.iter().rev().map(|element| (element, false)));
-            }
-            EtfTerm::SmallInteger(code) if !is_tail => text.push(char::from(*code)),
-            EtfTerm::Integer(code) if !is_tail => {
-                text.push(char::from_u32(u32::try_from(*code).ok()?)?);
-            }
-            _ => return None,
-        }
-    }
-    Some(text)
 }
 
 fn char_code_list(value: &EtfTerm) -> Option<String> {
@@ -300,6 +279,19 @@ mod tests {
         );
         let msg = EtfTerm::Tuple(vec![EtfTerm::Atom(Atom::known("string")), chardata]);
         assert_eq!(render_msg(&msg), "\u{127}ello w\u{f6}rld!?");
+    }
+
+    #[test]
+    fn string_message_decodes_each_binary_on_its_own() {
+        // `~ts` decodes every binary separately, so a UTF-8 sequence split
+        // across two binaries prints one character per byte, as on the
+        // pinned OTP: `{string, [<<195>>, <<169>>]}` prints `Ã©`.
+        let split = list(
+            vec![EtfTerm::Binary(vec![195]), EtfTerm::Binary(vec![169])],
+            EtfTerm::Nil,
+        );
+        let msg = EtfTerm::Tuple(vec![EtfTerm::Atom(Atom::known("string")), split]);
+        assert_eq!(render_msg(&msg), "\u{c3}\u{a9}");
     }
 
     #[test]

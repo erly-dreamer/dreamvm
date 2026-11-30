@@ -1659,6 +1659,10 @@ struct ListCursor<'a> {
 /// Improper tails do not consume a frame: a list's tail is visited after its
 /// frame is popped, so a right-nested `[1|[2|[3|...]]]` chain walks in
 /// constant frame-stack space.
+///
+/// A tail may only be a list, `[]`, or a binary. OTP's `iolist_to_chars/1`
+/// and `cdata_to_chars/1` have no clause for a code point in tail position,
+/// so `io_lib:format("~ts", [[$a | $b]])` is `badarg`.
 fn flatten_chardata(term: &Term, out: &mut String, unicode: bool) -> Result<(), IoLibError> {
     let mut frames: Vec<ListCursor<'_>> = Vec::new();
     let mut current = term;
@@ -1678,6 +1682,9 @@ fn flatten_chardata(term: &Term, out: &mut String, unicode: bool) -> Result<(), 
             None => {
                 current = frame.tail;
                 frames.pop();
+                if !matches!(current, Term::List { .. } | Term::Nil | Term::Binary(_)) {
+                    return Err(IoLibError::wrong_type('s', "a string (chardata)", current));
+                }
             }
         }
     }
@@ -1778,5 +1785,30 @@ mod tests {
         let (spec, _) = collect_cseq("~..*i", 1, &args, &mut index, 0).unwrap();
         assert_eq!(index, 1);
         assert!(std::ptr::eq(spec.pad.as_ref(), &args[0]));
+    }
+
+    fn list(elements: Vec<Term>, tail: Term) -> Term {
+        Term::List {
+            elements,
+            tail: Box::new(tail),
+        }
+    }
+
+    #[test]
+    fn string_directives_accept_only_chardata_tails() {
+        // `io_lib:format("~ts", [[$a, $b | $c]])` is `badarg` on the pinned
+        // OTP; a binary tail is chardata and formats.
+        let code_point_tail = list(
+            vec![Term::SmallInteger(b'a'), Term::SmallInteger(b'b')],
+            Term::SmallInteger(b'c'),
+        );
+        for directive in ["~s", "~ts"] {
+            assert!(
+                format(directive, std::slice::from_ref(&code_point_tail)).is_err(),
+                "{directive}"
+            );
+        }
+        let binary_tail = list(vec![Term::SmallInteger(b'a')], Term::Binary(b"b".to_vec()));
+        assert_eq!(format("~ts", &[binary_tail]).unwrap(), "ab");
     }
 }
