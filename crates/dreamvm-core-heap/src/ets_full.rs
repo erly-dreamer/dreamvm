@@ -6370,7 +6370,7 @@ impl EtsTable {
         acc
     }
 
-    /// Exports a cloned snapshot of all live [`DetachedRow`] entries in `self` (`SNAP-1`).
+    /// Exports a clone of every live [`DetachedRow`] in `self`, for capturing a boot image.
     #[must_use]
     pub fn export_rows(&self) -> Vec<DetachedRow> {
         let mut rows = Vec::new();

@@ -43,7 +43,8 @@ pub fn shift_literal_ptr(w: RawWord, delta: usize) -> RawWord {
 }
 
 /// Moves every literal pointer in `block`, a run of literal objects addressed from
-/// `0`, by `delta` words.
+/// `0`, by `delta` words. `block` must be laid out object by object, as the pool's
+/// blocks are: a word that is not a header starts a cons cell.
 pub fn shift_literal_block(block: &mut [RawWord], delta: usize) {
     let mut at = 0;
     while at < block.len() {
@@ -145,6 +146,9 @@ fn target_words_mut(dst: &mut RegionOwner, target: CopyTarget) -> &mut [RawWord]
 
 /// Places a copy of the one literal object `w` names on `dst`, its fields still naming
 /// literals, or returns `w` when it is not a literal pointer.
+///
+/// `memo` maps a source index to its copy, so it serves one source and one target
+/// generation of one heap.
 fn place_literal(
     dst: &mut RegionOwner,
     target: CopyTarget,
@@ -171,10 +175,10 @@ fn place_literal(
         let obj = &src.words[idx..idx + layout.total_words];
         let byte_len = RawWord::header_payload(hdr.0);
         if copies_off_heap(hdr) {
-            let bytes = heap_bin_bytes(&obj[1..], byte_len);
-            let bin_id = dst
+            let payload = src
                 .bins
-                .alloc_shared_arc(src.bins.get_or_insert(idx, &bytes));
+                .get_or_insert(idx, || heap_bin_bytes(&obj[1..], byte_len));
+            let bin_id = dst.bins.alloc_shared_arc(payload);
             match target {
                 CopyTarget::Young { charge: true } => dst.note_refc_bin_young(byte_len),
                 CopyTarget::Young { charge: false } => {}
@@ -202,8 +206,7 @@ fn place_literal(
                     dst.cold.mark_promoted_old(slot, generation);
                 }
             }
-            let obj: Vec<RawWord> = obj.to_vec();
-            alloc_words(dst, target, &obj)
+            alloc_words(dst, target, obj)
         }
     };
     let copy = RawWord::direct(tag, target_space(target), at);
@@ -295,6 +298,9 @@ pub fn copy_literal_term(
 
 /// Every field of the heap objects reachable from `roots` (young and old, not
 /// literals), visited once each, as `(space, index)` of the field.
+///
+/// Only direct pointers are followed, so the heap must hold no overflow references,
+/// as between turns.
 fn reachable_fields(
     heap: &RegionOwner,
     roots: &[RawWord],
@@ -376,7 +382,9 @@ impl RegionOwner {
         for (space, idx) in fields {
             if space == SPACE_OLD {
                 let copy = copy_literal_term(self, CopyTarget::Old, src, self.old[idx], None);
-                let _ = self.old.write_word(self.old_top, idx, copy);
+                // `idx` is below `old_top`, and the copy only appended past it.
+                let written = self.old.write_word(self.old_top, idx, copy);
+                debug_assert!(written);
             } else if idx < self.young_mature_limit {
                 // Mature young objects (`idx < young_mature_limit`) promote directly to `SPACE_OLD`
                 // on the next Minor GC; copying into `SPACE_OLD` preserves the no-remembered-set

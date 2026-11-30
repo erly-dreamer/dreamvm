@@ -76,17 +76,19 @@ use crate::cold_resources::{ColdHandleId, ColdRef};
 use crate::region::{TrackedBinBox, alloc_tracked_bin_box};
 
 /// Off-heap binary payloads made for a block's large literal binaries, shared by every
-/// heap that copies one, as OTP's copies share the area's refc binary.
+/// heap that copies one, as OTP's copies share the area's refc binary. A cache belongs
+/// to one block generation, so an index names one immutable binary.
 #[derive(Default)]
 pub struct LiteralBinCache(Mutex<HashMap<usize, Arc<TrackedBinBox>>>);
 
 impl LiteralBinCache {
-    /// The shared payload for the literal binary at `idx` holding `bytes`.
-    pub fn get_or_insert(&self, idx: usize, bytes: &[u8]) -> Arc<TrackedBinBox> {
+    /// The shared payload for the literal binary at `idx`. Only the first copy calls
+    /// `bytes`, under the cache lock, so concurrent copies share one payload.
+    pub fn get_or_insert(&self, idx: usize, bytes: impl FnOnce() -> Vec<u8>) -> Arc<TrackedBinBox> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(idx)
-                .or_insert_with(|| Arc::new(alloc_tracked_bin_box(bytes))),
+                .or_insert_with(|| Arc::new(alloc_tracked_bin_box(&bytes()))),
         )
     }
 }
@@ -177,6 +179,10 @@ impl PoolState {
 }
 
 /// Counters a measurement reads from [`LiteralPool::stats`].
+///
+/// `arena_words` and `block_words` describe the arena now. Published snapshots are
+/// separate copies that their holders keep alive, and one can still include a range
+/// the arena has since freed or dropped from its end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiteralPoolStats {
     /// Blocks inserted, and their words.
@@ -236,13 +242,17 @@ impl LiteralWords {
     }
 }
 
-/// Backing word slice used to rehydrate a [`LiteralPool`] from a prevalidated boot image.
+/// The arena words a [`LiteralPool`] is rebuilt from with [`LiteralPool::from_boot_snapshot`].
+///
+/// `Static` and `Shared` words are not copied: the arena and its first published
+/// snapshot both borrow them until an insert or a reclaim gives the arena its own
+/// copy. The pool's own state and snapshot are still allocated.
 pub enum LiteralWordsSource {
-    /// Zero-copy `.rodata` static slice (`0` heap allocations for `LiteralSnapshot` and `PoolState`!).
+    /// Words in static memory, such as an image built into the binary.
     Static(&'static [RawWord]),
-    /// Shared immutable slice decoded from serialized snapshot bytes (`0` per-isolate copies!).
+    /// Words decoded once and shared, for example by several isolates.
     Shared(Arc<[RawWord]>),
-    /// Owned vector decoded from serialized snapshot bytes.
+    /// Words this pool owns; its first snapshot copies them.
     Owned(Vec<RawWord>),
 }
 
@@ -381,7 +391,9 @@ impl LiteralSnapshot {
     }
 
     /// A private snapshot of `words` that orders like `self` (test and builder heaps
-    /// that extend a pool snapshot with literals of their own).
+    /// that extend a pool snapshot with literals of their own). It keeps `self`'s
+    /// version and cold custody but belongs to no pool: its extra indices are local
+    /// to it, and the pool may place another block there.
     #[must_use]
     pub fn extended(&self, words: Vec<RawWord>) -> Self {
         Self(Arc::new(SnapshotInner {
@@ -400,11 +412,21 @@ impl LiteralSnapshot {
         self.0.version
     }
 
-    /// Whether `self` was published after `other`.
+    /// Whether `self` was published after `other`. Versions order the snapshots of one
+    /// pool; comparing snapshots of two pools says nothing about their coordinates.
     #[inline(always)]
     #[must_use]
     pub fn is_newer_than(&self, other: &Self) -> bool {
         self.0.version > other.0.version
+    }
+
+    /// Whether this snapshot was published by `pool`.
+    #[must_use]
+    pub fn is_of(&self, pool: &LiteralPool) -> bool {
+        self.0
+            .pool
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &pool.shared))
     }
 
     #[inline(always)]
@@ -604,13 +626,14 @@ impl LiteralPool {
         }
     }
 
-    /// Exports the published literal arena and live block metadata `(base, len, cold_ids)`
-    /// for build-time snapshot capture (`SNAP-1`).
+    /// Exports a snapshot of every inserted block and the live blocks it holds as
+    /// `(base, len, cold_ids)` in base order, for capturing a boot image. Both come from
+    /// one observation of the pool.
     pub fn export_boot_snapshot(
         &self,
     ) -> (LiteralSnapshot, Vec<(usize, usize, Vec<ColdHandleId>)>) {
-        let snap = self.publish();
-        let state = self.shared.lock();
+        let mut state = self.shared.lock();
+        let (snap, replaced) = self.publish_locked(&mut state);
         let blocks = state
             .blocks
             .iter()
@@ -620,11 +643,18 @@ impl LiteralPool {
                 (base, b.len, cold_ids)
             })
             .collect();
+        drop(state);
+        drop(replaced);
         (snap, blocks)
     }
 
-    /// Rehydrates a [`LiteralPool`] from a prevalidated boot snapshot (`version = 1`),
-    /// mapping `&'static [RawWord]` zero-copy in `published` when backed by `.rodata`.
+    /// Rebuilds a pool from what [`Self::export_boot_snapshot`] exported, published at
+    /// version `1`. `source` is not copied unless it is `Owned` (see
+    /// [`LiteralWordsSource`]).
+    ///
+    /// `live_blocks` must be as exported: in increasing base order, disjoint, nonempty,
+    /// past the reserved index `0` and inside `source`, each with one carrier per cold
+    /// handle in its words. The gaps between them become free ranges.
     #[must_use]
     pub fn from_boot_snapshot(
         source: LiteralWordsSource,
@@ -666,6 +696,10 @@ impl LiteralPool {
         let mut free = BTreeMap::new();
         let mut free_by_len = BTreeSet::new();
         for (base, len, cold) in live_blocks {
+            debug_assert!(
+                base >= cursor && len > 0 && base + len <= total_len,
+                "boot literal blocks are ordered, disjoint, nonempty and in bounds"
+            );
             if base > cursor {
                 let gap = base - cursor;
                 free.insert(cursor, gap);
@@ -730,7 +764,9 @@ impl LiteralPool {
         self.published().clone()
     }
 
-    /// A snapshot at least as new as `version`, publishing one if the latest is older.
+    /// A snapshot at least as new as `version`, a version this pool returned. The
+    /// latest snapshot is shared when it is new enough; otherwise a new one is
+    /// published, which copies the arena.
     #[must_use]
     pub fn covering(&self, version: u64) -> LiteralSnapshot {
         {
@@ -745,18 +781,23 @@ impl LiteralPool {
     /// Publishes every inserted block and returns that snapshot.
     #[must_use]
     pub fn publish(&self) -> LiteralSnapshot {
-        let mut state = self.shared.lock();
-        self.publish_locked(&mut state)
+        let (latest, _replaced) = self.publish_locked(&mut self.shared.lock());
+        latest
     }
 
-    fn publish_locked(&self, state: &mut PoolState) -> LiteralSnapshot {
+    /// Publishes the arena if it changed, returning the latest snapshot and the one it
+    /// replaced. The caller drops the replaced one after releasing the pool lock: it can
+    /// hold the last carrier of a freed block, whose release may run a resource's
+    /// destructor.
+    fn publish_locked(&self, state: &mut PoolState) -> (LiteralSnapshot, Option<LiteralSnapshot>) {
         let mut published = self.published();
+        let mut replaced = None;
         if state.dirty {
             state.version += 1;
             state.dirty = false;
             state.stats.publishes += 1;
             state.stats.published_words += state.words.len() as u64;
-            *published = LiteralSnapshot(Arc::new(SnapshotInner {
+            let latest = LiteralSnapshot(Arc::new(SnapshotInner {
                 words: LiteralWords::Boxed(state.words.as_slice().into()),
                 version: state.version,
                 pool: Some(Arc::clone(&self.shared)),
@@ -766,10 +807,11 @@ impl LiteralPool {
                     (!block.cold.is_empty()).then(|| start..start + block.len)
                 }),
             }));
+            replaced = Some(core::mem::replace(&mut *published, latest));
             self.published_version
                 .store(state.version, Ordering::Release);
         }
-        published.clone()
+        (published.clone(), replaced)
     }
 
     /// Moves `lit` to the latest published snapshot if it is newer. One atomic load
@@ -794,6 +836,10 @@ impl LiteralPool {
     /// Inserts a self-contained block of `len` words. `place(base, words)` writes the
     /// block into `words`, addressing it from `base`, and `cold` holds one carrier per
     /// cold handle it names.
+    ///
+    /// `place` runs under the pool's lock, so it must not call back into the pool. The
+    /// block is recorded only once `place` returns; if it panics, its range stays
+    /// unused.
     ///
     /// An empty block (a binding of two immediates) takes no range: it is based at the
     /// reserved index `0`, which retiring or releasing leaves alone.
@@ -861,19 +907,29 @@ impl LiteralPool {
     /// Frees the block at `base` at once: nothing outside the pool can name it any
     /// more (`erts_release_literal_area` for a binding with an immediate value, once no
     /// lookup can reach it).
+    ///
+    /// The arena is not republished unless the latest snapshot holds the block's cold
+    /// carriers, so that snapshot can keep the freed words until the next publication.
     pub fn release_now(&self, base: usize) {
         let mut state = self.shared.lock();
-        if let Some(block) = state.blocks.get(&base)
-            && block.state == BlockState::Live
-        {
-            // No pointer into the block ever left the pool, so no holder needs a check.
-            let published_cold = block.born <= state.version && !block.cold.is_empty();
-            reclaim(&mut state, base, false);
-            if published_cold {
-                state.dirty = true;
-                let _ = self.publish_locked(&mut state);
-            }
+        let Some(block) = state.blocks.get(&base) else {
+            return;
+        };
+        if block.state != BlockState::Live {
+            return;
         }
+        // No pointer into the block ever left the pool, so no holder needs a check.
+        let published_cold = block.born <= state.version && !block.cold.is_empty();
+        let freed = reclaim(&mut state, base, false);
+        let replaced = if published_cold {
+            state.dirty = true;
+            self.publish_locked(&mut state).1
+        } else {
+            None
+        };
+        // The last carriers drop outside the lock.
+        drop(state);
+        drop((freed, replaced));
     }
 
     /// Takes the `copy_literals` messages owed to the collector.
@@ -892,9 +948,10 @@ impl LiteralPool {
     /// once that area is freed in turn.
     pub fn switch_area(&self) -> bool {
         let mut state = self.shared.lock();
-        if let Some(done) = state.active.take() {
-            reclaim(&mut state, done, true);
-        }
+        let freed = state
+            .active
+            .take()
+            .and_then(|done| reclaim(&mut state, done, true));
         let version = state.version;
         let next = state.queue.pop_front();
         if let Some(base) = next
@@ -907,31 +964,30 @@ impl LiteralPool {
         // Holders check their pointers against the new area before any snapshot that
         // leaves its carriers to the pool is published.
         self.shared.update_floor(&state);
-        let _ = self.publish_locked(&mut state);
-        state.active.is_some()
+        let (_, replaced) = self.publish_locked(&mut state);
+        let active = state.active.is_some();
+        // The last carriers drop outside the lock.
+        drop(state);
+        drop((freed, replaced));
+        active
     }
 
-    /// The area being released, with a snapshot that holds it.
+    /// The area being released, with a snapshot that holds it, observed under one lock.
     #[must_use]
     pub fn active_area(&self) -> Option<ActiveLiteralArea> {
-        let (start, end, born, cold, bins) = {
-            let state = self.shared.lock();
-            let start = state.active?;
-            let block = state.blocks.get(&start)?;
-            (
-                start,
-                start + block.len,
-                block.born,
-                Arc::clone(&block.cold),
-                Arc::clone(&block.bins),
-            )
-        };
+        let state = self.shared.lock();
+        let start = state.active?;
+        let block = state.blocks.get(&start)?;
+        // The switch that made the area active published every block inserted before
+        // it, so the latest snapshot holds the area.
+        let snapshot = self.published().clone();
+        debug_assert!(snapshot.version() >= block.born);
         Some(ActiveLiteralArea {
             start,
-            end,
-            snapshot: self.covering(born),
-            cold,
-            bins,
+            end: start + block.len,
+            snapshot,
+            cold: Arc::clone(&block.cold),
+            bins: Arc::clone(&block.bins),
         })
     }
 
@@ -976,10 +1032,11 @@ fn remove_free(state: &mut PoolState, start: usize) -> Option<usize> {
 /// arena when the range ends it. Published views retain their share of cold custody.
 /// With `shared`, the block's literals may have left the pool, so a holder of a
 /// snapshot published before now checks its pointers from here on.
-fn reclaim(state: &mut PoolState, base: usize, shared: bool) {
-    let Some(block) = state.blocks.remove(&base) else {
-        return;
-    };
+///
+/// Returns the freed block for the caller to drop once it releases the pool lock.
+#[must_use]
+fn reclaim(state: &mut PoolState, base: usize, shared: bool) -> Option<Block> {
+    let block = state.blocks.remove(&base)?;
     state.stats.reclaims += 1;
     state.stats.reclaimed_words += block.len as u64;
     if shared {
@@ -1004,6 +1061,7 @@ fn reclaim(state: &mut PoolState, base: usize, shared: bool) {
     } else {
         add_free(state, start, len);
     }
+    Some(block)
 }
 
 #[cfg(test)]
@@ -1159,6 +1217,52 @@ mod tests {
             "freeing the area lets go although the parked snapshot is still held"
         );
         assert!(parked.cold_carriers_at(block.base).is_none());
+    }
+
+    #[test]
+    fn last_carriers_of_a_freed_block_drop_outside_the_pool_lock() {
+        use crate::cold_resources::{SharedColdResourceTable, cold_handle_header};
+        use std::sync::atomic::AtomicBool;
+
+        /// A resource whose destructor records whether the pool's lock was free.
+        struct LockProbe(Arc<LiteralPool>, Arc<AtomicBool>);
+        impl Drop for LockProbe {
+            fn drop(&mut self) {
+                let free = self.0.shared.state.try_lock().is_ok();
+                self.1.store(free, Ordering::SeqCst);
+            }
+        }
+
+        let resources = SharedColdResourceTable::new();
+        let pool = Arc::new(LiteralPool::new());
+        let insert_probe = |unlocked: &Arc<AtomicBool>| {
+            let cold = resources
+                .alloc_resource_immediate_drop(LockProbe(Arc::clone(&pool), Arc::clone(unlocked)));
+            let id = cold.id();
+            pool.insert(2, Arc::from([cold]), |_, words| {
+                words.copy_from_slice(&[
+                    cold_handle_header(id.kind, id.generation),
+                    RawWord(id.slot_idx as u64),
+                ]);
+            })
+        };
+
+        // Freed by the collector: the pool's block holds the last carrier.
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let area = insert_probe(&unlocked);
+        pool.retire(area.base);
+        assert!(pool.switch_area());
+        assert!(!pool.switch_area());
+        assert_eq!(resources.live_count(), 0);
+        assert!(unlocked.load(Ordering::SeqCst), "switch_area held the lock");
+
+        // Freed at once: the replaced published snapshot holds the last carrier.
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let binding = insert_probe(&unlocked);
+        drop(pool.covering(binding.version));
+        pool.release_now(binding.base);
+        assert_eq!(resources.live_count(), 0);
+        assert!(unlocked.load(Ordering::SeqCst), "release_now held the lock");
     }
 
     #[test]

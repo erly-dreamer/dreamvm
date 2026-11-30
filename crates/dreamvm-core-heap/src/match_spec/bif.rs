@@ -8,7 +8,8 @@ const TRACE_GUARD: u8 = 4;
 const TRACE_BODY: u8 = 8;
 const ALL: u8 = TABLE_GUARD | TABLE_BODY | TRACE_GUARD | TRACE_BODY;
 
-/// A callable function: its name, arity and the contexts that may call it.
+/// The contexts that may call one match-spec function, as [`lookup`] finds it by name
+/// and arity.
 pub struct Bif {
     flags: u8,
 }
