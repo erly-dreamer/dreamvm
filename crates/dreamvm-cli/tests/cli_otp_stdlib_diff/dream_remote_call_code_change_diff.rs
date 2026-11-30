@@ -412,7 +412,12 @@ fn a_load_reaches_a_warmed_call_site() {
 fn delete_and_purge_turn_a_warmed_call_site_into_undef() {
     assert_matches_otp(
         "delete",
-        &["reloaded_site -> 2", "old_present -> true", "v1_back -> 1"],
+        &[
+            "reloaded_site -> 2",
+            "old_present -> true",
+            "purge_again -> false",
+            "v1_back -> 1",
+        ],
     );
 }
 

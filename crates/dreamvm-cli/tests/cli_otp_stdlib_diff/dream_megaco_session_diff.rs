@@ -229,20 +229,27 @@ main([MgcPortS, MgPortS]) ->
 
     catch megaco:stop_user(MgcMid),
     catch megaco:stop_user(MgMid),
-    %% close/1 takes the socket (or send handle); the transport supervisor is
-    %% stopped separately.
-    out("mgc_socket_close", megaco_udp:close(MgcSock)),
-    out("mg_socket_close", megaco_udp:close(MgSock)),
-    timer:sleep(100),
-    out("mgc_socket_retired", inet:info(MgcSock) =:= undefined),
-    out("mg_socket_retired", inet:info(MgSock) =:= undefined),
+    %% The transport supervisor owns the UDP servers and their sockets (the
+    %% sockets are opened for it, not for this process), so stopping it is what
+    %% retires them; megaco_udp:close/1 takes a socket and cannot be given the
+    %% supervisor.
     out("mgc_transport_retired", stop_transport(MgcTransport)),
     out("mg_transport_retired", stop_transport(MgTransport)),
+    out("mgc_socket_retired", socket_retired(MgcSock, 50)),
+    out("mg_socket_retired", socket_retired(MgSock, 50)),
     application:stop(megaco),
     halt(0).
 
 out(Tag, Val) ->
     io:format("~s: ~p~n", [Tag, Val]).
+
+%% Waits up to Tries * 100 ms for the socket's port to be gone.
+socket_retired(Sock, Tries) ->
+    case erlang:port_info(Sock) of
+        undefined -> true;
+        _ when Tries =< 0 -> false;
+        _ -> timer:sleep(100), socket_retired(Sock, Tries - 1)
+    end.
 
 %% Stops a transport supervisor and reports whether it went down.
 stop_transport(Transport) ->
