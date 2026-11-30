@@ -439,6 +439,11 @@ pub enum Action<S> {
         state: S,
     },
     /// `{noreply, State, {continue, Continue}}`.
+    ///
+    /// [`GenServer::handle_continue`] runs before the next message, in the same
+    /// scheduler step as the callback that returned this; so does each further
+    /// continuation it returns. A callback that keeps returning continuations
+    /// holds its scheduler until one returns another action.
     ContinueWith {
         /// Next state.
         state: S,
@@ -1692,6 +1697,27 @@ fn apply_step(registration: &'static BeamImportRegistration) -> ServiceTurnStep 
     }
 }
 
+/// Whether `registration`'s target is an active export or a BIF of the VM.
+fn import_target_callable(inner: &CoreNodeInner, registration: &BeamImportRegistration) -> bool {
+    let (Some(module), Some(function), Ok(arity)) = (
+        inner.atoms.lookup(registration.module),
+        inner.atoms.lookup(registration.function),
+        u8::try_from(registration.arity),
+    ) else {
+        return false;
+    };
+    inner
+        .current_code_server()
+        .is_some_and(|cs| cs.export_entry_active(module, function, arity))
+        || dreamvm_core_bif::registry::CoreBifRegistry::resolve_atoms(
+            &inner.atoms,
+            module,
+            function,
+            arity,
+        )
+        .is_some()
+}
+
 pub(crate) fn import_reply(
     heap: &mut RegionOwner,
     inner: &CoreNodeInner,
@@ -1719,7 +1745,12 @@ pub(crate) fn import_reply(
                 .and_then(|id| inner.atoms.resolve(id))
                 .unwrap_or_else(|| "error".to_owned());
             let reason_atom = reason.as_atom().and_then(|id| inner.atoms.resolve(id));
-            if class == "error" && reason_atom.as_deref() == Some("undef") {
+            // Only a target that is not callable is this import's `undef`; one
+            // raised after entering the target is that call's exception.
+            if class == "error"
+                && reason_atom.as_deref() == Some("undef")
+                && !import_target_callable(inner, registration)
+            {
                 Err(ImportError::Undef {
                     module: registration.module.to_owned(),
                     function: registration.function.to_owned(),

@@ -5366,18 +5366,7 @@ impl CoreNode {
     /// The BEAM code server as of its latest change, or `None` before the pool starts.
     #[cfg(feature = "beam-core")]
     pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
-        if let Some(view) = &self.inner.attached_code_view {
-            return Some(view.current());
-        }
-        if let CorePoolBackend::Beam(pool) = &self.inner.backend
-            && let Some(p) = pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-        {
-            return Some(p.code_server_view().current());
-        }
-        self.inner.code_server.clone()
+        self.inner.current_code_server()
     }
 
     /// Returns the node's [`NodeName`].
@@ -7863,6 +7852,25 @@ pub(crate) struct HostBeamSubsystems {
     signal_traps: ProcessSignalTraps,
     /// Where `prim_tty` writes on this VM's scheduler threads: the host writer.
     tty_output: dreamvm_bif_stdlib::prim_tty_nif::TtyOutput,
+}
+
+#[cfg(feature = "beam-core")]
+impl CoreNodeInner {
+    /// The BEAM code server as of its latest change, or `None` before the pool starts.
+    pub(crate) fn current_code_server(&self) -> Option<Arc<CodeServer>> {
+        if let Some(view) = &self.attached_code_view {
+            return Some(view.current());
+        }
+        if let CorePoolBackend::Beam(pool) = &self.backend
+            && let Some(p) = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            return Some(p.code_server_view().current());
+        }
+        self.code_server.clone()
+    }
 }
 
 /// The log backend of a VM whose BEAM subsystems this node installed.

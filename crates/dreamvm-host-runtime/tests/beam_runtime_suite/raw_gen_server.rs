@@ -519,3 +519,84 @@ fn mail_sent_during_raw_startup_survives_an_importing_continuation() {
     assert_eq!(log, [atom("early")]);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[dreamvm_nif::beam_module("undef_inside")]
+mod undef_inside {
+    /// Calls a function of a module that does not exist.
+    #[import(process)]
+    pub fn call() -> Atom;
+}
+
+#[dreamvm_nif::beam_module("no_such_module_for_raw_import")]
+mod missing_target {
+    #[import(process)]
+    pub fn call() -> Atom;
+}
+
+/// `inner` imports a target that raises `undef` inside itself; `missing`
+/// imports a target that does not exist. Each replies with the error kind.
+struct UndefClassifier;
+
+impl GenServer for UndefClassifier {
+    type State = ();
+
+    fn init(_args: EtfTerm) -> Result<(), EtfTerm> {
+        Ok(())
+    }
+
+    fn handle_call(state: (), call: Call, context: &mut Context<'_>) -> CallReply<()> {
+        let import = match &call.request {
+            EtfTerm::Atom(a) if a.as_str() == "inner" => undef_inside::call_prepare(context),
+            _ => missing_target::call_prepare(context),
+        }
+        .expect("the import prepares");
+        let (_request, from) = call.into_parts();
+        CallReply::import(state, import, move |state, result, _context| {
+            let kind = match result {
+                Err(dreamvm_nif::imports::ImportError::Undef { .. }) => "undef",
+                Err(dreamvm_nif::imports::ImportError::Raised(_)) => "raised",
+                _ => "other",
+            };
+            let _ = from.reply(term_atom(kind));
+            CallReply::NoReply { state }
+        })
+    }
+
+    fn handle_cast(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+
+    fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+        Action::Continue { state }
+    }
+}
+
+/// An `undef` raised after entering an imported function is that call's
+/// exception; only a target that does not exist is the import's `undef`.
+#[test]
+fn a_raw_import_tells_a_missing_target_from_an_undef_inside_it() {
+    let otp = dreamvm_test::toolchain::OtpInstallation::discover().expect("pinned OTP");
+    let vm = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.root().join("lib"))
+            .with_beam_bytes(include_bytes!("../../fixtures/undef_inside.beam").to_vec()),
+    )
+    .expect("VM boots");
+    let node = vm.node();
+    node.spawn_service_blocking(
+        ServiceSpec::gen_server::<UndefClassifier>(EtfTerm::Nil).named("undef_classifier"),
+    )
+    .expect("raw service starts");
+    for (request, kind) in [("inner", "raised"), ("missing", "undef")] {
+        let answer: Atom = node
+            .eval_blocking(
+                "gen_server",
+                "call",
+                &[atom("undef_classifier"), atom(request)],
+                Duration::from_secs(5),
+            )
+            .expect("the server answers");
+        assert_eq!(answer, atom(kind), "{request}");
+    }
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
