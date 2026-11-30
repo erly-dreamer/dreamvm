@@ -2275,6 +2275,101 @@ mod cluster_sdk_tests {
         }
     }
 
+    static REFUSE_RESTORE: AtomicBool = AtomicBool::new(false);
+
+    /// A volatile counter whose `on_activate` can refuse restored state.
+    struct RestoreRefusingGrain;
+
+    impl GrainSpec for RestoreRefusingGrain {
+        const GRAIN_TYPE: &'static str = "sdk_restore_refusing";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::None);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn on_activate(_ctx: &GrainCtx<Self>, restored: bool) -> Result<(), GrainError> {
+            if restored && REFUSE_RESTORE.load(Ordering::SeqCst) {
+                return Err(GrainError::CorruptSnapshot("restore refused".into()));
+            }
+            Ok(())
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|s| {
+                *s += delta;
+                *s
+            }))
+        }
+    }
+
+    /// The target confirms a move only once the grain has activated there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn migration_fails_when_the_target_cannot_activate_the_grain() {
+        let source = NodeName::parse("refuse_n1@127.0.0.1").unwrap();
+        let target = NodeName::parse("refuse_n2@127.0.0.1").unwrap();
+        let cluster = VmCluster::start(
+            VmClusterConfig::new("grain-refuse-cluster-cookie")
+                .node(source.clone(), VmConfig::new())
+                .node(target.clone(), VmConfig::new()),
+        )
+        .await
+        .expect("start 2-node VmCluster");
+        let store: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let voters = [source.clone(), target.clone()];
+        for member in cluster.members() {
+            member
+                .node()
+                .register_grain::<RestoreRefusingGrain>(Arc::clone(&store))
+                .expect("register");
+            enable_cluster_grains(member, voters.iter().cloned())
+                .await
+                .expect("enable_cluster_grains");
+        }
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+        let on_source = cluster.member(&source).unwrap();
+        let ring = on_source
+            .node()
+            .grain_host()
+            .cluster_coordinator()
+            .unwrap()
+            .current_ring();
+        let id = (0..500)
+            .map(|i| format!("refusing-{i}"))
+            .find(|id| {
+                let key = on_source
+                    .node()
+                    .grain::<RestoreRefusingGrain>(id)
+                    .key()
+                    .clone();
+                ring.owner_for(&key).unwrap().node == source
+            })
+            .expect("an id owned by the source node");
+        let grain = on_source.node().grain::<RestoreRefusingGrain>(&id);
+        assert_eq!(grain.call(5).await, Ok(5));
+
+        REFUSE_RESTORE.store(true, Ordering::SeqCst);
+        let moved = grain.migrate_to(&target).await;
+        REFUSE_RESTORE.store(false, Ordering::SeqCst);
+        assert!(moved.is_err(), "{moved:?}");
+
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
+        }
+    }
+
     static LEASE_ZOMBIE_PASSIVATES: AtomicUsize = AtomicUsize::new(0);
 
     struct ShortLeaseConsistencyGrain;

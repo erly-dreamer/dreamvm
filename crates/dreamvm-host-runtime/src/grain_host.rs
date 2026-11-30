@@ -2082,10 +2082,15 @@ impl<G: GrainSpec> GrainRef<G> {
     /// Teleport this live grain instance to `target_node` in `<= 64 KiB` state chunks
     /// (`features = ["grains", "cluster", "tokio"]`).
     ///
+    /// The move completes once the grain has restored its state and finished `on_activate`
+    /// on `target_node`. That wait counts toward the five-second limit on the target's
+    /// confirmation, so a slower `on_activate` fails the move.
+    ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if cluster routing is not attached, the grain is not hosted on
-    /// this node, or handoff framing/delivery fails.
+    /// this node, the grain fails to activate on `target_node`, or handoff framing/delivery
+    /// fails.
     #[cfg(feature = "cluster")]
     pub async fn migrate_to(
         &self,
@@ -3275,6 +3280,7 @@ trait AsyncTypeFactory: Send + Sync {
         epoch: GrainEpoch,
         loaded: Option<LoadedGrainRecord>,
         branch: Option<BranchId>,
+        activated: Option<ActivationSignal>,
     ) -> AsyncGrainHandle;
     fn reconcile_branches(
         &self,
@@ -3283,6 +3289,10 @@ trait AsyncTypeFactory: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<usize, GrainError>> + Send>>;
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError>;
 }
+
+/// Reports whether a new activation restored its state and finished `on_activate`.
+#[cfg(feature = "tokio")]
+type ActivationSignal = tokio::sync::oneshot::Sender<Result<(), GrainError>>;
 
 #[cfg(feature = "tokio")]
 struct AsyncTypeEntry<G: GrainSpec> {
@@ -3570,6 +3580,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         epoch: GrainEpoch,
         loaded: Option<LoadedGrainRecord>,
         branch: Option<BranchId>,
+        activated: Option<ActivationSignal>,
     ) -> AsyncGrainHandle {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let last_active_mono_ms = Arc::new(AtomicU64::new(current_monotonic_ms()));
@@ -3608,6 +3619,7 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
                 loaded,
                 branch,
                 activation,
+                activated,
                 rx,
                 last_active_mono_ms,
             )
@@ -3902,6 +3914,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
     loaded: Option<LoadedGrainRecord>,
     branch: Option<BranchId>,
     activation: u64,
+    activated: Option<ActivationSignal>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
     last_active_mono_ms: Arc<AtomicU64>,
 ) {
@@ -3951,8 +3964,16 @@ async fn run_async_grain_actor<G: GrainSpec>(
         zombie_killed,
         zombie_error,
     } = match wake_and_replay_async::<G>(&host, &store, &key, epoch, loaded, &suspend_cb).await {
-        Ok(parts) => parts,
+        Ok(parts) => {
+            if let Some(signal) = activated {
+                let _ = signal.send(Ok(()));
+            }
+            parts
+        }
         Err(wake_err) => {
+            if let Some(signal) = activated {
+                let _ = signal.send(Err(wake_err.clone()));
+            }
             host.remove_async_resident(&key, epoch, activation);
             rx.close();
             while let Some(env) = rx.recv().await {
@@ -5428,6 +5449,36 @@ struct ClusterHostState {
     handoff_hints: Mutex<HashMap<GrainKey, GrainCacheHint>>,
     lease_ticker_started: AtomicBool,
 }
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+impl ClusterHostState {
+    /// Send `resp` to the grain endpoint on `from_node` as the answer to `rpc_id`.
+    async fn reply_rpc(&self, from_node: &str, rpc_id: u64, resp: &ClusterGrainRpcResp) {
+        let (Ok(from_node), Ok(resp_bytes)) = (NodeName::parse(from_node), resp.encode_bytes())
+        else {
+            return;
+        };
+        let dest = crate::NodeDest::name_on_node(Atom::known(GRAIN_DIST_PROC_NAME), from_node);
+        let local = self.coord.local_member().node.as_str().to_owned();
+        let _ = self
+            .sdk_node
+            .send(dest, (2_u8, rpc_id, local, Bytes::from(resp_bytes)))
+            .await;
+    }
+}
+
+/// The answer to an inbound wire message.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+enum WireReply {
+    Now(ClusterGrainRpcResp),
+    /// A completed handoff, answered once the installed grain is ready.
+    AfterActivation(Pin<Box<dyn Future<Output = ClusterGrainRpcResp> + Send>>),
+}
+
+/// A handoff whose grain is installed, resolving to its residence once it is ready.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+type InstalledHandoff =
+    Pin<Box<dyn Future<Output = Result<ClusterGrainResidence, GrainError>> + Send>>;
 
 type StandaloneHostEntry = (Weak<AtomTable>, Arc<GrainHost>);
 
@@ -7192,6 +7243,7 @@ impl GrainHost {
                     GrainEpoch((idx as u64) + 1),
                     None,
                     None,
+                    None,
                 );
                 handles.push(h);
                 RawWord::small(idx as i64)
@@ -7243,6 +7295,7 @@ impl GrainHost {
                 GrainEpoch(1),
                 branch_loaded,
                 Some(branch_id),
+                None,
             );
             self.total_activations.fetch_add(1, Ordering::AcqRel);
             residents.insert(key.clone(), handle.clone());
@@ -7286,6 +7339,7 @@ impl GrainHost {
             key.clone(),
             act.residence.epoch,
             act.loaded,
+            None,
             None,
         );
         self.total_activations.fetch_add(1, Ordering::AcqRel);
@@ -8360,40 +8414,32 @@ impl GrainHost {
                                     })
                                 }
                                 Ok(ClusterGrainRpcReq::Wire(wire_bytes)) => {
-                                    Some(host_for_proc.handle_inbound_wire_message(
+                                    match host_for_proc.handle_inbound_wire_message(
                                         &cs_for_proc,
                                         wire_bytes.as_slice(),
-                                    ))
+                                    ) {
+                                        WireReply::Now(resp) => Some(resp),
+                                        WireReply::AfterActivation(pending) => {
+                                            // Answer once the grain has activated, without
+                                            // holding up the frames that follow.
+                                            let cs_reply = Arc::clone(&cs_for_proc);
+                                            if let Some(th) = host_for_proc.tokio_handle_opt() {
+                                                th.spawn(async move {
+                                                    let resp = pending.await;
+                                                    cs_reply
+                                                        .reply_rpc(&from_node_str, rpc_id, &resp)
+                                                        .await;
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                    }
                                 }
                                 Ok(_) => None,
                                 Err(e) => Some(encode_rpc_err(&e)),
                             };
                             if let Some(resp) = inline_resp {
-                                if let Ok(from_node) = NodeName::parse(&from_node_str)
-                                    && let Ok(resp_bytes) = resp.encode_bytes()
-                                {
-                                    let dest = crate::NodeDest::name_on_node(
-                                        Atom::known(GRAIN_DIST_PROC_NAME),
-                                        from_node,
-                                    );
-                                    let _ = cs_for_proc
-                                        .sdk_node
-                                        .send(
-                                            dest,
-                                            (
-                                                2_u8,
-                                                rpc_id,
-                                                cs_for_proc
-                                                    .coord
-                                                    .local_member()
-                                                    .node
-                                                    .as_str()
-                                                    .to_owned(),
-                                                Bytes::from(resp_bytes),
-                                            ),
-                                        )
-                                        .await;
-                                }
+                                cs_for_proc.reply_rpc(&from_node_str, rpc_id, &resp).await;
                                 continue;
                             }
 
@@ -8404,31 +8450,7 @@ impl GrainHost {
                                     let resp = host_spawn
                                         .handle_inbound_cluster_rpc(&cs_spawn, &raw_req)
                                         .await;
-                                    if let Ok(from_node) = NodeName::parse(&from_node_str)
-                                        && let Ok(resp_bytes) = resp.encode_bytes()
-                                    {
-                                        let dest = crate::NodeDest::name_on_node(
-                                            Atom::known(GRAIN_DIST_PROC_NAME),
-                                            from_node,
-                                        );
-                                        let _ = cs_spawn
-                                            .sdk_node
-                                            .send(
-                                                dest,
-                                                (
-                                                    2_u8,
-                                                    rpc_id,
-                                                    cs_spawn
-                                                        .coord
-                                                        .local_member()
-                                                        .node
-                                                        .as_str()
-                                                        .to_owned(),
-                                                    Bytes::from(resp_bytes),
-                                                ),
-                                            )
-                                            .await;
-                                    }
+                                    cs_spawn.reply_rpc(&from_node_str, rpc_id, &resp).await;
                                 });
                             }
                         }
@@ -8710,8 +8732,8 @@ impl GrainHost {
         self: &Arc<Self>,
         cs: &Arc<ClusterHostState>,
         wire_bytes: &[u8],
-    ) -> ClusterGrainRpcResp {
-        match GrainWireMessage::decode_etf(wire_bytes) {
+    ) -> WireReply {
+        let resp = match GrainWireMessage::decode_etf(wire_bytes) {
             Ok(GrainWireMessage::ProbeReq(probe)) => {
                 let resp = cs.coord.handle_residence_probe(&probe);
                 match GrainWireMessage::ProbeResp(resp).encode_etf() {
@@ -8735,21 +8757,29 @@ impl GrainHost {
             }
             Ok(GrainWireMessage::Handoff(frame)) => {
                 match self.accept_inbound_handoff_frame(cs, frame) {
-                    Ok(Some(res)) => ClusterGrainRpcResp::HandoffInstalled {
-                        node: res.node.as_str().to_owned(),
-                        node_slot: res.node_slot,
-                        creation: res.creation,
-                        pid_raw: res.pid.0,
-                        epoch: res.epoch.as_u64(),
-                        schema: res.schema,
-                    },
+                    Ok(Some(installed)) => {
+                        return WireReply::AfterActivation(Box::pin(async move {
+                            match installed.await {
+                                Ok(res) => ClusterGrainRpcResp::HandoffInstalled {
+                                    node: res.node.as_str().to_owned(),
+                                    node_slot: res.node_slot,
+                                    creation: res.creation,
+                                    pid_raw: res.pid.0,
+                                    epoch: res.epoch.as_u64(),
+                                    schema: res.schema,
+                                },
+                                Err(e) => encode_rpc_err(&e),
+                            }
+                        }));
+                    }
                     Ok(None) => ClusterGrainRpcResp::Wire(None),
                     Err(e) => encode_rpc_err(&e),
                 }
             }
             Ok(_) => ClusterGrainRpcResp::Wire(None),
             Err(e) => encode_rpc_err(&e),
-        }
+        };
+        WireReply::Now(resp)
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -8771,7 +8801,10 @@ impl GrainHost {
                 }
             }
             ClusterGrainRpcReq::Wire(wire_bytes) => {
-                self.handle_inbound_wire_message(cs, wire_bytes.as_slice())
+                match self.handle_inbound_wire_message(cs, wire_bytes.as_slice()) {
+                    WireReply::Now(resp) => resp,
+                    WireReply::AfterActivation(pending) => pending.await,
+                }
             }
             ClusterGrainRpcReq::Call {
                 via_arbiter,
@@ -8986,13 +9019,15 @@ impl GrainHost {
         }
     }
 
+    /// Accept one handoff frame. The frame that completes a handoff installs the grain and
+    /// returns a future that resolves to its residence once the grain is ready to serve.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     #[allow(clippy::too_many_lines)]
     fn accept_inbound_handoff_frame(
         self: &Arc<Self>,
         cs: &Arc<ClusterHostState>,
         frame: HandoffFrame,
-    ) -> Result<Option<ClusterGrainResidence>, GrainError> {
+    ) -> Result<Option<InstalledHandoff>, GrainError> {
         let handoff_id = match &frame {
             HandoffFrame::BeginHandoff { handoff_id, .. }
             | HandoffFrame::StateChunk { handoff_id, .. }
@@ -9181,10 +9216,8 @@ impl GrainHost {
                     schema,
                 },
             );
-            return Ok(Some(ClusterGrainResidence::from_local_residence(
-                m.node.clone(),
-                local_res,
-            )));
+            let res = ClusterGrainResidence::from_local_residence(m.node.clone(), local_res);
+            return Ok(Some(Box::pin(std::future::ready(Ok(res)))));
         }
 
         let factory = self
@@ -9225,13 +9258,16 @@ impl GrainHost {
             journal: Vec::new(),
             reminders: Vec::new(),
         };
+        let (activated, activation_outcome) = tokio::sync::oneshot::channel();
         let handle = factory.spawn_async_actor(
             Arc::clone(self),
             reassembled.key.clone(),
             reassembled.new_epoch,
             Some(loaded),
             None,
+            Some(activated),
         );
+        let activation = handle.activation;
 
         let m = cs.coord.local_member();
         let pid = RawWord::pid(self.bump_seq() as u32, 0);
@@ -9323,7 +9359,7 @@ impl GrainHost {
             .insert(reassembled.key.clone(), handle);
 
         let local_res = self.directory.insert_or_adopt(
-            reassembled.key,
+            reassembled.key.clone(),
             GrainResidence {
                 pid,
                 node_slot: m.node_slot,
@@ -9332,10 +9368,22 @@ impl GrainHost {
                 schema,
             },
         );
-        Ok(Some(ClusterGrainResidence::from_local_residence(
-            m.node.clone(),
-            local_res,
-        )))
+        let res = ClusterGrainResidence::from_local_residence(m.node.clone(), local_res);
+        // The source retires its copy on success, so confirm only a grain that restored its
+        // state and finished `on_activate`. A failed activation has already answered the
+        // transferred calls with its error.
+        let host = Arc::clone(self);
+        Ok(Some(Box::pin(async move {
+            let outcome = activation_outcome.await.unwrap_or_else(|_| {
+                Err(GrainError::HandoffFailed(
+                    "handoff destination stopped before it activated".into(),
+                ))
+            });
+            if outcome.is_err() {
+                host.remove_async_resident(&reassembled.key, new_ep, activation);
+            }
+            outcome.map(|()| res)
+        })))
     }
 
     fn lookup_type_and_store(
@@ -9891,10 +9939,14 @@ impl GrainHost {
     /// streaming any pre-flush envelopes in strict FIFO order and installing a `GrainMoved`
     /// cache-redirect hint on the source node without ever spawning a duplicate local activation.
     ///
+    /// For a Rust grain, `target_node` confirms the move only after the grain has restored its
+    /// state and finished `on_activate`. That wait counts toward the five-second limit on the
+    /// confirmation, so a slower `on_activate` fails the move.
+    ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if cluster routing is inactive, `target_node` is not in the live
-    /// ring, or state freeze/handoff fails.
+    /// ring, the grain fails to activate on `target_node`, or state freeze/handoff fails.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     #[allow(clippy::too_many_lines)]
     pub async fn migrate_grain_to(

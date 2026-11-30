@@ -555,7 +555,10 @@ To move a live resident grain to another node before maintenance without
 dropping concurrent calls or casts, call `grain_ref.migrate_to(&target_node).await?`
 from Rust or `:dreamvm_grain.drain(target_node)` from BEAM. Recent request
 deduplication history travels with the grain so post-move retries remain
-idempotent. See
+idempotent. A Rust grain's move completes only after the grain has restored
+its state and finished `on_activate` on the target node, and that wait counts
+toward the five-second limit on the target's confirmation: keep `on_activate`
+short on grains you migrate, or the move fails. See
 [examples/11-distributed-cluster-and-grains](../../examples/11-distributed-cluster-and-grains/README.md)
 for a runnable 3-node cluster demonstrating quorum leases, live migration, and
 partition-branch reconciliation.
