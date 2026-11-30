@@ -123,6 +123,33 @@ fn a_raw_gen_server_runs_hibernates_and_refuses_beam_imports_without_beam() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+/// A later idle check leaves the state of a callback-requested hibernation
+/// in place, so the next call resumes it.
+#[test]
+fn a_raw_gen_server_keeps_its_dormant_state_through_an_idle_check() {
+    let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM boots");
+    let node = vm.node();
+    let service = node
+        .spawn_service_blocking(ServiceSpec::hibernating_gen_server::<Napper>(
+            EtfTerm::Nil,
+            HibernateAfter::After(Duration::from_millis(20)),
+        ))
+        .expect("raw service starts");
+    assert_eq!(
+        service.call_blocking(Ask("nap"), TIMEOUT).expect("nap"),
+        atom("zzz")
+    );
+    // Several idle checks elapse while the service is already dormant.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        service
+            .call_blocking(Ask("ping"), TIMEOUT)
+            .expect("the dormant service resumes"),
+        atom("pong")
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
 /// The process `InFlightWatcher` monitors, kills, and demonitors.
 static VICTIM: std::sync::OnceLock<dreamvm_host_runtime::ProcessHandle> =
     std::sync::OnceLock::new();

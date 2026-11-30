@@ -3431,11 +3431,11 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         }) = self.hibernation
         {
             if self.last_activity.elapsed() >= idle {
-                if let TypedSlot::Active(service) =
-                    std::mem::replace(&mut self.state, TypedSlot::Gone)
-                {
-                    self.state = TypedSlot::Dormant(hibernate(service));
-                }
+                // Only working state hibernates; a dormant slot stays as it is.
+                self.state = match std::mem::replace(&mut self.state, TypedSlot::Gone) {
+                    TypedSlot::Active(service) => TypedSlot::Dormant(hibernate(service)),
+                    other => other,
+                };
             } else {
                 self.arm_hibernate_check();
             }

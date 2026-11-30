@@ -128,6 +128,18 @@ fn typed_service_hibernates_when_idle_or_asked_and_resumes_on_demand() {
         .expect("the napping service resumes");
     assert_eq!(count, 3);
 
+    // An idle check that elapses while the service is already dormant leaves
+    // the hibernated state in place.
+    let count = node
+        .call_blocking("sleeper", Ask::Nap, Duration::from_secs(5))
+        .expect("nap replies");
+    assert_eq!(count, 4);
+    std::thread::sleep(Duration::from_millis(200));
+    let count = node
+        .call_blocking("sleeper", Ask::Count, Duration::from_secs(5))
+        .expect("the service resumes after a later idle check");
+    assert_eq!(count, 5);
+
     let sleeper = node.whereis("sleeper").expect("registered");
     assert!(sleeper.exit("shutdown"));
     drop(sleeper);

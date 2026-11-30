@@ -1399,8 +1399,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                         HibernateAfter::Never => Duration::MAX,
                     }
                 {
-                    if let Slot::Active(state) = std::mem::replace(&mut self.slot, Slot::Gone) {
-                        self.hibernate(state);
+                    // Only working state hibernates; a dormant slot stays as it is.
+                    match std::mem::replace(&mut self.slot, Slot::Gone) {
+                        Slot::Active(state) => self.hibernate(state),
+                        other => self.slot = other,
                     }
                 } else {
                     self.arm_hibernate_check();
