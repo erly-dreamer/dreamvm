@@ -48,7 +48,7 @@ use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_keys, alloc_flatmap_pairs_raw,
     alloc_flatmap_pairs_with_atoms_raw, find_atom_key_fast,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_head_size, hamt_insert_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, HeaderLayout, HeapMut, OffHeapBinTable, ProcWordVec, RegionOwner, TrackedBinBox,
@@ -1486,28 +1486,19 @@ fn write_map_pairs_in_heap(
     heap: &mut HeapMut<'_>,
     pairs: &[(RawWord, RawWord)],
 ) -> Result<RawWord, CoreEncodeError> {
-    if pairs.len() <= MAX_FLATMAP_ARITY {
-        // At most 496 comparisons; the flatmap builder itself does not detect duplicates.
-        for (i, (ki, _)) in pairs.iter().enumerate() {
-            for (kj, _) in pairs.iter().skip(i + 1) {
-                if beam_eq_exact_in_heap(heap, *ki, *kj) {
-                    return Err(CoreEncodeError::MapDuplicateKey);
-                }
+    for (i, (ki, _)) in pairs.iter().enumerate() {
+        for (kj, _) in pairs.iter().skip(i + 1) {
+            if beam_eq_exact_in_heap(heap, *ki, *kj) {
+                return Err(CoreEncodeError::MapDuplicateKey);
             }
         }
+    }
+    if pairs.len() <= MAX_FLATMAP_ARITY {
         return alloc_flatmap_pairs_raw(heap, pairs).map_err(|_| CoreEncodeError::SystemLimit);
     }
     let mut map = alloc_empty_hamt_raw(heap);
     for &(k, v) in pairs {
         map = hamt_insert_raw(heap, map, k, v).map_err(|_| CoreEncodeError::SystemLimit)?;
-    }
-    // An insert of an equal key replaces its entry, so a duplicate leaves the map smaller.
-    let size = heap
-        .object_tail(map, TAG_BOXED)
-        .and_then(hamt_head_size)
-        .ok_or(CoreEncodeError::SystemLimit)?;
-    if size != pairs.len() {
-        return Err(CoreEncodeError::MapDuplicateKey);
     }
     Ok(map)
 }
