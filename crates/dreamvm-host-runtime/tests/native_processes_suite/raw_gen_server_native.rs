@@ -14,7 +14,7 @@ use dreamvm_nif::core_codec::{
     BeamDecode, BeamEncode, CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder,
 };
 use dreamvm_nif::imports::ImportError;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Ref};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -221,6 +221,82 @@ fn a_raw_gen_server_never_receives_a_down_in_flight_at_demonitor() {
     std::thread::sleep(Duration::from_millis(300));
     let downs = service.call_blocking(Count, TIMEOUT).expect("count");
     assert_eq!(downs, 0, "no DOWN follows a demonitor");
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+/// The process `ForgedDemonitorWatcher` monitors and then kills.
+static FORGED_VICTIM: std::sync::OnceLock<dreamvm_host_runtime::ProcessHandle> =
+    std::sync::OnceLock::new();
+
+/// On `go`, monitors the victim, demonitors a reference that differs from the
+/// monitor's only in the high bits of its third number, and kills the victim;
+/// counts the `DOWN`s it then receives.
+struct ForgedDemonitorWatcher;
+
+impl GenServer for ForgedDemonitorWatcher {
+    type State = u32;
+
+    fn init(_args: EtfTerm) -> Result<u32, EtfTerm> {
+        Ok(0)
+    }
+
+    fn handle_call(downs: u32, call: Call, context: &mut Context<'_>) -> CallReply<u32> {
+        if matches!(&call.request, EtfTerm::Atom(a) if a.as_str() == "go") {
+            let victim = FORGED_VICTIM.get().expect("victim set");
+            let monitor = context.monitor(&victim.pid()).expect("monitor");
+            let ids = monitor.ids();
+            let other = Ref::new(
+                monitor.node().clone(),
+                monitor.creation(),
+                &[ids[0], ids[1], ids[2] | (1 << 14)],
+            )
+            .expect("a three-number reference");
+            context.demonitor(&other).expect("demonitor");
+            assert!(victim.exit("kill"), "the victim is alive");
+            return call.reply(EtfTerm::Atom(Atom::known("ok")), downs);
+        }
+        call.reply(
+            EtfTerm::Integer(i32::try_from(downs).expect("a few")),
+            downs,
+        )
+    }
+
+    fn handle_cast(downs: u32, _message: EtfTerm, _context: &mut Context<'_>) -> Action<u32> {
+        Action::Continue { state: downs }
+    }
+
+    fn handle_info(downs: u32, _message: EtfTerm, _context: &mut Context<'_>) -> Action<u32> {
+        Action::Continue { state: downs + 1 }
+    }
+}
+
+/// Demonitoring a reference the gen_server's monitor did not return leaves the
+/// monitor in place, even when the two share their first two numbers.
+#[test]
+fn a_raw_gen_server_demonitor_of_another_reference_keeps_the_monitor() {
+    let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("Rust-only VM boots");
+    let node = vm.node();
+    let victim = node
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(|mut ctx| {
+            ctx.ready();
+            let _ = ctx.recv::<dreamvm_nif::core_codec::OwnedTerm>();
+            Ok(())
+        }))
+        .expect("victim starts");
+    assert!(FORGED_VICTIM.set(victim).is_ok(), "one victim");
+    let service = node
+        .spawn_service_blocking(ServiceSpec::gen_server::<ForgedDemonitorWatcher>(
+            EtfTerm::Nil,
+        ))
+        .expect("watcher starts");
+    let _: Atom = service.call_blocking(Ask("go"), TIMEOUT).expect("go");
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let mut downs = 0;
+    while downs == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        downs = service.call_blocking(Count, TIMEOUT).expect("count");
+    }
+    assert_eq!(downs, 1, "the monitor's DOWN still arrives");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 

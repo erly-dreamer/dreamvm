@@ -31,9 +31,9 @@ use dreamvm_core_heap::region::{HeapMut, RegionOwner};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_word::{
     ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
-    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN,
+    HeaderWord, RawWord, SMALL_MAX, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort};
@@ -3282,21 +3282,25 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             p.id(),
         ),
         EtfTerm::Port(p) => RawWord::port(p.id() as u32, (p.creation() & 0x3FFF) as u16),
-        EtfTerm::Reference(r) => {
-            // The reference numbers the VM's own reference term carries.
-            let id0 = crate::core_host::homes::local_erl_ref_id(r).unwrap_or(1);
-            let top = heap.young_top;
-            if let Some(end) = top.checked_add(2)
-                && let Some(dst) = heap.young.get_mut(top..end)
-            {
-                dst[0] = RawWord::local_ref_header();
-                dst[1] = RawWord(id0);
-                heap.young_top = end;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            } else {
-                heap.overflow_mut().alloc_local_ref(id0)
+        EtfTerm::Reference(r) => match atoms.node_table().map(|nodes| ref_identity(nodes, r)) {
+            Some(Ok(identity)) => {
+                let words = identity.as_words();
+                let top = heap.young_top;
+                if let Some(end) = top.checked_add(words.len())
+                    && let Some(dst) = heap.young.get_mut(top..end)
+                {
+                    dst.copy_from_slice(words);
+                    heap.young_top = end;
+                    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+                } else {
+                    let ov = heap.overflow_mut();
+                    let idx = ov.words.len();
+                    ov.words.extend_from_slice(words);
+                    RawWord::overflow_ref(TAG_BOXED, idx)
+                }
             }
-        }
+            _ => RawWord::atom(atoms.intern("undefined")),
+        },
         EtfTerm::Export(exp) => {
             let m = atoms.intern(exp.module.as_str());
             let f = atoms.intern(exp.function.as_str());
@@ -3366,6 +3370,27 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
             RawWord::overflow_ref(TAG_BOXED, idx)
         }
     }
+}
+
+/// The VM term for host reference `r`, keeping every number it carries. A
+/// `nonode@nohost` reference (this converter's local node, as for pids) of at
+/// most three numbers, whose first is in OTP's local range, is a local
+/// reference term as OTP's decoder makes it; any other stays foreign, so no
+/// two distinct references import as the same term.
+fn ref_identity(
+    nodes: &dreamvm_core_word::NodeIdentityTable,
+    r: &erly_symbols::Ref,
+) -> Result<
+    dreamvm_core_word::erly_bridge::EncodedIdentity,
+    dreamvm_core_word::erly_bridge::BridgeError,
+> {
+    use dreamvm_core_word::erly_bridge::{erly_ref_to_external_identity, erly_ref_to_identity};
+    if r.ids().len() <= 3
+        && let Ok(local) = erly_ref_to_identity(nodes, "nonode@nohost", 0, r)
+    {
+        return Ok(local);
+    }
+    erly_ref_to_external_identity(nodes, r)
 }
 
 fn alloc_float_in_heap(heap: &mut HeapMut<'_>, v: f64) -> RawWord {
@@ -3606,13 +3631,18 @@ pub(crate) fn raw_word_to_etf_with_code(
                 pairs.sort_by(|(ka, _), (kb, _)| erly_etf::compare_terms_exact(ka, kb));
                 return EtfTerm::Map(pairs);
             }
-            HDR_LOCAL_REF => {
-                let ref_id = s[idx + 1].0;
-                return EtfTerm::Reference(crate::core_host::homes::local_erl_ref(
-                    &Atom::known("nonode@nohost"),
-                    0,
-                    ref_id,
-                ));
+            HDR_LOCAL_REF | HDR_EXTERNAL_ID => {
+                if let Some(nodes) = atoms.node_table()
+                    && let Some(words) = s.get(idx..)
+                    && let Ok(r) = dreamvm_core_word::erly_bridge::identity_to_erly_ref(
+                        nodes,
+                        &Atom::known("nonode@nohost"),
+                        0,
+                        words,
+                    )
+                {
+                    return EtfTerm::Reference(r);
+                }
             }
             HDR_CLOSURE => {
                 let flags = hdr.flags();
@@ -5362,6 +5392,41 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use erly_symbols::Ref as EtfRef;
+
+    /// Host references cross into VM terms and back unchanged, so no two
+    /// distinct references can become the same VM reference: the third number's
+    /// high bits, a first number past OTP's local range, a fourth number, and
+    /// another node all survive. A short local reference reads as zero-filled,
+    /// as OTP's decoder reads it.
+    #[test]
+    fn host_references_round_trip_through_vm_terms_exactly() {
+        let cs = CodeServer::new();
+        let atoms = AtomTable::with_bootstrap();
+        atoms.attach_node_table(Arc::clone(&cs.nodes));
+        let lits = cs.global_literals();
+        let reference = |node: &'static str, creation: u32, ids: &[u32]| {
+            EtfTerm::Reference(EtfRef::new(Atom::known(node), creation, ids).expect("ref"))
+        };
+        let round_trip = |term: &EtfTerm| {
+            detached_to_etf_with_code(&etf_to_detached(&atoms, &lits, term), &atoms, &lits, None)
+        };
+        for term in [
+            reference("nonode@nohost", 0, &[1, 0, 0]),
+            reference("nonode@nohost", 0, &[1, 0, 16_384]),
+            reference("nonode@nohost", 0, &[4096, 16_385, 0]),
+            reference("nonode@nohost", 0, &[4096, 16_385, 16_384]),
+            reference("nonode@nohost", 0, &[1 << 18, 0, 0]),
+            reference("nonode@nohost", 0, &[1, 2, 3, 4]),
+            reference("peer@host", 3, &[1, 0, 0]),
+        ] {
+            assert_eq!(round_trip(&term), term);
+        }
+        assert_eq!(
+            round_trip(&reference("nonode@nohost", 0, &[7])),
+            reference("nonode@nohost", 0, &[7, 0, 0])
+        );
+    }
 
     fn otp_code_path() -> CodePath {
         let otp =

@@ -1298,12 +1298,7 @@ mod tests {
         let (atoms, resources, nodes, local_node) = test_tables();
         let pid = ErlPid::new(local_node.clone(), 1, 0, 0);
         let alias_id: u64 = dreamvm_core_actor::ALIAS_REF_FLAG | 42;
-        let alias_ref = ErlRef::new(
-            local_node.clone(),
-            0,
-            &[alias_id as u32, (alias_id >> 32) as u32, 0],
-        )
-        .unwrap();
+        let alias_ref = crate::core_host::homes::local_erl_ref(&local_node, 0, alias_id);
 
         // 3-tuple From must not classify as Delivery::Call.
         let bad_from = encode_to_detached_slab(

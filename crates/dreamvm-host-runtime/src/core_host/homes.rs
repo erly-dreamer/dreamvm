@@ -125,15 +125,23 @@ pub(crate) fn local_erl_ref(node: &Atom, creation: u32, id: u64) -> ErlRef {
 }
 
 /// The kernel reference id of a reference [`local_erl_ref`] minted, or `None`
-/// for a reference with other numbers.
+/// for a reference with other numbers. Missing trailing numbers read as zero,
+/// as OTP reads a short local reference; any number outside a minted id's
+/// image, or a fourth one, means another reference.
 pub(crate) fn local_erl_ref_id(reference: &ErlRef) -> Option<u64> {
     let ids = reference.ids();
+    if ids.len() > 3 {
+        return None;
+    }
     let numbers = [
         ids.first().copied().unwrap_or(0),
         ids.get(1).copied().unwrap_or(0),
         ids.get(2).copied().unwrap_or(0),
     ];
-    dreamvm_core_word::local_ref_from_numbers(numbers).map(|(_, id)| id)
+    match dreamvm_core_word::local_ref_from_numbers(numbers) {
+        Some((0, id)) => Some(id),
+        _ => None,
+    }
 }
 
 pub(crate) fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {

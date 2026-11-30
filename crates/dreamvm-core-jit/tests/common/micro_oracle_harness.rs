@@ -17,6 +17,7 @@ use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::binary::{
     alloc_binary_raw, read_binary, read_bits_be_u64, sub_bitstring_slice_raw,
 };
+use dreamvm_core_heap::etf_wire::alloc_local_ref_from_numbers;
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::region::{HeapMut, RegionOwner};
@@ -26,7 +27,7 @@ use dreamvm_core_word::{
     AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW,
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX, SMALL_MIN,
-    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE, local_ref_numbers,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
@@ -567,24 +568,16 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &Term) -> 
                 .unwrap_or_else(|| panic!("fixture input port {p:?} does not fit a port word"))
         }
         Term::Reference(r) => {
-            let id0 = match r.ids() {
-                [lo] if r.node().as_str() == LOCAL_NODE => u64::from(*lo),
-                [lo, hi] if r.node().as_str() == LOCAL_NODE => {
-                    u64::from(*lo) | (u64::from(*hi) << 32)
-                }
-                _ => panic!("fixture input reference {r:?} is not a local one-word reference"),
-            };
-            let top = heap.young_top;
-            if let Some(end) = top.checked_add(2)
-                && let Some(dst) = heap.young.get_mut(top..end)
-            {
-                dst[0] = RawWord::local_ref_header();
-                dst[1] = RawWord(id0);
-                heap.young_top = end;
-                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
-            } else {
-                heap.overflow_mut().alloc_local_ref(id0)
-            }
+            // A local reference reads zero-filled to three numbers, as OTP's
+            // decoder reads it.
+            let ids = r.ids();
+            assert!(
+                r.node().as_str() == LOCAL_NODE && r.creation() == 0 && ids.len() <= 3,
+                "fixture input reference {r:?} is not a local reference"
+            );
+            let number = |i: usize| ids.get(i).copied().unwrap_or(0);
+            alloc_local_ref_from_numbers(heap, [number(0), number(1), number(2)], None)
+                .unwrap_or_else(|| panic!("fixture input reference {r:?} is out of local range"))
         }
         Term::Export(exp) => {
             let m = atoms.intern(exp.module.as_str());
@@ -832,15 +825,8 @@ pub fn raw_word_to_etf_with_code(
                 return Term::Map(canonical_etf_map(pairs));
             }
             HDR_LOCAL_REF => {
-                let ref_id = s[idx + 1].0;
-                return Term::Reference(
-                    EtfRef::new(
-                        Atom::known(LOCAL_NODE),
-                        0,
-                        &[ref_id as u32, (ref_id >> 32) as u32],
-                    )
-                    .unwrap(),
-                );
+                let numbers = local_ref_numbers(hdr.payload() as u64, s[idx + 1].0);
+                return Term::Reference(EtfRef::new(Atom::known(LOCAL_NODE), 0, &numbers).unwrap());
             }
             HDR_CLOSURE => {
                 let flags = hdr.flags();
