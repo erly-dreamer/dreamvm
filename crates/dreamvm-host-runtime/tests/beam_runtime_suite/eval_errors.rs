@@ -750,3 +750,24 @@ fn over_arity_fiber_apply_caught_and_eval_preserve_system_limit() {
     );
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn a_parsed_mfa_with_the_wrong_argument_count_is_an_arity_mismatch() {
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let target: erly_symbols::Mfa = "erlang:abs/1".parse().expect("mfa");
+    let result = vm
+        .node()
+        .eval_mfa_blocking::<i64, i64>(&target, &[1, 2], Duration::from_secs(5));
+    assert!(
+        matches!(
+            result,
+            Err(EvalError::ArityMismatch {
+                expected: 1,
+                got: 2,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}

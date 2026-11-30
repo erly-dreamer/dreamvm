@@ -216,6 +216,26 @@ pub(crate) async fn spawn_blocking_async<R: Send + 'static>(
     }
 }
 
+/// Starts `f` on a short-lived OS thread now, rather than when the result is
+/// first awaited, so several such jobs run while the caller awaits each in
+/// turn. The receiver reports a closed channel if `f` panics or no thread
+/// could be spawned.
+#[cfg(not(feature = "tokio"))]
+pub(crate) fn spawn_blocking_started<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> OneshotReceiver<R> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("dream-blocking".to_owned())
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            if let Ok(val) = res {
+                let _ = tx.send(val);
+            }
+        });
+    rx
+}
+
 /// Non-Tokio twin of [`spawn_blocking_async`] that invokes `on_cancel` if the
 /// returned future is dropped before `f` publishes its result, letting the
 /// blocking worker wake and exit promptly.

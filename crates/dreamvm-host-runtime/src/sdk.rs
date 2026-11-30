@@ -25,7 +25,7 @@ use dreamvm_core_actor::{ALIAS_REF_FLAG, DetachedTerm, SentTo, ServiceHomeObj, S
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
 #[cfg(feature = "beam-core")]
 use dreamvm_core_code::{
-    ApplicationBundle, CodePath, EmbeddedArchive, beam_loader::load_beam_module,
+    ApplicationBundle, CodePath, EmbeddedArchive, beam_loader::load_beam_module_with,
 };
 use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, Code, Ets, Processes};
 use dreamvm_core_heap::region::RegionOwner;
@@ -367,6 +367,11 @@ pub enum SpawnError {
         message: String,
     },
     /// Process or service initialization failed before readiness.
+    ///
+    /// A process whose body ended without reporting readiness fails with
+    /// reason `noproc`. The failed process is killed; like any exit, its pid
+    /// and registered name are released when its scheduler retires it, which
+    /// can follow this error by a moment.
     #[error("initialization failed: {reason:?}")]
     InitFailed {
         /// The exact reason term the initializer returned.
@@ -380,6 +385,9 @@ pub enum SpawnError {
         message: String,
     },
     /// Process or service exceeded its configured `init_timeout`.
+    ///
+    /// The process is killed; as for [`Self::InitFailed`], its retirement can
+    /// follow this error by a moment.
     #[error("initialization timed out after {timeout:?}")]
     InitTimeout {
         /// Configured initialization budget.
@@ -448,10 +456,9 @@ pub enum EvalError {
         /// Arity.
         arity: u32,
     },
-    /// Cohort tuple arity did not match `Mfa.arity` (checked before encoding arguments).
-    #[error(
-        "arity mismatch calling {module}:{function}/{expected}: cohort supplied {got} argument(s)"
-    )]
+    /// The arguments did not match the arity of the requested `Mfa` (checked
+    /// before encoding arguments).
+    #[error("arity mismatch calling {module}:{function}/{expected}: {got} argument(s) supplied")]
     ArityMismatch {
         /// Module name.
         module: String,
@@ -459,7 +466,7 @@ pub enum EvalError {
         function: String,
         /// Expected `Mfa.arity`.
         expected: u32,
-        /// Supplied cohort arity.
+        /// Number of arguments supplied.
         got: u32,
     },
     /// Evaluation deadline elapsed and the runner was cancelled.
@@ -8759,6 +8766,11 @@ impl Node {
     /// Unlike `gen_server:multi_call/4`, which takes one name on many nodes,
     /// each destination here is independent; a failure affects only its own
     /// outcome.
+    ///
+    /// # Panics
+    ///
+    /// A panic while decoding one destination's reply into `R::Reply`
+    /// propagates to the caller once every call has finished.
     pub fn multi_call_blocking<R, D>(
         &self,
         dests: impl IntoIterator<Item = D>,
@@ -8883,7 +8895,8 @@ impl Node {
                 let node = self.clone();
                 let dest = dest.clone();
                 let req_res = req_encoded.clone();
-                let rx = crate::oneshot::spawn_blocking_async(move || {
+                // Every destination's call starts before the first is awaited.
+                let rx = crate::oneshot::spawn_blocking_started(move || {
                     if node.core.inner.stopped.load(Ordering::Acquire) {
                         return Err(CallError::VmStopped);
                     }
@@ -9016,6 +9029,12 @@ impl Node {
                     if self.core.inner.stopped.load(Ordering::Acquire) {
                         return Err(SpawnError::VmStopped);
                     }
+                    // The readiness answer was dropped unsent: the body ended
+                    // before it could report, so no ready process exists.
+                    let _ = self.core.exit_raw(raw_pid, "kill");
+                    return Err(SpawnError::InitFailed {
+                        reason: OwnedTerm::from_atom(Atom::known("noproc")),
+                    });
                 }
             }
         }
@@ -9105,6 +9124,12 @@ impl Node {
                     if self.core.inner.stopped.load(Ordering::Acquire) {
                         return Err(SpawnError::VmStopped);
                     }
+                    // The readiness answer was dropped unsent: the body ended
+                    // before it could report, so no ready process exists.
+                    let _ = self.core.exit_raw(raw_pid, "kill");
+                    return Err(SpawnError::InitFailed {
+                        reason: OwnedTerm::from_atom(Atom::known("noproc")),
+                    });
                 }
             }
         }
@@ -9570,9 +9595,10 @@ impl Node {
         let Some(cs) = self.core.current_code_server() else {
             return Err(EvalError::Unavailable);
         };
-        // `erlang:load_module/2` rejects invalid bytes as `badfile`.
-        let code_mod =
-            load_beam_module(bytes, &self.core.inner.atoms).map_err(|_| EvalError::Raised {
+        // `erlang:load_module/2` rejects invalid bytes as `badfile`. The code
+        // server installs this decoded module rather than decoding again.
+        let code_mod = load_beam_module_with(bytes, &self.core.inner.atoms, cs.load_options())
+            .map_err(|_| EvalError::Raised {
                 class: ExceptionClass::Error,
                 reason: OwnedTerm::from_atom(Atom::known("badfile")),
             })?;
@@ -9588,7 +9614,7 @@ impl Node {
             (1u64 << 62) | HOST_LOAD_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cs.enqueue_binary_load_for(
             name_id,
-            dreamvm_core_code::StagedImage::Bytes(bytes.to_vec()),
+            dreamvm_core_code::StagedImage::Decoded(Box::new(code_mod)),
             Some(caller_token),
         );
         for shard in &self.core.inner.dir.shards {
@@ -9624,22 +9650,6 @@ impl Node {
                 class: ExceptionClass::Error,
                 reason: OwnedTerm::from_atom(Atom::known(reason)),
             });
-        }
-        if let Some(ref lease) = *self
-            .core
-            .inner
-            .rustler_lease
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            let mut owner = RegionOwner::with_capacity(32, 8);
-            let _ = lease.on_module_load(
-                &mod_name,
-                RawWord::nil(),
-                &mut owner,
-                RawWord::small(0),
-                false,
-            );
         }
         Ok(Atom::from_utf8(mod_name.as_bytes()).unwrap_or_else(|_| Atom::known("ok")))
     }
@@ -9872,10 +9882,11 @@ impl Node {
         Resp: for<'a> BeamDecode<'a>,
     {
         if args.len() != target.arity as usize {
-            return Err(EvalError::Undef {
+            return Err(EvalError::ArityMismatch {
                 module: target.module.as_str().to_owned(),
                 function: target.function.as_str().to_owned(),
-                arity: args.len() as u32,
+                expected: target.arity,
+                got: args.len() as u32,
             });
         }
         self.eval_blocking(
@@ -9902,10 +9913,11 @@ impl Node {
         Resp: for<'a> BeamDecode<'a> + Send + 'static,
     {
         if args.len() != target.arity as usize {
-            return Err(EvalError::Undef {
+            return Err(EvalError::ArityMismatch {
                 module: target.module.as_str().to_owned(),
                 function: target.function.as_str().to_owned(),
-                arity: args.len() as u32,
+                expected: target.arity,
+                got: args.len() as u32,
             });
         }
         self.eval(
