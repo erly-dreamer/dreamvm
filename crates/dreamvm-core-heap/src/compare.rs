@@ -1197,8 +1197,12 @@ enum ClosureCmp<'a, 'b> {
 ///
 /// A BEAM fun is the same fun in its loaded (`mod_id`) and its decoded
 /// (`NEW_FUN_EXT`) form when module, index, `old_uniq`, the 16-byte `uniq`,
-/// arity and free variables agree, as ERTS resolves both to one fun entry
-/// (`erl_fun.c`, `fun_cmp`).
+/// arity and free variables agree. ERTS keys its fun entries on module, index,
+/// arity and `uniq` (`erl_fun.c`, `fun_cmp`) and orders funs by module, index
+/// and `old_uniq` (`utils.c`); the key here holds all of them, so term order
+/// keeps ERTS's order and ties only on `=:=` funs. Compilers derive `old_uniq`
+/// from the module MD5, so only decoded funs with a forged `old_uniq` differ
+/// from ERTS, which merges them into one entry.
 #[derive(Clone, Copy)]
 pub(crate) enum FunKey<'a> {
     /// A DREAM native closure: its handle word, then its captures.

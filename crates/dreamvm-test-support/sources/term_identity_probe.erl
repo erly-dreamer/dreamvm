@@ -4,9 +4,11 @@
 %% `parity/0` rows must print the same on DREAM and pinned OTP. `divergence/0`
 %% rows cover inputs where pinned OTP's term order disagrees with its own
 %% `=:=`: funs decoded with another 16-byte `uniq` or arity than their loaded
-%% code (equal in term order and under `==`, yet not `=:=`), maps keyed by such
-%% funs, and remote references decoded with padded ids. DREAM keeps term order
-%% consistent with `=:=` there; the differential test pins each VM's answer.
+%% code (equal in term order and under `==`, yet not `=:=`), maps and ETS
+%% tables keyed by such funs, and remote references decoded with padded ids.
+%% Decoded funs that differ only in `old_uniq` are one fun on OTP and two on
+%% DREAM. DREAM keeps term order consistent with `=:=` there; the differential
+%% test pins each VM's answer.
 -module(term_identity_probe).
 -export([run/0]).
 
@@ -76,12 +78,33 @@ divergence() ->
     [RA, RB] = [ref(Ids) || Ids <- [[17], [17, 0, 0, 0, 0]]],
     row(d_padded_refs_from_list_large,
         map_size(maps:from_list(Ints ++ [{RA, 1}, {RB, 2}]))),
+    %% Decoded funs that differ only in `old_uniq`, which ordinary compilers
+    %% derive from the module MD5, are distinct funs.
+    [O1, O2] = [wire_fun(100), wire_fun(200)],
+    row(d_old_uniq_variants, {O1 =:= O2, O1 == O2, order(O1, O2), map_size(#{O1 => 1, O2 => 2})}),
+    %% ETS keys follow the same identity.
+    Ordered = ets:new(ordered, [ordered_set]),
+    true = ets:insert(Ordered, [{F, 1}, {W1, 2}]),
+    row(d_ets_ordered_set_decoded_funs, ets:info(Ordered, size)),
+    Bag = ets:new(bag, [bag]),
+    true = ets:insert(Bag, [{RA, 1}, {RB, 2}]),
+    row(d_ets_bag_padded_refs, length(ets:lookup(Bag, RA))),
+    Set = ets:new(set, [set]),
+    true = ets:insert(Set, {RA, 1}),
+    row(d_ets_set_padded_refs, ets:lookup_element(Set, RB, 2, none)),
     ok.
 
 %% `F` re-encoded with every byte of its 16-byte `uniq` set to `U`.
 reuniq(F, U) ->
     <<131, 112, Size:32, Arity:8, _:16/binary, Rest/binary>> = term_to_binary(F),
     binary_to_term(<<131, 112, Size:32, Arity:8, (binary:copy(<<U>>, 16))/binary, Rest/binary>>).
+
+%% A fun of the unloaded module `nomod` decoded with the given `old_uniq`.
+wire_fun(OldUniq) ->
+    Enc = fun(T) -> <<131, B/binary>> = term_to_binary(T), B end,
+    Body = <<0:8, (binary:copy(<<7>>, 16))/binary, 0:32, 0:32, (Enc(nomod))/binary,
+             (Enc(0))/binary, (Enc(OldUniq))/binary, (Enc(self()))/binary>>,
+    binary_to_term(<<131, 112, (byte_size(Body) + 4):32, Body/binary>>).
 
 %% `F` re-encoded with another arity.
 rearity(F, A) ->

@@ -26,8 +26,8 @@ Use this page for two purposes:
 | Immediate integer width | 60-bit signed (`[-2^59, 2^59 - 1]`) | 61-bit signed (`[-2^60, 2^60 - 1]`) | None for values, bitwise ops, `phash2`, or ETF wire bytes; `flat_size` is `0` and `erts_debug:same/2` is `true` across `[2^59, 2^60 - 1]` |
 | Boot atom table and `+t` cap | ~6,928 pre-generated boot atoms; `+t` rounded to 1,024-entry pages; `erts_exit` abort on cap | Compact VM bootstrap atom set; exact `+t` limit; catchable `error:system_limit` on exhaustion | None for `<` comparison or `phash2`; `system_info(atom_count)` starts smaller and node survives dynamic atom exhaustion |
 | Unordered map iteration | Atom-ID order up to 32 keys; 16-way internal-hash HAMT above 32 keys | Atom-ID order for all-atom flat maps (`<= 32`), term order for mixed flat maps (`<= 32`), 32-way `splitmix64` HAMT above 32 keys | Unordered `maps:to_list/1`, `keys/1`, `values/1`, `~p`, and plain `term_to_binary/1` order differs; `ordered`/`reversed` iterators, `=:=`, `phash2`, and `[deterministic]` ETF match OTP |
-| Term order of funs and fun-keyed maps | Orders local funs by module, index and `old_uniq`, so decoded funs that differ only in their 16-byte `uniq` or arity tie in term order and under `==` while not `=:=`; flat maps keyed by such funs compare by stored key order | Term order and `==` tie only on `=:=` terms: such funs order by `uniq`, then arity, and maps compare by contents | Only funs decoded from `NEW_FUN_EXT` with another module version's `uniq` or a forged arity reach this; see [section 3](#3-map-representation-key-hashing-and-iteration-order) |
-| Map key identity in large maps | `=:=` remote references with different id counts can be separate keys, and funs that tie in term order can replace each other | Every map path identifies keys by `=:=` | Only remote references decoded with padded ids and the funs above reach these cases; see [section 3](#3-map-representation-key-hashing-and-iteration-order) |
+| Term order of funs and fun-keyed maps | Orders local funs by module, index and `old_uniq`, so decoded funs that differ only in their 16-byte `uniq` or arity tie in term order and under `==` while not `=:=`; flat maps keyed by such funs compare by stored key order; decoded funs that differ only in `old_uniq` are one fun | Term order and `==` tie only on `=:=` terms: such funs order by `uniq`, then arity, maps compare by contents, and `old_uniq` is part of a fun's identity | Only funs decoded from `NEW_FUN_EXT` with another module version's `uniq`, a forged arity or a forged `old_uniq` reach this; see [section 3](#3-map-representation-key-hashing-and-iteration-order) |
+| Key identity in large maps and ETS | `=:=` remote references with different id counts can be separate keys, funs that tie in term order can replace each other, and an `ordered_set` merges such funs | Every map path and ETS table identifies keys by `=:=` | Only remote references decoded with padded ids and the funs above reach these cases; see [section 3](#3-map-representation-key-hashing-and-iteration-order) |
 | Reduction counts | Per-instruction/per-BIF C macro deductions (`FCALLS`, `ERTS_BIF_PREP_YIELD2`, `gc_cost`) | `4,000`-reduction budget: `1` per call, `0` per intra-body scalar op, `O(1)` `work >> K` BIF scaling, pre-work chunked yielding | `process_info(Pid, reductions)` scales with `Theta(calls + work)` rather than matching ERTS integers; `+S 1` fairness and preemption hold |
 | Yielding BIF `current_function` | Often exposes private `erts_internal:*_trap` or `erlang:bif_return_trap/2` frames | Reports the public BIF MFA being resumed; completes medium inputs inline without post-hoc parking | Profilers and `process_info` see real public MFAs instead of private ERTS trap helpers |
 | Heap, GC, and object sizes | Fibonacci heap blocks, C struct word sizes, `copy_struct` tree unfolding | Generational `young` + `old` heap spaces, off-heap binary custody, DAG-preserving copy past threshold | `heap_size`, `flat_size`, `size_shared`, and GC counts report DREAM's physical storage; `max_heap_size` and reclamation contracts hold |
@@ -163,6 +163,21 @@ and maps with `> 32` entries as 32-way `popcnt`-indexed HAMTs routed by a
     OTP's large-map hash mixes the id count
     (`erts/emulator/beam/erl_term_hashing.c` lines 2148-2170 at OTP-29.1.2), so
     `maps:from_list/1` can keep both as separate keys. DREAM keeps one key.
+
+  ETS keys follow the same identity. An `ordered_set` identifies keys by term
+  order, so on OTP a fun decoded with another `uniq` replaces the fun it ties
+  with, and DREAM keeps both. OTP's ETS hash also mixes a remote reference's id
+  count, so on OTP a `set` or `bag` treats `=:=` references with different id
+  counts as two keys, and DREAM treats them as one.
+
+  DREAM's fun identity also holds `old_uniq`. OTP's fun entry does not
+  (`erts/emulator/beam/erl_fun.c` lines 79-85 at OTP-29.1.2), and decoding a
+  `NEW_FUN_EXT` reuses the entry with the same module, index, arity and `uniq`
+  (`erts/emulator/beam/erl_fun.c` lines 299-309 at OTP-29.1.2), so on OTP two
+  decoded funs that differ only in `old_uniq` are `=:=`, tie in term order and
+  are one map key. DREAM keeps them apart and orders them by `old_uniq`.
+  Compilers derive `old_uniq` from the module MD5, so only hand-built
+  `NEW_FUN_EXT` bytes reach this case.
 
   `crates/dreamvm-test-support/sources/term_identity_probe.erl` prints each
   case on either VM; its rows on ordinary terms match pinned OTP.

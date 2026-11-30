@@ -6,9 +6,11 @@
 //! term order ignores a decoded fun's 16-byte `uniq` and arity, which its `=:=`
 //! checks (`erts/emulator/beam/utils.c` orders funs by module, index and
 //! `old_uniq`, while `erl_fun.c` keys fun entries on module, index, arity and
-//! `uniq`), and its large-map hash mixes a remote reference's id count
-//! (`erl_term_hashing.c`). The `d_` rows pin both VMs' answers on those
-//! inputs, which `docs/reference/otp-implementation-differences.md` records.
+//! `uniq`), and its large-map and ETS hashes mix a remote reference's id count
+//! (`erl_term_hashing.c`). DREAM also keeps `old_uniq` in a fun's identity,
+//! where OTP's fun entry merges decoded funs that differ only there. The `d_`
+//! rows pin both VMs' answers on those inputs, which
+//! `docs/reference/otp-implementation-differences.md` records.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -48,6 +50,14 @@ const DIVERGENCES: &[(&str, &str, &str)] = &[
         "{43,[1,2,3]}",
     ),
     ("d_padded_refs_from_list_large", "42", "41"),
+    (
+        "d_old_uniq_variants",
+        "{true,true,eq,1}",
+        "{false,false,lt,2}",
+    ),
+    ("d_ets_ordered_set_decoded_funs", "1", "2"),
+    ("d_ets_bag_padded_refs", "1", "2"),
+    ("d_ets_set_padded_refs", "none", "1"),
 ];
 
 fn split(rows: &[String]) -> (Vec<String>, Vec<(String, String)>) {
