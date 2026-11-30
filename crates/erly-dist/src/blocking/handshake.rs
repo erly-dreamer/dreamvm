@@ -451,7 +451,7 @@ pub(crate) fn run_acceptor_handshake_inner(
         .map_err(acceptor_pre_read_err)?;
     let frame_body = &full_frame[2..];
 
-    let peer_name_parsed = crate::send_name_peer(&frame_body);
+    let peer_name_parsed = crate::send_name_peer(frame_body);
 
     let decision = match &peer_name_parsed {
         Some(name) => accept_predicate(name),
