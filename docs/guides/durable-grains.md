@@ -605,15 +605,16 @@ the node it starts on. With a store per node, a grain that passivates, moves,
 or fails over on one node and later activates on another reads the older state
 in that other node's store.
 
-Nodes check this as they exchange lease heartbeats: each heartbeat names the
-store of every durable grain type the sender hosts. Once a node learns that a
-connected peer hosts one of its durable types with a different store, it
-refuses to activate grains of that type with `GrainError::StoreMismatch {
-grain_type, node }` (`{error, {store_mismatch, GrainType, Node}}` for Erlang
-and Elixir code) until the stores agree or the peer leaves. Grains already
-running keep serving. Only voters answer heartbeats, so two nodes that are both
-outside `configured_voters` never compare their stores, and a type with
-`durability: none` keeps no state to compare.
+Nodes check this as they exchange lease heartbeats: every node sends one to
+each connected cluster member, naming the store of every durable grain type it
+hosts, and voters answer with their own. Once a node learns that a peer hosts
+one of its durable types with a different store, it refuses to activate grains
+of that type, and to move one of them in or out, with
+`GrainError::StoreMismatch { grain_type, node }` (`{error, {store_mismatch,
+GrainType, Node}}` for Erlang and Elixir code). The refusal lasts until that
+peer reports the same store, even after the peer disconnects, since it may have
+written state this node's store lacks. Grains already running keep serving. A
+type with `durability: none` keeps no state to compare.
 
 ```rust,no_run
 use dreamvm::distribution::NamedVm;

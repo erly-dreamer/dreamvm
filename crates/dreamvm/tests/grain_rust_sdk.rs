@@ -3027,6 +3027,130 @@ mod cluster_sdk_tests {
         }
     }
 
+    /// A cluster of `names`, each registering `Tally<true>` with the store `store_for` gives
+    /// it, with routing on for `voters` and one lease round run on every node.
+    async fn tally_cluster(
+        cookie: &str,
+        names: &[&NodeName],
+        voters: &[&NodeName],
+        store_for: impl Fn(&NodeName) -> Arc<dyn GrainStorageAdapter>,
+        before_routing: impl AsyncFnOnce(&VmCluster),
+    ) -> VmCluster {
+        let mut config = VmClusterConfig::new(cookie);
+        for name in names {
+            config = config.node((*name).clone(), VmConfig::new());
+        }
+        let cluster = VmCluster::start(config).await.expect("start VmCluster");
+        for member in cluster.members() {
+            member
+                .node()
+                .register_grain::<Tally<true>>(store_for(&member.name()))
+                .expect("register");
+        }
+        before_routing(&cluster).await;
+        for member in cluster.members() {
+            enable_cluster_grains(member, voters.iter().map(|v| (*v).clone()))
+                .await
+                .expect("enable_cluster_grains");
+        }
+        refresh_all(&cluster).await;
+        cluster
+    }
+
+    async fn refresh_all(cluster: &VmCluster) {
+        for member in cluster.members() {
+            let _ = member
+                .node()
+                .grain_host()
+                .refresh_connected_ring_members()
+                .await;
+        }
+    }
+
+    async fn stop_all(cluster: VmCluster) {
+        for (_member, outcome) in cluster.stop().await {
+            assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);
+        }
+    }
+
+    fn assert_store_mismatch<T: core::fmt::Debug>(outcome: Result<T, GrainError>, peer: &NodeName) {
+        match outcome {
+            Err(GrainError::StoreMismatch { grain_type, node }) => {
+                assert_eq!(grain_type.as_str(), "sdk_durable_tally");
+                assert_eq!(&node, peer);
+            }
+            other => panic!("expected StoreMismatch naming {peer:?}, got {other:?}"),
+        }
+    }
+
+    /// A grain that runs on a node with its own store cannot move to a node that learned so:
+    /// the source refuses before it freezes the grain, which keeps running there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_between_separate_stores_is_refused_by_the_source() {
+        let a = NodeName::parse("move_src_a@127.0.0.1").unwrap();
+        let b = NodeName::parse("move_src_b@127.0.0.1").unwrap();
+        let cluster = tally_cluster(
+            "grain-move-src-cookie",
+            &[&a, &b],
+            &[&a, &b],
+            |_| Arc::new(InMemoryGrainStore::new()),
+            async |cluster: &VmCluster| {
+                // Running on `a` before routing starts, so no activation check ran.
+                let node = cluster.member(&a).unwrap().node();
+                assert_eq!(node.grain::<Tally<true>>("moving").call(1).await, Ok(1));
+            },
+        )
+        .await;
+        let grain = cluster
+            .member(&a)
+            .unwrap()
+            .node()
+            .grain::<Tally<true>>("moving");
+        assert_store_mismatch(grain.migrate_to(&b).await, &b);
+        stop_all(cluster).await;
+    }
+
+    /// A conflict outlasts the peer that caused it: with `a` storing the type apart and then
+    /// gone, `b` and `c` keep their quorum and still refuse to activate its grains, which
+    /// `a` may have written to its own store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_conflict_outlasts_the_peers_departure() {
+        let a = NodeName::parse("depart_a@127.0.0.1").unwrap();
+        let b = NodeName::parse("depart_b@127.0.0.1").unwrap();
+        let c = NodeName::parse("depart_c@127.0.0.1").unwrap();
+        let shared: Arc<dyn GrainStorageAdapter> = Arc::new(InMemoryGrainStore::new());
+        let cluster = tally_cluster(
+            "grain-depart-cookie",
+            &[&a, &b, &c],
+            &[&a, &b, &c],
+            |name| {
+                if name == &a {
+                    Arc::new(InMemoryGrainStore::new())
+                } else {
+                    Arc::clone(&shared)
+                }
+            },
+            async |_: &VmCluster| {},
+        )
+        .await;
+        cluster
+            .partition(std::slice::from_ref(&a), &[b.clone(), c.clone()])
+            .expect("partition");
+        for peer in [&b, &c] {
+            let node = cluster.member(peer).unwrap();
+            let _ = node.core_node().disconnect_node(&a).await;
+        }
+        refresh_all(&cluster).await;
+        for peer in [&b, &c] {
+            let node = cluster.member(peer).unwrap().node();
+            for id in ["k1", "k2", "k3", "k4"] {
+                assert_store_mismatch(node.grain::<Tally<true>>(id).call(1).await, &a);
+            }
+        }
+        cluster.heal();
+        stop_all(cluster).await;
+    }
+
     /// Nodes that host a durable grain type with different stores refuse to activate its
     /// grains once their heartbeats meet, naming the other node, while a type that keeps no
     /// state still runs with separate stores.

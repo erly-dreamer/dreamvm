@@ -261,12 +261,13 @@ configurations without Tokio:
   enables distributed consistent-hash grain routing, residence caching, and live
   migration on `vm`. Every node that can host a durable grain type registers it
   with one shared store; with a store per node, a grain that later activates on
-  another node reads that node's older state. Lease heartbeats carry each
-  node's `StoreId` per durable grain type, and a node that learns a connected
-  peer stores one of its durable types elsewhere refuses to activate grains of
-  that type with `GrainError::StoreMismatch`. Running grains keep serving; only
-  voters answer heartbeats, so nodes outside `configured_voters` are compared
-  only with voters, and types with `DurabilityMode::None` are never compared.
+  another node reads that node's older state. Every node sends lease heartbeats
+  to each connected cluster member, and voters answer them; both carry the
+  sender's `StoreId` per durable grain type. A node that learns a peer stores
+  one of its durable types elsewhere refuses to activate grains of that type,
+  or to move one in or out, with `GrainError::StoreMismatch`, until that peer
+  reports the same store, even after it disconnects. Running grains keep
+  serving, and types with `DurabilityMode::None` are never compared.
 
 ### On `GrainHost`, `GrainHostInfo`, and `HotGrainSnapshot`
 

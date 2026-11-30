@@ -6465,8 +6465,9 @@ struct ClusterHostState {
     /// Keys whose branches this node wrote, to merge into their running main copies once
     /// the node is back in the majority.
     heal_merges: Mutex<HealMerges>,
-    /// The durable grain types each connected peer hosts with a store other than this
-    /// node's, from that peer's last heartbeat. Activating one of them here is refused.
+    /// The durable grain types each peer has reported hosting with a store other than this
+    /// node's. A record outlasts the peer's disconnect and clears only when the peer reports
+    /// the same store. Activating or receiving one of these types here is refused.
     store_conflicts: Mutex<HashMap<NodeName, Vec<Atom>>>,
 }
 
@@ -10010,10 +10011,6 @@ impl GrainHost {
             return;
         };
         let connected: HashSet<NodeName> = cs.core_node.cluster_members().into_iter().collect();
-        cs.store_conflicts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|peer, _| connected.contains(peer));
         let ring = cs.coord.current_ring();
         let rpc_timeout = (self.effective_cluster_lease_ttl(cs) / 2)
             .min(Duration::from_millis(400))
@@ -10093,17 +10090,19 @@ impl GrainHost {
         }
     }
 
-    /// The store of each durable grain type registered here, as heartbeats name them.
+    /// The store of each durable grain type registered here, as heartbeats name them. The
+    /// stores are collected under the registry locks and asked for their IDs after those
+    /// are released, so an adapter's `store_id` may call back into this host.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn durable_store_ids(&self) -> Vec<(Atom, StoreId)> {
         let durable = |options: GrainOptions| options.durability != DurabilityMode::None;
-        let mut stores: Vec<(Atom, StoreId)> = self
+        let mut stores: Vec<(Atom, Arc<dyn GrainStorageAdapter>)> = self
             .sync_types
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, f)| durable(f.options()))
-            .map(|(t, f)| (t.clone(), f.store().store_id()))
+            .map(|(t, f)| (t.clone(), Arc::clone(f.store())))
             .collect();
         stores.extend(
             self.async_types
@@ -10111,7 +10110,7 @@ impl GrainHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|(_, f)| durable(f.options()))
-                .map(|(t, f)| (t.clone(), f.store().store_id())),
+                .map(|(t, f)| (t.clone(), Arc::clone(f.store()))),
         );
         #[cfg(feature = "beam-core")]
         stores.extend(
@@ -10121,9 +10120,44 @@ impl GrainHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .filter(|(_, t)| durable(t.options))
-                .map(|(name, t)| (name.clone(), t.store.store_id())),
+                .map(|(name, t)| (name.clone(), Arc::clone(&t.store))),
         );
         stores
+            .into_iter()
+            .map(|(grain_type, store)| (grain_type, store.store_id()))
+            .collect()
+    }
+
+    /// The options `grain_type` is registered with here, whatever kind of grain it is.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn hosted_options(&self, grain_type: &Atom) -> Option<GrainOptions> {
+        #[cfg(feature = "beam-core")]
+        if let Some(t) = self.beam.get_type(grain_type) {
+            return Some(t.options);
+        }
+        if let Some(f) = self
+            .async_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+        {
+            return Some(f.options());
+        }
+        self.sync_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(grain_type)
+            .map(|f| f.options())
+    }
+
+    /// Refuse a move of `key` into or out of this node while a peer stores its type
+    /// elsewhere: the target would keep writing the grain to a store the others do not read.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn check_shared_store_for_move(&self, key: &GrainKey) -> Result<(), GrainError> {
+        match self.hosted_options(&key.grain_type) {
+            Some(options) => self.check_shared_store(key, options),
+            None => Ok(()),
+        }
     }
 
     /// Record which of `peer`'s durable grain types use a store other than this node's.
@@ -10135,28 +10169,34 @@ impl GrainHost {
         peer_stores: &[(Atom, StoreId)],
     ) {
         let local = self.durable_store_ids();
-        let conflicts: Vec<Atom> = peer_stores
-            .iter()
-            .filter(|(grain_type, id)| {
-                local
-                    .iter()
-                    .any(|(local_type, local_id)| local_type == grain_type && local_id != id)
-            })
-            .map(|(grain_type, _)| grain_type.clone())
-            .collect();
         let mut recorded = cs
             .store_conflicts
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if conflicts.is_empty() {
+        let types = recorded.entry(peer.clone()).or_default();
+        for (grain_type, id) in peer_stores {
+            match local
+                .iter()
+                .find(|(local_type, _)| local_type == grain_type)
+            {
+                Some((_, local_id)) if local_id != id => {
+                    if !types.contains(grain_type) {
+                        types.push(grain_type.clone());
+                    }
+                }
+                // Only a report of the same store clears a recorded conflict: a peer that
+                // went away may have written state this node's store lacks.
+                Some(_) => types.retain(|t| t != grain_type),
+                None => {}
+            }
+        }
+        if types.is_empty() {
             recorded.remove(peer);
-        } else {
-            recorded.insert(peer.clone(), conflicts);
         }
     }
 
-    /// Refuse to activate a durable grain whose type a connected peer stores elsewhere: the
-    /// activation would read this node's copy of its state, which that peer does not write.
+    /// Refuse to activate a durable grain whose type a peer stores elsewhere: the activation
+    /// would read this node's copy of its state, which that peer does not write.
     fn check_shared_store(&self, key: &GrainKey, options: GrainOptions) -> Result<(), GrainError> {
         #[cfg(all(feature = "cluster", feature = "tokio"))]
         if options.durability != DurabilityMode::None
@@ -10713,6 +10753,10 @@ impl GrainHost {
             | HandoffFrame::HandoffFlushed { handoff_id, .. } => *handoff_id,
         };
 
+        // Refuse before taking any state: the source keeps the grain.
+        if let HandoffFrame::BeginHandoff { key, .. } = &frame {
+            self.check_shared_store_for_move(key)?;
+        }
         let completed = {
             let mut map = cs
                 .incoming_handoffs
@@ -11809,6 +11853,8 @@ impl GrainHost {
             .ok_or_else(|| {
                 GrainError::HandoffFailed(format!("target node {target_node} is not in live ring"))
             })?;
+        // Before the source freezes: a refused move leaves the grain running here.
+        self.check_shared_store_for_move(key)?;
 
         #[cfg(feature = "beam-core")]
         {
@@ -12678,12 +12724,19 @@ mod purge_tests {
         activation_excluded: std::sync::Mutex<Vec<bool>>,
         /// Run once inside the next purge, while `key` is reserved.
         during_purge: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// Ask the host for its info inside each fence, as an adapter may.
+        /// Ask the host for its info inside each fence and store ID read, as an adapter may.
         ask_host_on_fence: std::sync::atomic::AtomicBool,
     }
 
     impl GrainStorageAdapter for PurgeProbe {
         fn store_id(&self) -> dreamvm_core_actor::grain::StoreId {
+            if self
+                .ask_host_on_fence
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let host = self.host.get().and_then(Weak::upgrade).expect("host");
+                let _ = host.info();
+            }
             self.inner.store_id()
         }
 
@@ -12999,6 +13052,36 @@ mod purge_tests {
                 .expect("join")
                 .expect("the activations finished instead of deadlocking on the resident map");
         assert_eq!(called, (Ok(2), Ok(3)));
+    }
+
+    /// A storage adapter may call back into the host while the host reads its store ID for
+    /// a cluster heartbeat.
+    #[cfg(feature = "cluster")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_ids_may_call_back_into_the_host() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        let probe = Arc::new(PurgeProbe::default());
+        probe.host.set(Arc::downgrade(&host)).expect("host once");
+        host.register_grain::<Counter>(Arc::clone(&probe) as Arc<dyn GrainStorageAdapter>)
+            .expect("register");
+        host.register_sync_grain::<SyncCounter>(Arc::clone(&probe) as Arc<dyn GrainStorageAdapter>)
+            .expect("register sync");
+        probe
+            .ask_host_on_fence
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let (done, finished) = std::sync::mpsc::channel();
+        let reading = Arc::clone(&host);
+        std::thread::spawn(move || {
+            let _ = done.send(reading.durable_store_ids().len());
+        });
+        let read =
+            tokio::task::spawn_blocking(move || finished.recv_timeout(Duration::from_secs(15)))
+                .await
+                .expect("join")
+                .expect("the store IDs were read instead of deadlocking on the registries");
+        assert_eq!(read, 2);
     }
 
     /// One grain type name names one kind of grain: registering it as another kind fails,

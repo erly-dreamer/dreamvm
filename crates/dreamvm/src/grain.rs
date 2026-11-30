@@ -55,8 +55,8 @@ pub use dreamvm_host_runtime::grain_host::cluster_node_slot;
 /// each activation reads the store of the node it starts on, so with a store per node a
 /// grain that later activates on another node reads that node's older state. Lease
 /// heartbeats compare each durable type's [`StoreId`], and a node
-/// that finds a connected peer storing the type elsewhere refuses to activate its grains
-/// with [`GrainError::StoreMismatch`].
+/// that finds a peer storing the type elsewhere refuses to activate or move its grains with
+/// [`GrainError::StoreMismatch`] until that peer reports the same store.
 ///
 /// # Errors
 ///

@@ -383,7 +383,7 @@ impl ClusterGrainCoordinator {
         epoch
     }
 
-    /// Build a [`LeaseHeartbeatReq`] to send to connected cluster voters at `now_ms`, naming
+    /// Build a [`LeaseHeartbeatReq`] to send to every connected cluster member at `now_ms`, naming
     /// the store of each durable grain type this node hosts. Use increasing send times to
     /// start new renewal rounds.
     #[must_use]
