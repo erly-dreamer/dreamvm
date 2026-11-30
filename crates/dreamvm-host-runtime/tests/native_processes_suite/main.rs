@@ -6,7 +6,6 @@ mod async_service_init;
 #[cfg(feature = "tokio")]
 mod async_tokio_context;
 mod core_polyglot_homes_and_hosts;
-#[cfg(feature = "fiber")]
 mod duration_max;
 mod environment_config;
 mod native_home_semantics;

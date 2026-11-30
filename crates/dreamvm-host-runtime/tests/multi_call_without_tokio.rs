@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use dreamvm_core_word::RawWord;
-use dreamvm_host_runtime::{Delivery, ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom};
+use dreamvm_host_runtime::{Delivery, NodeDest, ProcessSpec, ShutdownOutcome, Vm, VmConfig, atom};
 use dreamvm_nif::Request;
 use dreamvm_nif::core_codec::{BeamEncode, CoreEncodeError, OwnedTerm, TermSink};
 use erly_symbols::Atom;
@@ -48,7 +48,7 @@ fn multi_call_without_tokio_calls_every_destination_at_once() {
         .collect();
     // Called one after another, the second reply would come at 600 ms.
     let outcomes = futures_lite_block_on(node.multi_call(
-        responders.iter().cloned(),
+        responders.iter().cloned().map(NodeDest::process),
         Ping,
         Duration::from_millis(500),
     ));

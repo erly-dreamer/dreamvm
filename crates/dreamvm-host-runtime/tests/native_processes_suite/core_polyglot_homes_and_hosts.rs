@@ -29,14 +29,11 @@ use dreamvm_host_runtime::core_host::{
     CoreServiceInitCtx, CoreShutdownOutcome, CoreSpawnError, CoreTypedService, CoreVm,
     CoreVmConfig, ProcessDest,
 };
-#[cfg(any(feature = "tokio", feature = "fiber"))]
 use dreamvm_host_runtime::errors::CallError;
 use dreamvm_nif::{BeamDecode, BeamEncode};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CoreResource};
-#[cfg(feature = "fiber")]
-use erly_symbols::Atom;
-use erly_symbols::Pid;
+use erly_symbols::{Atom, Pid};
 
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
@@ -938,10 +935,8 @@ fn core_same_pid_rust_to_beam_apply_across_homes() {
 
 /// Request 1 panics in `handle_call`; 2 stops with reply `7` through a panicking
 /// `terminate`; 3 stops without a reply through a panicking `terminate`.
-#[cfg(feature = "fiber")]
 struct FragileCoreService;
 
-#[cfg(feature = "fiber")]
 impl CoreTypedService for FragileCoreService {
     type CallReq = i64;
     type CallReply = i64;
@@ -971,7 +966,6 @@ impl CoreTypedService for FragileCoreService {
     }
 }
 
-#[cfg(feature = "fiber")]
 #[test]
 fn core_typed_service_panics_exit_with_rust_panic_message() {
     for vm in boot_native_and_default_vms(|| CoreVmConfig::new().schedulers(2)) {
