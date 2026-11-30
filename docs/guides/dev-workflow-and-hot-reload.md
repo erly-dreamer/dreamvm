@@ -134,30 +134,37 @@ struct QuoteCache {
 
 ## Reload configuration and dependencies without restarting
 
-Saving a file in `config/` rereads the configuration the way Mix loads it at
+Saving a configuration file rereads the configuration the way Mix loads it at
 boot and applies the minimum required action:
 
 - `config/config.exs` is read first, and each `import_config` file is read
-  where the statement appears, with `config_env()` in its path set to
-  `MIX_ENV` (`dev` when unset). A file nothing imports, such as `test.exs` in
-  a `dev` session, is never applied.
-- `config/runtime.exs` is read last and merged on top.
+  where the statement appears, with `config_env()` in its path set to the
+  `MIX_ENV` the VM booted with (`dev` when unset). A file nothing imports,
+  such as `test.exs` in a `dev` session, is never applied. Imported files
+  outside `config/` are watched too.
+- `config/runtime.exs` is read on its own and then merged on top, as Mix
+  merges it.
 - Repeated keys merge as in Elixir's `Config`: when the old and new values
-  are both keyword lists, they merge key by key at every depth; any other
-  value replaces the old one.
+  are both keyword lists (`[a: 1]` or `[{:a, 1}]`), they merge key by key at
+  every depth; any other value replaces the old one.
 - A project without those Elixir files reads the Erlang `config/sys.config`.
   Its values are read as Erlang terms, so an atom stays an atom and a string
   stays a string.
 
-Live reload applies files made of `config` calls with literal values. A file
-that also contains other code, such as an `if config_env() == :prod do`
-block or a variable binding, is not applied live; `dreamvm dev` names it at
-startup and again when it changes, and you restart `dreamvm dev` to pick up
-the edit. Each changed Elixir value is evaluated on the running node. If any
-changed value of an application cannot be evaluated, `dreamvm dev` reports the
-key and changes nothing for that application. A file that does not parse is
-reported on the terminal (and in the overlay when it is enabled), and the
-previous configuration stays in effect.
+Live reload needs every file it reads to contain only `import Config`,
+`import_config` with a literal path, and `config` calls with literal values.
+While a file also contains other code, such as an `if config_env() == :prod
+do` block or a variable binding, `dreamvm dev` names it and pauses config
+reload, because it cannot tell what that code configures; restart `dreamvm
+dev` to apply config edits. Phoenix's generated `runtime.exs` contains such
+blocks, so a Phoenix project reloads configuration by restarting. Once every
+file is literal again, reload resumes from the files as they are then.
+
+Each changed Elixir value is evaluated on the running node. If any changed
+value of an application cannot be evaluated, `dreamvm dev` reports the key and
+changes nothing for that application. A file that cannot be read or parsed is
+reported on the terminal (and in the overlay when it is enabled), the previous
+configuration stays in effect, and the read is retried every few seconds.
 
 1. **Live `config_change/3`:** applications that implement OTP's
    `config_change(Changed, New, Removed)` callback (such as `logger` and

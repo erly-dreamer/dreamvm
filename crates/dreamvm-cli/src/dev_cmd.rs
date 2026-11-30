@@ -877,7 +877,7 @@ fn parse_elixir_config_statements(source: &str) -> Result<Vec<ConfigStatement>, 
     let mut statements = Vec::new();
     for stmt in split_elixir_top_level_statements(&stripped) {
         let s = stmt.trim();
-        if s.is_empty() || s.starts_with("import ") {
+        if s.is_empty() || s == "import Config" {
             continue;
         }
         if let Some(path) = s.strip_prefix("import_config").map(|r| r.trim()).map(|r| {
@@ -1009,22 +1009,22 @@ fn deep_merge_elixir_values(prev: &str, next: &str) -> String {
     };
     let mut merged: Vec<String> = prev_pairs
         .iter()
-        .filter(|(key, ..)| !next_pairs.iter().any(|(k, ..)| k == key))
-        .map(|(_, raw_key, value)| format!("{raw_key}: {value}"))
+        .filter(|(key, _)| !next_pairs.iter().any(|(k, _)| k == key))
+        .map(|(key, value)| keyword_item(key, value))
         .collect();
-    for (key, raw_key, value) in &next_pairs {
-        let value = match prev_pairs.iter().find(|(k, ..)| k == key) {
-            Some((_, _, prev_value)) => deep_merge_elixir_values(prev_value, value),
+    for (key, value) in &next_pairs {
+        let value = match prev_pairs.iter().find(|(k, _)| k == key) {
+            Some((_, prev_value)) => deep_merge_elixir_values(prev_value, value),
             None => value.clone(),
         };
-        merged.push(format!("{raw_key}: {value}"));
+        merged.push(keyword_item(key, &value));
     }
     format!("[{}]", merged.join(", "))
 }
 
-/// The `(key, key as written, value)` items of a literal keyword list `[k: v, ...]`, or `None`
-/// when `src` is anything else.
-fn keyword_list_items(src: &str) -> Option<Vec<(String, String, String)>> {
+/// The `(key, value)` items of a literal keyword list, written as `[k: v]` or `[{:k, v}]`, or
+/// `None` when `src` is any other value.
+fn keyword_list_items(src: &str) -> Option<Vec<(String, String)>> {
     let inner = src.trim().strip_prefix('[')?.strip_suffix(']')?;
     let mut items = Vec::new();
     for item in split_top_level_commas(inner) {
@@ -1032,14 +1032,45 @@ fn keyword_list_items(src: &str) -> Option<Vec<(String, String, String)>> {
         if item.is_empty() {
             continue;
         }
-        let (key, value) = split_top_level_kw_pair(item)?;
-        let raw_key = item
-            .strip_suffix(value.as_str())?
-            .trim_end()
-            .strip_suffix(':')?;
-        items.push((key, raw_key.to_owned(), value));
+        let pair = if let Some(tuple) = item.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+            let [key, value] = <[String; 2]>::try_from(split_top_level_commas(tuple)).ok()?;
+            (literal_atom_name(&key)?, value.trim().to_owned())
+        } else {
+            let (key, value) = split_top_level_kw_pair(item)?;
+            (keyword_key(&key)?, value)
+        };
+        items.push(pair);
     }
     Some(items)
+}
+
+/// Writes one keyword list item, quoting a key that is not a plain identifier.
+fn keyword_item(key: &str, value: &str) -> String {
+    if is_identifier_atom(key) {
+        format!("{key}: {value}")
+    } else {
+        format!("\"{key}\": {value}")
+    }
+}
+
+/// The atom a keyword key written as `name:` or `"quoted name":` denotes, or `None` for any
+/// other key text, which Elixir rejects.
+fn keyword_key(raw: &str) -> Option<String> {
+    if let Some(quoted) = raw.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
+        return (!quoted.contains(['"', '\\']) && !quoted.contains("#{"))
+            .then(|| quoted.to_owned());
+    }
+    is_identifier_atom(raw).then(|| raw.to_owned())
+}
+
+/// Whether `name` can be written as an unquoted atom (`:name`) or keyword key (`name:`).
+fn is_identifier_atom(name: &str) -> bool {
+    let body = name.strip_suffix(['?', '!']).unwrap_or(name);
+    let mut chars = body.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@')
 }
 
 /// Splits `key: value` items, rejecting an item that is not a keyword pair as Elixir's parser
@@ -1051,12 +1082,17 @@ fn keyword_items(items: &[String]) -> Result<Vec<(String, String)>, String> {
         if item.is_empty() {
             continue;
         }
-        let Some(pair) = split_top_level_kw_pair(item) else {
+        let Some((key, value)) = split_top_level_kw_pair(item) else {
             return Err(format!(
                 "config syntax error: expected `key: value` pair, found `{item}`"
             ));
         };
-        pairs.push(pair);
+        let Some(key) = keyword_key(&key) else {
+            return Err(format!(
+                "config syntax error: `{key}` is not a keyword key in `{item}`"
+            ));
+        };
+        pairs.push((key, value));
     }
     Ok(pairs)
 }
@@ -1223,6 +1259,7 @@ fn split_top_level_commas(src: &str) -> Vec<String> {
     parts
 }
 
+/// Splits `key: value` at its top-level keyword colon into the key as written and the value.
 fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
     let mut depth = 0i32;
     let chars: Vec<char> = src.chars().collect();
@@ -1243,8 +1280,7 @@ fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
                 let prev_non_ws = i > 0 && !chars[i - 1].is_whitespace();
                 let next_is_space_or_end = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
                 if prev_non_ws && next_is_space_or_end {
-                    let raw_k = src[..byte_pos].trim();
-                    let k = raw_k.trim_matches('"').trim_start_matches(':').to_owned();
+                    let k = src[..byte_pos].trim().to_owned();
                     let v = src[byte_pos + 1..].trim().to_owned();
                     if !k.is_empty() && !v.is_empty() {
                         return Some((k, v));
@@ -1272,13 +1308,7 @@ fn literal_atom_name(tok: &str) -> Option<String> {
             .then(|| quoted.to_owned());
     }
     if let Some(name) = t.strip_prefix(':') {
-        let body = name.strip_suffix(['?', '!']).unwrap_or(name);
-        let mut chars = body.chars();
-        let valid = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '@');
-        return valid.then(|| name.to_owned());
+        return is_identifier_atom(name).then(|| name.to_owned());
     }
     let is_alias = !t.is_empty()
         && t.split('.').all(|segment| {
@@ -1289,7 +1319,8 @@ fn literal_atom_name(tok: &str) -> Option<String> {
     if !is_alias {
         return None;
     }
-    Some(if t.starts_with("Elixir.") {
+    // `Elixir` itself is the atom `Elixir`; any other alias gains the `Elixir.` prefix.
+    Some(if t == "Elixir" || t.starts_with("Elixir.") {
         t.to_owned()
     } else {
         format!("Elixir.{t}")
@@ -2770,24 +2801,35 @@ fn notify_live_vm_after_rust_reload(
         for m in dreamvm_rustler_shim::__private::dev_rustler_modules_for_crate(crate_name) {
             touched_mods.insert(m.to_owned());
         }
-        for mod_name in touched_mods {
-            let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 8);
-            let outcome = lease.on_module_load(
-                &mod_name,
-                RawWord::nil(),
-                &mut owner,
-                RawWord::small(0),
-                true,
-            );
-            if matches!(outcome, Some(Err(_))) {
-                failed.push(mod_name);
-            }
+        failed = reload_rustler_modules(lease.as_ref(), touched_mods);
+    }
+    failed
+}
+
+/// Reloads the NIFs of each Rustler module from the new crate generation and returns the
+/// modules whose load failed, whether in resource registration or the `load` callback.
+fn reload_rustler_modules(
+    lease: &dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease,
+    modules: BTreeSet<String>,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    for mod_name in modules {
+        let mut owner = dreamvm_core_heap::region::RegionOwner::with_capacity(64, 8);
+        let outcome = lease.on_module_load(
+            &mod_name,
+            RawWord::nil(),
+            &mut owner,
+            RawWord::small(0),
+            true,
+        );
+        if matches!(outcome, Some(Err(_))) {
+            failed.push(mod_name);
         }
     }
     failed
 }
 
-/// Names the modules whose NIF `load` callback refused a reloaded crate, if any did.
+/// Names the modules whose NIF load failed for a reloaded crate, if any did.
 fn nif_load_failure_note(failed: &[String]) -> Option<String> {
     if failed.is_empty() {
         return None;
@@ -2797,34 +2839,39 @@ fn nif_load_failure_note(failed: &[String]) -> Option<String> {
         .map(|m| format!("`{m}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    Some(format!("the NIF `load` callback refused it for {modules}"))
+    Some(format!("loading its NIFs into {modules} failed"))
+}
+
+/// Runs each shortcut key read from `input` until end of input or `stop`; a read error, such
+/// as input that is not UTF-8, ends the loop and is returned.
+fn read_shortcuts(
+    mut input: impl std::io::BufRead,
+    stop: &AtomicBool,
+    mut run: impl FnMut(TerminalShortcut),
+) -> std::io::Result<()> {
+    let mut line = String::new();
+    while !stop.load(Ordering::Acquire) {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        line.trim()
+            .chars()
+            .filter_map(parse_terminal_shortcut)
+            .for_each(&mut run);
+    }
+    Ok(())
 }
 
 fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
     let spawned = std::thread::Builder::new()
         .name("dreamvm-dev-keys".into())
         .spawn(move || {
-            let stdin = std::io::stdin();
-            let mut line = String::new();
-            while !stop.load(Ordering::Acquire) {
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) => break,
-                    Err(err) => {
-                        eprintln!(
-                            "[dreamvm dev] keyboard shortcuts stopped: cannot read stdin ({err})"
-                        );
-                        break;
-                    }
-                    Ok(_) => {
-                        for ch in line.trim().chars() {
-                            if let Some(sc) = parse_terminal_shortcut(ch) {
-                                let msg = execute_terminal_shortcut(sc);
-                                eprintln!("{msg}");
-                            }
-                        }
-                    }
-                }
+            let read = read_shortcuts(std::io::stdin().lock(), &stop, |shortcut| {
+                eprintln!("{}", execute_terminal_shortcut(shortcut));
+            });
+            if let Err(err) = read {
+                eprintln!("[dreamvm dev] keyboard shortcuts stopped: cannot read stdin ({err})");
             }
         });
     if let Err(err) = spawned {
@@ -2837,6 +2884,44 @@ fn spawn_nonblocking_shortcut_reader(stop: Arc<AtomicBool>) {
 // ============================================================================
 // Entry Point (`dreamvm dev`)
 // ============================================================================
+
+/// The process-wide dev state one `run` call turns on, restored when the call returns by any
+/// path: the dev-mode and force-build flags, and a global session the call created.
+struct DevRunScope {
+    dev_mode: bool,
+    force_build: bool,
+    had_session: bool,
+}
+
+impl DevRunScope {
+    fn enter(force_build: bool) -> Self {
+        let scope = Self {
+            dev_mode: DEV_MODE_ACTIVE.swap(true, Ordering::AcqRel),
+            force_build: FORCE_BUILD_PRECOMPILED.load(Ordering::Acquire),
+            had_session: GLOBAL_DEV_SESSION
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some(),
+        };
+        if force_build {
+            FORCE_BUILD_PRECOMPILED.store(true, Ordering::Release);
+        }
+        scope
+    }
+}
+
+impl Drop for DevRunScope {
+    fn drop(&mut self) {
+        DEV_MODE_ACTIVE.store(self.dev_mode, Ordering::Release);
+        FORCE_BUILD_PRECOMPILED.store(self.force_build, Ordering::Release);
+        if !self.had_session {
+            GLOBAL_DEV_SESSION
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        }
+    }
+}
 
 /// Executes the `dreamvm dev` subcommand.
 pub fn run(mut args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
@@ -2859,10 +2944,7 @@ pub fn run(mut args: DevArgs, bundle: RuntimeBundle) -> ExitCode {
         }
     };
 
-    DEV_MODE_ACTIVE.store(true, Ordering::Release);
-    if args.force_build {
-        FORCE_BUILD_PRECOMPILED.store(true, Ordering::Release);
-    }
+    let _scope = DevRunScope::enter(args.force_build);
 
     let overlay = if args.no_overlay {
         None
@@ -3131,6 +3213,7 @@ fn run_beam_outer(
     let stop_watcher = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop_watcher);
     let root_bg = root.to_path_buf();
+    let mix_env = effective_mix_env(&args.project_env);
     let session_bg = Arc::clone(&session);
     let overlay_arc = overlay.map(Arc::new);
     let overlay_bg = overlay_arc.clone();
@@ -3138,7 +3221,14 @@ fn run_beam_outer(
     let watcher = match std::thread::Builder::new()
         .name("dreamvm-dev-watcher".into())
         .spawn(move || {
-            beam_outer_watch_loop(&root_bg, tool, &session_bg, overlay_bg.as_deref(), &stop_bg);
+            beam_outer_watch_loop(
+                &root_bg,
+                tool,
+                &mix_env,
+                &session_bg,
+                overlay_bg.as_deref(),
+                &stop_bg,
+            );
         }) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -3229,6 +3319,19 @@ fn run_beam_outer(
         eprintln!("dreamvm dev: cannot return to {}: {err}", prev.display());
     }
     exit
+}
+
+/// The `MIX_ENV` the in-process VM boots with: the project context's value, else this
+/// process's, else Mix's default `dev`. Live config reload reads the same environment's files.
+fn effective_mix_env(project_env: &[(String, std::ffi::OsString)]) -> String {
+    project_env
+        .iter()
+        .rev()
+        .find(|(name, _)| name == "MIX_ENV")
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+        .or_else(|| std::env::var("MIX_ENV").ok())
+        .filter(|env| !env.is_empty())
+        .unwrap_or_else(|| "dev".to_owned())
 }
 
 /// Runs the project's initial `tool subcmd`, reporting a failed build or an unavailable tool.
@@ -3350,7 +3453,7 @@ type Stamps = BTreeMap<PathBuf, (u64, SystemTime)>;
 fn walk_files(
     dir: &Path,
     skip_dir: &dyn Fn(&std::ffi::OsStr) -> bool,
-    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry) -> std::io::Result<()>,
+    visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> std::io::Result<()>,
 ) -> Result<(), String> {
     walk_files_in(dir, skip_dir, visit, &mut Vec::new())
 }
@@ -3358,7 +3461,7 @@ fn walk_files(
 fn walk_files_in(
     dir: &Path,
     skip_dir: &dyn Fn(&std::ffi::OsStr) -> bool,
-    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry) -> std::io::Result<()>,
+    visit: &mut dyn FnMut(&Path, &std::fs::Metadata) -> std::io::Result<()>,
     ancestors: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let read_error = |err: std::io::Error| format!("cannot read {}: {err}", dir.display());
@@ -3375,12 +3478,17 @@ fn walk_files_in(
     for entry in entries {
         let entry = entry.map_err(read_error)?;
         let path = entry.path();
-        if path.is_dir() {
+        let path_error = |err: std::io::Error| format!("cannot read {}: {err}", path.display());
+        // Follows links; a link whose target cannot be examined is an error, not a plain file.
+        let Some(meta) = absent_if_not_found(std::fs::metadata(&path)).map_err(path_error)? else {
+            continue;
+        };
+        if meta.is_dir() {
             if !skip_dir(&entry.file_name()) {
                 walk_files_in(&path, skip_dir, visit, ancestors)?;
             }
         } else {
-            visit(&path, &entry).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            visit(&path, &meta).map_err(path_error)?;
         }
     }
     ancestors.pop();
@@ -3396,22 +3504,16 @@ fn absent_if_not_found<T>(result: std::io::Result<T>) -> std::io::Result<Option<
     }
 }
 
-/// Records the stamp of `path` in `out` unless it disappeared since it was listed.
-fn record_stamp(
-    out: &mut Stamps,
-    path: &Path,
-    metadata: std::io::Result<std::fs::Metadata>,
-) -> std::io::Result<()> {
-    if let Some(meta) = absent_if_not_found(metadata)? {
-        out.insert(path.to_path_buf(), (meta.len(), meta.modified()?));
-    }
+/// Records the `(length, modification time)` stamp of `path` in `out`.
+fn record_stamp(out: &mut Stamps, path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    out.insert(path.to_path_buf(), (meta.len(), meta.modified()?));
     Ok(())
 }
 
 fn collect_beam_files(dir: &Path, out: &mut Stamps) -> Result<(), String> {
-    walk_files(dir, &|_| false, &mut |path, entry| {
+    walk_files(dir, &|_| false, &mut |path, meta| {
         if path.extension().is_some_and(|e| e == "beam") {
-            record_stamp(out, path, entry.metadata())?;
+            record_stamp(out, path, meta)?;
         }
         Ok(())
     })
@@ -3448,6 +3550,7 @@ impl WatchFailures {
 fn beam_outer_watch_loop(
     root: &Path,
     tool: BeamBuildTool,
+    mix_env: &str,
     session: &Arc<GlobalDevSession>,
     overlay: Option<&DevOverlayServer>,
     stop: &AtomicBool,
@@ -3455,7 +3558,6 @@ fn beam_outer_watch_loop(
     let mut watch_failures = WatchFailures::default();
     let native_stamps = || snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
     let source_stamps = || snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
-    let config_files_stamps = || snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
     let dep_stamps = || snapshot_files_mtimes(&dep_manifest_files(root));
     let mut rust_stamps = watch_failures
         .observe("native/", native_stamps())
@@ -3467,23 +3569,9 @@ fn beam_outer_watch_loop(
     let mut beam_out_stamps = watch_failures
         .observe("compiled BEAM output", snapshot_beam_outputs(root))
         .unwrap_or_default();
-    let mut config_stamps = watch_failures
-        .observe("config/", config_files_stamps())
-        .unwrap_or_default();
-    let config_env = std::env::var("MIX_ENV")
-        .ok()
-        .filter(|env| !env.is_empty())
-        .unwrap_or_else(|| "dev".to_owned());
-    let initial_config =
-        read_live_config(&root.join("config"), &config_env).unwrap_or_else(|err| {
-            eprintln!("[dreamvm dev] config reload starts from an empty configuration: {err}");
-            LiveConfig::default()
-        });
-    for path in initial_config.unevaluated.keys() {
-        eprintln!("{}", unevaluated_config_notice(path, "is"));
-    }
-    let mut config_values = initial_config.values;
-    let mut config_unevaluated = initial_config.unevaluated;
+    // A build succeeded but its output has not been read yet.
+    let mut beam_outputs_pending = false;
+    let mut config = ConfigWatch::start(&root.join("config"), mix_env, &mut watch_failures);
     let mut dep_manifest_stamp = watch_failures
         .observe("dependency manifests", dep_stamps())
         .unwrap_or_default();
@@ -3618,34 +3706,7 @@ fn beam_outer_watch_loop(
                     if let Some(ov) = overlay {
                         ov.clear();
                     }
-                    if let Some(next_out) =
-                        watch_failures.observe("compiled BEAM output", snapshot_beam_outputs(root))
-                    {
-                        if let Some(live) = session.live_vm_handle() {
-                            for (beam_path, stamp) in &next_out {
-                                if beam_out_stamps.get(beam_path) == Some(stamp) {
-                                    continue;
-                                }
-                                let loaded = std::fs::read(beam_path)
-                                    .map_err(|err| err.to_string())
-                                    .and_then(|bytes| {
-                                        live.node
-                                            .load_beam_bytes(&bytes)
-                                            .map_err(|err| err.to_string())
-                                    });
-                                match loaded {
-                                    Ok(mod_atom) => eprintln!(
-                                        "[dreamvm dev] hot-reloaded BEAM module `{mod_atom}`"
-                                    ),
-                                    Err(err) => eprintln!(
-                                        "[dreamvm dev] cannot hot-load {}: {err}; the previous code stays loaded",
-                                        beam_path.display()
-                                    ),
-                                }
-                            }
-                        }
-                        beam_out_stamps = next_out;
-                    }
+                    beam_outputs_pending = true;
                 }
                 Ok(false) => eprintln!(
                     "[dreamvm dev] `{tool_name} {subcmd}` failed; the running code stays loaded until a save builds cleanly"
@@ -3653,82 +3714,41 @@ fn beam_outer_watch_loop(
                 Err(err) => eprintln!("[dreamvm dev] {err}"),
             }
         }
-
-        // 2. Watch `config/*.exs` -> 3-Rung sandbox diff + live execution on `Node`!
-        if let Some(next_cfg_stamps) = watch_failures.observe("config/", config_files_stamps())
-            && next_cfg_stamps != config_stamps
+        // Load what the build produced; an unreadable output directory is retried on the next
+        // poll rather than waiting for another save.
+        if beam_outputs_pending
+            && let Some(next_out) =
+                watch_failures.observe("compiled BEAM output", snapshot_beam_outputs(root))
         {
-            config_stamps = next_cfg_stamps;
-            match read_live_config(&root.join("config"), &config_env) {
-                Ok(next) => {
-                    for (path, source) in &next.unevaluated {
-                        if config_unevaluated.get(path) != Some(source) {
-                            eprintln!("{}", unevaluated_config_notice(path, "changed and is"));
-                        }
+            beam_outputs_pending = false;
+            if let Some(live) = session.live_vm_handle() {
+                for (beam_path, stamp) in &next_out {
+                    if beam_out_stamps.get(beam_path) == Some(stamp) {
+                        continue;
                     }
-                    config_unevaluated = next.unevaluated;
-                    let next_vals = next.values;
-                    if let Some(ov) = overlay {
-                        ov.clear();
-                    }
-                    let live = session.live_vm_handle();
-                    if let Some(ref l) = live {
-                        match discover_live_config_metadata(&l.node) {
-                            Ok(meta) => {
-                                let plan = compute_three_rung_config_plan(
-                                    &config_values,
-                                    &next_vals,
-                                    &meta,
-                                );
-                                let result = apply_three_rung_config_plan_on_node_with_status(
-                                    &l.node, &next_vals, &plan,
-                                );
-                                for msg in result.actions {
-                                    eprintln!("[dreamvm dev] {msg}");
-                                }
-                                config_values = advance_config_baseline(
-                                    &config_values,
-                                    &next_vals,
-                                    &plan,
-                                    &result.applied_apps,
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[dreamvm dev] config reload skipped: failed to inspect live application metadata ({err})"
-                                );
-                            }
+                    let loaded = std::fs::read(beam_path)
+                        .map_err(|err| err.to_string())
+                        .and_then(|bytes| {
+                            live.node
+                                .load_beam_bytes(&bytes)
+                                .map_err(|err| err.to_string())
+                        });
+                    match loaded {
+                        Ok(mod_atom) => {
+                            eprintln!("[dreamvm dev] hot-reloaded BEAM module `{mod_atom}`");
                         }
-                    } else {
-                        let meta = ConfigEnvMetadata::default();
-                        let plan =
-                            compute_three_rung_config_plan(&config_values, &next_vals, &meta);
-                        for step in &plan {
-                            eprintln!("[dreamvm dev] config reload: {step:?}");
-                        }
-                        config_values = advance_config_baseline(
-                            &config_values,
-                            &next_vals,
-                            &plan,
-                            &BTreeSet::new(),
-                        );
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[dreamvm dev] config reload skipped: {err}");
-                    let diag = DevCompileDiagnostic {
-                        file: root.join("config").display().to_string(),
-                        line: 1,
-                        column: 1,
-                        message: err.clone(),
-                        rendered: err,
-                    };
-                    if let Some(ov) = overlay {
-                        ov.publish_errors("Config", vec![diag]);
+                        Err(err) => eprintln!(
+                            "[dreamvm dev] cannot hot-load {}: {err}; the previous code stays loaded",
+                            beam_path.display()
+                        ),
                     }
                 }
             }
+            beam_out_stamps = next_out;
         }
+
+        // 2. Watch the config files -> 3-rung diff applied on the live node.
+        config.poll(&mut watch_failures, session, overlay);
 
         // 3. Watch `mix.exs` / `gleam.toml` / `rebar.config` -> background `deps` build & live ebin hot-mounting!
         if let Some(next_deps) = watch_failures.observe("dependency manifests", dep_stamps())
@@ -3777,28 +3797,178 @@ fn beam_outer_watch_loop(
 /// Tells the user that edits to `path` need a restart.
 fn unevaluated_config_notice(path: &Path, state: &str) -> String {
     format!(
-        "[dreamvm dev] {} {state} not reloaded live: it holds code other than `config` calls \
-         with literal values (such as `if` blocks or variables); restart `dreamvm dev` to apply \
-         edits to it",
+        "[dreamvm dev] {} {state} code other than `config` calls with literal values (such as \
+         `if` blocks or variables), so config reload is paused; restart `dreamvm dev` to apply \
+         config edits",
         path.display()
     )
 }
 
-/// Configuration that `dreamvm dev` applies to the running node when files in `config/` change.
+/// Live config reload for the BEAM-outer watcher.
+struct ConfigWatch {
+    dir: PathBuf,
+    /// The Mix environment the VM booted with.
+    env: String,
+    /// Files the last read selected, including imports outside `config/`.
+    files: Vec<PathBuf>,
+    stamps: Stamps,
+    /// The configuration the running node has, or `None` while that is unknown because a file
+    /// could not be evaluated.
+    applied: Option<ConfigSnapshot>,
+    unevaluated: BTreeMap<PathBuf, String>,
+    /// When a failed read is retried, and the error it reported.
+    retry: Option<(Instant, String)>,
+}
+
+impl ConfigWatch {
+    fn start(dir: &Path, env: &str, failures: &mut WatchFailures) -> Self {
+        let mut watch = Self {
+            dir: dir.to_path_buf(),
+            env: env.to_owned(),
+            files: Vec::new(),
+            stamps: Stamps::new(),
+            applied: None,
+            unevaluated: BTreeMap::new(),
+            retry: None,
+        };
+        match read_live_config(dir, env) {
+            Ok(live) => {
+                for path in live.unevaluated.keys() {
+                    eprintln!("{}", unevaluated_config_notice(path, "holds"));
+                }
+                watch.files = live.files;
+                watch.applied = live.unevaluated.is_empty().then_some(live.values);
+                watch.unevaluated = live.unevaluated;
+            }
+            Err(err) => {
+                eprintln!("[dreamvm dev] config reload is paused: {err}");
+                watch.retry = Some((Instant::now() + RUST_RELOAD_RETRY, err));
+            }
+        }
+        watch.stamps = failures
+            .observe("config files", watch.snapshot())
+            .unwrap_or_default();
+        watch
+    }
+
+    /// Stamps of `config/` and of every selected file outside it.
+    fn snapshot(&self) -> Result<Stamps, String> {
+        let mut stamps = snapshot_tree_mtimes(&self.dir, &["exs", "config"])?;
+        stamps.extend(snapshot_files_mtimes(&self.files)?);
+        Ok(stamps)
+    }
+
+    /// Rereads the configuration after a change, or when a failed read is due for a retry, and
+    /// applies the difference to the live node.
+    fn poll(
+        &mut self,
+        failures: &mut WatchFailures,
+        session: &GlobalDevSession,
+        overlay: Option<&DevOverlayServer>,
+    ) {
+        let Some(stamps) = failures.observe("config files", self.snapshot()) else {
+            return;
+        };
+        let retry_due = self
+            .retry
+            .as_ref()
+            .is_some_and(|(at, _)| Instant::now() >= *at);
+        if stamps == self.stamps && !retry_due {
+            return;
+        }
+        self.stamps = stamps;
+        let next = match read_live_config(&self.dir, &self.env) {
+            Ok(next) => next,
+            Err(err) => {
+                // A read error (such as a permission) can clear without changing any stamp, so
+                // the read is retried until it succeeds; each distinct error is reported once.
+                if self.retry.as_ref().map(|(_, e)| e) != Some(&err) {
+                    eprintln!("[dreamvm dev] config reload skipped: {err}");
+                    if let Some(ov) = overlay {
+                        let diag = DevCompileDiagnostic {
+                            file: self.dir.display().to_string(),
+                            line: 1,
+                            column: 1,
+                            message: err.clone(),
+                            rendered: err.clone(),
+                        };
+                        ov.publish_errors("Config", vec![diag]);
+                    }
+                }
+                self.retry = Some((Instant::now() + RUST_RELOAD_RETRY, err));
+                return;
+            }
+        };
+        if self.retry.take().is_some()
+            && let Some(ov) = overlay
+        {
+            ov.clear();
+        }
+        self.files = next.files;
+        if !next.unevaluated.is_empty() {
+            for (path, source) in &next.unevaluated {
+                if self.unevaluated.get(path) != Some(source) {
+                    eprintln!("{}", unevaluated_config_notice(path, "holds"));
+                }
+            }
+            self.unevaluated = next.unevaluated;
+            self.applied = None;
+            return;
+        }
+        self.unevaluated.clear();
+        let Some(applied) = self.applied.take() else {
+            eprintln!(
+                "[dreamvm dev] config reload resumes from the current files; restart `dreamvm dev` to apply edits made while it was paused"
+            );
+            self.applied = Some(next.values);
+            return;
+        };
+        let Some(live) = session.live_vm_handle() else {
+            self.applied = Some(next.values);
+            return;
+        };
+        let meta = match discover_live_config_metadata(&live.node) {
+            Ok(meta) => meta,
+            Err(err) => {
+                eprintln!(
+                    "[dreamvm dev] config reload skipped: failed to inspect live application metadata ({err})"
+                );
+                self.applied = Some(applied);
+                return;
+            }
+        };
+        let plan = compute_three_rung_config_plan(&applied, &next.values, &meta);
+        let result =
+            apply_three_rung_config_plan_on_node_with_status(&live.node, &next.values, &plan);
+        for msg in result.actions {
+            eprintln!("[dreamvm dev] {msg}");
+        }
+        self.applied = Some(advance_config_baseline(
+            &applied,
+            &next.values,
+            &plan,
+            &result.applied_apps,
+        ));
+    }
+}
+
+/// The configuration `dreamvm dev` applies to the running node when its files change.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveConfig {
-    /// Values of the files whose statements are all literal `config` calls.
+    /// The configuration Mix loads at boot. It is incomplete while `unevaluated` is not empty.
     pub values: ConfigSnapshot,
-    /// Source text of each file live reload cannot evaluate, such as a `runtime.exs` with an
-    /// `if config_env() == :prod do` block. Its values are not applied live; a change to it is
-    /// reported as needing a restart.
+    /// Every file read, including imported files outside `config/`.
+    pub files: Vec<PathBuf>,
+    /// Source text of each file holding code live reload cannot evaluate, such as an
+    /// `if config_env() == :prod do` block. While any exists, no live diff is applied.
     pub unevaluated: BTreeMap<PathBuf, String>,
 }
 
 /// Reads `config_dir` the way Mix reads it at boot: `config.exs` with each `import_config` file
-/// expanded where it appears, then `runtime.exs` deep-merged on top. `env` substitutes for
-/// `config_env()` in import paths. Other files, such as `test.exs` in a `dev` session, are read
-/// only when imported. A directory with neither Elixir file reads the Erlang `sys.config`.
+/// expanded where it appears, then `runtime.exs` read on its own and deep-merged on top. `env`
+/// substitutes for `config_env()` in import paths. Other files, such as `test.exs` in a `dev`
+/// session, are read only when imported. A directory with neither Elixir file reads the Erlang
+/// `sys.config`.
 ///
 /// # Errors
 ///
@@ -3813,20 +3983,28 @@ pub fn read_live_config(config_dir: &Path, env: &str) -> Result<LiveConfig, Stri
         read_elixir_config_file(&main, Some(env), &mut Vec::new(), &mut out)?;
     }
     if runtime.exists() {
-        read_elixir_config_file(&runtime, None, &mut Vec::new(), &mut out)?;
+        // Mix reads `runtime.exs` into its own configuration, then merges it over the boot one.
+        let mut runtime_config = LiveConfig::default();
+        read_elixir_config_file(&runtime, None, &mut Vec::new(), &mut runtime_config)?;
+        for (app, entries) in runtime_config.values {
+            let app_map = out.values.entry(app).or_default();
+            for (key, value) in entries {
+                merge_config_value(app_map, &key, value);
+            }
+        }
+        out.files.extend(runtime_config.files);
+        out.unevaluated.extend(runtime_config.unevaluated);
     }
     if !main.exists() && !runtime.exists() && sys_config.exists() {
         let bytes = std::fs::read(&sys_config)
             .map_err(|e| format!("cannot read {}: {e}", sys_config.display()))?;
         out.values = parse_erlang_config_snapshot(&bytes)
             .map_err(|err| format!("{}: {err}", sys_config.display()))?;
+        out.files.push(sys_config);
     }
     Ok(out)
 }
 
-/// Reads one Elixir config file into `out`. `imports_env` is the environment for
-/// `import_config` paths, or `None` where imports are not allowed; `imported` holds every file
-/// already read, as Elixir's `Config` rejects importing one twice.
 fn read_elixir_config_file(
     path: &Path,
     imports_env: Option<&str>,
@@ -3842,6 +4020,7 @@ fn read_elixir_config_file(
     imported.push(canonical);
     let src = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    out.files.push(path.to_path_buf());
     let statements =
         parse_elixir_config_statements(&src).map_err(|err| format!("{}: {err}", path.display()))?;
     if statements
@@ -4130,14 +4309,18 @@ fn collect_shallow_mtimes(dir: &Path, extensions: &[&str], out: &mut Stamps) -> 
     for entry in entries {
         let entry = entry.map_err(read_error)?;
         let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| extensions.contains(&ext))
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| extensions.contains(&ext))
         {
-            record_stamp(out, &path, entry.metadata())
-                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            continue;
+        }
+        let path_error = |err: std::io::Error| format!("cannot read {}: {err}", path.display());
+        if let Some(meta) = absent_if_not_found(std::fs::metadata(&path)).map_err(path_error)?
+            && meta.is_file()
+        {
+            record_stamp(out, &path, &meta).map_err(path_error)?;
         }
     }
     Ok(())
@@ -5137,13 +5320,13 @@ fn snapshot_tree_mtimes(dir: &Path, extensions: &[&str]) -> Result<Stamps, Strin
 
 fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut Stamps) -> Result<(), String> {
     let skip = |name: &std::ffi::OsStr| name == "target" || name == "_build" || name == ".git";
-    walk_files(dir, &skip, &mut |path, entry| {
+    walk_files(dir, &skip, &mut |path, meta| {
         if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| extensions.contains(&ext))
         {
-            record_stamp(out, path, entry.metadata())?;
+            record_stamp(out, path, meta)?;
         }
         Ok(())
     })
@@ -5166,8 +5349,10 @@ fn dep_manifest_files(root: &Path) -> Vec<PathBuf> {
 fn snapshot_files_mtimes(files: &[PathBuf]) -> Result<Stamps, String> {
     let mut map = BTreeMap::new();
     for path in files {
-        record_stamp(&mut map, path, std::fs::metadata(path))
-            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let path_error = |err: std::io::Error| format!("cannot read {}: {err}", path.display());
+        if let Some(meta) = absent_if_not_found(std::fs::metadata(path)).map_err(path_error)? {
+            record_stamp(&mut map, path, &meta).map_err(path_error)?;
+        }
     }
     Ok(map)
 }
@@ -5230,6 +5415,34 @@ mod rust_outer_supervisor_tests {
             project_leaves: None,
             rust_manifest: None,
         }
+    }
+
+    /// `run` returns process-wide dev state to how it found it, so a caller that runs it
+    /// in-process (a test, an embedding tool) does not stay in dev mode.
+    #[test]
+    fn run_restores_dev_mode_flags_and_releases_its_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            tmp.path().join("mix.exs"),
+            "defmodule Scoped.MixProject do\n  use Mix.Project\nend\n",
+        )
+        .unwrap();
+        let mut args = test_dev_args();
+        args.path = Some(tmp.path().to_path_buf());
+        args.once = true;
+        args.force_build = true;
+        assert!(!is_dev_mode_active());
+        let bundle = RuntimeBundle::minimal(dreamvm_core_code::ApplicationBundle::default());
+        assert_eq!(run(args, bundle), ExitCode::from(EXIT_SUCCESS));
+        assert!(!is_dev_mode_active(), "dev mode must end with the call");
+        assert!(!FORCE_BUILD_PRECOMPILED.load(Ordering::Acquire));
+        assert!(
+            GLOBAL_DEV_SESSION
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none(),
+            "the session this call created is released"
+        );
     }
 
     #[test]
@@ -6188,6 +6401,198 @@ mod config_reload_baseline_tests {
 #[cfg(test)]
 mod watcher_and_project_tests {
     use super::*;
+
+    /// A lease whose load fails for one module, as a Rustler resource clash or a `false` load
+    /// callback makes the real one fail.
+    struct RefusingLease(&'static str);
+
+    impl dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease for RefusingLease {
+        fn on_module_load(
+            &self,
+            module_name: &str,
+            _caller_pid: RawWord,
+            _owner: &mut dreamvm_core_heap::RegionOwner,
+            _load_info_raw: RawWord,
+            _predecessor_has_nif: bool,
+        ) -> Option<Result<(), RawWord>> {
+            Some(if module_name == self.0 {
+                Err(RawWord::nil())
+            } else {
+                Ok(())
+            })
+        }
+        fn on_actor_exit(&self, _dead_pid: RawWord) {}
+        fn drain_finalizers(&self, _limit: usize) {}
+    }
+
+    #[test]
+    fn a_rejected_nif_load_is_named_in_the_reload_report() {
+        let modules = ["Elixir.Good", "Elixir.Bad"].map(str::to_owned).into();
+        let failed = reload_rustler_modules(&RefusingLease("Elixir.Bad"), modules);
+        assert_eq!(failed, ["Elixir.Bad"]);
+        assert_eq!(
+            nif_load_failure_note(&failed).as_deref(),
+            Some("loading its NIFs into `Elixir.Bad` failed")
+        );
+        assert_eq!(nif_load_failure_note(&[]), None);
+    }
+
+    #[test]
+    fn shortcut_input_that_is_not_utf8_stops_with_an_error() {
+        let stop = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let read = read_shortcuts(&b"s\n\xff\xfe\nw\n"[..], &stop, |sc| seen.push(sc));
+        assert_eq!(
+            read.expect_err("invalid UTF-8 is reported").kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(seen, [TerminalShortcut::PrintCodeInfoStatus]);
+        assert!(
+            read_shortcuts(&b"w\n"[..], &stop, |_| {}).is_ok(),
+            "end of input is not an error"
+        );
+    }
+
+    fn write_config(dir: &Path, name: &str, source: &str) {
+        write(&dir.join(name), source);
+    }
+
+    #[test]
+    fn config_reload_pauses_while_a_file_cannot_be_evaluated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        write_config(
+            &dir,
+            "config.exs",
+            "import Config\nconfig :logger, level: :info\n",
+        );
+        let session = ensure_global_dev_session(tmp.path(), tmp.path()).expect("session");
+        let mut failures = WatchFailures::default();
+        let mut watch = ConfigWatch::start(&dir, "dev", &mut failures);
+        assert_eq!(
+            watch.applied.as_ref().unwrap()["logger"]["level"],
+            ConfigValue::elixir(":info")
+        );
+
+        // Elixir still sets `level` here; a diff against the partial read would remove it.
+        write_config(
+            &dir,
+            "config.exs",
+            "import Config\nif config_env() == :dev do\n  config :logger, level: :info\nend\n",
+        );
+        watch.poll(&mut failures, &session, None);
+        assert_eq!(
+            watch.applied, None,
+            "no live diff while a file cannot be evaluated"
+        );
+
+        write_config(
+            &dir,
+            "config.exs",
+            "import Config\nconfig :logger, level: :debug\n",
+        );
+        watch.poll(&mut failures, &session, None);
+        assert_eq!(
+            watch.applied.as_ref().unwrap()["logger"]["level"],
+            ConfigValue::elixir(":debug"),
+            "reload resumes from the next complete read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_config_read_is_retried_without_another_save() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        let file = dir.join("config.exs");
+        write_config(
+            &dir,
+            "config.exs",
+            "import Config\nconfig :my_app, port: 4000\n",
+        );
+        let session = ensure_global_dev_session(tmp.path(), tmp.path()).expect("session");
+        let mut failures = WatchFailures::default();
+        let mut watch = ConfigWatch::start(&dir, "dev", &mut failures);
+
+        write_config(
+            &dir,
+            "config.exs",
+            "import Config\nconfig :my_app, port: 4001\n",
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read(&file).is_err();
+        watch.poll(&mut failures, &session, None);
+        // Restoring the permission changes neither the size nor the modification time.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if !unreadable {
+            return; // Permission bits do not restrict this user (for example root).
+        }
+        assert!(watch.retry.is_some(), "the failed read is scheduled again");
+        watch.retry.as_mut().unwrap().0 = Instant::now();
+        watch.poll(&mut failures, &session, None);
+        assert_eq!(
+            watch.applied.as_ref().unwrap()["my_app"]["port"],
+            ConfigValue::elixir("4001")
+        );
+    }
+
+    #[test]
+    fn config_watch_covers_imports_outside_the_config_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config");
+        write_config(
+            &dir,
+            "config.exs",
+            "import Config\nimport_config \"../shared/common.exs\"\n",
+        );
+        write(
+            &tmp.path().join("shared/common.exs"),
+            "import Config\nconfig :my_app, mode: :one\n",
+        );
+        let session = ensure_global_dev_session(tmp.path(), tmp.path()).expect("session");
+        let mut failures = WatchFailures::default();
+        let mut watch = ConfigWatch::start(&dir, "dev", &mut failures);
+        write(
+            &tmp.path().join("shared/common.exs"),
+            "import Config\nconfig :my_app, mode: :other\n",
+        );
+        watch.poll(&mut failures, &session, None);
+        assert_eq!(
+            watch.applied.as_ref().unwrap()["my_app"]["mode"],
+            ConfigValue::elixir(":other"),
+            "saving only the imported file reloads it"
+        );
+    }
+
+    #[test]
+    fn reload_reads_the_mix_env_the_vm_boots_with() {
+        let project = vec![("MIX_ENV".to_owned(), std::ffi::OsString::from("staging"))];
+        assert_eq!(effective_mix_env(&project), "staging");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_subtree_whose_target_cannot_be_examined_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let guarded = tmp.path().join("guarded");
+        write(&guarded.join("sub/lib.rs"), "");
+        let watched = tmp.path().join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        std::os::unix::fs::symlink(guarded.join("sub"), watched.join("link")).unwrap();
+        assert_eq!(snapshot_tree_mtimes(&watched, &["rs"]).unwrap().len(), 1);
+
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = std::fs::metadata(guarded.join("sub")).is_err();
+        let during = snapshot_tree_mtimes(&watched, &["rs"]);
+        std::fs::set_permissions(&guarded, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !blocked {
+            return; // Permission bits do not restrict this user (for example root).
+        }
+        let err = during.expect_err("an unexaminable link is not an empty subtree");
+        assert!(err.contains("link"), "{err}");
+    }
 
     #[test]
     fn editor_shortcut_reports_what_actually_happened() {

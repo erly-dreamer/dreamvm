@@ -1877,13 +1877,15 @@ fn an_overlay_port_in_use_is_reported() {
     );
 }
 
-/// Writes `files` into a fresh `config/` directory.
-fn config_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+/// Writes `files`, named relative to `config/`, into a fresh project directory.
+fn config_project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let project = tempfile::tempdir().expect("tempdir");
     for (name, source) in files {
-        std::fs::write(dir.path().join(name), source).expect("write config file");
+        let path = project.path().join("config").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create config dir");
+        std::fs::write(path, source).expect("write config file");
     }
-    dir
+    project
 }
 
 /// The live reader must produce what Mix loads at boot: Elixir's `Config.Reader.read_imports!/2`
@@ -1892,7 +1894,7 @@ fn config_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
 /// evaluates both sides and compares the values exactly, keyword order included.
 #[test]
 fn live_config_matches_elixir_config_reader_for_imports_and_deep_merge() {
-    let dir = config_dir(&[
+    let project = config_project(&[
         (
             "config.exs",
             r##"import Config
@@ -1909,7 +1911,13 @@ config :my_app, MyAppWeb.Endpoint, http: [port: 4002], server: true
 
 config :logger, :console, format: "$message\n", metadata: [:request_id]
 
+config :my_app, opts: [a: 1]
+config :my_app, tuple_kw: [{:x, 1}, {:y, [{:z, 2}]}]
+config :my_app, quoted: [{:"odd key", 1}, plain: 0]
+config Elixir, root_alias: true
+
 import_config "#{config_env()}.exs"
+import_config "../shared/common.exs"
 
 config :my_app, name: "after import"
 "##,
@@ -1920,7 +1928,14 @@ config :my_app, name: "after import"
 config :my_app, pool: [overflow: [max: 10]]
 config :my_app, MyAppWeb.Endpoint, http: [ip: {0, 0, 0, 0}], debug_errors: true
 config :my_app, :tags, [a: 1, b: 2]
+config :my_app, tuple_kw: [y: [w: 3]]
+config :my_app, quoted: ["odd key": 2]
 "#,
+        ),
+        // Imported from outside `config/`.
+        (
+            "../shared/common.exs",
+            "import Config\nconfig :shared_app, from_shared: true\n",
         ),
         // Not imported in `dev`, so none of it may reach the live configuration.
         (
@@ -1932,10 +1947,18 @@ config :my_app, :tags, [a: 1, b: 2]
             r#"import Config
 config :my_app, MyAppWeb.Endpoint, http: [port: 4100]
 config :my_app, :tags, [b: 3, c: 4]
+config :my_app, opts: false
+config :my_app, opts: [b: 2]
 "#,
         ),
     ]);
-    let live = read_live_config(dir.path(), "dev").expect("read live config");
+    let dir = project.path().join("config");
+    let live = read_live_config(&dir, "dev").expect("read live config");
+    assert!(
+        live.files.contains(&dir.join("../shared/common.exs")),
+        "the imported file is watched: {:?}",
+        live.files
+    );
     assert!(live.unevaluated.is_empty(), "{:?}", live.unevaluated);
 
     let mut lines = String::new();
@@ -1971,7 +1994,7 @@ if real == dream, do: IO.puts("EQUAL"), else: IO.inspect({real, dream}, limit: :
         .expect("elixir executable");
     let mut cmd = std::process::Command::new(elixir);
     cmd.arg(&script)
-        .arg(dir.path())
+        .arg(&dir)
         .arg(&dream_values)
         .stdin(std::process::Stdio::null());
     let out = output_bounded(&mut cmd, Duration::from_secs(60));
@@ -1985,7 +2008,7 @@ if real == dream, do: IO.puts("EQUAL"), else: IO.inspect({real, dream}, limit: :
 
 #[test]
 fn live_config_keeps_code_it_cannot_evaluate_out_of_the_applied_values() {
-    let dir = config_dir(&[
+    let project = config_project(&[
         (
             "config.exs",
             "import Config\nconfig :my_app, port: 4000\nimport_config \"#{config_env()}.exs\"\n",
@@ -1996,25 +2019,30 @@ fn live_config_keeps_code_it_cannot_evaluate_out_of_the_applied_values() {
             "import Config\nif config_env() == :prod do\n  config :my_app, port: 80\nend\n",
         ),
     ]);
-    let live = read_live_config(dir.path(), "dev").expect("read live config");
+    let dir = project.path().join("config");
+    let live = read_live_config(&dir, "dev").expect("read live config");
     assert_eq!(live.values["my_app"]["port"], ConfigValue::elixir("4000"));
     assert_eq!(live.values["my_app"]["debug"], ConfigValue::elixir("true"));
     assert_eq!(
         live.unevaluated.keys().collect::<Vec<_>>(),
-        vec![&dir.path().join("runtime.exs")],
+        vec![&dir.join("runtime.exs")],
         "the guarded `prod` value must not be applied in `dev`"
     );
 
     // An application name that is an expression is not a literal `config` statement.
     assert!(parse_elixir_config_snapshot("config app_name(), port: 1\n").is_err());
     assert!(parse_elixir_config_snapshot("config :my_app, port_for(:web), 1\n").is_err());
+    // Only the plain `import Config` form is recognized; Elixir rejects this one.
+    assert!(
+        parse_elixir_config_snapshot("import Config, only: []\nconfig :my_app, port: 1\n").is_err()
+    );
     // `import_config` in `runtime.exs` is rejected, as Elixir's `Config` rejects it.
     std::fs::write(
-        dir.path().join("runtime.exs"),
+        dir.join("runtime.exs"),
         "import Config\nimport_config \"dev.exs\"\n",
     )
     .unwrap();
-    let err = read_live_config(dir.path(), "dev").expect_err("runtime import is an error");
+    let err = read_live_config(&dir, "dev").expect_err("runtime import is an error");
     assert!(err.contains("runtime.exs"), "{err}");
 }
 
@@ -2023,4 +2051,19 @@ fn module_keyed_config_rejects_items_that_are_not_keyword_pairs() {
     let err = parse_elixir_config_snapshot("config :my_app, MyApp.Repo, pool_size: 10, 42\n")
         .expect_err("a bare item after keyword arguments is a syntax error");
     assert!(err.contains("`42`"), "{err}");
+    let err = parse_elixir_config_snapshot("config :foo, Foo.Repo, a: 1, 42: 5\n")
+        .expect_err("`42:` is not a keyword key");
+    assert!(err.contains("`42`"), "{err}");
+}
+
+/// `--open` was removed; clap rejects it by name rather than ignoring it.
+#[test]
+fn dev_rejects_the_removed_open_option() {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    cmd.args(["dev", "--open", "--once"])
+        .stdin(std::process::Stdio::null());
+    let out = output_bounded(&mut cmd, Duration::from_secs(30));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("--open"), "{stderr}");
 }
