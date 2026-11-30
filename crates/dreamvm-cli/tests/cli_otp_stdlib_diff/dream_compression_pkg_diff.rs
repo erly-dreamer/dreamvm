@@ -11,9 +11,11 @@
 //! CRC32/ISIZE trailer, `Z_SYNC_FLUSH` markers, preset-dictionary Adler-32
 //! checksums, error tuples, live decoder windows, and cross-VM
 //! interoperability in both directions) while `zstd` also preserves exact
-//! compressed SHA parity and its NIFs' argument contracts: binaries that start
-//! at a bit offset, nested iodata, and the order in which a closed context, a
-//! foreign caller, and a bad key or value are reported.
+//! frame bytes across levels, parameters, streams and dictionaries, frame
+//! headers, dictionary ids, parameter read-back, and its NIFs' argument
+//! contracts: binaries that start at a bit offset, nested iodata, and the
+//! order in which a closed context, a foreign caller, and a bad key or value
+//! are reported.
 //!
 //! The battery runs identically under OTP escript and `dreamvm escript`; the
 //! `tag|value` projection must match line for line.
@@ -29,6 +31,8 @@ main(_) ->
                              lists:seq(0, 255)]),
     emit("input_sha", hex(crypto:hash(sha256, Data))),
     zstd(Data),
+    zstd_frames(Data),
+    zstd_parameters(),
     zstd_contracts(Data),
     zlib_deflate(Data),
     zlib_gzip(Data),
@@ -53,6 +57,57 @@ zstd(Data) ->
     emit("zstd_roundtrip", atom_to_list(D =:= Data)),
     emit("zstd_shrinks", atom_to_list(byte_size(C) < byte_size(Data))),
     emit("zstd_compressed_sha", hex(crypto:hash(sha256, C))).
+
+%% DREAM and OTP link the same libzstd release, so a frame is byte-identical
+%% for the same input and parameters, across one-shot, streamed and
+%% dictionary compression; the header OTP reads back from a frame matches too.
+zstd_frames(Data) ->
+    Txt = binary:copy(<<"the quick brown fox jumps over the lazy dog ">>, 16),
+    Blocks = binary:copy(list_to_binary(lists:seq(0, 255)), 2048),
+    Frame = fun(Tag, In, Opts) ->
+        F = b(zstd:compress(In, Opts)),
+        emit(Tag, hex(crypto:hash(sha256, F))),
+        F
+    end,
+    Frame("zstd_frame_empty", <<>>, #{}),
+    Frame("zstd_frame_level_1", Txt, #{compressionLevel => 1}),
+    Frame("zstd_frame_level_19", Txt, #{compressionLevel => 19}),
+    Frame("zstd_frame_level_neg_5", Blocks, #{compressionLevel => -5}),
+    Frame("zstd_frame_multiblock", Blocks, #{}),
+    Frame("zstd_frame_ldm", Blocks, #{windowLog => 20, strategy => btultra2,
+                                      enableLongDistanceMatching => true}),
+    Checked = Frame("zstd_frame_checksum", Txt, #{checksumFlag => true}),
+    {ok, Header} = zstd:get_frame_header(Checked),
+    emit("zstd_frame_header", show(lists:sort(maps:to_list(Header)))),
+    emit("zstd_frame_dict_id", show(zstd:get_dict_id(Checked))),
+    {ok, C} = zstd:context(compress),
+    {continue, S1} = zstd:stream(C, Txt),
+    {done, S2} = zstd:finish(C, Data),
+    emit("zstd_frame_streamed", hex(crypto:hash(sha256, b([S1, S2])))),
+    {ok, CDict} = zstd:dict(compress, binary:part(Txt, 0, 200)),
+    emit("zstd_frame_cdict", hex(crypto:hash(sha256, b(zstd:compress(Txt, #{dictionary => CDict}))))),
+    emit("zstd_dict_id_content_only", show(zstd:get_dict_id(<<"common-prefix-shared-across-records-">>))),
+    emit("zstd_dict_id_magic", show(zstd:get_dict_id(<<16#37, 16#A4, 16#30, 16#EC, 42:32/little, 1, 2, 3, 4>>))),
+    emit("zstd_dict_id_empty", show(zstd:get_dict_id(<<>>))).
+
+%% Parameter defaults and read-back, including OTP's boolean flags reading
+%% back as false after they are set.
+zstd_parameters() ->
+    {ok, C} = zstd:context(compress),
+    {ok, D} = zstd:context(decompress),
+    Get = fun(Tag, Ctx, Key) -> emit(Tag, show(run(fun() -> zstd:get_parameter(Ctx, Key) end))) end,
+    [Get("zstd_cparam_default_" ++ atom_to_list(K), C, K)
+     || K <- [compressionLevel, checksumFlag, strategy, windowLog]],
+    Get("zstd_dparam_default_windowLogMax", D, windowLogMax),
+    ok = zstd:set_parameter(C, compressionLevel, 15),
+    ok = zstd:set_parameter(C, checksumFlag, true),
+    ok = zstd:set_parameter(C, strategy, btopt),
+    ok = zstd:set_parameter(D, windowLogMax, 25),
+    [Get("zstd_cparam_set_" ++ atom_to_list(K), C, K)
+     || K <- [compressionLevel, checksumFlag, strategy]],
+    Get("zstd_dparam_set_windowLogMax", D, windowLogMax),
+    Get("zstd_cparam_get_unknown", C, nonesuch),
+    Get("zstd_dparam_get_unknown", D, compressionLevel).
 
 %% Argument contracts of the zstd NIFs. A whole-byte binary that starts at a
 %% bit offset inside its parent is a binary; context NIFs check the context

@@ -137,7 +137,7 @@ use super::{
     verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle, verify_ets_oracle,
     verify_gc_oracle, verify_interp_oracle, verify_jiffy_oracle, verify_lists_oracle,
     verify_loader_oracle, verify_maps_oracle, verify_persistent_term_oracle, verify_process_oracle,
-    verify_zlib_oracle, verify_zstd_oracle,
+    verify_zlib_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -170,13 +170,6 @@ pub fn gen_all_oracles() -> Result<(), String> {
         // read through verbatim (curated -- the exception type/reason is
         // OTP-stable and not driven by the compression path).
         ("gen-zlib-oracle", "dreamvm-bif-stdlib", verify_zlib_oracle),
-        // verify-only: regenerates zstd_oracle.toml in memory from OTP's own
-        // `zstd` module (frame bytes + frame header projection, parameter
-        // reads and their error shapes, dictionary ids) and compares
-        // byte-for-byte, never writes. `gen-zstd-oracle` remains the real
-        // (writing) regenerator. No curated carve-out: every authored field is
-        // driven.
-        ("gen-zstd-oracle", "dreamvm-bif-crypto", verify_zstd_oracle),
         // verify-only: regenerates in memory from OTP (driving each entry's
         // erlang:Function(Args)) and compares byte-for-byte, never writes, so
         // the aggregate sweep does not dirty the worktree. `gen-bif-oracle`

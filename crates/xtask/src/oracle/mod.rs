@@ -176,16 +176,6 @@
 //!     so they are read through verbatim. `verify_zlib_oracle` is wired into
 //!     `gen-all-oracles` in verify-only mode (regenerate-in-memory + byte-
 //!     compare, never writes, so the aggregate sweep stays clean).
-//!   - `gen-zstd-oracle`      (zstd_oracle.toml) -- FULL regenerator. Drives
-//!     the pinned OTP's `zstd` module: `zstd:compress/1,2` for each frame
-//!     entry, `zstd:get_frame_header/1` over that frame, `zstd:get_parameter/2`
-//!     (after the entry's optional `set_parameter/3`) for each parameter entry,
-//!     and `zstd:get_dict_id/1` for each dict entry. Every authored field comes
-//!     from OTP; there is no curated carve-out. The frame bytes are captured as
-//!     an INPUT, not an assertion -- DREAM links its own libzstd, whose framing
-//!     differs, so the consuming test asserts that DREAM decompresses OTP's
-//!     frame and reads the same header out of it. `verify_zstd_oracle` is wired
-//!     into `gen-all-oracles` in verify-only mode.
 //!
 //! Both bif and interp render canonical numeric term notation via the shared
 //! `compile_term_formatter` (`dream_oracle_fmt:fmt/1`) rather than `~p`, so
@@ -230,7 +220,6 @@ mod persistent_term;
 mod process;
 mod trace;
 mod zlib;
-mod zstd;
 
 pub use all::gen_all_oracles;
 pub use application::gen_application_oracle;
@@ -268,8 +257,6 @@ pub(crate) use process::verify_process_oracle;
 pub use trace::{check_trace_oracle, gen_trace_oracle};
 pub use zlib::gen_zlib_oracle;
 pub(crate) use zlib::verify_zlib_oracle;
-pub use zstd::gen_zstd_oracle;
-pub(crate) use zstd::verify_zstd_oracle;
 
 use std::path::Path;
 use std::process::Command;

@@ -119,7 +119,6 @@ const ORACLE_GENERATORS: &[&str] = &[
     "gen-process-oracle",
     "gen-trace-oracle",
     "gen-zlib-oracle",
-    "gen-zstd-oracle",
 ];
 
 /// Every test-fixture escript generator under `crates/dreamvm-test-support/sources/`.

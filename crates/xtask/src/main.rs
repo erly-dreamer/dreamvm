@@ -90,10 +90,6 @@
 //!   entry's `input_hex` through the pinned OTP and rewrite the committed
 //!   zlib:* oracle's `compressed_hex` fields from OTP's actual binary output.
 //!   Error entries are read through verbatim.
-//! - `gen-zstd-oracle`   : FULL regenerator: drive the pinned OTP's `zstd`
-//!   module over every committed entry and author the frame bytes, frame
-//!   header projection, parameter reads, and dictionary ids from what OTP
-//!   returned. The `gen-all-oracles` sweep runs it in verify-only mode.
 //! - `gen-trace-oracle`  : the systematized ADR-0008 trace differential
 //!   (observability O7). Runs a curated set of trace scenarios (call / return /
 //!   message / procs / timestamp variants / dbg-smoke) under the pinned OTP via
@@ -304,7 +300,6 @@ pub(crate) fn main() {
         }
         Some("check-trace-oracle") => exit_on_err(oracle::check_trace_oracle()),
         Some("gen-zlib-oracle") => exit_on_err(oracle::gen_zlib_oracle()),
-        Some("gen-zstd-oracle") => exit_on_err(oracle::gen_zstd_oracle()),
         Some("gen-jiffy-oracle") => exit_on_err(oracle::gen_jiffy_oracle()),
         Some("gen-all-oracles") => exit_on_err(oracle::gen_all_oracles()),
         Some("gen-types-stdlib") => exit_on_err(types_stdlib::gen_types_stdlib()),
@@ -545,10 +540,6 @@ pub(crate) fn usage() {
     );
     eprintln!(
         "  gen-zlib-oracle    regenerate the zlib:* oracle's compression subset from pinned OTP"
-    );
-    eprintln!(
-        "  gen-zstd-oracle    regenerate the zstd:* NIF oracle (frames, parameters, dict ids) \
-         from pinned OTP"
     );
     eprintln!(
         "  gen-jiffy-oracle   regenerate jiffy oracle from the real jiffy NIF (git clone + cc; \
