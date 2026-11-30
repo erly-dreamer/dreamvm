@@ -1120,7 +1120,7 @@ pub trait SyncGrainSpec: Send + Sync + 'static {
     ///
     /// An error, like a failed passivation snapshot, cancels the passivation: the grain
     /// keeps running with its unsaved state, and a blocking passivation request returns
-    /// the error. A fenced activation stops instead.
+    /// the error. An activation whose own write was fenced stops instead.
     fn on_passivate(_ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
         Ok(())
     }
@@ -1661,9 +1661,11 @@ pub trait GrainSpec: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// An error, like a failed passivation snapshot, cancels the passivation: the grain
-    /// keeps running with its unsaved state, mail that arrived meanwhile runs next, and a
-    /// blocking passivation request returns the error. A fenced activation stops instead.
+    /// During passivation, an error, like a failed passivation snapshot, cancels the
+    /// passivation: the grain keeps running with its unsaved state, mail that arrived
+    /// meanwhile runs next, and a blocking passivation request returns the error. An
+    /// activation whose own write was fenced stops instead. During a live migration, an
+    /// error fails the move and stops the activation.
     fn on_passivate<'ctx>(
         _ctx: &'ctx GrainCtx<Self>,
     ) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self> {
@@ -3234,7 +3236,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             return Ok(());
         }
         // A passivation that fails keeps the activation serving with its unsaved state, and
-        // the caller gets the error; only a fenced activation stops.
+        // the caller gets the error; only an activation its own writes found fenced stops.
         let persisted = (|| -> Result<(), GrainError> {
             self.swap_state_for(LocalTurnMode::Primary)?;
             // The hook sees the state it persists: the main copy, or this activation's branch.
@@ -3287,19 +3289,19 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                         &dedup,
                     );
                     drop(dedup);
-                    self.ctx.store.put_snapshot(
-                        &self.ctx.key,
-                        self.ctx.epoch.as_u64(),
-                        &snap,
-                        last_seq,
-                    )?;
+                    self.ctx
+                        .store
+                        .put_snapshot(&self.ctx.key, self.ctx.epoch.as_u64(), &snap, last_seq)
+                        .map_err(GrainError::from)
+                        .inspect_err(|e| self.ctx.note_local_error(e))?;
                 }
             }
             Ok(())
         })();
         if let Err(err) = persisted {
+            // Only this activation's own writes mark it fenced: an epoch error the hook
+            // passes on from another grain leaves it serving.
             self.alive.store(true, Ordering::Release);
-            self.ctx.note_local_error(&err);
             self.retire_if_fenced();
             return Err(err);
         }
@@ -5716,17 +5718,21 @@ async fn run_async_grain_actor<G: GrainSpec>(
                                 &dedup,
                             );
                             drop(dedup);
-                            store.put_snapshot(&key, epoch.as_u64(), &snap, last_seq)?;
+                            store
+                                .put_snapshot(&key, epoch.as_u64(), &snap, last_seq)
+                                .map_err(GrainError::from)
+                                .inspect_err(|e| pass_ctx.note_local_error(e))?;
                         }
                         Ok(())
                     }
                     .await;
 
                     // A passivation that fails keeps the activation serving with its unsaved
-                    // state, and the mail that arrived meanwhile runs next; only a fenced
-                    // activation stops.
+                    // state, and the mail that arrived meanwhile runs next. Only an activation
+                    // its own writes found fenced stops: an epoch error the hook passes on
+                    // from another grain does not.
                     if let Err(err) = pass_res {
-                        if is_fence_error(&err) {
+                        if zombie_killed.load(Ordering::Acquire) {
                             abort_actor_waiters(
                                 &err,
                                 &mut rx,
@@ -9349,7 +9355,7 @@ impl GrainHost {
     ///
     /// Returns [`GrainError`] if passivation fails, and [`GrainError::GrainNotFound`] when
     /// the activation stopped before it could take the request. A failed passivation
-    /// leaves the grain running with its unsaved state, unless the failure fenced it.
+    /// leaves the grain running with its unsaved state, unless its own write was fenced.
     pub fn passivate_grain_blocking(
         self: &Arc<Self>,
         key: &GrainKey,

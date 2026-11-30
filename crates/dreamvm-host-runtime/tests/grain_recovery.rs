@@ -8,6 +8,7 @@ use std::time::Duration;
 use dreamvm_core_actor::grain::{
     BranchMeta, DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions,
     GrainStorageAdapter, InMemoryGrainStore, PartitionPolicy, ReminderSchedule, RequestId,
+    StaleEpoch,
 };
 use dreamvm_core_word::AtomTable;
 use dreamvm_host_runtime::grain_host::{
@@ -4131,10 +4132,87 @@ fn sync_failed_passivation_keeps_serving() {
     );
 }
 
+/// An epoch error from another grain, as a passivation hook would pass it on.
+fn foreign_fence() -> GrainError {
+    GrainError::StaleEpoch(StaleEpoch {
+        attempted_epoch: 1,
+        current_epoch: 2,
+    })
+}
+
+/// A snapshot counter whose passivation hook fails with another grain's epoch error.
+struct ForeignFencePassivate;
+
+impl SyncGrainSpec for ForeignFencePassivate {
+    const GRAIN_TYPE: &'static str = "sync_foreign_fence_passivate";
+    const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+    type Key = String;
+    type State = i64;
+    type Call = i64;
+    type Reply = i64;
+    type Cast = ();
+
+    fn initial_state(_key: &String) -> i64 {
+        0
+    }
+
+    fn handle_call(delta: i64, ctx: &SyncGrainCtx<Self>) -> Result<i64, GrainError> {
+        Ok(ctx.update(|n| {
+            *n += delta;
+            *n
+        }))
+    }
+
+    fn on_passivate(_ctx: &SyncGrainCtx<Self>) -> Result<(), GrainError> {
+        Err(foreign_fence())
+    }
+}
+
+/// An epoch error the passivation hook passes on from another grain does not fence this
+/// one: the passivation fails and the grain keeps serving its unsaved state.
+#[test]
+fn sync_foreign_fence_in_passivation_keeps_serving() {
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<ForeignFencePassivate>(Arc::new(InMemoryGrainStore::new()))
+        .expect("register");
+    let grain = host.sync_grain::<ForeignFencePassivate>("f").expect("ref");
+    let timeout = Duration::from_secs(1);
+
+    assert_eq!(grain.call_blocking(5, timeout), Ok(5));
+    assert_eq!(
+        host.passivate_grain_blocking(grain.key(), timeout),
+        Err(foreign_fence())
+    );
+    assert_eq!(grain.call_blocking(1, timeout), Ok(6));
+}
+
+/// A passivation whose own snapshot write finds the grain fenced stops the activation: a
+/// newer activation owns the grain, so the next call starts from the stored state.
+#[test]
+fn sync_fenced_passivation_write_stops_the_activation() {
+    let (_atoms, host) = standalone_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<SnapshotCounter>(store.clone())
+        .expect("register");
+    let grain = host.sync_grain::<SnapshotCounter>("fenced").expect("ref");
+    let timeout = Duration::from_secs(1);
+
+    assert_eq!(grain.call_blocking(5, timeout), Ok(5));
+    store.fence_bump_and_load(grain.key(), 1).expect("fence");
+    assert!(matches!(
+        host.passivate_grain_blocking(grain.key(), timeout),
+        Err(GrainError::StaleEpoch(_))
+    ));
+    assert_eq!(grain.call_blocking(1, timeout), Ok(1));
+}
+
 #[cfg(feature = "tokio")]
 mod async_deferred_snapshot {
     use std::sync::Arc;
     use std::time::Duration;
+
+    use dreamvm_core_actor::grain::GrainStorageAdapter;
 
     use dreamvm_core_actor::grain::{
         DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions, InMemoryGrainStore,
@@ -4250,6 +4328,71 @@ mod async_deferred_snapshot {
                 *n
             }))
         }
+    }
+
+    /// The async twin of [`super::ForeignFencePassivate`].
+    struct AsyncForeignFencePassivate;
+
+    impl GrainSpec for AsyncForeignFencePassivate {
+        const GRAIN_TYPE: &'static str = "async_foreign_fence_passivate";
+        const OPTIONS: GrainOptions = GrainOptions::single().durability(DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            Err(super::foreign_fence())
+        }
+    }
+
+    /// As [`super::sync_foreign_fence_in_passivation_keeps_serving`], for an async grain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_foreign_fence_in_passivation_keeps_serving() {
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<AsyncForeignFencePassivate>(Arc::new(InMemoryGrainStore::new()))
+            .expect("register");
+        let grain = host.grain::<AsyncForeignFencePassivate>("f").expect("ref");
+        let timeout = Duration::from_secs(1);
+
+        assert_eq!(grain.call(5).await, Ok(5));
+        assert_eq!(
+            host.passivate_grain_blocking(grain.key(), timeout),
+            Err(super::foreign_fence())
+        );
+        assert_eq!(grain.call(1).await, Ok(6));
+    }
+
+    /// As [`super::sync_fenced_passivation_write_stops_the_activation`], for an async grain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_fenced_passivation_write_stops_the_activation() {
+        let (_atoms, host) = standalone_host();
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncSnapshotCounter>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncSnapshotCounter>("fenced").expect("ref");
+        let timeout = Duration::from_secs(1);
+
+        assert_eq!(grain.call(5).await, Ok(5));
+        store.fence_bump_and_load(grain.key(), 1).expect("fence");
+        assert!(matches!(
+            host.passivate_grain_blocking(grain.key(), timeout),
+            Err(GrainError::StaleEpoch(_))
+        ));
+        assert_eq!(grain.call(1).await, Ok(1));
     }
 
     /// As [`super::sync_failed_passivation_keeps_serving`], for an async grain.

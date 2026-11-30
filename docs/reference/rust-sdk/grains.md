@@ -131,9 +131,11 @@ Available when `features = ["grains", "tokio"]` are active.
 - `fn on_passivate<'ctx>(ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
   invoked immediately before clean passivation or live migration freeze. Skipped
   when a zombie incarnation is evicted due to `StaleEpoch`, `MinorityPartition`,
-  or `LeaseExpired`. If it returns `Err`, or the passivation snapshot cannot be
-  written, the grain keeps running with its unsaved state and a blocking
-  passivation request returns the error; only a fenced activation stops.
+  or `LeaseExpired`. During passivation, if it returns `Err` or the passivation
+  snapshot cannot be written, the grain keeps running with its unsaved state
+  and a blocking passivation request returns the error; only an activation
+  whose own write was fenced stops. During a live migration freeze, an error
+  fails the move and stops the activation.
 - `fn on_reminder<'ctx>(reminder: ReminderDelivery, ctx: &'ctx GrainCtx<Self>) -> impl Future<Output = Result<(), GrainError>> + Send + use<'ctx, Self>`:
   invoked when a durable `ReminderId` fires. Returning `Err` leaves the reminder
   unacknowledged for retry.
