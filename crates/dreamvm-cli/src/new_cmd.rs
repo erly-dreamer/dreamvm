@@ -195,6 +195,8 @@ fn prepare_mixed_rust_sdk(path: &Path) -> Result<(), String> {
         &path.join("native/service"),
         &crate::init_cmd::bundled_source_root(2),
         &path.join(".dreamvm/source/dreamvm/Cargo.lock"),
+        // The template depends on `dreamvm` alone.
+        &crate::init_cmd::SDK_CRATES[..1],
     )
 }
 

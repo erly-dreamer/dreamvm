@@ -4295,11 +4295,6 @@ pub fn init_dreamvm_toml_in_dir(
     }
     let starter = generate_starter_dream_toml(project_root);
     UnifiedDreamToml::parse(&starter)?;
-    std::fs::write(&target_path, starter).map_err(|source| UnifiedConfigError::Io {
-        path: target_path.clone(),
-        source,
-    })?;
-
     let gitignore_path = project_root.join(".gitignore");
     let existing = if gitignore_path.exists() {
         std::fs::read_to_string(&gitignore_path).map_err(|source| UnifiedConfigError::Io {
@@ -4334,6 +4329,12 @@ pub fn init_dreamvm_toml_in_dir(
             source,
         })?;
     }
+    // The starter goes last: it is what makes a rerun refuse, so no earlier
+    // failure may leave it behind.
+    std::fs::write(&target_path, starter).map_err(|source| UnifiedConfigError::Io {
+        path: target_path.clone(),
+        source,
+    })?;
     Ok(target_path)
 }
 

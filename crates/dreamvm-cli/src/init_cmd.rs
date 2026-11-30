@@ -108,6 +108,7 @@ pub(crate) fn materialize_sdk_patches_for_existing_cargo(
             &project_root.join("native"),
             &bundled_source_root(1),
             &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
+            &sdk_patches_needed(&project_root.join("native"))?,
         )?;
     }
     if layout.has_root_cargo {
@@ -115,6 +116,7 @@ pub(crate) fn materialize_sdk_patches_for_existing_cargo(
             project_root,
             &bundled_source_root(0),
             &project_root.join(".dreamvm/source/dreamvm/Cargo.lock"),
+            &sdk_patches_needed(project_root)?,
         )?;
     }
     Ok(())
@@ -132,28 +134,27 @@ pub(crate) fn bundled_source_root(depth: usize) -> PathBuf {
 
 /// SDK crates a project can depend on, with the bundled directory under `crates/` that
 /// `[patch.crates-io]` points each at.
-const SDK_CRATES: [(&str, &str); 4] = [
+pub(crate) const SDK_CRATES: [(&str, &str); 4] = [
     ("dreamvm", "dreamvm"),
     ("dreamvm-liveview", "dreamvm-liveview"),
     ("dreamvm-test", "dreamvm-test"),
     ("rustler", "dreamvm-rustler-shim"),
 ];
 
-/// Adds `[patch.crates-io]` entries to `<cargo_dir>/.cargo/config.toml` pointing at
-/// `<source_root>/crates/...` for each SDK crate the project's manifests take from the registry,
-/// and seeds `Cargo.lock` from `bundled_lock` when absent.
+/// Adds `[patch.crates-io]` entries for `wanted` to `<cargo_dir>/.cargo/config.toml`, pointing at
+/// `<source_root>/crates/...`, and seeds `Cargo.lock` from `bundled_lock` when absent.
 ///
-/// An entry the config already has is the project's and is left as written, and the config's
-/// comments and layout are preserved: new entries are appended and the file is replaced in one
-/// rename.
+/// An entry the config already has is the project's and is left as written. The config is edited
+/// in place, so its comments and layout survive, and replaced in one rename. A lock another writer
+/// publishes first is kept.
 pub(crate) fn ensure_cargo_sdk_patch_config(
     cargo_dir: &Path,
     source_root: &Path,
     bundled_lock: &Path,
+    wanted: &[(&str, &str)],
 ) -> Result<(), String> {
-    let wanted = sdk_patches_needed(cargo_dir)?;
     if !wanted.is_empty() {
-        write_patch_entries(cargo_dir, source_root, &wanted)?;
+        write_patch_entries(cargo_dir, source_root, wanted)?;
     }
 
     let lock_path = cargo_dir.join("Cargo.lock");
@@ -164,8 +165,11 @@ pub(crate) fn ensure_cargo_sdk_patch_config(
             .map_err(|e| format!("cannot read {}: {e}", bundled_lock.display()))?;
         seed.write_all(&bundled)
             .map_err(|e| format!("cannot stage {}: {e}", lock_path.display()))?;
-        seed.persist(&lock_path)
-            .map_err(|e| format!("cannot write {}: {}", lock_path.display(), e.error))?;
+        match seed.persist_noclobber(&lock_path) {
+            Ok(_) => {}
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("cannot write {}: {}", lock_path.display(), e.error)),
+        }
     }
     Ok(())
 }
@@ -175,7 +179,17 @@ fn write_patch_entries(
     source_root: &Path,
     wanted: &[(&str, &str)],
 ) -> Result<(), String> {
+    use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
+
     let dot_cargo = cargo_dir.join(".cargo");
+    let legacy = dot_cargo.join("config");
+    if legacy.is_file() {
+        eprintln!(
+            "dreamvm init: warning: {} takes precedence over config.toml, so the SDK patches \
+             below will not apply until its settings move to config.toml",
+            legacy.display()
+        );
+    }
     std::fs::create_dir_all(&dot_cargo)
         .map_err(|e| format!("cannot create {}: {e}", dot_cargo.display()))?;
     let config_path = dot_cargo.join("config.toml");
@@ -185,58 +199,77 @@ fn write_patch_entries(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("cannot read {}: {e}", config_path.display())),
     };
-    let doc: toml::Table = match &existing {
-        Some(raw) => toml::from_str(raw)
-            .map_err(|e| format!("cannot parse {}: {e}", config_path.display()))?,
-        None => toml::Table::new(),
-    };
-    let patched = match doc.get("patch") {
-        None => None,
-        Some(toml::Value::Table(patch)) => match patch.get("crates-io") {
-            None => None,
-            Some(toml::Value::Table(crates_io)) => Some(crates_io),
-            Some(_) => {
-                return Err(format!(
-                    "`patch.crates-io` in {} must be a TOML table",
-                    config_path.display()
-                ));
-            }
-        },
-        Some(_) => {
-            return Err(format!(
-                "`patch` in {} must be a TOML table",
-                config_path.display()
-            ));
-        }
-    };
+    let mut doc: DocumentMut = existing
+        .as_deref()
+        .unwrap_or_default()
+        .parse()
+        .map_err(|e| format!("cannot parse {}: {e}", config_path.display()))?;
 
-    let mut text = existing.unwrap_or_else(|| {
-        "# Managed by `dreamvm` so `cargo check` and `rust-analyzer` resolve unpublished DREAM SDK crates.\n"
-            .to_owned()
-    });
-    let mut added = false;
+    let not_table =
+        |what: &str| format!("`{what}` in {} must be a TOML table", config_path.display());
+    // A table can be written as a `[header]` or inline; a child is added in the form its parent
+    // already uses, so the result stays valid TOML.
+    let mut changed = false;
     for (crate_name, subdir) in wanted {
-        if patched.is_some_and(|table| table.contains_key(*crate_name)) {
-            continue;
-        }
         let path = source_root
             .join("crates")
             .join(subdir)
             .display()
             .to_string();
-        if !text.ends_with('\n') {
-            text.push('\n');
+        let patch = doc
+            .as_item_mut()
+            .as_table_like_mut()
+            .expect("a document is a table")
+            .entry("patch")
+            .or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            });
+        let patch_inline = matches!(patch, Item::Value(_));
+        let patch_like = patch
+            .as_table_like_mut()
+            .ok_or_else(|| not_table("patch"))?;
+        let crates_io = patch_like.entry("crates-io").or_insert_with(|| {
+            if patch_inline {
+                Item::Value(Value::InlineTable(InlineTable::new()))
+            } else {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            }
+        });
+        let inline = matches!(crates_io, Item::Value(_));
+        let entries = crates_io
+            .as_table_like_mut()
+            .ok_or_else(|| not_table("patch.crates-io"))?;
+        if entries.contains_key(crate_name) {
+            continue;
         }
-        text.push_str(&format!(
-            "\n[patch.crates-io.{crate_name}]\npath = {}\n",
-            toml::Value::String(path)
-        ));
-        added = true;
+        let entry = if inline {
+            let mut spec = InlineTable::new();
+            spec.insert("path", Value::from(path));
+            Item::Value(Value::InlineTable(spec))
+        } else {
+            let mut spec = Table::new();
+            spec.insert("path", toml_edit::value(path));
+            spec.decor_mut().set_prefix("\n");
+            Item::Table(spec)
+        };
+        entries.insert(crate_name, entry);
+        changed = true;
     }
-    if !added {
+    if !changed {
         return Ok(());
     }
 
+    let mut text = doc.to_string();
+    if existing.is_none() {
+        text.insert_str(
+            0,
+            "# Managed by `dreamvm` so `cargo check` and `rust-analyzer` resolve unpublished DREAM SDK crates.\n",
+        );
+    }
     let mut staged = tempfile::NamedTempFile::new_in(&dot_cargo)
         .map_err(|e| format!("cannot stage {}: {e}", config_path.display()))?;
     staged
@@ -248,24 +281,36 @@ fn write_patch_entries(
     Ok(())
 }
 
-/// The SDK crates whose registry dependency needs a patch: those the project's manifests depend on
-/// by version, or `dreamvm` alone when they depend on no SDK crate yet. A crate taken by `path`
-/// needs none.
+/// The SDK crates whose registry dependency needs a patch: those any member of the Cargo
+/// workspace at `cargo_dir` depends on from the registry, or `dreamvm` alone when no member
+/// depends on an SDK crate yet. A crate taken by `path` or `git` needs none. Cargo itself reports
+/// the members and their dependencies, so globs, implicit path members and every dependency
+/// spelling are read as Cargo reads them.
 fn sdk_patches_needed(cargo_dir: &Path) -> Result<Vec<(&'static str, &'static str)>, String> {
-    let mut by_registry = BTreeSet::new();
+    let manifest = cargo_dir.join("Cargo.toml");
+    let metadata = cargo_metadata::MetadataCommand::new()
+        .manifest_path(&manifest)
+        .no_deps()
+        .exec()
+        .map_err(|e| {
+            format!(
+                "cannot read the Cargo workspace at {}: {e}",
+                manifest.display()
+            )
+        })?;
     let mut any_sdk = false;
-    let manifests = workspace_manifests(cargo_dir)?;
-    let workspace_deps = manifests
-        .first()
-        .and_then(|root| root.get("workspace"))
-        .and_then(|w| w.get("dependencies"))
-        .and_then(toml::Value::as_table);
-    for manifest in &manifests {
-        for (name, from_registry) in sdk_dependencies_of(manifest, workspace_deps) {
-            any_sdk = true;
-            if from_registry {
-                by_registry.insert(name);
-            }
+    let mut by_registry = BTreeSet::new();
+    for dependency in metadata.packages.iter().flat_map(|p| &p.dependencies) {
+        let Some((name, _)) = SDK_CRATES.iter().find(|(name, _)| *name == dependency.name) else {
+            continue;
+        };
+        any_sdk = true;
+        let registry = dependency
+            .source
+            .as_ref()
+            .is_some_and(|s| s.repr.starts_with("registry+") || s.repr.starts_with("sparse+"));
+        if registry {
+            by_registry.insert(*name);
         }
     }
     if !any_sdk {
@@ -275,104 +320,6 @@ fn sdk_patches_needed(cargo_dir: &Path) -> Result<Vec<(&'static str, &'static st
         .into_iter()
         .filter(|(name, _)| by_registry.contains(name))
         .collect())
-}
-
-/// The parsed `Cargo.toml` in `cargo_dir` and in each of its workspace members, per its
-/// `[workspace] members` and `exclude`. A missing root manifest has no dependencies.
-fn workspace_manifests(cargo_dir: &Path) -> Result<Vec<toml::Table>, String> {
-    let read = |path: &Path| -> Result<Option<toml::Table>, String> {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => toml::from_str(&raw)
-                .map(Some)
-                .map_err(|e| format!("cannot parse {}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-        }
-    };
-    let root_path = cargo_dir.join("Cargo.toml");
-    let Some(root) = read(&root_path)? else {
-        return Ok(Vec::new());
-    };
-    let strings = |key: &str| -> Vec<String> {
-        root.get("workspace")
-            .and_then(|w| w.get(key))
-            .and_then(toml::Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let excluded: Vec<PathBuf> = strings("exclude")
-        .iter()
-        .map(|dir| cargo_dir.join(dir).join("Cargo.toml"))
-        .collect();
-    let mut members = Vec::new();
-    for pattern in strings("members") {
-        for manifest in crate::build_cmd::expand_workspace_member(cargo_dir, &pattern)
-            .map_err(|e| e.to_string())?
-        {
-            if manifest != root_path && !excluded.contains(&manifest) {
-                members.extend(read(&manifest)?);
-            }
-        }
-    }
-    members.insert(0, root);
-    Ok(members)
-}
-
-/// Each SDK crate `manifest` depends on, and whether that dependency resolves from the registry
-/// (no `path` or `git`). Reads `dependencies`, `dev-dependencies` and `build-dependencies`, plain
-/// and under `[target.*]`, through `package =` renames and `{ workspace = true }` entries resolved
-/// against the root's `[workspace.dependencies]`.
-fn sdk_dependencies_of(
-    manifest: &toml::Table,
-    workspace_deps: Option<&toml::Table>,
-) -> Vec<(&'static str, bool)> {
-    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
-    let targets = manifest
-        .get("target")
-        .and_then(toml::Value::as_table)
-        .into_iter()
-        .flat_map(|targets| targets.values().filter_map(toml::Value::as_table));
-    let tables: Vec<&toml::Table> = std::iter::once(manifest)
-        .chain(targets)
-        .flat_map(|scope| KINDS.iter().filter_map(|kind| scope.get(*kind)))
-        .filter_map(toml::Value::as_table)
-        .collect();
-
-    let mut found = Vec::new();
-    for (key, spec) in tables.into_iter().flatten() {
-        let mut spec = spec.as_table();
-        let mut package = key.as_str();
-        if spec
-            .and_then(|t| t.get("workspace"))
-            .and_then(toml::Value::as_bool)
-            == Some(true)
-        {
-            let inherited = workspace_deps.and_then(|deps| deps.get(key));
-            // The workspace entry names the crate and where it comes from.
-            package = inherited
-                .and_then(|v| v.as_table())
-                .and_then(|t| t.get("package"))
-                .and_then(toml::Value::as_str)
-                .unwrap_or(package);
-            spec = inherited.and_then(toml::Value::as_table);
-        } else if let Some(renamed) = spec
-            .and_then(|t| t.get("package"))
-            .and_then(toml::Value::as_str)
-        {
-            package = renamed;
-        }
-        if let Some((name, _)) = SDK_CRATES.iter().find(|(name, _)| *name == package) {
-            let local = spec.is_some_and(|t| t.contains_key("path") || t.contains_key("git"));
-            found.push((*name, !local));
-        }
-    }
-    found
 }
 
 pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<(), String> {
@@ -405,32 +352,47 @@ pub(crate) fn ensure_gitignore_line(project_root: &Path, entry: &str) -> Result<
 mod tests {
     use super::*;
 
-    const REGISTRY_DEPS: &str = "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\
-         [dependencies]\ndreamvm = \"=0.1.0-dev\"\n";
+    const DREAMVM: [(&str, &str); 1] = [SDK_CRATES[0]];
 
     fn project(manifest: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let native = dir.path().join("native");
-        std::fs::create_dir_all(&native).unwrap();
+        std::fs::create_dir_all(native.join("src")).unwrap();
+        std::fs::write(native.join("src/lib.rs"), "").unwrap();
         std::fs::write(native.join("Cargo.toml"), manifest).unwrap();
         let lock = dir.path().join("bundled.lock");
         std::fs::write(&lock, "# lock\n").unwrap();
         (dir, native, lock)
     }
 
+    fn package(deps: &str) -> String {
+        format!("[workspace]\n[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n{deps}")
+    }
+
+    fn config(native: &Path) -> String {
+        std::fs::read_to_string(native.join(".cargo/config.toml")).unwrap()
+    }
+
     fn patches(native: &Path) -> toml::Table {
-        let config: toml::Table =
-            toml::from_str(&std::fs::read_to_string(native.join(".cargo/config.toml")).unwrap())
-                .unwrap();
-        config["patch"]["crates-io"].as_table().unwrap().clone()
+        let table: toml::Table = toml::from_str(&config(native)).unwrap();
+        table["patch"]["crates-io"].as_table().unwrap().clone()
+    }
+
+    fn wanted_for(manifest: &str) -> Vec<&'static str> {
+        let (_dir, native, _lock) = project(manifest);
+        sdk_patches_needed(&native)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect()
     }
 
     #[test]
     fn sdk_patch_paths_join_components_under_the_bundled_source() {
-        let (_dir, native, lock) = project(REGISTRY_DEPS);
+        let (_dir, native, lock) = project(&package("[dependencies]\ndreamvm = \"=0.1.0-dev\"\n"));
         let root = bundled_source_root(1);
         assert_eq!(root, Path::new("../.dreamvm/source/dreamvm"));
-        ensure_cargo_sdk_patch_config(&native, &root, &lock).unwrap();
+        ensure_cargo_sdk_patch_config(&native, &root, &lock, &DREAMVM).unwrap();
         assert_eq!(
             patches(&native)["dreamvm"]["path"].as_str(),
             Some(
@@ -449,97 +411,173 @@ mod tests {
 
     #[test]
     fn an_existing_patch_entry_and_the_config_comments_survive() {
-        let (_dir, native, lock) = project(REGISTRY_DEPS);
+        let (_dir, native, lock) = project(&package(""));
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
-        let mine = "# my config\n[patch.crates-io]\ndreamvm = { path = \"/mine\", package = \"dreamvm\" }\n";
+        let mine = "# my config\n[patch.crates-io]\ndreamvm = { path = \"/mine\" }\n";
         std::fs::write(native.join(".cargo/config.toml"), mine).unwrap();
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(native.join(".cargo/config.toml")).unwrap(),
-            mine
-        );
+        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
+        assert_eq!(config(&native), mine);
     }
 
     #[test]
     fn a_sibling_patch_is_added_beside_existing_config_text() {
-        let (_dir, native, lock) = project(
-            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\
-             [dependencies]\ndreamvm = \"=0.1.0-dev\"\nrustler = \"0.37\"\n",
-        );
+        let (_dir, native, lock) = project(&package(""));
         std::fs::create_dir_all(native.join(".cargo")).unwrap();
         let mine = "# keep me\n[patch.crates-io]\ndreamvm = { path = \"/mine\" }\n";
         std::fs::write(native.join(".cargo/config.toml"), mine).unwrap();
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock).unwrap();
-        let text = std::fs::read_to_string(native.join(".cargo/config.toml")).unwrap();
-        assert!(text.starts_with(mine), "{text}");
+        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &SDK_CRATES)
+            .unwrap();
+        assert!(config(&native).starts_with(mine), "{}", config(&native));
         let table = patches(&native);
         assert_eq!(table["dreamvm"]["path"].as_str(), Some("/mine"));
-        assert!(table.contains_key("rustler"), "{text}");
+        assert!(table.contains_key("rustler"));
     }
 
     #[test]
-    fn an_sdk_dependency_by_path_needs_no_patch_but_still_gets_a_lock() {
-        let (_dir, native, lock) = project(
-            "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\n\
-             [dependencies]\ndreamvm = { path = \"../.dreamvm/source/dreamvm/crates/dreamvm\" }\n",
+    fn an_inline_patch_table_stays_valid_toml() {
+        for existing in [
+            "patch = { crates-io = {} }\n",
+            "patch = {}\n",
+            "[patch]\ncrates-io = { other = { path = \"/o\" } }\n",
+            "[patch.crates-io]\n",
+        ] {
+            let (_dir, native, lock) = project(&package(""));
+            std::fs::create_dir_all(native.join(".cargo")).unwrap();
+            std::fs::write(native.join(".cargo/config.toml"), existing).unwrap();
+            ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM)
+                .unwrap_or_else(|e| panic!("{existing:?}: {e}"));
+            assert!(
+                patches(&native)["dreamvm"]["path"].as_str().is_some(),
+                "{existing:?} -> {}",
+                config(&native)
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_that_is_not_a_table_is_an_error_and_leaves_the_config_alone() {
+        let (_dir, native, lock) = project(&package(""));
+        std::fs::create_dir_all(native.join(".cargo")).unwrap();
+        std::fs::write(native.join(".cargo/config.toml"), "patch = 1\n").unwrap();
+        let error =
+            ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM)
+                .unwrap_err();
+        assert!(error.contains("`patch`"), "{error}");
+        assert_eq!(config(&native), "patch = 1\n");
+    }
+
+    #[test]
+    fn a_lock_another_writer_published_is_kept() {
+        let (_dir, native, lock) = project(&package(""));
+        std::fs::write(native.join("Cargo.lock"), "# theirs\n").unwrap();
+        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(native.join("Cargo.lock")).unwrap(),
+            "# theirs\n"
         );
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock).unwrap();
-        assert!(!native.join(".cargo/config.toml").exists());
-        assert!(native.join("Cargo.lock").is_file());
-    }
-
-    #[test]
-    fn a_descriptive_mention_is_not_a_dependency() {
-        let (_dir, native, lock) = project(
-            "[package]\nname = \"rustler-notes\"\nversion = \"0.1.0\"\n\
-             description = \"dreamvm-test helpers\"\n\
-             [dependencies]\nrustler = \"0.37\"\n",
-        );
-        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock).unwrap();
-        let table = patches(&native);
-        assert_eq!(table.keys().collect::<Vec<_>>(), ["rustler"]);
-    }
-
-    #[test]
-    fn workspace_members_beyond_three_levels_choose_the_patches() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let deep = root.join("crates/a/b/c/d");
-        std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/a/b/c/d\"]\n",
-        )
-        .unwrap();
-        std::fs::write(
-            deep.join("Cargo.toml"),
-            "[package]\nname = \"deep\"\nversion = \"0.1.0\"\n\
-             [dev-dependencies]\ndreamvm-test = \"=0.1.0-dev\"\n",
-        )
-        .unwrap();
-        let unrelated = root.join("other");
-        std::fs::create_dir_all(&unrelated).unwrap();
-        std::fs::write(
-            unrelated.join("Cargo.toml"),
-            "[package]\nname = \"other\"\nversion = \"0.1.0\"\n[dependencies]\nrustler = \"1\"\n",
-        )
-        .unwrap();
-        let lock = root.join("bundled.lock");
-        std::fs::write(&lock, "").unwrap();
-        ensure_cargo_sdk_patch_config(root, &bundled_source_root(0), &lock).unwrap();
-        assert_eq!(patches(root).keys().collect::<Vec<_>>(), ["dreamvm-test"]);
     }
 
     #[test]
     fn a_missing_bundled_lock_is_an_error() {
-        let (dir, native, _lock) = project(REGISTRY_DEPS);
+        let (dir, native, _lock) = project(&package(""));
         let error = ensure_cargo_sdk_patch_config(
             &native,
             &bundled_source_root(1),
             &dir.path().join("absent.lock"),
+            &[],
         )
         .unwrap_err();
         assert!(error.contains("absent.lock"), "{error}");
         assert!(!native.join("Cargo.lock").exists());
+    }
+
+    #[test]
+    fn an_sdk_dependency_by_path_needs_no_patch() {
+        let (dir, native, _lock) = project(&package(
+            "[dependencies]\ndreamvm = { path = \"../.dreamvm/source/dreamvm/crates/dreamvm\" }\n",
+        ));
+        let sdk = dir.path().join(".dreamvm/source/dreamvm/crates/dreamvm");
+        std::fs::create_dir_all(sdk.join("src")).unwrap();
+        std::fs::write(sdk.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            sdk.join("Cargo.toml"),
+            "[package]\nname = \"dreamvm\"\nversion = \"0.1.0-dev\"\n",
+        )
+        .unwrap();
+        let wanted = sdk_patches_needed(&native).unwrap();
+        assert!(wanted.is_empty(), "{wanted:?}");
+    }
+
+    #[test]
+    fn a_descriptive_mention_is_not_a_dependency() {
+        let wanted = wanted_for(&package(
+            "description = \"dreamvm-test helpers\"\n[dependencies]\nrustler = \"0.37\"\n",
+        ));
+        assert_eq!(wanted, ["rustler"]);
+    }
+
+    #[test]
+    fn the_2021_dev_dependencies_spelling_and_renames_are_read() {
+        let wanted = wanted_for(&package(
+            "[dev_dependencies]\ndreamvm-test = \"=0.1.0-dev\"\n\
+             [dependencies]\nsdk = { package = \"dreamvm\", version = \"=0.1.0-dev\" }\n",
+        ));
+        assert_eq!(wanted, ["dreamvm", "dreamvm-test"]);
+    }
+
+    #[test]
+    fn no_sdk_dependency_yet_patches_dreamvm_alone() {
+        assert_eq!(wanted_for(&package("")), ["dreamvm"]);
+    }
+
+    #[test]
+    fn globbed_and_implicit_path_members_are_workspace_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let member = |path: &str, deps: &str| {
+            let dir = root.join(path);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+            let name = path.replace('/', "_");
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}"),
+            )
+            .unwrap();
+        };
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"members/sdk-*\", \"crates/a/b/c/d\"]\n\
+             [package]\nname = \"top\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nimplicit = { path = \"implicit\" }\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        member("members/sdk-one", "[dependencies]\nrustler = \"0.37\"\n");
+        member(
+            "crates/a/b/c/d",
+            "[dev-dependencies]\ndreamvm-test = \"=0.1.0-dev\"\n",
+        );
+        member(
+            "implicit",
+            "[dependencies]\ndreamvm-liveview = \"=0.1.0-dev\"\n",
+        );
+        member("unrelated", "[dependencies]\ndreamvm = \"=0.1.0-dev\"\n");
+        let names: Vec<_> = sdk_patches_needed(root)
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["dreamvm-liveview", "dreamvm-test", "rustler"]);
+    }
+
+    #[test]
+    fn a_legacy_cargo_config_does_not_stop_the_new_one_being_written() {
+        let (_dir, native, lock) = project(&package(""));
+        std::fs::create_dir_all(native.join(".cargo")).unwrap();
+        std::fs::write(native.join(".cargo/config"), "").unwrap();
+        ensure_cargo_sdk_patch_config(&native, &bundled_source_root(1), &lock, &DREAMVM).unwrap();
+        assert!(patches(&native).contains_key("dreamvm"));
     }
 }

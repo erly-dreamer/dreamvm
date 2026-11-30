@@ -780,10 +780,7 @@ pub(crate) fn discover_rust_crates(
     Ok(())
 }
 
-pub(crate) fn expand_workspace_member(
-    base: &Path,
-    pattern: &str,
-) -> Result<Vec<PathBuf>, BuildError> {
+fn expand_workspace_member(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, BuildError> {
     if let Some(prefix) = pattern.strip_suffix("/*") {
         let dir = if prefix.is_empty() {
             base.to_path_buf()

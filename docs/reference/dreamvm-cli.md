@@ -55,9 +55,12 @@ directory, writes a starter `dreamvm.toml`, and adds `/dreamvm.local.toml`,
 project (`native/Cargo.toml` or a root `Cargo.toml`) and this `dreamvm` carries
 its bundled DREAM source (the default build), it also extracts that source to
 `.dreamvm/source`, adds `.cargo/config.toml` `[patch.crates-io]` entries for the
-SDK crates the workspace's members depend on by version, and seeds a missing
+SDK crates the workspace's members depend on by version (read through
+`cargo metadata`, so `cargo` must be on `PATH`), and seeds a missing
 `Cargo.lock`, so `rust-analyzer` and `cargo check` work immediately. Existing
-patch entries and config comments are left as written. Cargo setup runs first
+patch entries and config comments are left as written, and a legacy
+`.cargo/config` beside the generated file draws a warning because Cargo reads
+it first. Cargo setup runs first
 and `dreamvm.toml` is written last, so a failed run can simply be repeated.
 `dreamvm init` is never interactive, and it refuses to overwrite an existing
 `dreamvm.toml` unless `--force` is passed.
