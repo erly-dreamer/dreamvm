@@ -18,8 +18,11 @@
 //! `<<"..."/utf8>>`.
 //!
 //! `depth` mirrors OTP's `D`: `< 0` is unlimited and uses explicit
-//! continuation frames; a non-negative caller-selected depth retains OTP's
-//! bounded recursive countdown and prints `...` when it reaches `1`.
+//! continuation frames. A positive caller-selected depth follows OTP's
+//! countdown: each element of a compound term is written one level deeper,
+//! a compound term reached at depth `1` abbreviates (`[...]`, `{...}`,
+//! `<<...>>`), elements past the countdown collapse to `...`, and an atomic
+//! term prints in full at any depth above `0`. Depth `0` prints `...`.
 //!
 //! References: `io_lib.erl::write1/4`, `write_tail/4`, `write_tuple/5`,
 //! `write_map/4`, `write_binary/3`, `printable_latin1_list/1`,
@@ -35,9 +38,11 @@ use super::float::fwrite_g_shortest;
 /// The printable-character range that decides which codepoints `~p`/`~tp`
 /// treat as part of a string (rendered `"..."`) versus a raw integer list.
 ///
-/// Mirrors OTP's `io:printable_range/0` (set by the `+pc` emulator flag,
-/// `erl(1)`). The default is `Latin1`; `Unicode` is only reachable when the
-/// emulator is started with `+pc unicode`. Per OTP's `io_lib_pretty.erl`
+/// Mirrors OTP's `io:printable_range/0`, which an OTP node takes from the
+/// `+pc` emulator flag (`erl(1)`) and which defaults to latin1. A Rust caller
+/// selects either variant per call, as with
+/// [`format_with_printable_range`](super::format_with_printable_range); the
+/// default is `Latin1`. Per OTP's `io_lib_pretty.erl`
 /// routing the range is consulted *only* by the `t`-modified controls
 /// (`~tp`/`~tP`); plain `~p`/`~P` are always Latin1 (the fold lives in the
 /// crate-private `print_single_line` entry point).
@@ -373,10 +378,13 @@ enum RenderFrame<'a> {
         child_depth: i32,
         pretty: bool,
     },
+    /// `depth` counts down across the fields as OTP's `write_record_1/5`
+    /// and `print_length_native_record_fields/8` do: a field reached at
+    /// depth `1` collapses the rest to `...`.
     NativeRecord {
         fields: &'a [(erly_symbols::Atom, Term)],
         next: usize,
-        child_depth: i32,
+        depth: i32,
         unicode: bool,
     },
 }
@@ -500,17 +508,22 @@ impl<'a> RenderFrame<'a> {
             Self::NativeRecord {
                 fields,
                 next,
-                child_depth,
+                depth,
                 unicode,
             } => {
                 if let Some((field, value)) = fields.get(*next) {
                     if *next != 0 {
                         out.push(',');
                     }
+                    if *depth == 1 {
+                        out.push_str("...}");
+                        return None;
+                    }
                     push_atom(out, field.as_str(), *unicode);
                     out.push_str(" = ");
                     *next += 1;
-                    Some((value, *child_depth))
+                    *depth = child_depth(*depth);
+                    Some((value, *depth))
                 } else {
                     out.push('}');
                     None
@@ -624,14 +637,22 @@ fn begin_compound<'a>(
             out.push(':');
             push_atom(out, record.name.as_str(), mode.unicode());
             out.push('{');
-            if depth == 1 {
-                out.push_str("...}");
+            if record.fields.is_empty() {
+                out.push('}');
                 return None;
             }
+            // Write mode counts the fields down from the record's own depth
+            // (`io_lib:write_record_1/5`). Pretty mode starts one level
+            // deeper (`io_lib_pretty:print_length_native_record/7`), except
+            // at depth 1, where it delegates to `io_lib:write/2`.
+            let depth = match mode {
+                Mode::Print { .. } if depth != 1 => child_depth(depth),
+                _ => depth,
+            };
             Some(RenderFrame::NativeRecord {
                 fields: &record.fields,
                 next: 0,
-                child_depth: child_depth(depth),
+                depth,
                 unicode: mode.unicode(),
             })
         }
@@ -712,7 +733,7 @@ fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode<'_>) {
             out.push(',');
         }
         push_i64(out, i64::from(*b));
-        d -= 1;
+        d = child_depth(d);
     }
     out.push_str(">>");
 }
@@ -747,7 +768,7 @@ fn write_bit_binary(out: &mut String, bb: &crate::BitBinary, depth: i32) {
         }
         first = false;
         push_i64(out, i64::from(*b));
-        d -= 1;
+        d = child_depth(d);
     }
     if let Some(byte) = last {
         if d == 1 {

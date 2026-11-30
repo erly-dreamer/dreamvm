@@ -1514,3 +1514,74 @@ fn tp_under_the_unicode_range_renders_cjk_binary_text() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Native-record depth. Expected strings are `io_lib:format/2` results on the
+// pinned OTP for `-record #empty{}.` and `-record #vec{x, y, z}.` in module
+// `wprobe`, with `#vec{x = 1, y = {a,b}, z = [1,2,3]}`.
+// ---------------------------------------------------------------------------
+
+fn native_record(name: &str, fields: Vec<(&str, Term)>) -> Term {
+    let atom = |s: &str| erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap();
+    Term::native_record(erly_etf::NativeRecord {
+        module: atom("wprobe"),
+        name: atom(name),
+        is_exported: false,
+        fields: fields.into_iter().map(|(f, v)| (atom(f), v)).collect(),
+    })
+}
+
+#[test]
+fn native_record_fields_count_down_the_depth() {
+    let empty = native_record("empty", vec![]);
+    let vec_record = native_record(
+        "vec",
+        vec![
+            ("x", Term::SmallInteger(1)),
+            ("y", Term::Tuple(vec![atom("a"), atom("b")])),
+            (
+                "z",
+                Term::List {
+                    elements: vec![
+                        Term::SmallInteger(1),
+                        Term::SmallInteger(2),
+                        Term::SmallInteger(3),
+                    ],
+                    tail: Box::new(Term::Nil),
+                },
+            ),
+        ],
+    );
+    for depth in 1..=5 {
+        for control in ["~W", "~P"] {
+            assert_eq!(
+                format(control, &[empty.clone(), Term::Integer(depth)]).unwrap(),
+                "#wprobe:empty{}",
+                "{control} depth {depth}"
+            );
+        }
+    }
+    for (depth, write, print) in [
+        (1, "#wprobe:vec{...}", "#wprobe:vec{...}"),
+        (2, "#wprobe:vec{x = 1,...}", "#wprobe:vec{...}"),
+        (
+            3,
+            "#wprobe:vec{x = 1,y = {...},...}",
+            "#wprobe:vec{x = 1,...}",
+        ),
+        (
+            4,
+            "#wprobe:vec{x = 1,y = {a,...},z = [...]}",
+            "#wprobe:vec{x = 1,y = {...},...}",
+        ),
+        (
+            5,
+            "#wprobe:vec{x = 1,y = {a,b},z = [1|...]}",
+            "#wprobe:vec{x = 1,y = {a,...},z = [...]}",
+        ),
+    ] {
+        let args = [vec_record.clone(), Term::Integer(depth)];
+        assert_eq!(format("~W", &args).unwrap(), write, "~W depth {depth}");
+        assert_eq!(format("~P", &args).unwrap(), print, "~P depth {depth}");
+    }
+}
