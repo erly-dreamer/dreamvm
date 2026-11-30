@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-30T10:43:44Z"
-git_commit       = "f77c8642ea46ba126890b632b737f9718201a207"
+generated_at     = "2026-11-30T11:08:35Z"
+git_commit       = "fa97bf6d865dbd9be15b0be47475615c25198b27"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -143,7 +143,7 @@ jit_callext_a = "191582f779ea58f1c3d3c3c7c46bb951a53daf8efd11479cd04511c126a425e
 jit_callext_b = "fcc1190c5e807239c26e5af4ca4933d0bfc6531f2e0b933bc7fd83b42b63836d"
 jit_callext_native_a = "9c16bfc6d857fafff18e803a07ef6ff67f8db61e04e9c66f727e400d58e1bb7a"
 jit_callext_native_drv = "23d61608e452e2c440eee62ee1d87c43f549610c87f5c9a04e47b189d418a279"
-jit_heap_exit_call_args = "21d6470ea012e4820b61873d69e49cfadf552574405d4e3a522a1b1349af5586"
+jit_heap_exit_call_args = "f7b6817044e95277766db76b3f1de7831261a64d483c9530e61a60447c0ab04c"
 jit_machine_child = "a88e9a2ecca21cc16b93b770bd626ab0b423ba45bc0f44b3d71d62708251bb4f"
 jit_slot_callee = "01edad42ea480a451420f6d7f4e78299a2ca2e7c1fab98f50fba2ad7a5b00e55"
 jit_slot_caller = "de63c2df83114925939519deab0588dbd470a385a169d4358277e44f95fb64ac"

@@ -10,8 +10,8 @@
 %% wrap_all/1 mirrors the comprehension's compiled shape (pending cons across
 %% a same-module call, body recursion). check/2 drives it hot (the JIT
 %% hotness threshold is single-digit) and long enough that heap checks fail
-%% at many different instruction offsets, then verifies every element is
-%% exactly single-wrapped.
+%% at many different instruction offsets, then verifies the result has one
+%% exactly single-wrapped element per input element.
 -module(jit_heap_exit_call_args).
 -export([check/2, wrap_all/1, wrap/1, warm/1]).
 
@@ -34,10 +34,11 @@ check(0, _Len) ->
 check(Rounds, Len) ->
     L = lists:duplicate(Len, alias),
     case bad_elem(wrap_all(L), 0) of
-        none -> check(Rounds - 1, Len);
+        {none, Len} -> check(Rounds - 1, Len);
+        {none, Got} -> {wrong_length, Got, Len};
         Bad -> Bad
     end.
 
-bad_elem([], _I) -> none;
+bad_elem([], I) -> {none, I};
 bad_elem([{c, atom, [alias], unknown} | T], I) -> bad_elem(T, I + 1);
 bad_elem([E | _], I) -> {bug, I, E}.
