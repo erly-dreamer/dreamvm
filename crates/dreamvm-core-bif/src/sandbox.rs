@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 
 use crate::registry::CoreBifRegistry;
 
-/// Bit index (`1023`, `words[15] & (1 << 63)`) in [`BifVisibilityMask`] gating dynamic/external
-/// BIF slots (`>= 1023`, `DEV_DYNAMIC_BIF_BASE`, `EXT_PROVIDER_BASE`).
+/// Bit index (`1023`, `words[15] & (1 << 63)`) in [`BifVisibilityMask`] gating dynamic BIF
+/// slots (`>= 1023`, including the `dreamvm dev` slots).
 pub const BIF_VISIBILITY_DYNAMIC_BIT: usize = 1023;
 
 /// Maximum static `CoreBifRegistry` slot index represented by dedicated bits (`0..1023`).
@@ -95,7 +95,7 @@ impl SandboxSurface {
 /// Exact `128 B` (`[u64; 16]`) per-VM BIF visibility bitmap over all `CoreBifRegistry` slots.
 ///
 /// - Bits `0..1023` map `1:1` to static `CoreBifRegistry` slots.
-/// - Bit `1023` (`words[15] & (1 << 63)`) gates dynamic/external slots (`>= 1023`).
+/// - Bit `1023` (`words[15] & (1 << 63)`) gates dynamic slots (`>= 1023`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct BifVisibilityMask {
@@ -149,7 +149,7 @@ impl BifVisibilityMask {
         Self { words: [0u64; 16] }
     }
 
-    /// Full visibility mask (allows every static and dynamic/external slot).
+    /// Full visibility mask (allows every static and dynamic slot).
     #[inline]
     #[must_use]
     pub const fn all_allowed() -> Self {
@@ -210,13 +210,13 @@ impl BifVisibilityMask {
         }
     }
 
-    /// Enables dynamic/external BIF slots (`>= 1023`).
+    /// Enables dynamic BIF slots (`>= 1023`).
     #[inline]
     pub fn allow_dynamic(&mut self) {
         self.words[15] |= 1u64 << 63;
     }
 
-    /// Disables dynamic/external BIF slots (`>= 1023`).
+    /// Disables dynamic BIF slots (`>= 1023`).
     #[inline]
     pub fn deny_dynamic(&mut self) {
         self.words[15] &= !(1u64 << 63);

@@ -735,21 +735,6 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
     },
 ];
 
-pub const EXT_PROVIDER_BASE: usize = 0x4000_0000;
-
-/// Optional external BIF provider hook for long-tail stateless, yielding, or sync-trap BIFs
-/// that a crate outside the registry resolves.
-#[derive(Clone, Copy)]
-pub struct ExternalBifProvider {
-    pub resolve: fn(module: &str, name: &str, arity: u8, include_private: bool) -> Option<u32>,
-    pub call: for<'ctx, 'call, 'vm> fn(
-        ext_idx: u32,
-        env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-        args: &[BifVal<'call>],
-    ) -> BifRet<'call>,
-    pub has_module: fn(module: &str) -> bool,
-}
-
 static INVENTORY_CORE_BIFS: LazyLock<Vec<&'static CoreBifRegistration>> = LazyLock::new(|| {
     let mut list: Vec<&'static CoreBifRegistration> =
         inventory::iter::<CoreBifRegistration>.into_iter().collect();
@@ -793,10 +778,8 @@ static PUBLIC_CORE_BIF_INDEX: LazyLock<HashMap<(&'static str, &'static str, u8),
 static ALL_CORE_BIF_INDEX: LazyLock<HashMap<(&'static str, &'static str, u8), usize>> =
     LazyLock::new(|| build_core_bif_index(true));
 
-static EXTERNAL_BIF_PROVIDER: OnceLock<ExternalBifProvider> = OnceLock::new();
-
 /// Slot base reserved for dynamically added `dreamvm dev` `#[bif]` / `#[rustler::nif]` entries
-/// (`ADR 0066`). Kept disjoint from static tables and `EXT_PROVIDER_BASE` (`1 << 24`).
+/// (`ADR 0066`). Kept above every static table slot.
 const DEV_DYNAMIC_BIF_BASE: usize = 1 << 22;
 
 #[derive(Clone, Copy)]
@@ -1315,9 +1298,6 @@ static STATIC_ADAPTIVE_SLOTS: LazyLock<Box<[AdaptiveBifSlot]>> = LazyLock::new(|
     vec.into_boxed_slice()
 });
 
-static EXT_ADAPTIVE_SLOTS: LazyLock<std::sync::RwLock<HashMap<u32, Arc<AdaptiveBifSlot>>>> =
-    LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
-
 static HAS_DEV_BIF_OVERRIDES: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static DEV_BIF_TABLE: LazyLock<std::sync::RwLock<DevBifTable>> =
@@ -1334,11 +1314,6 @@ pub struct DevCrateBifSummary {
 pub struct CoreBifRegistry;
 
 impl CoreBifRegistry {
-    /// Installs an optional fallback BIF provider (idempotent after first installation).
-    pub fn register_external_provider(provider: ExternalBifProvider) {
-        let _ = EXTERNAL_BIF_PROVIDER.set(provider);
-    }
-
     /// Atomically installs or updates a `#[bif]` / `#[rustler::nif]` entry from a `dreamvm dev`
     /// `cdylib` generation (`ADR 0066`), returning its stable dispatch `slot`.
     ///
@@ -1472,11 +1447,6 @@ impl CoreBifRegistry {
                 return Some(slot);
             }
         }
-        if let Some(ext) = EXTERNAL_BIF_PROVIDER.get()
-            && let Some(ext_idx) = (ext.resolve)(module, name, arity, include_private)
-        {
-            return Some(EXT_PROVIDER_BASE + ext_idx as usize);
-        }
         None
     }
 
@@ -1580,9 +1550,6 @@ impl CoreBifRegistry {
                     let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
                     table.dynamic_entries.iter().any(|e| e.module == module)
                 })
-            || EXTERNAL_BIF_PROVIDER
-                .get()
-                .is_some_and(|ext| (ext.has_module)(module))
     }
 
     /// Total number of static slots across `CORE_BIF_TABLE`, `CONTRIB_CORE_BIFS`, and
@@ -1620,15 +1587,10 @@ impl CoreBifRegistry {
     /// Resolves `(module, function, arity)` metadata for `slot`.
     #[must_use]
     pub fn slot_mfa(slot: usize) -> Option<(&'static str, &'static str, u8)> {
-        if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
+        if slot >= DEV_DYNAMIC_BIF_BASE {
             let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
             let e = table.dynamic_entries.get(slot - DEV_DYNAMIC_BIF_BASE)?;
             return Some((e.module, e.function, e.arity));
-        }
-        if slot >= EXT_PROVIDER_BASE {
-            EXTERNAL_BIF_PROVIDER.get()?;
-            let _ = u32::try_from(slot - EXT_PROVIDER_BASE).ok()?;
-            return Some(("<external>", "<bif>", 0));
         }
         if let Some(e) = CORE_BIF_TABLE.get(slot) {
             return Some((e.module, e.name, e.arity));
@@ -1647,7 +1609,7 @@ impl CoreBifRegistry {
         if let Some(s) = STATIC_ADAPTIVE_SLOTS.get(slot) {
             return Some(f(s));
         }
-        if (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot) {
+        if slot >= DEV_DYNAMIC_BIF_BASE {
             let arc = {
                 let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
                 table
@@ -1655,25 +1617,6 @@ impl CoreBifRegistry {
                     .get(slot - DEV_DYNAMIC_BIF_BASE)?
                     .clone()
             };
-            return Some(f(&arc));
-        }
-        if slot >= EXT_PROVIDER_BASE {
-            EXTERNAL_BIF_PROVIDER.get()?;
-            let ext_idx = u32::try_from(slot - EXT_PROVIDER_BASE).ok()?;
-            if let Some(arc) = EXT_ADAPTIVE_SLOTS
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&ext_idx)
-                .cloned()
-            {
-                return Some(f(&arc));
-            }
-            let arc = EXT_ADAPTIVE_SLOTS
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(ext_idx)
-                .or_insert_with(|| Arc::new(AdaptiveBifSlot::new(1, false, true, 0)))
-                .clone();
             return Some(f(&arc));
         }
         None
@@ -1914,7 +1857,7 @@ impl CoreBifRegistry {
 
     /// Calls the BIF in `slot`.
     ///
-    /// Linked `#[bif]` registrations and the external provider run behind a panic
+    /// Linked `#[bif]` registrations and `dreamvm dev` entries run behind a panic
     /// boundary: a panic raises `error:rust_panic` in the caller and the VM
     /// survives. Explicit per-call reductions live directly on `env.ctx.extra_reds`.
     #[inline(always)]
@@ -1925,7 +1868,7 @@ impl CoreBifRegistry {
     ) -> BifRet<'call> {
         clear_bif_call_meta();
         if HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire)
-            && (DEV_DYNAMIC_BIF_BASE..EXT_PROVIDER_BASE).contains(&slot)
+            && slot >= DEV_DYNAMIC_BIF_BASE
         {
             let entry_opt = {
                 let table = DEV_BIF_TABLE.read().unwrap_or_else(|e| e.into_inner());
@@ -1938,13 +1881,6 @@ impl CoreBifRegistry {
                 return BifRet::err(BifErr::BadArg);
             };
             return call_isolated(env, |env| (dev_entry.func)(env, args));
-        }
-        if slot >= EXT_PROVIDER_BASE {
-            let Some(ext) = EXTERNAL_BIF_PROVIDER.get() else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            let ext_slot = (slot - EXT_PROVIDER_BASE) as u32;
-            return call_isolated(env, |env| (ext.call)(ext_slot, env, args));
         }
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
             return (entry.func)(env, args);
@@ -5028,22 +4964,5 @@ mod adaptive_cost_tests {
             CoreBifRegistry::resolve_by_names(m, "added_by_leaf", 1),
             Some(added)
         );
-    }
-
-    #[test]
-    fn external_slot_metadata_and_stats_require_installed_provider() {
-        if EXTERNAL_BIF_PROVIDER.get().is_none() {
-            let ext_slot = EXT_PROVIDER_BASE + 7;
-            assert_eq!(CoreBifRegistry::slot_mfa(ext_slot), None);
-            assert_eq!(CoreBifRegistry::adaptive_stats(ext_slot), None);
-            assert!(
-                EXT_ADAPTIVE_SLOTS
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&7)
-                    .is_none(),
-                "provider-absent stats query must not allocate external slot state"
-            );
-        }
     }
 }
