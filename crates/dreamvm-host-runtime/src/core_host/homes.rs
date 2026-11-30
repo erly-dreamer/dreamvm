@@ -2181,6 +2181,9 @@ impl CoreNodeInner {
             published: false,
         };
 
+        // A scheduler worker that panicked is reported, like a stop hook that
+        // panicked, once the stop has completed.
+        let mut worker_panics: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
         let drained = match &self.backend {
             #[cfg(feature = "beam-core")]
             CorePoolBackend::Beam(mtx) => {
@@ -2203,7 +2206,7 @@ impl CoreNodeInner {
                     .take();
                 if let Some(ref mut pool) = pool_opt {
                     let idle = drain.is_some_and(|timeout| pool.wait_until_idle(timeout));
-                    pool.shutdown_and_join();
+                    worker_panics = pool.shutdown_and_join();
                     idle
                 } else {
                     true
@@ -2223,7 +2226,7 @@ impl CoreNodeInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .unwrap_or_default();
-        let mut hook_panics: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        let mut hook_panics = worker_panics;
         for hook in stop_hooks {
             if let Err(payload) = catch_unwind(AssertUnwindSafe(hook)) {
                 hook_panics.push(payload);
@@ -9695,6 +9698,11 @@ impl CoreVm {
     }
 
     /// Performs a bounded graceful drain and joins all scheduler and `ThreadHome` threads.
+    ///
+    /// # Panics
+    ///
+    /// Once the stop has completed, resumes the first panic raised by a stop
+    /// hook or a scheduler thread, after every thread has been joined.
     pub fn stop(mut self) -> CoreShutdownOutcome {
         self.shutdown_inner(true, true)
     }

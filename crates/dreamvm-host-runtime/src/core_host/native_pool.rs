@@ -520,7 +520,7 @@ impl NativeShardState {
                 th.bridge.notify_actor_terminated();
             }
             let pid = actor.hot.pid;
-            drop(actor);
+            drop_actor_contained(actor);
             self.dir.release_pid(pid);
         }
     }
@@ -635,8 +635,27 @@ impl NativeShardState {
                 },
             );
 
-        drop(actor);
+        drop_actor_contained(actor);
         self.dir.release_pid(actor_pid);
+    }
+}
+
+/// Drops a retired actor. A panic in a destructor it owns (a future's or a
+/// callback's captures) is contained, so the pid is still released and the
+/// scheduler thread keeps running.
+fn drop_actor_contained(actor: Actor) {
+    let _caught = CaughtDispatch::new();
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(actor))) {
+        dispose_panic_payload(payload);
+    }
+}
+
+/// Drops a caught panic payload, forgetting a second payload its own drop
+/// raises. Call it while a `CaughtDispatch` guard is held, so a panic in the
+/// drop is reported as contained too.
+fn dispose_panic_payload(payload: Box<dyn core::any::Any + Send>) {
+    if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        core::mem::forget(nested);
     }
 }
 
@@ -649,8 +668,10 @@ fn poll_native_home_turn(
     events: &mut Vec<LocalTurnEvent>,
     self_term_out: &mut Option<DetachedTerm>,
 ) -> TurnOutcome {
+    // The guard also spans the payload's disposal: dropping the payload can
+    // panic too, and that panic is contained the same way.
+    let _caught = CaughtDispatch::new();
     let turn = catch_unwind(AssertUnwindSafe(|| {
-        let _caught = CaughtDispatch::new();
         drive_home_turn(actor, atoms, timer_wheel, events, self_term_out)
     }));
     turn.unwrap_or_else(|payload| {
@@ -659,11 +680,7 @@ fn poll_native_home_turn(
             atoms,
             &*payload,
         ));
-        // Dropping the payload can panic too; keep that on this side of the
-        // containment, so the scheduler thread survives it.
-        if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-            core::mem::forget(nested);
-        }
+        dispose_panic_payload(payload);
         TurnOutcome::fault(FAULT_EXIT)
     })
 }
@@ -1432,22 +1449,27 @@ impl NativeActorPool {
         }
     }
 
-    /// Stops all scheduler worker threads and joins them.
-    pub fn shutdown_and_join(&mut self) {
+    /// Stops all scheduler worker threads and joins every one of them,
+    /// returning the panic payloads of the workers that panicked.
+    pub fn shutdown_and_join(&mut self) -> Vec<Box<dyn core::any::Any + Send>> {
         self.shutdown.store(true, Ordering::Release);
         self.owners.stop_vm();
         for shard in &self.dir.shards {
             shard.doorbell.notify();
         }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        self.workers
+            .drain(..)
+            .filter_map(|handle| handle.join().err())
+            .collect()
     }
 }
 
 impl Drop for NativeActorPool {
     fn drop(&mut self) {
-        self.shutdown_and_join();
+        let _caught = CaughtDispatch::new();
+        for payload in self.shutdown_and_join() {
+            dispose_panic_payload(payload);
+        }
     }
 }
 
@@ -1632,17 +1654,40 @@ mod tests {
         let _ = service.exit("kill");
     }
 
-    /// Stopping the pool retires the processes still resident in it: a thread
-    /// home waiting for mail is released at once, and the directory no longer
-    /// delivers to its pid.
+    /// Stopping the pool retires the processes still resident in it, even
+    /// past one whose captured state panics as it drops: a thread home waiting
+    /// for mail is released at once, and the directory no longer delivers to
+    /// either pid.
     #[test]
     fn a_stopped_pool_retires_its_resident_processes() {
         use crate::core_host::{CoreProcessSpec, CoreVm, CoreVmConfig};
 
-        let vm = CoreVm::start_native(CoreVmConfig::new().drain_timeout(Duration::from_millis(50)))
-            .expect("native core VM");
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("captured state dropped");
+            }
+        }
+
+        let vm = CoreVm::start_native(
+            CoreVmConfig::new()
+                .schedulers(1)
+                .drain_timeout(Duration::from_millis(50)),
+        )
+        .expect("native core VM");
         let dir = std::sync::Arc::clone(&vm.node().inner.dir);
         let (tx, rx) = mpsc::channel();
+        let parked_tx = tx.clone();
+        let parked = vm
+            .node()
+            .spawn_process(CoreProcessSpec::async_fn(move |ctx| async move {
+                let capture = PanicsOnDrop;
+                let _ = parked_tx.send(());
+                let _ = ctx.recv_raw().await;
+                drop(capture);
+            }))
+            .expect("parked future");
+        rx.recv_timeout(TIMEOUT).expect("parked future runs");
         let waiting = vm
             .node()
             .spawn_process(CoreProcessSpec::thread(move |ctx| {
@@ -1660,6 +1705,10 @@ mod tests {
             "stop waited for the thread home's receive to time out"
         );
         assert!(!dir.is_alive(pid), "a resident of a stopped pool is gone");
+        assert!(
+            !dir.is_alive(parked.raw_pid()),
+            "a resident of a stopped pool is gone"
+        );
     }
 
     /// A panic whose payload panics again as it is dropped still ends only the
