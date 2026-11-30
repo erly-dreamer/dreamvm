@@ -3181,6 +3181,51 @@ fn sync_oversized_reply_fails_its_call() {
     assert_eq!(grain.call_blocking(false, timeout), Ok("ok".to_owned()));
 }
 
+/// Leave an open `TurnStart` for an oversized-reply call in `store`, as a crash between
+/// the start and the commit of the call does.
+fn seed_open_oversized_call(
+    store: &dyn GrainStorageAdapter,
+    key: &dreamvm_core_actor::grain::GrainKey,
+) {
+    use dreamvm_core_actor::grain::{JournalRecord, JournalTurnKind, RequestId};
+    use dreamvm_host_runtime::grain_host::encode_grain_bytes;
+
+    let loaded = store.fence_bump_and_load(key, 0).expect("fence");
+    store
+        .append_journal(
+            key,
+            loaded.epoch,
+            &[JournalRecord::TurnStart {
+                turn_seq: 1,
+                schema: 1,
+                request_id: Some(RequestId(9)),
+                kind: JournalTurnKind::Call,
+                payload: encode_grain_bytes(&true).expect("payload"),
+            }],
+        )
+        .expect("seed open turn");
+}
+
+/// A resumed sync call whose reply is too large to journal fails like a live one, so the
+/// grain activates instead of resuming it on every wake.
+#[test]
+fn sync_resumed_oversized_reply_fails_its_call() {
+    use dreamvm_core_actor::grain::{FsWalGrainStore, GrainKey};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(FsWalGrainStore::open(dir.path()).expect("open store"));
+    let key = GrainKey::from_static("sync_oversized_reply", "g");
+    seed_open_oversized_call(store.as_ref(), &key);
+    let (_atoms, host) = standalone_host();
+    host.register_sync_grain::<SyncOversizedReply>(store)
+        .expect("register");
+    let grain = host.sync_grain::<SyncOversizedReply>("g").expect("ref");
+    assert_eq!(
+        grain.call_blocking(false, Duration::from_secs(30)),
+        Ok("ok".to_owned())
+    );
+}
+
 #[cfg(feature = "tokio")]
 mod async_oversized_reply {
     use std::sync::Arc;
@@ -3238,6 +3283,23 @@ mod async_oversized_reply {
         })
         .await
         .expect("evict");
+        assert_eq!(grain.call(false).await, Ok("ok".to_owned()));
+    }
+
+    /// A resumed async call whose reply is too large to journal fails like a live one, so
+    /// the grain activates instead of resuming it on every wake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_resumed_oversized_reply_fails_its_call() {
+        use dreamvm_core_actor::grain::GrainKey;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(FsWalGrainStore::open(dir.path()).expect("open store"));
+        let key = GrainKey::from_static("async_oversized_reply", "g");
+        super::seed_open_oversized_call(store.as_ref(), &key);
+        let (_atoms, host) = standalone_host();
+        host.register_grain::<OversizedReply>(store)
+            .expect("register");
+        let grain = host.grain::<OversizedReply>("g").expect("ref");
         assert_eq!(grain.call(false).await, Ok("ok".to_owned()));
     }
 }

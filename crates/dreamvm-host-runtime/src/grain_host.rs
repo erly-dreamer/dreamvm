@@ -3519,13 +3519,24 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             };
             let (committed_seq, no_more_replay) = {
                 let mut c = ctx.cursor.lock().unwrap_or_else(PoisonError::into_inner);
-                let seq = c.finish_turn(
+                let finished = c.finish_turn(
                     &key,
                     epoch,
                     options.durability,
                     self.store.as_ref(),
                     &reply_bytes,
-                )?;
+                );
+                let seq = match finished {
+                    Ok(seq) => seq,
+                    // A resumed call whose reply is too large to journal fails like a live one.
+                    Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
+                        if was_uncommitted =>
+                    {
+                        c.abort_turn(&key, epoch, options.durability, self.store.as_ref(), None)?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 (seq, c.remaining_turns() == 0)
             };
             if was_uncommitted && let Some(req_id) = turn.request_id {
@@ -4279,7 +4290,17 @@ async fn wake_and_replay_async<G: GrainSpec>(
         let (committed_seq, no_more_replay) = {
             let mut c = cursor.lock().unwrap_or_else(PoisonError::into_inner);
             let seq =
-                c.finish_turn(key, epoch, options.durability, store.as_ref(), &reply_bytes)?;
+                match c.finish_turn(key, epoch, options.durability, store.as_ref(), &reply_bytes) {
+                    Ok(seq) => seq,
+                    // A resumed call whose reply is too large to journal fails like a live one.
+                    Err(GrainError::Storage(StorageError::RecordTooLarge { .. }))
+                        if was_uncommitted =>
+                    {
+                        c.abort_turn(key, epoch, options.durability, store.as_ref(), None)?;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
             (seq, c.remaining_turns() == 0)
         };
         if was_uncommitted && let Some(req_id) = turn.request_id {
