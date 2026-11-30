@@ -9,85 +9,124 @@
 //! both clients unnamed, exercising OTP's dynamic local-node behavior rather
 //! than requiring an incidental `-name` just to open a remote shell.
 //!
-//! Reaching the prompt also verifies that `net_kernel:get_net_ticktime/0`
-//! returns the positive seconds value expected by `user_drv`. Tab completion is
+//! Reaching the prompt shows the remote shell started on the target; the
+//! target's `net_kernel:get_net_ticktime/0` answer, which `user_drv` consults on
+//! the way, is implied by that and not observed separately. Tab completion is
 //! outside this test: the target's code-documentation cache does not yet satisfy
 //! `edlin_expand`, and that gap is tracked separately.
 //!
 //! The PTY plumbing is an embedded Python `pty` driver, keeping the `unsafe`
 //! fork-and-controlling-terminal setup outside the Rust test crate. The driver
 //! parses the terminal stream and emits plain status tokens.
-//! Hard wall-clock caps wrap every step. Skips cleanly where `/dev/ptmx`,
+//! Hard wall-clock caps wrap every step, and every child is owned by a bounded
+//! process group that is killed on drop. Skips cleanly where `/dev/ptmx`,
 //! Python 3, or the reference OTP is unavailable.
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 use crate::support;
 
 use dreamvm_test::toolchain::free_port;
-use support::{dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
+use support::{BoundedChild, dream_bin, otp_root, python3, tempdir, tool_bin, toolchain_path};
 
 fn have_ptmx() -> bool {
     Path::new("/dev/ptmx").exists()
 }
 
 fn short_hostname() -> Option<String> {
-    let output = Command::new("uname").arg("-n").output().ok()?;
-    if !output.status.success() {
+    let run = support::run_bounded(
+        {
+            let mut command = Command::new("uname");
+            command.arg("-n");
+            command
+        },
+        Duration::from_secs(10),
+    );
+    if run.timed_out || !run.status.success() {
         return None;
     }
-    let hostname = String::from_utf8(output.stdout).ok()?;
-    let hostname = hostname.trim().split('.').next()?;
+    let hostname = run.stdout.trim().split('.').next()?;
     (!hostname.is_empty()).then(|| hostname.to_owned())
 }
 
-/// A child process killed (SIGTERM, then SIGKILL) on drop.
-struct ChildGuard(Option<Child>);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(child.id().to_string())
-                .status();
-            let deadline = Instant::now() + Duration::from_millis(800);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => break,
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
+/// The value of the one `key=` row in the PTY driver's output. The driver
+/// emits each key once, so a repeated key is a protocol error.
 fn line_value(stdout: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
-    stdout
-        .lines()
-        .find_map(|l| l.strip_prefix(&prefix).map(str::to_owned))
+    let mut rows = stdout.lines().filter_map(|l| l.strip_prefix(&prefix));
+    let value = rows.next().map(str::to_owned);
+    assert!(
+        rows.next().is_none(),
+        "the PTY driver reported {key} more than once:\n{stdout}"
+    );
+    value
 }
 
-/// Query the epmd on `port` for its registered-name dump.
-fn epmd_names(epmd: &Path, port: u16) -> String {
-    let out = Command::new(epmd)
+/// The names registered with the epmd on `port`, or why the query failed
+/// (typically: the registrar is not listening yet).
+fn epmd_names(epmd: &Path, port: u16) -> Result<Vec<String>, String> {
+    let mut command = Command::new(epmd);
+    command
         .arg("-port")
         .arg(port.to_string())
         .arg("-names")
-        .env("ERL_EPMD_PORT", port.to_string())
-        .output();
-    out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+        .env("ERL_EPMD_PORT", port.to_string());
+    let run = support::run_bounded(command, Duration::from_secs(10));
+    if run.timed_out || !run.status.success() {
+        return Err(run.combined());
+    }
+    // Rows read `name <name> at port <port>`.
+    Ok(run
+        .stdout
+        .lines()
+        .filter_map(|row| row.strip_prefix("name "))
+        .filter_map(|row| row.split(" at port ").next())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Start the dedicated registrar and wait until it answers a names query.
+fn start_epmd(epmd: &Path, port: u16) -> BoundedChild {
+    let registrar = support::spawn_bounded(
+        Command::new(epmd)
+            .arg("-port")
+            .arg(port.to_string())
+            .env("ERL_EPMD_PORT", port.to_string()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = Err(String::new());
+    while Instant::now() < deadline {
+        last = epmd_names(epmd, port);
+        if last.is_ok() {
+            return registrar;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("epmd on port {port} never answered a names query: {last:?}");
+}
+
+/// Wait until `short_name` is registered with the epmd on `port`.
+fn wait_registered(epmd: &Path, port: u16, short_name: &str, within: Duration) {
+    let deadline = Instant::now() + within;
+    loop {
+        let names = epmd_names(epmd, port);
+        if names
+            .as_ref()
+            .is_ok_and(|n| n.iter().any(|n| n == short_name))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{short_name} never registered with epmd on port {port}; last query: {names:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// The embedded remsh CLIENT PTY driver. `argv` is the `erl -remsh ...` command.
@@ -95,7 +134,7 @@ fn epmd_names(epmd: &Path, port: u16) -> String {
 const PTY_DRIVER: &str = r#"
 import os, sys, pty, select, time, errno, re
 CMD = sys.argv[1:]
-EXPECTED_NODE = os.environ["REM_SH_EXPECTED_NODE"].encode()
+EXPECTED_NODE = os.environ["REM_SH_EXPECTED_NODE"]
 HARD_CAP = 55.0
 start = time.time()
 pid, fd = pty.fork()
@@ -115,31 +154,44 @@ def drain(t):
             if not ch: break
             got += ch
     return got
-def kill_child():
+def plain(raw):
+    # Terminal escape sequences removed; one entry per line, trimmed.
+    text = re.sub(rb"\x1b\[[0-9;?]*[ -/]*[@-~]", b"", raw).decode("utf-8", "replace")
+    return [l.strip() for l in text.replace("\r", "\n").split("\n") if l.strip()]
+def run():
+    # Wait for the REMOTE shell prompt: `(<expected-node>)1>`. Requiring the
+    # target name prevents a healthy local shell from masquerading as remsh.
+    buf = b""; dl = start + 40
+    prompt = b"(" + EXPECTED_NODE.encode() + b")1>"
+    while prompt not in buf:
+        if time.time() > dl or time.time() - start > HARD_CAP:
+            sys.stdout.write("PROMPT_OK=0\n")
+            sys.stdout.write("TRANSCRIPT_HEX=%s\n" % buf[-16384:].hex())
+            return
+        buf += drain(1.0)
+    sys.stdout.write("PROMPT_OK=1\n")
+    # 1) Evaluation is on the remote node: its name is the printed result,
+    #    on a line of its own, quoted or not as the atom requires (the prompt
+    #    line also carries the name).
+    os.write(fd, b"node().\r"); time.sleep(0.4); node_eval = drain(2.0)
+    sys.stdout.write("NODE_OK=%d\n" % (1 if any(l in (EXPECTED_NODE, "'%s'" % EXPECTED_NODE) for l in plain(node_eval)) else 0))
+    # 2) Eval on the remote node: the result is a line holding exactly `3`.
+    os.write(fd, b"1+2.\r"); time.sleep(0.4); ev = drain(2.0)
+    sys.stdout.write("EVAL_OK=%d\n" % (1 if "3" in plain(ev) else 0))
+    # 3) History recall: up-arrow puts the full `1+2.` line back at a numbered
+    #    prompt, and Enter re-evaluates it to a line holding exactly `3`.
+    os.write(fd, b"\x1b[A"); time.sleep(0.4); recall = drain(1.5)
+    os.write(fd, b"\r"); time.sleep(0.4); reeval = drain(1.5)
+    recalled = any(re.search(r"\)\d+> 1\+2\.$", l) for l in plain(recall))
+    sys.stdout.write("HIST_OK=%d\n" % (1 if (recalled and "3" in plain(reeval)) else 0))
+try:
+    run()
+finally:
+    # Every exit retires the PTY child, so no node outlives its test.
     try: os.kill(pid, 9)
     except OSError: pass
-# Wait for the REMOTE shell prompt: `(<expected-node>)1>`. Requiring the target
-# name prevents a healthy local shell from masquerading as a remsh success.
-buf = b""; dl = start + 40
-prompt = b"(" + EXPECTED_NODE + b")1>"
-while prompt not in buf:
-    if time.time() > dl or time.time() - start > HARD_CAP:
-        sys.stdout.write("PROMPT_OK=0\n")
-        sys.stdout.write("TRANSCRIPT_HEX=%s\n" % buf[-16384:].hex())
-        kill_child(); sys.exit(0)
-    buf += drain(1.0)
-sys.stdout.write("PROMPT_OK=1\n")
-# 1) Prove evaluation is on the remote node, not the client's local shell.
-os.write(fd, b"node().\r"); time.sleep(0.4); node_eval = drain(2.0)
-sys.stdout.write("NODE_OK=%d\n" % (1 if EXPECTED_NODE in node_eval else 0))
-# 2) Eval on the remote node.
-os.write(fd, b"1+2.\r"); time.sleep(0.4); ev = drain(2.0)
-sys.stdout.write("EVAL_OK=%d\n" % (1 if b"3" in ev else 0))
-# 3) History recall: up-arrow recalls the `1+2.` line, Enter re-evaluates it.
-os.write(fd, b"\x1b[A"); time.sleep(0.4); recall = drain(1.5)
-os.write(fd, b"\r"); time.sleep(0.4); reeval = drain(1.5)
-sys.stdout.write("HIST_OK=%d\n" % (1 if (b"1+2." in recall and b"3" in reeval) else 0))
-kill_child()
+    try: os.waitpid(pid, 0)
+    except OSError: pass
 "#;
 
 /// DREAM-as-remsh-target, end to end over a real PTY: an OTP `erl -remsh` client
@@ -166,21 +218,10 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
     let client_node = format!("dream_c{unique}@127.0.0.1");
 
     // Dedicated epmd both nodes register with.
-    let _epmd_guard = ChildGuard(Some(
-        Command::new(&epmd)
-            .arg("-port")
-            .arg(epmd_port.to_string())
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn epmd"),
-    ));
-    std::thread::sleep(Duration::from_millis(300));
+    let _epmd_guard = start_epmd(&epmd, epmd_port);
 
     // DREAM target: a named, shell-less distributed node.
-    let _target_guard = ChildGuard(Some(
+    let _target_guard = support::spawn_bounded(
         Command::new(dream_bin())
             .arg("erl")
             .arg("-name")
@@ -191,29 +232,12 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
             .env("PATH", &reference_path)
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAMVM_SCHEDULERS", "1")
-            .env("RUST_LOG", "off")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn DREAM target node"),
-    ));
+            .env("RUST_LOG", "off"),
+    );
 
     // Wait for the target to register in epmd (bounded).
     let short_name = target_node.split('@').next().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut registered = false;
-    while Instant::now() < deadline {
-        if epmd_names(&epmd, epmd_port).contains(short_name) {
-            registered = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    assert!(
-        registered,
-        "DREAM target {target_node} never registered in epmd on port {epmd_port}"
-    );
+    wait_registered(&epmd, epmd_port, short_name, Duration::from_secs(30));
 
     // Drive the OTP remsh client over a PTY.
     let driver = dir.join("remsh_client_driver.py");
@@ -239,9 +263,14 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
         Duration::from_secs(75),
     );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "PTY driver failed: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
-    // The remote shell prompt was reached: remsh connected AND the DREAM target's
-    // net_kernel answered `get_net_ticktime` (the crash-before-prompt guard).
+    // The remote shell prompt was reached: remsh connected and the target
+    // brought up a shell for it.
     assert_eq!(
         line_value(&stdout, "PROMPT_OK").as_deref(),
         Some("1"),
@@ -302,20 +331,9 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
     let target_short = format!("otp_remsh_t{unique}");
     let target_node = format!("{target_short}@{short_host}");
 
-    let _epmd_guard = ChildGuard(Some(
-        Command::new(&epmd)
-            .arg("-port")
-            .arg(epmd_port.to_string())
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn epmd"),
-    ));
-    std::thread::sleep(Duration::from_millis(300));
+    let _epmd_guard = start_epmd(&epmd, epmd_port);
 
-    let _target_guard = ChildGuard(Some(
+    let _target_guard = support::spawn_bounded(
         Command::new(&erl)
             .arg("-sname")
             .arg(&target_short)
@@ -323,22 +341,9 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
             .arg(cookie)
             .arg("-noshell")
             .env("PATH", &reference_path)
-            .env("ERL_EPMD_PORT", epmd_port.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn OTP target node"),
-    ));
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !epmd_names(&epmd, epmd_port).contains(&target_short) {
-        assert!(
-            Instant::now() < deadline,
-            "OTP target {target_node} never registered with epmd"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            .env("ERL_EPMD_PORT", epmd_port.to_string()),
+    );
+    wait_registered(&epmd, epmd_port, &target_short, Duration::from_secs(15));
 
     let driver = dir.join("remsh_client_driver.py");
     let mut file = std::fs::File::create(&driver).expect("write PTY driver");
@@ -346,7 +351,7 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
         .expect("write PTY driver body");
     drop(file);
 
-    let run_client = |argv: &[&str]| {
+    let run_client = |argv: &[&OsStr]| {
         let out = support::output_bounded(
             Command::new(&py)
                 .arg(&driver)
@@ -367,24 +372,22 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
 
-    let erl_string = erl.to_string_lossy();
     let otp_stdout = run_client(&[
-        erl_string.as_ref(),
-        "-setcookie",
-        cookie,
-        "-remsh",
-        &target_node,
+        erl.as_os_str(),
+        "-setcookie".as_ref(),
+        cookie.as_ref(),
+        "-remsh".as_ref(),
+        target_node.as_ref(),
     ]);
 
     let dream = dream_bin();
-    let dream_string = dream.to_string_lossy();
     let dream_stdout = run_client(&[
-        dream_string.as_ref(),
-        "erl",
-        "-setcookie",
-        cookie,
-        "-remsh",
-        &target_node,
+        dream.as_os_str(),
+        "erl".as_ref(),
+        "-setcookie".as_ref(),
+        cookie.as_ref(),
+        "-remsh".as_ref(),
+        target_node.as_ref(),
     ]);
 
     let otp_result = shell_result(&otp_stdout);
