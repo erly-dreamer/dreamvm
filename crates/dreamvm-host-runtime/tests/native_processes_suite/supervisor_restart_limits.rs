@@ -6,14 +6,17 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
+use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::{
     AutoShutdown, Child, Delivery, DownObject, Node, ProcessExit, ProcessHandle, ProcessSpec,
     RestartType, Shutdown, ShutdownOutcome, SupervisorChild, SupervisorChildStatus, SupervisorSpec,
     Vm, VmConfig, atom,
 };
-use dreamvm_nif::core_codec::OwnedTerm;
+use dreamvm_nif::Request;
+use dreamvm_nif::core_codec::{BeamEncode, CoreEncodeError, OwnedTerm, TermSink};
 use erly_symbols::Pid;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -305,17 +308,37 @@ fn a_transient_child_stopping_with_a_shutdown_tuple_is_not_restarted() {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
-/// A transient child whose second start fails; that start's factory first
-/// holds the supervisor for `delay`. Every other start succeeds.
-fn second_start_fails(id: &'static str, delay: Duration, starts: &Arc<AtomicUsize>) -> Child {
+/// Holds the supervisor inside a child's failing start. The supervisor awaits
+/// the child's readiness there, and the held child reports neither readiness
+/// nor failure until the test releases it. It waits on a plain channel, since
+/// waiting on its context (`recv`, `sleep`) would report it ready.
+struct StartGate {
+    entered: mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl StartGate {
+    /// Waits until the supervisor is inside the held start, and returns the
+    /// sender that lets the held child fail.
+    fn wait_entered(&self) -> tokio::sync::oneshot::Sender<()> {
+        self.entered
+            .recv_timeout(TIMEOUT)
+            .expect("the supervisor enters the held start")
+    }
+}
+
+/// A transient child whose second start fails once the test releases it, at
+/// the returned gate. Every other start succeeds.
+fn second_start_fails(id: &'static str, starts: &Arc<AtomicUsize>) -> (Child, StartGate) {
     let starts = Arc::clone(starts);
-    Child::process(atom(id), move || {
+    let (entered_tx, entered) = mpsc::channel();
+    let child = Child::process(atom(id), move || {
         let fails = starts.fetch_add(1, Ordering::SeqCst) == 1;
-        if fails {
-            std::thread::sleep(delay);
-        }
+        let entered_tx = entered_tx.clone();
         ProcessSpec::async_task(move |mut ctx| async move {
             if fails {
+                let (release, released) = tokio::sync::oneshot::channel();
+                let _ = entered_tx.send(release);
+                let _ = released.await;
                 return Err(ProcessExit::stop("refuses_to_restart"));
             }
             ctx.ready();
@@ -323,7 +346,23 @@ fn second_start_fails(id: &'static str, delay: Duration, starts: &Arc<AtomicUsiz
             Ok(())
         })
     })
-    .restart(RestartType::Transient)
+    .restart(RestartType::Transient);
+    (child, StartGate { entered })
+}
+
+/// `supervisor:which_children/1`'s `$gen_call`. The supervisor answers it from
+/// its mailbox only after the deliveries it queued earlier, a restart retry
+/// among them, so its reply orders the caller after every such retry.
+struct WhichChildren;
+
+impl BeamEncode for WhichChildren {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        atom("which_children").encode_beam(sink)
+    }
+}
+
+impl Request for WhichChildren {
+    type Reply = OwnedTerm;
 }
 
 /// The pid `id` runs as, if it runs.
@@ -356,15 +395,14 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 fn all_significant_counts_a_significant_child_awaiting_its_restart() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let starts = Arc::new(AtomicUsize::new(0));
+    let (a_child, gate) = second_start_fails("a", &starts);
     let supervisor = vm
         .node()
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .intensity(10, Duration::from_secs(60))
                 .auto_shutdown(AutoShutdown::AllSignificant)
-                .child(
-                    second_start_fails("a", Duration::from_millis(300), &starts).significant(true),
-                )
+                .child(a_child.significant(true))
                 .child(
                     stoppable("b")
                         .restart(RestartType::Transient)
@@ -378,17 +416,21 @@ fn all_significant_counts_a_significant_child_awaiting_its_restart() {
 
     assert!(a.exit("kill"));
     assert_eq!(downs.recv_timeout(TIMEOUT).expect("a's DOWN").0, a.pid());
-    // b stops while a's restart is still failing, so its exit is handled
-    // before a's retry.
+    let release = gate.wait_entered();
+    // b stops while a's failing restart is held. An exiting process signals
+    // its links before its monitors, so once b's DOWN arrives here its exit
+    // is queued at the supervisor, which takes it before it queues a's retry.
     b.send_blocking(atom("stop")).expect("stop b");
     assert_eq!(downs.recv_timeout(TIMEOUT).expect("b's DOWN").0, b.pid());
+    release.send(()).expect("the held start is waiting");
 
     wait_until(|| running_pid(&supervisor, "a").is_some_and(|pid| pid != a.pid()));
     assert_eq!(starts.load(Ordering::SeqCst), 3);
-    assert!(
-        downs.recv_timeout(Duration::from_millis(200)).is_err(),
-        "the supervisor keeps running"
-    );
+    supervisor
+        .process()
+        .call_blocking(WhichChildren, TIMEOUT)
+        .expect("the supervisor keeps running");
+    assert!(downs.try_recv().is_err(), "the supervisor keeps running");
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
@@ -397,12 +439,13 @@ fn all_significant_counts_a_significant_child_awaiting_its_restart() {
 fn terminating_a_restarting_child_cancels_its_retry() {
     let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
     let starts = Arc::new(AtomicUsize::new(0));
+    let (a_child, gate) = second_start_fails("a", &starts);
     let supervisor = vm
         .node()
         .spawn_supervisor_blocking(
             SupervisorSpec::new()
                 .intensity(10, Duration::from_secs(60))
-                .child(second_start_fails("a", Duration::from_millis(300), &starts)),
+                .child(a_child),
         )
         .expect("supervisor starts");
     let a = running(&supervisor.children_blocking().expect("children"), "a");
@@ -410,12 +453,27 @@ fn terminating_a_restarting_child_cancels_its_retry() {
 
     assert!(a.exit("kill"));
     assert_eq!(downs.recv_timeout(TIMEOUT).expect("a's DOWN").0, a.pid());
-    // Arrives while the failing restart is in progress.
+    let release = gate.wait_entered();
+    // The terminate request is queued while the failing restart is held: the
+    // call queues it before its first wait, which cannot finish until the
+    // supervisor is released.
+    let mut terminate = Box::pin(supervisor.terminate_child(atom("a")));
+    assert!(
+        terminate
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    release.send(()).expect("the held start is waiting");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(terminate).expect("terminate a");
+    // Answered after the queued retry, so any restart it made shows below.
     supervisor
-        .terminate_child_blocking(atom("a"))
-        .expect("terminate a");
-    // A retry, if any, follows at once; give it time to show.
-    std::thread::sleep(Duration::from_millis(300));
+        .process()
+        .call_blocking(WhichChildren, TIMEOUT)
+        .expect("which_children");
     assert_eq!(running_pid(&supervisor, "a"), None, "a stays terminated");
     assert_eq!(starts.load(Ordering::SeqCst), 2);
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
