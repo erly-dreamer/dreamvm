@@ -1932,41 +1932,35 @@ fn emit_int_bits(
 /// Convert an `f64` to IEEE 754 half-precision (binary16) bits, matching how
 /// OTP encodes a `<<V:16/float>>` segment.
 ///
-/// OTP narrows to a C `float` (f32) and then to `erlfp16`
-/// (`FP16_FROM_FP64` in `erts/emulator/beam/erl_bits.c`), so we narrow through
-/// `f as f32` first -- reproducing the two-step rounding for values that are
-/// not exactly representable in f32.
-///
-/// The f32 -> f16 step is a standard round-to-nearest, ties-to-even
-/// conversion with overflow to infinity (a finite value at or above the
-/// round-to-infinity threshold, ~65520, becomes `Inf` rather than saturating
-/// at the largest finite half, 65504). This matches the behaviour of the
-/// running BEAM, which was verified byte-for-byte against live `erl`
-/// (`<<V:16/float>>`) across a sweep of boundary and random values. NB: the
-/// interpreter's `f32_to_f16` in `erl_bits.c` has an off-by-one at the
-/// overflow edge (`exp > 0x1f` lets a biased exponent of exactly `0x1f`
-/// through to the normal path); the JIT / hardware conversion the emulator
-/// actually runs does the correct IEEE thing, which is what we match.
+/// OTP converts the double directly with one round-to-nearest, ties-to-even
+/// step: `FP16_FROM_FP64` in `erts/emulator/beam/erl_bits.c` is either the
+/// native `_Float16` cast or its `f64_to_f16` software fallback, which
+/// rounds the 53-bit significand once. Narrowing through `f32` first would
+/// round twice: `1.0004882812500002` would become the exact tie
+/// `1.00048828125` in `f32` and then round to even (`<<60,0>>`), where OTP
+/// gives `<<60,1>>`. A finite value at or above the round-to-infinity
+/// threshold (65520) becomes `Inf` rather than saturating at the largest
+/// finite half, 65504.
 ///
 /// NaN and infinite inputs cannot arise from parsed term text (there is no
 /// literal for them, and integer coercion cannot produce them), so those arms
 /// exist only for totality: NaN -> a quiet NaN, +/-Inf -> +/-Inf.
 fn f64_to_f16_bits(f: f64) -> u16 {
-    let bits = (f as f32).to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x7f_ffff;
+    let bits = f.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & ((1 << 52) - 1);
 
-    if exp == 0xff {
-        // f32 Inf (mant == 0) or NaN (mant != 0).
+    if exp == 0x7ff {
+        // Inf (mant == 0) or NaN (mant != 0).
         if mant != 0 {
             return sign | 0x7e00;
         }
         return sign | 0x7c00;
     }
 
-    // Rebias the exponent from f32 (bias 127) to f16 (bias 15).
-    let e = exp - 127 + 15;
+    // Rebias the exponent from f64 (bias 1023) to f16 (bias 15).
+    let e = exp - 1023 + 15;
 
     if e >= 0x1f {
         // At/above the f16 exponent range: overflow to infinity.
@@ -1979,15 +1973,15 @@ fn f64_to_f16_bits(f: f64) -> u16 {
             // Below half the smallest subnormal: rounds to signed zero.
             return sign;
         }
-        // Restore the implicit leading 1 to form a 24-bit significand, then
+        // Restore the implicit leading 1 to form a 53-bit significand, then
         // shift into subnormal position with round-to-nearest, ties-to-even.
-        let m = mant | 0x80_0000;
-        let shift = (14 - e) as u32; // 14..=24
+        let m = mant | (1 << 52);
+        let shift = (43 - e) as u32; // 43..=53
         let shifted = m >> shift;
         let round_bit = (m >> (shift - 1)) & 1;
-        let sticky = u32::from(m & ((1 << (shift - 1)) - 1) != 0);
+        let sticky = m & ((1 << (shift - 1)) - 1) != 0;
         let mut r = shifted;
-        if round_bit == 1 && (sticky == 1 || (shifted & 1) == 1) {
+        if round_bit == 1 && (sticky || (shifted & 1) == 1) {
             // A carry out of the subnormal field lands as the smallest normal
             // (exponent field 1, mantissa 0), which is the correct result.
             r += 1;
@@ -1995,12 +1989,12 @@ fn f64_to_f16_bits(f: f64) -> u16 {
         return sign | (r as u16);
     }
 
-    // Normal in f16. Round the 23-bit significand to 10 bits, ties-to-even.
-    let mut e16 = e as u32;
-    let round_bit = (mant >> 12) & 1;
-    let sticky = u32::from(mant & 0xfff != 0);
-    let mut m10 = mant >> 13;
-    if round_bit == 1 && (sticky == 1 || (m10 & 1) == 1) {
+    // Normal in f16. Round the 52-bit significand to 10 bits, ties-to-even.
+    let mut e16 = e as u16;
+    let round_bit = (mant >> 41) & 1;
+    let sticky = mant & ((1 << 41) - 1) != 0;
+    let mut m10 = (mant >> 42) as u16;
+    if round_bit == 1 && (sticky || (m10 & 1) == 1) {
         m10 += 1;
         if m10 == 0x400 {
             // Mantissa overflow carries into the exponent.
@@ -2011,7 +2005,7 @@ fn f64_to_f16_bits(f: f64) -> u16 {
             }
         }
     }
-    sign | ((e16 << 10) as u16) | (m10 as u16)
+    sign | (e16 << 10) | m10
 }
 
 /// Emit an IEEE 754 float in the requested byte order (widths 16/32/64).
@@ -2217,9 +2211,8 @@ mod f16_tests {
     use super::f64_to_f16_bits;
 
     // Hand-computed IEEE 754 binary16 encodings, each confirmed against live
-    // `erl` via `<<V:16/float>>`. These exercise the fractional / subnormal /
-    // rounding paths that the integer-only segment parser cannot reach through
-    // parse_term; the end-to-end integer path is covered in tests/unit_binaries.rs.
+    // `erl` via `<<V:16/float>>`. The end-to-end paths through `parse_term`
+    // are covered in tests/suite/consult_unit_binaries.rs.
     #[test]
     fn one() {
         // 1.0 = 0 01111 0000000000
@@ -2257,8 +2250,8 @@ mod f16_tests {
 
     #[test]
     fn overflow_to_infinity() {
-        // 1.0e5 exceeds the binary16 range and, per OTP's f32_to_f16, overflows
-        // to +infinity rather than saturating.
+        // 1.0e5 exceeds the binary16 range and, as in OTP, overflows to
+        // +infinity rather than saturating.
         assert_eq!(f64_to_f16_bits(1.0e5), 0x7C00);
         assert_eq!(f64_to_f16_bits(-1.0e5), 0xFC00);
     }

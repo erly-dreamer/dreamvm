@@ -231,12 +231,12 @@ fn binary_float_explicit_bad_size_rejected() {
 
 // ---------------------------------------------------------------------------
 // F-0003b: <<V:16/float>> -- IEEE 754 half-precision (binary16).
-// OTP encodes 16-bit float segments through `f32_to_f16`
-// (erts/emulator/beam/erl_bits.c), NOT a numeric truncation of the value.
-// These tests use integer values (coerced to float). The
-// end-to-end tests here use integer literals; the fractional / subnormal /
-// rounding cases live in the `f64_to_f16_bits` unit tests inside parse.rs.
-// Every expected byte pair below was confirmed against live `erl`:
+// OTP rounds the double directly to binary16 (`FP16_FROM_FP64` in
+// erts/emulator/beam/erl_bits.c), NOT a numeric truncation of the value.
+// These tests use integer values (coerced to float); fractional values that
+// would round differently through `f32` are in
+// `half_floats_round_the_double_once`. Every expected byte pair below was
+// confirmed against live `erl`:
 //   <<V:16/float>> = <<A,B>>  for V in {1, -2, 65504, 0, 100000}.
 // ---------------------------------------------------------------------------
 
@@ -285,7 +285,7 @@ fn binary_float_16_zero() {
 #[test]
 fn binary_float_16_overflow_to_infinity() {
     // <<100000:16/float>> -> 1e5 exceeds the half-precision range and OTP
-    // overflows to +infinity = 0x7C00 big-endian (matching f32_to_f16).
+    // overflows to +infinity = 0x7C00 big-endian.
     assert_eq!(
         parse_term(b"<<100000:16/float>>."),
         Ok(Term::Binary(vec![0x7C, 0x00])),
@@ -859,5 +859,52 @@ fn a_string_is_one_field_per_character() {
         "<<\"\":7/float>>.",
         "<<\"a\":7/float>>.",
         "<<\"a\"/utf8-unit:8>>.",
+    ]);
+}
+
+#[test]
+fn half_floats_round_the_double_once() {
+    // Each value lies just off a binary16 tie that it reaches only when first
+    // narrowed to `f32`, so rounding twice lands on the even neighbour while
+    // OTP rounds once. Expected bytes are file:consult results on the pinned
+    // OTP.
+    assert_consults(&[
+        ("<<1.00048828125:16/float>>.", Term::Binary(vec![60, 0])),
+        (
+            "<<1.0004882812500002:16/float>>.",
+            Term::Binary(vec![60, 1]),
+        ),
+        (
+            "<<2049.0000000000005:16/float>>.",
+            Term::Binary(vec![104, 1]),
+        ),
+        (
+            "<<2.9802322387695312e-8:16/float>>.",
+            Term::Binary(vec![0, 0]),
+        ),
+        (
+            "<<2.980232238772242e-8:16/float>>.",
+            Term::Binary(vec![0, 1]),
+        ),
+        (
+            "<<8.940696716308594e-8:16/float>>.",
+            Term::Binary(vec![0, 2]),
+        ),
+        (
+            "<<8.94069671630834e-8:16/float>>.",
+            Term::Binary(vec![0, 1]),
+        ),
+        (
+            "<<65519.99999999999:16/float>>.",
+            Term::Binary(vec![123, 255]),
+        ),
+        ("<<65520.0:16/float>>.", Term::Binary(vec![124, 0])),
+        ("<<0.1:16/float>>.", Term::Binary(vec![46, 102])),
+        (
+            "<<-0.333333333333333:16/float>>.",
+            Term::Binary(vec![181, 85]),
+        ),
+        ("<<3.0e-5:16/float>>.", Term::Binary(vec![1, 247])),
+        ("<<1.0e-300:16/float>>.", Term::Binary(vec![0, 0])),
     ]);
 }
