@@ -362,6 +362,21 @@ fn erlang_text(term: &DetachedTerm, atoms: &dreamvm_core_word::AtomTable) -> Str
         .unwrap_or_else(|| format!("{term:?}"))
 }
 
+/// Whether a replayed failure is the one a counterexample recorded. Artifacts
+/// written by a simulation run record the reason verbatim. Artifacts exported
+/// from a crash dump record `incident:` followed by the dump's possibly
+/// truncated exit reason, which the replayed uncaught exception must begin with.
+fn recorded_reason_matches(recorded: &str, replayed: &str) -> bool {
+    if recorded == replayed {
+        return true;
+    }
+    recorded.strip_prefix("incident:").is_some_and(|incident| {
+        replayed
+            .strip_prefix("uncaught_exception:")
+            .is_some_and(|reason| reason.starts_with(incident))
+    })
+}
+
 fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -447,7 +462,7 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
         Some(f2) => {
             let deterministic = f1.summary.trace_digest == f2.summary.trace_digest
                 && f1.summary.trace_digest == art.trace_digest;
-            if f1.failure_reason == art.failure_reason {
+            if recorded_reason_matches(&art.failure_reason, &f1.failure_reason) {
                 ("reproduced", true, deterministic)
             } else {
                 ("different_failure", false, deterministic)

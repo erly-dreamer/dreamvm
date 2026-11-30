@@ -25,7 +25,9 @@ use std::process::{Command, Stdio};
 use assert_cmd::cargo::cargo_bin_cmd;
 use dreamvm_core_code::beam_loader::load_beam_module;
 use dreamvm_core_exec::SimCluster;
-use dreamvm_core_exec::snapshot_cbor::{SnapshotOptions, capture_live_crashdump};
+use dreamvm_core_exec::snapshot_cbor::{
+    SnapshotOptions, capture_live_crashdump, format_pid_for_dump,
+};
 use dreamvm_host_runtime::logging::crashdump::write_crashdump;
 use serde_json::{Value, json};
 
@@ -142,8 +144,17 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     let loaded = load_beam_module(&beam_bytes, &sim.atoms).expect("load module");
     sim.load_beam_module(loaded, 1_000, 1_000)
         .expect("commit module");
-    let _root = sim.spawn_beam_mfa("wave_f_replay_mod", "sim_entry", &[]);
-    sim.run_until_quiescent(1_000, 2_000);
+    let root = sim.spawn_beam_mfa("wave_f_replay_mod", "sim_entry", &[]);
+    let turns = sim.run_until_quiescent(1_000, 2_000);
+    assert!(
+        turns > 0 && turns < 2_000,
+        "the workload must reach quiescence before the turn cap, ran {turns} turns"
+    );
+    let root_record = sim.completed_record(root).expect("root process completed");
+    assert!(
+        root_record.uncaught_exception.is_some(),
+        "the root must have crashed with the replay_boom error: {root_record:?}"
+    );
 
     let dump = capture_live_crashdump(
         &sim.dir,
@@ -166,9 +177,24 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         .expect("debug lineage");
     assert!(lin_out.status.success());
     let lin_json: Value = serde_json::from_slice(&lin_out.stdout).expect("json");
+    let root_pid = format_pid_for_dump(root);
+    let root_lineage: Vec<&Value> = lin_json["lineage_incidents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["crashed_pid"] == root_pid.as_str())
+        .collect();
+    assert_eq!(
+        root_lineage.len(),
+        1,
+        "expected exactly one StateLineage row for the crashed root {root_pid}: {lin_json}"
+    );
     assert!(
-        !lin_json["lineage_incidents"].as_array().unwrap().is_empty(),
-        "expected StateLineage transitions in dump: {lin_json}"
+        !root_lineage[0]["transitions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the root's lineage row must carry its state transitions: {lin_json}"
     );
 
     // 2. Export `.sim.cbor` scenario via `dreamvm debug export`:
@@ -213,9 +239,11 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         ])
         .output()
         .expect("test --sim --scenario");
-    assert!(
-        !sim_repro.status.success(),
-        "reproducer scenario should fail with exit code 1"
+    assert_eq!(
+        sim_repro.status.code(),
+        Some(1),
+        "reproducer scenario should fail with exit code 1, stderr: {}",
+        String::from_utf8_lossy(&sim_repro.stderr)
     );
     let sim_json: Value = serde_json::from_slice(&sim_repro.stdout).expect("sim json");
     assert_eq!(sim_json["reproduced"], true);
@@ -261,13 +289,36 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
             .any(|e| e["action"] == "step_cause" && e["found"] == true),
         "step-cause must jump from receiver turn back to sender turn: {rep_json}"
     );
+    let branches = rep_json["counterfactual_branches"]
+        .as_array()
+        .expect("counterfactual branches");
+    let mutations: Vec<&str> = branches
+        .iter()
+        .map(|b| b["mutation"].as_str().expect("branch mutation"))
+        .collect();
     assert_eq!(
-        rep_json["counterfactual_branches"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
+        mutations.len(),
+        2,
+        "one result per requested branch: {rep_json}"
     );
+    assert_ne!(
+        mutations[0], mutations[1],
+        "the drop-timers and permute branches must be distinct mutations: {rep_json}"
+    );
+    assert!(
+        mutations.contains(&"permute_runnable_turns"),
+        "the permute branch must be present: {rep_json}"
+    );
+    for branch in branches {
+        assert!(
+            branch["invariant_still_fails"].is_boolean()
+                && branch["turns_executed"].as_u64().is_some()
+                && branch["trace_digest"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("0x")),
+            "each branch must report a typed verdict and its evidence: {branch}"
+        );
+    }
 
     // 4. Verify DAP `"supportsStepBack": true` and `"stepBack"` over stdio framing:
     let dap_requests = [
@@ -316,11 +367,7 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         "dap stderr: {}",
         String::from_utf8_lossy(&dap_out.stderr)
     );
-    let mut reader = Cursor::new(&dap_out.stdout);
-    let mut dap_frames = Vec::new();
-    while let Ok(Some(val)) = read_framed_json(&mut reader) {
-        dap_frames.push(val);
-    }
+    let dap_frames = read_all_frames(&dap_out.stdout);
     assert!(
         dap_frames
             .iter()
@@ -402,11 +449,13 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
         "dap fallback stderr: {}",
         String::from_utf8_lossy(&fb_out.stderr)
     );
-    let mut fb_reader = Cursor::new(&fb_out.stdout);
-    let mut fb_frames = Vec::new();
-    while let Ok(Some(val)) = read_framed_json(&mut fb_reader) {
-        fb_frames.push(val);
-    }
+    let fb_frames = read_all_frames(&fb_out.stdout);
+    assert!(
+        fb_frames
+            .iter()
+            .any(|f| f["type"] == "response" && f["request_seq"] == 7 && f["success"] == true),
+        "the fallback stepBack (seq 7) must report success: {fb_frames:?}"
+    );
     let fb_bp_stops = fb_frames
         .iter()
         .filter(|f| f["event"] == "stopped" && f["body"]["reason"] == "breakpoint")
@@ -426,7 +475,31 @@ fn incident_export_debug_replay_step_back_step_cause_counterfactual_and_dap() {
     );
 }
 
-fn read_framed_json(cursor: &mut Cursor<&Vec<u8>>) -> std::io::Result<Option<Value>> {
+/// Every DAP frame in `stdout`. A read error or a trailing partial frame fails
+/// the test instead of ending the capture early.
+fn read_all_frames(stdout: &[u8]) -> Vec<Value> {
+    let mut reader = Cursor::new(stdout);
+    let mut frames = Vec::new();
+    loop {
+        match read_framed_json(&mut reader) {
+            Ok(Some(frame)) => frames.push(frame),
+            Ok(None) => break,
+            Err(e) => panic!(
+                "DAP capture ended in a read error after {} frames: {e}",
+                frames.len()
+            ),
+        }
+    }
+    assert_eq!(
+        reader.position() as usize,
+        stdout.len(),
+        "DAP capture must end on a frame boundary after {} frames",
+        frames.len()
+    );
+    frames
+}
+
+fn read_framed_json(cursor: &mut Cursor<&[u8]>) -> std::io::Result<Option<Value>> {
     use std::io::{BufRead, Read};
     let mut len_opt = None;
     let mut line = String::new();
@@ -479,7 +552,7 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
 
     // Generate a valid `.sim.cbor` artifact via `dreamvm test --sim`:
     let scenario_path = tmp.path().join("repro.sim.cbor");
-    let _ = cargo_bin_cmd!("dreamvm")
+    let producer = cargo_bin_cmd!("dreamvm")
         .args([
             "test",
             "--sim",
@@ -498,6 +571,12 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
         ])
         .output()
         .expect("create repro.sim.cbor");
+    assert_eq!(
+        producer.status.code(),
+        Some(1),
+        "the failing workload must report its counterexample with exit 1: {}",
+        String::from_utf8_lossy(&producer.stderr)
+    );
     assert!(scenario_path.is_file());
 
     // Build a 6-commit temporary git repository:
@@ -565,6 +644,14 @@ fn bisect_binary_searches_git_history_handles_125_skip_and_reports_surface_diver
         bj["first_bad_commit"].is_null(),
         "an untestable commit precedes the first testable bad one, so the first bad commit is unknown: {bj}"
     );
+    assert!(
+        bj["skipped_commits"]
+            .as_array()
+            .expect("skipped commits")
+            .iter()
+            .any(|c| c == shas[2].as_str()),
+        "the build-error commit must be reported as skipped: {bj}"
+    );
 
     // Now append a commit where the scenario input surface diverged (`126` / `scenario_surface_diverged`)
     // and verify `dreamvm debug bisect` reports `"scenario input surface diverged at <commit>"` cleanly!
@@ -609,7 +696,7 @@ fn make_repro(tmp: &Path) -> std::path::PathBuf {
     let scenario_dir = tmp.join("scen");
     compile_erl_to_dir(REPLAY_BISECT_ERL, "wave_f_replay_mod", &scenario_dir);
     let scenario_path = tmp.join("repro.sim.cbor");
-    let _ = cargo_bin_cmd!("dreamvm")
+    let producer = cargo_bin_cmd!("dreamvm")
         .args([
             "test",
             "--sim",
@@ -628,6 +715,12 @@ fn make_repro(tmp: &Path) -> std::path::PathBuf {
         ])
         .output()
         .expect("create repro.sim.cbor");
+    assert_eq!(
+        producer.status.code(),
+        Some(1),
+        "the failing workload must report its counterexample with exit 1: {}",
+        String::from_utf8_lossy(&producer.stderr)
+    );
     assert!(scenario_path.is_file());
     scenario_path
 }
@@ -1037,7 +1130,7 @@ build_churn(N, Acc) -> build_churn(N - 1, [{N, N + 1, N + 2} | Acc]).
         virtual_ms: 0,
         causal_steps: Vec::new(),
     };
-    let mut bin_cfg = ReplayScenarioConfig::new(bin_art, vec![beam_bytes]);
+    let mut bin_cfg = ReplayScenarioConfig::new(bin_art.clone(), vec![beam_bytes.clone()]);
     bin_cfg.checkpoint_interval = 2;
     let mut bin_engine = SimReplayEngine::new(bin_cfg).expect("init bin engine");
     let _ = bin_engine.goto_turn(6).expect("advance to turn 6");
@@ -1048,7 +1141,21 @@ build_churn(N, Acc) -> build_churn(N - 1, [{N, N + 1, N + 2} | Acc]).
         "expected fast in-place slice checkpoint restore (<= 2 steps), got {}",
         bin_engine.last_replay_steps()
     );
-    let _ = bin_engine.goto_turn(30).expect("replay to completion");
+    let reached = bin_engine.goto_turn(30).expect("replay to completion");
+    // An engine that never rewound must finish on the same turn: restoring a
+    // checkpoint may not change where the workload ends.
+    let mut straight = SimReplayEngine::new(ReplayScenarioConfig::new(bin_art, vec![beam_bytes]))
+        .expect("init straight engine");
+    let straight_end = straight.goto_turn(30).expect("straight replay");
+    assert!(
+        reached > 6,
+        "forward replay must pass the rewind point: reached {reached}"
+    );
+    assert_eq!(
+        reached, straight_end,
+        "rewound replay must end where a straight replay does"
+    );
+    assert_eq!(straight.evaluate_failure_reason(), None);
     assert_eq!(
         bin_engine.evaluate_failure_reason(),
         None,
