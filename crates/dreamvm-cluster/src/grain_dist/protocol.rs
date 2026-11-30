@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use dreamvm_core_actor::grain::{
-    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainResidence, SnapshotPayloadKind, StoreId,
+    GrainDirectory, GrainEpoch, GrainError, GrainKey, GrainResidence, SnapshotPayloadKind,
 };
 use dreamvm_core_word::RawWord;
 use erly_etf::{
@@ -100,9 +100,9 @@ pub struct LeaseHeartbeatReq {
     pub ring_view_epoch: u32,
     /// Sender timestamp in milliseconds.
     pub sent_at_ms: u64,
-    /// The store of each durable grain type the sender hosts, so the receiver can tell
-    /// whether the two nodes share it.
-    pub durable_stores: Vec<(Atom, StoreId)>,
+    /// A cluster-wide key for the store of each durable grain type the sender hosts, so the
+    /// receiver can tell whether the two nodes share it.
+    pub durable_stores: Vec<(Atom, u128)>,
 }
 
 /// Majority-quorum lease acknowledgment returned by a live voter.
@@ -116,8 +116,8 @@ pub struct LeaseHeartbeatAck {
     pub ring_view_epoch: u32,
     /// Echoed `sent_at_ms` from [`LeaseHeartbeatReq`] so the sender verifies round-trip freshness.
     pub echoed_sent_at_ms: u64,
-    /// The store of each durable grain type the voter hosts.
-    pub durable_stores: Vec<(Atom, StoreId)>,
+    /// A cluster-wide key for the store of each durable grain type the voter hosts.
+    pub durable_stores: Vec<(Atom, u128)>,
 }
 
 /// Peer cache-invalidation and redirection hints emitted by forwarding stubs.
@@ -476,8 +476,8 @@ fn decode_u64_term(t: &Term) -> Result<u64, GrainError> {
     ))
 }
 
-/// `[{GrainType, <<StoreId:128>>}]`, one element per durable grain type.
-fn encode_stores_term(stores: Vec<(Atom, StoreId)>) -> Term {
+/// `[{GrainType, <<StoreKey:128>>}]`, one element per durable grain type.
+fn encode_stores_term(stores: Vec<(Atom, u128)>) -> Term {
     if stores.is_empty() {
         return Term::Nil;
     }
@@ -486,7 +486,7 @@ fn encode_stores_term(stores: Vec<(Atom, StoreId)>) -> Term {
         .map(|(grain_type, id)| {
             Term::Tuple(vec![
                 Term::Atom(grain_type),
-                Term::Binary(id.0.to_be_bytes().to_vec()),
+                Term::Binary(id.to_be_bytes().to_vec()),
             ])
         })
         .collect();
@@ -496,7 +496,7 @@ fn encode_stores_term(stores: Vec<(Atom, StoreId)>) -> Term {
     }
 }
 
-fn decode_stores_term(t: &Term) -> Result<Vec<(Atom, StoreId)>, GrainError> {
+fn decode_stores_term(t: &Term) -> Result<Vec<(Atom, u128)>, GrainError> {
     let malformed = || GrainError::HandoffFailed("malformed durable store list".into());
     expect_list_ref(t)
         .map_err(|_| malformed())?
@@ -505,7 +505,7 @@ fn decode_stores_term(t: &Term) -> Result<Vec<(Atom, StoreId)>, GrainError> {
             Term::Tuple(pair) => match pair.as_slice() {
                 [Term::Atom(grain_type), Term::Binary(id)] => {
                     let id: [u8; 16] = id.as_slice().try_into().map_err(|_| malformed())?;
-                    Ok((grain_type.clone(), StoreId(u128::from_be_bytes(id))))
+                    Ok((grain_type.clone(), u128::from_be_bytes(id)))
                 }
                 _ => Err(malformed()),
             },
@@ -967,8 +967,8 @@ mod tests {
     #[test]
     fn heartbeats_carry_durable_store_ids() {
         let stores = vec![
-            (Atom::from_static("cart"), StoreId(u128::MAX - 7)),
-            (Atom::from_static("wallet"), StoreId(42)),
+            (Atom::from_static("cart"), u128::MAX - 7),
+            (Atom::from_static("wallet"), 42),
         ];
         let req = LeaseHeartbeatReq {
             from_node: NodeName::parse("a@host").unwrap(),

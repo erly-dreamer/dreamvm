@@ -394,13 +394,16 @@ configurations without Tokio:
 Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'static`):
 
 - `store_id(&self) -> StoreId`: names the records the adapter reads and
-  writes. Two adapters return the same ID exactly when they share those
-  records, and an adapter returns the same ID after a restart. Create a
-  `StoreId::random()` once, when the adapter first initializes its database,
-  persist it there (for example as a row), and return that stored ID from then
-  on. `InMemoryGrainStore` mints a random ID per store, so nodes share it only
-  by sharing the store; `FsWalGrainStore` keeps its ID in a `store.id` file in
-  its directory.
+  writes; two adapters return the same ID exactly when they share those
+  records. An adapter over a database or service returns
+  `StoreId::Shared(id)`: create a random 128-bit `id` (a UUID, for example)
+  once, when the adapter first initializes its database, persist it there (for
+  example as a row), and return that stored ID from then on, so every node and
+  every restart reports the same ID. An adapter whose records only this process
+  reaches returns `StoreId::process_local()`, taken once when it is created.
+  `InMemoryGrainStore` and `FsWalGrainStore` (which holds its directory open
+  for one process) do so, so nodes share them only by sharing one store
+  value.
 
 - `fence_bump_and_load(&self, key: &GrainKey, min_next_epoch: u64) -> Result<LoadedGrainRecord, StorageError>`:
   atomically sets `max_epoch = max(max_epoch + 1, min_next_epoch)` and returns

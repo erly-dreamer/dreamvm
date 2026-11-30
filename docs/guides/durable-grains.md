@@ -587,9 +587,10 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
   fails. `replace_snapshot_and_journal` must also be one transaction: schema
   rewrite replaces a key's snapshot and its whole retained journal with it, so
   a failure must leave the old records in place. `store_id` names the stored
-  records: create a `StoreId::random()` once, when the adapter first
-  initializes its database, keep it there, and return that stored ID from then
-  on, so every node that reaches the same database reports the same ID.
+  records: create a random 128-bit ID (a UUID, for example) once, when the
+  adapter first initializes its database, keep it there, and return it as
+  `StoreId::Shared(id)` from then on, so every node that reaches the same
+  database reports the same ID.
 
 Run a storage-wide schema rewrite while other writers are stopped, because
 built-in store pagination uses numeric offsets.

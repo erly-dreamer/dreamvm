@@ -15,7 +15,7 @@ use dreamvm_core_actor::grain::{
     JournalFilter, JournalRecord, JournalReplayCursor, JournalTurnKind, PartitionPolicy,
     PassivationOutcome, QuorumLease, ReentrancyGate, ReentrancyPolicy, ReminderId, ReminderRecord,
     ReminderSchedule, ReminderScheduler, RequestDedupRing, RequestId, SnapshotPayloadKind,
-    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, SyncDedupWaiter,
+    SnapshotRecord, StaleEpoch, StatelessWorkerPool, StorageError, StoreId, SyncDedupWaiter,
     build_snapshot_record, filter_should_journal, wake_with_schema_upcast,
 };
 use dreamvm_core_word::RawWord;
@@ -2470,23 +2470,17 @@ fn branch_ids_from_different_nodes_differ() {
     assert_eq!(a, BranchId::mint("grainc3b4ee77103d@localhost", 1, 1));
 }
 
-/// A store's ID names its records: separate in-memory stores differ, and a file store keeps
-/// its ID across reopens of the same directory but not of another one.
+/// A store's ID names its records: separate stores, in memory or on disk, report different
+/// process-local IDs, and one store always reports the same one.
 #[test]
 fn store_ids_follow_the_stored_records() {
     let (a, b) = (InMemoryGrainStore::new(), InMemoryGrainStore::new());
     assert_ne!(a.store_id(), b.store_id());
     assert_eq!(a.store_id(), a.store_id());
+    assert!(matches!(a.store_id(), StoreId::ProcessLocal(_)));
 
     let dir = TempDirGuard::new("store-id");
-    let first = FsWalGrainStore::open(&dir.0).expect("open").store_id();
-    let reopened = FsWalGrainStore::open(&dir.0).expect("reopen").store_id();
-    assert_eq!(first, reopened);
-    let other = TempDirGuard::new("store-id-other");
-    assert_ne!(
-        first,
-        FsWalGrainStore::open(&other.0)
-            .expect("open other")
-            .store_id()
-    );
+    let fs = FsWalGrainStore::open(&dir.0).expect("open");
+    assert_eq!(fs.store_id(), fs.store_id());
+    assert_ne!(fs.store_id(), a.store_id());
 }

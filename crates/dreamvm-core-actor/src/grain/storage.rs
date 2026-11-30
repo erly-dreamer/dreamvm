@@ -191,20 +191,23 @@ pub struct ListKeysPage {
 /// Names the stored records a [`GrainStorageAdapter`] reads and writes, so cluster nodes can
 /// tell whether they share them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StoreId(pub u128);
+pub enum StoreId {
+    /// Records a database or service keeps for every node that reaches it. The adapter
+    /// creates a random 128-bit ID once, when it first initializes those records, and
+    /// stores it with them, so every node and every restart reports the same ID.
+    Shared(u128),
+    /// Records only this process reaches, such as an in-memory store or a store directory
+    /// this process holds open. Numbered in creation order; the host tells one process's
+    /// numbers from another's.
+    ProcessLocal(u64),
+}
 
 impl StoreId {
-    /// A new random ID, for a store to persist the first time it initializes its records.
+    /// The next process-local ID: two stores that hold it are the same store.
     #[must_use]
-    pub fn random() -> Self {
-        use std::hash::{BuildHasher, Hasher};
-        // Each `RandomState` carries fresh random keys from the standard library.
-        let half = || {
-            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-            hasher.write_u8(0);
-            hasher.finish()
-        };
-        Self((u128::from(half()) << 64) | u128::from(half()))
+    pub fn process_local() -> Self {
+        static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        Self::ProcessLocal(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -215,9 +218,10 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
     /// restart. Cluster nodes compare it for every durable grain type they both host and
     /// refuse to activate a grain whose type another node stores elsewhere.
     ///
-    /// A custom adapter creates a [`StoreId::random`] once, when it first initializes its
-    /// records, persists it with them (for example as a row in its database), and returns
-    /// that stored ID from then on.
+    /// An adapter over a database or service returns [`StoreId::Shared`] with a random ID it
+    /// created once, when it first initialized its records, and persisted with them (for
+    /// example as a row in its database). An adapter whose records only this process can
+    /// reach returns a [`StoreId::process_local`] it took when it was created.
     fn store_id(&self) -> StoreId;
 
     /// Atomically bump `max_epoch = max(max_epoch + 1, min_next_epoch)` and load the

@@ -141,7 +141,7 @@ impl InMemoryGrainStore {
         Self {
             shards: shards.into_boxed_slice(),
             faults: MemFaultInjector::new(),
-            id: StoreId::random(),
+            id: StoreId::process_local(),
         }
     }
 
@@ -176,7 +176,8 @@ impl InMemoryGrainStore {
 }
 
 impl GrainStorageAdapter for InMemoryGrainStore {
-    /// Each in-memory store has its own random ID: nodes share it only by sharing the store.
+    /// Each in-memory store has its own process-local ID: nodes share it only by sharing the
+    /// store.
     fn store_id(&self) -> StoreId {
         self.id
     }

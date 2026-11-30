@@ -965,6 +965,24 @@ impl ReplyResponder {
 /// commit is stored, and the snapshot only compacts the journal, so a failed one leaves the
 /// turn's reply standing: `retry` is set again and the next commit writes the snapshot. A
 /// fence still fails, so the fenced activation stops.
+/// The key cluster nodes compare for a store: a shared store's own ID, or a process-local
+/// one qualified by a random number this process draws once, so the same store held by
+/// several nodes in one process matches while stores of different processes do not.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+fn cluster_store_key(id: StoreId) -> u128 {
+    static PROCESS: LazyLock<u64> = LazyLock::new(|| {
+        use std::hash::{BuildHasher, Hasher};
+        // `RandomState` carries fresh random keys from the standard library.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u8(0);
+        hasher.finish() | 1
+    });
+    match id {
+        StoreId::Shared(id) => id,
+        StoreId::ProcessLocal(n) => (u128::from(*PROCESS) << 64) | u128::from(n),
+    }
+}
+
 pub(crate) fn defer_failed_snapshot(
     key: &GrainKey,
     written: Result<(), GrainError>,
@@ -10090,11 +10108,12 @@ impl GrainHost {
         }
     }
 
-    /// The store of each durable grain type registered here, as heartbeats name them. The
-    /// stores are collected under the registry locks and asked for their IDs after those
-    /// are released, so an adapter's `store_id` may call back into this host.
+    /// The cluster-wide key of the store of each durable grain type registered here, as
+    /// heartbeats name them. The stores are collected under the registry locks and asked for
+    /// their IDs after those are released, so an adapter's `store_id` may call back into
+    /// this host.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    fn durable_store_ids(&self) -> Vec<(Atom, StoreId)> {
+    fn durable_store_ids(&self) -> Vec<(Atom, u128)> {
         let durable = |options: GrainOptions| options.durability != DurabilityMode::None;
         let mut stores: Vec<(Atom, Arc<dyn GrainStorageAdapter>)> = self
             .sync_types
@@ -10124,7 +10143,7 @@ impl GrainHost {
         );
         stores
             .into_iter()
-            .map(|(grain_type, store)| (grain_type, store.store_id()))
+            .map(|(grain_type, store)| (grain_type, cluster_store_key(store.store_id())))
             .collect()
     }
 
@@ -10166,7 +10185,7 @@ impl GrainHost {
         &self,
         cs: &ClusterHostState,
         peer: &NodeName,
-        peer_stores: &[(Atom, StoreId)],
+        peer_stores: &[(Atom, u128)],
     ) {
         let local = self.durable_store_ids();
         let mut recorded = cs

@@ -13,7 +13,7 @@ use dreamvm_core_actor::grain::{
     ActivationSemaphore, ArbiterActivationResult, ArbiterShard, BranchId, DEFAULT_LEASE_TTL,
     DEFAULT_MAX_CONCURRENT_ACTIVATIONS, ForwarderReply, GrainDirectory, GrainEpoch, GrainError,
     GrainKey, GrainOptions, GrainResidence, GrainStorageAdapter, HandoffTargetBuffer,
-    PartitionPolicy, QuorumLease, StoreId,
+    PartitionPolicy, QuorumLease,
 };
 use dreamvm_core_word::RawWord;
 use erly_symbols::{Atom, NodeName};
@@ -390,7 +390,7 @@ impl ClusterGrainCoordinator {
     pub fn build_lease_heartbeat(
         &self,
         now_ms: u64,
-        durable_stores: Vec<(Atom, StoreId)>,
+        durable_stores: Vec<(Atom, u128)>,
     ) -> LeaseHeartbeatReq {
         let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         let epoch = ring.ring_view_epoch();
@@ -418,7 +418,7 @@ impl ClusterGrainCoordinator {
     pub fn handle_lease_heartbeat(
         &self,
         req: &LeaseHeartbeatReq,
-        durable_stores: Vec<(Atom, StoreId)>,
+        durable_stores: Vec<(Atom, u128)>,
     ) -> Option<LeaseHeartbeatAck> {
         if !self.configured_voters.contains(&self.local_member.node) {
             return None;
