@@ -655,9 +655,14 @@ fn send_encode() {
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
     match msg_of(&events[0]) {
-        DistMessage::Send { to, message: m, .. } => {
+        DistMessage::Send {
+            to,
+            message: m,
+            trace_token,
+        } => {
             assert_eq!(to, &pid);
             assert_eq!(m, &message);
+            assert_eq!(trace_token, &None, "plain SEND (op 2) carries no token");
         }
         other => panic!("expected Send, got {other:?}"),
     }
@@ -684,9 +689,14 @@ fn send_unused_non_empty_atom_rejected() {
     assert_eq!(events.len(), 1);
     match &events[0] {
         DistEvent::BadFrame {
-            source: erly_dist::DistError::SendUnusedNotEmpty { op, .. },
+            source: erly_dist::DistError::SendUnusedNotEmpty { op, got },
         } => {
             assert_eq!(*op, 2u8);
+            assert_eq!(
+                *got,
+                erly_etf::describe_term(&Term::Atom(Atom::known("some_atom"))),
+                "the diagnostic must describe the offending sentinel term"
+            );
         }
         other => panic!("expected BadFrame(SendUnusedNotEmpty), got {other:?}"),
     }
@@ -1141,19 +1151,15 @@ fn demonitor_p_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = MT::Pid(make_pid("b@host", 2, 0, 1));
     let ref_ = make_ref("a@host", 1, 55);
-    let msg = DistMessage::DemonitorP {
-        from: from.clone(),
-        to,
-        ref_: ref_.clone(),
-    };
+    let msg = DistMessage::DemonitorP { from, to, ref_ };
 
     let mut conn = make_connection_via_handshake();
-    let frame_bytes = conn.send(msg).expect("encode");
+    let frame_bytes = conn.send(msg.clone()).expect("encode");
 
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    assert!(matches!(msg_of(&events[0]), DistMessage::DemonitorP { .. }));
+    assert_eq!(msg_of(&events[0]), &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,26 +1208,18 @@ fn monitor_p_exit_encode_roundtrip() {
     let reason = Term::Atom(Atom::known("noconnection"));
     let msg = DistMessage::MonitorPExit {
         from,
-        to: to.clone(),
-        ref_: ref_.clone(),
-        reason: reason.clone(),
+        to,
+        ref_,
+        reason,
     };
 
     let mut conn = make_connection_via_handshake();
-    let frame_bytes = conn.send(msg).expect("encode");
+    let frame_bytes = conn.send(msg.clone()).expect("encode");
 
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match msg_of(&events[0]) {
-        DistMessage::MonitorPExit {
-            to: t, reason: r, ..
-        } => {
-            assert_eq!(t, &to);
-            assert_eq!(r, &reason);
-        }
-        other => panic!("expected MonitorPExit, got {other:?}"),
-    }
+    assert_eq!(msg_of(&events[0]), &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1398,22 +1396,19 @@ fn payload_exit2_encode_roundtrip() {
     let to = make_pid("b@host", 2, 0, 1);
     let reason = Term::Atom(Atom::known("shutdown"));
     let msg = DistMessage::PayloadExit2 {
-        from: from.clone(),
-        to: to.clone(),
-        reason: reason.clone(),
+        from,
+        to,
+        reason,
         trace_token: None,
     };
 
     let mut conn = make_connection_via_handshake();
-    let frame_bytes = conn.send(msg).expect("encode");
+    let frame_bytes = conn.send(msg.clone()).expect("encode");
 
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    assert!(matches!(
-        msg_of(&events[0]),
-        DistMessage::PayloadExit2 { .. }
-    ));
+    assert_eq!(msg_of(&events[0]), &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,21 +1456,18 @@ fn payload_monitor_p_exit_encode_roundtrip() {
     let reason = Term::Atom(Atom::known("killed"));
     let msg = DistMessage::PayloadMonitorPExit {
         from,
-        to: to.clone(),
-        ref_: ref_.clone(),
-        reason: reason.clone(),
+        to,
+        ref_,
+        reason,
     };
 
     let mut conn = make_connection_via_handshake();
-    let frame_bytes = conn.send(msg).expect("encode");
+    let frame_bytes = conn.send(msg.clone()).expect("encode");
 
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    assert!(matches!(
-        msg_of(&events[0]),
-        DistMessage::PayloadMonitorPExit { .. }
-    ));
+    assert_eq!(msg_of(&events[0]), &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,22 +1574,15 @@ fn unlink_id_ack_encode_roundtrip() {
     let from = make_pid("a@host", 1, 0, 1);
     let to = make_pid("b@host", 2, 0, 1);
     let id: u64 = 1;
-    let msg = DistMessage::UnlinkIdAck {
-        id,
-        from: from.clone(),
-        to: to.clone(),
-    };
+    let msg = DistMessage::UnlinkIdAck { id, from, to };
 
     let mut conn = make_connection_via_handshake();
-    let frame_bytes = conn.send(msg).expect("encode");
+    let frame_bytes = conn.send(msg.clone()).expect("encode");
 
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    assert!(matches!(
-        msg_of(&events[0]),
-        DistMessage::UnlinkIdAck { .. }
-    ));
+    assert_eq!(msg_of(&events[0]), &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,24 +1595,15 @@ fn unlink_id_large_u64_encode_roundtrip() {
     let to = make_pid("b@host", 2, 0, 1);
     // Value larger than i32::MAX -- requires BigInt encoding.
     let id: u64 = u64::MAX / 2 + 1;
-    let msg = DistMessage::UnlinkId {
-        id,
-        from: from.clone(),
-        to: to.clone(),
-    };
+    let msg = DistMessage::UnlinkId { id, from, to };
 
     let mut conn = make_connection_via_handshake();
-    let frame_bytes = conn.send(msg).expect("encode large u64");
+    let frame_bytes = conn.send(msg.clone()).expect("encode large u64");
 
     let mut conn2 = make_connection_via_handshake();
     let events = conn2.feed_bytes(&frame_bytes);
     assert_eq!(events.len(), 1);
-    match msg_of(&events[0]) {
-        DistMessage::UnlinkId { id: i, .. } => {
-            assert_eq!(*i, id);
-        }
-        other => panic!("expected UnlinkId, got {other:?}"),
-    }
+    assert_eq!(msg_of(&events[0]), &msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1740,11 +1716,12 @@ fn fragment_header_tag_emits_fragment_frame() {
         matches!(
             events[0],
             DistEvent::FragmentFrame {
+                seq_id: 42,
+                frag_id: 1,
                 is_header: true,
-                ..
             }
         ),
-        "expected FragmentFrame(is_header=true), got {:?}",
+        "expected FragmentFrame(seq 42, frag 1, header), got {:?}",
         events[0]
     );
     // Non-fatal: connection must stay alive.
@@ -1771,11 +1748,12 @@ fn fragment_cont_tag_emits_fragment_frame() {
         matches!(
             events[0],
             DistEvent::FragmentFrame {
+                seq_id: 42,
+                frag_id: 2,
                 is_header: false,
-                ..
             }
         ),
-        "expected FragmentFrame(is_header=false), got {:?}",
+        "expected FragmentFrame(seq 42, frag 2, continuation), got {:?}",
         events[0]
     );
     assert!(
@@ -1801,7 +1779,12 @@ fn truncated_fragment_frame_surfaces_bad_frame() {
     let events = conn.feed_bytes(&frame_bare);
     assert_eq!(events.len(), 1, "expected one event for truncated bare 'E'");
     assert!(
-        matches!(events[0], DistEvent::BadFrame { .. }),
+        matches!(
+            events[0],
+            DistEvent::BadFrame {
+                source: erly_dist::DistError::BadFraming { .. }
+            }
+        ),
         "truncated bare 'E' must produce BadFrame, got {:?}",
         events[0]
     );
@@ -1823,7 +1806,12 @@ fn truncated_fragment_frame_surfaces_bad_frame() {
         "expected one event for truncated canonical 'F'"
     );
     assert!(
-        matches!(events2[0], DistEvent::BadFrame { .. }),
+        matches!(
+            events2[0],
+            DistEvent::BadFrame {
+                source: erly_dist::DistError::BadFraming { .. }
+            }
+        ),
         "truncated canonical 'F' must produce BadFrame, got {:?}",
         events2[0]
     );

@@ -4805,14 +4805,10 @@ fn initiator_accumulates_all_missing_mandatory_flags() {
         other => panic!("expected MissingMandatoryFlags, got: {other}"),
     };
 
-    assert!(
-        missing.bits() & DFlag::UnlinkId.bits() != 0,
-        "UnlinkId must be in the missing set; got missing={:#x}",
-        missing.bits()
-    );
-    assert!(
-        missing.bits() & DFlag::V4Nc.bits() != 0,
-        "V4Nc must be in the missing set; got missing={:#x}",
+    assert_eq!(
+        missing.bits(),
+        DFlag::UnlinkId.bits() | DFlag::V4Nc.bits(),
+        "exactly the two stripped mandatory flags must be reported; got missing={:#x}",
         missing.bits()
     );
 }
