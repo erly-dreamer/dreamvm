@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_core_code::Insn;
 use dreamvm_core_word::{HeaderSubtag, HeaderWord, RawWord};
+use dreamvm_host_runtime::SNAPSHOT_FORMAT_VERSION;
 use dreamvm_host_runtime::core_vm::{
     AlignedBytes, AlignedInsns, AlignedWords, CodePath, CoreJitBackend, ExecOutcome,
     PrevalidatedBootImage, SnapshotCaptureError, SnapshotDecodeError, StaticActorOldSpec,
