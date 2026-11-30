@@ -1172,28 +1172,49 @@ impl<T: ResourceState> CoreResource<T> {
     }
 
     /// Joins the object's live hold, or publishes a new one that adopts every
-    /// slot of the object still alive. A weak voucher yields nothing when
-    /// there is neither, and then publishes nothing, so no other thread can
-    /// join a hold for a dead object.
+    /// slot of the object still alive. A weak voucher yields nothing unless a
+    /// hold exists or one of those slots is still current in its table, and
+    /// then publishes nothing, so no other thread can join a hold for a dead
+    /// object. A term for an explicitly retired slot does not count.
     fn join_or_adopt(inner: &CoreResourceBacking<T>, voucher: Voucher) -> Option<Arc<RustHold>> {
-        let mut links = lock_unpoisoned(&inner.inner_ref().links);
-        if let Some(hold) = links.hold.upgrade() {
-            return Some(hold);
-        }
-        let keeps: Vec<ColdRef> = links
-            .slots
-            .iter()
-            .filter_map(WeakColdRef::upgrade)
-            .collect();
-        if keeps.is_empty() && voucher == Voucher::Weak {
+        let links = &inner.inner_ref().links;
+        let keeps = {
+            let mut links = lock_unpoisoned(links);
+            if let Some(hold) = links.hold.upgrade() {
+                return Some(hold);
+            }
+            let keeps: Vec<ColdRef> = links
+                .slots
+                .iter()
+                .filter_map(WeakColdRef::upgrade)
+                .collect();
+            if voucher == Voucher::Strong {
+                return Some(Self::publish_hold(&mut links, keeps));
+            }
+            keeps
+        };
+        // The table lookups run with `links` released.
+        if !keeps.iter().any(ColdRef::is_current) {
             return None;
         }
+        let mut guard = lock_unpoisoned(links);
+        match guard.hold.upgrade() {
+            Some(hold) => {
+                drop(guard);
+                drop(keeps);
+                Some(hold)
+            }
+            None => Some(Self::publish_hold(&mut guard, keeps)),
+        }
+    }
+
+    fn publish_hold(links: &mut Links, keeps: Vec<ColdRef>) -> Arc<RustHold> {
         links.slots.retain(|slot| !slot.is_dead());
         let hold = Arc::new(RustHold {
             keeps: Mutex::new(keeps),
         });
         links.hold = Arc::downgrade(&hold);
-        Some(hold)
+        hold
     }
 
     /// The custody naming this resource in `table`, for writing a BEAM term.
@@ -2388,6 +2409,20 @@ mod tests {
                 "B must not join a hold A published for a dead object"
             );
             drop(inner);
+            assert_eq!(table.drain_finalizers().drained_resources, 1);
+        }
+
+        #[test]
+        fn a_term_for_a_retired_slot_does_not_revive_a_weak_handle() {
+            let table = SharedColdResourceTable::new();
+            let resource = CoreResource::new_unregistered(15_u64);
+            let weak = resource.downgrade();
+            let term = resource.shared_cold_ref(&table);
+            assert!(table.retire_handle(term.id()));
+            drop(resource);
+            // The retired term still names the custody, but the object is dead.
+            assert!(weak.upgrade().is_none());
+            drop(term);
             assert_eq!(table.drain_finalizers().drained_resources, 1);
         }
 

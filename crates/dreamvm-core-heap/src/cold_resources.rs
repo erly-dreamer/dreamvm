@@ -209,6 +209,15 @@ impl ColdRef {
         self.0.table.strong_count() == 0
     }
 
+    /// Whether this custody's slot generation is still the live one in its table: false
+    /// once the table retired it explicitly or was dropped. Takes a shard read lock.
+    pub fn is_current(&self) -> bool {
+        self.0
+            .table
+            .upgrade()
+            .is_some_and(|inner| SharedColdResourceTable { inner }.is_live(self.0.id))
+    }
+
     /// A locator for this custody that does not keep the slot alive.
     #[inline]
     pub fn downgrade(&self) -> WeakColdRef {
