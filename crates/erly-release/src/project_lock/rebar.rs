@@ -20,11 +20,12 @@
 
 use std::collections::HashMap;
 
-use erly_etf::Term;
 use erly_etf::consult::parse_terms;
+use erly_etf::{Term, decode_string};
 
 use super::error::LockfileError;
 use super::types::{LockedPackage, Lockfile, PackageSource};
+use crate::rel::{as_proper_list, as_tuple};
 
 /// Parse raw `rebar.lock` bytes into a typed [`Lockfile`].
 ///
@@ -153,10 +154,12 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
             // (`rebar_config.erl`). `update_source/3` then binds those to
             // `inner_checksum` / `outer_checksum` respectively
             // (`rebar_app_utils.erl`). So `pkg_hash` is the INNER hash.
-            "pkg_hash" => {
+            // `proplists:get_value/3` reads the first entry for a key, so a
+            // repeated tag never replaces the first one.
+            "pkg_hash" if inner.is_none() => {
                 inner = as_proper_list(&tuple[1]);
             }
-            "pkg_hash_ext" => {
+            "pkg_hash_ext" if outer.is_none() => {
                 outer = as_proper_list(&tuple[1]);
             }
             _ => {}
@@ -177,7 +180,7 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
 ///
 /// Elements that are not `{Name, Hash}` 2-tuples of decodable strings are
 /// skipped -- the second top-level term is best-effort enrichment and never
-/// fails the parse.
+/// fails the parse. A repeated name keeps its first hash.
 fn absorb_hashes(
     pairs: Option<&[Term]>,
     result: &mut HashMap<String, HashPair>,
@@ -191,7 +194,9 @@ fn absorb_hashes(
         let (Some(name), Some(hash)) = (parse_string(&t[0]), parse_string(&t[1])) else {
             continue;
         };
-        *slot(result.entry(name).or_default()) = Some(hash);
+        // First entry for a name wins, as with rebar3's
+        // `proplists:get_value(Name, Hashes)`.
+        slot(result.entry(name).or_default()).get_or_insert(hash);
     }
 }
 
@@ -235,9 +240,15 @@ fn parse_dep_entry(
         ),
     })?;
 
-    // The hash proplists key on the dep name, so an entry belongs to exactly
-    // one package: take it rather than cloning both checksum strings.
-    let (checksum_outer, checksum_inner) = hashes.remove(&name).unwrap_or_default();
+    // rebar3 attaches the hash proplists only to `pkg` sources
+    // (`rebar_config:expand_locks/3`); a git dep never carries a checksum even
+    // when a hand-edited lock names it in `pkg_hash`. The proplists key on the
+    // dep name, so a hash pair belongs to exactly one package: take it rather
+    // than cloning both checksum strings.
+    let (checksum_outer, checksum_inner) = match source {
+        PackageSource::Hex { .. } => hashes.remove(&name).unwrap_or_default(),
+        _ => (None, None),
+    };
 
     Ok(LockedPackage {
         name,
@@ -372,46 +383,12 @@ fn parse_git_source(
 // Low-level helpers
 // ---------------------------------------------------------------------------
 
-fn as_tuple(term: &Term) -> Option<&[Term]> {
-    match term {
-        Term::Tuple(elems) => Some(elems.as_slice()),
-        _ => None,
-    }
-}
-
-fn as_proper_list(term: &Term) -> Option<&[Term]> {
-    match term {
-        Term::Nil => Some(&[]),
-        Term::List { elements, tail } if matches!(tail.as_ref(), Term::Nil) => {
-            Some(elements.as_slice())
-        }
-        _ => None,
-    }
-}
-
 /// Decode a binary or charlist term into a `String`.
 ///
 /// rebar.lock writes package names and version strings as binaries
 /// (`<<"name">>`). Charlists are accepted too for completeness.
 fn parse_string(term: &Term) -> Option<String> {
-    match term {
-        Term::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        Term::Nil => Some(String::new()),
-        Term::List { elements, tail } => {
-            if !matches!(tail.as_ref(), Term::Nil) {
-                return None;
-            }
-            elements
-                .iter()
-                .map(|e| match e {
-                    Term::SmallInteger(b) => char::from_u32(u32::from(*b)),
-                    Term::Integer(i) if *i >= 0 => char::from_u32(*i as u32),
-                    _ => None,
-                })
-                .collect()
-        }
-        _ => None,
-    }
+    decode_string(term).ok()
 }
 
 /// Decode a git ref slot.

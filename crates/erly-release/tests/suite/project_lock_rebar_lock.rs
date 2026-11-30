@@ -231,6 +231,35 @@ fn no_second_term_checksums_are_none() {
 }
 
 #[test]
+fn checksums_attach_only_to_hex_packages() {
+    // rebar3 expands hashes into `pkg` locks only, so a git dep named in the
+    // hash proplists still has no checksum.
+    let input = br#"{"1.2.0",
+[{<<"mylib">>,{git,"https://example.invalid/mylib.git",{ref,"abc1234"}},0}]}.
+[{pkg_hash,[{<<"mylib">>,<<"AAAA">>}]},{pkg_hash_ext,[{<<"mylib">>,<<"BBBB">>}]}]."#;
+    let lf = parse_rebar_lock(input).expect("should parse");
+    let pkg = &lf.packages[0];
+    assert!(matches!(pkg.source, PackageSource::Git { .. }));
+    assert!(pkg.checksum_inner.is_none());
+    assert!(pkg.checksum_outer.is_none());
+}
+
+#[test]
+fn repeated_hash_metadata_keeps_the_first_entry() {
+    // rebar3 reads both the tag and the per-name hash with
+    // `proplists:get_value`, which returns the first match.
+    let input = br#"{"1.2.0",
+[{<<"recon">>,{pkg,<<"recon">>,<<"2.5.6">>},0}]}.
+[{pkg_hash,[{<<"recon">>,<<"INNER1">>},{<<"recon">>,<<"INNER2">>}]},
+ {pkg_hash_ext,[{<<"recon">>,<<"OUTER1">>}]},
+ {pkg_hash_ext,[{<<"recon">>,<<"OUTER2">>}]}]."#;
+    let lf = parse_rebar_lock(input).expect("should parse");
+    let pkg = &lf.packages[0];
+    assert_eq!(pkg.checksum_inner.as_deref(), Some("INNER1"));
+    assert_eq!(pkg.checksum_outer.as_deref(), Some("OUTER1"));
+}
+
+#[test]
 fn malformed_second_term_is_tolerated() {
     // Second term is an atom, not a list -- parse must not fail; checksums
     // must be None (best-effort enrichment).
