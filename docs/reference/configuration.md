@@ -299,7 +299,7 @@ is a parse error rather than a silent fallback to plaintext.
 | `ring_capacity` | `1..=1048576` | `1024` | Capacity of the in-memory recent-event ring buffer included in CBOR crashdumps. |
 | `file` | path | stderr | Routes host logs to an append-or-create file (no ANSI). Overridden by `DREAMVM_LOG_FILE`. An unwritable path logs a warning and falls back to stderr instead of halting startup. |
 | `rotate_bytes` | byte size | none | Maximum bytes per log file before rotation (`vm.log` -> `vm.log.1` -> ...). |
-| `rotate_files` | positive integer | none | Maximum rotated log files retained (oldest deleted). |
+| `rotate_files` | positive integer | none | Maximum log files kept, counting the active file: `rotate_files = 3` keeps `vm.log`, `vm.log.1`, and `vm.log.2`, and each rotation deletes the oldest. Archives above a lowered limit are deleted when logging starts. |
 
 **Log rotation policy:** `rotate_bytes` and `rotate_files` are all-or-nothing.
 Both must be present and positive to enable rotation; supplying only one or a

@@ -9,9 +9,12 @@
 //! file opened, keeping at most `max_no_files` total files (the oldest beyond
 //! the cap is deleted).
 //!
-//! The knob names mirror OTP's `logger_std_h` wrap-log mode (`max_no_bytes`,
-//! `max_no_files`). Rotation is opt-in: with no rotation configured the plain
-//! append target is used, so a trace session's behaviour is unchanged.
+//! The knob names follow OTP's `logger_std_h` wrap-log mode (`max_no_bytes`,
+//! `max_no_files`), but the counting differs: here `max_no_files` includes the
+//! active file and archives start at `.1`, where `logger_std_h` counts only
+//! archives and starts at `.0`. Rotation is opt-in: with no rotation
+//! configured the plain append target is used, so a trace session's behaviour
+//! is unchanged.
 //!
 //! No `unsafe`. The writer serialises through a `Mutex`: tracing's fmt layer
 //! can emit from multiple scheduler threads, and a roll (rename + reopen) must
@@ -39,8 +42,10 @@ pub struct RollingFile {
 struct Inner {
     path: PathBuf,
     file: File,
-    /// Bytes written to the current active file (its on-disk length, including
-    /// any pre-existing content opened in append mode).
+    /// Rotation trigger: bytes written since the last roll or failed roll
+    /// attempt, seeded with the active file's length at open. After a failed
+    /// roll it restarts at zero while the old file stays in use, so it is not
+    /// the physical file length.
     written: u64,
     max_no_bytes: u64,
     /// Total files kept (active + archives). Always `>= 1`.
@@ -57,22 +62,51 @@ impl RollingFile {
     /// the non-rolling target and OTP's `[raw,append]` modes); its current
     /// length seeds the byte accounting.
     ///
+    /// Archives above the cap, left behind by an earlier run with a larger
+    /// `max_no_files`, are deleted from the first suffix past the cap up to
+    /// the first missing suffix, as `logger_std_h` does when its archive count
+    /// shrinks.
+    ///
     /// # Errors
     ///
-    /// Returns an [`io::Error`] if the path cannot be opened, so the caller can
-    /// surface a clear failure rather than silently dropping logs.
+    /// Returns an [`io::Error`] if the path cannot be opened, its length cannot
+    /// be read, or a stale archive cannot be deleted, so the caller can surface
+    /// a clear failure rather than silently dropping logs.
     pub fn new(path: &Path, max_no_bytes: u64, max_no_files: u32) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let written = file.metadata()?.len();
+        let max_no_files = max_no_files.max(1);
+        let mut stale = max_no_files;
+        while remove_if_present(&archive_path(path, stale))? {
+            stale += 1;
+        }
         Ok(RollingFile {
             inner: Mutex::new(Inner {
                 path: path.to_path_buf(),
                 file,
                 written,
                 max_no_bytes: max_no_bytes.max(1),
-                max_no_files: max_no_files.max(1),
+                max_no_files,
             }),
         })
+    }
+}
+
+/// Delete `path`, reporting whether it existed. Absence is not an error.
+fn remove_if_present(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Rename `from` to `to`. A missing `from` is not an error: there is nothing
+/// to move.
+fn rename_if_present(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -83,7 +117,9 @@ impl Inner {
     /// beyond `max_no_files - 1` archives. A roll that fails (EMFILE, ENOSPC,
     /// EACCES) must not mute logging or keep eating archives on every later
     /// line: the current handle stays in use and the byte count restarts, so
-    /// the next attempt is one cap away.
+    /// the next attempt is one cap away. Every step is a delete of the oldest
+    /// archive or a rename onto a slot already vacated, and the first failing
+    /// step ends the roll, so a failure never overwrites a kept archive.
     fn roll(&mut self) {
         if self.try_roll().is_err() {
             self.written = 0;
@@ -105,8 +141,7 @@ impl Inner {
         }
 
         // Drop the oldest archive that would fall off the end.
-        let oldest = archive_path(&self.path, archives);
-        let _ = fs::remove_file(&oldest);
+        remove_if_present(&archive_path(&self.path, archives))?;
 
         // Shift vm.log.(n-1) -> vm.log.n, down to vm.log.1. A missing archive
         // makes `rename` fail with `ENOENT`, which is the same outcome an
@@ -114,17 +149,15 @@ impl Inner {
         // shift runs under the writer's lock and a node configured for many
         // archives paid one `stat` per index for nothing.
         for n in (1..archives).rev() {
-            let from = archive_path(&self.path, n);
-            let to = archive_path(&self.path, n + 1);
-            let _ = fs::rename(&from, &to);
+            rename_if_present(
+                &archive_path(&self.path, n),
+                &archive_path(&self.path, n + 1),
+            )?;
         }
 
         // Active file -> vm.log.1, then reopen a fresh active file. An active
         // file that an operator already moved away has nothing to archive.
-        match fs::rename(&self.path, archive_path(&self.path, 1)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
+        rename_if_present(&self.path, &archive_path(&self.path, 1))?;
         self.file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -255,6 +288,64 @@ mod tests {
         assert!(
             (1..5).any(|n| fs::read(archive_path(&path, n)).is_ok_and(|b| b == history)),
             "pre-existing archive content must not be destroyed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_archive_step_keeps_the_newest_archive() {
+        let dir = temp_dir("blocked");
+        let path = dir.join("vm.log");
+        fs::write(archive_path(&path, 1), b"history\n").expect("seed vm.log.1");
+        // A non-empty directory where the oldest archive belongs can be
+        // neither deleted as a file nor replaced by a rename.
+        let blocker = archive_path(&path, 2);
+        fs::create_dir(&blocker).expect("mk blocker");
+        fs::write(blocker.join("keep"), b"x").expect("fill blocker");
+
+        let roller = RollingFile::new(&path, 10, 3).expect("open");
+        for _ in 0..4 {
+            roller
+                .make_writer()
+                .write_all(b"aaaaa\n")
+                .expect("a failed roll must not mute logging");
+        }
+
+        assert_eq!(
+            fs::read(archive_path(&path, 1)).expect("vm.log.1 kept"),
+            b"history\n",
+            "a roll that cannot shift archives must not overwrite vm.log.1"
+        );
+        assert!(
+            fs::read(&path).is_ok_and(|b| !b.is_empty()),
+            "logging continues in the active file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_with_a_smaller_cap_removes_archives_above_it() {
+        let dir = temp_dir("shrink");
+        let path = dir.join("vm.log");
+        for n in [1, 2, 3, 4, 6] {
+            fs::write(archive_path(&path, n), b"old\n").expect("seed archive");
+        }
+        let _roller = RollingFile::new(&path, 10, 3).expect("open");
+        for n in [1, 2] {
+            assert!(
+                archive_path(&path, n).exists(),
+                "vm.log.{n} is within the cap"
+            );
+        }
+        for n in [3, 4] {
+            assert!(
+                !archive_path(&path, n).exists(),
+                "vm.log.{n} is above the cap"
+            );
+        }
+        assert!(
+            archive_path(&path, 6).exists(),
+            "removal stops at the first missing suffix, as logger_std_h does"
         );
         let _ = fs::remove_dir_all(&dir);
     }
