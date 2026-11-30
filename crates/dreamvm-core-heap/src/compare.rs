@@ -702,9 +702,11 @@ fn beam_eq_exact_generic<
                         }
                     }
                     (HDR_CLOSURE, HDR_CLOSURE) => {
-                        // A loaded fun names its fun entry, one per module and MD5, and
-                        // its lambda: two loaded funs are one fun exactly when they name
-                        // the same pair, so only a decoded fun needs the fun table.
+                        // A loaded fun names its fun entry (one per module and MD5) and
+                        // a position in that entry's lambda table. Loaded funs of two
+                        // entries, or of one position, need no fun table. Positions can
+                        // differ for one fun when the loader merged duplicate lambda rows,
+                        // so those compare through the table like decoded funs.
                         let loaded = |hdr: RawWord| {
                             HeaderWord(hdr.0).flags()
                                 & (CLOSURE_FLAG_HAS_MOD_ID
@@ -713,15 +715,18 @@ fn beam_eq_exact_generic<
                                     | CLOSURE_FLAG_NATIVE_FUN)
                                 == CLOSURE_FLAG_HAS_MOD_ID
                         };
-                        let (ka, kb) = if loaded(ha) && loaded(hb) {
-                            if ha != hb || ta.get(1) != tb.get(1) {
-                                return false;
-                            }
-                            (FunKey::of(sa, ta, None), FunKey::of(sb, tb, None))
+                        let packed = |tail: &[RawWord]| tail.get(1).map_or(0, |w| w.0);
+                        let (pa, pb) = (packed(ta), packed(tb));
+                        let both_loaded = loaded(ha) && loaded(hb);
+                        if both_loaded && (ha != hb || pa as u32 != pb as u32) {
+                            return false;
+                        }
+                        let funs = if both_loaded && pa == pb {
+                            None
                         } else {
-                            let funs = tables.and_then(AtomTable::fun_table);
-                            (FunKey::of(sa, ta, funs), FunKey::of(sb, tb, funs))
+                            tables.and_then(AtomTable::fun_table)
                         };
+                        let (ka, kb) = (FunKey::of(sa, ta, funs), FunKey::of(sb, tb, funs));
                         if !ka.same_entry(&kb) {
                             return false;
                         }

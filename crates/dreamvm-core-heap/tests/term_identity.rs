@@ -538,3 +538,50 @@ fn decoding_a_large_map_rejects_a_key_repeated_in_another_storage_order() {
     map.extend([97, 2]);
     with_heap(|heap| assert_eq!(vm.decode(heap, &map), Err(EtfDecodeErr::BadArg)));
 }
+
+#[test]
+fn loaded_funs_of_merged_lambda_rows_are_one_fun() {
+    // The loader merges lambda rows that share index and arity, as ERTS upserts
+    // them into one fun entry: both positions of the lambda table describe it.
+    let vm = Vm::new();
+    const MERGED: u32 = 10;
+    let row = FunLambda {
+        index: 0,
+        old_uniq: OLD_UNIQ,
+        arity: 0,
+    };
+    vm.atoms.fun_table().unwrap().record(
+        MERGED,
+        FunIdentity {
+            module_atom: vm.module,
+            uniq: [0x77; 16],
+            lambdas: vec![row, row].into(),
+        },
+    );
+    with_heap(|heap| {
+        let tables = vm.tables();
+        let funs = tables.and_then(AtomTable::fun_table);
+        let [first, second] = [0u64, 1].map(|position| {
+            heap.alloc_closure(
+                CLOSURE_FLAG_HAS_MOD_ID,
+                (position << 32) | u64::from(MERGED),
+                &[],
+            )
+        });
+        assert!(beam_eq_exact_in_heap(heap, tables, first, second));
+        assert_eq!(
+            beam_cmp_in_heap(heap, tables, first, second, true),
+            Ordering::Equal
+        );
+        assert_eq!(
+            dream_map_hash64(&*heap, first, funs),
+            dream_map_hash64(&*heap, second, funs)
+        );
+        let map = vm.large_map(heap, &[(first, RawWord::small(1))]);
+        let map = map_put_raw(heap, tables, map, second, RawWord::small(2)).unwrap();
+        assert_eq!(map_size(&*heap, map), Some(41));
+        // Loaded funs of another entry stay distinct without reading the table.
+        let other = Vm::local_fun(heap, 0, &[]);
+        assert!(!beam_eq_exact_in_heap(heap, tables, first, other));
+    });
+}
