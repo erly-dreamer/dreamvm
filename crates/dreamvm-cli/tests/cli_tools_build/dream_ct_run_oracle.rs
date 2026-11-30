@@ -69,7 +69,7 @@ fn find_path_named(
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping DT-CT-2 acceptance: mise OTP 29.0.5 not installed");
+        eprintln!("skipping DT-CT-2 acceptance: mise OTP 29.1.2 not installed");
         return;
     };
 
@@ -177,7 +177,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
 /// or a wrong callback order fails the case), and a test group via
 /// `groups/0` + `{group, _}` in `all/0`.
 ///
-/// The captured C BEAM oracle (OTP 29.0.5, `ct:run_test/1` on the same
+/// The captured C BEAM oracle (OTP 29.1.2, `ct:run_test/1` on the same
 /// `deep_SUITE.beam`) is `{5, 2, {1, 0}}` -- 5 ok, 2 failed, 1 user-skip,
 /// 0 auto-skip of 8 test cases -> `EXIT_STATUS_TEST_CASE_FAILED` (1). DREAM
 /// must match the summary tally, the exit code, and the per-case results in
@@ -187,7 +187,7 @@ fn ct_run_prebuilt_trivial_suite_matches_c_beam_oracle() {
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_deep_suite_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping DT-CT-2 deep acceptance: mise OTP 29.0.5 not installed");
+        eprintln!("skipping DT-CT-2 deep acceptance: mise OTP 29.1.2 not installed");
         return;
     };
 
@@ -301,7 +301,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
 /// explicit {skip,_} return (counted UserSkip); a two-case group via groups/0;
 /// per-testcase timetrap override + the over-budget case (B-CT-TSSPIN guard).
 ///
-/// The captured C BEAM oracle (OTP 29.0.5, `ct:run_test/1` on the same
+/// The captured C BEAM oracle (OTP 29.1.2, `ct:run_test/1` on the same
 /// `discovery_SUITE.beam`) is `{5, 3, {1, 0}}` -- 5 ok, 3 failed, 1 user-skip,
 /// 0 auto-skip of 9 test cases -> `EXIT_STATUS_TEST_CASE_FAILED` (1). DREAM
 /// must match the summary tally, the exit code, and the per-case names in the
@@ -311,7 +311,7 @@ fn ct_run_deep_suite_matches_c_beam_oracle() {
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_discovery_suite_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping DT-CT discovery acceptance: mise OTP 29.0.5 not installed");
+        eprintln!("skipping DT-CT discovery acceptance: mise OTP 29.1.2 not installed");
         return;
     };
 
@@ -499,7 +499,7 @@ fn run_ct_suite(
 /// `{ct_hooks, [ct_hooks_cth]}` in `suite/0`. The CTH records its callback
 /// sequence (init -> pre/post_init_per_suite -> per-testcase pre/post around a
 /// flat case and a grouped case -> on_tc_fail for the crashing case ->
-/// pre/post_end_per_suite -> terminate). The OTP 29.0.5 oracle is the 23-step
+/// pre/post_end_per_suite -> terminate). The OTP 29.1.2 oracle is the 23-step
 /// callback order printed to stdout (`CTH <callback> <arg>`) and the result
 /// `{2, 1, {0, 0}}` -- 2 ok, 1 failed of 3 cases -> exit 1.
 #[cfg(unix)]
@@ -507,7 +507,7 @@ fn run_ct_suite(
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping ct hooks acceptance: mise OTP 29.0.5 not installed");
+        eprintln!("skipping ct hooks acceptance: mise OTP 29.1.2 not installed");
         return;
     };
     let cth = dreamvm_test_support::fixtures::fixture_bytes("ct_hooks_cth");
@@ -572,13 +572,13 @@ fn ct_run_hooks_suite_callback_sequence_matches_c_beam_oracle() {
 /// `{save_config, _}`/`saved_config` Config threading. `groups_SUITE` nests an
 /// `inner` `[parallel]` group inside `outer`, and a `sv` case saves a token
 /// that a following `consume` case reads back from `saved_config`. The OTP
-/// 29.0.5 oracle is `{7, 0, {0, 0}}` -- all 7 cases pass -> exit 0.
+/// 29.1.2 oracle is `{7, 0, {0, 0}}` -- all 7 cases pass -> exit 0.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping ct groups acceptance: mise OTP 29.0.5 not installed");
+        eprintln!("skipping ct groups acceptance: mise OTP 29.1.2 not installed");
         return;
     };
     let (code, combined) = run_ct_suite(&otp_root, "groups_SUITE", &[], "ctgroups");
@@ -599,7 +599,7 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
 /// `ct_run` exit code. `skip_split_SUITE` runs a passing case, a group whose
 /// `init_per_group` crashes (every case in it auto-skips), and a group whose
 /// `init_per_group` returns `{skip, _}` (every case user-skips). The OTP
-/// 29.0.5 oracle is `{1, 0, {1, 1}}` -- 1 ok, 1 user-skip, 1 auto-skip; the
+/// 29.1.2 oracle is `{1, 0, {1, 1}}` -- 1 ok, 1 user-skip, 1 auto-skip; the
 /// summary line collapses both skip kinds into "2 skipped".
 ///
 /// Exit code: OTP's own `ct_run:analyze_test_result/2`
@@ -615,15 +615,15 @@ fn ct_run_groups_suite_nested_parallel_save_config_matches_c_beam_oracle() {
 /// The CLI summary does not surface the `{UserSkip, AutoSkip}` split itself, so
 /// this test pins only the aggregate: the exit code and the combined skip
 /// count. A run with two auto-skips and no user-skip would satisfy both. The
-/// per-class split is observed on the event surface by the CT event-handler
-/// differential and by the in-process `eunit_framework_probe`/`ct_util_probe`
-/// siblings.
+/// per-class split is observed on the event surface by
+/// `dream_ct_event_handler_stream_matches_otp`, which asserts both skip events
+/// and compares the full event transcript with OTP.
 #[cfg(unix)]
 #[test]
 #[ignore = "spawns CT daemons; flakes under parallel cargo test --workspace load -- run via just acceptance"]
 fn ct_run_skip_split_suite_aggregate_matches_c_beam_oracle() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skipping ct skip-split acceptance: mise OTP 29.0.5 not installed");
+        eprintln!("skipping ct skip-split acceptance: mise OTP 29.1.2 not installed");
         return;
     };
     let (code, combined) = run_ct_suite(&otp_root, "skip_split_SUITE", &[], "ctskip");
