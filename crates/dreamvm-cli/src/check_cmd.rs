@@ -125,6 +125,17 @@ fn check(args: &CheckArgs) -> Result<u8, String> {
         if !path.exists() {
             return Err(format!("path `{}` does not exist", path.display()));
         }
+        let checkable = path.is_dir()
+            || matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("rs" | "beam")
+            );
+        if !checkable {
+            return Err(format!(
+                "path `{}` is not a `.rs` file, a `.beam` file, or a directory",
+                path.display()
+            ));
+        }
     }
     let selected = args.only_config || args.only_lint || args.only_specs;
     let (config, lint, specs) = if selected {

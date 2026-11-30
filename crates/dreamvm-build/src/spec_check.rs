@@ -75,6 +75,12 @@ pub enum SpecBuildError {
         #[source]
         source: BeamError,
     },
+    /// A `.beam` file parsed but its atom table is empty, so it names no module.
+    #[error("{path} names no module: its atom table is empty")]
+    MissingModuleName {
+        /// Path to the `.beam` file.
+        path: PathBuf,
+    },
     /// Invalid module atom name.
     #[error("invalid module atom {module:?}: {reason}")]
     InvalidAtom {
@@ -159,11 +165,17 @@ fn collect_beam_paths_recursive(root: &Path, out: &mut Vec<PathBuf>) -> Result<(
 /// `node_modules`, and Mix's `consolidated` protocol subdirectories. Nested entries are classified through
 /// `DirEntry::file_type`, so symlinked files and directories are not followed;
 /// an explicitly supplied root is classified through `Path::is_file` / `Path::is_dir`,
-/// which do follow symlinks.
+/// which do follow symlinks. A root that is neither a `.beam` file nor a directory
+/// contributes nothing.
+///
+/// Each module is checked once: when several files hold the same module name (the same
+/// project compiled under two build profiles, for example), the file whose path sorts
+/// first is checked and the others are skipped.
 ///
 /// # Errors
 ///
-/// Returns [`SpecBuildError`] when reading or parsing a `.beam` file fails.
+/// Returns [`SpecBuildError`] when reading or parsing a `.beam` file fails, or when a
+/// parsed file names no module.
 pub fn discover_beam_artifacts(
     roots: &[PathBuf],
 ) -> Result<Vec<BeamArtifactInput>, SpecBuildError> {
@@ -196,7 +208,7 @@ pub fn discover_beam_artifacts(
             continue;
         }
         let Some(mod_atom) = parsed.atoms().first() else {
-            continue;
+            return Err(SpecBuildError::MissingModuleName { path });
         };
         let module = mod_atom.as_str().to_owned();
         if !seen_modules.insert(module.clone()) {
@@ -240,8 +252,10 @@ pub fn runtime_library_ebins(roots: &[&Path]) -> Vec<PathBuf> {
 /// first of `library_ebins` that holds it (see [`runtime_library_ebins`]).
 ///
 /// When `stamp` is `true`, clean modules whose `.beam` bytes do not yet carry
-/// `{dreamvm_spec_verified, [true]}` are stamped in-place on disk with
-/// write-if-changed semantics.
+/// `{dreamvm_spec_verified, [true]}` are stamped on disk with write-if-changed
+/// semantics. Each file is replaced whole, keeping its permissions, so a failed
+/// write leaves the original in place. Stamping stops at the first file it cannot
+/// replace; files stamped before it keep their stamp.
 ///
 /// # Errors
 ///
@@ -295,7 +309,7 @@ pub fn verify_beam_artifacts(
         let changed = out.beam_bytes != orig.beam_bytes;
         let mut stamped_on_disk = false;
         if out.spec_verified && changed {
-            std::fs::write(&orig.path, &out.beam_bytes).map_err(|source| SpecBuildError::Io {
+            replace_file(&orig.path, &out.beam_bytes).map_err(|source| SpecBuildError::Io {
                 path: orig.path.clone(),
                 source,
             })?;
@@ -314,4 +328,23 @@ pub fn verify_beam_artifacts(
         summary: verified_res.summary,
         artifacts,
     })
+}
+
+/// Replaces `path` with `bytes` by writing a sibling file with the same
+/// permissions and renaming it over `path`, so `path` holds either its old or
+/// its new contents.
+fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut staged_name = std::ffi::OsString::from(".");
+    staged_name.push(path.file_name().unwrap_or_default());
+    staged_name.push(".stamping");
+    let staged = path.with_file_name(staged_name);
+    let result = std::fs::metadata(path).and_then(|meta| {
+        std::fs::write(&staged, bytes)?;
+        std::fs::set_permissions(&staged, meta.permissions())?;
+        std::fs::rename(&staged, path)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    result
 }

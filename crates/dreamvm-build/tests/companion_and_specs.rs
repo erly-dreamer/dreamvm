@@ -9,9 +9,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use dreamvm_build::{
-    CompanionBuildError, CompanionExportSpec, CompanionModuleInput, discover_beam_artifacts,
-    is_spec_verified, pack_application_with_companions, synthesize_companion_beam,
-    verify_beam_artifacts, write_companion_stubs_to_ebin,
+    CompanionBuildError, CompanionExportSpec, CompanionModuleInput, SpecBuildError,
+    discover_beam_artifacts, is_spec_verified, pack_application_with_companions,
+    synthesize_companion_beam, verify_beam_artifacts, write_companion_stubs_to_ebin,
 };
 use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
 use tempfile::tempdir;
@@ -225,8 +225,16 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
         );
     }
 
+    let expected_modules = BTreeSet::from(["kv_beh", "kv_ok"]);
+    let module_path = |module: &str| ebin.join(format!("{module}.beam"));
+    let compiled: Vec<Vec<u8>> = expected_modules
+        .iter()
+        .map(|module| fs::read(module_path(module)).expect("read compiled beam"))
+        .collect();
+
     let artifacts = discover_beam_artifacts(std::slice::from_ref(&ebin)).expect("discover beams");
-    assert_eq!(artifacts.len(), 2);
+    let discovered: BTreeSet<&str> = artifacts.iter().map(|a| a.module.as_str()).collect();
+    assert_eq!(discovered, expected_modules);
 
     let report_nostamp =
         verify_beam_artifacts(&artifacts, false, &[]).expect("check without stamp");
@@ -235,10 +243,29 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
         "unexpected diags: {:?}",
         report_nostamp.summary.diagnostics
     );
+    let reported: BTreeSet<&str> = report_nostamp
+        .artifacts
+        .iter()
+        .map(|a| a.module.as_str())
+        .collect();
+    assert_eq!(reported, expected_modules);
     assert!(report_nostamp.artifacts.iter().all(|a| !a.stamped_on_disk));
+    for (module, original) in expected_modules.iter().zip(&compiled) {
+        assert_eq!(
+            &fs::read(module_path(module)).expect("read unstamped beam"),
+            original,
+            "checking without --stamp must leave {module}.beam untouched"
+        );
+    }
 
     let report_stamp = verify_beam_artifacts(&artifacts, true, &[]).expect("check and stamp");
     assert!(report_stamp.summary.is_clean());
+    let reported: BTreeSet<&str> = report_stamp
+        .artifacts
+        .iter()
+        .map(|a| a.module.as_str())
+        .collect();
+    assert_eq!(reported, expected_modules);
     assert!(
         report_stamp
             .artifacts
@@ -246,29 +273,95 @@ fn spec_check_discovers_and_stamps_clean_erlang_beams_on_disk() {
             .all(|a| a.spec_verified && a.stamped_on_disk)
     );
 
-    // Re-read from disk and confirm `-dreamvm_spec_verified(true)` persisted, the report covers
-    // exactly the discovered modules, and each report row pairs its module with its input path.
-    let expected_modules: BTreeSet<&str> = artifacts.iter().map(|a| a.module.as_str()).collect();
-    let reported_modules: BTreeSet<&str> = report_stamp
-        .artifacts
-        .iter()
-        .map(|a| a.module.as_str())
-        .collect();
-    assert_eq!(reported_modules, expected_modules);
+    // Each report row pairs its module with its input path and the bytes now on disk.
     for art in &report_stamp.artifacts {
         assert_eq!(
             art.path,
-            ebin.join(format!("{}.beam", art.module)),
+            module_path(&art.module),
             "report row must pair module {} with its discovered path",
             art.module
         );
-        let disk_bytes = fs::read(&art.path).expect("read stamped beam");
         assert_eq!(
-            disk_bytes,
+            fs::read(&art.path).expect("read stamped beam"),
             art.beam_bytes,
             "stamped file at {} must equal the reported payload",
             art.path.display()
         );
-        assert!(is_spec_verified(&disk_bytes).expect("spec verified on disk"));
     }
+    // Re-read the known files to confirm `-dreamvm_spec_verified(true)` persisted.
+    for module in &expected_modules {
+        let disk_bytes = fs::read(module_path(module)).expect("read stamped beam");
+        assert!(
+            is_spec_verified(&disk_bytes).expect("stamped beam parses"),
+            "{module}.beam must carry the stamp on disk"
+        );
+    }
+}
+
+/// Compiles `module` from `src` with the pinned `erlc` and `+debug_info` into `ebin`.
+fn compile_with_debug_info(ebin: &std::path::Path, module: &str, src: &str) {
+    let otp = OtpInstallation::discover().expect("pinned OTP");
+    let erlc = otp.executable("erlc").expect("erlc");
+    fs::create_dir_all(ebin).expect("create ebin");
+    let erl = ebin.parent().unwrap().join(format!("{module}.erl"));
+    fs::write(&erl, src).expect("write source");
+    let mut cmd = Command::new(&erlc);
+    cmd.arg("+debug_info").arg("-o").arg(ebin).arg(&erl);
+    let out = output_bounded(&mut cmd, Duration::from_secs(15));
+    assert!(
+        out.status.success(),
+        "erlc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn spec_check_refuses_a_beam_that_names_no_module() {
+    let tmp = tempdir().expect("tempdir");
+    let ebin = tmp.path().join("ebin");
+    compile_with_debug_info(&ebin, "nameless", "-module(nameless).\n");
+    let path = ebin.join("nameless.beam");
+    let compiled = fs::read(&path).expect("read beam");
+    let mut chunks = erly_beam::ParsedBeam::parse(&compiled)
+        .expect("parse beam")
+        .to_chunks();
+    for chunk in &mut chunks {
+        if &chunk.id == b"AtU8" {
+            chunk.data = 0u32.to_be_bytes().to_vec();
+        }
+    }
+    fs::write(&path, erly_beam::encode_chunks(&chunks).expect("encode")).expect("write beam");
+
+    match discover_beam_artifacts(std::slice::from_ref(&ebin)) {
+        Err(SpecBuildError::MissingModuleName { path: reported }) => assert_eq!(reported, path),
+        other => panic!("a beam without a module name must be reported, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn spec_stamping_keeps_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("tempdir");
+    let ebin = tmp.path().join("ebin");
+    compile_with_debug_info(
+        &ebin,
+        "kv_mode",
+        "-module(kv_mode).\n-export([get/1]).\n-spec get(binary()) -> ok.\nget(_) -> ok.\n",
+    );
+    let path = ebin.join("kv_mode.beam");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
+
+    let artifacts = discover_beam_artifacts(std::slice::from_ref(&ebin)).expect("discover");
+    let report = verify_beam_artifacts(&artifacts, true, &[]).expect("check and stamp");
+    assert!(report.artifacts.iter().all(|a| a.stamped_on_disk));
+    assert!(is_spec_verified(&fs::read(&path).expect("read")).expect("parse"));
+    let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "stamping must keep the file's permissions");
+    let leftovers: Vec<_> = fs::read_dir(&ebin)
+        .expect("read ebin")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(leftovers, ["kv_mode.beam"], "no staged file may remain");
 }

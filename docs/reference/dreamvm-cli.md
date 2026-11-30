@@ -290,9 +290,13 @@ name files:
   only what is already on disk.
 - **Path mode (`dreamvm check --lint PATH...` or `dreamvm check --specs
   PATH...`):** Checks only the named `.rs` files, `.beam` files, or
-  directories. It needs no manifest and never builds anything. Outside a
-  project, `--lint` or `--specs` without a path checks the current directory
-  the same way.
+  directories, and rejects any other path. It needs no manifest and never
+  builds anything. Outside a project, `--lint` or `--specs` without a path
+  checks the current directory the same way.
+
+The specs phase checks each module once. When several `.beam` files hold the
+same module, for example one project compiled under two build profiles, it
+checks the file whose path sorts first and skips the others.
 
 ```console
 $ dreamvm check

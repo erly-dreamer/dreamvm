@@ -60,6 +60,24 @@ fn check_specs_resolves_remote_types_against_the_installed_elixir_library() {
     );
 }
 
+/// A named path that holds nothing `dreamvm check` reads is a usage error,
+/// not a clean check of zero modules.
+#[test]
+fn check_rejects_a_path_it_cannot_check() {
+    let tmp = support::tempdir("stage5-check-path");
+    let notes = tmp.join("notes.txt");
+    fs::write(&notes, "not code\n").unwrap();
+    let mut check = Command::new(support::dream_bin());
+    check.args(["check", "--specs"]).arg(&notes);
+    let out = output_bounded(&mut check, Duration::from_secs(15));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr: {stderr}");
+    assert!(
+        stderr.contains("is not a `.rs` file, a `.beam` file, or a directory"),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 fn check_specs_verifies_stamps_and_reports_behaviour_mismatch_on_real_beams() {
     let tmp = support::tempdir("stage5-check-specs");
