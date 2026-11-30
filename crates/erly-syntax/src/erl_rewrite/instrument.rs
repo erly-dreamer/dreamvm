@@ -52,14 +52,14 @@ pub enum BumpArgsTemplate {
     /// mechanism is anything other than `counters` (e.g. `ets:update_counter`,
     /// `erlang:put`, a custom sink).
     ///
-    /// `Arc<dyn Fn>` so `Instrument` stays `Send + Sync + Clone`.
+    /// `Arc<dyn Fn>` so the template stays `Send + Sync + Clone`.
     Custom(CustomBumpArgs),
 }
 
 /// Caller-supplied arg-list builder fired by [`BumpArgsTemplate::Custom`].
 ///
-/// The `Arc` keeps [`BumpArgsTemplate`] (and therefore [`Instrument`])
-/// `Send + Sync + Clone` while leaving closure state to the caller.
+/// The `Arc` keeps [`BumpArgsTemplate`] `Send + Sync + Clone` while leaving
+/// closure state to the caller.
 pub type CustomBumpArgs = Arc<dyn Fn(&InstrumentContext) -> Vec<Expr> + Send + Sync>;
 
 impl Clone for BumpArgsTemplate {
@@ -137,9 +137,12 @@ pub enum InstrumentSite {
     /// field-access bases (`Expr#r.f`), `#r.f` record indexes, `fun M:F/A`
     /// reference slots, and patterns outside `match` / `maybe_match`.
     ///
-    /// Comprehension result-expressions (`Lc` / `Bc` / `Mc`) are single
-    /// expressions or map entries, not statement sequences; they are not
-    /// treated as body sequences. The pass descends into the expression-position
+    /// Comprehension result expressions (`Lc` / `Bc` / `Mc`) are single
+    /// expressions or map entries, not statement sequences. As in
+    /// `sys_coverage.erl`, each head (a list or binary comprehension's
+    /// element, a map comprehension's key and value) is treated as a
+    /// one-element body: a non-block head is wrapped in a block and its line is
+    /// bumped. The pass descends into the expression-position
     /// children of each qualifier: generator source expressions (right-hand side
     /// of `<-` / `<=` / map `<-`) and filter expressions. Generator patterns
     /// (LHS) are pattern position and are not descended into. This matches
@@ -250,28 +253,24 @@ impl Pass for Instrument {
                             // site index assigned -- after line/branch body
                             // instrumentation, prepended to the fully-walked
                             // body so it is first at runtime.
-                            let head_bump = if self.should_instrument_clause(
-                                &func_ref,
-                                clause_idx as u32,
-                                &module_atom,
-                                arity,
-                            )? {
-                                let ctx = InstrumentContext {
-                                    module: module_atom.clone(),
-                                    function: name.clone(),
-                                    arity,
-                                    clause_index: clause_idx as u32,
-                                    line: clause.anno.line,
-                                    index: 0,
-                                    arm_total: func_clause_total,
-                                    branch_node_line: anno.line,
-                                    branch_kind: Some(BranchKind::Function),
-                                    generated: clause.anno.generated,
+                            let head_bump =
+                                if self.should_instrument_clause(&func_ref, clause_idx as u32) {
+                                    let ctx = InstrumentContext {
+                                        module: module_atom.clone(),
+                                        function: name.clone(),
+                                        arity,
+                                        clause_index: clause_idx as u32,
+                                        line: clause.anno.line,
+                                        index: 0,
+                                        arm_total: func_clause_total,
+                                        branch_node_line: anno.line,
+                                        branch_kind: Some(BranchKind::Function),
+                                        generated: clause.anno.generated,
+                                    };
+                                    Some(self.make_bump_call(&ctx, &mut site_counter))
+                                } else {
+                                    None
                                 };
-                                Some(self.make_bump_call(&ctx, &mut site_counter))
-                            } else {
-                                None
-                            };
 
                             let body = match head_bump {
                                 Some(bump) => {
@@ -322,16 +321,10 @@ impl Instrument {
             .any(|s| matches!(s, InstrumentSite::EveryLine))
     }
 
-    fn should_instrument_clause(
-        &self,
-        func_ref: &FunctionRef,
-        clause_idx: u32,
-        _module: &Atom,
-        _arity: u32,
-    ) -> Result<bool, RewriteError> {
+    fn should_instrument_clause(&self, func_ref: &FunctionRef, clause_idx: u32) -> bool {
         for site in &self.sites {
             match site {
-                InstrumentSite::EveryClauseBody => return Ok(true),
+                InstrumentSite::EveryClauseBody => return true,
                 // EveryBranch and EveryLine instrument the clause body (branch
                 // arms / line sites), not the function-clause head; they
                 // contribute nothing to the head-bump decision here.
@@ -339,19 +332,19 @@ impl Instrument {
                 InstrumentSite::EveryLine => {}
                 InstrumentSite::Functions { refs } => {
                     if refs.contains(func_ref) {
-                        return Ok(true);
+                        return true;
                     }
                 }
                 InstrumentSite::SpecificClauses { entries } => {
                     for (fr, idx) in entries {
                         if fr == func_ref && *idx == clause_idx {
-                            return Ok(true);
+                            return true;
                         }
                     }
                 }
             }
         }
-        Ok(false)
+        false
     }
 
     fn make_bump_call(&self, ctx: &InstrumentContext, site_counter: &mut u32) -> Expr {
