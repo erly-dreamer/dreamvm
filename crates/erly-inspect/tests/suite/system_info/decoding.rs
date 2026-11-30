@@ -1028,8 +1028,8 @@ fn statistics_context_switches_requires_zero_reserved_slot() {
 #[test]
 fn statistics_gc_rejects_nonzero_reserved_field() {
     let bad = Term::Tuple(vec![uint(50), uint(1_000), uint(3)]);
-    let err = parse_statistics_reply(bad, StatisticsKey::GarbageCollection, STATISTICS)
-        .unwrap_err();
+    let err =
+        parse_statistics_reply(bad, StatisticsKey::GarbageCollection, STATISTICS).unwrap_err();
     assert!(matches!(err, SystemInfoError::DecodeKey { .. }), "{err:?}");
 }
 
