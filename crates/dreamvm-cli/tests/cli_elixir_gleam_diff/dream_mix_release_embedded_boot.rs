@@ -41,6 +41,7 @@ use crate::support;
 use support::{elixir_root, otp_root};
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -191,7 +192,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
         .env("PATH", path_led_by(&otp_root.join("bin"), system_path))
         .env("RELEASE_DISTRIBUTION", "none")
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let otp_output = String::from_utf8_lossy(&run_bounded(otp, "OTP release wrapper")).into_owned();
+    let otp_output = run_bounded(otp, "OTP release wrapper");
 
     let mut dream = Command::new(&wrapper);
     dream
@@ -201,8 +202,7 @@ fn mix_release_bin_script_runs_on_dream_from_target_path() {
         .env("DREAMVM_OTP_ROOT", &otp_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let dream_output =
-        String::from_utf8_lossy(&run_bounded(dream, "DREAM release wrapper")).into_owned();
+    let dream_output = run_bounded(dream, "DREAM release wrapper");
 
     let otp = relboot_lines(&otp_output);
     let dream = relboot_lines(&dream_output);
@@ -384,7 +384,7 @@ fn run_release(rel: &Release, command: &str, path: &str) -> String {
         .env("RELEASE_DISTRIBUTION", "none")
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    String::from_utf8_lossy(&run_bounded(cmd, "generated release command")).into_owned()
+    run_bounded(cmd, "generated release command")
 }
 
 /// A name-and-kind census of the bundled ERTS directory, enough to prove
@@ -418,40 +418,50 @@ fn erts_bin_digest(erts_bin: &Path) -> Vec<String> {
 /// `{system,<<"RELEASE_ROOT">>,...}` and `{system,<<"RELEASE_SYS_CONFIG">>,...}`,
 /// so both VMs need these set or `Config.Provider:boot/0` crashes resolving the
 /// runtime config path -- this is release-wrapper parity, not a DREAM gap.
-fn release_env(rel: &Release) -> Vec<(String, String)> {
+fn release_env(rel: &Release) -> Vec<(OsString, OsString)> {
     let tmp = rel.root.join("tmp");
     std::fs::create_dir_all(&tmp).expect("create RELEASE_TMP");
     vec![
-        (
-            "RELEASE_ROOT".into(),
-            rel.root.to_string_lossy().into_owned(),
-        ),
+        ("RELEASE_ROOT".into(), rel.root.clone().into_os_string()),
         (
             "RELEASE_SYS_CONFIG".into(),
-            rel.vsn_dir.join("sys").to_string_lossy().into_owned(),
+            rel.vsn_dir.join("sys").into_os_string(),
         ),
         ("RELEASE_NODE".into(), "relprobe".into()),
-        ("RELEASE_TMP".into(), tmp.to_string_lossy().into_owned()),
+        ("RELEASE_TMP".into(), tmp.into_os_string()),
         ("ELIXIR_ERL_OPTIONS".into(), "+fnu".into()),
     ]
 }
 
-/// Parse `RELBOOT:key=value` lines into an ordered map (order-independent diff;
-/// the keys are unique).
+/// Parse `RELBOOT:key=value` lines into an ordered map (order-independent
+/// diff). Keys and values are kept exactly as printed; a row without `=` or a
+/// repeated key is a broken probe and fails the test.
 fn relboot_lines(stdout: &str) -> BTreeMap<String, String> {
-    stdout
-        .lines()
-        .filter_map(|l| l.strip_prefix("RELBOOT:"))
-        .filter_map(|kv| kv.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect()
+    let mut rows = BTreeMap::new();
+    for line in stdout.lines().filter_map(|l| l.strip_prefix("RELBOOT:")) {
+        let (key, value) = line
+            .split_once('=')
+            .unwrap_or_else(|| panic!("malformed RELBOOT row {line:?} in:\n{stdout}"));
+        let previous = rows.insert(key.to_string(), value.to_string());
+        assert!(
+            previous.is_none(),
+            "RELBOOT key {key:?} reported twice in:\n{stdout}"
+        );
+    }
+    rows
 }
 
+/// The single `RELCONFIG:path=` record, exactly as printed.
 fn release_config_path(stdout: &str) -> Option<PathBuf> {
-    stdout
+    let mut paths = stdout
         .lines()
-        .find_map(|line| line.strip_prefix("RELCONFIG:path="))
-        .map(|path| PathBuf::from(path.trim()))
+        .filter_map(|line| line.strip_prefix("RELCONFIG:path="));
+    let first = paths.next()?;
+    assert!(
+        paths.next().is_none(),
+        "RELCONFIG:path reported more than once in:\n{stdout}"
+    );
+    Some(PathBuf::from(first))
 }
 
 /// Boot the release on OTP-29 `erl` directly (the oracle).
@@ -470,13 +480,13 @@ fn boot_on_otp(rel: &Release, otp_root: &Path, lib: &Path) -> String {
     for (k, v) in release_env(rel) {
         cmd.env(k, v);
     }
-    let out = run_bounded(cmd, "otp erl");
-    String::from_utf8_lossy(&out).into_owned()
+    run_bounded(cmd, "otp erl")
 }
 
-/// Boot the release on DREAM from its release root alone.
+/// Boot the release on DREAM from its release root.
 ///
-/// This deliberately does not reproduce Mix's generated launcher arguments or
+/// The test supplies only the registrar address, EPMD mode and `-mode
+/// embedded`. This deliberately does not reproduce Mix's generated launcher arguments or
 /// environment. Release discovery owns the standard `start.boot`,
 /// `RELEASE_LIB`, `sys.config`, `vm.args`, and Config.Provider environment
 /// defaults. If this test has to spell any of those out, the release-root
@@ -506,38 +516,25 @@ fn boot_on_dream_with_env<'a>(
     for (name, value) in environment {
         cmd.env(name, value);
     }
-    let out = run_bounded(cmd, "dreamvm daemon");
-    String::from_utf8_lossy(&out).into_owned()
+    run_bounded(cmd, "dreamvm daemon")
 }
 
-/// Run `cmd` with a wall-clock bound; return combined stdout. The fixture
-/// shuts itself down via `init:stop/0` so a healthy boot exits well within the
-/// bound; the bound only protects against a wedged regression.
-fn run_bounded(mut cmd: Command, label: &str) -> Vec<u8> {
-    use std::io::Read;
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {label}: {e}"));
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        if child.try_wait().expect("try_wait").is_some() {
-            break;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let mut buf = Vec::new();
-    if let Some(mut o) = child.stdout.take() {
-        let _ = o.read_to_end(&mut buf);
-    }
-    if let Some(mut e) = child.stderr.take() {
-        buf.extend_from_slice(b"\n--- stderr ---\n");
-        let _ = e.read_to_end(&mut buf);
-    }
-    buf
+/// Run `cmd` to completion under a wall-clock bound and return its stdout.
+/// The child runs in its own process group with both pipes drained as it runs.
+/// The fixture shuts itself down via `init:stop/0`, so a healthy boot exits
+/// with status 0 well within the bound; a timeout or any other terminal status
+/// fails the test with both streams.
+fn run_bounded(mut cmd: Command, label: &str) -> String {
+    let run = dreamvm_test::toolchain::spawn_bounded(&mut cmd).wait(Duration::from_secs(120));
+    assert!(
+        !run.timed_out && run.status.success(),
+        "{label} did not exit cleanly (timed_out={}, status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        run.timed_out,
+        run.status,
+        run.stdout,
+        run.stderr
+    );
+    run.stdout
 }
 
 /// Boot a real embedded Elixir `mix release` on DREAM and confirm it matches an
@@ -578,6 +575,12 @@ fn mix_release_embedded_boots_on_dream() {
          so the Elixir/Config.Provider ebins never reached the code path):\n{dream_output}"
     );
 
+    assert_eq!(
+        dream.get("deps_started").map(String::as_str),
+        Some("true"),
+        "the release boot must start kernel, stdlib, elixir and logger before \
+         the app's start/2; got {dream:?}"
+    );
     // Headline pins: the runtime config applied, and the module call worked.
     assert_eq!(
         dream.get("greeting").map(String::as_str),
@@ -595,6 +598,8 @@ fn mix_release_embedded_boots_on_dream() {
         Some("clean"),
         "the node must shut down cleanly via init:stop/0; got {dream:?}:\n{dream_output}"
     );
+    // `run_bounded` has already required exit status 0 after `init:stop/0`; the
+    // marker alone is printed before the stop begins.
 
     // Full differential: every observation matches the OTP-29 boot of the SAME
     // release byte-for-byte.
