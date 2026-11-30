@@ -475,7 +475,8 @@ handle_cast(passivate_now, Count) ->
 - `schedule_reminder(Name, Schedule, Payload)` and `cancel_reminder(ReminderId)`:
   manage durable timers from inside a grain turn. A turn running on a branch
   (while its node is cut off) gets `{error, minority_partition}` instead.
-- `passivate()`: request cooperative passivation after the current turn commits.
+- `passivate()`: request cooperative passivation once the current turn ends,
+  whether it commits or fails.
   If the passivation snapshot cannot be written, the grain keeps running with
   its unsaved state and a blocking passivation request returns the storage
   error.

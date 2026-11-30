@@ -2272,6 +2272,41 @@ fn beam_passivation_keeps_the_grain_when_its_snapshot_write_fails() {
     ));
 }
 
+#[test]
+fn beam_passivation_request_stands_when_its_turn_fails() {
+    let source = r#"
+-module(fail_after_passivate).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, passivate/1, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+
+handle_call(request_and_fail, _From, _S) ->
+    ok = dreamvm_grain:passivate(),
+    {error, boom}.
+
+passivate(S) ->
+    persistent_term:put(fail_after_passivate_ran, true),
+    {ok, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(fail_after_passivate, #{durability => none}),
+    {error, boom} = dreamvm_grain:call({fail_after_passivate, <<"k">>}, request_and_fail),
+    wait_passivated(100).
+
+wait_passivated(0) -> not_passivated;
+wait_passivated(N) ->
+    case persistent_term:get(fail_after_passivate_ran, false) of
+        true -> ok;
+        false -> timer:sleep(10), wait_passivated(N - 1)
+    end.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("fail_after_passivate", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "fail_after_passivate", "run");
+}
+
 const REPLAY_PROBE_ERL: &str = r#"
 -module(replay_probe).
 -behaviour(dreamvm_grain).

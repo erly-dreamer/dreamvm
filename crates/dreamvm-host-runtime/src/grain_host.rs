@@ -1395,7 +1395,8 @@ impl<G: SyncGrainSpec + ?Sized> SyncGrainCtx<G> {
         })
     }
 
-    /// Request cooperative passivation once the current turn commits and no further messages are queued.
+    /// Request cooperative passivation once the current turn ends, whether it commits or fails,
+    /// and no further messages are queued.
     pub fn deactivate_on_idle(&self) {
         self.deactivate_requested.store(true, Ordering::Release);
     }
@@ -2248,7 +2249,8 @@ impl<G: GrainSpec + ?Sized> GrainCtx<G> {
         })
     }
 
-    /// Cooperatively passivate this grain once the current turn commits and its queue is empty.
+    /// Cooperatively passivate this grain once the current turn ends, whether it commits or
+    /// fails, and its queue is empty.
     pub fn deactivate_on_idle(&self) {
         self.deactivate_requested.store(true, Ordering::Release);
     }

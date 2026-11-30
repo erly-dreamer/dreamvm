@@ -6053,7 +6053,7 @@ fn impl_actor_commit_turn<'call>(
             frame.caller,
             Err(conflict),
         );
-        return env.ret_atom_str("continue");
+        return env.ret_atom_str(after_turn(&actor, remaining_depth));
     }
 
     // 2. Handle explicit callback `{error, Reason}` or uncaught exception!
@@ -6103,7 +6103,7 @@ fn impl_actor_commit_turn<'call>(
             frame.caller,
             err_wrapped,
         );
-        return env.ret_atom_str("continue");
+        return env.ret_atom_str(after_turn(&actor, remaining_depth));
     }
 
     // 3. Encode normal reply bytes.
@@ -6341,7 +6341,7 @@ fn impl_actor_commit_turn<'call>(
             frame.caller,
             Ok(bounded),
         );
-        return env.ret_atom_str("continue");
+        return env.ret_atom_str(after_turn(&actor, remaining_depth));
     }
 
     if let Err(err) = storage_res {
@@ -6402,7 +6402,7 @@ fn impl_actor_commit_turn<'call>(
             frame.caller,
             Err(err),
         );
-        return env.ret_atom_str("continue");
+        return env.ret_atom_str(after_turn(&actor, remaining_depth));
     }
 
     actor.turns_completed.fetch_add(1, Ordering::Relaxed);
@@ -6428,13 +6428,20 @@ fn impl_actor_commit_turn<'call>(
         Ok(reply_bytes),
     );
 
+    env.ret_atom_str(after_turn(&actor, remaining_depth))
+}
+
+/// What a BEAM grain does once a turn ends, committed or failed: a retiring activation, or
+/// one whose turn asked to passivate, passivates once its outermost turn is done.
+fn after_turn(actor: &BeamGrainActor, remaining_depth: usize) -> &'static str {
     if remaining_depth == 0
         && (actor.retiring.load(Ordering::Acquire)
             || actor.deactivate_requested.swap(false, Ordering::AcqRel))
     {
-        return env.ret_atom_str("passivate_now");
+        "passivate_now"
+    } else {
+        "continue"
     }
-    env.ret_atom_str("continue")
 }
 
 impl BeamTurnFrame {

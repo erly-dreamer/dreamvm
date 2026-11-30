@@ -191,7 +191,8 @@ Available when `features = ["grains", "tokio"]` are active.
   a scheduled reminder via `self.effect(...)`. Reminders belong to the main
   copy, so in a branch turn both return `GrainError::MinorityPartition`.
 - `deactivate_on_idle(&self)`: marks the activation for cooperative passivation
-  once the current turn commits and no messages remain queued.
+  once the current turn ends, whether it commits or fails, and no messages
+  remain queued.
 
 ### `GrainRef<G>` and `GrainCall<G>`
 
