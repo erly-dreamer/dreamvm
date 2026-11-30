@@ -969,6 +969,9 @@ pub(crate) struct RawGenServerHome<G: GenServer, H: HibernationMode<G::State>> {
     timeout_generation: u64,
     /// The receive timeout to re-arm after a system message.
     timeout_ms: Option<u64>,
+    /// The host timer carrying the armed receive timeout, cancelled when the
+    /// timeout is superseded or cleared.
+    timeout_timer: Option<Ref>,
     suspended: bool,
     deferred: VecDeque<DetachedTerm>,
     /// What [`GenServer::trap_exit`] answered once at start.
@@ -1008,6 +1011,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             init_continue,
             timeout_generation: 0,
             timeout_ms: None,
+            timeout_timer: None,
             suspended: false,
             deferred: VecDeque::new(),
             trap_exit: G::trap_exit(),
@@ -1047,6 +1051,7 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     }
 
     fn arm_timeout(&mut self, after_ms: u64) -> Result<(), String> {
+        self.cancel_timeout();
         self.timeout_generation = alloc_kernel_ref_id();
         self.timeout_ms = Some(after_ms);
         let tick = EtfTerm::Tuple(vec![
@@ -1061,7 +1066,10 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             payload,
             false,
         ) {
-            Ok(_) => Ok(()),
+            Ok(timer) => {
+                self.timeout_timer = Some(timer);
+                Ok(())
+            }
             Err(crate::core_host::homes::HostTimerError::Stopped)
                 if inner.stopped.load(std::sync::atomic::Ordering::Acquire) =>
             {
@@ -1074,6 +1082,9 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
     fn cancel_timeout(&mut self) {
         self.timeout_generation = 0;
         self.timeout_ms = None;
+        if let Some(timer) = self.timeout_timer.take() {
+            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+        }
     }
 
     fn arm_hibernate_check(&self) {
@@ -1899,5 +1910,80 @@ fn term_u64(term: &EtfTerm) -> Option<u64> {
             Some(u64::from_le_bytes(bytes))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod timeout_timer_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::sdk::{ServiceSpec, Vm, VmConfig};
+
+    /// `arm` replies and arms a long receive timeout; anything else replies.
+    struct Arming;
+
+    impl GenServer for Arming {
+        type State = ();
+
+        fn init(_args: EtfTerm) -> Result<(), EtfTerm> {
+            Ok(())
+        }
+
+        fn handle_call(state: (), call: Call, _context: &mut Context<'_>) -> CallReply<()> {
+            let reply = EtfTerm::Atom(Atom::known("ok"));
+            if matches!(&call.request, EtfTerm::Atom(a) if a.as_str() == "arm") {
+                call.reply_timeout(reply, state, 60_000)
+            } else {
+                call.reply(reply, state)
+            }
+        }
+
+        fn handle_cast(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+
+        fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
+            Action::Continue { state }
+        }
+    }
+
+    /// A request that is just an atom.
+    struct Ask(&'static str);
+
+    impl dreamvm_nif::core_codec::BeamEncode for Ask {
+        fn encode_beam<S: dreamvm_nif::core_codec::TermSink>(
+            &self,
+            sink: &mut S,
+        ) -> Result<RawWord, dreamvm_nif::core_codec::CoreEncodeError> {
+            Atom::known(self.0).encode_beam(sink)
+        }
+    }
+
+    impl dreamvm_nif::Request for Ask {
+        type Reply = Atom;
+    }
+
+    /// A message that clears the receive timeout also cancels its host timer.
+    #[test]
+    fn a_cleared_receive_timeout_releases_its_timer() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<Arming>(EtfTerm::Nil))
+            .expect("raw service starts");
+        let timers = &vm.node().core.inner.timers;
+        let ask = |what| {
+            service
+                .call_blocking(Ask(what), Duration::from_secs(5))
+                .expect("call")
+        };
+        ask("arm");
+        assert_eq!(timers.armed_count(), 1, "the receive timeout is armed");
+        ask("arm");
+        assert_eq!(timers.armed_count(), 1, "re-arming replaces the timer");
+        ask("plain");
+        assert_eq!(timers.armed_count(), 0, "a cleared timeout keeps no timer");
+        let _ = vm.stop_blocking();
     }
 }

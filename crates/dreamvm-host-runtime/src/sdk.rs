@@ -3017,6 +3017,9 @@ struct TypedGenServerHome<S: TypedGenServer> {
     timeout_generation: i64,
     /// The armed receive timeout, re-armed after a `sys` request.
     timeout_after: Option<Duration>,
+    /// The host timer carrying the armed receive timeout, cancelled when the
+    /// timeout is superseded or cleared.
+    timeout_timer: Option<Ref>,
     /// The linked starter, which `sys:get_status/1` reports as the parent.
     parent: Option<RawWord>,
     /// Suspended by `sys:suspend/1`: only `sys` requests are handled.
@@ -3244,6 +3247,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
     /// Arms the receive timeout: its tick arrives after `after` unless a
     /// message comes first and cancels it.
     fn arm_timeout(&mut self, after: Duration) -> Result<(), String> {
+        self.cancel_timer();
         self.timeout_after = Some(after);
         self.timeout_generation = self.timeout_generation.wrapping_add(1).max(1);
         let inner = &self.node.core.inner;
@@ -3260,7 +3264,10 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             tick,
             false,
         ) {
-            Ok(_) => Ok(()),
+            Ok(timer) => {
+                self.timeout_timer = Some(timer);
+                Ok(())
+            }
             Err(crate::core_host::homes::HostTimerError::Stopped)
                 if inner.stopped.load(Ordering::Acquire) =>
             {
@@ -3433,6 +3440,13 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
         }
     }
 
+    /// Cancels the host timer of the armed receive timeout, if any.
+    fn cancel_timer(&mut self) {
+        if let Some(timer) = self.timeout_timer.take() {
+            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+        }
+    }
+
     /// `Some(true)` for the armed timeout's tick, `Some(false)` for a stale
     /// one, `None` for any other message, which cancels the timeout.
     fn timeout_tick(&mut self, heap: &RegionOwner, msg: RawWord) -> Option<bool> {
@@ -3460,6 +3474,7 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
             None => {
                 self.timeout_generation = 0;
                 self.timeout_after = None;
+                self.cancel_timer();
                 None
             }
         }
@@ -4561,6 +4576,7 @@ where
             pending_import: None,
             import_handled: None,
             timeout_after: None,
+            timeout_timer: None,
             parent,
             suspended: false,
             trap_exit: S::trap_exit(),
@@ -12151,5 +12167,81 @@ mod embedded_archive_tests {
             .eval_blocking("arith", "add", &[19_i64, 23_i64], Duration::from_secs(5))
             .expect("arith:add/2 must resolve from EmbeddedArchive code path");
         assert_eq!(sum, 42);
+    }
+}
+
+#[cfg(test)]
+mod typed_timeout_timer_tests {
+    use super::*;
+    use dreamvm_nif::core_codec::{CoreDecodeError, CoreEncodeError, TermSink, TurnDecoder};
+
+    /// `arm` asks for a reply and a long receive timeout; `plain` for a reply.
+    struct Ask(Atom);
+
+    impl BeamEncode for Ask {
+        fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+            self.0.encode_beam(sink)
+        }
+    }
+
+    impl<'a> BeamDecode<'a> for Ask {
+        fn decode_beam<'turn>(
+            dec: &TurnDecoder<'a, 'turn>,
+            word: dreamvm_core_word::BrandWord<'turn>,
+        ) -> Result<Self, CoreDecodeError> {
+            Atom::decode_beam(dec, word).map(Self)
+        }
+    }
+
+    impl Request for Ask {
+        type Reply = Atom;
+    }
+
+    struct Arming;
+
+    impl TypedGenServer for Arming {
+        type Calls = Ask;
+        type Cast = NoMessage;
+        type Info = NoMessage;
+    }
+
+    impl HandleCall<Ask> for Arming {
+        fn handle_call(
+            &mut self,
+            ask: Ask,
+            _: &mut ServiceContext<'_>,
+        ) -> TypedCallReply<Atom, Self> {
+            if ask.0.as_str() == "arm" {
+                TypedCallReply::ReplyTimeout {
+                    reply: ask.0,
+                    after: Duration::from_secs(60),
+                }
+            } else {
+                TypedCallReply::Reply(ask.0)
+            }
+        }
+    }
+
+    /// A message that clears the receive timeout also cancels its host timer.
+    #[test]
+    fn a_cleared_typed_receive_timeout_releases_its_timer() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed(|| Arming))
+            .expect("typed service starts");
+        let timers = &vm.node().core.inner.timers;
+        let ask = |what| {
+            service
+                .call_blocking(Ask(Atom::known(what)), Duration::from_secs(5))
+                .expect("call")
+        };
+        ask("arm");
+        assert_eq!(timers.armed_count(), 1, "the receive timeout is armed");
+        ask("arm");
+        assert_eq!(timers.armed_count(), 1, "re-arming replaces the timer");
+        ask("plain");
+        assert_eq!(timers.armed_count(), 0, "a cleared timeout keeps no timer");
+        let _ = vm.stop_blocking();
     }
 }

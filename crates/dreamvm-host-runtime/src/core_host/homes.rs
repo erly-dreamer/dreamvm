@@ -1183,6 +1183,16 @@ impl HostTimerService {
     ) -> Result<Option<Duration>, HostTimerError> {
         self.cancel_timer_entry(timer_ref)
     }
+
+    /// How many timers are armed and not yet delivered or cancelled.
+    #[cfg(test)]
+    pub(crate) fn armed_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .len()
+    }
 }
 
 type StopHook = Box<dyn FnOnce() + Send>;
