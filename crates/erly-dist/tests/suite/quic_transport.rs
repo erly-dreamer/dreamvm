@@ -829,9 +829,9 @@ async fn ephemeral_bulk_streams_preserve_same_pair_fifo_and_avoid_hol_blocking()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::net::UdpSocket;
+    use tokio::sync::Notify;
 
     let pki = TempPki::generate();
     let accept_opts = QuicAcceptOptions::from_dist_tls(&pki.server_dist_tls()).unwrap();
@@ -850,16 +850,19 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
     .unwrap();
     let real_server_addr = listener.local_addr();
 
-    // UDP relay proxy between client and server that drops a single post-handshake
-    // client->server datagram when `arm_drop` is set!
+    // UDP relay between client and server. While `held` is `Some`, it holds
+    // back every large (> 600 B) client->server datagram, and with it each of
+    // QUIC's retransmissions of that data, so a lane's message stays withheld
+    // for as long as the test needs. A held datagram under QUIC's 1200 B
+    // minimum MTU carries data; larger ones can be path-MTU probes.
     let proxy_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let proxy_addr = proxy_sock.local_addr().unwrap();
-    let arm_drop = Arc::new(AtomicBool::new(false));
-    let dropped_one = Arc::new(AtomicBool::new(false));
+    let held: Arc<Mutex<Option<Vec<Vec<u8>>>>> = Arc::new(Mutex::new(None));
+    let data_held = Arc::new(Notify::new());
 
     let proxy_sock_task = Arc::clone(&proxy_sock);
-    let arm_drop_task = Arc::clone(&arm_drop);
-    let dropped_one_task = Arc::clone(&dropped_one);
+    let held_task = Arc::clone(&held);
+    let data_held_task = Arc::clone(&data_held);
     let proxy_handle = tokio::spawn(async move {
         let mut client_addr: Option<SocketAddr> = None;
         let mut buf = [0u8; 65535];
@@ -871,17 +874,19 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
                 if let Some(caddr) = client_addr {
                     let _ = proxy_sock_task.send_to(&buf[..n], caddr).await;
                 }
-            } else {
-                client_addr = Some(src);
-                // Drop the first large client->server packet (> 600 B) after `arm_drop`!
-                if arm_drop_task.load(Ordering::Acquire)
-                    && n > 600
-                    && !dropped_one_task.swap(true, Ordering::AcqRel)
-                {
-                    continue;
-                }
-                let _ = proxy_sock_task.send_to(&buf[..n], real_server_addr).await;
+                continue;
             }
+            client_addr = Some(src);
+            if n > 600
+                && let Some(withheld) = held_task.lock().unwrap().as_mut()
+            {
+                withheld.push(buf[..n].to_vec());
+                if n < 1200 {
+                    data_held_task.notify_one();
+                }
+                continue;
+            }
+            let _ = proxy_sock_task.send_to(&buf[..n], real_server_addr).await;
         }
     });
 
@@ -957,9 +962,9 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         }
     }
 
-    // Arm the single UDP packet drop for the >600 B packet on `lane_a`, then
-    // immediately send a small message on `lane_b`!
-    arm_drop.store(true, Ordering::Release);
+    // Hold back `lane_a`'s large message. Only once its datagram is held does
+    // `lane_b` send, so the two never share a QUIC packet.
+    *held.lock().unwrap() = Some(Vec::new());
     client_conn
         .enqueue(DistMessage::SendSender {
             from: from_a.clone(),
@@ -971,7 +976,9 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
             trace_token: None,
         })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    tokio::time::timeout(Duration::from_secs(5), data_held.notified())
+        .await
+        .expect("lane_a's datagram reaches the proxy");
     client_conn
         .enqueue(DistMessage::SendSender {
             from: from_b.clone(),
@@ -981,36 +988,58 @@ async fn udp_packet_drop_on_one_lane_does_not_hol_block_other_lanes() {
         })
         .unwrap();
 
-    let mut arrival_order = Vec::new();
+    // `lane_b` arrives while every copy of `lane_a`'s data is still held.
+    let mut arrivals = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while arrival_order.len() < 2 {
-        assert!(Instant::now() < deadline, "retransmission timed out");
-        for evt in server_conn
-            .poll_with_timeout(Duration::from_millis(100))
-            .await
-            .unwrap()
-        {
-            if let DistEvent::Message(msg) = evt
-                && let DistMessage::SendSender { to, .. } = *msg
-            {
-                arrival_order.push(if to == to_b { "lane_b" } else { "lane_a" });
-            }
-        }
+    while arrivals.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "lane_b was not delivered while lane_a's data was withheld"
+        );
+        arrivals.extend(lanes_of(&mut server_conn, &to_b).await);
     }
-
-    assert!(
-        dropped_one.load(Ordering::Acquire),
-        "proxy must drop 1 packet"
-    );
     assert_eq!(
-        arrival_order[0], "lane_b",
-        "lane_b must deliver immediately without waiting for lane_a's dropped packet retransmission"
+        arrivals,
+        ["lane_b"],
+        "lane_b must deliver without waiting for lane_a's withheld data"
     );
-    assert_eq!(arrival_order[1], "lane_a");
+
+    // Release the held datagrams; `lane_a` then arrives too.
+    let withheld = held.lock().unwrap().take().expect("still holding");
+    for datagram in &withheld {
+        let _ = proxy_sock.send_to(datagram, real_server_addr).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while arrivals.len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "lane_a was not delivered after its data was released"
+        );
+        arrivals.extend(lanes_of(&mut server_conn, &to_b).await);
+    }
+    assert_eq!(arrivals, ["lane_b", "lane_a"]);
 
     proxy_handle.abort();
     client_conn.close().await.unwrap();
     server_conn.close().await.unwrap();
+}
+
+/// Which lane each `SendSender` the server polls next belongs to: `lane_b`
+/// when it is addressed to `to_b`, else `lane_a`.
+async fn lanes_of(server_conn: &mut QuicDistConnection, to_b: &Pid) -> Vec<&'static str> {
+    let mut lanes = Vec::new();
+    for evt in server_conn
+        .poll_with_timeout(Duration::from_millis(100))
+        .await
+        .unwrap()
+    {
+        if let DistEvent::Message(msg) = evt
+            && let DistMessage::SendSender { to, .. } = *msg
+        {
+            lanes.push(if &to == to_b { "lane_b" } else { "lane_a" });
+        }
+    }
+    lanes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
