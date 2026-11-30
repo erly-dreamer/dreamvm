@@ -156,8 +156,9 @@ pub(super) fn write_bytes_atomic(
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
+    // A failed exclusive create means the path is not ours: leave it alone.
+    let mut file = opts.open(&tmp_path)?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
         fs::rename(&tmp_path, final_path)?;
@@ -522,6 +523,12 @@ pub(super) fn select_boot_cache(
     let mut saw_elixir_root = false;
     let mut saw_noshell_or_noinput = false;
     let mut has_no_dot_erlang = false;
+    let mut saw_boot = false;
+    let root_flag = parsed
+        .raw_flags
+        .iter()
+        .find(|(flag, _)| flag == "root")
+        .and_then(|(_, vals)| vals.first().map(String::as_str));
 
     for (flag, vals) in &parsed.raw_flags {
         match flag.as_str() {
@@ -530,16 +537,18 @@ pub(super) fn select_boot_cache(
                 saw_noshell_or_noinput = true;
             }
             "boot" => {
+                // `init` uses the first `-boot` occurrence (`lists:keyfind`), so
+                // later ones cannot change which script boots.
+                if saw_boot {
+                    continue;
+                }
+                saw_boot = true;
                 let [val] = vals.as_slice() else {
                     return None;
                 };
-                let stem = Path::new(val)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(val.as_str());
-                match stem {
-                    "no_dot_erlang" => has_no_dot_erlang = true,
-                    "start_clean" => {}
+                match boot_script_name(val, root_flag) {
+                    Some("no_dot_erlang") => has_no_dot_erlang = true,
+                    Some("start_clean") => {}
                     _ => return None,
                 }
             }
@@ -655,14 +664,29 @@ pub(super) fn store_cached_snapshot(cache_dir: &Path, snap_path: &Path, bytes: &
         );
         return;
     }
-    enforce_bounded_cache(cache_dir, "snap", MAX_BOOT_CACHE_ENTRIES, Some(snap_path));
     if let Err(err) = write_bytes_atomic(cache_dir, snap_path, bytes) {
         tracing::debug!(
             path = %snap_path.display(),
             error = %err,
             "failed to persist boot cache snapshot"
         );
+        return;
     }
+    enforce_bounded_cache(cache_dir, "snap", MAX_BOOT_CACHE_ENTRIES, Some(snap_path));
+}
+
+/// Name of the stock boot script `-boot` selects, or `None` for any other
+/// file. A bare name is how the launcher spells the stock scripts; a path
+/// counts only when it is that script under the runtime root's `bin`.
+fn boot_script_name<'a>(value: &'a str, root: Option<&str>) -> Option<&'a str> {
+    let name = match root {
+        Some(root) => value
+            .strip_prefix(root)
+            .and_then(|rest| rest.strip_prefix("/bin/"))
+            .unwrap_or(value),
+        None => value,
+    };
+    matches!(name, "no_dot_erlang" | "start_clean").then_some(name)
 }
 
 pub(super) fn raw_flags_to_etf(raw_flags: &[(String, Vec<String>)]) -> EtfTerm {
@@ -911,5 +935,37 @@ mod tests {
             assert!(real.join(format!("other-{index}.snap")).exists());
         }
         assert!(!real.join("fresh.snap").exists());
+    }
+
+    #[test]
+    fn boot_script_name_accepts_only_the_stock_scripts_under_the_root() {
+        assert_eq!(
+            boot_script_name("no_dot_erlang", None),
+            Some("no_dot_erlang")
+        );
+        assert_eq!(
+            boot_script_name("/otp/bin/start_clean", Some("/otp")),
+            Some("start_clean")
+        );
+        assert_eq!(boot_script_name("/evil/start_clean", Some("/otp")), None);
+        assert_eq!(boot_script_name("./start_clean", None), None);
+        assert_eq!(boot_script_name("/otp/bin/other", Some("/otp")), None);
+    }
+
+    #[test]
+    fn failed_snapshot_publication_keeps_existing_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("u1000");
+        ensure_private_dir(&dir).expect("create private dir");
+        for i in 0..MAX_BOOT_CACHE_ENTRIES {
+            write_bytes_atomic(&dir, &dir.join(format!("e{i}.snap")), b"x").expect("seed");
+        }
+        // A non-empty directory at the final path makes the rename fail.
+        let blocked = dir.join("new.snap");
+        fs::create_dir_all(blocked.join("child")).expect("block path");
+        store_cached_snapshot(&dir, &blocked, b"image");
+        for i in 0..MAX_BOOT_CACHE_ENTRIES {
+            assert!(dir.join(format!("e{i}.snap")).exists(), "entry {i} evicted");
+        }
     }
 }
