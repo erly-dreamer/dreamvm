@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use dreamvm_bif_io::core_file::{CoreFileBifRegistry, CoreFileRegistry, with_core_file_registry};
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, CoreBifEnv, RegionOwnerBifExt};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{alloc_binary_raw, alloc_sub_bin_raw, read_binary};
 use dreamvm_core_heap::cold_resources::read_cold_handle_in_heap;
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::region::{RegionOwner, TurnRead};
@@ -974,6 +974,33 @@ fn core_file_otp29_native_name_decoding_and_normalization_match_otp() {
         })
         .collect();
 
+    // OTP: the same calls on a 65-byte binary that starts one bit into its
+    // backing binary.
+    let otp_shifted = run_erl_flags(
+        &otp,
+        &["+fnu"],
+        concat!(
+            "P = <<\"e\"/utf8, 16#301/utf8, (binary:copy(<<\"a\">>, 62))/binary>>, ",
+            "<<_:1, Sh:65/binary, _:7>> = <<0:1, P/binary, 0:7>>, ",
+            "io:format(\"~w~n~w~n~w~n\", [prim_file:internal_normalize_utf8(Sh), ",
+            "prim_file:internal_native2name(Sh), prim_file:is_translatable(Sh)]), ",
+            "halt()."
+        ),
+    );
+    let otp_shifted: Vec<&str> = otp_shifted.lines().collect();
+    let mut payload = "e\u{301}".as_bytes().to_vec();
+    payload.extend([b'a'; 62]);
+    // The payload shifted right by one bit, so it starts at bit offset 1.
+    let mut backing = vec![0u8; payload.len() + 1];
+    for (i, &b) in payload.iter().enumerate() {
+        backing[i] |= b >> 1;
+        backing[i + 1] |= b << 7;
+    }
+    let shifted = |ctx: &mut BifCtx<'_>| {
+        let root = alloc_binary_raw(&mut ctx.heap, &backing);
+        vec![alloc_sub_bin_raw(&mut ctx.heap, 0, 1, root, 0, payload.len()).unwrap()]
+    };
+
     let reg = Arc::new(CoreFileRegistry::new());
     let atoms = AtomTable::with_bootstrap();
     let ets = EtsRegistry::new();
@@ -1048,6 +1075,32 @@ fn core_file_otp29_native_name_decoding_and_normalization_match_otp() {
             assert_eq!(render_name_result(&owner, &atoms, got), *want);
         }
         set_filename_warning_mode(None);
+
+        let mut got = Vec::new();
+        for name in ["internal_normalize_utf8", "internal_native2name"] {
+            let mut owner = RegionOwner::with_capacity(1024, 16);
+            let w = call_file(&mut owner, &atoms, &ets, "prim_file", name, 1, shifted);
+            got.push(render_name_result(&owner, &atoms, w));
+        }
+        let mut owner = RegionOwner::with_capacity(1024, 16);
+        let w = call_file(
+            &mut owner,
+            &atoms,
+            &ets,
+            "prim_file",
+            "is_translatable",
+            1,
+            shifted,
+        );
+        got.push(
+            if w == RawWord::atom(ATOM_TRUE) {
+                "true"
+            } else {
+                "false"
+            }
+            .to_owned(),
+        );
+        assert_eq!(got, otp_shifted, "bit-shifted filename binary");
 
         // `get_cwd/0` passes the undecodable directory through the same decoder.
         let original = std::env::current_dir().unwrap();

@@ -34,7 +34,7 @@ use dreamvm_core_bif::{
     BifCtx, BifErr, BifRet, BifVal, CoreBifEntry, CoreBifEnv, CoreBifRegistration,
 };
 use dreamvm_core_heap::bigint::{from_i64, from_u64, to_i64_in_heap};
-use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary, read_binary_bytes_any_offset};
 use dreamvm_core_heap::cold_resources::{
     ColdHandleId, ColdKind, ColdRef, SharedColdResourceTable, alloc_cold_handle_in_heap,
     read_cold_handle_in_heap,
@@ -237,16 +237,6 @@ impl BoundedMemFs {
     #[must_use]
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
-    }
-
-    /// Whether `raw` climbs above the namespace root, which `rename` refuses
-    /// with `eacces`.
-    fn escapes_root(&self, raw: &Path) -> bool {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::normalize_against(&guard.cwd, raw) == Err(PosixError::Eacces)
     }
 
     fn normalize_against(cwd: &Path, raw: &Path) -> Result<PathBuf, PosixError> {
@@ -595,29 +585,39 @@ impl BoundedMemFs {
     /// `dst` is an existing directory, or `dst`'s parent directory does not
     /// exist.
     pub fn rename(&self, src_raw: &Path, dst_raw: &Path) -> Result<(), PosixError> {
+        self.rename_attributed(src_raw, dst_raw)
+            .map_err(|(err, _)| err)
+    }
+
+    /// [`Self::rename`], also naming the operand a failure belongs to.
+    fn rename_attributed<'p>(
+        &self,
+        src_raw: &'p Path,
+        dst_raw: &'p Path,
+    ) -> Result<(), (PosixError, &'p Path)> {
         let replaced = {
             let mut guard = self
                 .inner
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let src = Self::normalize_against(&guard.cwd, src_raw)?;
-            let dst = Self::normalize_against(&guard.cwd, dst_raw)?;
+            let src = Self::normalize_against(&guard.cwd, src_raw).map_err(|e| (e, src_raw))?;
+            let dst = Self::normalize_against(&guard.cwd, dst_raw).map_err(|e| (e, dst_raw))?;
             if !guard.files.contains_key(&src) {
-                return Err(PosixError::Enoent);
+                return Err((PosixError::Enoent, src_raw));
             }
             if guard.dirs.contains(&dst) {
-                return Err(PosixError::Eisdir);
+                return Err((PosixError::Eisdir, dst_raw));
             }
             if let Some(parent) = dst.parent()
                 && !guard.dirs.contains(parent)
             {
-                return Err(PosixError::Enoent);
+                return Err((PosixError::Enoent, dst_raw));
             }
             if src == dst {
                 return Ok(());
             }
             let Some(inode) = guard.files.remove(&src) else {
-                return Err(PosixError::Enoent);
+                return Err((PosixError::Enoent, src_raw));
             };
             guard.files.insert(dst, inode)
         };
@@ -951,6 +951,21 @@ impl VfsState {
         requires_write: bool,
         f: impl FnOnce(PreopenRoot<'_>) -> Result<T, PosixError>,
     ) -> Result<T, PosixError> {
+        self.run_preopen_attributed(op, audit_path, requires_write, |root| {
+            f(root).map_err(|err| (err, audit_path))
+        })
+    }
+
+    /// [`Self::run_preopen`] for an operation over several paths that names
+    /// the one it refused; `audit_path` is audited for denials of the whole
+    /// operation (a read-only root or no root descriptor).
+    fn run_preopen_attributed<'p, T>(
+        &self,
+        op: &str,
+        audit_path: &'p Path,
+        requires_write: bool,
+        f: impl FnOnce(PreopenRoot<'_>) -> Result<T, (PosixError, &'p Path)>,
+    ) -> Result<T, PosixError> {
         let CoreVfsPolicy::PreopenDir {
             canonical_root,
             read_only,
@@ -959,26 +974,26 @@ impl VfsState {
         else {
             return Err(PosixError::Eacces);
         };
-        let audit_deny = |err: &PosixError| {
-            if *err == PosixError::Eacces
+        let res = if requires_write && *read_only {
+            Err((PosixError::Eacces, audit_path))
+        } else {
+            #[cfg(unix)]
+            let res = match self.preopen_root.as_deref() {
+                Some(fd) => f(PreopenRoot { fd, canonical_root }),
+                None => Err((PosixError::Eacces, audit_path)),
+            };
+            #[cfg(not(unix))]
+            let res = f(PreopenRoot { canonical_root });
+            res
+        };
+        res.map_err(|(err, path)| {
+            if err == PosixError::Eacces
                 && let Some(cb) = audit
             {
-                cb(op, audit_path);
+                cb(op, path);
             }
-        };
-        if requires_write && *read_only {
-            let err = PosixError::Eacces;
-            audit_deny(&err);
-            return Err(err);
-        }
-        #[cfg(unix)]
-        let res = match self.preopen_root.as_deref() {
-            Some(fd) => f(PreopenRoot { fd, canonical_root }),
-            None => Err(PosixError::Eacces),
-        };
-        #[cfg(not(unix))]
-        let res = f(PreopenRoot { canonical_root });
-        res.inspect_err(audit_deny)
+            err
+        })
     }
 }
 
@@ -1527,14 +1542,17 @@ fn bin_view_slice<'a>(view: &'a dreamvm_core_heap::binary::BinView<'a>) -> &'a [
     }
 }
 
+/// Copies a whole-byte binary, including one that starts at a bit offset
+/// inside its backing binary, as OTP's `erts_get_aligned_binary_bytes` does.
 fn read_bin_bytes(heap: &HeapMut<'_>, w: RawWord) -> Option<Vec<u8>> {
-    let owner_read = heap.as_turn_read();
-    let view = read_binary(&owner_read, owner_read.brand(w))?;
-    let bytes = bin_view_slice(&view);
-    if bytes.len() > MAX_FILE_IO_BYTES {
-        return None;
+    let read = heap.as_turn_read();
+    let word = read.brand(w);
+    if let Some(view) = read_binary(&read, word) {
+        let bytes = bin_view_slice(&view);
+        return (bytes.len() <= MAX_FILE_IO_BYTES).then(|| bytes.to_vec());
     }
-    Some(bytes.to_vec())
+    let bytes = read_binary_bytes_any_offset(&read, word)?;
+    (bytes.len() <= MAX_FILE_IO_BYTES).then_some(bytes)
 }
 
 trait HeapAsTurnRead {
@@ -2067,22 +2085,6 @@ fn preopen_open_file(
 }
 
 impl PreopenRoot<'_> {
-    /// Resolves a rename source without touching it, so that a confinement
-    /// denial is audited against the source rather than the destination.
-    fn check_rename_source(&self, src: &Path) -> Result<(), PosixError> {
-        #[cfg(unix)]
-        {
-            match resolve_preopen_at(self.fd, self.canonical_root, src, false)? {
-                PreopenTarget::Entry { .. } => Ok(()),
-                PreopenTarget::Dir(_) => Err(PosixError::Eacces),
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            resolve_preopen_path(self.canonical_root, src, false).map(drop)
-        }
-    }
-
     fn open_file(&self, path: &Path, modes: CoreOpenModes) -> Result<File, PosixError> {
         #[cfg(unix)]
         {
@@ -2321,12 +2323,15 @@ impl PreopenRoot<'_> {
         }
     }
 
-    fn rename(&self, src: &Path, dst: &Path) -> Result<(), PosixError> {
+    /// Renames `src` to `dst`, naming the operand a failure belongs to.
+    fn rename<'p>(&self, src: &'p Path, dst: &'p Path) -> Result<(), (PosixError, &'p Path)> {
         #[cfg(unix)]
         {
             match (
-                resolve_preopen_at(self.fd, self.canonical_root, src, false)?,
-                resolve_preopen_at(self.fd, self.canonical_root, dst, false)?,
+                resolve_preopen_at(self.fd, self.canonical_root, src, false)
+                    .map_err(|e| (e, src))?,
+                resolve_preopen_at(self.fd, self.canonical_root, dst, false)
+                    .map_err(|e| (e, dst))?,
             ) {
                 (
                     PreopenTarget::Entry {
@@ -2344,17 +2349,18 @@ impl PreopenRoot<'_> {
                         if posix.to_atom_str() == "enotempty" {
                             posix = PosixError::Eexist;
                         }
-                        Err(posix)
+                        Err((posix, dst))
                     }
                 },
-                (PreopenTarget::Dir(_), _) | (_, PreopenTarget::Dir(_)) => Err(PosixError::Eacces),
+                (PreopenTarget::Dir(_), _) => Err((PosixError::Eacces, src)),
+                (_, PreopenTarget::Dir(_)) => Err((PosixError::Eacces, dst)),
             }
         }
         #[cfg(not(unix))]
         {
-            let ra = resolve_preopen_path(self.canonical_root, src, false)?;
-            let rb = resolve_preopen_path(self.canonical_root, dst, false)?;
-            fs_ops::rename(&ra, &rb)
+            let ra = resolve_preopen_path(self.canonical_root, src, false).map_err(|e| (e, src))?;
+            let rb = resolve_preopen_path(self.canonical_root, dst, false).map_err(|e| (e, dst))?;
+            fs_ops::rename(&ra, &rb).map_err(|e| (e, dst))
         }
     }
 }
@@ -5111,12 +5117,14 @@ fn vfs_pair_op(reg: &CoreFileRegistry, op: PairOp, a: &Path, b: &Path) -> Result
             Err(PosixError::Eacces)
         }
         CoreVfsPolicy::BoundedMemFs { fs, audit, .. } => match op {
-            PairOp::Rename => fs.rename(a, b).inspect_err(|e| {
-                if *e == PosixError::Eacces
+            // Audited after the namespace lock is released.
+            PairOp::Rename => fs.rename_attributed(a, b).map_err(|(err, path)| {
+                if err == PosixError::Eacces
                     && let Some(cb) = audit
                 {
-                    cb("rename", if fs.escapes_root(a) { a } else { b });
+                    cb("rename", path);
                 }
+                err
             }),
             PairOp::HardLink | PairOp::SoftLink => {
                 if let Some(cb) = audit {
@@ -5132,9 +5140,7 @@ fn vfs_pair_op(reg: &CoreFileRegistry, op: PairOp, a: &Path, b: &Path) -> Result
                 }
                 Err(PosixError::Eacces)
             } else {
-                state
-                    .run_preopen("rename", a, true, |root| root.check_rename_source(a))
-                    .and_then(|()| state.run_preopen("rename", b, true, |root| root.rename(a, b)))
+                state.run_preopen_attributed("rename", b, true, |root| root.rename(a, b))
             }
         }
     }
@@ -5559,13 +5565,19 @@ pub fn cbif_prim_file_is_translatable_1<'ctx, 'call, 'vm>(
         return BifRet::err(BifErr::BadArity);
     };
     // `prim_file_is_translatable_1`: a binary only, valid UTF-8 unless names are latin1.
-    let read = env.ctx.heap.as_turn_read();
-    let Some(view) = read_binary(&read, read.brand(arg.raw())) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let ok = match crate::fs::encoding::resolve_native_name_encoding() {
-        crate::fs::NativeNameEncoding::Utf8 => core::str::from_utf8(bin_view_slice(&view)).is_ok(),
+    let classify = |bytes: &[u8]| match crate::fs::encoding::resolve_native_name_encoding() {
+        crate::fs::NativeNameEncoding::Utf8 => core::str::from_utf8(bytes).is_ok(),
         crate::fs::NativeNameEncoding::Latin1 => true,
+    };
+    let read = env.ctx.heap.as_turn_read();
+    let word = read.brand(arg.raw());
+    // Aligned binaries are read in place; a bit-shifted one is copied.
+    let ok = match read_binary(&read, word) {
+        Some(view) => classify(bin_view_slice(&view)),
+        None => match read_binary_bytes_any_offset(&read, word) {
+            Some(bytes) => classify(&bytes),
+            None => return BifRet::err(BifErr::BadArg),
+        },
     };
     let atom = if ok { ATOM_TRUE } else { ATOM_FALSE };
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(atom)))
