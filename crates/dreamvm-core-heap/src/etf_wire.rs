@@ -2124,7 +2124,7 @@ impl<'a, 'h> HeapMutArena<'a, 'h> {
 }
 
 /// Builds DREAM's large-map trie from unique key-value pairs.
-pub(crate) fn build_hamt_in_heap_with_atoms(
+pub(crate) fn build_hamt_in_heap(
     heap: &mut HeapMut<'_>,
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],

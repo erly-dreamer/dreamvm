@@ -884,7 +884,7 @@ pub fn hamt_get<'a, 'turn>(
         let slot = (datamap & (bit - 1)).count_ones() as usize;
         let kv_idx = 2 + has_meta + 2 * slot;
         let pair = tail.get(kv_idx..kv_idx + 2)?;
-        return if hamt_keys_eq_with_atoms(read, atoms, pair[0], key.raw()) {
+        return if hamt_keys_eq(read, atoms, pair[0], key.raw()) {
             Some(BrandWord::from_raw_unchecked_brand(pair[1]))
         } else {
             None
@@ -907,7 +907,7 @@ pub fn hamt_get<'a, 'turn>(
 
 /// Exact key equality: identity for two immediates, `=:=` once either is boxed.
 #[inline(always)]
-fn hamt_keys_eq_with_atoms(
+fn hamt_keys_eq(
     read: &TurnRead<'_, '_>,
     atoms: Option<&AtomTable>,
     a: RawWord,
@@ -934,7 +934,7 @@ fn hamt_get_deeper(
             HamtNodeView::Collision { inline_kvs, .. } => {
                 let (pairs, _) = inline_kvs.as_chunks::<2>();
                 for &[k, v] in pairs {
-                    if hamt_keys_eq_with_atoms(read, atoms, k, target_key) {
+                    if hamt_keys_eq(read, atoms, k, target_key) {
                         return Some(v);
                     }
                 }
@@ -951,8 +951,7 @@ fn hamt_get_deeper(
                 if (datamap & bit) != 0 {
                     let slot = (datamap & (bit - 1)).count_ones() as usize;
                     let pair = inline_kvs.get(2 * slot..2 * slot + 2)?;
-                    return hamt_keys_eq_with_atoms(read, atoms, pair[0], target_key)
-                        .then_some(pair[1]);
+                    return hamt_keys_eq(read, atoms, pair[0], target_key).then_some(pair[1]);
                 }
                 if (nodemap & bit) == 0 {
                     return None;
@@ -1314,7 +1313,7 @@ pub fn alloc_hamt_from_pairs(
     atoms: Option<&AtomTable>,
     pairs: &[(RawWord, RawWord)],
 ) -> RawWord {
-    crate::etf_wire::build_hamt_in_heap_with_atoms(heap, atoms, pairs)
+    crate::etf_wire::build_hamt_in_heap(heap, atoms, pairs)
 }
 
 // ============================================================================

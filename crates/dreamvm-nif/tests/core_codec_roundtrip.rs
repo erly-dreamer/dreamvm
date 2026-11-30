@@ -877,7 +877,6 @@ fn map_pairs_key_by_exact_equality_with_the_vm_fun_table() {
             }
             let distinct = sink.write_map_pairs(&pairs).unwrap();
 
-            drop(sink);
             for key in [local, wire_copy] {
                 assert_eq!(
                     flatmap_or_hamt_get_in_heap(hm, Some(&atoms), map, key),

@@ -505,6 +505,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
         .with_bif_ctx(|ctx| {
             bif_erts_internal_map_next(
                 ctx,
+                None,
                 BifVal::small(0),
                 ctx.brand_raw(map50),
                 BifVal::atom(iterator_atom),
@@ -559,6 +560,7 @@ fn stdlib_ext_conversions_lists_maps_and_map_next_match_otp29() {
                     .with_bif_ctx(|ctx| {
                         bif_erts_internal_map_next(
                             ctx,
+                            None,
                             BifVal::small(pos),
                             ctx.brand_raw(m),
                             BifVal::atom(iterator_atom),
@@ -1267,6 +1269,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
         .with_bif_ctx(|ctx| {
             let e1 = bif_erts_internal_map_next(
                 ctx,
+                None,
                 BifVal::small(0),
                 BifVal::atom(sentinel_atom),
                 BifVal::atom(iterator_atom),
@@ -1290,6 +1293,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
             let sentinel_list = env.ctx.cons(BifVal::atom(sentinel_atom), BifVal::nil());
             let m0_res = bif_erts_internal_map_next(
                 env.ctx,
+                None,
                 BifVal::small(0),
                 empty_map,
                 sentinel_list,
@@ -1324,6 +1328,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
             let init_acc = ctx.cons(BifVal::atom(sentinel_atom), BifVal::nil());
             let first = bif_erts_internal_map_next(
                 ctx,
+                None,
                 BifVal::small(0),
                 m,
                 init_acc,
@@ -1360,6 +1365,7 @@ fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() 
                 let r_bv = ctx.brand_raw(rest_acc);
                 bif_erts_internal_map_next(
                     ctx,
+                    None,
                     BifVal::small(pos),
                     m_bv,
                     r_bv,

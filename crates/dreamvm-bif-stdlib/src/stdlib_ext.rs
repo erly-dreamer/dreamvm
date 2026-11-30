@@ -1445,25 +1445,6 @@ pub fn bif_maps_from_list<'call>(
 /// `[NextPos, Map, {K, V}, ... | Acc]`, raising `badarg` on invalid map/pos/action per OTP 29).
 pub fn bif_erts_internal_map_next<'call>(
     ctx: &mut BifCtx<'call>,
-    pos_val: BifVal<'call>,
-    map_val: BifVal<'call>,
-    action_val: BifVal<'call>,
-    iterator_atom_id: u32,
-    none_atom_id: u32,
-) -> BifRet<'call> {
-    bif_erts_internal_map_next_with_atoms(
-        ctx,
-        None,
-        pos_val,
-        map_val,
-        action_val,
-        iterator_atom_id,
-        none_atom_id,
-    )
-}
-
-fn bif_erts_internal_map_next_with_atoms<'call>(
-    ctx: &mut BifCtx<'call>,
     atoms: Option<&AtomTable>,
     pos_val: BifVal<'call>,
     map_val: BifVal<'call>,
@@ -1963,7 +1944,7 @@ fn maps_iterator_to_list<'call>(
             env.bad_culprit = iter_val.raw();
             return BifRet::err(BifErr::BadMap);
         }
-        let step = bif_erts_internal_map_next_with_atoms(
+        let step = bif_erts_internal_map_next(
             env.ctx,
             Some(env.atoms),
             BifVal::from_raw_unchecked_call(path),
@@ -2016,7 +1997,7 @@ fn cbif_erts_internal_map_next_3<'call>(
     };
     let iterator_atom = env.atoms.intern("iterator");
     let none_atom = env.atoms.intern("none");
-    bif_erts_internal_map_next_with_atoms(
+    bif_erts_internal_map_next(
         env.ctx,
         Some(env.atoms),
         a0,
