@@ -1580,6 +1580,78 @@ fn link_sources_bind_to_the_peer_name_and_stale_targets_answer_noproc() {
     assert_eq!(single_event_opcode(&answer.events), Some(DOP_PAYLOAD_EXIT));
 }
 
+/// A `DOP_GROUP_LEADER` naming a member of this node's earlier incarnation is
+/// discarded and the connection stays up (`dist.c` drops the signal).
+#[test]
+fn a_group_leader_signal_for_an_earlier_incarnation_keeps_the_connection() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        1,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+    let dir_b = PidSlotDirectory::new(
+        1,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+    let dflags = DFlags::default();
+    let mut peer_a = CoreDistPeer::new(
+        VmIdentity::new(&atoms_a, "alpha@localhost", 1),
+        "beta@localhost",
+        7,
+        dflags,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        VmIdentity::new(&atoms_b, "beta@localhost", 7),
+        "alpha@localhost",
+        1,
+        dflags,
+        &atoms_b,
+        &nodes_b,
+    );
+    let (_, pid_a, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let _actor_b = make_actor(pid_b);
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let id_ser_b = (u64::from(gen_b) << 32) | u64::from(lid_b);
+
+    // beta's earlier incarnation (creation 6).
+    let beta_earlier = nodes_a.intern("beta@localhost", 6);
+    let empty = DetachedEtfSlab::new();
+    peer_a
+        .send_dop_group_leader_turn_read(
+            pid_a,
+            &empty.as_turn_read(),
+            pid_a,
+            beta_earlier,
+            id_ser_b,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let stale = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .expect("a stale group-leader target keeps the connection");
+    assert!(
+        matches!(
+            stale.events.as_slice(),
+            [CoreDistEvent::TargetNotFound {
+                opcode: DOP_GROUP_LEADER
+            }]
+        ),
+        "{:?}",
+        stale.events
+    );
+}
+
 /// `exit(Alias, Reason)` to a process alias on another node travels as
 /// `DOP_ALTACT_SIG_SEND` with the alias and exit flags (`erts_dsig_send_exit2`).
 /// The alias's owner traps it as an `exit/2` from the remote sender, while the

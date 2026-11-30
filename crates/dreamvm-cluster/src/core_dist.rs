@@ -3414,6 +3414,11 @@ impl CoreDistPeer {
                 let [_, leader_w, member_w] = *elems.as_slice() else {
                     return Err(CoreDistErr::InvalidControlTuple("DOP_GROUP_LEADER arity"));
                 };
+                if self.is_previous_incarnation_pid(&slab, member_w, nodes) {
+                    // An old incarnation of this node: `dist.c` discards the signal and
+                    // keeps the connection.
+                    return Ok(Some(CoreDistEvent::TargetNotFound { opcode }));
+                }
                 if member_w.as_pid().is_none() {
                     return Err(CoreDistErr::NonLocalTarget);
                 }

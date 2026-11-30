@@ -4221,12 +4221,17 @@ pub fn try_eval_erts_internal_spawn_bif<'code>(
                     .send_signal(target_pid, SignalEnvelope::SetGroupLeader { leader: det });
                 return Some(Ok(RawWord::atom(ATOM_TRUE)));
             }
-            let sent = send_remote_group_leader(env, kctx, gl_pid, target_pid);
-            Some(Ok(RawWord::atom(if sent {
-                ATOM_TRUE
-            } else {
-                ATOM_BADARG
-            })))
+            if send_remote_group_leader(env, kctx, gl_pid, target_pid) {
+                return Some(Ok(RawWord::atom(ATOM_TRUE)));
+            }
+            // This node's own earlier incarnation: `BIF_ERROR(BADARG)` in `bif.c`.
+            Some(Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            )))
         }
         ("group_leader", 3) => {
             let gl_pid = env.regs[0];
