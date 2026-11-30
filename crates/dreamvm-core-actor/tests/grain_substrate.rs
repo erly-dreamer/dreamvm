@@ -1,4 +1,3 @@
-#![cfg(feature = "native-processes")]
 #![allow(missing_docs)]
 
 use std::fs::{self, OpenOptions};
