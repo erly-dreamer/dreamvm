@@ -128,6 +128,42 @@ fn merge_branches_into<S: GrainCodec>(
 /// How many times reconciliation starts over when a branch changes while it is merging.
 const RECONCILE_ATTEMPTS: usize = 3;
 
+/// The snapshot a durable main copy at `epoch` saves with a merge, covering every turn its
+/// journal holds.
+fn merged_snapshot<S: GrainCodec>(
+    options: GrainOptions,
+    epoch: GrainEpoch,
+    cursor: &Mutex<JournalReplayCursor>,
+    dedup_ring: &Mutex<RequestDedupRing>,
+    merged: &S,
+) -> Result<MergedSnapshot, GrainError> {
+    if options.durability == DurabilityMode::None {
+        return Ok(None);
+    }
+    let last_seq = cursor
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last_turn_seq();
+    let snap = build_snapshot_record(
+        epoch,
+        last_seq,
+        options.schema,
+        SnapshotPayloadKind::PortableEtf,
+        encode_grain_bytes(merged)?,
+        &dedup_ring.lock().unwrap_or_else(PoisonError::into_inner),
+    );
+    Ok(Some((epoch.as_u64(), snap, last_seq)))
+}
+
+/// Whether an activation of a grain with `options` is its main copy and folds the stored
+/// branches in as it starts, as an Erlang or Elixir grain's main copy does. Without the
+/// majority there is nothing to merge into: the activation is a branch.
+fn merges_on_activation(host: &GrainHost, options: GrainOptions) -> bool {
+    options.partition == PartitionPolicy::Availability
+        && matches!(options.activation, ActivationMode::Single { .. })
+        && host.quorum.has_quorum()
+}
+
 std::thread_local! {
     /// Keys of the `Availability` grains whose turn is running on this thread, innermost
     /// last. Reconciling one of them from inside its own turn would wait on itself.
@@ -325,6 +361,7 @@ mod effect_error {
                 out.push(match why {
                     ReconcileRefusal::OwnTurn => 0,
                     ReconcileRefusal::MainCopyNotLocal => 1,
+                    ReconcileRefusal::BeamMainCopyActive => 2,
                 });
             }
             GrainError::ReplayDiverged { turn_seq } => {
@@ -422,6 +459,7 @@ mod effect_error {
             15 => GrainError::ReconcileRefused(match r.byte()? {
                 0 => ReconcileRefusal::OwnTurn,
                 1 => ReconcileRefusal::MainCopyNotLocal,
+                2 => ReconcileRefusal::BeamMainCopyActive,
                 _ => return None,
             }),
             16 => GrainError::ReplayDiverged { turn_seq: r.u64()? },
@@ -2669,27 +2707,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             G::merge_fn(),
             &ctx.state,
             branches,
-            |merged| {
-                if ctx.options.durability == DurabilityMode::None {
-                    return Ok(None);
-                }
-                let last_seq = ctx
-                    .cursor
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .last_turn_seq();
-                let snap = build_snapshot_record(
-                    ctx.epoch,
-                    last_seq,
-                    ctx.options.schema,
-                    SnapshotPayloadKind::PortableEtf,
-                    encode_grain_bytes(merged)?,
-                    &ctx.dedup_ring
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner),
-                );
-                Ok(Some((ctx.epoch.as_u64(), snap, last_seq)))
-            },
+            |merged| merged_snapshot(ctx.options, ctx.epoch, &ctx.cursor, &ctx.dedup_ring, merged),
         )
     }
 
@@ -3241,7 +3259,8 @@ trait SyncTypeFactory: Send + Sync {
         &self,
         host: &Arc<GrainHost>,
         key: &GrainKey,
-    ) -> Result<usize, GrainError>;
+        activate: bool,
+    ) -> Result<Option<usize>, GrainError>;
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError>;
 }
 
@@ -3340,20 +3359,78 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
     encode_grain_bytes(&*state)
 }
 
+/// Folds every branch stored for the activation's key into its state with `MERGE` as the
+/// activation starts, before it takes any turn, and commits the result. Returns how many
+/// branches merged.
+fn merge_stored_branches_sync<G: SyncGrainSpec>(ctx: &SyncGrainCtx<G>) -> Result<usize, GrainError> {
+    let mut attempt = 1;
+    loop {
+        let mut branches = ctx.store.list_branches(&ctx.key)?;
+        if branches.is_empty() {
+            return Ok(0);
+        }
+        branches.sort_by_key(|b| b.branch_id);
+        let mut states = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let state =
+                hydrate_and_replay_isolated_sync::<G>(&ctx.host, &ctx.key, &branch_loaded(&branch))?;
+            states.push((state, branch));
+        }
+        let merged = merge_branches_into(
+            &ctx.host,
+            ctx.store.as_ref(),
+            &ctx.key,
+            G::merge_fn(),
+            &ctx.state,
+            states,
+            |merged| merged_snapshot(ctx.options, ctx.epoch, &ctx.cursor, &ctx.dedup_ring, merged),
+        );
+        match merged {
+            Err(GrainError::Storage(StorageError::BranchChanged)) if attempt < RECONCILE_ATTEMPTS => {
+                attempt += 1;
+            }
+            reply => {
+                let merged: u64 = decode_grain_bytes(&reply?)?;
+                return Ok(merged as usize);
+            }
+        }
+    }
+}
+
+/// Merges the stored branches of `key` into its main copy on this host, activating the main
+/// copy here when `activate` is set; an activation merges the branches itself as it starts.
+/// Returns how many branches this request merged, or `None` when the main copy is not active
+/// here and `activate` is not set.
 fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
     host: &Arc<GrainHost>,
     store: &Arc<dyn GrainStorageAdapter>,
     key: &GrainKey,
-) -> Result<usize, GrainError> {
+    activate: bool,
+) -> Result<Option<usize>, GrainError> {
     G::merge_fn().ok_or(GrainError::MissingMergeHandler)?;
     if !host.quorum.has_quorum() {
         return Err(GrainError::MinorityPartition);
     }
     let mut attempt = 1;
     loop {
+        let driver = if activate {
+            host.resolve_or_activate_sync(key)?
+        } else {
+            let resident = host
+                .sync_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key)
+                .filter(|(_, d)| d.branch().is_none())
+                .map(|(_, d)| Arc::clone(d));
+            let Some(driver) = resident else {
+                return Ok(None);
+            };
+            driver
+        };
         let mut branches = store.list_branches(key)?;
         if branches.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         branches.sort_by_key(|b| b.branch_id);
 
@@ -3362,21 +3439,6 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
             let state = hydrate_and_replay_isolated_sync::<G>(host, key, &branch_loaded(&branch))?;
             states.push((state, branch));
         }
-        // Merge into the live main copy. A standalone host activates it from storage when it
-        // is not resident; in a cluster only the copy active here at this moment is used.
-        let driver = if host.in_cluster() {
-            host.sync_residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(key)
-                .filter(|(_, d)| d.branch().is_none())
-                .map(|(_, d)| Arc::clone(d))
-                .ok_or(GrainError::ReconcileRefused(
-                    ReconcileRefusal::MainCopyNotLocal,
-                ))?
-        } else {
-            host.resolve_or_activate_sync(key)?
-        };
         let (done, slot) = ReplyResponder::new_sync();
         driver.handle_envelope(GrainEnvelope::MergeBranches {
             branches: states,
@@ -3390,7 +3452,7 @@ fn reconcile_branches_for_type_sync<G: SyncGrainSpec>(
             }
             reply => {
                 let merged: u64 = decode_grain_bytes(&reply?)?;
-                return Ok(merged as usize);
+                return Ok(Some(merged as usize));
             }
         }
     }
@@ -3419,8 +3481,9 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
         &self,
         host: &Arc<GrainHost>,
         key: &GrainKey,
-    ) -> Result<usize, GrainError> {
-        reconcile_branches_for_type_sync::<G>(host, &self.store, key)
+        activate: bool,
+    ) -> Result<Option<usize>, GrainError> {
+        reconcile_branches_for_type_sync::<G>(host, &self.store, key, activate)
     }
 
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError> {
@@ -3591,6 +3654,10 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
                 self.store
                     .put_snapshot(&key, epoch.as_u64(), &snap, committed_seq)?;
             }
+        }
+
+        if branch.is_none() && merges_on_activation(&host, options) {
+            merge_stored_branches_sync(&ctx)?;
         }
 
         G::on_activate(&ctx, had_snapshot)?;
@@ -3803,7 +3870,8 @@ trait AsyncTypeFactory: Send + Sync {
         &self,
         host: Arc<GrainHost>,
         key: GrainKey,
-    ) -> Pin<Box<dyn Future<Output = Result<usize, GrainError>> + Send>>;
+        activate: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<usize>, GrainError>> + Send>>;
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError>;
 }
 
@@ -3997,16 +4065,32 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
     host: Arc<GrainHost>,
     store: Arc<dyn GrainStorageAdapter>,
     key: GrainKey,
-) -> Result<usize, GrainError> {
+    activate: bool,
+) -> Result<Option<usize>, GrainError> {
     G::merge_fn().ok_or(GrainError::MissingMergeHandler)?;
     if !host.quorum.has_quorum() {
         return Err(GrainError::MinorityPartition);
     }
     let mut attempt = 1;
     loop {
+        let handle = if activate {
+            host.resolve_or_activate_async(&key)?
+        } else {
+            let resident = host
+                .async_residents
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+                .filter(|h| h.branch.is_none() && !h.tx.is_closed())
+                .cloned();
+            let Some(handle) = resident else {
+                return Ok(None);
+            };
+            handle
+        };
         let mut branches = store.list_branches(&key)?;
         if branches.is_empty() {
-            return Ok(0);
+            return Ok(Some(0));
         }
         branches.sort_by_key(|b| b.branch_id);
 
@@ -4017,30 +4101,22 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
                     .await?;
             states.push((state, branch));
         }
-        // Merge into the live main copy. A standalone host activates it from storage when it
-        // is not resident; in a cluster only the copy active here at this moment is used.
-        let handle = if host.in_cluster() {
-            host.async_residents
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
-                .filter(|h| h.branch.is_none() && !h.tx.is_closed())
-                .cloned()
-                .ok_or(GrainError::ReconcileRefused(
-                    ReconcileRefusal::MainCopyNotLocal,
-                ))?
-        } else {
-            host.resolve_or_activate_async(&key)?
-        };
         let (done, merged) = ReplyResponder::new_async();
-        handle
-            .tx
-            .send(GrainEnvelope::MergeBranches {
-                branches: states,
-                done,
-            })
-            .map_err(|_| GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal))?;
-        match merged.await.map_err(|_| GrainError::GrainNotFound)? {
+        let sent = handle.tx.send(GrainEnvelope::MergeBranches {
+            branches: states,
+            done,
+        });
+        // An activation that stopped first merged nothing: start over with the next one.
+        let reply = match (sent, merged.await) {
+            (Ok(()), Ok(reply)) => reply,
+            _ if !activate => return Ok(None),
+            _ if attempt < RECONCILE_ATTEMPTS => {
+                attempt += 1;
+                continue;
+            }
+            _ => return Err(GrainError::GrainNotFound),
+        };
+        match reply {
             Err(GrainError::Storage(StorageError::BranchChanged))
                 if attempt < RECONCILE_ATTEMPTS =>
             {
@@ -4048,7 +4124,7 @@ async fn reconcile_branches_for_type_async<G: GrainSpec>(
             }
             reply => {
                 let merged: u64 = decode_grain_bytes(&reply?)?;
-                return Ok(merged as usize);
+                return Ok(Some(merged as usize));
             }
         }
     }
@@ -4068,9 +4144,12 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         &self,
         host: Arc<GrainHost>,
         key: GrainKey,
-    ) -> Pin<Box<dyn Future<Output = Result<usize, GrainError>> + Send>> {
+        activate: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<usize>, GrainError>> + Send>> {
         let store = Arc::clone(&self.store);
-        Box::pin(reconcile_branches_for_type_async::<G>(host, store, key))
+        Box::pin(reconcile_branches_for_type_async::<G>(
+            host, store, key, activate,
+        ))
     }
 
     fn rewrite_stored(&self, host: &GrainHost, grain_type: &Atom) -> Result<usize, GrainError> {
@@ -4290,6 +4369,52 @@ fn abort_envelope(env: GrainEnvelope, err: &GrainError) {
     }
 }
 
+/// Folds every branch stored for `key` into a starting main copy's `state` with `MERGE`,
+/// before it takes any turn, and commits the result. Returns how many branches merged.
+#[cfg(feature = "tokio")]
+async fn merge_stored_branches_async<G: GrainSpec>(
+    host: &Arc<GrainHost>,
+    store: &Arc<dyn GrainStorageAdapter>,
+    key: &GrainKey,
+    epoch: GrainEpoch,
+    state: &Mutex<G::State>,
+    cursor: &Mutex<JournalReplayCursor>,
+    dedup_ring: &Mutex<RequestDedupRing>,
+) -> Result<usize, GrainError> {
+    let mut attempt = 1;
+    loop {
+        let mut branches = store.list_branches(key)?;
+        if branches.is_empty() {
+            return Ok(0);
+        }
+        branches.sort_by_key(|b| b.branch_id);
+        let mut states = Vec::with_capacity(branches.len());
+        for branch in branches {
+            let folded =
+                hydrate_and_replay_isolated_async::<G>(host, key, &branch_loaded(&branch)).await?;
+            states.push((folded, branch));
+        }
+        let merged = merge_branches_into(
+            host,
+            store.as_ref(),
+            key,
+            G::merge_fn(),
+            state,
+            states,
+            |merged| merged_snapshot(G::options(), epoch, cursor, dedup_ring, merged),
+        );
+        match merged {
+            Err(GrainError::Storage(StorageError::BranchChanged)) if attempt < RECONCILE_ATTEMPTS => {
+                attempt += 1;
+            }
+            reply => {
+                let merged: u64 = decode_grain_bytes(&reply?)?;
+                return Ok(merged as usize);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "tokio")]
 async fn wake_and_replay_async<G: GrainSpec>(
     host: &Arc<GrainHost>,
@@ -4298,6 +4423,7 @@ async fn wake_and_replay_async<G: GrainSpec>(
     epoch: GrainEpoch,
     loaded: Option<LoadedGrainRecord>,
     suspend_cb: &Arc<SuspendCallbacks>,
+    merge_branches: bool,
 ) -> Result<HydratedAsyncGrain<G>, GrainError> {
     let typed_key = G::Key::decode_grain_id(&key.grain_id)?;
     let options = G::options();
@@ -4446,6 +4572,11 @@ async fn wake_and_replay_async<G: GrainSpec>(
         }
     }
 
+    if merge_branches {
+        merge_stored_branches_async::<G>(host, store, key, epoch, &state, &cursor, &dedup_ring)
+            .await?;
+    }
+
     G::on_activate(&boot_ctx, had_snapshot).await?;
 
     Ok(HydratedAsyncGrain {
@@ -4521,7 +4652,17 @@ async fn run_async_grain_actor<G: GrainSpec>(
         deactivate_requested,
         zombie_killed,
         zombie_error,
-    } = match wake_and_replay_async::<G>(&host, &store, &key, epoch, loaded, &suspend_cb).await {
+    } = match wake_and_replay_async::<G>(
+        &host,
+        &store,
+        &key,
+        epoch,
+        loaded,
+        &suspend_cb,
+        branch.is_none() && merges_on_activation(&host, options),
+    )
+    .await
+    {
         Ok(parts) => {
             if let Some(signal) = activated {
                 let _ = signal.send(Ok(()));
@@ -5364,24 +5505,7 @@ async fn run_async_grain_actor<G: GrainSpec>(
                     G::merge_fn(),
                     &state,
                     branches,
-                    |merged| {
-                        if options.durability == DurabilityMode::None {
-                            return Ok(None);
-                        }
-                        let last_seq = cursor
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .last_turn_seq();
-                        let snap = build_snapshot_record(
-                            epoch,
-                            last_seq,
-                            options.schema,
-                            SnapshotPayloadKind::PortableEtf,
-                            encode_grain_bytes(merged)?,
-                            &dedup_ring.lock().unwrap_or_else(PoisonError::into_inner),
-                        );
-                        Ok(Some((epoch.as_u64(), snap, last_seq)))
-                    },
+                    |merged| merged_snapshot(options, epoch, &cursor, &dedup_ring, merged),
                 );
                 if merged.is_ok() {
                     state_rev.fetch_add(1, Ordering::AcqRel);
@@ -5825,9 +5949,7 @@ enum ClusterGrainRpcReq {
         grain_type: String,
         grain_id: Bytes,
         expected_epoch: u64,
-        chain_id: u128,
-        request_id: Option<u128>,
-        payload: Bytes,
+        op: RoutedOp,
     },
     Cast {
         via_arbiter: bool,
@@ -5836,6 +5958,21 @@ enum ClusterGrainRpcReq {
         chain_id: Option<u128>,
         payload: Bytes,
     },
+}
+
+/// What a request routed to a grain's main copy asks of it.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[derive(Clone, Debug)]
+enum RoutedOp {
+    /// Run a call turn.
+    Call {
+        chain_id: ChainId,
+        request_id: Option<RequestId>,
+        payload: Vec<u8>,
+    },
+    /// Merge the stored branches into the main copy. The reply is how many this request
+    /// merged, as grain bytes.
+    Merge,
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -5870,18 +6007,37 @@ impl ClusterGrainRpcReq {
                 grain_type,
                 grain_id,
                 expected_epoch,
-                chain_id,
-                request_id,
-                payload,
+                op:
+                    RoutedOp::Call {
+                        chain_id,
+                        request_id,
+                        payload,
+                    },
             } => (
                 2,
                 *via_arbiter,
                 grain_type.clone(),
                 grain_id.clone(),
                 *expected_epoch,
-                *chain_id,
-                *request_id,
-                payload.clone(),
+                chain_id.as_u128(),
+                request_id.map(RequestId::as_u128),
+                Bytes::from(payload.clone()),
+            ),
+            Self::Call {
+                via_arbiter,
+                grain_type,
+                grain_id,
+                expected_epoch,
+                op: RoutedOp::Merge,
+            } => (
+                4,
+                *via_arbiter,
+                grain_type.clone(),
+                grain_id.clone(),
+                *expected_epoch,
+                0,
+                None,
+                Bytes::default(),
             ),
             Self::Cast {
                 via_arbiter,
@@ -5914,9 +6070,11 @@ impl ClusterGrainRpcReq {
                 grain_type,
                 grain_id,
                 expected_epoch,
-                chain_id,
-                request_id: opt_id,
-                payload,
+                op: RoutedOp::Call {
+                    chain_id: ChainId(chain_id),
+                    request_id: opt_id.map(RequestId),
+                    payload: payload.into_vec(),
+                },
             }),
             3 => Ok(Self::Cast {
                 via_arbiter,
@@ -5924,6 +6082,13 @@ impl ClusterGrainRpcReq {
                 grain_id,
                 chain_id: opt_id,
                 payload,
+            }),
+            4 => Ok(Self::Call {
+                via_arbiter,
+                grain_type,
+                grain_id,
+                expected_epoch,
+                op: RoutedOp::Merge,
             }),
             other => Err(GrainError::HandoffFailed(format!(
                 "unknown ClusterGrainRpcReq tag {other}"
@@ -7142,23 +7307,28 @@ impl GrainHost {
         })
     }
 
-    /// Reconcile any unmerged `PartitionPolicy::Availability` branches for a registered
-    /// [`SyncGrainSpec`] (`0` `tokio` required).
+    /// Merge the stored `PartitionPolicy::Availability` branches of a registered
+    /// [`SyncGrainSpec`] into its main copy now, without Tokio.
     ///
-    /// Run it on the node that hosts the grain's main copy. Each stored branch is replayed
-    /// to its final state and folded with [`SyncGrainSpec::MERGE`] into the live main copy,
-    /// so updates the main copy has not yet saved are kept. On a standalone host a main copy
-    /// that is not resident is activated from storage (or `initial_state`) first; in a
-    /// cluster it must already be active on this node. Durable grains then persist the
-    /// merged state as a fenced snapshot, and the merged branch records are deleted. Returns
-    /// the number of branches merged.
+    /// A main copy folds the stored branches in by itself whenever it activates, so this is
+    /// only needed to merge into a main copy that is already running. Each stored branch is
+    /// replayed to its final state and folded with [`SyncGrainSpec::MERGE`] into the live
+    /// main copy, so updates the main copy has not yet saved are kept. Durable grains then
+    /// persist the merged state as a fenced snapshot, and the merged branch records are
+    /// deleted. A main copy that is not running is activated, which merges the branches.
+    /// Returns the number of branches this request merged, which is `0` when activation
+    /// merged them.
+    ///
+    /// A synchronous call cannot reach another node: on a host with cluster routing, use
+    /// [`Self::reconcile_branches`] or [`Self::reconcile_branches_blocking`], which route the
+    /// merge to the main copy wherever it runs.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
     /// quorum is absent, or storage fails, and [`GrainError::ReconcileRefused`] when called
-    /// from inside one of the same grain's turns or, in a cluster, on a node where the main
-    /// copy is not active.
+    /// from inside one of the same grain's turns or, on a host with cluster routing, when
+    /// the main copy is not running on this node.
     pub fn reconcile_sync_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         refuse_reconcile_from_own_turn(key)?;
         let factory = self
@@ -7168,28 +7338,66 @@ impl GrainHost {
             .get(&key.grain_type)
             .cloned()
             .ok_or(GrainError::GrainNotFound)?;
-        factory.reconcile_branches(self, key)
+        // In a cluster, activating the main copy here could fence the one running elsewhere
+        // and drop its unsaved updates.
+        let activate = !self.in_cluster();
+        factory
+            .reconcile_branches(self, key, activate)?
+            .ok_or(GrainError::ReconcileRefused(
+                ReconcileRefusal::MainCopyNotLocal,
+            ))
     }
 
-    /// Reconcile any unmerged `PartitionPolicy::Availability` branches for `key` (`feature = "tokio"`).
+    /// Merge the stored `PartitionPolicy::Availability` branches of `key` into its main copy
+    /// now (`feature = "tokio"`).
     ///
-    /// Run it on the node that hosts the grain's main copy. Each stored branch is replayed
-    /// to its final state and folded with [`GrainSpec::MERGE`] (or [`SyncGrainSpec::MERGE`]
-    /// for synchronous grains) into the live main copy, so updates the main copy has not yet
-    /// saved are kept. On a standalone host a main copy that is not resident is activated
-    /// from storage (or `initial_state`) first; in a cluster it must already be active on
-    /// this node. Durable grains then persist the merged state as a fenced snapshot, and the
-    /// merged branch records are deleted. Returns the number of branches merged.
+    /// A main copy folds the stored branches in by itself whenever it activates, so this is
+    /// only needed to merge into a main copy that is already running. Call it from any node:
+    /// like a call, the request goes to the main copy wherever it runs, activating it if it
+    /// is not running anywhere. Each stored branch is replayed to its final state and folded
+    /// with [`GrainSpec::MERGE`] (or [`SyncGrainSpec::MERGE`] for synchronous grains) into the
+    /// main copy, so updates it has not yet saved are kept. Durable grains then persist the
+    /// merged state as a fenced snapshot, and the merged branch records are deleted. Returns
+    /// the number of branches this request merged, which is `0` when activation merged them.
     ///
     /// # Errors
     ///
     /// Returns [`GrainError`] if the grain type is unknown, lacks a `MERGE` handler, majority
-    /// quorum is absent, or storage fails, and [`GrainError::ReconcileRefused`] when called
-    /// from inside one of the same grain's turns or, in a cluster, on a node where the main
-    /// copy is not active.
+    /// quorum is absent, the request cannot reach the main copy, or storage fails, and
+    /// [`GrainError::ReconcileRefused`] when called from inside one of the same grain's turns
+    /// or for an Erlang or Elixir grain whose main copy is running.
     #[cfg(feature = "tokio")]
     pub async fn reconcile_branches(self: &Arc<Self>, key: &GrainKey) -> Result<usize, GrainError> {
         refuse_reconcile_from_own_turn(key)?;
+        #[cfg(feature = "cluster")]
+        {
+            let maybe_cs = self
+                .cluster_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(cs) = maybe_cs {
+                let reply = self
+                    .dispatch_clustered_async_call(&cs, key, RoutedOp::Merge)
+                    .await?;
+                let merged: u64 = decode_grain_bytes(&reply)?;
+                return Ok(merged as usize);
+            }
+        }
+        self.merge_on_this_node(key, true)
+            .await?
+            .ok_or(GrainError::GrainNotFound)
+    }
+
+    /// Merges the stored branches of `key` into its main copy on this node, activating the
+    /// main copy here when `activate` is set. `None` when the main copy is not running here
+    /// and `activate` is not set.
+    #[cfg(feature = "tokio")]
+    async fn merge_on_this_node(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        activate: bool,
+    ) -> Result<Option<usize>, GrainError> {
         let async_factory = self
             .async_types
             .lock()
@@ -7198,10 +7406,57 @@ impl GrainHost {
             .cloned();
         if let Some(factory) = async_factory {
             return factory
-                .reconcile_branches(Arc::clone(self), key.clone())
+                .reconcile_branches(Arc::clone(self), key.clone(), activate)
                 .await;
         }
-        self.reconcile_sync_branches(key)
+        let sync_factory = self
+            .sync_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key.grain_type)
+            .cloned();
+        if let Some(factory) = sync_factory {
+            return factory.reconcile_branches(self, key, activate);
+        }
+        #[cfg(feature = "beam-core")]
+        if self.beam.get_type(&key.grain_type).is_some() {
+            return self.merge_beam_on_this_node(key, activate);
+        }
+        Err(GrainError::GrainNotFound)
+    }
+
+    /// An Erlang or Elixir grain's main copy merges the stored branches only as it
+    /// activates: a running one refuses, and one that is not running is activated here when
+    /// `activate` is set, merging them.
+    #[cfg(all(feature = "beam-core", feature = "tokio"))]
+    fn merge_beam_on_this_node(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        activate: bool,
+    ) -> Result<Option<usize>, GrainError> {
+        if !self.quorum.has_quorum() {
+            return Err(GrainError::MinorityPartition);
+        }
+        let running = self
+            .beam
+            .residents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .is_some_and(|a| a.branch.is_none() && a.owns_grain());
+        if running {
+            return Err(GrainError::ReconcileRefused(
+                ReconcileRefusal::BeamMainCopyActive,
+            ));
+        }
+        if !activate {
+            return Ok(None);
+        }
+        let actor = self.resolve_or_activate_beam(key)?;
+        if actor.branch.is_some() {
+            return Err(GrainError::MinorityPartition);
+        }
+        Ok(Some(0))
     }
 
     /// Blocking twin of [`Self::reconcile_branches`] (`feature = "tokio"`).
@@ -7790,9 +8045,9 @@ impl GrainHost {
         Some(handle.clone())
     }
 
-    /// Whether this host routes grains across a cluster. Reconciliation there merges only
-    /// into a main copy already active on this node: activating one here could fence the
-    /// copy active on another node and drop its unsaved state.
+    /// Whether this host routes grains across a cluster. A synchronous reconciliation there
+    /// merges only into a main copy already running on this node: activating one here could
+    /// fence the copy running on another node and drop its unsaved state.
     fn in_cluster(&self) -> bool {
         #[cfg(all(feature = "cluster", feature = "tokio"))]
         {
@@ -8538,7 +8793,15 @@ impl GrainHost {
                 .clone();
             if let Some(cs) = maybe_cs {
                 return self
-                    .dispatch_clustered_async_call(&cs, key, cid, request_id, payload)
+                    .dispatch_clustered_async_call(
+                        &cs,
+                        key,
+                        RoutedOp::Call {
+                            chain_id: cid,
+                            request_id,
+                            payload,
+                        },
+                    )
                     .await;
             }
         }
@@ -9564,6 +9827,33 @@ impl GrainHost {
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn no_local_activation_hint(
+        &self,
+        cs: &ClusterHostState,
+        key: GrainKey,
+        expected_epoch: u64,
+    ) -> ClusterGrainRpcResp {
+        if let Some(hint) = cs
+            .handoff_hints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned()
+            && let Ok(b) = GrainWireMessage::CacheHint(hint).encode_etf()
+        {
+            return ClusterGrainRpcResp::Hint(Bytes::from(b));
+        }
+        let passivated = GrainCacheHint::GrainPassivated {
+            key,
+            epoch: GrainEpoch(expected_epoch),
+        };
+        match GrainWireMessage::CacheHint(passivated).encode_etf() {
+            Ok(b) => ClusterGrainRpcResp::Hint(Bytes::from(b)),
+            Err(e) => ClusterGrainRpcResp::Err(e),
+        }
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn local_cluster_residence(
         &self,
         cs: &ClusterHostState,
@@ -9674,9 +9964,7 @@ impl GrainHost {
                 grain_type,
                 grain_id,
                 expected_epoch,
-                chain_id,
-                request_id,
-                payload,
+                op,
             } => {
                 let key = match GrainKey::from_type_str(&grain_type, grain_id.as_slice()) {
                     Ok(k) => k,
@@ -9684,8 +9972,6 @@ impl GrainHost {
                         return ClusterGrainRpcResp::Err(GrainError::InvalidKey(e.to_string()));
                     }
                 };
-                let cid = ChainId(chain_id);
-                let req_id = request_id.map(RequestId);
 
                 if !via_arbiter {
                     if let Some(hint) = cs
@@ -9698,6 +9984,44 @@ impl GrainHost {
                     {
                         return ClusterGrainRpcResp::Hint(Bytes::from(b));
                     }
+                    let (cid, req_id, payload) = match op {
+                        RoutedOp::Call {
+                            chain_id,
+                            request_id,
+                            payload,
+                        } => (chain_id, request_id, payload),
+                        // A merge runs only on a main copy already running here; without
+                        // one, the caller resolves the grain again.
+                        RoutedOp::Merge => {
+                            return match self.merge_on_this_node(&key, false).await {
+                                Ok(Some(merged)) => match encode_grain_bytes(&(merged as u64)) {
+                                    Ok(reply) => {
+                                        let schema = self
+                                            .lookup_type_options(&key.grain_type)
+                                            .map_or(1, |o| o.schema);
+                                        let res = self.local_cluster_residence(
+                                            cs,
+                                            &key,
+                                            GrainEpoch(expected_epoch.max(1)),
+                                            schema,
+                                        );
+                                        ClusterGrainRpcResp::CallOk {
+                                            reply: Bytes::from(reply),
+                                            node: res.node.as_str().to_owned(),
+                                            node_slot: res.node_slot,
+                                            creation: res.creation,
+                                            pid_raw: res.pid.0,
+                                            epoch: res.epoch.as_u64(),
+                                            schema: res.schema,
+                                        }
+                                    }
+                                    Err(e) => ClusterGrainRpcResp::Err(e),
+                                },
+                                Ok(None) => self.no_local_activation_hint(cs, key, expected_epoch),
+                                Err(e) => ClusterGrainRpcResp::Err(e),
+                            };
+                        }
+                    };
 
                     #[cfg(feature = "beam-core")]
                     {
@@ -9721,7 +10045,7 @@ impl GrainHost {
                                 GrainEnvelope::Call {
                                     chain_id: cid,
                                     request_id: req_id,
-                                    payload: payload.as_slice().to_vec(),
+                                    payload: payload.clone(),
                                     reply,
                                 },
                             );
@@ -9758,24 +10082,7 @@ impl GrainHost {
                                 .then_some(h.clone())
                         });
                     let Some(handle) = local_handle else {
-                        if let Some(hint) = cs
-                            .handoff_hints
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get(&key)
-                            .cloned()
-                            && let Ok(b) = GrainWireMessage::CacheHint(hint).encode_etf()
-                        {
-                            return ClusterGrainRpcResp::Hint(Bytes::from(b));
-                        }
-                        let passivated = GrainCacheHint::GrainPassivated {
-                            key,
-                            epoch: GrainEpoch(expected_epoch),
-                        };
-                        return match GrainWireMessage::CacheHint(passivated).encode_etf() {
-                            Ok(b) => ClusterGrainRpcResp::Hint(Bytes::from(b)),
-                            Err(e) => ClusterGrainRpcResp::Err(e),
-                        };
+                        return self.no_local_activation_hint(cs, key, expected_epoch);
                     };
                     let schema = self
                         .lookup_type_options(&key.grain_type)
@@ -9784,28 +10091,11 @@ impl GrainHost {
                     let env = GrainEnvelope::Call {
                         chain_id: cid,
                         request_id: req_id,
-                        payload: payload.into_vec(),
+                        payload,
                         reply,
                     };
                     if handle.tx.send(env).is_err() {
-                        if let Some(hint) = cs
-                            .handoff_hints
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .get(&key)
-                            .cloned()
-                            && let Ok(b) = GrainWireMessage::CacheHint(hint).encode_etf()
-                        {
-                            return ClusterGrainRpcResp::Hint(Bytes::from(b));
-                        }
-                        let passivated = GrainCacheHint::GrainPassivated {
-                            key,
-                            epoch: GrainEpoch(expected_epoch),
-                        };
-                        return match GrainWireMessage::CacheHint(passivated).encode_etf() {
-                            Ok(b) => ClusterGrainRpcResp::Hint(Bytes::from(b)),
-                            Err(e) => ClusterGrainRpcResp::Err(e),
-                        };
+                        return self.no_local_activation_hint(cs, key, expected_epoch);
                     }
                     return match rx.await {
                         Ok(Ok(rep)) => {
@@ -9830,9 +10120,7 @@ impl GrainHost {
                     };
                 }
 
-                match self
-                    .arbiter_execute_or_forward_call(cs, &key, cid, req_id, payload.into_vec())
-                    .await
+                match self.arbiter_execute_or_forward_call(cs, &key, op).await
                 {
                     Ok((rep, res)) => ClusterGrainRpcResp::CallOk {
                         reply: Bytes::from(rep),
@@ -10284,9 +10572,7 @@ impl GrainHost {
         self: &Arc<Self>,
         cs: &Arc<ClusterHostState>,
         key: &GrainKey,
-        cid: ChainId,
-        request_id: Option<RequestId>,
-        payload: Vec<u8>,
+        op: RoutedOp,
     ) -> Result<(Vec<u8>, ClusterGrainResidence), GrainError> {
         let local_type_opt = self.lookup_type_and_store(&key.grain_type);
         let options = local_type_opt
@@ -10300,9 +10586,7 @@ impl GrainHost {
         {
             let local_beam_ep = self.local_beam_resident(key, options).map(|a| a.epoch);
             if let Some(ep) = local_beam_ep {
-                let rep = self
-                    .dispatch_local_async_call_only(key, cid, request_id, payload)
-                    .await?;
+                let rep = self.run_routed_here(key, op).await?;
                 let res = self.local_cluster_residence(cs, key, ep, options.schema);
                 return Ok((rep, res));
             }
@@ -10312,9 +10596,7 @@ impl GrainHost {
             .local_async_resident(key, options)
             .and_then(|h| (!h.tx.is_closed()).then_some(h.epoch));
         if let Some(ep) = local_resident_epoch {
-            let rep = self
-                .dispatch_local_async_call_only(key, cid, request_id, payload)
-                .await?;
+            let rep = self.run_routed_here(key, op).await?;
             let res = self.local_cluster_residence(cs, key, ep, options.schema);
             return Ok((rep, res));
         }
@@ -10333,9 +10615,7 @@ impl GrainHost {
                     &peer.node,
                     key,
                     cached.epoch,
-                    cid,
-                    request_id,
-                    &payload,
+                    &op,
                 )
                 .await?
         {
@@ -10404,9 +10684,7 @@ impl GrainHost {
                         &adopted.node,
                         key,
                         adopted.epoch,
-                        cid,
-                        request_id,
-                        &payload,
+                        &op,
                     )
                     .await?
             {
@@ -10423,24 +10701,46 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
-        let rep = self
-            .dispatch_local_async_call_only(key, cid, request_id, payload)
-            .await?;
+        let rep = self.run_routed_here(key, op).await?;
         let res = self.local_cluster_residence(cs, key, GrainEpoch(1), options.schema);
         Ok((rep, res))
     }
 
+    /// Runs `op` on this node, activating the grain here if it is not running: the routing
+    /// has chosen this node.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    #[allow(clippy::too_many_arguments)]
+    async fn run_routed_here(
+        self: &Arc<Self>,
+        key: &GrainKey,
+        op: RoutedOp,
+    ) -> Result<Vec<u8>, GrainError> {
+        match op {
+            RoutedOp::Call {
+                chain_id,
+                request_id,
+                payload,
+            } => {
+                self.dispatch_local_async_call_only(key, chain_id, request_id, payload)
+                    .await
+            }
+            RoutedOp::Merge => {
+                let merged = self
+                    .merge_on_this_node(key, true)
+                    .await?
+                    .ok_or(GrainError::GrainNotFound)?;
+                encode_grain_bytes(&(merged as u64))
+            }
+        }
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
     async fn forward_direct_call_to_peer(
         self: &Arc<Self>,
         cs: &Arc<ClusterHostState>,
         peer_node: &NodeName,
         key: &GrainKey,
         expected_epoch: GrainEpoch,
-        cid: ChainId,
-        request_id: Option<RequestId>,
-        payload: &[u8],
+        op: &RoutedOp,
     ) -> Result<Option<(Vec<u8>, ClusterGrainResidence)>, GrainError> {
         let mut target = peer_node.clone();
         let mut exp_ep = expected_epoch;
@@ -10450,9 +10750,7 @@ impl GrainHost {
                 grain_type: key.grain_type.as_str().to_owned(),
                 grain_id: Bytes::from(key.grain_id.to_vec()),
                 expected_epoch: exp_ep.as_u64(),
-                chain_id: cid.as_u128(),
-                request_id: request_id.map(RequestId::as_u128),
-                payload: Bytes::from(payload.to_vec()),
+                op: op.clone(),
             };
             match self
                 .send_cluster_rpc(cs, &target, &rpc, Duration::from_secs(5))
@@ -10606,56 +10904,68 @@ impl GrainHost {
         self: &Arc<Self>,
         cs: &Arc<ClusterHostState>,
         key: &GrainKey,
-        cid: ChainId,
-        request_id: Option<RequestId>,
-        payload: Vec<u8>,
+        op: RoutedOp,
     ) -> Result<Vec<u8>, GrainError> {
         let local_opts = self.lookup_type_options(&key.grain_type);
         let options = local_opts.unwrap_or_else(GrainOptions::single);
 
         // StatelessWorker bypasses the arbiter ring, epochs, and directory completely!
         if matches!(options.activation, ActivationMode::StatelessWorker { .. }) {
-            return self
-                .dispatch_local_async_call_only(key, cid, request_id, payload)
-                .await;
+            return self.run_routed_here(key, op).await;
         }
 
-        // Check local BEAM resident fast path (0 hops).
-        #[cfg(feature = "beam-core")]
-        if let Some(actor) = self.local_beam_resident(key, options) {
-            let (reply, rx) = ReplyResponder::new_async();
-            self.enqueue_envelope_to_beam_actor(
-                &actor,
-                GrainEnvelope::Call {
-                    chain_id: cid,
-                    request_id,
-                    payload: payload.clone(),
-                    reply,
-                },
-            );
-            match rx.await {
-                // The activation stopped before it accepted the call, as one that handed its
-                // grain to another node: route the call as if it had no local resident.
-                Ok(Err(GrainError::GrainNotFound)) | Err(_) => {}
-                Ok(res) => return res,
-            }
-        }
-
-        // Check local Rust resident fast path (0 hops). Send directly to `handle.tx` so if the grain
-        // is mid-handoff it captures into `rx` (zero duplicate activation!), and if `tx` just
-        // closed for `GrainMoved`, we fall right through to `directory` -> `target_node`!
-        if let Some(handle) = self.local_async_resident(key, options) {
-            let (reply, rx) = ReplyResponder::new_async();
-            let env = GrainEnvelope::Call {
-                chain_id: cid,
+        match &op {
+            RoutedOp::Call {
+                chain_id,
                 request_id,
-                payload: payload.clone(),
-                reply,
-            };
-            if handle.tx.send(env).is_ok()
-                && let Ok(res) = rx.await
-            {
-                return res;
+                payload,
+            } => {
+                // Check local BEAM resident fast path (0 hops).
+                #[cfg(feature = "beam-core")]
+                if let Some(actor) = self.local_beam_resident(key, options) {
+                    let (reply, rx) = ReplyResponder::new_async();
+                    self.enqueue_envelope_to_beam_actor(
+                        &actor,
+                        GrainEnvelope::Call {
+                            chain_id: *chain_id,
+                            request_id: *request_id,
+                            payload: payload.clone(),
+                            reply,
+                        },
+                    );
+                    match rx.await {
+                        // The activation stopped before it accepted the call, as one that
+                        // handed its grain to another node: route the call as if it had no
+                        // local resident.
+                        Ok(Err(GrainError::GrainNotFound)) | Err(_) => {}
+                        Ok(res) => return res,
+                    }
+                }
+
+                // Check local Rust resident fast path (0 hops). Send directly to `handle.tx` so
+                // if the grain is mid-handoff it captures into `rx` (zero duplicate
+                // activation!), and if `tx` just closed for `GrainMoved`, we fall right through
+                // to `directory` -> `target_node`!
+                if let Some(handle) = self.local_async_resident(key, options) {
+                    let (reply, rx) = ReplyResponder::new_async();
+                    let env = GrainEnvelope::Call {
+                        chain_id: *chain_id,
+                        request_id: *request_id,
+                        payload: payload.clone(),
+                        reply,
+                    };
+                    if handle.tx.send(env).is_ok()
+                        && let Ok(res) = rx.await
+                    {
+                        return res;
+                    }
+                }
+            }
+            // A main copy already running here merges at once, without a hop.
+            RoutedOp::Merge => {
+                if let Some(merged) = self.merge_on_this_node(key, false).await? {
+                    return encode_grain_bytes(&(merged as u64));
+                }
             }
         }
 
@@ -10668,9 +10978,11 @@ impl GrainHost {
             current_epoch_ms(),
         )?;
         if matches!(admission, TurnExecutionMode::MinorityBranch(_)) {
-            return self
-                .dispatch_local_async_call_only(key, cid, request_id, payload)
-                .await;
+            return match op {
+                RoutedOp::Call { .. } => self.run_routed_here(key, op).await,
+                // A branch is not a main copy: there is nothing to merge into.
+                RoutedOp::Merge => Err(GrainError::MinorityPartition),
+            };
         }
 
         let connected: HashSet<NodeName> = cs.core_node.cluster_members().into_iter().collect();
@@ -10690,9 +11002,7 @@ impl GrainHost {
                     &peer.node,
                     key,
                     cached.epoch,
-                    cid,
-                    request_id,
-                    &payload,
+                    &op,
                 )
                 .await?
         {
@@ -10706,7 +11016,7 @@ impl GrainHost {
             .ok_or(GrainError::GrainNotFound)?;
         if owner.node == cs.coord.local_member().node {
             let (rep, _) = self
-                .arbiter_execute_or_forward_call(cs, key, cid, request_id, payload)
+                .arbiter_execute_or_forward_call(cs, key, op)
                 .await?;
             return Ok(rep);
         }
@@ -10722,9 +11032,7 @@ impl GrainHost {
             grain_type: key.grain_type.as_str().to_owned(),
             grain_id: Bytes::from(key.grain_id.to_vec()),
             expected_epoch: 0,
-            chain_id: cid.as_u128(),
-            request_id: request_id.map(RequestId::as_u128),
-            payload: Bytes::from(payload),
+            op,
         };
         match self
             .send_cluster_rpc(cs, &owner.node, &rpc, Duration::from_secs(5))
@@ -11255,7 +11563,13 @@ impl GrainHost {
                         th.spawn(async move {
                             let out = host_fwd
                                 .dispatch_clustered_async_call(
-                                    &cs_fwd, &key_fwd, chain_id, request_id, payload,
+                                    &cs_fwd,
+                                    &key_fwd,
+                                    RoutedOp::Call {
+                                        chain_id,
+                                        request_id,
+                                        payload,
+                                    },
                                 )
                                 .await;
                             reply.resolve(out);
@@ -11592,6 +11906,7 @@ mod cluster_wire_tests {
             GrainError::Storage(StorageError::RecordTooLarge { len: 9, max: 8 }),
             GrainError::HandoffFailed("peer gone".into()),
             GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal),
+            GrainError::ReconcileRefused(ReconcileRefusal::BeamMainCopyActive),
             GrainError::NewerSchema { stored: 3, code: 2 },
         ] {
             let bytes = ClusterGrainRpcResp::Err(err.clone())
@@ -12796,6 +13111,7 @@ mod effect_record_tests {
             GrainError::InvalidKey("k".into()),
             GrainError::ReconcileRefused(ReconcileRefusal::OwnTurn),
             GrainError::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal),
+            GrainError::ReconcileRefused(ReconcileRefusal::BeamMainCopyActive),
             GrainError::ReplayDiverged { turn_seq: 7 },
         ];
         errors.extend(storage.into_iter().map(GrainError::Storage));

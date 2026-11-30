@@ -2283,6 +2283,7 @@ const fn reconcile_refusal_atom(why: ReconcileRefusal) -> &'static str {
     match why {
         ReconcileRefusal::OwnTurn => "own_turn",
         ReconcileRefusal::MainCopyNotLocal => "main_copy_not_local",
+        ReconcileRefusal::BeamMainCopyActive => "beam_main_copy_active",
     }
 }
 

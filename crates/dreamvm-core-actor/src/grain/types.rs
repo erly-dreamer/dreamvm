@@ -492,9 +492,13 @@ impl From<StaleEpoch> for StorageError {
 pub enum ReconcileRefusal {
     /// It was called from a turn of the grain it would reconcile, which would wait on itself.
     OwnTurn,
-    /// In a cluster, the grain's main copy is not active on this node, so merging here could
-    /// fence the copy that is active elsewhere and drop its unsaved state.
+    /// A synchronous reconciliation on a host with cluster routing found no main copy
+    /// running on this node. It cannot route the merge to another node, and activating the
+    /// main copy here could fence the one running elsewhere and drop its unsaved state.
     MainCopyNotLocal,
+    /// An Erlang or Elixir grain's main copy is running. It merges the stored branches when
+    /// it next activates.
+    BeamMainCopyActive,
 }
 
 /// Unified typed error surface for core grain operations.
@@ -583,8 +587,13 @@ impl fmt::Display for GrainError {
                 f.write_str("cannot reconcile a grain's branches from inside one of its own turns")
             }
             Self::ReconcileRefused(ReconcileRefusal::MainCopyNotLocal) => f.write_str(
-                "the grain's main copy is not active on this node; call the grain to activate \
-                 it, then reconcile on the node that hosts it",
+                "the grain's main copy is not running on this node and a synchronous \
+                 reconciliation cannot reach another node; use reconcile_branches, which \
+                 routes the merge to the main copy",
+            ),
+            Self::ReconcileRefused(ReconcileRefusal::BeamMainCopyActive) => f.write_str(
+                "an Erlang or Elixir grain's running main copy cannot merge now; it merges \
+                 its stored branches when it next activates",
             ),
         }
     }
