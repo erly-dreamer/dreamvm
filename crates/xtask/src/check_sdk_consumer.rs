@@ -140,6 +140,17 @@ fn is_beam_engine_package(name: &str) -> bool {
     ) || (name.starts_with("dreamvm-bif-") && name != "dreamvm-core-bif")
 }
 
+/// Resolves a consumer or example graph without letting cargo rewrite its
+/// lockfile, so a stale lockfile fails the check instead of passing quietly.
+fn locked_metadata(
+    manifest: &cargo_metadata::camino::Utf8Path,
+) -> Result<cargo_metadata::Metadata, cargo_metadata::Error> {
+    MetadataCommand::new()
+        .manifest_path(manifest)
+        .other_options(vec!["--locked".to_owned()])
+        .exec()
+}
+
 pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
     let root = MetadataCommand::new()
         .no_deps()
@@ -164,17 +175,17 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 .manifest_path(&declined_allocator_manifest)
                 .exec()
         });
-        let fixture_handle = s.spawn(|| MetadataCommand::new().manifest_path(&manifest).exec());
+        let fixture_handle = s.spawn(|| locked_metadata(&manifest));
         let example_handles: Vec<_> = examples
             .iter()
             .map(|example| {
                 let example_manifest = root.workspace_root.join(example.dir).join("Cargo.toml");
                 s.spawn(move || {
-                    MetadataCommand::new()
-                        .manifest_path(&example_manifest)
-                        .exec()
-                        .map_err(|error| {
-                            format!("could not resolve {} graph: {error}", example.dir)
+                    locked_metadata(&example_manifest).map_err(|error| {
+                            format!(
+                                "could not resolve {} graph (if its Cargo.lock is stale, refresh it with `cargo metadata --manifest-path {}/Cargo.toml`): {error}",
+                                example.dir, example.dir
+                            )
                         })
                 })
             })
@@ -183,7 +194,9 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
         let fixture = fixture_handle
             .join()
             .expect("external consumer metadata worker")
-            .map_err(|error| format!("could not resolve external consumer feature graph: {error}"));
+            .map_err(|error| format!(
+                    "could not resolve external consumer feature graph (if tests/external-consumers/Cargo.lock is stale, refresh it with `cargo metadata --manifest-path tests/external-consumers/Cargo.toml`): {error}"
+                ));
         let example_graphs: Vec<_> = example_handles
             .into_iter()
             .map(|handle| handle.join().expect("example metadata worker"))
