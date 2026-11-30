@@ -1374,12 +1374,21 @@ fn materialize_runtime_archives(
     )
 }
 
+/// Writes the selected runtime's carried archives into the generated crate's
+/// `.dreamvm/runtime`, named by content, and points Cargo at them by paths
+/// relative to the crate. Earlier archives stay until
+/// [`prune_runtime_archives`] runs after the Cargo configuration names the new
+/// ones, so a failed build leaves the previous configuration usable.
 fn materialize_runtime_archives_from(
     crate_dir: &Path,
     profile: ManifestRuntimeProfile,
     otp_archive: Option<&[u8]>,
     elixir_archive: Option<&[u8]>,
 ) -> Result<MaterializedRuntimeArchives, String> {
+    let selected = selected_runtime_archives(profile, otp_archive, elixir_archive)?;
+    if selected.is_empty() {
+        return Ok(MaterializedRuntimeArchives::default());
+    }
     let runtime_dir = crate_dir.join(".dreamvm/runtime");
     ensure_generated_subdirectory(crate_dir, &[".dreamvm", "runtime"]).map_err(|error| {
         format!(
@@ -1387,42 +1396,116 @@ fn materialize_runtime_archives_from(
             runtime_dir.display()
         )
     })?;
+    publish_runtime_archives(&runtime_dir, &selected, |file| {
+        Ok(format!(
+            "{}, relative = true",
+            toml_string(&format!(".dreamvm/runtime/{file}"))
+        ))
+    })
+}
 
-    let otp_path = runtime_dir.join("otp.zip");
-    let elixir_path = runtime_dir.join("elixir.zip");
-    let provenance = match profile {
-        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => {
-            remove_generated_file(&otp_path)?;
-            remove_generated_file(&elixir_path)?;
-            MaterializedRuntimeArchives::default()
-        }
-        ManifestRuntimeProfile::Otp => {
-            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
-            let otp_sha256 = write_carried_archive(&otp_path, otp)?;
-            remove_generated_file(&elixir_path)?;
-            MaterializedRuntimeArchives {
-                otp_sha256: Some(otp_sha256),
-                elixir_sha256: None,
-                cargo_env: OTP_ARCHIVE_ENV.to_owned(),
-            }
-        }
-        ManifestRuntimeProfile::Elixir => {
-            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
-            let elixir = carried_archive(elixir_archive, "Elixir", "embedded-elixir")?;
-            let otp_sha256 = write_carried_archive(&otp_path, otp)?;
-            let elixir_sha256 = write_carried_archive(&elixir_path, elixir)?;
-            MaterializedRuntimeArchives {
-                otp_sha256: Some(otp_sha256),
-                elixir_sha256: Some(elixir_sha256),
-                cargo_env: format!("{OTP_ARCHIVE_ENV}{ELIXIR_ARCHIVE_ENV}"),
-            }
-        }
+/// One carried runtime archive a build embeds.
+struct SelectedArchive<'a> {
+    /// File name prefix: `otp` or `elixir`.
+    prefix: &'static str,
+    /// The Cargo `[env]` variable that names the file for the runner's build.
+    var: &'static str,
+    bytes: &'a [u8],
+}
+
+/// The archives a runtime profile embeds, after checking that this
+/// executable carries all of them.
+fn selected_runtime_archives<'a>(
+    profile: ManifestRuntimeProfile,
+    otp_archive: Option<&'a [u8]>,
+    elixir_archive: Option<&'a [u8]>,
+) -> Result<Vec<SelectedArchive<'a>>, String> {
+    let otp = || {
+        carried_archive(otp_archive, "OTP", "embedded-otp").map(|bytes| SelectedArchive {
+            prefix: "otp",
+            var: "DREAMVM_EMBED_OTP_ARCHIVE",
+            bytes,
+        })
     };
+    Ok(match profile {
+        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => Vec::new(),
+        ManifestRuntimeProfile::Otp => vec![otp()?],
+        ManifestRuntimeProfile::Elixir => vec![
+            otp()?,
+            carried_archive(elixir_archive, "Elixir", "embedded-elixir").map(|bytes| {
+                SelectedArchive {
+                    prefix: "elixir",
+                    var: "DREAMVM_EMBED_ELIXIR_ARCHIVE",
+                    bytes,
+                }
+            })?,
+        ],
+    })
+}
+
+/// Publishes each selected archive as `<prefix>-<sha256>.zip` in `dir` and
+/// records the Cargo `[env]` entry naming it, whose value `config_value`
+/// renders from the file name.
+fn publish_runtime_archives(
+    dir: &Path,
+    selected: &[SelectedArchive<'_>],
+    config_value: impl Fn(&str) -> Result<String, String>,
+) -> Result<MaterializedRuntimeArchives, String> {
+    let mut provenance = MaterializedRuntimeArchives::default();
+    for SelectedArchive { prefix, var, bytes } in selected {
+        let (path, sha256) = write_cached_archive(dir, prefix, bytes)?;
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        provenance.cargo_env.push_str(&format!(
+            "{var} = {{ value = {}, force = true }}\n",
+            config_value(file)?
+        ));
+        if *prefix == "otp" {
+            provenance.otp_sha256 = Some(sha256);
+        } else {
+            provenance.elixir_sha256 = Some(sha256);
+        }
+    }
     Ok(provenance)
 }
 
-const OTP_ARCHIVE_ENV: &str = "DREAMVM_EMBED_OTP_ARCHIVE = { value = \".dreamvm/runtime/otp.zip\", relative = true, force = true }\n";
-const ELIXIR_ARCHIVE_ENV: &str = "DREAMVM_EMBED_ELIXIR_ARCHIVE = { value = \".dreamvm/runtime/elixir.zip\", relative = true, force = true }\n";
+/// Removes every file in the generated crate's `.dreamvm/runtime` that
+/// `archives` does not name, once the Cargo configuration names `archives`.
+fn prune_runtime_archives(
+    crate_dir: &Path,
+    archives: &MaterializedRuntimeArchives,
+) -> Result<(), String> {
+    let runtime_dir = crate_dir.join(".dreamvm/runtime");
+    let entries = match std::fs::read_dir(&runtime_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot read generated runtime directory {}: {error}",
+                runtime_dir.display()
+            ));
+        }
+    };
+    let current = archives.file_names();
+    for entry in entries {
+        let path = entry
+            .map_err(|error| format!("cannot read {}: {error}", runtime_dir.display()))?
+            .path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| current.iter().any(|file| file == name)) {
+            continue;
+        }
+        remove_generated_entry(&path).map_err(|error| {
+            format!(
+                "cannot remove stale generated runtime archive {}: {error}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MaterializedRuntimeArchives {
@@ -1430,6 +1513,18 @@ pub(crate) struct MaterializedRuntimeArchives {
     elixir_sha256: Option<String>,
     /// `[env]` entries that point the runner's build script at the archives.
     cargo_env: String,
+}
+
+impl MaterializedRuntimeArchives {
+    /// The content-addressed file names of these archives.
+    fn file_names(&self) -> Vec<String> {
+        let otp = self.otp_sha256.iter().map(|sha| format!("otp-{sha}.zip"));
+        let elixir = self
+            .elixir_sha256
+            .iter()
+            .map(|sha| format!("elixir-{sha}.zip"));
+        otp.chain(elixir).collect()
+    }
 }
 
 /// Writes the generated crate's `.cargo/config.toml`: where the runtime
@@ -1481,29 +1576,6 @@ fn carried_archive<'a>(
     })
 }
 
-fn write_carried_archive(path: &Path, bytes: &[u8]) -> Result<String, String> {
-    write_bytes_if_changed(path, bytes)
-        .map(|_| ())
-        .map_err(|error| {
-            format!(
-                "cannot write carried runtime archive {}: {error}",
-                path.display()
-            )
-        })?;
-    Ok(sha256_hex(bytes))
-}
-
-fn remove_generated_file(path: &Path) -> Result<(), String> {
-    match remove_generated_entry(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!(
-            "cannot remove stale generated runtime archive {}: {error}",
-            path.display()
-        )),
-    }
-}
-
 fn materialize_cached_runtime_archives(
     scratch_root: &Path,
     profile: ManifestRuntimeProfile,
@@ -1516,71 +1588,33 @@ fn materialize_cached_runtime_archives(
     )
 }
 
+/// Writes the selected runtime's carried archives into the shared
+/// `<scratch>/runtimes` cache, named by content, and points Cargo at them by
+/// absolute path so every scratch workspace reuses them.
 fn materialize_cached_runtime_archives_from(
     scratch_root: &Path,
     profile: ManifestRuntimeProfile,
     otp_archive: Option<&[u8]>,
     elixir_archive: Option<&[u8]>,
 ) -> Result<MaterializedRuntimeArchives, String> {
+    let selected = selected_runtime_archives(profile, otp_archive, elixir_archive)?;
     let runtimes_dir = scratch_root.join("runtimes");
-    let mut otp_cached_path = None;
-    let mut elixir_cached_path = None;
-    let mut provenance = match profile {
-        ManifestRuntimeProfile::None | ManifestRuntimeProfile::Minimal => {
-            MaterializedRuntimeArchives::default()
-        }
-        ManifestRuntimeProfile::Otp => {
-            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
-            let (path, sha256) = write_cached_archive(&runtimes_dir, "otp", otp)?;
-            otp_cached_path = Some(path);
-            MaterializedRuntimeArchives {
-                otp_sha256: Some(sha256),
-                elixir_sha256: None,
-                cargo_env: String::new(),
-            }
-        }
-        ManifestRuntimeProfile::Elixir => {
-            let otp = carried_archive(otp_archive, "OTP", "embedded-otp")?;
-            let elixir = carried_archive(elixir_archive, "Elixir", "embedded-elixir")?;
-            let (otp_path, otp_sha256) = write_cached_archive(&runtimes_dir, "otp", otp)?;
-            let (elixir_path, elixir_sha256) =
-                write_cached_archive(&runtimes_dir, "elixir", elixir)?;
-            otp_cached_path = Some(otp_path);
-            elixir_cached_path = Some(elixir_path);
-            MaterializedRuntimeArchives {
-                otp_sha256: Some(otp_sha256),
-                elixir_sha256: Some(elixir_sha256),
-                cargo_env: String::new(),
-            }
-        }
-    };
-
-    let config = &mut provenance.cargo_env;
-    for (var, cached_path) in [
-        ("DREAMVM_EMBED_OTP_ARCHIVE", otp_cached_path),
-        ("DREAMVM_EMBED_ELIXIR_ARCHIVE", elixir_cached_path),
-    ] {
-        let Some(cached_path) = cached_path else {
-            continue;
-        };
+    publish_runtime_archives(&runtimes_dir, &selected, |file| {
         // Cargo reads this path from TOML, which holds only Unicode text.
-        let value = cached_path.to_str().ok_or_else(|| {
+        let path = runtimes_dir.join(file);
+        let value = path.to_str().ok_or_else(|| {
             format!(
                 "the build scratch directory {} is not valid UTF-8, which Cargo configuration cannot name; choose another with --scratch-dir or DREAMVM_BUILD_SCRATCH_DIR",
                 scratch_root.display()
             )
         })?;
-        config.push_str(&format!(
-            "{var} = {{ value = {}, force = true }}\n",
-            toml_string(value)
-        ));
-    }
-    Ok(provenance)
+        Ok(toml_string(value))
+    })
 }
 
-/// Publishes `bytes` as `<prefix>-<sha256>.zip` in the shared runtime cache.
-/// A cached file is reused only when it holds exactly `bytes`; anything else
-/// at that name is replaced.
+/// Publishes `bytes` as `<prefix>-<sha256>.zip` in `runtimes_dir`. A file
+/// already there is reused only when it is a regular file holding exactly
+/// `bytes`; anything else at that name is replaced.
 fn write_cached_archive(
     runtimes_dir: &Path,
     prefix: &str,
@@ -1588,7 +1622,12 @@ fn write_cached_archive(
 ) -> Result<(PathBuf, String), String> {
     let sha256 = sha256_hex(bytes);
     let target = runtimes_dir.join(format!("{prefix}-{sha256}.zip"));
-    let holds_bytes = |path: &Path| std::fs::read(path).is_ok_and(|cached| cached == bytes);
+    // The type and length come first, so a FIFO or an oversized stale file is
+    // never opened or read in full.
+    let holds_bytes = |path: &Path| {
+        std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+            && std::fs::read(path).is_ok_and(|cached| cached == bytes)
+    };
     if holds_bytes(&target) {
         return Ok((target, sha256));
     }
@@ -2024,9 +2063,28 @@ fn parse_target_triple(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+/// The unified-configuration environment variables that shape an assembled
+/// executable. Runtime settings such as scheduler counts and resource limits
+/// apply when that executable runs, so assembly neither reads nor validates
+/// them.
+const ASSEMBLY_ENV: &[&str] = &[
+    "DREAMVM_CONFIG",
+    "DREAMVM_PROFILE",
+    "DREAMVM_TARGET",
+    "DREAMVM_OTP_ROOT",
+    "DREAMVM_ELIXIR_ROOT",
+];
+
+/// The [`ASSEMBLY_ENV`] settings `get` holds.
+fn assembly_env_overrides(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<UnifiedEnvOverrides, UnifiedConfigError> {
+    UnifiedEnvOverrides::from_lookup(|var| ASSEMBLY_ENV.contains(&var).then(|| get(var)).flatten())
+}
+
 /// Run the `dreamvm build` subcommand.
 pub fn run(args: BuildArgs) -> ExitCode {
-    let env_overrides = match UnifiedEnvOverrides::from_process_env() {
+    let env_overrides = match assembly_env_overrides(|var| std::env::var_os(var)) {
         Ok(env) => env,
         Err(e) => {
             eprintln!("dreamvm build: {e}");
@@ -2517,6 +2575,7 @@ fn generate_and_build(
         &runtime_archives,
         &sdk_patches(&effective_manifest, &manifest_dir, &source_root),
     )
+    .and_then(|()| prune_runtime_archives(crate_dir.path(), &runtime_archives))
     .map_err(|error| {
         eprintln!("dreamvm build: {error}");
         EXIT_BUILD_FAILED
@@ -4064,6 +4123,18 @@ fn make_generated_entry_writable(path: &Path, metadata: &std::fs::Metadata) -> s
 }
 
 /// Remove one generated entry without following symlinks.
+/// Removes a generated file if it exists.
+fn remove_generated_file(path: &Path) -> Result<(), String> {
+    match remove_generated_entry(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot remove stale generated file {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 fn remove_generated_entry(path: &Path) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -4086,10 +4157,9 @@ fn write_bytes_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    if existing
-        .as_ref()
-        .is_some_and(|metadata| metadata.file_type().is_file())
-        && std::fs::read(path)?.as_slice() == bytes
+    if existing.as_ref().is_some_and(|metadata| {
+        metadata.file_type().is_file() && metadata.len() == bytes.len() as u64
+    }) && std::fs::read(path)?.as_slice() == bytes
     {
         return Ok(false);
     }
@@ -4672,6 +4742,24 @@ mod tests {
         .expect("parse");
         let binary = rust_outer_binary(&manifest, dir.path()).expect("a binary target");
         assert_eq!(binary.bin, "server");
+    }
+
+    /// Assembly reads the settings that shape the executable and ignores
+    /// runtime-only ones, even invalid values.
+    #[test]
+    fn assembly_reads_only_the_environment_that_shapes_the_executable() {
+        let env = assembly_env_overrides(|var| match var {
+            "DREAMVM_SCHEDULERS" => Some("0".into()),
+            "DREAMVM_MAX_MEMORY" => Some("lots".into()),
+            "DREAMVM_TARGET" => Some("aarch64-unknown-linux-gnu".into()),
+            "DREAMVM_OTP_ROOT" => Some("/opt/otp".into()),
+            _ => None,
+        })
+        .expect("runtime-only settings are not validated");
+        assert_eq!(env.target.as_deref(), Some("aarch64-unknown-linux-gnu"));
+        assert!(env.otp_root.is_some());
+        assert_eq!(env.schedulers, None);
+        assert_eq!(env.max_memory, None);
     }
 
     /// Cargo builds for the same target that selected the `[targets]`
@@ -5752,6 +5840,13 @@ mod tests {
         }
     }
 
+    /// Reads the generated crate's `.dreamvm/runtime/<prefix>-<sha>.zip`.
+    fn generated_archive(crate_dir: &Path, prefix: &str, bytes: &[u8]) -> PathBuf {
+        crate_dir
+            .join(".dreamvm/runtime")
+            .join(format!("{prefix}-{}.zip", sha256_hex(bytes)))
+    }
+
     #[test]
     fn selected_runtime_archives_are_carried_byte_for_byte() {
         let temp = cargo_test_tempdir().expect("tempdir");
@@ -5763,17 +5858,17 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            std::fs::read(temp.path().join(".dreamvm/runtime/otp.zip")).unwrap(),
-            b"exact-otp-archive"
-        );
-        assert_eq!(
-            std::fs::read(temp.path().join(".dreamvm/runtime/elixir.zip")).unwrap(),
-            b"exact-elixir-archive"
-        );
+        let otp = generated_archive(temp.path(), "otp", b"exact-otp-archive");
+        let elixir = generated_archive(temp.path(), "elixir", b"exact-elixir-archive");
+        assert_eq!(std::fs::read(&otp).unwrap(), b"exact-otp-archive");
+        assert_eq!(std::fs::read(&elixir).unwrap(), b"exact-elixir-archive");
         write_generated_cargo_config(temp.path(), &provenance, "").unwrap();
+        prune_runtime_archives(temp.path(), &provenance).unwrap();
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
-        assert!(config.contains("DREAMVM_EMBED_OTP_ARCHIVE"));
+        assert!(config.contains(&format!(
+            "DREAMVM_EMBED_OTP_ARCHIVE = {{ value = \".dreamvm/runtime/otp-{}.zip\", relative = true, force = true }}",
+            sha256_hex(b"exact-otp-archive")
+        )));
         assert!(config.contains("DREAMVM_EMBED_ELIXIR_ARCHIVE"));
         assert_eq!(config.matches("relative = true").count(), 2);
         assert_eq!(config.matches("force = true").count(), 2);
@@ -5794,12 +5889,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(minimal, MaterializedRuntimeArchives::default());
-        assert!(!temp.path().join(".dreamvm/runtime/otp.zip").exists());
-        assert!(!temp.path().join(".dreamvm/runtime/elixir.zip").exists());
         write_generated_cargo_config(temp.path(), &minimal, "").unwrap();
+        prune_runtime_archives(temp.path(), &minimal).unwrap();
+        assert!(!otp.exists() && !elixir.exists());
         let config = std::fs::read_to_string(temp.path().join(".cargo/config.toml")).unwrap();
         assert!(!config.contains("DREAMVM_EMBED_OTP_ARCHIVE"));
         assert!(!config.contains("DREAMVM_EMBED_ELIXIR_ARCHIVE"));
+    }
+
+    /// A failed archive write leaves the previous archives and the Cargo
+    /// configuration naming them as they were.
+    #[test]
+    fn a_failed_runtime_archive_write_keeps_the_previous_configuration() {
+        let temp = cargo_test_tempdir().expect("tempdir");
+        let first = materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"otp-1"),
+            Some(b"elixir-1"),
+        )
+        .unwrap();
+        write_generated_cargo_config(temp.path(), &first, "").unwrap();
+        prune_runtime_archives(temp.path(), &first).unwrap();
+        let config_path = temp.path().join(".cargo/config.toml");
+        let config = std::fs::read_to_string(&config_path).unwrap();
+
+        // Block the second archive's name with a non-empty directory.
+        let blocked = generated_archive(temp.path(), "elixir", b"elixir-2");
+        std::fs::create_dir_all(blocked.join("occupied")).unwrap();
+        let error = materialize_runtime_archives_from(
+            temp.path(),
+            ManifestRuntimeProfile::Elixir,
+            Some(b"otp-2"),
+            Some(b"elixir-2"),
+        )
+        .unwrap_err();
+        assert!(error.contains("cannot publish"), "{error}");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config);
+        for (prefix, bytes) in [("otp", &b"otp-1"[..]), ("elixir", &b"elixir-1"[..])] {
+            assert_eq!(
+                std::fs::read(generated_archive(temp.path(), prefix, bytes)).unwrap(),
+                bytes,
+                "the configured {prefix} archive must stay in place"
+            );
+        }
     }
 
     #[test]
@@ -5821,7 +5954,7 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("built without `embedded-elixir`"), "{error}");
         assert!(
-            !temp.path().join(".dreamvm/runtime/otp.zip").exists(),
+            !generated_archive(temp.path(), "otp", b"otp").exists(),
             "a runtime that cannot be built must not publish part of its archives"
         );
     }
@@ -5864,6 +5997,32 @@ mod tests {
                 .exists(),
             "a runtime that cannot be built must not publish part of its archives"
         );
+    }
+
+    /// Something other than a regular file at a cached archive's name is
+    /// replaced without being opened, so a FIFO cannot stall the build.
+    #[cfg(unix)]
+    #[test]
+    fn cached_runtime_archives_replace_a_fifo_without_opening_it() {
+        let scratch = cargo_test_tempdir().expect("tempdir");
+        let runtimes = scratch.path().join("runtimes");
+        std::fs::create_dir_all(&runtimes).unwrap();
+        let cached = runtimes.join(format!("otp-{}.zip", sha256_hex(b"otp-bytes")));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&cached)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+
+        materialize_cached_runtime_archives_from(
+            scratch.path(),
+            ManifestRuntimeProfile::Otp,
+            Some(b"otp-bytes"),
+            None,
+        )
+        .unwrap();
+        assert!(std::fs::metadata(&cached).unwrap().is_file());
+        assert_eq!(std::fs::read(&cached).unwrap(), b"otp-bytes");
     }
 
     #[cfg(unix)]
@@ -5954,7 +6113,11 @@ mod tests {
 
         copy_dir(&original_app, &copied_app);
         std::fs::remove_dir_all(&original_app).expect("remove generator-side application");
-        let copied_otp = std::fs::read(copied.join(".dreamvm/runtime/otp.zip")).unwrap();
+        let copied_otp = std::fs::read(copied.join(format!(
+            ".dreamvm/runtime/otp-{}.zip",
+            runtime_archives.otp_sha256.as_deref().unwrap()
+        )))
+        .unwrap();
         assert_eq!(
             runtime_archives.otp_sha256.as_deref(),
             Some(sha256_hex(&copied_otp).as_str()),
