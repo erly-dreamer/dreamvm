@@ -2337,6 +2337,30 @@ fn beam_passivation_callback_failure_keeps_the_grain() {
     );
 }
 
+/// A grain process whose activation was aborted while it booted is told to stop, not to
+/// enter its message loop.
+#[test]
+fn beam_readiness_of_an_aborted_activation_says_stop() {
+    let source = r#"
+-module(ready_probe).
+-export([activate/2, handle_call/3, run/0]).
+
+activate(_Id, _Restored) -> {ok, 0}.
+handle_call(get, _From, S) -> {reply, S}.
+
+run() ->
+    ok = dreamvm_grain:register_type(ready_probe, #{durability => none}),
+    0 = dreamvm_grain:call({ready_probe, <<"k">>}, get),
+    %% No activation holds this token, as after an abort unregistered it.
+    stop = dreamvm_grain:'__actor_mark_ready__'(987654321),
+    ok.
+"#;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("ready_probe", source)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    assert_eval_ok(&mut vm, "ready_probe", "run");
+}
+
 #[test]
 fn beam_passivation_request_stands_when_its_turn_fails() {
     let source = r#"

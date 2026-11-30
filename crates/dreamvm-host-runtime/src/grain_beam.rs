@@ -5276,6 +5276,11 @@ fn impl_actor_mark_ready<'call>(
     // The envelopes queued before the actor was ready are signalled while the cell stays
     // locked: a call admitted once `ready` is set cannot signal ahead of them.
     let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+    // An abort that began after the lookup above marks the activation before it takes
+    // the cell lock (zombie) or under it (boot failure), so it is seen here.
+    if actor.zombie_killed.load(Ordering::Acquire) || cell.boot_abort_err.is_some() {
+        return env.ret_atom_str("stop");
+    }
     for (cid, eid) in core::mem::take(&mut cell.pre_ready_env_ids) {
         deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, eid);
     }
