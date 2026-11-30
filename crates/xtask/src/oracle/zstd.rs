@@ -33,6 +33,8 @@
 
 use std::collections::HashMap;
 
+use crate::bounded::run_command_bounded;
+
 use super::{mise_in_workspace, read_oracle_preamble, verify_oracle_output, write_oracle_output};
 
 /// The committed zstd oracle path, relative to the workspace root.
@@ -55,6 +57,9 @@ struct ZstdEntry {
     // kind = "dict"
     dict_hex: String,
 }
+
+/// Wall-clock bound for the one reference `erl` run.
+const ERL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Everything OTP said about one entry, keyed by the authored field name.
 type Captured = HashMap<usize, HashMap<String, String>>;
@@ -247,10 +252,21 @@ fn drive_entries(
     }
     prog.push_str("halt(0).");
 
-    let out = mise_in_workspace(workspace_root)
-        .args(["exec", "--", "erl", "-noshell", "-eval", &prog])
-        .output()
-        .map_err(|e| format!("spawning erl -noshell for zstd oracle generation: {e}"))?;
+    collect_transcript(
+        entries,
+        mise_in_workspace(workspace_root).args(["exec", "--", "erl", "-noshell", "-eval", &prog]),
+        ERL_TIMEOUT,
+    )
+}
+
+/// Run the reference command under a wall-clock bound and parse what it printed.
+fn collect_transcript(
+    entries: &[ZstdEntry],
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<Captured, String> {
+    let out = run_command_bounded(command, timeout)
+        .map_err(|e| format!("erl -noshell for zstd oracle generation: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "erl -noshell failed (exit {}):\n{}",
@@ -259,7 +275,11 @@ fn drive_entries(
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    parse_transcript(entries, &String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse the `idx|field|value` transcript, rejecting anything the plan did not ask for.
+fn parse_transcript(entries: &[ZstdEntry], stdout: &str) -> Result<Captured, String> {
     let mut captured: Captured = HashMap::new();
     for line in stdout.lines() {
         let line = line.trim_end();
@@ -274,10 +294,26 @@ fn drive_entries(
         let idx: usize = idx_str
             .parse()
             .map_err(|_| format!("transcript line {line:?} has a non-numeric index"))?;
-        captured
+        let Some(entry) = entries.get(idx) else {
+            return Err(format!("transcript line {line:?} names no planned entry"));
+        };
+        if !authored_fields(&entry.kind).contains(&field) {
+            return Err(format!(
+                "entry {:?}: transcript captured unplanned field {field:?}",
+                entry.name
+            ));
+        }
+        if captured
             .entry(idx)
             .or_default()
-            .insert(field.to_string(), value.to_string());
+            .insert(field.to_string(), value.to_string())
+            .is_some()
+        {
+            return Err(format!(
+                "entry {:?}: transcript captured {field:?} twice",
+                entry.name
+            ));
+        }
     }
     Ok(captured)
 }
@@ -301,8 +337,10 @@ fn authored_fields(kind: &str) -> &'static [&'static str] {
 }
 
 /// Re-emit the committed file, replacing each entry's authored fields with the
-/// values OTP produced. Entries are matched to their capture by position: the
-/// renderer counts `[[entries]]` blocks by their `name = ` line.
+/// values OTP produced. Entries are matched to their capture by position: each
+/// `[[entries]]` header opens the next entry, and only keys directly in that
+/// table count. A nested table such as `[entries.extra]` closes it, so a key of
+/// the same name there is left alone.
 fn render_toml(
     committed: &str,
     entries: &[ZstdEntry],
@@ -310,25 +348,38 @@ fn render_toml(
 ) -> Result<String, String> {
     let mut out = String::with_capacity(committed.len());
     let mut cur_idx: Option<usize> = None;
+    let mut in_entry_table = false;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut rendered = 0usize;
 
     for line in committed.lines() {
         let trimmed = line.trim_start();
 
-        if trimmed.starts_with("name = \"") {
-            cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
-        }
-
-        if let Some(idx) = cur_idx
+        if trimmed.starts_with('[') {
+            in_entry_table = trimmed.starts_with("[[entries]]");
+            if in_entry_table {
+                cur_idx = Some(cur_idx.map_or(0, |i| i + 1));
+                seen.clear();
+            }
+        } else if in_entry_table
+            && let Some(idx) = cur_idx
             && let Some(entry) = entries.get(idx)
             && let Some((key, _)) = trimmed.split_once(" = ")
-            && let Some(field) = authored_fields(&entry.kind).iter().find(|&&f| f == key)
+            && let Some(field) = authored_fields(&entry.kind)
+                .iter()
+                .find(|&&f| f == key.trim())
         {
+            if seen.contains(field) {
+                return Err(format!("entry {:?}: `{field}` appears twice", entry.name));
+            }
+            seen.push(field);
             let value = captured
                 .get(&idx)
                 .and_then(|fields| fields.get(*field))
                 .ok_or_else(|| format!("entry {:?}: no OTP capture for {field}", entry.name))?;
             let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
             out.push_str(&format!("{field} = \"{escaped}\"\n"));
+            rendered += 1;
             continue;
         }
 
@@ -336,5 +387,101 @@ fn render_toml(
         out.push('\n');
     }
 
+    let planned: usize = entries.iter().map(|e| authored_fields(&e.kind).len()).sum();
+    if rendered != planned {
+        return Err(format!(
+            "rendered {rendered} of {planned} planned authored fields; an entry in the \
+             committed oracle lacks a field its kind owns"
+        ));
+    }
+
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(kind: &str) -> ZstdEntry {
+        ZstdEntry {
+            name: "e".into(),
+            kind: kind.into(),
+            input_hex: String::new(),
+            input_repeat: 0,
+            options: String::new(),
+            context: String::new(),
+            key: String::new(),
+            set_key: String::new(),
+            set_value: String::new(),
+            dict_hex: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_transcript_rejects_replaced_unplanned_and_unknown_records() {
+        let entries = [entry("dict")];
+        assert!(parse_transcript(&entries, "0|expected|1\n").is_ok());
+        let err = parse_transcript(&entries, "0|expected|1\n0|expected|2\n").expect_err("twice");
+        assert!(err.contains("twice"), "{err}");
+        let err = parse_transcript(&entries, "0|frame_hex|ff\n").expect_err("unplanned field");
+        assert!(err.contains("unplanned field"), "{err}");
+        let err = parse_transcript(&entries, "1|expected|1\n").expect_err("no such entry");
+        assert!(err.contains("no planned entry"), "{err}");
+    }
+
+    #[test]
+    fn rendering_fails_when_the_committed_entry_lacks_an_authored_field() {
+        let entries = [entry("dict")];
+        let captured = parse_transcript(&entries, "0|expected|9\n").expect("parses");
+        let ok = render_toml(
+            "[[entries]]\nname = \"e\"\nexpected = \"0\"\n",
+            &entries,
+            &captured,
+        );
+        assert!(ok.expect("renders").contains("expected = \"9\""));
+        let err = render_toml("[[entries]]\nname = \"e\"\n", &entries, &captured)
+            .expect_err("missing field");
+        assert!(err.contains("0 of 1"), "{err}");
+    }
+
+    #[test]
+    fn a_nested_table_key_does_not_stand_in_for_the_entrys_own_field() {
+        let entries = [entry("dict")];
+        let captured = parse_transcript(&entries, "0|expected|9\n").expect("parses");
+        let nested = "[[entries]]\nname = \"e\"\n[entries.extra]\nexpected = \"0\"\n";
+        let err = render_toml(nested, &entries, &captured).expect_err("expected is in extra");
+        assert!(err.contains("0 of 1"), "{err}");
+    }
+
+    #[test]
+    fn the_committed_oracle_renders_every_entry_from_its_own_table() {
+        let root = crate::workspace::workspace_root().expect("workspace root");
+        let text = std::fs::read_to_string(root.join(ZSTD_ORACLE_REL)).expect("oracle");
+        let entries = parse_entries(&text).expect("entries");
+        let mut transcript = String::new();
+        for (idx, e) in entries.iter().enumerate() {
+            for field in authored_fields(&e.kind) {
+                transcript.push_str(&format!("{idx}|{field}|v\n"));
+            }
+        }
+        let captured = parse_transcript(&entries, &transcript).expect("parses");
+        render_toml(&text, &entries, &captured).expect("renders");
+        // The same file with an extra table spliced in before the last `expected`.
+        let at = text.rfind("expected = ").expect("last expected");
+        let spliced = format!("{}[entries.extra]\n{}", &text[..at], &text[at..]);
+        assert!(render_toml(&spliced, &entries, &captured).is_err());
+    }
+
+    #[test]
+    fn a_reference_run_that_outlasts_its_deadline_is_killed_and_reported() {
+        let started = std::time::Instant::now();
+        let err = collect_transcript(
+            &[entry("dict")],
+            std::process::Command::new("sleep").arg("30"),
+            std::time::Duration::from_millis(200),
+        )
+        .expect_err("the child outlasts the deadline");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
 }
