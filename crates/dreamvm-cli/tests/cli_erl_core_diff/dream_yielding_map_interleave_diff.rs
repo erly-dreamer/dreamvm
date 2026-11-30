@@ -1,6 +1,7 @@
 //! Large map BIFs and `binary_to_term/1` of a large map yield cooperatively
 //! under `+S 1` so a sibling process runs and collects the builder's heap
-//! mid-call, while final sorted results match OTP identically.
+//! mid-call. Key and value results are checked exactly; map results are
+//! compared by size and a hash of their sorted entries.
 
 #[allow(unused_imports)]
 use crate::support;
@@ -9,6 +10,15 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use support::tempdir;
 
+const N: usize = 200_000;
+const OPS: [&str; 6] = [
+    "from_list",
+    "from_keys",
+    "merge",
+    "keys",
+    "values",
+    "binary_to_term",
+];
 const MODULE: &str = "yielding_map_interleave_law_corpus";
 const CORPUS: &str = r#"-module(yielding_map_interleave_law_corpus).
 -export([main/0]).
@@ -72,6 +82,11 @@ watch(Phase, Builder, Seen, Parent) ->
     receive
         stop -> Parent ! {seen, Seen}
     after 0 ->
+        %% Two separate sibling turns that both see the builder inside the
+        %% call prove it was parked between them (`+S 1` runs one process at a
+        %% time); the collection request is issued on the second one. The
+        %% builder may finish before it handles that request, since how many
+        %% times a BIF yields is unspecified.
         Next = case ets:lookup(Phase, phase) of
                    [{phase, inside}] when Seen =:= 1 ->
                        true = erlang:garbage_collect(Builder),
@@ -96,19 +111,38 @@ map_facts(M) ->
     {map_size(M), erlang:phash2(lists:sort(maps:to_list(M)))}.
 "#;
 
-fn parse(output: &str) -> BTreeMap<(String, String), (String, String)> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix("INTERLEAVE ")?;
-            let mut parts = rest.splitn(4, ' ');
-            let engine = parts.next()?.to_owned();
-            let op = parts.next()?.to_owned();
-            let result = parts.next()?.to_owned();
-            let sibling = parts.next()?.to_owned();
-            Some(((engine, op), (result, sibling)))
-        })
-        .collect()
+type Rows = BTreeMap<(String, String), (String, String)>;
+
+/// Rows must be well formed and unique, and cover exactly the declared
+/// `(engine, op)` cases.
+fn parse(output: &str) -> Result<Rows, String> {
+    let mut rows = Rows::new();
+    for line in output.lines().filter(|l| l.starts_with("INTERLEAVE ")) {
+        let rest = &line["INTERLEAVE ".len()..];
+        let mut parts = rest.splitn(4, ' ');
+        let mut next = || parts.next().map(str::to_owned);
+        let (Some(engine), Some(op), Some(result), Some(sibling)) =
+            (next(), next(), next(), next())
+        else {
+            return Err(format!("malformed row: {line:?}"));
+        };
+        if rows.insert((engine, op), (result, sibling)).is_some() {
+            return Err(format!("duplicate row: {line:?}"));
+        }
+    }
+    let declared: Vec<(&str, &str)> = ["cold", "hot"]
+        .iter()
+        .flat_map(|e| OPS.iter().map(move |o| (*e, *o)))
+        .filter(|(e, o)| *e == "hot" || *o == "from_list" || *o == "keys")
+        .collect();
+    let mut seen: Vec<(&str, &str)> = rows.keys().map(|(e, o)| (e.as_str(), o.as_str())).collect();
+    let mut want = declared;
+    seen.sort();
+    want.sort();
+    if seen != want {
+        return Err(format!("expected cases {want:?}, got {seen:?}"));
+    }
+    Ok(rows)
 }
 
 #[test]
@@ -138,8 +172,19 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
         .args(["+S", "1:1", "-noshell", "-pa"])
         .arg(&*dir)
         .args(["-eval", &eval]));
-    let otp_rows = parse(&expected);
-    assert_eq!(otp_rows.len(), 8, "OTP oracle output: {expected}");
+    let otp_rows = parse(&expected).unwrap_or_else(|e| panic!("OTP oracle: {e}\n{expected}"));
+    let full = format!("{{{N},true}}");
+    for op in ["keys", "values"] {
+        for engine in ["cold", "hot"] {
+            if let Some((result, _)) = otp_rows.get(&(engine.to_owned(), op.to_owned())) {
+                assert_eq!(
+                    result,
+                    &format!("result={full}"),
+                    "OTP {engine} {op} result is not the expected exact list: {expected}"
+                );
+            }
+        }
+    }
     assert!(
         otp_rows
             .values()
@@ -152,9 +197,26 @@ fn a_sibling_runs_and_collects_while_a_large_map_bif_is_parked_like_otp() {
         .arg(&*dir)
         .args(["-eval", &eval])
         .env("DREAMVM_SCHEDULERS", "1"));
-    let dream_rows = parse(&actual);
+    let dream_rows = parse(&actual).unwrap_or_else(|e| panic!("DREAM: {e}\n{actual}"));
     assert_eq!(
         dream_rows, otp_rows,
         "DREAM interleaved map BIFs diverged:\nDREAM:\n{actual}\nOTP:\n{expected}"
     );
+}
+
+#[test]
+fn the_row_parser_rejects_duplicate_malformed_and_missing_cases() {
+    let all: String = ["cold from_list", "cold keys"]
+        .iter()
+        .map(|c| format!("INTERLEAVE {c} result=r sibling_ran_inside=true\n"))
+        .chain(
+            OPS.iter()
+                .map(|o| format!("INTERLEAVE hot {o} result=r sibling_ran_inside=true\n")),
+        )
+        .collect();
+    assert_eq!(parse(&all).unwrap().len(), 8);
+    let dup = "INTERLEAVE hot keys result=r sibling_ran_inside=true\n";
+    assert!(parse(&format!("{all}{dup}")).is_err());
+    assert!(parse(&format!("{all}INTERLEAVE hot\n")).is_err());
+    assert!(parse(dup).is_err());
 }
