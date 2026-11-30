@@ -118,7 +118,7 @@ fn build_release_with_erts(
         // The fixture is pure UTF-8 ASCII; silence the latin1 locale warning so
         // it never pollutes the build's stderr diagnostics.
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let out = support::run_bounded(command, Duration::from_secs(600));
+    let out = support::run_bounded(command, Duration::from_secs(60));
     assert!(
         !out.timed_out && out.status.success(),
         "mix release failed (timed out: {}):\nstdout:\n{}\nstderr:\n{}",

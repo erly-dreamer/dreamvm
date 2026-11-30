@@ -47,9 +47,9 @@ const PAYLOAD: &str = "RUNERL-PROBE-PAYLOAD";
 const SETTLE: Duration = Duration::from_secs(20);
 
 /// The wall for one launcher invocation, killed with its process group at the
-/// bound. Longer than [`SURVIVOR`], so a launcher that waits for the survivor
-/// still returns and is judged by the observation rather than killed.
-const LAUNCH_WALL: Duration = Duration::from_secs(60);
+/// bound. Shorter than [`SURVIVOR`]: a launcher that waits for the survivor is
+/// killed and reported as outliving its wall, rather than passing late.
+const LAUNCH_WALL: Duration = Duration::from_secs(10);
 
 /// How long the process left behind by the outliving-grandchild case holds the
 /// PTY slave open. Long enough that waiting for it is unmistakable, short

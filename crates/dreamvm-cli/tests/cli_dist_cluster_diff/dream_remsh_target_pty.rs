@@ -76,7 +76,7 @@ fn epmd_names(epmd: &Path, port: u16) -> Result<Vec<String>, String> {
         .arg(port.to_string())
         .arg("-names")
         .env("ERL_EPMD_PORT", port.to_string());
-    let run = support::run_bounded(command, Duration::from_secs(10));
+    let run = support::run_bounded(command, Duration::from_secs(5));
     if run.timed_out || !run.status.success() {
         return Err(run.combined());
     }
@@ -260,7 +260,7 @@ fn otp_remsh_into_dream_target_drives_an_interactive_shell() {
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("REM_SH_EXPECTED_NODE", &target_node)
             .env("RUST_LOG", "off"),
-        Duration::from_secs(75),
+        Duration::from_secs(65),
     );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(
@@ -361,7 +361,7 @@ fn dream_remsh_client_matches_otp_against_an_otp_target() {
                 .env("REM_SH_EXPECTED_NODE", &target_node)
                 .env("DREAMVM_SCHEDULERS", "1")
                 .env("RUST_LOG", "off"),
-            Duration::from_secs(75),
+            Duration::from_secs(65),
         );
         assert!(
             out.status.success(),
