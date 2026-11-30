@@ -39,8 +39,8 @@ pub(crate) struct SimOptions {
     pub pa: Vec<PathBuf>,
     /// Entry module run on node 0 (`None` runs the built-in cluster-quiescence scenario).
     pub module: Option<String>,
-    /// Entry function (arity 0). A run fails when it raises or returns
-    /// `{error, _}`.
+    /// Entry function (arity 0). A run fails when it raises or returns a
+    /// tuple headed by `error`.
     pub function: String,
     /// Maximum turns per seed.
     pub max_turns: usize,
@@ -223,12 +223,67 @@ enum SimRunError {
     /// Loading code or starting peers failed before the entrypoint ran.
     Setup(String),
     /// The scenario ran and violated its contract.
-    Failed(Box<SimProbeFailure>),
+    Failed(Box<RunFailure>),
+}
+
+/// A failed run: the probe result the shrinker keys on, plus what replay needs
+/// to recognise the same failure again.
+struct RunFailure {
+    probe: SimProbeFailure,
+    /// `exit_reason` of every incident the run recorded, as the incident
+    /// recorder stores it, for artifacts exported from a crash dump.
+    incident_reasons: Vec<String>,
+    /// Why an incomplete run stopped; `None` for other failures.
+    stop: Option<StopReason>,
+}
+
+/// Why the engine stopped before the entrypoint completed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    /// Nothing left to run and nothing scheduled.
+    Quiescent,
+    /// Nothing runnable, but a timer was still pending.
+    PendingTimers,
+    /// The turn budget ran out.
+    TurnLimit,
+}
+
+impl StopReason {
+    fn of(cluster: &MultiNodeSimCluster, turns: usize, max_turns: usize) -> Self {
+        let timers_pending = cluster.nodes.iter().any(|sim| {
+            sim.dir.earliest_bif_timer_deadline().is_some()
+                || sim
+                    .shards
+                    .iter()
+                    .any(|shard| shard.timer_wheel.earliest_active_deadline().is_some())
+        });
+        if turns >= max_turns {
+            Self::TurnLimit
+        } else if timers_pending {
+            Self::PendingTimers
+        } else {
+            Self::Quiescent
+        }
+    }
 }
 
 impl SimRunError {
-    fn failed(failure: SimProbeFailure) -> Self {
-        Self::Failed(Box::new(failure))
+    fn failed(
+        probe: SimProbeFailure,
+        cluster: &MultiNodeSimCluster,
+        stop: Option<StopReason>,
+    ) -> Self {
+        let incident_reasons = cluster
+            .nodes
+            .iter()
+            .flat_map(|sim| sim.dir.incidents.recent())
+            .map(|incident| incident.exit_reason)
+            .collect();
+        Self::Failed(Box::new(RunFailure {
+            probe,
+            incident_reasons,
+            stop,
+        }))
     }
 }
 
@@ -257,6 +312,20 @@ fn execute_single_sim_run(
         cluster
             .load_beam_on_all_nodes(blob)
             .map_err(|e| SimRunError::Setup(format!("failed loading a .beam module: {e}")))?;
+    }
+
+    if let Some((m, f)) = spec.target_mfa {
+        let ma = cluster.nodes[0].atoms.intern(m);
+        let fa = cluster.nodes[0].atoms.intern(f);
+        if cluster.nodes[0]
+            .code_server
+            .resolve_export(ma, fa, 0)
+            .is_none()
+        {
+            return Err(SimRunError::Setup(format!(
+                "entrypoint {m}:{f}/0 is missing from the supplied BEAM code"
+            )));
+        }
     }
 
     let mut peer_setup_error = None;
@@ -289,19 +358,23 @@ fn execute_single_sim_run(
         match cluster.nodes[0].completed_record(pid) {
             Some(rec) => {
                 if let Some((class, reason)) = &rec.uncaught_exception {
-                    return Err(SimRunError::failed(SimProbeFailure {
-                        kind: SimFailureKind::uncaught(
-                            *class,
-                            reason,
-                            &rec.exit_reason,
-                            &cluster.nodes[0].atoms,
-                        ),
-                        failure_reason: format!(
-                            "uncaught_exception:{}",
-                            erlang_text(&rec.exit_reason, &cluster.nodes[0].atoms)
-                        ),
-                        summary,
-                    }));
+                    return Err(SimRunError::failed(
+                        SimProbeFailure {
+                            kind: SimFailureKind::uncaught(
+                                *class,
+                                reason,
+                                &rec.exit_reason,
+                                &cluster.nodes[0].atoms,
+                            ),
+                            failure_reason: format!(
+                                "uncaught_exception:{}",
+                                erlang_text(&rec.exit_reason, &cluster.nodes[0].atoms)
+                            ),
+                            summary,
+                        },
+                        &cluster,
+                        None,
+                    ));
                 }
                 if let Some(ref ret) = rec.normal_return
                     && !matches!(ret, DetachedTerm::Immediate(w) if *w == dreamvm_core_word::RawWord::atom(ATOM_OK))
@@ -317,30 +390,45 @@ fn execute_single_sim_run(
                         })
                         .unwrap_or(false);
                     if is_err_tuple {
-                        return Err(SimRunError::failed(SimProbeFailure {
-                            kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
-                            failure_reason: format!(
-                                "invariant_failed:{}",
-                                erlang_text(ret, &cluster.nodes[0].atoms)
-                            ),
-                            summary,
-                        }));
+                        return Err(SimRunError::failed(
+                            SimProbeFailure {
+                                kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
+                                failure_reason: format!(
+                                    "invariant_failed:{}",
+                                    erlang_text(ret, &cluster.nodes[0].atoms)
+                                ),
+                                summary,
+                            },
+                            &cluster,
+                            None,
+                        ));
                     }
                 }
             }
             None => {
-                return Err(SimRunError::failed(SimProbeFailure {
-                    kind: SimFailureKind::Incomplete,
-                    failure_reason: if summary.turns >= max_turns {
+                let stop = StopReason::of(&cluster, summary.turns, max_turns);
+                let reason = match stop {
+                    StopReason::TurnLimit => {
                         format!("entrypoint_did_not_complete:turn_limit_{max_turns}_reached")
-                    } else {
-                        format!(
-                            "entrypoint_did_not_complete:quiescent_after_{}_turns",
-                            summary.turns
-                        )
+                    }
+                    StopReason::PendingTimers => format!(
+                        "entrypoint_did_not_complete:stopped_with_pending_timers_after_{}_turns",
+                        summary.turns
+                    ),
+                    StopReason::Quiescent => format!(
+                        "entrypoint_did_not_complete:quiescent_after_{}_turns",
+                        summary.turns
+                    ),
+                };
+                return Err(SimRunError::failed(
+                    SimProbeFailure {
+                        kind: SimFailureKind::Incomplete,
+                        failure_reason: reason,
+                        summary,
                     },
-                    summary,
-                }));
+                    &cluster,
+                    Some(stop),
+                ));
             }
         }
     }
@@ -364,17 +452,64 @@ fn erlang_text(term: &DetachedTerm, atoms: &dreamvm_core_word::AtomTable) -> Str
 
 /// Whether a replayed failure is the one a counterexample recorded. Artifacts
 /// written by a simulation run record the reason verbatim. Artifacts exported
-/// from a crash dump record `incident:` followed by the dump's possibly
-/// truncated exit reason, which the replayed uncaught exception must begin with.
-fn recorded_reason_matches(recorded: &str, replayed: &str) -> bool {
-    if recorded == replayed {
-        return true;
+/// from a crash dump record `incident:` followed by an incident's `exit_reason`,
+/// which must equal the reason of an incident the replay recorded.
+fn recorded_reason_matches(recorded: &str, replayed: &RunFailure) -> bool {
+    recorded == replayed.probe.failure_reason
+        || recorded
+            .strip_prefix("incident:")
+            .is_some_and(|reason| replayed.incident_reasons.iter().any(|r| r == reason))
+}
+
+type RunResult = Result<(u64, u64, usize), SimRunError>;
+
+/// What two replays of one counterexample amount to.
+enum Replay {
+    Setup(String),
+    Resolved,
+    Failed {
+        first: Box<RunFailure>,
+        outcome: &'static str,
+        reproduced: bool,
+        deterministic: bool,
+    },
+}
+
+/// Classify the two replay runs. The failure is identified by its reason, and
+/// bit-for-bit determinism of the trace is checked separately.
+fn classify_replay(art: &SimCounterexampleArtifact, r1: RunResult, r2: RunResult) -> Replay {
+    let (first, second) = match (r1, r2) {
+        (Err(SimRunError::Setup(e)), _) | (_, Err(SimRunError::Setup(e))) => {
+            return Replay::Setup(e);
+        }
+        (Ok(_), Ok(_)) => return Replay::Resolved,
+        (Err(SimRunError::Failed(first)), Err(SimRunError::Failed(second))) => {
+            (first, Some(second))
+        }
+        // One run failed and the other passed, in either order.
+        (Err(SimRunError::Failed(only)), Ok(_)) | (Ok(_), Err(SimRunError::Failed(only))) => {
+            (only, None)
+        }
+    };
+    let (outcome, reproduced, deterministic) = match &second {
+        Some(second) if first.probe.failure_reason == second.probe.failure_reason => {
+            let deterministic = first.probe.summary.trace_digest
+                == second.probe.summary.trace_digest
+                && first.probe.summary.trace_digest == art.trace_digest;
+            if recorded_reason_matches(&art.failure_reason, &first) {
+                ("reproduced", true, deterministic)
+            } else {
+                ("different_failure", false, deterministic)
+            }
+        }
+        _ => ("nondeterministic", false, false),
+    };
+    Replay::Failed {
+        first,
+        outcome,
+        reproduced,
+        deterministic,
     }
-    recorded.strip_prefix("incident:").is_some_and(|incident| {
-        replayed
-            .strip_prefix("uncaught_exception:")
-            .is_some_and(|reason| reason.starts_with(incident))
-    })
 }
 
 fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCode {
@@ -420,12 +555,12 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
         art.burst_turns,
     );
 
-    let (f1, f2) = match (r1, r2) {
-        (Err(SimRunError::Setup(e)), _) | (_, Err(SimRunError::Setup(e))) => {
+    let (first, outcome, reproduced, deterministic) = match classify_replay(&art, r1, r2) {
+        Replay::Setup(e) => {
             eprintln!("dreamvm test --sim --replay: scenario setup failed: {e}");
             return ExitCode::FAILURE;
         }
-        (Ok(_), Ok(_)) => {
+        Replay::Resolved => {
             if as_json {
                 println!(
                     "{}",
@@ -445,29 +580,12 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
             }
             return ExitCode::SUCCESS;
         }
-        (Err(SimRunError::Failed(f1)), Err(SimRunError::Failed(f2))) => (Some(f1), Some(f2)),
-        (Err(SimRunError::Failed(f)), Ok(_)) | (Ok(_), Err(SimRunError::Failed(f))) => {
-            (Some(f), None)
-        }
-    };
-    let (Some(f1), f2) = (f1, f2) else {
-        unreachable!("replay outcomes with no failure return above")
-    };
-
-    // Identify the failure by its reason, then check bit-for-bit determinism
-    // of the trace separately.
-    let (outcome, reproduced, deterministic) = match &f2 {
-        None => ("nondeterministic", false, false),
-        Some(f2) if f1.failure_reason != f2.failure_reason => ("nondeterministic", false, false),
-        Some(f2) => {
-            let deterministic = f1.summary.trace_digest == f2.summary.trace_digest
-                && f1.summary.trace_digest == art.trace_digest;
-            if recorded_reason_matches(&art.failure_reason, &f1.failure_reason) {
-                ("reproduced", true, deterministic)
-            } else {
-                ("different_failure", false, deterministic)
-            }
-        }
+        Replay::Failed {
+            first,
+            outcome,
+            reproduced,
+            deterministic,
+        } => (first, outcome, reproduced, deterministic),
     };
     if as_json {
         println!(
@@ -478,11 +596,11 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
                 "outcome": outcome,
                 "bit_identical_digest": deterministic,
                 "master_seed": format!("0x{:016x}", art.master_seed),
-                "trace_digest": format!("0x{:016x}", f1.summary.trace_digest),
-                "failure_reason": f1.failure_reason,
+                "trace_digest": format!("0x{:016x}", first.probe.summary.trace_digest),
+                "failure_reason": first.probe.failure_reason,
                 "recorded_failure_reason": art.failure_reason,
                 "fault_count": art.faults.len(),
-                "schedule_switches": f1.summary.schedule_switches,
+                "schedule_switches": first.probe.summary.schedule_switches,
             }))
             .unwrap_or_default()
         );
@@ -491,8 +609,8 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
             "replay {outcome} (seed=0x{:016x}, faults={}, digest=0x{:016x}, deterministic={deterministic}): {} (recorded: {})",
             art.master_seed,
             art.faults.len(),
-            f1.summary.trace_digest,
-            f1.failure_reason,
+            first.probe.summary.trace_digest,
+            first.probe.failure_reason,
             art.failure_reason
         );
     }
@@ -577,8 +695,14 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                             )
                             .err()
                             .and_then(|e| match e {
-                                SimRunError::Failed(failure) => Some(*failure),
-                                SimRunError::Setup(_) => None,
+                                // An incomplete run is a different failure when it
+                                // stopped for a different reason.
+                                SimRunError::Failed(failure)
+                                    if failure.stop == initial_fail.stop =>
+                                {
+                                    Some(failure.probe)
+                                }
+                                _ => None,
                             })
                         },
                     )
@@ -596,11 +720,11 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                     burst_turns: 1,
                     original_fault_count: faults.len(),
                     faults,
-                    failure_reason: initial_fail.failure_reason.clone(),
-                    trace_digest: initial_fail.summary.trace_digest,
-                    schedule_switches: initial_fail.summary.schedule_switches,
-                    virtual_ms: initial_fail.summary.virtual_ms,
-                    causal_steps: initial_fail.summary.causal_steps,
+                    failure_reason: initial_fail.probe.failure_reason.clone(),
+                    trace_digest: initial_fail.probe.summary.trace_digest,
+                    schedule_switches: initial_fail.probe.summary.schedule_switches,
+                    virtual_ms: initial_fail.probe.summary.virtual_ms,
+                    causal_steps: initial_fail.probe.summary.causal_steps.clone(),
                 });
 
                 let out_path = args
@@ -664,4 +788,94 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_exec::sim_cluster_multi::MultiNodeRunSummary;
+
+    fn failure(reason: &str, incidents: &[&str]) -> RunResult {
+        Err(SimRunError::Failed(Box::new(RunFailure {
+            probe: SimProbeFailure {
+                kind: SimFailureKind::Incomplete,
+                failure_reason: reason.to_owned(),
+                summary: MultiNodeRunSummary {
+                    turns: 1,
+                    schedule_switches: 0,
+                    virtual_ms: 0,
+                    trace_digest: 7,
+                    net_delivered_and_dropped: (0, 0),
+                    causal_steps: Vec::new(),
+                },
+            },
+            incident_reasons: incidents.iter().map(|r| (*r).to_owned()).collect(),
+            stop: None,
+        })))
+    }
+
+    fn artifact(reason: &str) -> SimCounterexampleArtifact {
+        SimCounterexampleArtifact {
+            schema_version: 1,
+            scenario: "m:f".to_owned(),
+            master_seed: 1,
+            nodes: vec!["node_a@sim".to_owned()],
+            schedulers_per_node: 1,
+            reduction_budget: 1_000,
+            max_turns: 10,
+            burst_turns: 1,
+            original_fault_count: 0,
+            faults: Vec::new(),
+            failure_reason: reason.to_owned(),
+            trace_digest: 7,
+            schedule_switches: 0,
+            virtual_ms: 0,
+            causal_steps: Vec::new(),
+        }
+    }
+
+    fn outcome(replay: Replay) -> &'static str {
+        match replay {
+            Replay::Setup(_) => "setup",
+            Replay::Resolved => "resolved",
+            Replay::Failed { outcome, .. } => outcome,
+        }
+    }
+
+    #[test]
+    fn a_mixed_replay_pair_is_nondeterministic_in_either_order() {
+        let art = artifact("boom");
+        let ok = || -> RunResult { Ok((7, 0, 1)) };
+        assert_eq!(
+            outcome(classify_replay(&art, failure("boom", &[]), ok())),
+            "nondeterministic"
+        );
+        assert_eq!(
+            outcome(classify_replay(&art, ok(), failure("boom", &[]))),
+            "nondeterministic"
+        );
+        assert_eq!(outcome(classify_replay(&art, ok(), ok())), "resolved");
+        assert_eq!(
+            outcome(classify_replay(
+                &art,
+                failure("boom", &[]),
+                failure("boom", &[])
+            )),
+            "reproduced"
+        );
+    }
+
+    #[test]
+    fn an_incident_reason_matches_exactly_not_by_prefix() {
+        let art = artifact("incident:foo");
+        let replay = |incident: &str| {
+            outcome(classify_replay(
+                &art,
+                failure("uncaught_exception:x", &[incident]),
+                failure("uncaught_exception:x", &[incident]),
+            ))
+        };
+        assert_eq!(replay("foo"), "reproduced");
+        assert_eq!(replay("foobar"), "different_failure");
+    }
 }

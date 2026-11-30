@@ -97,8 +97,8 @@ Simulated nodes carry no OTP library code beyond the built-ins and the
 `dreamvm_sim` helper, so a call to a function that OTP defines in Erlang rather
 than as a built-in raises `undef`. `erlang:suspend_process/1,2`,
 `erlang:resume_process/1`, and `erlang:spawn/2` are examples. They are wrappers
-in OTP's `erlang.beam`. Add the directory that holds it (`erts-*/ebin` in your
-OTP install) to `--pa` and they behave as on a real node: suspending another
+in OTP's `erlang.beam`. Add the directory that holds it (`lib/erts-*/ebin` in your
+OTP install, or `code:lib_dir(erts)` plus `/ebin` from a shell) to `--pa` and they behave as on a real node: suspending another
 process returns `true`, and suspending the calling process raises `badarg`.
 
 ## Automatic counterexample shrinking and `.sim.cbor` replay
@@ -120,7 +120,7 @@ during debugging or regression checks:
 $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor --json
 ```
 
-Replay runs the scenario twice and always reports an `"outcome"`:
+Once setup succeeds, replay runs the scenario twice and reports an `"outcome"`:
 
 | `outcome` | Meaning | Exit |
 |---|---|---|
@@ -130,11 +130,12 @@ Replay runs the scenario twice and always reports an `"outcome"`:
 | `resolved` | Both runs pass; the fix holds. | `0` |
 
 A scenario that cannot be set up (a missing `--pa` path, a module that does not
-load) is reported as a setup error with exit status `1`, never as a failing seed
-or a counterexample. `--chaos` accepts only `net`, `vfs`, or `net,vfs`. An
-entrypoint run fails when it raises or returns `{error, _}`; it also fails when
-it does not finish, and the message says whether the turn limit or quiescence
-stopped it.
+load, an entrypoint the code does not export) is reported on stderr as a setup
+error with exit status `1`, with no JSON outcome, and never as a failing seed or
+a counterexample. `--chaos` accepts only `net`, `vfs`, or `net,vfs`. An
+entrypoint run fails when it raises or returns a tuple headed by `error`; it
+also fails when it does not finish, and the message says whether the turn limit,
+a pending timer, or quiescence stopped it.
 
 You can also bisect a saved `.sim.cbor` failure across git history with
 `dreamvm debug bisect` (see [Debugging across BEAM and Rust](debugging.md)).

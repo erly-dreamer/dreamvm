@@ -247,7 +247,7 @@ $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.
 | `--max-turns N`, `--chaos LIST` | Turn budget per seed and comma-separated fault domains (`net`, `vfs`, or `net,vfs`; anything else is rejected). |
 | `--out-reproducer FILE` | Write a failing seed's `.sim.cbor` counterexample to `FILE`. |
 | `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample; JSON `outcome` is `reproduced`, `different_failure`, `nondeterministic`, or `resolved` (see the simulation guide). |
-| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths (each must exist) and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`; a run fails when it raises or returns `{error, _}`. A path or module that cannot load is a setup error (exit 1), not a counterexample. |
+| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths (each must exist) and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`; a run fails when it raises or returns a tuple headed by `error`. A path that does not exist, a module that cannot load, or an entrypoint the code does not export is a setup error (exit 1), not a counterexample. A configured `[project].code_paths` entry that is not a directory is also a setup error. |
 | `--json` | Emit structured JSON summary on stdout. |
 
 Without `--sim`, `dreamvm test` discovers `dreamvm.toml` (under the `test`

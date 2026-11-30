@@ -71,7 +71,7 @@ pub(crate) struct TestArgs {
     /// BEAM module run on node 0 (overrides `[[test.sim]]`).
     #[arg(long, requires = "sim")]
     module: Option<String>,
-    /// Entry function of `--module`, arity 0; a run fails when it raises or returns `{error, _}` (default `sim_entry`).
+    /// Entry function of `--module`, arity 0; a run fails when it raises or returns a tuple headed by `error` (default `sim_entry`).
     #[arg(long, requires = "sim")]
     function: Option<String>,
     /// Maximum turns per simulated seed (default 5000).
@@ -151,6 +151,13 @@ fn run_sim(args: &TestArgs) -> Result<ExitCode, TestError> {
     let mut scenarios = Vec::new();
     if let Some(project) = &project {
         project.compile_beam("test", &project.child_env("test", None), None)?;
+        if let Some(missing) = project.missing_code_paths().first() {
+            return Err(format!(
+                "configured project.code_paths entry {} is not a directory",
+                missing.display()
+            )
+            .into());
+        }
         pa.extend(project.ebin_dirs("test"));
         scenarios.clone_from(&project.config().test_sim);
     }

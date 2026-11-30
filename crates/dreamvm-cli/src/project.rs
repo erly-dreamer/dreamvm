@@ -263,6 +263,19 @@ impl Project {
         ebins
     }
 
+    /// Configured `[project].code_paths` entries that are not directories.
+    pub(crate) fn missing_code_paths(&self) -> Vec<PathBuf> {
+        self.config()
+            .code_paths
+            .iter()
+            .map(|path| {
+                self.resolved
+                    .anchor_path("project.code_paths", path, &self.dir)
+            })
+            .filter(|path| !path.is_dir())
+            .collect()
+    }
+
     /// Fetch dependencies when needed and compile every BEAM subproject.
     ///
     /// # Errors

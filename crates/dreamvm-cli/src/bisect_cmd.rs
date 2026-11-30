@@ -326,6 +326,9 @@ fn run_probe_at_commit(
         }
     }
 
+    // Input that does not exist at this commit is a changed input surface, not
+    // a probe failure; unreadable input that does exist is still a skip.
+    resolved_pa.retain(|p| p.exists());
     let blobs = match collect_beam_blobs(&resolved_pa) {
         Ok(b) => b,
         Err(e) => return ProbeVerdict::Skip(e),

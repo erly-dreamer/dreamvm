@@ -142,7 +142,7 @@ fn sim_run(args: &[&str]) -> dreamvm_test::toolchain::Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
     command.args(["test", "--sim"]).args(args);
     let run = dreamvm_test::toolchain::spawn_bounded(&mut command)
-        .wait(std::time::Duration::from_secs(120));
+        .wait(std::time::Duration::from_secs(20));
     assert!(
         !run.timed_out,
         "dreamvm test --sim timed out: {}",
@@ -226,6 +226,121 @@ fn dream_test_sim_cli_rejects_bad_inputs_and_distinguishes_replay_failures() {
         "a setup error must not publish a counterexample"
     );
 
+    // An entrypoint the supplied code does not export is a setup error, not an
+    // `undef` counterexample.
+    let empty = tmp.path().join("empty");
+    std::fs::create_dir(&empty).expect("mkdir");
+    let repro = tmp.path().join("missing-entry.sim.cbor");
+    let run = sim_run(&[
+        "--pa",
+        empty.to_str().unwrap(),
+        "--module",
+        "cli_sim_edge",
+        "--function",
+        "entry",
+        "--out-reproducer",
+        repro.to_str().unwrap(),
+    ]);
+    assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("cli_sim_edge:entry/0 is missing"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !repro.exists(),
+        "a missing entrypoint must not publish a counterexample"
+    );
+
+    // A module whose `-on_load` already registered `sim_peer` makes peer
+    // registration fail: a setup error with no artifact.
+    let squatter = tmp.path().join("squatter");
+    compile(
+        &squatter,
+        "-module(cli_sim_edge).\n-on_load(claim/0).\n-export([entry/0, sim_peer_entry/0]).\n\
+         claim() -> register(sim_peer, spawn(fun() -> receive stop -> ok end end)), ok.\n\
+         sim_peer_entry() -> receive stop -> ok end.\nentry() -> ok.\n",
+    );
+    let repro = tmp.path().join("peer.sim.cbor");
+    let run = sim_run(&[
+        "--nodes",
+        "2",
+        "--pa",
+        squatter.to_str().unwrap(),
+        "--module",
+        "cli_sim_edge",
+        "--function",
+        "entry",
+        "--out-reproducer",
+        repro.to_str().unwrap(),
+    ]);
+    assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("could not register sim_peer"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !repro.exists(),
+        "a peer setup error must not publish a counterexample"
+    );
+
+    // An entrypoint that never completes reports why the engine stopped, and
+    // shrinking keeps that reason.
+    let blocked = tmp.path().join("blocked");
+    compile(
+        &blocked,
+        "-module(cli_sim_edge).\n-export([entry/0]).\n\
+         entry() -> receive never -> ok end.\n",
+    );
+    let run = sim_run(&[
+        "--pa",
+        blocked.to_str().unwrap(),
+        "--module",
+        "cli_sim_edge",
+        "--function",
+        "entry",
+        "--out-reproducer",
+        tmp.path().join("blocked.sim.cbor").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
+    let json: Value = serde_json::from_str(&run.stdout).expect("json");
+    assert!(
+        json["failure_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("entrypoint_did_not_complete:quiescent_after_"),
+        "{json}"
+    );
+    let timers = tmp.path().join("timers");
+    compile(
+        &timers,
+        "-module(cli_sim_edge).\n-export([entry/0]).\n\
+         entry() -> [erlang:send_after(10 * N, nowhere, x) || N <- [1, 2, 3]],\n\
+         receive never -> ok end.\n",
+    );
+    let run = sim_run(&[
+        "--pa",
+        timers.to_str().unwrap(),
+        "--module",
+        "cli_sim_edge",
+        "--function",
+        "entry",
+        "--max-turns",
+        "2",
+        "--out-reproducer",
+        tmp.path().join("timers.sim.cbor").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
+    let json: Value = serde_json::from_str(&run.stdout).expect("json");
+    let reason = json["failure_reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("entrypoint_did_not_complete:stopped_with_pending_timers_after_"),
+        "{json}"
+    );
+
     // A failing entrypoint records its reason; replaying against different
     // code reports a different failure rather than a reproduction.
     let repro = tmp.path().join("entry.sim.cbor");
@@ -259,5 +374,26 @@ fn dream_test_sim_cli_rejects_bad_inputs_and_distinguishes_replay_failures() {
     assert_ne!(
         diff_json["failure_reason"],
         diff_json["recorded_failure_reason"]
+    );
+}
+
+#[test]
+fn dream_test_sim_cli_rejects_a_configured_code_path_that_does_not_exist() {
+    let project = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        project.path().join("dreamvm.toml"),
+        "[project]\ncode_paths = [\"missing-ebin\"]\n",
+    )
+    .expect("write manifest");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dreamvm"));
+    command.current_dir(project.path()).args(["test", "--sim"]);
+    let run = dreamvm_test::toolchain::spawn_bounded(&mut command)
+        .wait(std::time::Duration::from_secs(20));
+    assert!(!run.timed_out, "{}", run.stderr);
+    assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains("missing-ebin") && run.stderr.contains("is not a directory"),
+        "{}",
+        run.stderr
     );
 }
