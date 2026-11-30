@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8492 cases. **8492 actually compared**, of which 8397 agree with C BEAM. 153 suites are fully compared and fully agreeing.
+191 suites, 8498 cases. **8498 actually compared**, of which 8403 agree with C BEAM. 153 suites are fully compared and fully agreeing.
 
 | Suite | In corpus | Cases | Compared | Agreeing | Divergent | Unknown |
 |---|---|---:|---:|---:|---:|---:|
@@ -28,13 +28,13 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `agent_test.exs` | `lib/elixir/test/elixir/agent_test.exs` | 17 | 17 | 17 | 0 | 0 |
 | `application_test.exs` | `lib/elixir/test/elixir/application_test.exs` | 7 | 7 | 7 | 0 | 0 |
 | `atom_test.exs` | `lib/elixir/test/elixir/atom_test.exs` | 4 | 4 | 4 | 0 | 0 |
-| `base_test.exs` | `lib/elixir/test/elixir/base_test.exs` | 291 | 291 | 291 | 0 | 0 |
+| `base_test.exs` | `lib/elixir/test/elixir/base_test.exs` | 293 | 293 | 293 | 0 | 0 |
 | `bitwise_test.exs` | `lib/elixir/test/elixir/bitwise_test.exs` | 34 | 34 | 34 | 0 | 0 |
 | `date_range_test.exs` | `lib/elixir/test/elixir/calendar/date_range_test.exs` | 18 | 18 | 18 | 0 | 0 |
-| `date_test.exs` | `lib/elixir/test/elixir/calendar/date_test.exs` | 66 | 66 | 66 | 0 | 0 |
+| `date_test.exs` | `lib/elixir/test/elixir/calendar/date_test.exs` | 67 | 67 | 67 | 0 | 0 |
 | `datetime_test.exs` | `lib/elixir/test/elixir/calendar/datetime_test.exs` | 130 | 130 | 130 | 0 | 0 |
 | `duration_test.exs` | `lib/elixir/test/elixir/calendar/duration_test.exs` | 34 | 34 | 34 | 0 | 0 |
-| `iso_test.exs` | `lib/elixir/test/elixir/calendar/iso_test.exs` | 106 | 106 | 106 | 0 | 0 |
+| `iso_test.exs` | `lib/elixir/test/elixir/calendar/iso_test.exs` | 108 | 108 | 108 | 0 | 0 |
 | `naive_datetime_test.exs` | `lib/elixir/test/elixir/calendar/naive_datetime_test.exs` | 87 | 87 | 87 | 0 | 0 |
 | `time_test.exs` | `lib/elixir/test/elixir/calendar/time_test.exs` | 56 | 56 | 56 | 0 | 0 |
 | `calendar_test.exs` | `lib/elixir/test/elixir/calendar_test.exs` | 44 | 44 | 44 | 0 | 0 |
@@ -70,7 +70,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `docs_test.exs` | `lib/elixir/test/elixir/io/ansi/docs_test.exs` | 61 | 61 | 61 | 0 | 0 |
 | `ansi_test.exs` | `lib/elixir/test/elixir/io/ansi_test.exs` | 24 | 24 | 24 | 0 | 0 |
 | `io_test.exs` | `lib/elixir/test/elixir/io_test.exs` | 39 | 39 | 39 | 0 | 0 |
-| `json_test.exs` | `lib/elixir/test/elixir/json_test.exs` | 28 | 28 | 28 | 0 | 0 |
+| `json_test.exs` | `lib/elixir/test/elixir/json_test.exs` | 29 | 29 | 29 | 0 | 0 |
 | `alias_test.exs` | `lib/elixir/test/elixir/kernel/alias_test.exs` | 12 | 12 | 12 | 0 | 0 |
 | `binary_test.exs` | `lib/elixir/test/elixir/kernel/binary_test.exs` | 31 | 31 | 31 | 0 | 0 |
 | `charlist_test.exs` | `lib/elixir/test/elixir/kernel/charlist_test.exs` | 3 | 3 | 3 | 0 | 0 |
