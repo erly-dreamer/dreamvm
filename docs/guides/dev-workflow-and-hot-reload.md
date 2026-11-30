@@ -45,6 +45,14 @@ $ dreamvm dev
 Running `dreamvm iex -S mix` inside a Mix project activates the same
 source-building Rustler loader for `:erlang.load_nif/2`.
 
+`dreamvm dev` checks the watched files every 200 ms by size and modification
+time. Several saves between two checks start one build. It skips `target`,
+`_build`, and `.git` directories and follows directory links, except a link
+back to a directory it is already reading. If a watched directory or file
+cannot be read, for example because of its permissions, `dreamvm dev` names it
+once and keeps the last complete reading: changes there are picked up when it
+can be read again instead of being treated as deleted files.
+
 ## Edit Elixir and Rustler together
 
 Consider a Mix project with a Rustler NIF under `native/pricing_nif/src/lib.rs`

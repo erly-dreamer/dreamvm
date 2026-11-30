@@ -3258,69 +3258,125 @@ fn discover_rebar3_app_names(root: &Path) -> Vec<String> {
     apps
 }
 
-fn snapshot_beam_outputs(root: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+fn snapshot_beam_outputs(root: &Path) -> Result<Stamps, String> {
     let mut out = BTreeMap::new();
     for base in [
         root.join("build/dev/erlang"),
         root.join("_build/default/lib"),
         root.join("ebin"),
     ] {
-        collect_beam_files(&base, &mut out);
+        collect_beam_files(&base, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
 /// Delay before the watcher retries a Rust crate generation that built but failed to load.
 const RUST_RELOAD_RETRY: Duration = Duration::from_secs(5);
 
+/// `(length, modification time)` of each watched file, compared between watcher polls.
+type Stamps = BTreeMap<PathBuf, (u64, SystemTime)>;
+
 /// Visits every file below `dir`, following directory links but never entering a directory that
 /// is already an ancestor of the current one, so a link cycle ends where it closes.
+///
+/// A directory or file that disappears while it is read counts as absent. Any other read failure
+/// is an error naming the path, so a watcher never mistakes an unread subtree for a deleted one.
 fn walk_files(
     dir: &Path,
     skip_dir: &dyn Fn(&std::ffi::OsStr) -> bool,
-    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry),
-) {
-    walk_files_in(dir, skip_dir, visit, &mut Vec::new());
+    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry) -> std::io::Result<()>,
+) -> Result<(), String> {
+    walk_files_in(dir, skip_dir, visit, &mut Vec::new())
 }
 
 fn walk_files_in(
     dir: &Path,
     skip_dir: &dyn Fn(&std::ffi::OsStr) -> bool,
-    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry),
+    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry) -> std::io::Result<()>,
     ancestors: &mut Vec<PathBuf>,
-) {
-    let Ok(canonical) = dir.canonicalize() else {
-        return;
+) -> Result<(), String> {
+    let read_error = |err: std::io::Error| format!("cannot read {}: {err}", dir.display());
+    let Some(canonical) = absent_if_not_found(dir.canonicalize()).map_err(read_error)? else {
+        return Ok(());
     };
     if ancestors.contains(&canonical) {
-        return;
+        return Ok(());
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let Some(entries) = absent_if_not_found(std::fs::read_dir(dir)).map_err(read_error)? else {
+        return Ok(());
     };
     ancestors.push(canonical);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(read_error)?;
         let path = entry.path();
         if path.is_dir() {
             if !skip_dir(&entry.file_name()) {
-                walk_files_in(&path, skip_dir, visit, ancestors);
+                walk_files_in(&path, skip_dir, visit, ancestors)?;
             }
         } else {
-            visit(&path, &entry);
+            visit(&path, &entry).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         }
     }
     ancestors.pop();
+    Ok(())
 }
 
-fn collect_beam_files(dir: &Path, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+/// `Ok(None)` for a path that does not exist, which a watcher records as absent.
+fn absent_if_not_found<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Records the stamp of `path` in `out` unless it disappeared since it was listed.
+fn record_stamp(
+    out: &mut Stamps,
+    path: &Path,
+    metadata: std::io::Result<std::fs::Metadata>,
+) -> std::io::Result<()> {
+    if let Some(meta) = absent_if_not_found(metadata)? {
+        out.insert(path.to_path_buf(), (meta.len(), meta.modified()?));
+    }
+    Ok(())
+}
+
+fn collect_beam_files(dir: &Path, out: &mut Stamps) -> Result<(), String> {
     walk_files(dir, &|_| false, &mut |path, entry| {
-        if path.extension().is_some_and(|e| e == "beam")
-            && let Ok(meta) = entry.metadata()
-            && let Ok(mtime) = meta.modified()
-        {
-            out.insert(path.to_path_buf(), (meta.len(), mtime));
+        if path.extension().is_some_and(|e| e == "beam") {
+            record_stamp(out, path, entry.metadata())?;
         }
-    });
+        Ok(())
+    })
+}
+
+/// Watch scopes that could not be read, each reported once until it reads again.
+#[derive(Default)]
+struct WatchFailures(BTreeMap<&'static str, String>);
+
+impl WatchFailures {
+    /// The stamps of `scope` when it was read completely. When it was not, the failure is
+    /// reported the first time it appears and `None` tells the caller to keep its previous
+    /// stamps, so the change is picked up once the scope reads again instead of being applied
+    /// twice or lost.
+    fn observe(&mut self, scope: &'static str, next: Result<Stamps, String>) -> Option<Stamps> {
+        match next {
+            Ok(stamps) => {
+                if self.0.remove(scope).is_some() {
+                    eprintln!("[dreamvm dev] watching {scope} again");
+                }
+                Some(stamps)
+            }
+            Err(err) => {
+                if self.0.get(scope) != Some(&err) {
+                    eprintln!("[dreamvm dev] {err}; changes in {scope} wait until it can be read");
+                    self.0.insert(scope, err);
+                }
+                None
+            }
+        }
+    }
 }
 
 fn beam_outer_watch_loop(
@@ -3330,11 +3386,24 @@ fn beam_outer_watch_loop(
     overlay: Option<&DevOverlayServer>,
     stop: &AtomicBool,
 ) {
-    let mut rust_stamps = snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
+    let mut watch_failures = WatchFailures::default();
+    let native_stamps = || snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
+    let source_stamps = || snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
+    let config_files_stamps = || snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
+    let dep_stamps = || snapshot_files_mtimes(&dep_manifest_files(root));
+    let mut rust_stamps = watch_failures
+        .observe("native/", native_stamps())
+        .unwrap_or_default();
     let mut rust_retry_at: Option<Instant> = None;
-    let mut beam_src_stamps = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
-    let mut beam_out_stamps = snapshot_beam_outputs(root);
-    let mut config_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
+    let mut beam_src_stamps = watch_failures
+        .observe("src/", source_stamps())
+        .unwrap_or_default();
+    let mut beam_out_stamps = watch_failures
+        .observe("compiled BEAM output", snapshot_beam_outputs(root))
+        .unwrap_or_default();
+    let mut config_stamps = watch_failures
+        .observe("config/", config_files_stamps())
+        .unwrap_or_default();
     let config_env = std::env::var("MIX_ENV")
         .ok()
         .filter(|env| !env.is_empty())
@@ -3349,7 +3418,9 @@ fn beam_outer_watch_loop(
     }
     let mut config_values = initial_config.values;
     let mut config_unevaluated = initial_config.unevaluated;
-    let mut dep_manifest_stamp = snapshot_files_mtimes(&dep_manifest_files(root));
+    let mut dep_manifest_stamp = watch_failures
+        .observe("dependency manifests", dep_stamps())
+        .unwrap_or_default();
     let mut known_ebins: BTreeSet<PathBuf> = discover_new_dep_ebins(root, &BTreeSet::new())
         .into_iter()
         .map(|(_, p)| p)
@@ -3362,9 +3433,10 @@ fn beam_outer_watch_loop(
         }
 
         // 1. Watch `native/` Rust leaf crates -> incremental `build_dev_leaf_cdylib` + `RTLD_NODELETE` swap!
-        let next_rust = snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
         let retry_due = rust_retry_at.is_some_and(|at| Instant::now() >= at);
-        if next_rust != rust_stamps || retry_due {
+        if let Some(next_rust) = watch_failures.observe("native/", native_stamps())
+            && (next_rust != rust_stamps || retry_due)
+        {
             let mut load_failed = false;
             let leaves = discover_leaf_rust_crates(root).unwrap_or_else(|err| {
                 load_failed = true;
@@ -3453,42 +3525,61 @@ fn beam_outer_watch_loop(
         }
 
         // 1b. Watch `.gleam` / `.erl` sources in Gleam and Rebar3 projects -> recompile & hot-load `.beam` into `VmIsolate`!
-        if matches!(tool, BeamBuildTool::Gleam | BeamBuildTool::Rebar3) {
-            let next_beam_src = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
-            if next_beam_src != beam_src_stamps {
-                beam_src_stamps = next_beam_src;
-                let ok = match tool {
-                    BeamBuildTool::Gleam => {
-                        run_external_producer_tool("gleam", root, "build", &[]).unwrap_or(false)
-                    }
-                    BeamBuildTool::Rebar3 => {
-                        run_external_producer_tool("rebar3", root, "compile", &[]).unwrap_or(false)
-                    }
-                    _ => false,
-                };
-                if ok {
+        if matches!(tool, BeamBuildTool::Gleam | BeamBuildTool::Rebar3)
+            && let Some(next_beam_src) = watch_failures.observe("src/", source_stamps())
+            && next_beam_src != beam_src_stamps
+        {
+            beam_src_stamps = next_beam_src;
+            let (tool_name, subcmd) = if tool == BeamBuildTool::Gleam {
+                ("gleam", "build")
+            } else {
+                ("rebar3", "compile")
+            };
+            match run_external_producer_tool(tool_name, root, subcmd, &[]) {
+                Ok(true) => {
                     if let Some(ov) = overlay {
                         ov.clear();
                     }
-                    let next_out = snapshot_beam_outputs(root);
-                    if let Some(live) = session.live_vm_handle() {
-                        for (beam_path, stamp) in &next_out {
-                            if beam_out_stamps.get(beam_path) != Some(stamp)
-                                && let Ok(bytes) = std::fs::read(beam_path)
-                                && let Ok(mod_atom) = live.node.load_beam_bytes(&bytes)
-                            {
-                                eprintln!("[dreamvm dev] hot-reloaded BEAM module `{mod_atom}`");
+                    if let Some(next_out) =
+                        watch_failures.observe("compiled BEAM output", snapshot_beam_outputs(root))
+                    {
+                        if let Some(live) = session.live_vm_handle() {
+                            for (beam_path, stamp) in &next_out {
+                                if beam_out_stamps.get(beam_path) == Some(stamp) {
+                                    continue;
+                                }
+                                let loaded = std::fs::read(beam_path)
+                                    .map_err(|err| err.to_string())
+                                    .and_then(|bytes| {
+                                        live.node
+                                            .load_beam_bytes(&bytes)
+                                            .map_err(|err| err.to_string())
+                                    });
+                                match loaded {
+                                    Ok(mod_atom) => eprintln!(
+                                        "[dreamvm dev] hot-reloaded BEAM module `{mod_atom}`"
+                                    ),
+                                    Err(err) => eprintln!(
+                                        "[dreamvm dev] cannot hot-load {}: {err}; the previous code stays loaded",
+                                        beam_path.display()
+                                    ),
+                                }
                             }
                         }
+                        beam_out_stamps = next_out;
                     }
-                    beam_out_stamps = next_out;
                 }
+                Ok(false) => eprintln!(
+                    "[dreamvm dev] `{tool_name} {subcmd}` failed; the running code stays loaded until a save builds cleanly"
+                ),
+                Err(err) => eprintln!("[dreamvm dev] {err}"),
             }
         }
 
         // 2. Watch `config/*.exs` -> 3-Rung sandbox diff + live execution on `Node`!
-        let next_cfg_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
-        if next_cfg_stamps != config_stamps {
+        if let Some(next_cfg_stamps) = watch_failures.observe("config/", config_files_stamps())
+            && next_cfg_stamps != config_stamps
+        {
             config_stamps = next_cfg_stamps;
             match read_live_config(&root.join("config"), &config_env) {
                 Ok(next) => {
@@ -3562,8 +3653,9 @@ fn beam_outer_watch_loop(
         }
 
         // 3. Watch `mix.exs` / `gleam.toml` / `rebar.config` -> background `deps` build & live ebin hot-mounting!
-        let next_deps = snapshot_files_mtimes(&dep_manifest_files(root));
-        if next_deps != dep_manifest_stamp {
+        if let Some(next_deps) = watch_failures.observe("dependency manifests", dep_stamps())
+            && next_deps != dep_manifest_stamp
+        {
             dep_manifest_stamp = next_deps;
             eprintln!(
                 "[dreamvm dev] dependency manifest changed; building new dependencies in background..."
@@ -3952,27 +4044,25 @@ fn publish_outer_supervisor_error(
 }
 
 #[cfg(unix)]
-fn collect_shallow_mtimes(
-    dir: &Path,
-    extensions: &[&str],
-    out: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn collect_shallow_mtimes(dir: &Path, extensions: &[&str], out: &mut Stamps) -> Result<(), String> {
+    let read_error = |err: std::io::Error| format!("cannot read {}: {err}", dir.display());
+    let Some(entries) = absent_if_not_found(std::fs::read_dir(dir)).map_err(read_error)? else {
+        return Ok(());
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(read_error)?;
         let path = entry.path();
         if path.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| extensions.contains(&ext))
-            && let Ok(meta) = entry.metadata()
-            && let Ok(mtime) = meta.modified()
         {
-            out.insert(path, (meta.len(), mtime));
+            record_stamp(out, &path, entry.metadata())
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
         }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -4006,8 +4096,8 @@ fn register_custom_rs_target_watch(
 /// `helper/mod.rs` loaded from a root `server.rs`) are not watched recursively; press `[R]` in
 /// the Rust-outer supervisor to trigger a rebuild.
 #[cfg(unix)]
-fn snapshot_rust_outer_inputs(root: &Path, bin_name: &str) -> BTreeMap<PathBuf, (u64, SystemTime)> {
-    let mut stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"]);
+fn snapshot_rust_outer_inputs(root: &Path, bin_name: &str) -> Result<Stamps, String> {
+    let mut stamps = snapshot_tree_mtimes(&root.join("src"), &["rs"])?;
     let mut watched_files = vec![
         root.join("Cargo.toml"),
         root.join("Cargo.lock"),
@@ -4064,13 +4154,13 @@ fn snapshot_rust_outer_inputs(root: &Path, bin_name: &str) -> BTreeMap<PathBuf, 
     }
 
     if watch_root_rs {
-        collect_shallow_mtimes(root, &["rs"], &mut stamps);
+        collect_shallow_mtimes(root, &["rs"], &mut stamps)?;
     }
     for dir in extra_dirs {
-        collect_mtimes(&dir, &["rs"], &mut stamps);
+        collect_mtimes(&dir, &["rs"], &mut stamps)?;
     }
-    stamps.extend(snapshot_files_mtimes(&watched_files));
-    stamps
+    stamps.extend(snapshot_files_mtimes(&watched_files)?);
+    Ok(stamps)
 }
 
 #[cfg(unix)]
@@ -4673,8 +4763,19 @@ fn run_rust_outer_unix_supervisor(
     let stop_keys = Arc::new(AtomicBool::new(false));
     spawn_nonblocking_shortcut_reader(Arc::clone(&stop_keys));
     let crate_root = outer_crate_root(root, args);
-    let mut src_stamps = snapshot_rust_outer_inputs(crate_root, bin_name);
-    let mut beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
+    let mut watch_failures = WatchFailures::default();
+    let mut src_stamps = watch_failures
+        .observe(
+            "Rust sources",
+            snapshot_rust_outer_inputs(crate_root, bin_name),
+        )
+        .unwrap_or_default();
+    let mut beam_stamps = watch_failures
+        .observe(
+            "BEAM sources",
+            snapshot_managed_beam_inputs(&args.managed_beam),
+        )
+        .unwrap_or_default();
     loop {
         reap_pending_children(&mut state.unreaped_children, bin_name);
         drain_registered_listeners(&state.active_register_listener, &mut state.held_listeners);
@@ -4695,8 +4796,18 @@ fn run_rust_outer_unix_supervisor(
 
         std::thread::sleep(Duration::from_millis(200));
         let forced = FORCE_OUTER_REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
-        let next_stamps = snapshot_rust_outer_inputs(crate_root, bin_name);
-        let next_beam_stamps = snapshot_managed_beam_inputs(&args.managed_beam);
+        let next_stamps = watch_failures
+            .observe(
+                "Rust sources",
+                snapshot_rust_outer_inputs(crate_root, bin_name),
+            )
+            .unwrap_or_else(|| src_stamps.clone());
+        let next_beam_stamps = watch_failures
+            .observe(
+                "BEAM sources",
+                snapshot_managed_beam_inputs(&args.managed_beam),
+            )
+            .unwrap_or_else(|| beam_stamps.clone());
         if !forced && next_stamps == src_stamps && next_beam_stamps == beam_stamps {
             continue;
         }
@@ -4768,17 +4879,17 @@ fn run_rust_outer_unix_supervisor(
 /// Source stamps of the BEAM subprojects a Rust-outer project manages.
 fn snapshot_managed_beam_inputs(
     projects: &[crate::project::BeamProject],
-) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+) -> Result<Stamps, String> {
     let mut stamps = BTreeMap::new();
     for project in projects {
         for dir in ["lib", "src", "config"] {
             stamps.extend(snapshot_tree_mtimes(
                 &project.dir.join(dir),
                 &["ex", "exs", "heex", "erl", "hrl", "gleam"],
-            ));
+            )?);
         }
     }
-    stamps
+    Ok(stamps)
 }
 
 fn spawn_outer_generation(
@@ -4940,25 +5051,24 @@ fn cargo_build_outer_bin(
     Err(diags)
 }
 
-fn snapshot_tree_mtimes(dir: &Path, extensions: &[&str]) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+fn snapshot_tree_mtimes(dir: &Path, extensions: &[&str]) -> Result<Stamps, String> {
     let mut map = BTreeMap::new();
-    collect_mtimes(dir, extensions, &mut map);
-    map
+    collect_mtimes(dir, extensions, &mut map)?;
+    Ok(map)
 }
 
-fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut Stamps) -> Result<(), String> {
     let skip = |name: &std::ffi::OsStr| name == "target" || name == "_build" || name == ".git";
     walk_files(dir, &skip, &mut |path, entry| {
         if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| extensions.contains(&ext))
-            && let Ok(meta) = entry.metadata()
-            && let Ok(mtime) = meta.modified()
         {
-            out.insert(path.to_path_buf(), (meta.len(), mtime));
+            record_stamp(out, path, entry.metadata())?;
         }
-    });
+        Ok(())
+    })
 }
 
 /// Manifests and lockfiles whose change triggers a dependency rebuild.
@@ -4975,16 +5085,13 @@ fn dep_manifest_files(root: &Path) -> Vec<PathBuf> {
     .to_vec()
 }
 
-fn snapshot_files_mtimes(files: &[PathBuf]) -> BTreeMap<PathBuf, (u64, SystemTime)> {
+fn snapshot_files_mtimes(files: &[PathBuf]) -> Result<Stamps, String> {
     let mut map = BTreeMap::new();
     for path in files {
-        if let Ok(meta) = std::fs::metadata(path)
-            && let Ok(mtime) = meta.modified()
-        {
-            map.insert(path.clone(), (meta.len(), mtime));
-        }
+        record_stamp(&mut map, path, std::fs::metadata(path))
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     }
-    map
+    Ok(map)
 }
 
 /// Toggles warning verbosity (`[w]`) and returns the new setting.
@@ -5107,7 +5214,7 @@ mod rust_outer_supervisor_tests {
         std::fs::write(root.join("helper.rs"), "pub fn h() {}\n").unwrap();
         std::fs::write(root.join("README.md"), "ignore me\n").unwrap();
 
-        let base = snapshot_rust_outer_inputs(root, "srv");
+        let base = snapshot_rust_outer_inputs(root, "srv").expect("read inputs");
         assert!(base.contains_key(&root.join("Cargo.toml")));
         assert!(base.contains_key(&root.join("Cargo.lock")));
         assert!(base.contains_key(&root.join("custom_build.rs")));
@@ -5116,19 +5223,19 @@ mod rust_outer_supervisor_tests {
         assert!(!base.contains_key(&root.join("README.md")));
 
         // Custom root-level bin path (`server.rs`) also watches root-level `*.rs` sibling `helper.rs`.
-        let root_bin = snapshot_rust_outer_inputs(root, "root_srv");
+        let root_bin = snapshot_rust_outer_inputs(root, "root_srv").expect("read inputs");
         assert!(root_bin.contains_key(&root.join("server.rs")));
         assert!(root_bin.contains_key(&root.join("helper.rs")));
         assert!(!root_bin.contains_key(&root.join("README.md")));
 
         // Modifying custom bin source changes the snapshot.
         std::fs::write(root.join("cmd/server.rs"), "fn main() { let _ = 1; }\n").unwrap();
-        let after_bin_edit = snapshot_rust_outer_inputs(root, "srv");
+        let after_bin_edit = snapshot_rust_outer_inputs(root, "srv").expect("read inputs");
         assert_ne!(base, after_bin_edit);
 
         // Modifying root-level sibling changes the root bin snapshot.
         std::fs::write(root.join("helper.rs"), "pub fn h() -> u32 { 2 }\n").unwrap();
-        let after_sibling_edit = snapshot_rust_outer_inputs(root, "root_srv");
+        let after_sibling_edit = snapshot_rust_outer_inputs(root, "root_srv").expect("read inputs");
         assert_ne!(root_bin, after_sibling_edit);
 
         // Modifying Cargo.toml changes the snapshot.
@@ -5137,7 +5244,7 @@ mod rust_outer_supervisor_tests {
             "[package]\nname = \"demo\"\nversion = \"0.1.1\"\nbuild = \"custom_build.rs\"\n\n[[bin]]\nname = \"srv\"\npath = \"cmd/server.rs\"\n",
         )
         .unwrap();
-        let after_manifest_edit = snapshot_rust_outer_inputs(root, "srv");
+        let after_manifest_edit = snapshot_rust_outer_inputs(root, "srv").expect("read inputs");
         assert_ne!(after_bin_edit, after_manifest_edit);
     }
 
@@ -6041,7 +6148,7 @@ mod watcher_and_project_tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(tmp.path(), tmp.path().join("d0/loop")).unwrap();
 
-        let stamps = snapshot_tree_mtimes(tmp.path(), &["rs"]);
+        let stamps = snapshot_tree_mtimes(tmp.path(), &["rs"]).expect("read tree");
         assert!(
             stamps.contains_key(&deep.join("lib.rs")),
             "a source file twenty directories down must be watched"
@@ -6053,14 +6160,49 @@ mod watcher_and_project_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_keeps_the_previous_stamps_instead_of_reading_as_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        write(&locked.join("lib.rs"), "");
+        write(&tmp.path().join("open.rs"), "");
+        let before = snapshot_tree_mtimes(tmp.path(), &["rs"]).expect("read tree");
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = std::fs::read_dir(&locked).is_err();
+        let during = snapshot_tree_mtimes(tmp.path(), &["rs"]);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !unreadable {
+            // Permission bits do not restrict this user (for example root).
+            return;
+        }
+
+        let err = during.expect_err("an unread subtree is not an empty one");
+        assert!(
+            err.contains("locked"),
+            "the error names the directory: {err}"
+        );
+        let mut failures = WatchFailures::default();
+        assert_eq!(failures.observe("src/", Err(err)), None);
+        assert_eq!(
+            failures.observe("src/", snapshot_tree_mtimes(tmp.path(), &["rs"])),
+            Some(before),
+            "once readable again the scope matches its last full read, so nothing reruns"
+        );
+    }
+
     #[test]
     fn dependency_stamps_change_on_lockfile_only_edits() {
         let tmp = tempfile::tempdir().unwrap();
         for lock in ["rebar.lock", "manifest.toml", "mix.lock"] {
             write(&tmp.path().join(lock), "one");
-            let before = snapshot_files_mtimes(&dep_manifest_files(tmp.path()));
+            let before =
+                snapshot_files_mtimes(&dep_manifest_files(tmp.path())).expect("read manifests");
             write(&tmp.path().join(lock), "a longer lockfile");
-            let after = snapshot_files_mtimes(&dep_manifest_files(tmp.path()));
+            let after =
+                snapshot_files_mtimes(&dep_manifest_files(tmp.path())).expect("read manifests");
             assert_ne!(before, after, "editing only {lock} must be noticed");
         }
     }
