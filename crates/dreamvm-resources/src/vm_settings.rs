@@ -6,6 +6,7 @@
 //! process-wide host services.
 
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -245,19 +246,46 @@ static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 /// Install `context` as the VM executing on this thread, returning the one it
 /// replaces. Scheduler, port, and pool threads install their VM's context
 /// when they start work for it and restore the previous value afterwards.
+///
+/// # Panics
+///
+/// When called from inside a [`with_current_or_fallback`] or
+/// [`with_current_services`] callback on the same thread, which still
+/// borrows the installed context.
 pub fn install(context: Option<Arc<VmContext>>) -> Option<Arc<VmContext>> {
-    CURRENT.with(|slot| core::mem::replace(&mut *slot.borrow_mut(), context))
+    CURRENT.with(|slot| {
+        let mut slot = slot
+            .try_borrow_mut()
+            .expect("a VM context cannot be installed while a settings callback borrows it");
+        core::mem::replace(&mut *slot, context)
+    })
 }
 
 /// Install `context` on this thread until the returned guard drops, which
 /// restores the previous context, including during unwinding.
+///
+/// # Panics
+///
+/// As [`install`].
 #[must_use = "the context is uninstalled when the guard drops"]
 pub fn enter(context: Arc<VmContext>) -> ContextGuard {
-    ContextGuard(install(Some(context)))
+    ContextGuard(install(Some(context)), PhantomData)
 }
 
 /// Restores the previously installed context when dropped; see [`enter`].
-pub struct ContextGuard(Option<Arc<VmContext>>);
+///
+/// The guard restores the thread that entered, so it cannot move to another
+/// thread:
+///
+/// ```compile_fail
+/// use std::sync::Arc;
+/// use dreamvm_resources::{env_store::EnvStore, vm_settings};
+///
+/// let context = vm_settings::VmContext::new(Arc::new(EnvStore::from_pairs::<_, &str, &str>([])));
+/// let guard = vm_settings::enter(context);
+/// std::thread::spawn(move || drop(guard));
+/// ```
+pub struct ContextGuard(Option<Arc<VmContext>>, PhantomData<*const ()>);
 
 impl Drop for ContextGuard {
     fn drop(&mut self) {
@@ -277,6 +305,9 @@ pub fn current_context() -> Option<Arc<VmContext>> {
 /// This is the synchronous BIF read path; [`install`] sets the context. Only
 /// scalar settings use the process-wide fallback; it exists for direct
 /// standalone tests.
+///
+/// The context stays borrowed while `f` runs, so `f` must not call
+/// [`install`] or [`enter`]; that call panics.
 pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
     CURRENT.with(|slot| {
         let current = slot.borrow();
@@ -291,6 +322,10 @@ pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmSettings) -> R) -> R {
 ///
 /// Unlike scalar BIF compatibility reads, services have no process-global
 /// fallback: an unscoped host thread does not belong to an arbitrary VM.
+///
+/// The context stays borrowed while `f` runs, so `f` must not call
+/// [`install`] or [`enter`]; that call panics. Clone what `f` needs with
+/// [`current_services`] instead when it may enter another VM.
 pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
     CURRENT.with(|slot| {
         let current = slot.borrow();
@@ -301,26 +336,17 @@ pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
 /// Borrow the OS-monitor state installed for the current VM.
 ///
 /// Direct unit tests without a scheduler use a typed per-thread fallback.
-///
-/// # Panics
-///
-/// Never panics. `f` is called from exactly one of the two mutually
-/// exclusive branches below (installed VM vs. standalone fallback), so each
-/// `.expect()` on `f.take()` observes `Some` the one time it runs.
+/// `f` runs after the installed context is released, so it may enter
+/// another VM.
 pub fn with_current_os_monitor<R>(f: impl FnOnce(&crate::os_monitor::OsMonitorState) -> R) -> R {
-    let mut f = Some(f);
-    let current_result = CURRENT.with(|slot| {
-        let current = slot.borrow();
-        current.as_ref().map(|current| {
-            f.take().expect("OS-monitor callback consumed once")(&current.os_monitor)
-        })
+    let installed = CURRENT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|current| Arc::clone(&current.os_monitor))
     });
-    match current_result {
-        Some(result) => result,
-        None => STANDALONE_OS_MONITOR.with(|state| {
-            f.take()
-                .expect("OS-monitor callback available for standalone call")(state)
-        }),
+    match installed {
+        Some(state) => f(&state),
+        None => STANDALONE_OS_MONITOR.with(f),
     }
 }
 
@@ -414,5 +440,28 @@ mod tests {
             current_context().is_none(),
             "the guard restored the empty slot"
         );
+    }
+
+    #[test]
+    fn an_os_monitor_callback_can_enter_another_vm() {
+        let first = context();
+        let second = context();
+        let _entered = enter(Arc::clone(&first));
+        with_current_os_monitor(|_| {
+            let _nested = enter(Arc::clone(&second));
+            assert!(current_context().is_some_and(|current| Arc::ptr_eq(&current, &second)));
+        });
+        assert!(current_context().is_some_and(|current| Arc::ptr_eq(&current, &first)));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a VM context cannot be installed while a settings callback borrows it"
+    )]
+    fn entering_from_a_settings_callback_is_refused() {
+        let _entered = enter(context());
+        with_current_or_fallback(|_| {
+            let _nested = enter(context());
+        });
     }
 }

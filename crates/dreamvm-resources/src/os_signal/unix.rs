@@ -79,7 +79,7 @@ pub(crate) fn start_dispatcher() -> std::io::Result<()> {
                     // panic boundary in `Owner::dispatch`; wrapping the outer
                     // call also contains any panicking destructor if `owner` is
                     // the final `Arc` dropped on the dispatcher thread.
-                    super::invoke_isolated(move || owner.dispatch(signal));
+                    crate::native_panic::invoke_isolated(move || owner.dispatch(signal));
                 }
             }
         })?;
@@ -91,38 +91,53 @@ pub(crate) fn start_dispatcher() -> std::io::Result<()> {
 }
 
 /// Applies `change`, which returns whether `signal` now takes its default
-/// action, and installs the handler the first time the answer is no.
-pub(crate) fn update(signal: OsSignal, change: impl FnOnce() -> bool) -> Result<(), SetError> {
+/// action, and keeps the signal's handler in agreement.
+///
+/// When `catches` is set and the handler is missing, it is installed before
+/// `change` runs, so a refusal leaves the owner's state untouched. A change
+/// that cannot catch the signal never needs a new handler: without one, the
+/// signal has no trap and its disposition stays the default.
+pub(crate) fn update(
+    signal: OsSignal,
+    catches: bool,
+    change: impl FnOnce() -> bool,
+) -> Result<(), SetError> {
     let dispatcher = DISPATCHER
         .get()
         .expect("an owner exists only after the dispatcher started");
+    let Some(number) = number(signal) else {
+        return Err(SetError::Unsupported(signal));
+    };
     let mut installed = dispatcher
         .takes_default
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let takes_default = change();
-    let Some(number) = number(signal) else {
-        return Err(SetError::Unsupported(signal));
-    };
     if signal == OsSignal::Stop {
         // `sigaction` refuses SIGSTOP, and OTP's `sys_signal` ignores that.
+        change();
         return Ok(());
     }
-    match &installed[signal.index()] {
-        Some(flag) => flag.store(takes_default, Ordering::SeqCst),
-        None if takes_default => {}
-        None => {
-            let flag = Arc::new(AtomicBool::new(false));
-            signal_hook::flag::register_conditional_default(number, Arc::clone(&flag))
-                .map_err(SetError::Install)?;
-            dispatcher
-                .handle
-                .add_signal(number)
-                .map_err(SetError::Install)?;
-            installed[signal.index()] = Some(flag);
-        }
+    if catches && installed[signal.index()].is_none() {
+        installed[signal.index()] = Some(install(dispatcher, number)?);
+    }
+    let takes_default = change();
+    if let Some(flag) = &installed[signal.index()] {
+        flag.store(takes_default, Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// Installs the handler for `number`, starting out taking the default action.
+/// A partial installation is undone, so a refused signal stays uncaught.
+fn install(dispatcher: &Dispatcher, number: i32) -> Result<Arc<AtomicBool>, SetError> {
+    let flag = Arc::new(AtomicBool::new(true));
+    let id = signal_hook::flag::register_conditional_default(number, Arc::clone(&flag))
+        .map_err(SetError::Install)?;
+    if let Err(error) = dispatcher.handle.add_signal(number) {
+        signal_hook::low_level::unregister(id);
+        return Err(SetError::Install(error));
+    }
+    Ok(flag)
 }
 
 /// Returns every installed signal to its default action.

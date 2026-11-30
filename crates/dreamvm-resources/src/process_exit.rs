@@ -40,7 +40,9 @@ where
 /// Run every cleanup target that is still owned elsewhere.
 ///
 /// A broken cleanup must not prevent the remaining targets from running or
-/// turn an intended exit into an unwind, so each callback is isolated.
+/// turn an intended exit into an unwind, so each callback is isolated. The
+/// isolation also covers dropping the callback's panic payload and, when this
+/// loop holds the last reference, the target's own destructor.
 #[doc(hidden)]
 pub fn run_registered_cleanups() {
     let cleanups = {
@@ -54,9 +56,11 @@ pub fn run_registered_cleanups() {
     };
 
     for cleanup in cleanups {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cleanup.cleanup_before_process_exit();
-        }));
+        crate::native_panic::invoke_isolated(|| cleanup.cleanup_before_process_exit());
+        // Retire the reference in its own boundary rather than inside the
+        // callback's: a destructor that panicked while that callback unwound
+        // would abort the process instead of letting it exit.
+        crate::native_panic::invoke_isolated(move || drop(cleanup));
     }
 }
 
@@ -102,5 +106,49 @@ mod tests {
         run_registered_cleanups();
 
         assert_eq!(live.0.load(Ordering::Relaxed), 1);
+    }
+
+    /// Panics in its cleanup and again when its last reference drops.
+    struct PanicsTwice;
+
+    impl ProcessExitCleanup for PanicsTwice {
+        fn cleanup_before_process_exit(&self) {
+            panic!("cleanup failed");
+        }
+    }
+
+    impl Drop for PanicsTwice {
+        fn drop(&mut self) {
+            panic!("destructor failed");
+        }
+    }
+
+    /// The cleanup run owns a target's last reference once the target's owner
+    /// lets go after registration snapshots it; its destructor stays contained.
+    #[test]
+    fn a_panicking_cleanup_and_its_final_destructor_stay_contained() {
+        struct DropsOwnerDuringCleanup(Mutex<Option<Arc<PanicsTwice>>>);
+
+        impl ProcessExitCleanup for DropsOwnerDuringCleanup {
+            fn cleanup_before_process_exit(&self) {
+                drop(self.0.lock().unwrap_or_else(|e| e.into_inner()).take());
+            }
+        }
+
+        // Registration order is cleanup order: the first target releases the
+        // owner's reference to the second, so the run holds its last one.
+        let target = Arc::new(PanicsTwice);
+        let owner = Arc::new(DropsOwnerDuringCleanup(Mutex::new(Some(Arc::clone(
+            &target,
+        )))));
+        register(&owner);
+        register(&target);
+        drop(target);
+
+        let after = Arc::new(Counter(AtomicUsize::new(0)));
+        register(&after);
+        run_registered_cleanups();
+
+        assert_eq!(after.0.load(Ordering::Relaxed), 1);
     }
 }

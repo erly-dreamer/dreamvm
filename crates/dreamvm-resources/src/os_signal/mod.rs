@@ -53,6 +53,8 @@ use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use crate::native_panic::invoke_isolated;
+
 #[cfg(unix)]
 mod unix;
 
@@ -223,22 +225,6 @@ impl std::error::Error for SetError {}
 type Deliver = Arc<dyn Fn(OsSignal) + Send + Sync>;
 type Observer = Arc<dyn Fn(OsSignal, Disposition) + Send + Sync>;
 
-/// Runs a signal callback inside a contained panic boundary and disposes of
-/// any caught panic payload without allowing a panicking payload destructor to
-/// escape and terminate the dispatcher.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn invoke_isolated(f: impl FnOnce()) {
-    let _caught = crate::CaughtDispatch::new();
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        && let Err(secondary) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
-        && let Err(tertiary) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(secondary)))
-    {
-        std::mem::forget(tertiary);
-    }
-}
-
 struct TrapEntry {
     id: u64,
     signal: OsSignal,
@@ -399,18 +385,22 @@ impl OsSignalOwner {
         }
         static NEXT_TRAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_TRAP.fetch_add(1, Ordering::Relaxed);
-        let observer: Observer = Arc::new(observer);
-        apply(&self.owner, signal, |owner| {
-            owner
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .traps
-                .push(TrapEntry {
-                    id,
-                    signal,
-                    observer,
-                });
+        // A refused installation leaves the observer here, so it drops after
+        // `apply` releases every lock.
+        let mut observer: Option<Observer> = Some(Arc::new(observer));
+        apply(&self.owner, signal, true, |owner| {
+            if let Some(observer) = observer.take() {
+                owner
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .traps
+                    .push(TrapEntry {
+                        id,
+                        signal,
+                        observer,
+                    });
+            }
         })?;
         Ok(SignalTrap {
             owner: Arc::downgrade(&self.owner),
@@ -443,12 +433,17 @@ impl Drop for OsSignalOwner {
 
 /// Changes the owner's state for `signal` and makes the OS handler agree.
 ///
+/// `catches` says whether the change can make the signal stop taking its
+/// default action, which needs the OS handler. The handler is installed
+/// before `change` runs, so a refused installation changes nothing.
+///
 /// The `OWNER` slot stays locked from the claim check through the OS update,
 /// so an owner whose claim was released concurrently cannot publish a
 /// disposition or install a handler past its own teardown.
 fn apply(
     owner: &Arc<Owner>,
     signal: OsSignal,
+    catches: bool,
     change: impl FnOnce(&Owner),
 ) -> Result<(), SetError> {
     if !signal.exists() {
@@ -463,19 +458,17 @@ fn apply(
         {
             Err(SetError::NotOwner)
         } else {
-            unix::update(signal, || {
+            unix::update(signal, catches, || {
                 change(owner);
                 owner.takes_default(signal)
             })
         };
-        // Release `OWNER` before returning so `change` (and any captured
-        // observer state on a failed `trap`) drops outside the lock.
         drop(slot);
         result
     }
     #[cfg(not(unix))]
     {
-        let _ = (owner, change);
+        let _ = (owner, catches, change);
         Err(SetError::Unsupported(signal))
     }
 }
@@ -498,7 +491,7 @@ impl Drop for SignalTrap {
         // observer closure only after `apply` releases every lock, so a trap
         // destructor calling `claim` or mutating signals cannot deadlock.
         let mut removed = None;
-        let _ = apply(&owner, self.signal, |owner| {
+        let _ = apply(&owner, self.signal, false, |owner| {
             let mut state = owner.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(pos) = state.traps.iter().position(|trap| trap.id == id) {
                 removed = Some(state.traps.remove(pos));
@@ -564,13 +557,18 @@ fn set_disposition_of(
     signal: OsSignal,
     disposition: Disposition,
 ) -> Result<(), SetError> {
-    apply(owner, signal, |owner| {
-        owner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .dispositions[signal.index()] = disposition;
-    })
+    apply(
+        owner,
+        signal,
+        disposition != Disposition::Default,
+        |owner| {
+            owner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .dispositions[signal.index()] = disposition;
+        },
+    )
 }
 
 #[cfg(test)]

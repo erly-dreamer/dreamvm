@@ -201,3 +201,17 @@ impl Drop for CaughtDispatch {
 pub fn in_caught_dispatch() -> bool {
     CAUGHT_DEPTH.with(|d| d.get() > 0)
 }
+
+/// Runs `f` inside a contained panic boundary and disposes of any caught
+/// panic payload without letting a panicking payload destructor escape.
+pub(crate) fn invoke_isolated(f: impl FnOnce()) {
+    let _caught = CaughtDispatch::new();
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        && let Err(secondary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(payload)))
+        && let Err(tertiary) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(secondary)))
+    {
+        std::mem::forget(tertiary);
+    }
+}

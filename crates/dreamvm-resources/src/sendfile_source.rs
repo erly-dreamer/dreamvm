@@ -27,8 +27,17 @@ pub enum SendfileSource {
 pub type SendfileSourceLookup = Arc<dyn Fn(ColdHandleId) -> Option<SendfileSource> + Send + Sync>;
 
 /// Encodes `id` as a `12`-byte immutable handle token for `prim_file:get_handle_nif/1`.
+///
+/// `id` must name a file resource (`ColdKind::Resource`): the token carries
+/// only the slot and generation, and
+/// [`decode_immutable_sendfile_handle`] answers a resource handle.
 #[must_use]
 pub fn encode_immutable_sendfile_handle(id: ColdHandleId) -> [u8; 12] {
+    debug_assert_eq!(
+        id.kind,
+        ColdKind::Resource,
+        "sendfile token names a file resource"
+    );
     let mut out = [0u8; 12];
     out[0..4].copy_from_slice(IMMUTABLE_SENDFILE_HANDLE_MAGIC);
     out[4..8].copy_from_slice(&id.slot_idx.to_be_bytes());
@@ -49,4 +58,31 @@ pub fn decode_immutable_sendfile_handle(bytes: &[u8]) -> Option<ColdHandleId> {
         generation,
         kind: ColdKind::Resource,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resource_token_round_trips() {
+        let id = ColdHandleId {
+            slot_idx: 7,
+            generation: 3,
+            kind: ColdKind::Resource,
+        };
+        let token = encode_immutable_sendfile_handle(id);
+        assert_eq!(decode_immutable_sendfile_handle(&token), Some(id));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "sendfile token names a file resource")]
+    fn a_non_resource_handle_is_refused() {
+        let _ = encode_immutable_sendfile_handle(ColdHandleId {
+            slot_idx: 7,
+            generation: 3,
+            kind: ColdKind::MagicRef,
+        });
+    }
 }
