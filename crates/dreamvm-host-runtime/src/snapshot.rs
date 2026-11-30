@@ -51,7 +51,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -371,6 +371,7 @@ pub struct PrevalidatedBootImage {
     export_redirect: Option<ExportRedirect>,
     boot_init: Option<RawWord>,
     literal_area_collector: Option<RawWord>,
+    system_logger: u64,
     init_args: Vec<(String, Vec<Vec<String>>)>,
     plain_args: Vec<String>,
     cold_descriptors: Vec<(ColdHandleId, BootColdDescriptor)>,
@@ -1029,6 +1030,7 @@ impl PrevalidatedBootImage {
         }
         write_opt_u64(out, self.boot_init.map(|w| w.0));
         write_opt_u64(out, self.literal_area_collector.map(|w| w.0));
+        write_u64(out, self.system_logger);
 
         write_u32(out, self.init_args.len() as u32);
         for (flag, groups) in &self.init_args {
@@ -1241,6 +1243,7 @@ impl PrevalidatedBootImage {
         };
         let boot_init = cur.read_opt_u64()?.map(RawWord);
         let literal_area_collector = cur.read_opt_u64()?.map(RawWord);
+        let system_logger = cur.read_u64()?;
 
         let ia_len = cur.read_len(8)?;
         let mut init_args = Vec::with_capacity(ia_len);
@@ -1327,6 +1330,7 @@ impl PrevalidatedBootImage {
             export_redirect,
             boot_init,
             literal_area_collector,
+            system_logger,
             init_args,
             plain_args,
             cold_descriptors,
@@ -1631,6 +1635,7 @@ impl VmIsolate {
             export_redirect: cs_snap.export_redirect,
             boot_init: cs_snap.boot_init,
             literal_area_collector: cs_snap.literal_area_collector,
+            system_logger: cs_snap.system_logger,
             init_args: cs_snap.init_args,
             plain_args: cs_snap.plain_args,
             cold_descriptors,
@@ -1855,6 +1860,7 @@ impl VmIsolate {
                 export_redirect: image.export_redirect.clone(),
                 boot_init: image.boot_init,
                 literal_area_collector: image.literal_area_collector,
+                system_logger: image.system_logger,
                 init_args: image.init_args.clone(),
                 plain_args: image.plain_args.clone(),
                 isolate_fresh_ics: is_isolate,
@@ -2975,8 +2981,9 @@ mod tests {
         write_u32(&mut envelope, fun_id);
         write_u32(&mut envelope, 0); // Fun module atom
         write_u32(&mut envelope, 0); // Lambdas
-        // Empty remaining collections, unset flags and options, and zero ETS next ID.
-        envelope.extend_from_slice(&[0; 5 * 4 + 7 + 3 * 4 + 8 + 3 * 4]);
+        // Empty remaining collections, unset flags and options, the default
+        // `system_logger`, and zero ETS next ID.
+        envelope.extend_from_slice(&[0; 5 * 4 + 7 + 8 + 3 * 4 + 8 + 3 * 4]);
         envelope
     }
 

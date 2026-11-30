@@ -2019,6 +2019,8 @@ pub struct CodeServerBootSnapshot {
     pub export_redirect: Option<ExportRedirect>,
     pub boot_init: Option<RawWord>,
     pub literal_area_collector: Option<RawWord>,
+    /// The raw `erlang:system_flag(system_logger, _)` setting (`0` for the default).
+    pub system_logger: u64,
     pub init_args: Vec<(String, Vec<Vec<String>>)>,
     pub plain_args: Vec<String>,
 }
@@ -2045,6 +2047,8 @@ pub struct CodeServerRestoreInput<'a> {
     pub export_redirect: Option<ExportRedirect>,
     pub boot_init: Option<RawWord>,
     pub literal_area_collector: Option<RawWord>,
+    /// The raw `erlang:system_flag(system_logger, _)` setting (`0` for the default).
+    pub system_logger: u64,
     pub init_args: Vec<(String, Vec<Vec<String>>)>,
     pub plain_args: Vec<String>,
     /// When `true`, clones every module with [`CodeModule::clone_with_fresh_ics`]

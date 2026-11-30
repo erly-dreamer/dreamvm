@@ -11767,20 +11767,7 @@ fn eval_system_info(
             }),
         ),
         "system_logger" => {
-            let logger_atom = RawWord::atom(atoms.intern("logger"));
-            let raw = env.code_server.map_or(0, |cs| {
-                cs.system_logger.load(core::sync::atomic::Ordering::Acquire)
-            });
-            if raw == 0 {
-                logger_atom
-            } else {
-                let w = RawWord(raw);
-                if w.as_pid().is_some() && kctx.is_some_and(|kc| !kc.dir.is_alive(w)) {
-                    logger_atom
-                } else {
-                    w
-                }
-            }
+            crate::emulator_log::system_logger_setting(env.code_server, atoms.intern("logger"))
         }
         "cpu_topology" => match used_cpu_topology(env) {
             Some(topo) => materialize_cpu_shape(env, &topo.to_term_shape()),
@@ -13894,7 +13881,7 @@ pub(crate) fn report_emulator_log(
         return;
     };
     let target = match env.code_server {
-        Some(cs) => crate::emulator_log::system_logger_target(cs, kctx.dir, atoms),
+        Some(cs) => crate::emulator_log::system_logger_target(cs, kctx.dir, atoms.intern("logger")),
         None => kctx.dir.whereis_name(atoms.intern("logger")),
     };
     let Some(target) = target else {

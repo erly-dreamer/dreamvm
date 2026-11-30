@@ -119,6 +119,11 @@ fn system_version_reports_live_scheduler_counts() {
 }
 
 #[test]
+fn system_logger_reads_back_an_exited_process() {
+    assert_holds("system_logger_readback");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");

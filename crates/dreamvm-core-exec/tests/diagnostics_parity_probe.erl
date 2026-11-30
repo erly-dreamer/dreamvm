@@ -3,7 +3,7 @@
 %% on. Each check returns `true`; the Rust driver runs every check on DREAM and
 %% on the pinned OTP.
 -export([error_args/0, backtrace_depth_cap/0, ets_count/0, system_version/0,
-         system_architecture/0]).
+         system_architecture/0, system_logger_readback/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -73,3 +73,12 @@ prefix(_, _) -> false.
 %% The build target, as an atom the driver compares across both runtimes.
 system_architecture() ->
     list_to_atom(erlang:system_info(system_architecture)).
+
+%% `system_logger` reads back the stored process even after it has exited.
+system_logger_readback() ->
+    {Dead, Ref} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Ref, process, Dead, _} -> ok end,
+    Old = erlang:system_flag(system_logger, Dead),
+    Dead = erlang:system_info(system_logger),
+    Dead = erlang:system_flag(system_logger, Old),
+    true.

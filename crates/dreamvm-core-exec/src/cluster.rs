@@ -12186,9 +12186,11 @@ impl SchedulerShard {
         let Some(Some(actor)) = self.slots.get(slot_idx as usize) else {
             return;
         };
-        let Some(logger) =
-            crate::emulator_log::system_logger_target(&self.code_server, &self.dir, &self.atoms)
-        else {
+        let Some(logger) = crate::emulator_log::system_logger_target(
+            &self.code_server,
+            &self.dir,
+            self.atoms.intern("logger"),
+        ) else {
             return;
         };
         let pid = actor.hot.pid;
@@ -12204,15 +12206,10 @@ impl SchedulerShard {
         let Some(group_leader) = self.detached_group_leader(slot_idx) else {
             return;
         };
-        let node = self
-            .dir
-            .subsystems()
-            .is_some_and(|s| s.dist_is_alive())
-            .then(|| RawWord::atom(self.dir.local_node_atom()));
         let payload = crate::emulator_log::uncaught_exception_report(
             pid,
             exit_value,
-            node,
+            self.alive_node_name(),
             &group_leader,
             &self.atoms,
         );
@@ -12252,6 +12249,14 @@ impl SchedulerShard {
         DetachedTerm::try_from_owner(&mut actor.exec.heap, word).ok()
     }
 
+    /// The node name an emulator report names, when distribution is alive.
+    fn alive_node_name(&self) -> Option<RawWord> {
+        self.dir
+            .subsystems()
+            .is_some_and(|s| s.dist_is_alive())
+            .then(|| RawWord::atom(self.dir.local_node_atom()))
+    }
+
     /// Logs OTP's `maximum heap size reached` report for a process its
     /// `max_heap_size` kills, when the setting's `error_logger` asks for it.
     fn report_max_heap_size_reached(&mut self, slot_idx: u32) {
@@ -12262,9 +12267,11 @@ impl SchedulerShard {
         let Some(setting) = cold.map(|c| c.max_heap).filter(|m| m.error_logger) else {
             return;
         };
-        let Some(logger) =
-            crate::emulator_log::system_logger_target(&self.code_server, &self.dir, &self.atoms)
-        else {
+        let Some(logger) = crate::emulator_log::system_logger_target(
+            &self.code_server,
+            &self.dir,
+            self.atoms.intern("logger"),
+        ) else {
             return;
         };
         let Some(group_leader) = self.detached_group_leader(slot_idx) else {
@@ -12274,8 +12281,13 @@ impl SchedulerShard {
             return;
         };
         let from = actor.hot.pid;
-        let payload =
-            crate::emulator_log::max_heap_size_report(actor, setting, &group_leader, &self.atoms);
+        let payload = crate::emulator_log::max_heap_size_report(
+            actor,
+            setting,
+            self.alive_node_name(),
+            &group_leader,
+            &self.atoms,
+        );
         self.route_signal(logger, SignalEnvelope::Message { from, payload });
     }
 

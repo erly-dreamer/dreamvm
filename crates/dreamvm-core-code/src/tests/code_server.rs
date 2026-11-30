@@ -162,6 +162,9 @@ fn boot_restore_owns_the_captured_slot_epoch() {
     template_epoch
         .counter
         .store(captured_epoch, Ordering::Release);
+    // The boot image keeps the `system_logger` setting a booted logger chose.
+    let logger = RawWord::local_pid(0, 0, 9).0;
+    server.system_logger.store(logger, Ordering::Release);
     let snapshot = server.export_boot_snapshot();
     assert_eq!(snapshot.slots[0].epoch, captured_epoch);
     assert_eq!(template_epoch.bump(), u64::MAX);
@@ -189,6 +192,7 @@ fn boot_restore_owns_the_captured_slot_epoch() {
             export_redirect: snapshot.export_redirect,
             boot_init: snapshot.boot_init,
             literal_area_collector: snapshot.literal_area_collector,
+            system_logger: snapshot.system_logger,
             init_args: snapshot.init_args,
             plain_args: snapshot.plain_args,
             isolate_fresh_ics: false,
@@ -197,6 +201,7 @@ fn boot_restore_owns_the_captured_slot_epoch() {
         |_| None,
     );
     assert_eq!(restored.module_epoch_of(name), captured_epoch);
+    assert_eq!(restored.system_logger.load(Ordering::Acquire), logger);
     let slot = &restored.slots[&name];
     assert!(!Arc::ptr_eq(&slot.epoch, template_epoch));
     for (id, code) in slot.curr.iter().chain(&slot.old) {

@@ -24,7 +24,7 @@ use dreamvm_core_heap::literal_pool::LiteralSnapshot;
 use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
 use dreamvm_resources::core_resource::CoreResourceOwnerRegistry;
 
-/// Finds the process `erlang:system_logger/1` names.
+/// Finds the process emulator reports go to (`erlang:system_flag(system_logger, _)`).
 pub type SystemLoggerLookup = Arc<dyn Fn() -> Option<RawWord> + Send + Sync>;
 
 /// Returns the VM's current global literal-pool snapshot (`SPACE_LITERAL`).
@@ -46,7 +46,7 @@ pub struct DistributionParts {
     pub literal_resolver: SharedLiteralResolver,
     /// Records a received external fun in the VM's export table.
     pub export_stub_maker: SharedExportStubMaker,
-    /// Finds the process `erlang:system_logger/1` names.
+    /// Finds the process emulator reports go to (`erlang:system_flag(system_logger, _)`).
     pub system_logger: SystemLoggerLookup,
     /// The Tokio runtime the VM's network work runs on.
     pub tokio: tokio::runtime::Handle,
@@ -219,8 +219,8 @@ pub fn literal_resolver(code: CodeServerView) -> SharedLiteralResolver {
     Arc::new(move || code.current().global_literals())
 }
 
-/// The process `erlang:system_logger/1` names: the registered `logger` unless
-/// BEAM code chose another.
+/// The process emulator reports go to, as the VM's own reports choose it
+/// ([`dreamvm_core_exec::system_logger_target`]).
 #[cfg(feature = "beam-core")]
 #[must_use]
 pub fn system_logger(
@@ -229,14 +229,7 @@ pub fn system_logger(
     atoms: &AtomTable,
 ) -> SystemLoggerLookup {
     let logger_atom = atoms.intern("logger");
-    Arc::new(move || {
-        let configured = code.current().system_logger.load(Ordering::Acquire);
-        match RawWord(configured) {
-            _ if configured == 0 => dir.whereis_name(logger_atom),
-            w if w.as_pid().is_some() => Some(w),
-            w => w.as_atom().and_then(|name| dir.whereis_name(name)),
-        }
-    })
+    Arc::new(move || dreamvm_core_exec::system_logger_target(&code.current(), &dir, logger_atom))
 }
 
 /// Stages an export stub in `code`'s export table for `m:f/arity` (atom indices) that no

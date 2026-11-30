@@ -4566,6 +4566,10 @@ impl CodeServer {
             export_redirect: self.shared.export_redirect.get().cloned(),
             boot_init: self.shared.boot_init.get().copied(),
             literal_area_collector: self.shared.literal_area_collector.get().copied(),
+            system_logger: self
+                .shared
+                .system_logger
+                .load(core::sync::atomic::Ordering::Acquire),
             init_args: self.all_init_args(),
             plain_args: self.plain_init_args(),
         }
@@ -4730,7 +4734,7 @@ impl CodeServer {
                 scheduler_bind_type: core::sync::atomic::AtomicU8::new(0),
                 outstanding_system_requests_limit: core::sync::atomic::AtomicUsize::new(0),
                 available_internal_state: core::sync::atomic::AtomicBool::new(false),
-                system_logger: AtomicU64::new(0),
+                system_logger: AtomicU64::new(input.system_logger),
                 boot_init,
                 literal_area_collector,
                 defined_cpu_topology: std::sync::RwLock::new(None),

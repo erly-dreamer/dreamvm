@@ -141,6 +141,14 @@ fn incident_info_selects_latest_and_by_id() {
 }
 
 #[test]
+fn emulator_reports_fall_back_from_an_exited_system_logger() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "system_logger_fallback", &[]);
+    sim.run_until_quiescent(1_000, 2_000);
+    assert_true(&sim, pid);
+}
+
+#[test]
 fn debugger_text_limit_matches_for_binary_and_charlist() {
     let mut sim = sim();
     let pid = sim.spawn_beam_mfa(MODULE, "debug_labels", &[]);

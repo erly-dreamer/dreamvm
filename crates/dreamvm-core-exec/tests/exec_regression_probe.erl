@@ -6,7 +6,8 @@
          load_after_refusal/1, dead_send_context/1, unknown_lineage_sender/0,
          inspect_foreign_telemetry/1, wait/0, fault_with_pid/0,
          port_command_force_live_pid/0, exits/0,
-         context_round_trip/0, arm_context_options/0, incident_lookup/0]).
+         context_round_trip/0, arm_context_options/0, incident_lookup/0,
+         system_logger_fallback/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -162,4 +163,19 @@ incident_lookup() ->
     {ok, #{incident_id := Id}} = dreamvm:incident_info(Id),
     {error, not_found} = dreamvm:incident_info(Id + 1000),
     {ok, [_ | _]} = dreamvm:incident_info(all),
+    true.
+
+%% An emulator report for a `system_logger` process that has exited goes to
+%% the registered `logger`, and the setting becomes `logger` (OTP's system
+%% message dispatcher in `erl_trace.c`).
+system_logger_fallback() ->
+    {Dead, DeadRef} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', DeadRef, process, Dead, _} -> ok end,
+    true = register(logger, self()),
+    _ = erlang:system_flag(system_logger, Dead),
+    Dead = erlang:system_info(system_logger),
+    {Pid, Ref} = spawn_monitor(fun() -> erlang:error(fallback_probe) end),
+    receive {'DOWN', Ref, process, Pid, _} -> ok end,
+    receive {log, error, _, _, #{pid := Pid}} -> ok after 1000 -> error(no_report) end,
+    logger = erlang:system_info(system_logger),
     true.

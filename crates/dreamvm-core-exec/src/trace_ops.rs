@@ -5901,21 +5901,14 @@ fn eval_system_flag(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
-            let prev_raw = env.code_server.map_or(0, |cs| {
+            let previous = env.code_server.map_or(0, |cs| {
                 cs.system_logger
                     .swap(val_w.0, core::sync::atomic::Ordering::AcqRel)
             });
-            let prev_w = if prev_raw == 0 {
-                logger_atom
-            } else {
-                let w = RawWord(prev_raw);
-                if w.as_pid().is_some() && !kctx.dir.is_alive(w) {
-                    logger_atom
-                } else {
-                    w
-                }
-            };
-            Some(Ok(prev_w))
+            Some(Ok(match previous {
+                0 => logger_atom,
+                raw => RawWord(raw),
+            }))
         }
         "cpu_topology" => {
             crate::beam_ops::report_emulator_log(
