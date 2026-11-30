@@ -2342,7 +2342,7 @@ mod cluster_sdk_tests {
     }
 
     /// Enabling cluster routing fails cleanly when its endpoint cannot start: grains stay
-    /// unclustered and the quorum keeps its voter counts.
+    /// unclustered with the quorum and ring view they had, and a later attempt succeeds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_cluster_enable_leaves_grains_unclustered() {
         use dreamvm::prelude::atom;
@@ -2356,13 +2356,14 @@ mod cluster_sdk_tests {
         .await
         .expect("start VmCluster");
         let member = cluster.member(&local).unwrap();
-        // Another process already holds the name the grain endpoint registers.
+        // Another process holds the name the grain endpoint registers until it is released.
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
         member
             .node()
             .spawn_process(
-                ProcessSpec::async_task(|mut ctx| async move {
+                ProcessSpec::async_task(move |mut ctx| async move {
                     ctx.ready();
-                    while ctx.recv::<u64>().await.is_some() {}
+                    let _ = released.await;
                     Ok(())
                 })
                 .registered(atom("__dreamvm_grain_dist")),
@@ -2370,7 +2371,7 @@ mod cluster_sdk_tests {
             .await
             .expect("squat the endpoint name");
         let host = member.node().grain_host();
-        let voters = host.quorum().voters();
+        let ring_view = host.refresh_connected_ring_members().await;
 
         assert!(
             enable_cluster_grains(member, [local.clone(), absent])
@@ -2378,8 +2379,25 @@ mod cluster_sdk_tests {
                 .is_err()
         );
         assert!(host.cluster_coordinator().is_none());
-        assert_eq!(host.quorum().voters(), voters);
+        assert_eq!(host.refresh_connected_ring_members().await, ring_view);
         assert!(host.quorum().has_quorum());
+
+        release.send(()).expect("release the name");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let coord = loop {
+            match enable_cluster_grains(member, [local.clone()]).await {
+                Ok(coord) => break coord,
+                Err(err) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "enable never succeeded: {err:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(Arc::ptr_eq(
+            &coord,
+            &host.cluster_coordinator().expect("coordinator")
+        ));
     }
 
     /// The target confirms a move only once the grain has activated there.

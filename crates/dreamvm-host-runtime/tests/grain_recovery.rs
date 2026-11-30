@@ -3588,15 +3588,17 @@ mod async_lifecycle {
             })
         };
         HOOK_ENTERED.notified().await;
-        let queued = {
-            let grain = grain.clone();
-            tokio::spawn(async move { grain.call(2).await })
-        };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The call's first poll puts it in the grain's mailbox and leaves it waiting there.
+        let mut queued = Box::pin(grain.call(2));
+        let waiting = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(queued.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(waiting, "the call is queued behind the passivation hook");
         HOOK_RELEASE.notify_one();
 
         assert_eq!(passivating.await.expect("join"), Err(hook_error()));
-        assert_eq!(queued.await.expect("join"), Err(hook_error()));
+        assert_eq!(queued.await, Err(hook_error()));
     }
 
     /// Async grains report the turns they completed in the live hot-grain list.

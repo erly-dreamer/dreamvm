@@ -384,6 +384,18 @@ pub(crate) struct BeamGrainActor {
     last_active_mono_ms: AtomicU64,
 }
 
+impl BeamGrainActor {
+    /// Whether this activation still runs turns itself, rather than having stopped or
+    /// passed its mail on to a later activation.
+    pub(crate) fn takes_turns(&self) -> bool {
+        if self.zombie_killed.load(Ordering::Acquire) {
+            return false;
+        }
+        let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.boot_abort_err.is_none() && cell.forwarding.is_active()
+    }
+}
+
 type BeamWorkerPoolEntry = (StatelessWorkerPool, Vec<Arc<BeamGrainActor>>);
 
 pub(crate) struct BeamGrainState {
@@ -1571,12 +1583,8 @@ impl GrainHost {
         // The live resident, after retiring one that can no longer take turns.
         let live_resident = |residents: &mut HashMap<GrainKey, Arc<BeamGrainActor>>| {
             let existing = residents.get(key)?;
-            if dir.is_alive(existing.pid) && !existing.zombie_killed.load(Ordering::Acquire) {
-                let cell = existing.cell.lock().unwrap_or_else(PoisonError::into_inner);
-                if cell.boot_abort_err.is_none() && cell.forwarding.is_active() {
-                    drop(cell);
-                    return Some(Arc::clone(existing));
-                }
+            if dir.is_alive(existing.pid) && existing.takes_turns() {
+                return Some(Arc::clone(existing));
             }
             residents.remove(key);
             self.directory().invalidate(key);
@@ -5247,14 +5255,14 @@ fn impl_actor_mark_ready<'call>(
     let Some(actor) = host.beam.actor_for_token(tok_i64 as u64) else {
         return env.ret_atom_str("ok");
     };
-    let queued = {
-        let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
-        cell.ready = true;
-        core::mem::take(&mut cell.pre_ready_env_ids)
-    };
-    for (cid, eid) in queued {
+    // The envelopes queued before the actor was ready are signalled while the cell stays
+    // locked: a call admitted once `ready` is set cannot signal ahead of them.
+    let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+    for (cid, eid) in core::mem::take(&mut cell.pre_ready_env_ids) {
         deliver_env_signal_to_actor(&atoms, &dir, actor.pid, cid, eid);
     }
+    cell.ready = true;
+    drop(cell);
     env.ret_atom_str("ok")
 }
 

@@ -9039,46 +9039,17 @@ impl GrainHost {
             return Ok(coord);
         }
 
-        let local_name = core_node.local_name();
-        let local_creation = core_node.creation();
-        let local_slot = cluster_node_slot(&local_name);
-        let local_member = RingMember::new(local_name, local_creation, local_slot);
-        let now_ms = current_epoch_ms();
-        // Restored if the endpoint cannot start: the coordinator changes both.
-        let (prior_voters, prior_live) = self.quorum.voters();
-        let prior_view = self.arbiter.ring_view_epoch();
-        let coord = Arc::new(ClusterGrainCoordinator::with_shared_state(
-            local_member,
-            configured_voters,
-            now_ms,
-            Arc::clone(&self.directory),
-            Arc::clone(&self.quorum),
-            Arc::clone(&self.semaphore),
-        ));
-        coord.set_lease_ttl(self.min_registered_lease_ttl());
-        self.arbiter.set_ring_view_epoch(coord.ring_view_epoch());
-
-        let cs = Arc::new(ClusterHostState {
-            sdk_node: sdk_node.clone(),
-            core_node,
-            coord: Arc::clone(&coord),
-            pending_rpcs: Mutex::new(HashMap::new()),
-            forwarded_call_waiters: Mutex::new(HashMap::new()),
-            incoming_handoffs: Mutex::new(HashMap::new()),
-            handoff_hints: Mutex::new(HashMap::new()),
-            lease_ticker_started: AtomicBool::new(false),
-        });
-        *self
-            .cluster_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cs));
-
+        // The endpoint is admitted first and serves once routing is published; until then
+        // its mail waits in order. A refused or cancelled spawn publishes nothing.
+        let (published_tx, published_rx) = tokio::sync::oneshot::channel::<Arc<ClusterHostState>>();
         let host_for_proc = Arc::clone(self);
-        let cs_for_proc = Arc::clone(&cs);
-        let endpoint = sdk_node
+        sdk_node
             .spawn_process(
                 crate::ProcessSpec::async_task(move |mut ctx| async move {
                     ctx.ready();
+                    let Ok(cs_for_proc) = published_rx.await else {
+                        return Ok(());
+                    };
                     while let Some(delivery) = ctx.recv::<(u8, u64, String, Bytes)>().await {
                         let crate::Delivery::Info((kind, rpc_id, from_node_str, body)) = delivery
                         else {
@@ -9180,21 +9151,43 @@ impl GrainHost {
                 })
                 .registered(Atom::known(GRAIN_DIST_PROC_NAME)),
             )
-            .await;
-        if let Err(e) = endpoint {
-            *self
-                .cluster_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
-            self.quorum.set_voters(prior_voters, prior_live);
-            self.arbiter.set_ring_view_epoch(prior_view);
-            return Err(GrainError::HandoffFailed(format!(
-                "spawn grain_dist daemon failed: {e}"
-            )));
-        }
+            .await
+            .map_err(|e| {
+                GrainError::HandoffFailed(format!("spawn grain_dist daemon failed: {e}"))
+            })?;
+
+        let local_name = core_node.local_name();
+        let local_creation = core_node.creation();
+        let local_slot = cluster_node_slot(&local_name);
+        let local_member = RingMember::new(local_name, local_creation, local_slot);
+        let coord = Arc::new(ClusterGrainCoordinator::with_shared_state(
+            local_member,
+            configured_voters,
+            current_epoch_ms(),
+            Arc::clone(&self.directory),
+            Arc::clone(&self.quorum),
+            Arc::clone(&self.semaphore),
+        ));
+        coord.set_lease_ttl(self.min_registered_lease_ttl());
+        self.arbiter.set_ring_view_epoch(coord.ring_view_epoch());
+        let cs = Arc::new(ClusterHostState {
+            sdk_node: sdk_node.clone(),
+            core_node,
+            coord: Arc::clone(&coord),
+            pending_rpcs: Mutex::new(HashMap::new()),
+            forwarded_call_waiters: Mutex::new(HashMap::new()),
+            incoming_handoffs: Mutex::new(HashMap::new()),
+            handoff_hints: Mutex::new(HashMap::new()),
+            lease_ticker_started: AtomicBool::new(false),
+        });
+        *self
+            .cluster_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&cs));
+        let _ = published_tx.send(Arc::clone(&cs));
+        Self::spawn_cluster_lease_ticker(self, &cs);
 
         self.refresh_connected_ring_members().await;
-        Self::spawn_cluster_lease_ticker(self, &cs);
         Ok(coord)
     }
 
@@ -9578,8 +9571,11 @@ impl GrainHost {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .get(&key)
+                            // An activation that no longer takes turns would hand the call
+                            // to its successor, whose identity this reply cannot name.
                             .and_then(|a| {
-                                (a.epoch.as_u64() >= expected_epoch).then_some(Arc::clone(a))
+                                (a.epoch.as_u64() >= expected_epoch && a.takes_turns())
+                                    .then_some(Arc::clone(a))
                             });
                         if let Some(actor) = local_beam {
                             let schema = actor.options.schema;

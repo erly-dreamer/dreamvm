@@ -3702,19 +3702,25 @@ handle_reminder(_Reminder, S) -> {ok, S}.
 register() ->
     dreamvm_grain:register_type(activation_probe, #{durability => journal}).
 
+%% A failed activation keeps no process slot reserved.
 unreadable() ->
+    Before = erlang:system_info(process_count),
     {error, {storage_error, _}} = dreamvm_grain:call({activation_probe, <<"bad">>}, read),
+    Before = erlang:system_info(process_count),
     ok.
 
 arm_wide() -> dreamvm_grain:call({activation_probe, <<"wide">>}, arm_wide).
 "#;
 
 /// An activation whose stored journal cannot be replayed fails without leaving its
-/// directory entry behind, and BEAM reminders accept due times above the signed 64-bit
-/// range like stored and Rust reminders do.
+/// directory entry, a reserved process slot or a second copy of its stored reminder
+/// behind, and BEAM reminders accept due times above the signed 64-bit range like stored
+/// and Rust reminders do.
 #[test]
 fn beam_activation_failure_and_wide_reminder_due_times() {
-    use dreamvm_core_actor::grain::{GrainStorageAdapter, JournalRecord};
+    use dreamvm_core_actor::grain::{
+        GrainStorageAdapter, JournalRecord, ReminderId, ReminderRecord, ReminderSchedule,
+    };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let ebin = compile_erl_batch(tmp.path(), &[("activation_probe", ACTIVATION_PROBE_ERL)]);
@@ -3734,15 +3740,31 @@ fn beam_activation_failure_and_wide_reminder_due_times() {
             }],
         )
         .expect("seed journal");
+    store
+        .put_reminder(
+            &bad,
+            loaded.epoch,
+            &ReminderRecord {
+                reminder_id: ReminderId(1),
+                name: "later".into(),
+                schedule: ReminderSchedule::OneShot {
+                    due_epoch_ms: u64::MAX,
+                },
+                payload: Vec::new(),
+            },
+        )
+        .expect("seed reminder");
     host.set_default_store(store);
     assert_eval_ok(&mut vm, "activation_probe", "register");
+    assert_eq!(host.info().active_reminders, 1);
 
     assert_eval_ok(&mut vm, "activation_probe", "unreadable");
     assert_eq!(host.directory().lookup(&bad), None);
     assert_eval_ok(&mut vm, "activation_probe", "unreadable");
+    assert_eq!(host.info().active_reminders, 1);
 
     assert_eval_ok(&mut vm, "activation_probe", "arm_wide");
-    assert_eq!(host.info().active_reminders, 2);
+    assert_eq!(host.info().active_reminders, 3);
 }
 
 /// A storage adapter that reads host statistics while it lists a grain's branches.
