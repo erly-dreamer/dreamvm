@@ -1729,6 +1729,11 @@ fn unquote_atom(inner: &str) -> Result<String, String> {
         .map_err(|_| "cannot allocate CLI argument parser storage".to_owned())?;
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            return Err(format!(
+                "quoted atom '{inner}' has an unescaped quote; write \\' for a literal quote"
+            ));
+        }
         if ch != '\\' {
             name.push(ch);
             continue;
@@ -1898,6 +1903,7 @@ pub(crate) fn logging_file_target(
 #[cfg(feature = "beam-std")]
 fn resolve_run_target(
     arg: &Path,
+    module: &str,
     path: &dreamvm_core_code::CodePath,
 ) -> Option<(RunTarget, PathBuf)> {
     if arg.is_file() {
@@ -1905,11 +1911,20 @@ fn resolve_run_target(
     }
     // A path with directories names a file that is not there; only a bare
     // `name` or `name.beam` is looked up on the code path.
-    if arg.parent().is_some_and(|dir| !dir.as_os_str().is_empty()) {
+    let label = arg.to_str()?;
+    if label.contains(std::path::is_separator) {
         return None;
     }
-    let label = arg.to_str()?;
-    resolve_run_module(label.strip_suffix(".beam").unwrap_or(label), path)
+    let stripped = label.strip_suffix(".beam").unwrap_or(label);
+    // A label that is the MFA's module is that module, dots and all.
+    let order = if label == module {
+        [label, stripped]
+    } else {
+        [stripped, label]
+    };
+    order
+        .into_iter()
+        .find_map(|name| resolve_run_module(name, path))
 }
 
 #[cfg(feature = "beam-std")]
@@ -2028,7 +2043,7 @@ pub(crate) fn cmd_run(
     code_sources.bundle.register_archives(&mut code_path);
 
     let resolved_target = match &target {
-        Some(path) => resolve_run_target(path, &code_path),
+        Some(path) => resolve_run_target(path, &module, &code_path),
         None => resolve_run_module(&module, &code_path),
     };
     let Some((run_target, resolved)) = resolved_target else {
@@ -2146,18 +2161,20 @@ fn chunk_summary(parsed: &erly_beam::ParsedBeam<'_>) -> Result<String, String> {
         "ImpT: {} imports",
         parsed.imports().map_err(table_error)?.len()
     );
-    let locals = parsed.locals().map_err(table_error)?;
-    if !locals.is_empty() {
+    // An empty optional chunk counts as absent, as it does for loading.
+    let present = |id: &[u8; 4]| parsed.chunk(id).is_some_and(|chunk| !chunk.data.is_empty());
+    if present(b"LocT") {
+        let locals = parsed.locals().map_err(table_error)?;
         let _ = writeln!(out, "LocT: {} locals", locals.len());
     }
-    if let Some(literals) = parsed.literals() {
+    if present(b"LitT")
+        && let Some(literals) = parsed.literals()
+    {
         let literals = literals.map_err(table_error)?;
-        if !literals.is_empty() {
-            let _ = writeln!(out, "LitT: {} literals", literals.len());
-        }
+        let _ = writeln!(out, "LitT: {} literals", literals.len());
     }
     for (id, label) in [(b"Line", "Line"), (b"Attr", "Attr")] {
-        if parsed.chunk(id).is_some() {
+        if present(id) {
             let _ = writeln!(out, "{label}: present");
         }
     }
@@ -3500,6 +3517,7 @@ mod unit_tests {
         assert_eq!(parse_one(r"'it\'s'").unwrap(), atom("it's"));
         assert_eq!(parse_one(r"'a\\b'").unwrap(), atom("a\\b"));
         assert!(parse_one(r"'a\nb'").is_err());
+        assert!(parse_one("'a'b'").is_err());
         assert!(parse_one(r"'a\'").is_err());
     }
 
@@ -3522,16 +3540,21 @@ mod unit_tests {
     fn run_target_keeps_dotted_module_names_and_explicit_paths() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("my.mod.beam"), b"").unwrap();
+        std::fs::write(dir.path().join("probe.beam.beam"), b"").unwrap();
+        std::fs::write(dir.path().join("plain.beam"), b"").unwrap();
         let path = build_code_path(vec![dir.path().to_path_buf()], Vec::new());
-        assert!(matches!(
-            resolve_run_target(Path::new("my.mod"), &path),
-            Some((RunTarget::Module(_), _))
-        ));
-        assert!(matches!(
-            resolve_run_target(Path::new("my.mod.beam"), &path),
-            Some((RunTarget::Module(_), _))
-        ));
-        assert!(resolve_run_target(Path::new("nowhere/my.mod.beam"), &path).is_none());
+        let resolves = |arg: &str, module: &str| {
+            matches!(
+                resolve_run_target(Path::new(arg), module, &path),
+                Some((RunTarget::Module(_), _))
+            )
+        };
+        assert!(resolves("my.mod", "my.mod"));
+        assert!(resolves("my.mod.beam", "my.mod"));
+        assert!(resolves("probe.beam", "probe.beam"));
+        assert!(resolves("plain.beam", "plain"));
+        assert!(resolve_run_target(Path::new("nowhere/my.mod.beam"), "my.mod", &path).is_none());
+        assert!(resolve_run_target(Path::new("plain/"), "plain", &path).is_none());
     }
 
     #[test]
@@ -3617,6 +3640,39 @@ mod unit_tests {
         assert!(summary.starts_with("Module: factorial\n"), "{summary}");
         assert!(summary.contains("\nExpT: "), "{summary}");
         assert!(summary.lines().last().unwrap().starts_with("MD5: "));
+    }
+
+    #[test]
+    fn chunk_summary_ignores_empty_optional_chunks_and_unloadable_code() {
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("factorial");
+        let mut chunks = erly_beam::ParsedBeam::parse(bytes).unwrap().to_chunks();
+        chunks.retain(|chunk| &chunk.id != b"LocT" && &chunk.id != b"LitT");
+        for id in [*b"LocT", *b"LitT"] {
+            chunks.push(erly_beam::Chunk {
+                id,
+                data: Vec::new(),
+            });
+        }
+        let code = chunks
+            .iter_mut()
+            .find(|chunk| &chunk.id == b"Code")
+            .unwrap();
+        for byte in &mut code.data[20..] {
+            *byte = 0xff;
+        }
+        let rewritten = erly_beam::encode_chunks(&chunks).unwrap();
+
+        let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
+        assert!(
+            dreamvm_core_code::beam_loader::load_beam_module(&rewritten, &atoms).is_err(),
+            "the rewritten module must fail executable admission"
+        );
+        let parsed = erly_beam::ParsedBeam::parse(&rewritten).unwrap();
+        let summary = chunk_summary(&parsed).unwrap();
+        assert!(
+            !summary.contains("LocT") && !summary.contains("LitT"),
+            "{summary}"
+        );
     }
 
     #[test]
