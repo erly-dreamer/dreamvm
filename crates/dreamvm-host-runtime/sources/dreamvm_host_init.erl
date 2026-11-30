@@ -199,30 +199,39 @@ shutdown_kernel_pid(Pid, BootPid, Deadline, State) ->
 %% init.erl's shutdown_loop/4: a process on its way out may still ask init
 %% something, so requests are answered while it is awaited. Another stop
 %% request changes nothing. Boot and shutdown requests from the host wait
-%% for the loop.
+%% for the loop. Once the deadline passes, the process is killed even while
+%% requests keep arriving.
 shutdown_wait(Pid, Ref, Deadline, State) ->
-    Remaining = case Deadline of
-                    infinity -> infinity;
-                    _ -> max(0, Deadline - erlang:monotonic_time(millisecond))
-                end,
-    receive
-        {'DOWN', Ref, process, Pid, _} ->
-            {ok, State};
-        {stop, _} ->
-            shutdown_wait(Pid, Ref, Deadline, State);
-        {From, Request} when is_pid(From),
-                              (not is_tuple(Request) orelse
-                               (element(1, Request) =/= boot andalso
-                                element(1, Request) =/= shutdown)) ->
-            shutdown_wait(Pid, Ref, Deadline, handle(From, Request, State));
-        Io when element(1, Io) =:= io_request ->
-            forward_io(Io),
-            shutdown_wait(Pid, Ref, Deadline, State)
-    after Remaining ->
-        erlang:demonitor(Ref, [flush]),
-        exit(Pid, kill),
-        {timeout, State}
+    case remaining(Deadline) of
+        0 ->
+            receive
+                {'DOWN', Ref, process, Pid, _} -> {ok, State}
+            after 0 ->
+                erlang:demonitor(Ref, [flush]),
+                exit(Pid, kill),
+                {timeout, State}
+            end;
+        Remaining ->
+            receive
+                {'DOWN', Ref, process, Pid, _} ->
+                    {ok, State};
+                {stop, _} ->
+                    shutdown_wait(Pid, Ref, Deadline, State);
+                {From, Request} when is_pid(From),
+                                      (not is_tuple(Request) orelse
+                                       (element(1, Request) =/= boot andalso
+                                        element(1, Request) =/= shutdown)) ->
+                    shutdown_wait(Pid, Ref, Deadline, handle(From, Request, State));
+                Io when element(1, Io) =:= io_request ->
+                    forward_io(Io),
+                    shutdown_wait(Pid, Ref, Deadline, State)
+            after Remaining ->
+                shutdown_wait(Pid, Ref, Deadline, State)
+            end
     end.
+
+remaining(infinity) -> infinity;
+remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 %% init.erl's make_permanent/4: `false` keeps a flag, a file name replaces it.
 set_flags([], Flags) ->

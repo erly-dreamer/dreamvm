@@ -241,7 +241,8 @@ stop(_State) ->
 
 const HOST_INIT_PROBE: &str = r#"-module(host_init_probe).
 -export([second_start/0, malformed_boot/0, overlapping_boot/0, killed_boot/0,
-         kill_self/0, stubborn_shutdown/1, stub/2, asking_shutdown/0, asker/2]).
+         kill_self/0, stubborn_shutdown/1, stub/2, asking_shutdown/0, asker/2,
+         flooded_shutdown/1]).
 
 second_start() ->
     Init = whereis(init),
@@ -273,6 +274,15 @@ kill_self() ->
 stubborn_shutdown(Timeout) ->
     ok = dreamvm_host_init:boot([{kernel_process, stubborn, {host_init_probe, stub, [stubborn, never]}},
                                  {kernel_process, slow, {host_init_probe, stub, [slow, 600]}}]),
+    Start = erlang:monotonic_time(millisecond),
+    Result = dreamvm_host_init:shutdown(Timeout),
+    {Result, erlang:monotonic_time(millisecond) - Start}.
+
+%% A kernel process that never stops while another process keeps asking init
+%% for its status.
+flooded_shutdown(Timeout) ->
+    ok = dreamvm_host_init:boot([{kernel_process, stubborn, {host_init_probe, stub, [stubborn, never]}}]),
+    spawn(fun Flood() -> init ! {self(), get_status}, Flood() end),
     Start = erlang:monotonic_time(millisecond),
     Result = dreamvm_host_init:shutdown(Timeout),
     {Result, erlang:monotonic_time(millisecond) - Start}.
@@ -406,5 +416,27 @@ fn init_answers_requests_while_it_shuts_the_kernel_down() {
     assert_eq!(result, atom("ok"));
     assert_eq!(status, (atom("stopping"), atom("started")));
     assert_eq!(argument, atom("error"));
+    let _ = vm.stop_blocking();
+}
+
+/// Requests that keep arriving while init waits for a kernel process do not hold the
+/// shutdown past its deadline.
+#[test]
+fn init_shutdown_deadline_holds_under_continuous_requests() {
+    let vm = probe_vm();
+    let (result, elapsed_ms): (Atom, i64) = vm
+        .node()
+        .eval_blocking(
+            "host_init_probe",
+            "flooded_shutdown",
+            &[OwnedTerm::from_i64(300)],
+            TIMEOUT,
+        )
+        .expect("shutdown returns at its deadline");
+    assert_eq!(result, atom("timeout"));
+    assert!(
+        elapsed_ms >= 300,
+        "the shutdown ended early, after {elapsed_ms} ms"
+    );
     let _ = vm.stop_blocking();
 }
