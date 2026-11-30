@@ -52,156 +52,18 @@ name = "profile.tprof_test.exs"
 "Mix.Tasks.Profile.TprofTest: test warmup" = "ok"
 
 [suite.dream]
-"Mix.Tasks.Profile.TprofTest: test .profile/2 returns the return value of the function call" = "failed"
+"Mix.Tasks.Profile.TprofTest: test .profile/2 returns the return value of the function call" = "ok"
 "Mix.Tasks.Profile.TprofTest: test Module matching" = "ok"
 "Mix.Tasks.Profile.TprofTest: test Module.function matching" = "ok"
 "Mix.Tasks.Profile.TprofTest: test Module.function/arity matching" = "ok"
-"Mix.Tasks.Profile.TprofTest: test aggregates totals over all processes" = "failed"
-"Mix.Tasks.Profile.TprofTest: test errors on incompatible options" = "failed"
+"Mix.Tasks.Profile.TprofTest: test aggregates totals over all processes" = "ok"
+"Mix.Tasks.Profile.TprofTest: test errors on incompatible options" = "ok"
 "Mix.Tasks.Profile.TprofTest: test errors on missing files" = "ok"
-"Mix.Tasks.Profile.TprofTest: test filters based on calls count" = "failed"
-"Mix.Tasks.Profile.TprofTest: test filters based on memory" = "failed"
-"Mix.Tasks.Profile.TprofTest: test profiles evaluated expression" = "failed"
-"Mix.Tasks.Profile.TprofTest: test profiles evaluated expression in multiple processes" = "failed"
-"Mix.Tasks.Profile.TprofTest: test profiles the script" = "failed"
-"Mix.Tasks.Profile.TprofTest: test sorts based on calls count" = "failed"
-"Mix.Tasks.Profile.TprofTest: test sorts based on memory usage" = "failed"
-"Mix.Tasks.Profile.TprofTest: test warmup" = "failed"
-
-# Classify each of these: ADDRESS / DEFERRED / OUT-OF-DOMAIN.
-# `absent` means that engine never ran the case at all.
-#
-# A row whose `otp` and `dream` verdicts READ THE SAME is a case both
-# engines failed, or both skipped, for two different reasons --
-# `otp_reason` and `dream_reason` are the two answers. Same verdict is
-# not agreement: `{undef,...}` where the reference says
-# `{badmatch,{error,timeout}}` is a DREAM gap wearing a matching
-# verdict.
-#
-# Reasons are normalised before they are compared and recorded: pids,
-# refs, ports, funs, filesystem paths and node names are replaced by
-# their class, because the harness varies those between the two runs by
-# construction. Everything else is the engine speaking and is kept. A
-# reason ending in ` ...` is cut for length; the comparison used the
-# whole text.
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test .profile/2 returns the return value of the function call"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test aggregates totals over all processes"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test errors on incompatible options"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test filters based on calls count"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test filters based on memory"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test profiles evaluated expression"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test profiles evaluated expression in multiple processes"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test profiles the script"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test sorts based on calls count"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test sorts based on memory usage"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
-
-[[suite.divergence]]
-case = "Mix.Tasks.Profile.TprofTest: test warmup"
-otp = "ok"
-dream = "failed"
-classification = "ADDRESS"
-note = """
-eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-"""
+"Mix.Tasks.Profile.TprofTest: test filters based on calls count" = "ok"
+"Mix.Tasks.Profile.TprofTest: test filters based on memory" = "ok"
+"Mix.Tasks.Profile.TprofTest: test profiles evaluated expression" = "ok"
+"Mix.Tasks.Profile.TprofTest: test profiles evaluated expression in multiple processes" = "ok"
+"Mix.Tasks.Profile.TprofTest: test profiles the script" = "ok"
+"Mix.Tasks.Profile.TprofTest: test sorts based on calls count" = "ok"
+"Mix.Tasks.Profile.TprofTest: test sorts based on memory usage" = "ok"
+"Mix.Tasks.Profile.TprofTest: test warmup" = "ok"

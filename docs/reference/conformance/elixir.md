@@ -21,7 +21,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-191 suites, 8870 cases. **8838 actually compared**, of which 8762 agree with C BEAM. 168 suites are fully compared and fully agreeing.
+191 suites, 8870 cases. **8838 actually compared**, of which 8790 agree with C BEAM. 170 suites are fully compared and fully agreeing.
 
 **32 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -204,10 +204,10 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `loadconfig_test.exs` | `lib/mix/test/mix/tasks/loadconfig_test.exs` | 5 | 5 | 5 | 0 | 0 |
 | `local_test.exs` | `lib/mix/test/mix/tasks/local_test.exs` | 1 | 1 | 1 | 0 | 0 |
 | `new_test.exs` | `lib/mix/test/mix/tasks/new_test.exs` | 10 | 10 | 10 | 0 | 0 |
-| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 2 | 8 | 0 |
-| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 1 | 10 | 0 |
+| `profile.cprof_test.exs` | `lib/mix/test/mix/tasks/profile.cprof_test.exs` | 10 | 10 | 10 | 0 | 0 |
+| `profile.eprof_test.exs` | `lib/mix/test/mix/tasks/profile.eprof_test.exs` | 11 | 11 | 10 | 1 | 0 |
 | `profile.fprof_test.exs` | `lib/mix/test/mix/tasks/profile.fprof_test.exs` | 9 | 9 | 9 | 0 | 0 |
-| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 4 | 11 | 0 |
+| `profile.tprof_test.exs` | `lib/mix/test/mix/tasks/profile.tprof_test.exs` | 15 | 15 | 15 | 0 | 0 |
 | `release.init_test.exs` | `lib/mix/test/mix/tasks/release.init_test.exs` | 3 | 3 | 3 | 0 | 0 |
 | `release_test.exs` | `lib/mix/test/mix/tasks/release_test.exs` | 21 | 21 | 2 | 19 | 0 |
 | `run_test.exs` | `lib/mix/test/mix/tasks/run_test.exs` | 8 | 8 | 8 | 0 | 0 |
@@ -443,107 +443,13 @@ test setup of every case in the suite.
 containing that archive, DREAM's File.rm_rf returns {:error, :eexist} for it, which fails the
 test setup of every case in the suite.
 
-### `profile.cprof_test.exs`
-
-`lib/mix/test/mix/tasks/profile.cprof_test.exs`
-
-- **`Mix.Tasks.Profile.CprofTest: test .profile/2 returns the return value of the function call`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test Module matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test Module.function matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test Module.function/arity matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test filters based on limit`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.CprofTest: test warmup`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-
 ### `profile.eprof_test.exs`
 
 `lib/mix/test/mix/tasks/profile.eprof_test.exs`
 
-- **`Mix.Tasks.Profile.EprofTest: test .profile/2 returns the return value of the function call`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test Module matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test Module.function matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test Module.function/arity matching`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test filters based on count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. eprof asks the internal module `__dreamvm_dirty_typed_park` for `module_info/1` while collecting
-traced modules, and it is not loadable, so the profiling call raises UndefinedFunctionError.
-C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test sorts based on the calls count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.EprofTest: test warmup`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-
-### `profile.tprof_test.exs`
-
-`lib/mix/test/mix/tasks/profile.tprof_test.exs`
-
-- **`Mix.Tasks.Profile.TprofTest: test .profile/2 returns the return value of the function call`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test aggregates totals over all processes`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test errors on incompatible options`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test filters based on calls count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test filters based on memory`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test profiles evaluated expression`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test profiles the script`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test sorts based on calls count`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test sorts based on memory usage`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
-- **`Mix.Tasks.Profile.TprofTest: test warmup`** - ADDRESS. eprof, cprof and tprof ask the internal module `__dreamvm_dirty_typed_park` for
-`module_info/1` while collecting traced modules, and it is not loadable, so the profiling
-call raises UndefinedFunctionError. C BEAM has no such module.
+- **`Mix.Tasks.Profile.EprofTest: test profiles evaluated expression in multiple processes`** - ADDRESS. A freshly spawned child is not scheduled before eprof turns tracing off, so the profile misses
+the child's calls. C BEAM passes this case 3 of 3 runs and DREAM 0 of 3, with or without the
+boot cache.
 
 ### `release_test.exs`
 
