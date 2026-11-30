@@ -396,7 +396,8 @@ fn split_scalars_across_binary_leaves_and_terminal_incomplete_shape() {
     assert_eq!(read_list(&owner, prefix), vec![RawWord::small(b'a' as i64)]);
     assert_eq!(read_bin(&owner, rest), Some(vec![0xC3]));
 
-    // Incomplete binary followed by an integer produces `{error, ..., [PendingBin | Tail]}`.
+    // Incomplete binary followed by an integer produces
+    // `{error, ..., [PendingBin, Rest]}` with `Rest` the list from the integer.
     let inc_then_int = alloc_list(&mut owner, &[b1, RawWord::small(b'a' as i64)]);
     let inc_int_res = call_uni(
         &mut owner,
@@ -410,7 +411,10 @@ fn split_scalars_across_binary_leaves_and_terminal_incomplete_shape() {
     let rest_elems = read_list(&owner, rest);
     assert_eq!(rest_elems.len(), 2);
     assert_eq!(read_bin(&owner, rest_elems[0]), Some(vec![0xC3]));
-    assert_eq!(rest_elems[1], RawWord::small(b'a' as i64));
+    assert_eq!(
+        read_list(&owner, rest_elems[1]),
+        vec![RawWord::small(b'a' as i64)]
+    );
 }
 
 #[test]

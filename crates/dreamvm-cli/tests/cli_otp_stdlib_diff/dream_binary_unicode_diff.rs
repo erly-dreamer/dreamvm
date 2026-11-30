@@ -415,6 +415,30 @@ main(_) ->
     Pr("ctb_err_latin1_range",     unicode:characters_to_binary([$a, 256], latin1)),
     Pr("ctb_err_bin_in_list",      unicode:characters_to_binary([$x, <<$a, 255, $b>>, $y])),
     Pr("ctb_err_bin_tail",         unicode:characters_to_binary([$x | <<$a, 255>>])),
+    %% The BIF converts `[Binary]` as `Binary`: the rest is not list-wrapped.
+    Pr("ctb_err_singleton",        unicode:characters_to_binary([<<$a, 255>>])),
+    Pr("ctb_err_singleton_utf8",   unicode:characters_to_binary([<<$a, 226, $x>>], utf8)),
+    Pr("ctb3_err_singleton",       unicode:characters_to_binary([<<$a, 255>>], utf8, utf8)),
+    Pr("ctl_err_singleton",        unicode:characters_to_list([<<$a, 255>>])),
+    %% A pending fragment the next element cannot complete goes in front of
+    %% the rest as a two-element list.
+    Pr("ctb_err_pending_bin",      unicode:characters_to_binary([<<$a, 16#C3>>, <<$b>>])),
+    Pr("ctl_err_pending_bin",      unicode:characters_to_list([<<$a, 16#C3>>, <<$b>>])),
+    Pr("ctb_err_pending_int",      unicode:characters_to_binary([<<$a, 16#C3>>, $b, $c])),
+    Pr("ctl_err_pending_int",      unicode:characters_to_list([<<$a, 16#C3>>, $b, $c])),
+    Pr("ctb_err_pending_tail",     unicode:characters_to_binary([<<$a, 16#C3>> | <<$b>>])),
+    Pr("ctb_err_pending_nested",   unicode:characters_to_binary([[<<$a, 16#C3>>], <<$b>>, $z])),
+    Pr("ctb_err_pending_3b",       unicode:characters_to_binary([<<$a, 16#E2>>, <<16#82, $x>>])),
+    Pr("ctb_inc_split_leaves",     unicode:characters_to_binary([<<$a>>, <<16#E2>>, <<16#82>>])),
+    Pr("ctl_inc_split_leaves",     unicode:characters_to_list([<<$a>>, <<16#E2, 16#82>>])),
+    %% The BIFs hold any sequence cut short by the end of a binary and judge
+    %% it by its bit patterns at the end of the input.
+    Pr("ctb_end_bad_fragment",     unicode:characters_to_binary([<<$a>>, <<16#E2, $x>>])),
+    Pr("ctb_end_overlong_lead",    unicode:characters_to_binary(<<$a, 16#C0>>)),
+    Pr("ctl_end_surrogate_lead",   unicode:characters_to_list([<<$a, 16#ED, 16#A0>>])),
+    Pr("ctb_held_bad_then_int",    unicode:characters_to_binary([<<$a, 16#E2, $x>>, $z])),
+    Pr("ctb_held_bad_then_bin",    unicode:characters_to_binary([<<$a, 16#F5>>, <<$y, $z>>])),
+    Pr("ctb3_end_surrogate_lead",  unicode:characters_to_binary([<<$a, 16#ED, 16#A0>>], utf8, utf16)),
 
     %% --- unicode:characters_to_list/{1,2} ---
     Pr("ctl1_ascii",   unicode:characters_to_list(<<"hello">>)),

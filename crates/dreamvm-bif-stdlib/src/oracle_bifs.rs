@@ -2942,7 +2942,7 @@ impl PendingBytes {
 /// The unconverted remainder of chardata, as `erl_unicode.c` returns it: the
 /// failing element's list cell, or a binary's undecoded bytes consed onto that
 /// list's tail, wrapped once in each enclosing list's tail, with any preceding
-/// pending binary fragment prepended at the outside.
+/// pending binary fragment put in front at the outside.
 struct UniRest {
     pending_prefix: Option<PendingBytes>,
     head: UniRestHead,
@@ -2983,7 +2983,10 @@ fn leaf_suffix(heap: &mut HeapMut<'_>, leaf: RawWord, from: usize) -> Option<Raw
 }
 
 impl UniRest {
-    fn alloc(self, heap: &mut HeapMut<'_>) -> RawWord {
+    /// Builds the remainder term. A pending fragment goes in front of the rest
+    /// as `[Fragment, Rest]` where the `erl_unicode.c` BIFs convert
+    /// (`native_bif`), and as `[Fragment | Rest]` where `unicode.erl` does.
+    fn alloc(self, heap: &mut HeapMut<'_>, native_bif: bool) -> RawWord {
         let mut rest = match self.head {
             UniRestHead::Cell(cell) => cell,
             UniRestHead::Suffix { leaf, from, tail } => {
@@ -3017,6 +3020,9 @@ impl UniRest {
         }
         if let Some(pending) = self.pending_prefix {
             let pbin = alloc_binary_raw(heap, pending.as_slice());
+            if native_bif {
+                rest = heap.alloc_cons(rest, RawWord::nil());
+            }
             rest = heap.alloc_cons(pbin, rest);
         }
         rest
@@ -3028,14 +3034,7 @@ impl UniRest {
 fn is_valid_incomplete_prefix(enc: UniEnc, bytes: &[u8]) -> bool {
     match enc {
         UniEnc::Latin1 => false,
-        UniEnc::Utf8 => {
-            !bytes.is_empty()
-                && bytes.len() < 4
-                && matches!(
-                    core::str::from_utf8(bytes),
-                    Err(e) if e.valid_up_to() == 0 && e.error_len().is_none()
-                )
-        }
+        UniEnc::Utf8 => utf8_fragment_can_continue(bytes),
         UniEnc::Utf16Be => match bytes {
             [a] => !(0xDC..=0xDF).contains(a),
             [a, _] => (a & 0xFC) == 0xD8,
@@ -3323,7 +3322,8 @@ fn decode_binary_segment_checked(
                         }
                     }
                     let tail = &rest[valid_up_to..];
-                    if e.error_len().is_none() {
+                    let cut_short = utf8_lead_len(tail[0]).is_some_and(|need| tail.len() < need);
+                    if (more && cut_short) || is_valid_incomplete_prefix(enc, tail) {
                         pending.set(tail);
                         Ok(())
                     } else {
@@ -3492,21 +3492,43 @@ fn decode_window(
             push_encoded(out, ch, out_enc);
         });
     }
-    // Latin-1 or UTF-8 to UTF-8: copy valid runs as bytes.
-    let Some(start) = resolve_pending_prefix(pending, bytes, in_enc, out_max_cp, |ch| {
-        push_encoded(out, ch, out_enc);
-    })?
-    else {
+    // Latin-1 or UTF-8 to UTF-8, as `copy_utf8_bin` in `erl_unicode.c`
+    // converts: valid runs are copied as bytes.
+    if in_enc == UniEnc::Latin1 {
+        if is_ascii_simd(bytes) {
+            out.extend_from_slice(bytes);
+        } else {
+            bytes
+                .iter()
+                .for_each(|&b| push_encoded(out, char::from(b), out_enc));
+        }
         return Ok(());
-    };
+    }
+    let mut start = 0;
+    if !pending.is_empty() {
+        // The fragment takes the bytes its lead byte asks for before it is
+        // checked as one character.
+        let held = pending.len();
+        let need = utf8_lead_len(pending.as_slice()[0]).unwrap_or(held);
+        let take = need.saturating_sub(held);
+        let mut combined = [0u8; 4];
+        combined[..held].copy_from_slice(pending.as_slice());
+        if bytes.len() < take {
+            combined[held..held + bytes.len()].copy_from_slice(bytes);
+            pending.set(&combined[..held + bytes.len()]);
+            return Ok(());
+        }
+        combined[held..need].copy_from_slice(&bytes[..take]);
+        if core::str::from_utf8(&combined[..need]).is_err() {
+            return Err(SegmentErr::PendingMismatch(*pending));
+        }
+        out.extend_from_slice(&combined[..need]);
+        pending.clear();
+        start = take;
+    }
     let rest = &bytes[start..];
     if is_ascii_simd(rest) {
         out.extend_from_slice(rest);
-        return Ok(());
-    }
-    if in_enc == UniEnc::Latin1 {
-        rest.iter()
-            .for_each(|&b| push_encoded(out, char::from(b), out_enc));
         return Ok(());
     }
     match core::str::from_utf8(rest) {
@@ -3517,13 +3539,46 @@ fn decode_window(
         Err(e) => {
             let valid_up_to = e.valid_up_to();
             out.extend_from_slice(&rest[..valid_up_to]);
-            if e.error_len().is_none() {
-                pending.set(&rest[valid_up_to..]);
-                Ok(())
-            } else {
-                Err(SegmentErr::ErrorAt(start + valid_up_to))
+            // A sequence shorter than its lead byte asks for is held for
+            // what follows, whatever its other bytes are.
+            let tail = &rest[valid_up_to..];
+            match utf8_lead_len(tail[0]) {
+                Some(need) if tail.len() < need => {
+                    pending.set(tail);
+                    Ok(())
+                }
+                _ => Err(SegmentErr::ErrorAt(start + valid_up_to)),
             }
         }
+    }
+}
+
+/// The length of the UTF-8 sequence lead byte `b` begins as `erl_unicode.c`
+/// reads it, before checking the sequence; `None` for a byte that cannot lead.
+fn utf8_lead_len(b: u8) -> Option<usize> {
+    match b {
+        0x00..=0x7F => Some(1),
+        _ if b & 0xE0 == 0xC0 => Some(2),
+        _ if b & 0xF0 == 0xE0 => Some(3),
+        _ if b & 0xF8 == 0xF0 => Some(4),
+        _ => None,
+    }
+}
+
+/// Whether a UTF-8 fragment left at the end of the input can still begin a
+/// character (`incomplete`) rather than not (`error`), by its lead and
+/// continuation bit patterns only: `check_leftovers` in `erl_unicode.c` and
+/// `cbv/2` in `unicode.erl`.
+fn utf8_fragment_can_continue(fragment: &[u8]) -> bool {
+    let continues = |i: usize| fragment.get(i).is_some_and(|b| b & 0xC0 == 0x80);
+    let len = fragment.len();
+    match fragment.first() {
+        Some(b) if b & 0xE0 == 0xC0 => len == 1,
+        Some(b) if b & 0xF0 == 0xE0 => len < 2 || (len < 3 && continues(1)),
+        Some(b) if b & 0xF8 == 0xF0 => {
+            len < 2 || (len < 3 && continues(1)) || (len < 4 && continues(1) && continues(2))
+        }
+        _ => false,
     }
 }
 
@@ -3755,6 +3810,24 @@ impl UniWalk {
         (step, processed)
     }
 
+    /// Whether OTP converts this pair in its `erl_unicode.c` BIFs (Latin-1 or
+    /// UTF-8 to UTF-8) rather than in `unicode.erl`; the two shape an error's
+    /// remainder differently.
+    fn native_bif(&self) -> bool {
+        self.out_enc == UniEnc::Utf8 && matches!(self.in_enc, UniEnc::Latin1 | UniEnc::Utf8)
+    }
+
+    /// The tag of the result when `fragment` is left at the end of the input.
+    /// `unicode.erl` holds only fragments that can continue; the BIFs hold any
+    /// sequence cut short and check it here.
+    fn end_tag(&self, atoms: &AtomTable, fragment: &PendingBytes) -> RawWord {
+        if self.native_bif() && !utf8_fragment_can_continue(fragment.as_slice()) {
+            RawWord::atom(ATOM_ERROR)
+        } else {
+            RawWord::atom(atoms.intern("incomplete"))
+        }
+    }
+
     fn finished(&self) -> WalkStep {
         if self.pending.is_empty() {
             WalkStep::Done
@@ -3864,13 +3937,13 @@ impl CharactersToBinary {
             WalkStep::Done => UniAdvance::Done(alloc_converted(heap, &mut self.walk.out)),
             WalkStep::Error(rest) => {
                 let prefix = alloc_converted(heap, &mut self.walk.out);
-                let rest = rest.alloc(heap);
+                let rest = rest.alloc(heap, self.walk.native_bif());
                 UniAdvance::Done(heap.alloc_tuple(&[RawWord::atom(ATOM_ERROR), prefix, rest]))
             }
             WalkStep::Incomplete(pending) => {
                 let prefix = alloc_converted(heap, &mut self.walk.out);
                 let rest = alloc_binary_raw(heap, pending.as_slice());
-                let tag = RawWord::atom(atoms.intern("incomplete"));
+                let tag = self.walk.end_tag(atoms, &pending);
                 UniAdvance::Done(heap.alloc_tuple(&[tag, prefix, rest]))
             }
         };
@@ -3912,7 +3985,7 @@ impl CharactersToList {
                 WalkStep::BadArg => return (UniAdvance::BadArg, processed),
                 WalkStep::Done => ListResult::Done,
                 WalkStep::Error(rest) => {
-                    let rest = rest.alloc(heap);
+                    let rest = rest.alloc(heap, self.walk.native_bif());
                     roots.truncate(1);
                     roots.push(rest);
                     ListResult::Error
@@ -3938,7 +4011,7 @@ impl CharactersToList {
             ListResult::Error => heap.alloc_tuple(&[RawWord::atom(ATOM_ERROR), list, roots[1]]),
             ListResult::Incomplete(pending) => {
                 let rest = alloc_binary_raw(heap, pending.as_slice());
-                let tag = RawWord::atom(atoms.intern("incomplete"));
+                let tag = self.walk.end_tag(atoms, pending);
                 heap.alloc_tuple(&[tag, list, rest])
             }
         };
@@ -4102,6 +4175,17 @@ fn characters_to_binary_streamed<'call>(
     out_enc: UniEnc,
 ) -> BifRet<'call> {
     let work = CharactersToBinary::new(&env.ctx.heap, data_w, in_enc, out_enc);
+    // `unicode_characters_to_binary_2` converts `[Bitstring]` as that
+    // bitstring, so an error's remainder is not wrapped in a list.
+    let data_w = match sole_binary_word(&env.ctx.heap, data_w) {
+        Some(bin)
+            if work.walk.native_bif()
+                && unwrap_bit_window_in_heap(&env.ctx.heap, bin).is_some() =>
+        {
+            bin
+        }
+        _ => data_w,
+    };
     run_unicode_conversion(env, data_w, work, CharactersToBinary::advance)
 }
 
