@@ -3954,7 +3954,7 @@ fn a_reminder_turn_can_request_passivation() {
 }
 
 /// A journaled grain whose call `(delta, persist)` adds `delta` and, when `persist` is set,
-/// asks for a snapshot at the turn's commit.
+/// asks for a snapshot at the turn's commit. A negative `delta` then fails the turn.
 struct JournalPersister;
 
 impl SyncGrainSpec for JournalPersister {
@@ -3981,6 +3981,9 @@ impl SyncGrainSpec for JournalPersister {
         });
         if persist {
             ctx.persist()?;
+        }
+        if delta < 0 {
+            return Err(GrainError::InvalidKey("negative delta".into()));
         }
         Ok(n)
     }
@@ -4021,6 +4024,24 @@ fn sync_failed_snapshot_keeps_the_committed_reply() {
     assert_eq!(grain.call_blocking((5, true), timeout), Ok(5));
     assert_eq!(grain.call_blocking((1, false), timeout), Ok(6));
     assert_eq!(stored_snapshot(&store, grain.key()), Some((2, 6)));
+}
+
+/// A turn that asks for a snapshot and then fails commits nothing, so no later turn writes
+/// the snapshot it asked for.
+#[test]
+fn sync_failed_turn_drops_its_snapshot_request() {
+    let (_atoms, host) = standalone_host();
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.register_sync_grain::<JournalPersister>(store.clone())
+        .expect("register");
+    let grain = host
+        .sync_grain::<JournalPersister>("refused")
+        .expect("grain reference");
+    let timeout = Duration::from_secs(1);
+
+    assert!(grain.call_blocking((-1, true), timeout).is_err());
+    assert!(grain.call_blocking((1, false), timeout).is_ok());
+    assert_eq!(stored_snapshot(&store, grain.key()), None);
 }
 
 #[cfg(feature = "tokio")]

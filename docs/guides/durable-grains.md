@@ -265,7 +265,9 @@ dropped at once; see [failed BEAM turns](#failed-beam-turns).)
   `GrainError::Storage(StorageError::CorruptData(..))`.
 - `ctx.persist()`: writes an immediate fenced snapshot (`DurabilityMode::Snapshot`),
   or compacts the journal into a fresh snapshot when the current turn commits
-  (`DurabilityMode::Journal`).
+  (`DurabilityMode::Journal`). The journaled turn is durable once it commits, so
+  a failed compaction does not fail it: the call keeps its reply and the next
+  committed turn writes the snapshot. A turn that fails drops its request.
 - `ctx.schedule_reminder(name, schedule, payload)` and
   `ctx.cancel_reminder(reminder_id)`: manage durable `OneShot` and `Repeating`
   timers. Journal replay passes the original reminder metadata and firing time,
@@ -457,7 +459,11 @@ handle_cast(passivate_now, Count) ->
   grain if cold.
 - `state()` and `put_state(NewState)`: read or update the actor-owned state cell
   during a turn.
-- `persist()` and `persist(NewState)`: write a fenced snapshot mid-turn.
+- `persist()` and `persist(NewState)`: write a fenced snapshot mid-turn with
+  `durability => snapshot`. With `durability => journal` they compact the
+  journal into a snapshot when the turn commits; as in Rust, a failed
+  compaction leaves the turn's reply standing and the next committed turn
+  writes the snapshot.
 - `effect(Label, Fun)`: run `Fun`, journal its return value, and replay the
   recorded result during `journal` crash recovery (pass a deterministic
   idempotency key for external side effects in case a crash occurs before the

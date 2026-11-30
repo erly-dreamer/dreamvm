@@ -1191,9 +1191,10 @@ pub struct SyncGrainCtx<G: SyncGrainSpec + ?Sized> {
     dedup_ring: Arc<Mutex<RequestDedupRing>>,
     turn_mode: Mutex<LocalTurnMode>,
     branch_effects: Mutex<Vec<Vec<u8>>>,
-    /// Set by `persist` in a journaled turn, and again when that snapshot failed: the next
-    /// committed turn writes the snapshot.
+    /// Set by `persist` in a journaled turn: the turn's commit writes a snapshot.
     snapshot_on_commit: AtomicBool,
+    /// Set when the snapshot a committed turn asked for failed: the next commit writes it.
+    snapshot_retry: AtomicBool,
     deactivate_requested: AtomicBool,
     /// Set when one of this activation's own main-copy writes or admissions hits a fence;
     /// the activation retires after the turn. An error a handler returns from elsewhere,
@@ -2859,7 +2860,9 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
     }
 
     fn compact_primary_snapshot_if_requested(&self) -> Result<(), GrainError> {
-        if !self.ctx.snapshot_on_commit.swap(false, Ordering::AcqRel) {
+        let requested = self.ctx.snapshot_on_commit.swap(false, Ordering::AcqRel)
+            | self.ctx.snapshot_retry.swap(false, Ordering::AcqRel);
+        if !requested {
             return Ok(());
         }
         let written = (|| {
@@ -2896,7 +2899,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
                 .put_snapshot(&self.ctx.key, self.ctx.epoch.as_u64(), &snap, last_seq)?;
             Ok(())
         })();
-        defer_failed_snapshot(&self.ctx.key, written, &self.ctx.snapshot_on_commit)
+        defer_failed_snapshot(&self.ctx.key, written, &self.ctx.snapshot_retry)
     }
 
     fn execute_sync_call(
@@ -2916,6 +2919,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.ctx.snapshot_on_commit.store(false, Ordering::Release);
 
         let should_journal = filter_should_journal(
             self.ctx.options.durability,
@@ -3026,6 +3030,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.ctx.snapshot_on_commit.store(false, Ordering::Release);
 
         let should_journal = filter_should_journal(
             self.ctx.options.durability,
@@ -3118,6 +3123,7 @@ impl<G: SyncGrainSpec> SyncActivation<G> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.ctx.snapshot_on_commit.store(false, Ordering::Release);
 
         let reminder_id = delivery.reminder_id;
         let should_journal = filter_should_journal(
@@ -3355,6 +3361,7 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
         turn_mode: Mutex::new(LocalTurnMode::Primary),
         branch_effects: Mutex::new(Vec::new()),
         snapshot_on_commit: AtomicBool::new(false),
+        snapshot_retry: AtomicBool::new(false),
         deactivate_requested: AtomicBool::new(false),
         fenced: AtomicBool::new(false),
     };
@@ -3609,6 +3616,7 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
             turn_mode: Mutex::new(LocalTurnMode::Primary),
             branch_effects: Mutex::new(Vec::new()),
             snapshot_on_commit: AtomicBool::new(false),
+            snapshot_retry: AtomicBool::new(false),
             deactivate_requested: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
         };
@@ -7005,6 +7013,12 @@ impl GrainHost {
         host.beam.bind_atoms(atoms);
         map.insert(ptr_key, (Arc::downgrade(atoms), Arc::clone(&host)));
         host
+    }
+
+    /// Whether this host's ticker runs: it has a Tokio runtime for its periodic upkeep.
+    #[cfg(all(feature = "tokio", feature = "beam-core"))]
+    pub(crate) fn runs_ticker(&self) -> bool {
+        self.tokio_handle.get().is_some()
     }
 
     /// Run async grains and automatic reminder and idle maintenance on the current Tokio

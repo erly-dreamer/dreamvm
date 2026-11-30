@@ -347,6 +347,7 @@ run_base() ->
     after 200 ->
         ok
     end,
+    Passivations = maps:get(total_passivations, dreamvm_grain:info()),
     FreezingPid ! {release_passivate, GateRef},
     {ok, 130, Pid3} =
         receive
@@ -356,6 +357,8 @@ run_base() ->
         end,
     true = is_pid(Pid3),
     true = (Pid3 =/= FreezingPid),
+    %% The passivation that handed its mail on still counts as one.
+    true = (maps:get(total_passivations, dreamvm_grain:info()) =:= Passivations + 1),
 
     %% StatelessWorker pool serves calls cleanly.
     {worker, WPid, 63} = dreamvm_grain:call({core_stateless_hash, 0}, {mul, 7}),

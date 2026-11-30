@@ -12,7 +12,9 @@
 //! - rolling `v1 -> v2` `upcast/2` + `upcast_entry/2` + background `rewrite/1`,
 //! - polyglot `Rust <-> Erlang/Elixir` grain calls locally and across multi-node clusters.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(feature = "tokio")]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -492,8 +494,9 @@ pub(crate) struct BeamGrainState {
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     stubs: Mutex<HashMap<GrainKey, u64>>,
     pending_rewrites: Mutex<HashMap<(GrainKey, u64), LoadedGrainRecord>>,
-    /// Every activation, visited a few at a time by the host's ticker so that one whose
-    /// process exited is retired without waiting for its next call.
+    /// Every activation started while the host's ticker runs, visited a few at a time so
+    /// that one whose process exited is retired without waiting for its next call.
+    #[cfg(feature = "tokio")]
     exit_sweep: Mutex<VecDeque<Weak<BeamGrainActor>>>,
 }
 
@@ -509,6 +512,7 @@ impl BeamGrainState {
             actors_by_token: Mutex::new(HashMap::new()),
             stubs: Mutex::new(HashMap::new()),
             pending_rewrites: Mutex::new(HashMap::new()),
+            #[cfg(feature = "tokio")]
             exit_sweep: Mutex::new(VecDeque::new()),
         }
     }
@@ -1586,11 +1590,14 @@ fn spawn_beam_grain_actor_process(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(init_token, Arc::clone(&actor));
-    host.beam
-        .exit_sweep
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push_back(Arc::downgrade(&actor));
+    #[cfg(feature = "tokio")]
+    if host.runs_ticker() {
+        host.beam
+            .exit_sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(Arc::downgrade(&actor));
+    }
 
     let mod_atom = atoms.intern("dreamvm_grain");
     let fun_atom = atoms.intern("__actor_boot__");
@@ -1669,14 +1676,26 @@ impl GrainHost {
         } else {
             self.beam.unregister_actor(actor);
         }
+        if actor.is_stateless_worker
+            && let Some((_, workers)) = self
+                .beam
+                .worker_pools
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(&actor.key)
+        {
+            workers.retain(|w| w.init_token != actor.init_token);
+        }
     }
 
-    /// Visit the next few activations in turn and retire those whose process exited. Each
-    /// call does a fixed amount of work however many grains are resident.
+    /// Visit the next few running activations in turn and retire those whose process exited.
+    /// Each call checks a fixed number of activations however many are resident; entries
+    /// for activations that already left are dropped as they come up, once each.
     #[cfg(feature = "tokio")]
     pub(crate) fn sweep_exited_beam_actors(&self) {
         const PER_SWEEP: usize = 16;
-        for _ in 0..PER_SWEEP {
+        let mut visited = 0;
+        while visited < PER_SWEEP {
             let Some(next) = self
                 .beam
                 .exit_sweep
@@ -1693,6 +1712,7 @@ impl GrainHost {
             if self.beam.actor_for_token(actor.init_token).is_none() {
                 continue;
             }
+            visited += 1;
             if self.beam_actor_runs(&actor) {
                 self.beam
                     .exit_sweep
