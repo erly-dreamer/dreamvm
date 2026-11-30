@@ -53,9 +53,8 @@ use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::core_vm::{
-    ExecOutcome, IsolateBootError, SlicePolicy, SlicePolicyError, VmIsolate, VmIsolateConfig,
-};
+use crate::core_host::SlicePolicyError;
+use crate::core_vm::{ExecOutcome, IsolateBootError, SlicePolicy, VmIsolate, VmIsolateConfig};
 use crate::snapshot::{PrevalidatedBootImage, SnapshotDecodeError, fresh_os_csprng_u64};
 
 /// Ephemeral in-memory virtual filesystem capacity container when feature `fs` is disabled.

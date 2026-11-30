@@ -141,9 +141,7 @@ impl Drop for OwnerDownOnDrop {
 // ============================================================================
 
 #[cfg(feature = "beam-core")]
-pub use crate::core_vm::{
-    DEFAULT_SLICE_REDUCTIONS, SliceBudgetHandle, SlicePolicy, SlicePolicyError,
-};
+pub use crate::core_vm::{DEFAULT_SLICE_REDUCTIONS, SliceBudgetHandle, SlicePolicy};
 
 #[cfg(not(feature = "beam-core"))]
 /// Default preemption slice reduction budget per scheduler turn (`4000`).
@@ -245,7 +243,6 @@ impl SliceBudgetHandle {
     }
 }
 
-#[cfg(not(feature = "beam-core"))]
 /// Errors produced when configuring or updating a VM's [`SlicePolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SlicePolicyError {
@@ -255,6 +252,10 @@ pub enum SlicePolicyError {
     /// The target VM has already stopped.
     #[error("VM is stopped")]
     VmStopped,
+    /// This host is attached to a VM whose schedulers another runtime owns;
+    /// that runtime sets the slice policy.
+    #[error("an attached host cannot change the slice policy of the VM it attaches to")]
+    AttachedHost,
 }
 
 /// Boot failure when constructing a [`CoreVm`].
@@ -5639,9 +5640,18 @@ impl CoreNode {
     }
 
     /// Dynamically updates the scheduler slice policy (`Preemptive(N)` or `Cooperative`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SlicePolicyError::VmStopped`] after the VM stopped, and
+    /// [`SlicePolicyError::AttachedHost`] on a host attached with
+    /// [`CoreVm::attach`], whose schedulers another runtime owns.
     pub fn set_slice_policy(&self, policy: SlicePolicy) -> Result<(), SlicePolicyError> {
         if self.inner.stopped.load(Ordering::Acquire) {
             return Err(SlicePolicyError::VmStopped);
+        }
+        if self.inner.attached {
+            return Err(SlicePolicyError::AttachedHost);
         }
         self.inner.slice_budget.store_policy(policy);
         #[cfg(feature = "beam-core")]
@@ -8530,7 +8540,7 @@ impl CoreVm {
         let node_atom = Atom::from_utf8(config.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
-            .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
+            .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
 
         let atoms = Arc::new(match config.frozen_atoms {
             Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
@@ -9067,6 +9077,13 @@ impl CoreVm {
             if let Some(p_lim) = config.port_limit {
                 pool.dir.set_port_limit(p_lim);
             }
+            // A Rust-only VM has no erl_signal_server; it claims for Rust traps.
+            if config.os_signals {
+                os_signals = Some(
+                    dreamvm_resources::os_signal::claim(|_| {})
+                        .map_err(CoreBootError::OsSignals)?,
+                );
+            }
             let dir = Arc::clone(&pool.dir);
             (
                 dir,
@@ -9182,7 +9199,7 @@ impl CoreVm {
         let node_atom = Atom::from_utf8(config.node_name.as_bytes())
             .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
         let node_name_obj = NodeName::from_atom(node_atom.clone())
-            .unwrap_or_else(|_| NodeName::from_atom(Atom::known("nonode@nohost")).expect("valid"));
+            .map_err(|_| CoreBootError::InvalidNodeName(config.node_name.clone()))?;
 
         let atoms = Arc::new(match config.frozen_atoms {
             Some(base) => AtomTable::with_frozen_base_and_limit(base, config.atom_limit),
@@ -11166,6 +11183,45 @@ mod custody_unit_tests {
         );
         let _ = owner.node().exit_raw(child.raw_pid(), "kill");
         let _ = owner.stop();
+    }
+
+    /// An attached host cannot change the slice policy of the VM whose
+    /// schedulers another runtime owns.
+    #[cfg(feature = "beam-core")]
+    #[test]
+    fn an_attached_host_refuses_a_slice_policy_change() {
+        let owner = CoreVm::start(CoreVmConfig::new().schedulers(1)).unwrap();
+        let owner_inner = &owner.node().inner;
+        let attached = CoreVm::attach(AttachedVm {
+            node_name: owner_inner.node_atom.as_str().to_owned(),
+            creation: owner_inner.creation(),
+            dir: Arc::clone(&owner_inner.dir),
+            atoms: Arc::clone(&owner_inner.atoms),
+            nodes: Arc::clone(&owner_inner.nodes),
+            resources: (*owner_inner.resources).clone(),
+            code_server_view: None,
+        })
+        .unwrap();
+        assert_eq!(
+            attached.node().set_slice_policy(SlicePolicy::Cooperative),
+            Err(SlicePolicyError::AttachedHost)
+        );
+        assert_eq!(
+            owner.node().set_slice_policy(SlicePolicy::Cooperative),
+            Ok(())
+        );
+        let _ = attached.stop();
+        let _ = owner.stop();
+    }
+
+    /// A node name that is not `name@host` fails startup instead of being
+    /// replaced by `nonode@nohost`.
+    #[test]
+    fn startup_rejects_an_invalid_node_name() {
+        assert!(matches!(
+            CoreVm::start(CoreVmConfig::new().node_name("not_a_node_name")),
+            Err(CoreBootError::InvalidNodeName(name)) if name == "not_a_node_name"
+        ));
     }
 
     /// Stopping an attached host leaves the owning VM's native callables

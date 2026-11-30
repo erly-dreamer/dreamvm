@@ -7986,7 +7986,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SlicePolicyError::VmStopped`] if the VM has already stopped.
+    /// Returns [`SlicePolicyError::VmStopped`] if the VM has already stopped, and
+    /// [`SlicePolicyError::AttachedHost`] on a node attached to a VM whose
+    /// schedulers another runtime owns.
     pub fn set_slice_reductions(&self, reds: std::num::NonZeroU32) -> Result<(), SlicePolicyError> {
         self.core.set_slice_reductions(reds)
     }
@@ -7995,7 +7997,9 @@ impl Node {
     ///
     /// # Errors
     ///
-    /// Returns [`SlicePolicyError::VmStopped`] if the VM has already stopped.
+    /// Returns [`SlicePolicyError::VmStopped`] if the VM has already stopped, and
+    /// [`SlicePolicyError::AttachedHost`] on a node attached to a VM whose
+    /// schedulers another runtime owns.
     pub fn set_slice_policy(&self, policy: SlicePolicy) -> Result<(), SlicePolicyError> {
         self.core.set_slice_policy(policy)
     }

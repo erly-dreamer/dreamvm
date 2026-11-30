@@ -8,6 +8,7 @@
 //! non-interactive kernel I/O (`user`, `standard_error`, `init`, `user_drv`),
 //! and optional native compilation via [`CoreJitBackend`].
 
+pub use crate::core_host::SlicePolicyError;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -232,17 +233,6 @@ impl SliceBudgetHandle {
     pub fn set_reductions(&self, reds: NonZeroU32) {
         self.raw.store(reds.get(), Ordering::Relaxed);
     }
-}
-
-/// Errors produced when configuring or updating a VM's [`SlicePolicy`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum SlicePolicyError {
-    /// Cooperative scheduling cannot be combined with a finite-fuel sandboxed isolate.
-    #[error("cooperative scheduling is incompatible with a sandboxed isolate's finite fuel budget")]
-    CooperativeUnsupportedInIsolate,
-    /// The target VM has already stopped.
-    #[error("VM is stopped")]
-    VmStopped,
 }
 
 /// Builds a `MultiSchedulerPool` interpreter runner that reads `slice_budget` live on every turn.
