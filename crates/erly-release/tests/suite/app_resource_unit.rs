@@ -501,6 +501,22 @@ fn happy_applications() {
 }
 
 #[test]
+fn external_fun_in_env_round_trips_through_source() {
+    let source = b"{application, foo, [{vsn, \"1\"}, {modules, []}, \
+                   {env, [{callback, fun erlang:length/1}]}]}.";
+    let app = from_source_bytes(source).expect("an external fun is a consult term");
+    let rendered = render(&app);
+    assert!(
+        rendered.contains("fun erlang:length/1"),
+        "rendered: {rendered}"
+    );
+    assert_eq!(
+        from_source_bytes(rendered.as_bytes()).expect("rendered source parses"),
+        app
+    );
+}
+
+#[test]
 fn float_round_trips_with_decimal_point() {
     // Rust's `f64::to_string` renders `1.0_f64` as `"1"`, which Erlang
     // would lex as an integer rather than a float. The renderer must

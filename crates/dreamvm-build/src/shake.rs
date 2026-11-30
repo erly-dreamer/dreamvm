@@ -10,10 +10,10 @@
 //!   module of a `fun M:F/A` literal, is kept, so `apply(Mod, Fun, Args)` with a compile-time
 //!   module atom keeps `Mod`. Every `Stored` runtime module is kept along with what it
 //!   references, and a bundle of library applications only (no start callback, no
-//!   `keep_modules`) keeps every module its archives carry. Where two images share a module
-//!   name, the one the code path serves (the first bundled application, then the runtime
-//!   archives) supplies the references. A module whose atoms, imports, literals, or code
-//!   cannot be decoded stops the shake with [`ShakeError::UnreadableBeam`], and an
+//!   `keep_modules`) keeps every module its archives carry. Where several shipped images share
+//!   a module name, the references and hooks of every one of them are followed, since which
+//!   image the code path serves depends on archive order. A module whose atoms, imports,
+//!   literals, or code cannot be decoded stops the shake with [`ShakeError::UnreadableBeam`], and an
 //!   undecodable runtime `.boot` script with [`ShakeError::UnreadableBoot`], instead of
 //!   pruning on missing evidence.
 //! - [`ShakeMode::Deep`]: everything in [`ShakeMode::Modules`] plus stripping non-runtime debug
@@ -320,10 +320,15 @@ fn read_zip_entries(label: &str, zip_bytes: &[u8]) -> Result<Vec<RawZipEntry>, S
     Ok(out)
 }
 
+/// Every scanned image of each module name. Several archives can ship an image
+/// under one name, and which one the code path serves depends on its order, so
+/// closure follows the references of all of them.
+type ModuleScans = HashMap<String, Vec<ScannedBeam>>;
+
 /// Marks the scanned module `name` reachable and queues it for the closure.
 fn seed_module(
     name: &str,
-    known: &HashMap<String, ScannedBeam>,
+    known: &ModuleScans,
     reach: &mut HashSet<String>,
     queue: &mut VecDeque<String>,
 ) {
@@ -336,7 +341,7 @@ fn seed_module(
 /// and every module an atom in `Args` names.
 fn seed_start_callback(
     callback: &erly_release::app_resource::ModCallback,
-    known: &HashMap<String, ScannedBeam>,
+    known: &ModuleScans,
     reach: &mut HashSet<String>,
     queue: &mut VecDeque<String>,
 ) {
@@ -674,6 +679,23 @@ fn repack_application_zip(
     Ok(zip_bytes)
 }
 
+/// Renders a descriptor whose module list shaking trimmed, refusing one that
+/// does not read back as the same application.
+fn render_rewritten_app(
+    archive: &str,
+    entry: &str,
+    app: &erly_release::app_resource::App,
+) -> Result<Vec<u8>, ShakeError> {
+    let rendered = render_app_resource(app);
+    if parse_app_resource(rendered.as_bytes()).ok().as_ref() != Some(app) {
+        return Err(ShakeError::ArchiveWrite {
+            archive: archive.to_owned(),
+            detail: format!("the rewritten {entry} does not read back as the same descriptor"),
+        });
+    }
+    Ok(rendered.into_bytes())
+}
+
 fn repack_runtime_zip(label: &str, entries: &[RawZipEntry]) -> Result<Vec<u8>, ShakeError> {
     let cursor = Cursor::new(Vec::new());
     let mut writer = zip::ZipWriter::new(cursor);
@@ -745,7 +767,7 @@ pub fn shake_bundle_archives(
     };
 
     // 1. Index all `.beam` modules, `.app` manifests, and `.boot` `primLoad` roots across the universe.
-    let mut scanned_by_mod: HashMap<String, ScannedBeam> = HashMap::new();
+    let mut scanned_by_mod: ModuleScans = HashMap::new();
     let mut runtime_apps: HashMap<String, erly_release::app_resource::App> = HashMap::new();
     // Runtime `lib/<dir>/ebin` directory to the application its `.app` declares.
     let mut ebin_owners: HashMap<String, String> = HashMap::new();
@@ -757,9 +779,6 @@ pub fn shake_bundle_archives(
     // Runtime modules emission keeps whatever closure finds (see step 6).
     let mut stored_runtime_modules: Vec<String> = Vec::new();
 
-    // Where several images share a module name, the first one scanned supplies
-    // its references: bundled applications in order, then the runtime
-    // archives, which is the order the code path serves a bare module.
     for (app_idx, app) in apps.iter().enumerate() {
         let app_res_path = format!("ebin/{}.app", app.name);
         let mut parsed_app = None;
@@ -776,7 +795,10 @@ pub fn shake_bundle_archives(
                         }
                     })?;
                 bundled_modules.push(sc.module_name.clone());
-                scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
+                scanned_by_mod
+                    .entry(sc.module_name.clone())
+                    .or_default()
+                    .push(sc);
             }
         }
         bundled_apps_parsed.push(parsed_app);
@@ -846,7 +868,10 @@ pub fn shake_bundle_archives(
             if entry.compression == zip::CompressionMethod::Stored {
                 stored_runtime_modules.push(sc.module_name.clone());
             }
-            scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
+            scanned_by_mod
+                .entry(sc.module_name.clone())
+                .or_default()
+                .push(sc);
         }
     }
 
@@ -896,7 +921,7 @@ pub fn shake_bundle_archives(
     // Pre-index `-on_load` / NIF modules by owning application so newly reached runtime apps
     // inside the fixed-point loop seed their NIF/on_load hooks in `O(1)`.
     let mut on_load_by_app: HashMap<String, Vec<String>> = HashMap::new();
-    for sc in scanned_by_mod.values() {
+    for sc in scanned_by_mod.values().flatten() {
         if (sc.has_on_load || sc.loads_nif)
             && let Some(ref a) = sc.app_name
         {
@@ -914,7 +939,7 @@ pub fn shake_bundle_archives(
         |root_app: &str,
          rt_apps: &HashMap<String, erly_release::app_resource::App>,
          on_load_map: &HashMap<String, Vec<String>>,
-         known: &HashMap<String, ScannedBeam>,
+         known: &ModuleScans,
          reach_apps: &mut HashSet<String>,
          reach_mods: &mut HashSet<String>,
          mod_q: &mut VecDeque<String>| {
@@ -994,7 +1019,7 @@ pub fn shake_bundle_archives(
         }
     }
 
-    for sc in scanned_by_mod.values() {
+    for sc in scanned_by_mod.values().flatten() {
         if keep_modules
             .iter()
             .any(|pat| matches_keep_pattern(pat, &sc.module_name))
@@ -1024,27 +1049,13 @@ pub fn shake_bundle_archives(
     //    and Elixir protocols!
     loop {
         while let Some(cur_mod) = queue.pop_front() {
-            let Some(sc) = scanned_by_mod.get(&cur_mod) else {
+            let Some(scans) = scanned_by_mod.get(&cur_mod) else {
                 continue;
             };
-            if let Some(ref owner_app) = sc.app_name {
-                expand_reachable_runtime_app(
-                    owner_app,
-                    &runtime_apps,
-                    &on_load_by_app,
-                    &scanned_by_mod,
-                    &mut reachable_apps,
-                    &mut reachable,
-                    &mut queue,
-                );
-            }
-            for target in &sc.referenced_atoms {
-                if scanned_by_mod.contains_key(target) && reachable.insert(target.clone()) {
-                    queue.push_back(target.clone());
-                }
-                if runtime_apps.contains_key(target) {
+            for sc in scans {
+                if let Some(ref owner_app) = sc.app_name {
                     expand_reachable_runtime_app(
-                        target,
+                        owner_app,
                         &runtime_apps,
                         &on_load_by_app,
                         &scanned_by_mod,
@@ -1052,6 +1063,22 @@ pub fn shake_bundle_archives(
                         &mut reachable,
                         &mut queue,
                     );
+                }
+                for target in &sc.referenced_atoms {
+                    if scanned_by_mod.contains_key(target) && reachable.insert(target.clone()) {
+                        queue.push_back(target.clone());
+                    }
+                    if runtime_apps.contains_key(target) {
+                        expand_reachable_runtime_app(
+                            target,
+                            &runtime_apps,
+                            &on_load_by_app,
+                            &scanned_by_mod,
+                            &mut reachable_apps,
+                            &mut reachable,
+                            &mut queue,
+                        );
+                    }
                 }
             }
         }
@@ -1144,7 +1171,7 @@ pub fn shake_bundle_archives(
                 parsed_app
                     .modules
                     .retain(|m| surviving_mod_names.contains(m.as_str()));
-                render_app_resource(&parsed_app).into_bytes()
+                render_rewritten_app(&app.name, &app_res_path, &parsed_app)?
             } else {
                 orig_app_bytes
             };
@@ -1218,6 +1245,7 @@ pub fn shake_bundle_archives(
 
         let mut drop_indices: HashSet<usize> = HashSet::new();
         for (idx, ebin) in pending_app_files {
+            let entry_name = kept[idx].name.clone();
             let owner_app = runtime_ebin_owner(&ebin, &ebin_owners);
             if !reachable_apps.contains(&owner_app) && !surviving_by_ebin.contains_key(&ebin) {
                 drop_indices.insert(idx);
@@ -1229,7 +1257,7 @@ pub fn shake_bundle_archives(
                 let prev_len = parsed_app.modules.len();
                 parsed_app.modules.retain(|m| surv.contains(m.as_str()));
                 if parsed_app.modules.len() < prev_len {
-                    kept[idx].bytes = render_app_resource(&parsed_app).into_bytes();
+                    kept[idx].bytes = render_rewritten_app(label, &entry_name, &parsed_app)?;
                 }
             }
         }

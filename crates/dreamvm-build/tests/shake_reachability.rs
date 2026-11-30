@@ -413,10 +413,10 @@ fn runtime_zip(members: &[(&str, zip::CompressionMethod, &[u8])]) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Two applications carry a module of the same name. The first one listed is
-/// the image the code path serves, so its references decide what survives.
+/// Two applications carry a module of the same name. Both images ship, so
+/// what either one references survives.
 #[test]
-fn shake_follows_the_first_image_of_a_shared_module_name() {
+fn shake_follows_every_bundled_image_of_a_shared_module_name() {
     let erlc = erlc();
     let tmp = tempfile::tempdir().unwrap();
     let first = app_with(
@@ -465,10 +465,68 @@ fn shake_follows_the_first_image_of_a_shared_module_name() {
         &ShakeRoots::default(),
     )
     .expect("shake");
-    let names = zip_names(&report.apps[0].zip_bytes);
+    let first_names = zip_names(&report.apps[0].zip_bytes);
     assert!(
-        names.contains(&"ebin/dup_first_dep.beam".to_owned()),
-        "the served dup_shared reaches dup_first_dep: {names:?}"
+        first_names.contains(&"ebin/dup_first_dep.beam".to_owned()),
+        "the first dup_shared reaches dup_first_dep: {first_names:?}"
+    );
+    let second_names = zip_names(&report.apps[1].zip_bytes);
+    assert!(
+        second_names.contains(&"ebin/dup_second_dep.beam".to_owned()),
+        "the second dup_shared reaches dup_second_dep: {second_names:?}"
+    );
+}
+
+/// A runtime archive ships two images of one module name in two ebin
+/// directories. Whichever the code path serves, its references survive.
+#[test]
+fn shake_follows_every_runtime_image_of_a_shared_module_name() {
+    let erlc = erlc();
+    let tmp = tempfile::tempdir().unwrap();
+    let z_ebin = tmp.path().join("z/ebin");
+    let a_ebin = tmp.path().join("a/ebin");
+    compile_erl(
+        &erlc,
+        &z_ebin,
+        "rts_shared",
+        "-module(rts_shared).\n-export([f/0]).\nf() -> z.\n",
+    );
+    compile_erl(
+        &erlc,
+        &a_ebin,
+        "rts_shared",
+        "-module(rts_shared).\n-export([f/0]).\nf() -> rts_dep:g().\n",
+    );
+    compile_erl(
+        &erlc,
+        &a_ebin,
+        "rts_dep",
+        "-module(rts_dep).\n-export([g/0]).\ng() -> dep.\n",
+    );
+    let z_shared = std::fs::read(z_ebin.join("rts_shared.beam")).unwrap();
+    let a_shared = std::fs::read(a_ebin.join("rts_shared.beam")).unwrap();
+    let dep = std::fs::read(a_ebin.join("rts_dep.beam")).unwrap();
+    let deflated = zip::CompressionMethod::Deflated;
+    let otp = runtime_zip(&[
+        ("lib/z-1/ebin/rts_shared.beam", deflated, &z_shared),
+        ("lib/a-1/ebin/rts_shared.beam", deflated, &a_shared),
+        ("lib/a-1/ebin/rts_dep.beam", deflated, &dep),
+    ]);
+    let app = app_with(
+        &erlc,
+        tmp.path(),
+        "rts_user",
+        &[(
+            "rts_user",
+            "-module(rts_user).\n-export([start/2]).\n\
+             start(_, _) -> rts_shared:f(), {ok, self()}.\n",
+        )],
+        "{modules, [rts_user]}, {mod, {rts_user, []}}",
+    );
+    let names = shake(&[app], Some(&otp)).expect("shake");
+    assert!(
+        names.contains(&"lib/a-1/ebin/rts_dep.beam".to_owned()),
+        "the a image of rts_shared references rts_dep: {names:?}"
     );
 }
 
@@ -569,4 +627,60 @@ fn shake_refuses_a_runtime_boot_script_it_cannot_read() {
         }
         other => panic!("an unreadable boot script must stop the shake, got {other:?}"),
     }
+}
+
+/// Trimming a runtime descriptor's module list keeps every other property it
+/// declares, including an external fun in its environment.
+#[test]
+fn shake_rewrites_a_runtime_descriptor_with_an_external_fun() {
+    let erlc = erlc();
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_ebin = tmp.path().join("rt/ebin");
+    compile_erl(
+        &erlc,
+        &rt_ebin,
+        "rtw_dead",
+        "-module(rtw_dead).\n-export([f/0]).\nf() -> dead.\n",
+    );
+    let dead = std::fs::read(rt_ebin.join("rtw_dead.beam")).unwrap();
+    let descriptor: &[u8] = b"{application, rtw, [{vsn, \"1\"}, {modules, [rtw_dead]}, \
+                             {env, [{callback, fun erlang:length/1}]}]}.";
+    let deflated = zip::CompressionMethod::Deflated;
+    let otp = runtime_zip(&[
+        ("lib/rtw-1/ebin/rtw.app", deflated, descriptor),
+        ("lib/rtw-1/ebin/rtw_dead.beam", deflated, &dead),
+    ]);
+    let app = app_with(
+        &erlc,
+        tmp.path(),
+        "rtw_user",
+        &[(
+            "rtw_user",
+            "-module(rtw_user).\n-export([start/2]).\nstart(_, _) -> {ok, self()}.\n",
+        )],
+        "{modules, [rtw_user]}, {applications, [kernel, stdlib, rtw]}, {mod, {rtw_user, []}}",
+    );
+    let report = shake_bundle_archives(
+        ShakeMode::Modules,
+        RuntimeProfile::Otp,
+        &[app],
+        Some(&otp),
+        None,
+        &ShakeRoots::default(),
+    )
+    .expect("shake");
+    let shaken = report.otp_zip_bytes.expect("shaken runtime archive");
+    let mut archive = zip::ZipArchive::new(Cursor::new(shaken)).unwrap();
+    assert!(archive.by_name("lib/rtw-1/ebin/rtw_dead.beam").is_err());
+    let mut rewritten = Vec::new();
+    archive
+        .by_name("lib/rtw-1/ebin/rtw.app")
+        .unwrap()
+        .read_to_end(&mut rewritten)
+        .unwrap();
+    let parsed = erly_release::app_resource::from_source_bytes(&rewritten)
+        .expect("the rewritten descriptor parses");
+    assert!(parsed.modules.is_empty(), "{parsed:?}");
+    let text = String::from_utf8(rewritten).unwrap();
+    assert!(text.contains("fun erlang:length/1"), "{text}");
 }

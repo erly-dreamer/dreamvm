@@ -65,10 +65,9 @@ pub(crate) fn push_term(out: &mut String, term: &Term) {
             Term::Pid(_)
             | Term::Port(_)
             | Term::Reference(_)
-            | Term::Export(_)
             | Term::NewFun(_)
             | Term::NativeRecord(_) => out.push_str("@@non_printable@@"),
-            Term::BigInt(_) | Term::Binary(_) | Term::BitBinary(_) => {
+            Term::BigInt(_) | Term::Binary(_) | Term::BitBinary(_) | Term::Export(_) => {
                 out.push_str(&erly_etf::consult::print_term(term));
             }
         }
