@@ -4305,11 +4305,14 @@ async fn run_async_grain_actor<G: GrainSpec>(
                             )),
                             current_epoch_ms(),
                         );
-                        if committed.is_err() {
+                        if let Err(err) = &committed {
                             // Drop the failed turn's branch state: the next branch turn starts
-                            // again from the stored branch.
+                            // again from the stored branch. A branch activation stops, and its
+                            // queued turns fail instead of building on the failed one.
                             if branch.is_some() {
-                                host.retire_branch_resident(&key, *branch_id);
+                                *zombie_error.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(err.clone());
+                                zombie_killed.store(true, Ordering::Release);
                             } else {
                                 branch_side
                                     .lock()
@@ -4762,7 +4765,24 @@ async fn run_async_grain_actor<G: GrainSpec>(
                         now_mono.saturating_sub(last_active_mono_ms.load(Ordering::Acquire))
                             >= idle_ms
                     });
-                if should_passivate {
+                // Passivation persists like a turn, so it needs the same admission: a
+                // consistency grain that lost its quorum lease keeps running and writes nothing.
+                let admitted = if should_passivate {
+                    host.check_local_turn_mode(
+                        &key,
+                        options.partition,
+                        options.schema,
+                        current_epoch_ms(),
+                    )
+                    .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                if let Err(refused) = admitted {
+                    if let Some(d) = done_resp {
+                        d.resolve(Err(refused));
+                    }
+                } else if should_passivate {
                     let mut forwarder = ForwardingBuffer::new();
                     forwarder.begin_freeze();
                     while let Ok(late_env) = rx.try_recv() {
@@ -5502,6 +5522,13 @@ type InstalledHandoff =
 
 type StandaloneHostEntry = (Weak<AtomTable>, Arc<GrainHost>);
 
+/// A grain's current branch on this node: its latest stored record, and the lock that
+/// orders the branch's writes without holding the host's branch map across storage I/O.
+struct LocalBranch {
+    record: BranchRecord,
+    writes: Arc<Mutex<()>>,
+}
+
 static STANDALONE_GRAIN_HOSTS: LazyLock<RwLock<HashMap<usize, StandaloneHostEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -5520,7 +5547,7 @@ pub struct GrainHost {
     semaphore: Arc<ActivationSemaphore>,
     arbiter: ArbiterShard,
     reminders: Mutex<ReminderScheduler>,
-    local_branches: Mutex<HashMap<GrainKey, BranchRecord>>,
+    local_branches: Mutex<HashMap<GrainKey, LocalBranch>>,
     /// Keys reserved against activation, with the number of purges holding each;
     /// `purge_done` wakes waiters.
     purging: Mutex<HashMap<GrainKey, usize>>,
@@ -6544,20 +6571,23 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner);
         let entry = branches.entry(key.clone()).or_insert_with(|| {
             let branch_id = BranchId::mint(&node_name, creation, self.bump_seq());
-            BranchRecord {
-                branch_id,
-                schema,
-                snapshot: None,
-                journal_entries: Vec::new(),
-                meta: BranchMeta {
+            LocalBranch {
+                record: BranchRecord {
                     branch_id,
-                    created_epoch_ms: now_ms,
-                    node_name,
-                    creation,
+                    schema,
+                    snapshot: None,
+                    journal_entries: Vec::new(),
+                    meta: BranchMeta {
+                        branch_id,
+                        created_epoch_ms: now_ms,
+                        node_name,
+                        creation,
+                    },
                 },
+                writes: Arc::new(Mutex::new(())),
             }
         });
-        entry.branch_id
+        entry.record.branch_id
     }
 
     /// Stops treating `branch_id` as `key`'s current branch on this node. A later branch
@@ -6567,7 +6597,10 @@ impl GrainHost {
             .local_branches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if branches.get(key).is_some_and(|b| b.branch_id == branch_id) {
+        if branches
+            .get(key)
+            .is_some_and(|b| b.record.branch_id == branch_id)
+        {
             branches.remove(key);
         }
         drop(branches);
@@ -6594,8 +6627,8 @@ impl GrainHost {
     /// Extend and store the record of `key`'s branch `branch_id`: the cached record while
     /// `branch_id` is the key's current branch here, else the stored one, else a new record.
     /// Only the current branch is cached, so a retired branch's late turn never touches a
-    /// later branch's record, and the cache takes the record only once the store has it. The
-    /// cache stays locked across the write so concurrent turns extend one record in order.
+    /// later branch's record, and the cache takes the record only once the store has it.
+    /// The current branch's write lock orders its concurrent turns.
     fn write_branch_record(
         &self,
         store: &dyn GrainStorageAdapter,
@@ -6604,14 +6637,33 @@ impl GrainHost {
         now_ms: u64,
         update: impl FnOnce(&mut BranchRecord),
     ) -> Result<(), GrainError> {
-        let mut branches = self
-            .local_branches
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = branches.get(key).is_some_and(|b| b.branch_id == branch_id);
-        let mut record = match branches.get(key) {
-            Some(cached) if current => cached.clone(),
-            _ => store
+        let current = |branches: &HashMap<GrainKey, LocalBranch>| {
+            branches
+                .get(key)
+                .filter(|b| b.record.branch_id == branch_id)
+                .map(|b| (Arc::clone(&b.writes), b.record.clone()))
+        };
+        let writes = current(
+            &self
+                .local_branches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .map(|(writes, _)| writes);
+        let _ordered = writes
+            .as_ref()
+            .map(|w| w.lock().unwrap_or_else(PoisonError::into_inner));
+        // Read the cache again under the write lock: an earlier turn may have extended it.
+        let cached = current(
+            &self
+                .local_branches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .map(|(_, record)| record);
+        let mut record = match cached {
+            Some(record) => record,
+            None => store
                 .list_branches(key)?
                 .into_iter()
                 .find(|b| b.branch_id == branch_id)
@@ -6630,10 +6682,16 @@ impl GrainHost {
         };
         update(&mut record);
         let stored = store.put_branch(key, &record);
-        if stored.is_ok() && current {
-            branches.insert(key.clone(), record);
+        if stored.is_ok()
+            && let Some(cached) = self
+                .local_branches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_mut(key)
+                .filter(|b| b.record.branch_id == branch_id)
+        {
+            cached.record = record;
         }
-        drop(branches);
         if stored == Err(StorageError::BranchSealed) {
             // A branch already merged into the main copy is sealed: the key's next
             // partition starts a new branch.
@@ -9948,14 +10006,18 @@ impl GrainHost {
 
     /// After a handoff the target refused, or that never reached it, bring a grain without
     /// durability back to life here from its frozen state: no other copy of that state exists.
-    /// Returns the new activation, which replaces `frozen_activation` as the resident.
-    /// Durable grains keep their state in storage and need no restore.
+    /// Returns the new activation, which replaces `frozen_activation` as the resident once it
+    /// holds, in order, the casts forwarded to the target and the mail queued at the source.
+    /// The target answered the forwarded calls. Durable grains keep their state in storage
+    /// and need no restore.
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     fn restore_volatile_grain(
         self: &Arc<Self>,
         key: &GrainKey,
         frozen: &FrozenGrainPayload,
         frozen_activation: u64,
+        forwarded: &[Vec<u8>],
+        queued: &mut tokio::sync::mpsc::UnboundedReceiver<GrainEnvelope>,
     ) -> Option<AsyncGrainHandle> {
         let factory = self
             .async_types
@@ -9997,6 +10059,19 @@ impl GrainHost {
             None,
             None,
         );
+        for env_bytes in forwarded {
+            if let Ok(ForwardedGrainEnv::Cast { chain_id, payload }) =
+                ForwardedGrainEnv::decode_bytes(env_bytes)
+            {
+                let _ = restored.tx.send(GrainEnvelope::Cast {
+                    chain_id: chain_id.map(ChainId),
+                    payload: payload.into_vec(),
+                });
+            }
+        }
+        while let Ok(env) = queued.try_recv() {
+            let _ = restored.tx.send(env);
+        }
         residents.insert(key.clone(), restored.clone());
         Some(restored)
     }
@@ -10087,6 +10162,8 @@ impl GrainHost {
         // Set while the final frame is sent and unanswered: the target may still install the
         // grain, so a failure then leaves the outcome unknown.
         let mut flush_unanswered = false;
+        // The mail streamed to the target ahead of the final frame.
+        let mut forwarded_prefix: Vec<Vec<u8>> = Vec::new();
         let transfer_outcome: Result<ClusterGrainResidence, GrainError> = async {
             let factory = self
                 .async_types
@@ -10246,6 +10323,7 @@ impl GrainHost {
                 RawWord::pid(1, 0),
                 new_epoch,
             );
+            forwarded_prefix.clone_from(&pre_handoff);
             for (seq, env_bytes) in pre_handoff.iter().enumerate() {
                 let fwd_frame = HandoffFrame::ForwardedEnvelope {
                     handoff_id,
@@ -10316,7 +10394,15 @@ impl GrainHost {
             Ok(r) => r,
             Err(handoff_err) => {
                 let restored = (!flush_unanswered)
-                    .then(|| self.restore_volatile_grain(key, &frozen, handle.activation))
+                    .then(|| {
+                        self.restore_volatile_grain(
+                            key,
+                            &frozen,
+                            handle.activation,
+                            &forwarded_prefix,
+                            &mut rx,
+                        )
+                    })
                     .flatten();
                 if restored.is_none() {
                     self.remove_async_resident(key, frozen.from_epoch, handle.activation);

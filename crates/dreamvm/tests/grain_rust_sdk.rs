@@ -2276,6 +2276,8 @@ mod cluster_sdk_tests {
     }
 
     static REFUSE_RESTORE: AtomicBool = AtomicBool::new(false);
+    static HOLD_FREEZE: AtomicBool = AtomicBool::new(false);
+    static FREEZE_ENTERED: AtomicBool = AtomicBool::new(false);
 
     /// A volatile counter whose `on_activate` can refuse restored state.
     struct RestoreRefusingGrain;
@@ -2288,10 +2290,27 @@ mod cluster_sdk_tests {
         type State = i64;
         type Call = i64;
         type Reply = i64;
-        type Cast = ();
+        type Cast = i64;
 
         fn initial_state(_key: &String) -> i64 {
             0
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            // Hold the handoff freeze open so the test can send mail into it.
+            FREEZE_ENTERED.store(true, Ordering::SeqCst);
+            for _ in 0..500 {
+                if !HOLD_FREEZE.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            Ok(())
+        }
+
+        async fn handle_cast(delta: i64, ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ctx.update(|s| *s += delta);
+            Ok(())
         }
 
         async fn on_activate(_ctx: &GrainCtx<Self>, restored: bool) -> Result<(), GrainError> {
@@ -2362,14 +2381,32 @@ mod cluster_sdk_tests {
         assert_eq!(grain.call(5).await, Ok(5));
 
         REFUSE_RESTORE.store(true, Ordering::SeqCst);
-        let moved = grain.migrate_to(&target).await;
+        HOLD_FREEZE.store(true, Ordering::SeqCst);
+        let migrating = grain.clone();
+        let target_node = target.clone();
+        let moving = tokio::spawn(async move { migrating.migrate_to(&target_node).await });
+        for _ in 0..500 {
+            if FREEZE_ENTERED.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            FREEZE_ENTERED.load(Ordering::SeqCst),
+            "the freeze never started"
+        );
+        // Accepted during the freeze, this cast travels to the target ahead of the final frame.
+        grain.cast(3).expect("cast during the freeze");
+        HOLD_FREEZE.store(false, Ordering::SeqCst);
+        let moved = moving.await.expect("join");
         assert!(moved.is_err(), "{moved:?}");
         assert!(
             !REFUSE_RESTORE.load(Ordering::SeqCst),
             "the target never activated"
         );
-        // The refused grain has no other copy, so it resumes on the source with its state.
-        assert_eq!(grain.call(0).await, Ok(5));
+        // The refused grain has no other copy, so it resumes on the source with its state and
+        // the cast it accepted during the freeze.
+        assert_eq!(grain.call(0).await, Ok(8));
 
         for (_member, outcome) in cluster.stop().await {
             assert_eq!(outcome.expect("stop member"), ShutdownOutcome::Drained);

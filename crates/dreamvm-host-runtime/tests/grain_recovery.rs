@@ -818,6 +818,130 @@ mod async_reconcile {
         assert_eq!(decode_grain_bytes::<i64>(&stored.bytes), Ok(40));
     }
 
+    /// A failed branch write stops the branch activation: a call queued behind the failed
+    /// turn fails instead of committing on top of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_branch_write_failure_fails_the_queued_turn() {
+        use dreamvm_core_actor::grain::{FaultAction, FaultOp, GrainStorageAdapter};
+        use dreamvm_host_runtime::grain_host::decode_grain_bytes;
+
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 1);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncHitCounter<SNAPSHOT>>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncHitCounter<SNAPSHOT>>("api").expect("ref");
+        assert_eq!(grain.call(0).await, Ok(0), "activate the branch");
+        store.faults().inject(
+            Some(FaultOp::PutBranch),
+            Some(grain.key().clone()),
+            1,
+            FaultAction::FailIo("branch write failed".into()),
+        );
+        let (failed, queued) = tokio::join!(grain.call(40), grain.call(2));
+        assert!(failed.is_err());
+        assert_ne!(queued, Ok(42), "the queued turn built on the failed one");
+        let stored = store.list_branches(grain.key()).expect("list");
+        let stored = stored[0].snapshot.as_ref().expect("branch snapshot");
+        assert_ne!(decode_grain_bytes::<i64>(&stored.bytes), Ok(42));
+    }
+
+    /// A slow branch write for one grain does not hold up another grain's branch turns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn async_slow_branch_write_does_not_stall_other_grains() {
+        use dreamvm_core_actor::grain::{FaultAction, FaultOp};
+
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 1);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncHitCounter<SNAPSHOT>>(store.clone())
+            .expect("register");
+        let slow = host
+            .grain::<AsyncHitCounter<SNAPSHOT>>("slow")
+            .expect("ref");
+        let quick = host
+            .grain::<AsyncHitCounter<SNAPSHOT>>("quick")
+            .expect("ref");
+        store.faults().inject(
+            Some(FaultOp::PutBranch),
+            Some(slow.key().clone()),
+            1,
+            FaultAction::Delay(Duration::from_secs(3)),
+        );
+        let slow_call = tokio::spawn(async move { slow.call(1).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let quick_call = tokio::time::timeout(Duration::from_secs(1), quick.call(1)).await;
+        assert_eq!(
+            quick_call,
+            Ok(Ok(1)),
+            "stalled behind the slow branch write"
+        );
+        assert_eq!(slow_call.await.expect("join"), Ok(1));
+    }
+
+    static ASYNC_LEASED_PASSIVATIONS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// The async twin of [`super::LeasedCounter`].
+    struct AsyncLeasedCounter;
+
+    impl GrainSpec for AsyncLeasedCounter {
+        const GRAIN_TYPE: &'static str = "async_leased_counter";
+        const OPTIONS: GrainOptions =
+            GrainOptions::single().durability(dreamvm_core_actor::grain::DurabilityMode::Snapshot);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+
+        async fn on_passivate(_ctx: &GrainCtx<Self>) -> Result<(), GrainError> {
+            ASYNC_LEASED_PASSIVATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Without its quorum, an async consistency grain refuses passivation too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_passivation_needs_consistency_admission() {
+        use dreamvm_core_actor::grain::GrainStorageAdapter;
+
+        let (_atoms, host) = standalone_host();
+        host.quorum().set_voters(3, 2);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<AsyncLeasedCounter>(store.clone())
+            .expect("register");
+        let grain = host.grain::<AsyncLeasedCounter>("c").expect("ref");
+        assert_eq!(grain.call(5).await, Ok(5));
+
+        host.quorum().set_voters(3, 1);
+        assert!(
+            host.passivate_grain_blocking(grain.key(), Duration::from_secs(1))
+                .is_err()
+        );
+        assert_eq!(
+            ASYNC_LEASED_PASSIVATIONS.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let loaded = store.fence_bump_and_load(grain.key(), 1).expect("load");
+        assert!(
+            loaded.snapshot.is_none(),
+            "wrote a snapshot without its quorum"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn async_main_copy_cut_off_without_durability() {
         main_copy_cut_off::<NONE>().await;
