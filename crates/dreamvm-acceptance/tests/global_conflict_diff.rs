@@ -3,7 +3,8 @@
 //!
 //! # What this proves (when green)
 //!
-//! When two ALREADY-CONNECTED nodes both try to `global:register_name/2` the
+//! When two connected nodes whose `global` name servers have synced with each
+//! other (`global:sync/0` on both) both try to `global:register_name/2` the
 //! same name (each bound to a distinct local pid), OTP resolves the conflict at
 //! the `global:trans` (cluster-wide lock) level: the FIRST register wins (`yes`),
 //! the second is rejected (`no`), and after `global:sync/0` the registry
@@ -79,6 +80,13 @@ run(Peer) ->
     %% A fresh unique name per run so repeat invocations never collide.
     Name = list_to_atom("gconf_" ++ integer_to_list(erlang:unique_integer([positive]))),
     Self = node(),
+    %% `nodes()` lists a peer as soon as the connection is up, but `global`
+    %% learns of it only after its own name-table sync with that node, which
+    %% runs asynchronously after `nodeup`. Until then each node's register
+    %% sees only its own table and both registers return `yes`, on OTP too.
+    %% Wait for that sync on both sides so the conflict meets one registry.
+    ok = global:sync(),
+    ok = erpc:call(Peer, global, sync, []),
     %% Register the name on the local node bound to a fresh long-lived proc.
     P1 = spawn(fun hold/0),
     Reg1 = global:register_name(Name, P1),
@@ -170,8 +178,8 @@ fn build_driver_ebin(dir: &Path, erlc: &Path) -> Option<PathBuf> {
 fn otp_oracle(dir: &Path, escript_bin: &Path, ebin: &Path) -> Option<BTreeMap<String, String>> {
     let escript = dir.join("oracle.escript");
     // The escript boots a `peer` n2, loads the driver binary on it from the
-    // master's code server over dist, syncs the two registries, then runs the
-    // conflict battery on the master toward n2. `peer:call` is unreliable in
+    // master's code server over dist, then runs the conflict battery (which
+    // syncs both registries first) on the master toward n2. `peer:call` is unreliable in
     // sandboxed environments (its control channel can stall) -- the driver rides
     // `erpc` over the real dist connection instead, the path the DREAM side
     // exercises too.
@@ -185,8 +193,6 @@ main(_) ->
         {{ok, Peer, N2}} ->
             {{Mod, Bin, File}} = code:get_object_code({DRIVER_MODULE}),
             {{module, {DRIVER_MODULE}}} = erpc:call(N2, code, load_binary, [Mod, File, Bin]),
-            ok = global:sync(),
-            ok = erpc:call(N2, global, sync, []),
             Out = {DRIVER_MODULE}:run(N2),
             io:format("~s~n", [Out]),
             peer:stop(Peer),
