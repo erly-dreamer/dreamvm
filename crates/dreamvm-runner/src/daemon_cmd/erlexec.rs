@@ -407,10 +407,9 @@ pub(super) fn extract_erlexec_frontend_flags(
             break;
         }
         if tokens[i] == "-env" {
-            let Some(name) = tokens.get(i + 1) else {
-                return Err(DaemonError::usage("-env requires NAME and VALUE"));
-            };
-            let Some(value) = tokens.get(i + 2) else {
+            let (Some(name), Some(value)) =
+                (erlexec_operand(&tokens, i + 1), erlexec_operand(&tokens, i + 2))
+            else {
                 return Err(DaemonError::usage("-env requires NAME and VALUE"));
             };
             if name.is_empty() || name.contains('=') || name.contains('\0') {
@@ -467,8 +466,7 @@ pub(super) fn parse_epmd_start_command(tokens: &[String]) -> Result<Option<Strin
             break;
         }
         if token == "-epmd" {
-            let value = tokens
-                .get(i + 1)
+            let value = erlexec_operand(tokens, i + 1)
                 .ok_or_else(|| "flag '-epmd' requires a command".to_owned())?;
             command = Some(value.clone());
         }
@@ -725,10 +723,9 @@ pub(super) fn erlexec_man_environment(
     let mut i = 0;
     while i < man_index {
         if tokens[i] == "-env" {
-            let Some(name) = tokens.get(i + 1).filter(|value| value.as_str() != "--") else {
-                return Err(DaemonError::usage("-env requires NAME and VALUE"));
-            };
-            let Some(value) = tokens.get(i + 2).filter(|value| value.as_str() != "--") else {
+            let (Some(name), Some(value)) =
+                (erlexec_operand(tokens, i + 1), erlexec_operand(tokens, i + 2))
+            else {
                 return Err(DaemonError::usage("-env requires NAME and VALUE"));
             };
             if name.is_empty() || name.contains('=') || name.contains('\0') {
@@ -801,6 +798,14 @@ pub(super) fn terminal_s_missing_module(tokens: &[String]) -> bool {
     false
 }
 
+/// Return the positional operand at `index`, or `None` when it is absent or is
+/// the `--` that separates independent flag sources. erlexec's
+/// `NEXT_ARG_CHECK` refuses that separator as a consumed value, so an operand
+/// can never be borrowed from the next source.
+pub(super) fn erlexec_operand(tokens: &[String], index: usize) -> Option<&String> {
+    tokens.get(index).filter(|value| value.as_str() != "--")
+}
+
 pub(super) fn fixed_erlexec_value_skip(rest: &[String], arity: usize) -> usize {
     rest.iter()
         .take(arity)
@@ -813,6 +818,7 @@ pub(super) fn plus_erlexec_fixed_arity(tok: &str) -> Option<usize> {
         "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs" | "+J" | "+S" | "+SP" | "+SDcpu"
         | "+SDPcpu" | "+SDio" | "+sbt" | "+stbt" | "+pc" | "+JPcover" => Some(1),
         _ if tok.len() == 2
+            && tok.starts_with('+')
             && matches!(
                 tok.as_bytes()[1],
                 b'a' | b'A'
@@ -1000,7 +1006,7 @@ pub(super) fn validate_no_epmd_mode(tokens: &[String]) -> Result<(), String> {
         no_epmd |= token == "-no_epmd";
         starts_distribution |= matches!(token, "-name" | "-sname" | "-remsh");
         if token == "-proto_dist" {
-            if tokens.get(i + 1).is_none_or(|value| value == "--") {
+            if erlexec_operand(tokens, i + 1).is_none() {
                 return Err("flag '-proto_dist' requires a protocol".to_owned());
             }
             proto_dist = true;
@@ -1395,5 +1401,38 @@ mod tests {
             frontend.flags,
             toks(&["-start_epmd", "true", "-start_epmd", "false"])
         );
+    }
+
+    #[test]
+    fn positional_operands_never_consume_a_source_separator() {
+        for tokens in [
+            toks(&["-env", "--", "value"]),
+            toks(&["-env", "NAME", "--", "-noshell"]),
+            toks(&["-env", "NAME"]),
+        ] {
+            let Err(error) = extract_erlexec_frontend_flags(tokens.clone()) else {
+                panic!("an -env operand cannot be the source separator: {tokens:?}");
+            };
+            assert_eq!(error.message, "-env requires NAME and VALUE", "{tokens:?}");
+        }
+        assert_eq!(
+            parse_epmd_start_command(&toks(&["-epmd", "--", "-noshell"])),
+            Err("flag '-epmd' requires a command".to_owned())
+        );
+        assert_eq!(
+            parse_epmd_start_command(&toks(&["-epmd", "/bin/epmd -daemon", "--"])),
+            Ok(Some("/bin/epmd -daemon".to_owned()))
+        );
+    }
+
+    #[test]
+    fn two_letter_plain_values_do_not_reserve_an_operand() {
+        // `xa` is a module name here, not `+a`, so it must not hide the
+        // following launcher flag from the frontend scanners.
+        let tokens = toks(&["-s", "xa", "-start_epmd", "false"]);
+        assert_eq!(parse_start_epmd(&tokens), Ok(Some("external")));
+        assert_eq!(plus_erlexec_fixed_arity("xa"), None);
+        assert_eq!(plus_erlexec_fixed_arity("-a"), None);
+        assert_eq!(plus_erlexec_fixed_arity("+a"), Some(1));
     }
 }
