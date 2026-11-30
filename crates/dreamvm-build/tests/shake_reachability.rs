@@ -536,7 +536,16 @@ fn shake_keeps_what_a_stored_runtime_module_references() {
             &dep,
         ),
     ]);
-    let app = reach_probe(&erlc, &tmp.path().join("reach_probe"));
+    let app = app_with(
+        &erlc,
+        tmp.path(),
+        "rtz_user",
+        &[(
+            "rtz_user",
+            "-module(rtz_user).\n-export([start/2]).\nstart(_, _) -> {ok, self()}.\n",
+        )],
+        "{modules, [rtz_user]}, {mod, {rtz_user, []}}",
+    );
     let names = shake(&[app], Some(&otp)).expect("shake");
     assert!(
         names.contains(&"lib/rtz-1/ebin/rtz_stored_dep.beam".to_owned()),
