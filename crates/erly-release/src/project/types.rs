@@ -105,6 +105,9 @@ pub enum DepSource {
     /// in detail. The string is the source-kind tag as it appeared in the
     /// manifest: an unrecognised rebar3 or Gleam source tag, or a Mix source
     /// option (`git`, `github`, `path`) whose value is not a string literal.
+    /// A Mix Git dependency that names more than one of `branch:`, `ref:`
+    /// and `tag:`, or one whose value is not a string literal, is also
+    /// `Unknown` with its source option key: Mix rejects it.
     Unknown(String),
 }
 

@@ -6,13 +6,15 @@
 //! ## Source and BEAM dirs
 //!
 //! Single-app:
-//!   source roots = `["lib"]` (plus `src` when present)
+//!   source roots = the literal `elixirc_paths` and `erlc_paths`, else
+//!                  `lib` (plus `src` when present)
 //!   beam dirs    = `["_build/dev/lib/<app>/ebin"]`
 //!
 //! Umbrella:
-//!   source roots = one `SourceRoot` per child app
+//!   source roots = each child app's, read from its own `mix.exs`
 //!   beam dirs    = one `BeamDir` per child app, named
-//!                  `_build/dev/lib/<app>/ebin`.
+//!                  `_build/dev/lib/<child dir>/ebin`; the child directory
+//!                  name is the child app name, as in Mix.
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +41,11 @@ use super::types::{App, BeamDir, BuildTool, Dep, DepSource, Project, SourceRoot}
 ///   directory holding the child apps; any other value falls back to `apps`.
 /// - `apps:` - a literal list of atoms selects the umbrella's child apps.
 ///   Without one, every subdirectory of the apps directory that contains a
-///   `mix.exs` is a child app, as in Mix.
+///   `mix.exs` is a child app, as in Mix. Each child app is named after
+///   its directory, which Mix requires to match the child's `app:`.
+/// - `elixirc_paths:` and `erlc_paths:` - literal lists of strings name the
+///   app's source roots. Without them, `lib` is one, and so is `src` when
+///   that directory exists (Mix's defaults).
 /// - `deps:` - a literal list, or a call to a zero-arity function defined in
 ///   the same file (`deps: deps()`), whose body contributes the list
 ///   literal it starts with.
@@ -184,20 +190,7 @@ fn load_single_app(
     keywords: Option<&[Keyword<'_>]>,
 ) -> Result<Project, ProjectError> {
     let name = project_name(root, keywords)?;
-
-    // Mix's default `erlc_paths` is `["src"]`, so Mix projects with Erlang
-    // sources in `src/` (NIFs, performance-critical code, etc.) are common.
-    // Emit `src/` alongside `lib/` when the directory exists.
-    let mut source_roots = vec![SourceRoot {
-        path: root.join("lib"),
-        app: Some(name.clone()),
-    }];
-    if root.join("src").is_dir() {
-        source_roots.push(SourceRoot {
-            path: root.join("src"),
-            app: Some(name.clone()),
-        });
-    }
+    let source_roots = source_roots_of(root, &name, keywords);
 
     Ok(Project {
         name: name.clone(),
@@ -261,8 +254,8 @@ fn load_umbrella(
     let mut source_roots = Vec::new();
     let mut beam_dirs = Vec::new();
 
-    for dir_name in dir_names {
-        let app_root = umbrella.apps_dir.join(&dir_name);
+    for child_name in dir_names {
+        let app_root = umbrella.apps_dir.join(&child_name);
         // Mix skips a child directory without a regular `mix.exs`
         // (`Mix.Project.apps_paths/1`).
         let app_mix_exs = app_root.join("mix.exs");
@@ -270,36 +263,26 @@ fn load_umbrella(
             continue;
         }
 
-        // Read the child's `app:` keyword; fall back to the directory name.
-        // A child mix.exs that cannot be read also falls back.
-        let child_name = std::fs::read_to_string(&app_mix_exs)
-            .ok()
-            .and_then(|content| {
-                let child_code = strip_comments(&content);
-                let child_keywords = project_keywords(project_module(&child_code))?;
-                keyword(&child_keywords, "app").and_then(atom_literal)
-            })
-            .unwrap_or_else(|| dir_name.clone());
+        // The directory names the child app and its build directory
+        // (`Mix.Project.apps_paths/1`, `Mix.Dep.Umbrella.unloaded/0`); Mix
+        // refuses to load a child whose `app:` differs from it
+        // (`Mix.Dep.Loader`). The child's own project keywords supply its
+        // source paths; a child mix.exs that cannot be read uses the
+        // defaults.
+        let child_code = std::fs::read_to_string(&app_mix_exs)
+            .map(|content| strip_comments(&content))
+            .unwrap_or_default();
+        let child_keywords = project_keywords(project_module(&child_code));
+        source_roots.extend(source_roots_of(
+            &app_root,
+            &child_name,
+            child_keywords.as_deref(),
+        ));
 
         apps.push(App {
             name: child_name.clone(),
-            root: app_root.clone(),
+            root: app_root,
         });
-
-        source_roots.push(SourceRoot {
-            path: app_root.join("lib"),
-            app: Some(child_name.clone()),
-        });
-        // Mix's default `erlc_paths` includes `src/`; emit it when present.
-        if app_root.join("src").is_dir() {
-            source_roots.push(SourceRoot {
-                path: app_root.join("src"),
-                app: Some(child_name.clone()),
-            });
-        }
-
-        // Mix names the build directory after the child's `app:`
-        // (`Mix.Project.app_path/1`).
         beam_dirs.push(BeamDir {
             path: root
                 .join("_build")
@@ -321,6 +304,29 @@ fn load_umbrella(
         beam_dirs,
         gleam_artefact_dirs: Vec::new(),
     })
+}
+
+/// The source directories of the app at `root`: each entry of a literal
+/// `elixirc_paths:` and `erlc_paths:` list, relative to `root`.
+///
+/// Without a literal list (no such keyword, or a value such as
+/// `elixirc_paths(Mix.env())` the scan cannot evaluate), Mix's defaults
+/// stand in: `lib`, and `src` when that directory exists.
+fn source_roots_of(root: &Path, app: &str, keywords: Option<&[Keyword<'_>]>) -> Vec<SourceRoot> {
+    let configured = |key| keywords.and_then(|k| keyword(k, key)).and_then(string_list);
+    let elixirc = configured("elixirc_paths").unwrap_or_else(|| vec!["lib".to_string()]);
+    let erlc = configured("erlc_paths").unwrap_or_else(|| {
+        let src = root.join("src").is_dir();
+        src.then(|| "src".to_string()).into_iter().collect()
+    });
+    elixirc
+        .into_iter()
+        .chain(erlc)
+        .map(|path| SourceRoot {
+            path: root.join(path),
+            app: Some(app.to_string()),
+        })
+        .collect()
 }
 
 // -- dependency extraction ----------------------------------------------------
@@ -452,8 +458,9 @@ fn matching_bracket(bytes: &[u8], start: usize) -> Option<usize> {
 ///
 /// Mix picks the first SCM that accepts the options: Git (`github:` or
 /// `git:`), then Path (`path:` or `in_umbrella: true`), then Hex for
-/// anything else. A source option whose value is not a literal yields
-/// [`DepSource::Unknown`] carrying the option key.
+/// anything else. A source option whose value is not a literal, or a Git
+/// dependency whose `branch:` / `ref:` / `tag:` selector Mix would reject,
+/// yields [`DepSource::Unknown`] carrying the source option key.
 fn dep_from_entry(entry: &str) -> Option<Dep> {
     let entry = entry.trim();
     // Bare atom: `:ranch`.
@@ -492,18 +499,25 @@ fn dep_from_entry(entry: &str) -> Option<Dep> {
     }
 
     let option = |key| keyword(&options, key);
-    let reference = ["ref", "tag", "branch"]
-        .into_iter()
-        .find_map(option)
-        .and_then(string_literal);
     let git = [("github", option("github")), ("git", option("git"))]
         .into_iter()
         .find_map(|(key, value)| Some((key, value?)));
 
     let source = if let Some((key, value)) = git {
-        match string_literal(value) {
-            Some(url) => DepSource::Git { url, reference },
-            None => DepSource::Unknown(key.to_string()),
+        // Mix accepts at most one of `branch:`, `ref:` and `tag:`, given
+        // once, and its value must be a string.
+        let mut selectors = options
+            .iter()
+            .filter(|(k, _)| matches!(*k, "branch" | "ref" | "tag"))
+            .map(|(_, v)| string_literal(v));
+        let reference = match (selectors.next(), selectors.next()) {
+            (None, _) => Ok(None),
+            (Some(Some(reference)), None) => Ok(Some(reference)),
+            _ => Err(()),
+        };
+        match (string_literal(value), reference) {
+            (Some(url), Ok(reference)) => DepSource::Git { url, reference },
+            _ => DepSource::Unknown(key.to_string()),
         }
     } else if let Some(value) = option("path") {
         match string_literal(value) {
@@ -559,6 +573,14 @@ fn atom_list(s: &str) -> Option<Vec<String>> {
     split_top_level(list_literal(s)?)
         .into_iter()
         .map(|entry| atom_literal(entry.trim()))
+        .collect()
+}
+
+/// The strings of `s` when all of `s` is a list of string literals.
+fn string_list(s: &str) -> Option<Vec<String>> {
+    split_top_level(list_literal(s)?)
+        .into_iter()
+        .map(string_literal)
         .collect()
 }
 
@@ -965,22 +987,112 @@ mod tests {
         }
 
         let project = detect_mix(dir.path()).unwrap().unwrap();
-        assert_eq!(project.apps.len(), 2);
-        let names: Vec<&str> = project.apps.iter().map(|a| a.name.as_str()).collect();
-        assert!(names.contains(&"alpha"));
-        assert!(names.contains(&"bravo"));
-        assert_eq!(project.source_roots.len(), 2);
-        assert_eq!(project.beam_dirs.len(), 2);
+        let apps = dir.path().join("apps");
+        let build = dir.path().join("_build/dev/lib");
+        assert_eq!(
+            project.apps,
+            ["alpha", "bravo"].map(|name| App {
+                name: name.to_string(),
+                root: apps.join(name),
+            })
+        );
+        assert_eq!(
+            project.source_roots,
+            ["alpha", "bravo"].map(|name| SourceRoot {
+                path: apps.join(name).join("lib"),
+                app: Some(name.to_string()),
+            })
+        );
+        assert_eq!(
+            project.beam_dirs,
+            ["alpha", "bravo"].map(|name| BeamDir {
+                path: build.join(name).join("ebin"),
+                app: name.to_string(),
+            })
+        );
+    }
 
-        let beam_paths: Vec<_> = project.beam_dirs.iter().map(|b| &b.path).collect();
-        let expected_alpha = dir
-            .path()
-            .join("_build")
-            .join("dev")
-            .join("lib")
-            .join("alpha")
-            .join("ebin");
-        assert!(beam_paths.contains(&&expected_alpha));
+    #[test]
+    fn detect_mix_umbrella_child_is_named_after_its_directory() {
+        // Mix names an umbrella child, and its build directory, after the
+        // directory, and refuses to load a child whose `app:` differs.
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project, do: [apps_path: \"apps\"]\n",
+        );
+        write(dir.path(), "apps/alpha/mix.exs", &child_mix_exs("other"));
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(app_names(&project), ["alpha"]);
+        assert_eq!(project.source_roots[0].app.as_deref(), Some("alpha"));
+        assert_eq!(
+            project.beam_dirs,
+            [BeamDir {
+                path: dir.path().join("_build/dev/lib/alpha/ebin"),
+                app: "alpha".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn detect_mix_source_roots_follow_literal_compiler_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project do\n  [app: :p, elixirc_paths: [\"lib\", \"test/support\"], erlc_paths: [\"erl\"]]\nend\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        let paths: Vec<_> = project
+            .source_roots
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            ["lib", "test/support", "erl"].map(|p| dir.path().join(p))
+        );
+    }
+
+    #[test]
+    fn detect_mix_source_roots_default_when_paths_are_not_literal() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project, do: [app: :p, elixirc_paths: elixirc_paths(Mix.env())]\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        let paths: Vec<_> = project
+            .source_roots
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(paths, [dir.path().join("lib")]);
+    }
+
+    #[test]
+    fn detect_mix_umbrella_child_source_roots_come_from_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "mix.exs",
+            "def project, do: [apps_path: \"apps\"]\n",
+        );
+        write(
+            dir.path(),
+            "apps/alpha/mix.exs",
+            "def project, do: [app: :alpha, elixirc_paths: [\"source\"]]\n",
+        );
+        let project = detect_mix(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            project.source_roots,
+            [SourceRoot {
+                path: dir.path().join("apps/alpha/source"),
+                app: Some("alpha".to_string()),
+            }]
+        );
     }
 
     #[test]
@@ -999,23 +1111,12 @@ mod tests {
 
         let project = detect_mix(dir.path()).unwrap().unwrap();
         assert_eq!(project.name, "my_nif");
-        // Both lib/ and src/ must appear as source roots.
-        let root_paths: Vec<_> = project.source_roots.iter().map(|r| &r.path).collect();
-        assert!(
-            root_paths.iter().any(|p| p.ends_with("lib")),
-            "expected lib/ in source roots"
-        );
-        assert!(
-            root_paths.iter().any(|p| p.ends_with("src")),
-            "expected src/ in source roots"
-        );
-        assert_eq!(project.source_roots.len(), 2);
-        // All source roots belong to the app.
-        assert!(
-            project
-                .source_roots
-                .iter()
-                .all(|r| r.app.as_deref() == Some("my_nif"))
+        assert_eq!(
+            project.source_roots,
+            ["lib", "src"].map(|p| SourceRoot {
+                path: dir.path().join(p),
+                app: Some("my_nif".to_string()),
+            })
         );
     }
 
@@ -1113,7 +1214,13 @@ mod tests {
             dep(&deps, "my_lib").source,
             DepSource::Path(PathBuf::from("../my_lib"))
         );
-        assert!(matches!(dep(&deps, "gitdep").source, DepSource::Git { .. }));
+        assert_eq!(
+            dep(&deps, "gitdep").source,
+            DepSource::Git {
+                url: "example/gitdep".to_string(),
+                reference: None,
+            }
+        );
         assert_eq!(dep(&deps, "ranch").source, DepSource::Registry);
     }
 
@@ -1129,7 +1236,45 @@ mod tests {
     fn parse_deps_public_def_deps() {
         // `def deps` (public) is also recognised.
         let deps = parse_deps("def deps do\n    [{:phoenix, \"~> 1.7\"}]\n  end\n");
-        assert_eq!(deps.len(), 1);
+        assert_eq!(
+            deps,
+            [Dep {
+                name: "phoenix".to_string(),
+                requirement: Some("~> 1.7".to_string()),
+                source: DepSource::Registry,
+                root: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_deps_git_selector_mix_rejects_is_unknown() {
+        // Mix accepts one of branch/ref/tag, given once, with a string value.
+        let deps = parse_deps(&deps_src(
+            "[{:a, git: \"https://x/a.git\", tag: \"v1\", branch: \"main\"},\n     \
+             {:b, github: \"o/b\", tag: \"v1\", tag: \"v2\"},\n     \
+             {:c, git: \"https://x/c.git\", ref: @sha},\n     \
+             {:d, git: \"https://x/d.git\", branch: \"main\", only: :dev}]",
+        ));
+        assert_eq!(
+            dep(&deps, "a").source,
+            DepSource::Unknown("git".to_string())
+        );
+        assert_eq!(
+            dep(&deps, "b").source,
+            DepSource::Unknown("github".to_string())
+        );
+        assert_eq!(
+            dep(&deps, "c").source,
+            DepSource::Unknown("git".to_string())
+        );
+        assert_eq!(
+            dep(&deps, "d").source,
+            DepSource::Git {
+                url: "https://x/d.git".to_string(),
+                reference: Some("main".to_string()),
+            }
+        );
     }
 
     #[test]
