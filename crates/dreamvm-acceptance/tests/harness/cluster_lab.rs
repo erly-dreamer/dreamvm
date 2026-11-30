@@ -53,31 +53,52 @@ fn transient_probe_name() -> String {
 // Toolchain and binary discovery
 // ---------------------------------------------------------------------------
 
+/// Wall-clock bound on one `cluster rpc` child: its own request timeout starts
+/// only after it has connected, so the child needs a parent bound as well.
+const RPC_BUDGET: Duration = Duration::from_secs(60);
+
+/// Wall-clock bound on one fixture compile.
+const COMPILE_BUDGET: Duration = Duration::from_secs(120);
+
 /// Compile an `.erl` source fixture with the selected OTP's `erlc` into `out_ebin`,
-/// returning the ebin dir on success or `None` (the caller self-skips) when the
-/// toolchain is absent or the compile fails. Lets a test materialise
-/// a driver module onto the nodes' code path from committed `.erl` source rather
-/// than committed `.beam` bytes -- the pinned `erlc` is required to run the test
-/// anyway, and `.erl` source reads better in review than an opaque binary.
+/// returning the ebin dir, or `None` (the caller self-skips) when the OTP
+/// toolchain itself is absent. Lets a test materialise a driver module onto the
+/// nodes' code path from committed `.erl` source rather than committed `.beam`
+/// bytes -- the pinned `erlc` is required to run the test anyway, and `.erl`
+/// source reads better in review than an opaque binary.
+///
+/// # Panics
+///
+/// Panics when the compiler cannot be launched, outlives its bound, exits
+/// nonzero or produces no `.beam`: with a toolchain selected, that is a fixture
+/// or environment failure, not a missing prerequisite.
 pub fn compile_fixture(src: &Path, out_ebin: &Path) -> Option<PathBuf> {
     let otp = require_otp("compile_fixture")?;
     let erlc = otp_executable(&otp, "erlc");
     std::fs::create_dir_all(out_ebin).expect("create fixture ebin dir");
-    let status = Command::new(&erlc)
-        .arg("-o")
-        .arg(out_ebin)
-        .arg(src)
-        .status();
-    match status {
-        Ok(s) if s.success() => Some(out_ebin.to_owned()),
-        other => {
-            dreamvm_acceptance::prerequisite::unavailable(format!(
-                "compile_fixture: erlc {} failed: {other:?}",
-                src.display()
-            ));
-            None
-        }
-    }
+    let out = dreamvm_test::toolchain::output_bounded(
+        Command::new(&erlc).arg("-o").arg(out_ebin).arg(src),
+        COMPILE_BUDGET,
+    );
+    assert!(
+        out.status.success(),
+        "compile_fixture: erlc {} exited {:?}\n{}{}",
+        src.display(),
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let beam = out_ebin.join(
+        src.with_extension("beam")
+            .file_name()
+            .expect("fixture name"),
+    );
+    assert!(
+        beam.is_file(),
+        "compile_fixture: erlc produced no {}",
+        beam.display()
+    );
+    Some(out_ebin.to_owned())
 }
 
 pub use super::dream_cli_bin;
@@ -143,21 +164,26 @@ impl DaemonGuard {
             .and_then(|c| c.try_wait().ok().flatten())
     }
 
-    /// Kill the daemon without orderly shutdown so peers observe a dropped
-    /// distribution connection. Idempotent: a second call is a no-op.
+    /// Kill the daemon and everything in its process group without orderly
+    /// shutdown so peers observe a dropped distribution connection. Idempotent:
+    /// a second call is a no-op.
     fn kill9(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            retire_group(child, Duration::ZERO);
         }
     }
 
     /// Re-spawn the daemon from its original configuration and fixed
-    /// distribution port. A no-op if already running. This starts the child;
-    /// callers that need post-boot readiness must observe it separately.
+    /// distribution port. A no-op while the daemon is running; a daemon that
+    /// has exited is reaped first. This starts the child; callers that need
+    /// post-boot readiness must observe it separately.
     fn restart(&mut self) -> std::io::Result<()> {
-        if self.child.is_some() {
+        if self.is_alive() {
             return Ok(());
+        }
+        if let Some(exited) = self.child.take() {
+            // Reap the completed child and clear anything left in its group.
+            retire_group(exited, Duration::ZERO);
         }
         let mut guard = spawn_daemon(
             &self.name,
@@ -174,39 +200,47 @@ impl DaemonGuard {
     }
 }
 
+/// Tear down a daemon's whole process group and reap the daemon.
+///
+/// The daemon may have spawned its own children that we want torn down with it
+/// (e.g. a `peer:start_link` re-execs the dream binary as a peer child).
+/// Killing only the daemon's PID leaves that peer child orphaned and still
+/// holding the inherited stdout/stderr, which nextest surfaces as a leak. The
+/// daemon was spawned in its own process group (`process_group(0)` in
+/// `spawn_daemon`); signal the NEGATIVE pid. `grace` is how long the group may
+/// take to exit after SIGTERM before SIGKILL.
+fn retire_group(mut child: Child, grace: Duration) {
+    let pgid = child.id() as i32;
+    if !grace.is_zero() {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(format!("-{pgid}"))
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+    }
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pgid}"))
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
-            // The daemon may have spawned its own children that we want torn
-            // down with it (e.g. a `peer:start_link` re-execs the dream binary
-            // as a peer child). Killing only the daemon's PID leaves that peer
-            // child orphaned and still holding the inherited stdout/stderr,
-            // which nextest surfaces as a leak. The daemon was spawned in its
-            // own process group (`process_group(0)` in `spawn_daemon`); signal
-            // the NEGATIVE pid to tear the whole group down.
-            let pgid = child.id() as i32;
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(format!("-{pgid}"))
-                .status();
-            let deadline = Instant::now() + Duration::from_millis(800);
-            let mut child = child;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    _ => break,
-                }
-            }
-            // SIGKILL the group as well, then reap the daemon child.
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(format!("-{pgid}"))
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
+            retire_group(child, Duration::from_millis(800));
         }
     }
 }
@@ -494,8 +528,20 @@ impl ClusterLab {
         for spec in specs {
             // A per-node head start so an EPMD-owning predecessor binds the
             // shared port before a later `"auto"` node probes it.
+            let remaining = boot_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "ClusterLab::boot: the boot deadline expired before launching {}",
+                spec.name
+            );
             if !spec.start_delay.is_zero() {
-                std::thread::sleep(spec.start_delay);
+                std::thread::sleep(spec.start_delay.min(remaining));
+                assert!(
+                    Instant::now() < boot_deadline,
+                    "ClusterLab::boot: the boot deadline expired during the start delay \
+                     before {}",
+                    spec.name
+                );
             }
 
             match spec.kind {
@@ -762,7 +808,8 @@ impl ClusterLab {
     /// reply term's printed form.
     ///
     /// `args` are SIMPLE term tokens (atoms / base-10 integers / `"strings"`);
-    /// the verb parses them. Returns `Err` on a failed dial / non-zero exit.
+    /// the verb parses them. Returns `Err` on a failed dial / non-zero exit and
+    /// panics when the CLI child cannot be launched or outlives its bound.
     pub fn rpc(&self, node: &str, m: &str, f: &str, args: &[&str]) -> Result<String, String> {
         let probe_name = transient_probe_name();
         let mut cmd = Command::new(&self.bin);
@@ -780,9 +827,7 @@ impl ClusterLab {
         for a in args {
             cmd.arg("--arg").arg(a);
         }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("cluster rpc on {node} failed to spawn: {e}"))?;
+        let out = dreamvm_test::toolchain::output_bounded(&mut cmd, RPC_BUDGET);
         if !out.status.success() {
             return Err(format!(
                 "cluster rpc {m}:{f} on {node} exited {:?}: {}",

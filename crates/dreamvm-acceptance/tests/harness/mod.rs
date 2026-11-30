@@ -490,6 +490,34 @@ impl DaemonGuard {
         }
     }
 
+    /// Wait up to the startup bound for `port` to accept connections.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the daemon exits first (with its exit status) or the bound
+    /// elapses with the daemon still running.
+    pub fn require_listening(&mut self, what: &str, port: u16) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(child) = self.child.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                panic!(
+                    "DREAM daemon {} exited ({status}) before binding its {what} port {port}",
+                    self.node
+                );
+            }
+            if tcp_connectable(port, Duration::from_millis(250)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "DREAM daemon {} never bound its {what} port {port} within 60s",
+                self.node
+            );
+        }
+    }
+
     /// `kill -9` this daemon (the crash-handling trigger: an abrupt SIGKILL, no
     /// orderly shutdown, so the surviving peers observe a dropped connection ->
     /// `{nodedown, Node}`). Idempotent: a second call is a no-op.
@@ -626,18 +654,41 @@ impl SingleDaemon {
     }
 }
 
-fn require_endpoint(single: SingleDaemon) -> Option<SingleDaemon> {
+/// Wall-clock bound on one `daemon --check` run.
+const CHECK_BUDGET: Duration = Duration::from_secs(60);
+
+/// Run `dreamvm daemon ... --check` on the selected product binary.
+///
+/// # Panics
+///
+/// Panics with the command's captured output when it cannot be launched,
+/// outlives its bound or rejects the configuration: the binary and
+/// configuration were selected by this harness, so rejection is a failure.
+fn assert_daemon_check(cmd: &mut Command) {
+    let out = dreamvm_test::toolchain::output_bounded(cmd, CHECK_BUDGET);
+    assert!(
+        out.status.success(),
+        "`dreamvm daemon --check` exited {:?}\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Wait for the launched daemon's HTTPS endpoint.
+///
+/// # Panics
+///
+/// Panics, naming the daemon's exit status when it died, if the endpoint is not
+/// connectable within the startup bound: the daemon was launched, so a failed
+/// startup is a test failure rather than a missing prerequisite.
+fn require_endpoint(mut single: SingleDaemon) -> SingleDaemon {
     let port = single
         .daemon
         .endpoint_port
         .expect("serving daemon has an endpoint port");
-    if tcp_connectable(port, Duration::from_secs(60)) {
-        return Some(single);
-    }
-    unavailable(format!(
-        "DREAM daemon never bound its reserved HTTPS endpoint port {port}"
-    ));
-    None
+    single.daemon.require_listening("HTTPS endpoint", port);
+    single
 }
 
 /// Spawn a single dist-less daemon serving the Phoenix acceptance app.
@@ -693,25 +744,16 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
     // launch below uses: --check parses the sys.config it would boot with, so
     // the gate validates the real launch shape (server: true, HTTPS-only,
     // cert/key paths, acceptor overrides), not a sys-config-less subset.
-    let check = Command::new(&bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(&toml)
-        .arg("--sys-config")
-        .arg(&sys_config)
-        .arg("--check")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match check {
-        Ok(status) if status.success() => {}
-        other => {
-            unavailable(format!(
-                "`dreamvm daemon --check` did not succeed: {other:?}"
-            ));
-            return None;
-        }
-    }
+    assert_daemon_check(
+        Command::new(&bin)
+            .arg("daemon")
+            .arg("--config")
+            .arg(&toml)
+            .arg("--sys-config")
+            .arg(&sys_config)
+            .arg("--check")
+            .current_dir(dir.path()),
+    );
 
     let child = Command::new(&bin)
         .arg("daemon")
@@ -725,7 +767,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         .spawn();
     let child = require(child.ok(), "could not start the single DREAM daemon")?;
 
-    require_endpoint(SingleDaemon {
+    Some(require_endpoint(SingleDaemon {
         daemon: DaemonGuard {
             node: SINGLE_NODE_NAME.to_string(),
             dist_port: 0,
@@ -735,7 +777,7 @@ pub fn start_single_daemon_with_acceptance_app() -> Option<SingleDaemon> {
         pki,
         _dir: dir,
         _epmd: Some(epmd),
-    })
+    }))
 }
 
 /// Node name used by the single-daemon variant. Hostname matches the
@@ -782,26 +824,16 @@ fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<
 
     // Same --check-validates-the-launch-shape contract as the dist-enabled
     // single-daemon path: pass the launch --sys-config to the health gate.
-    let check = Command::new(&bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(&toml)
-        .arg("--sys-config")
-        .arg(&sys_config)
-        .arg("--check")
-        .current_dir(dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match check {
-        Ok(status) if status.success() => {}
-        other => {
-            unavailable(format!(
-                "`dreamvm daemon --check` did not succeed: {other:?}"
-            ));
-            return None;
-        }
-    }
+    assert_daemon_check(
+        Command::new(&bin)
+            .arg("daemon")
+            .arg("--config")
+            .arg(&toml)
+            .arg("--sys-config")
+            .arg(&sys_config)
+            .arg("--check")
+            .current_dir(dir.path()),
+    );
 
     let child = Command::new(&bin)
         .arg("daemon")
@@ -816,7 +848,7 @@ fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<
         .spawn();
     let child = require(child.ok(), "could not start the dist-less DREAM daemon")?;
 
-    require_endpoint(SingleDaemon {
+    Some(require_endpoint(SingleDaemon {
         daemon: DaemonGuard {
             node: NO_DIST_LABEL.to_string(),
             dist_port: 0,
@@ -826,7 +858,7 @@ fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<
         pki,
         _dir: dir,
         _epmd: None,
-    })
+    }))
 }
 
 /// A single dist-less serving daemon booted at an explicit `+S N` scheduler
@@ -884,29 +916,19 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
     // home of any particular serving process.
     let sched = schedulers.max(1).to_string();
 
-    let check = Command::new(&bin)
-        .arg("daemon")
-        .arg("--config")
-        .arg(&toml)
-        .arg("--sys-config")
-        .arg(&sys_config)
-        .arg("--check")
-        .env("DREAMVM_SCHEDULERS", &sched)
-        // The gate scans delivery diagnostics emitted at `info`. Set this for
-        // both the `--check` probe and the real launch below.
-        .env("DREAMVM_LOG", "info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match check {
-        Ok(status) if status.success() => {}
-        other => {
-            unavailable(format!(
-                "`dreamvm daemon --check` did not succeed: {other:?}"
-            ));
-            return None;
-        }
-    }
+    assert_daemon_check(
+        Command::new(&bin)
+            .arg("daemon")
+            .arg("--config")
+            .arg(&toml)
+            .arg("--sys-config")
+            .arg(&sys_config)
+            .arg("--check")
+            .env("DREAMVM_SCHEDULERS", &sched)
+            // The gate scans delivery diagnostics emitted at `info`. Set this for
+            // both the `--check` probe and the real launch below.
+            .env("DREAMVM_LOG", "info"),
+    );
 
     // Capture via `DREAMVM_LOG_FILE`, not an fd-1 `> log 2>&1` redirect. On the
     // serve-loop / `--sys-config` / endpoint boot path the daemon's fd 1 is
@@ -946,7 +968,7 @@ pub fn start_captured_pinned_serving_daemon_at(schedulers: usize) -> Option<Capt
         pki,
         _dir: dir,
         _epmd: None,
-    })?;
+    });
     Some(CapturedDaemon { single, log_path })
 }
 
@@ -1132,20 +1154,7 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
         );
         check.arg("--sys-config").arg(&probe_sys_config);
     }
-    let check = check
-        .arg("--check")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match check {
-        Ok(status) if status.success() => {}
-        other => {
-            unavailable(format!(
-                "`dreamvm daemon --check` did not succeed: {other:?}"
-            ));
-            return None;
-        }
-    }
+    assert_daemon_check(check.arg("--check"));
 
     // Reserve every listener before launching any daemon. Otherwise an
     // ephemeral bind-and-drop can return the same port for two daemons that
@@ -1221,18 +1230,13 @@ fn start_cluster_with_binary(code_paths: Option<Vec<PathBuf>>, bin: PathBuf) -> 
             .stderr(Stdio::inherit())
             .spawn();
         let child = require(child.ok(), format!("could not start DREAM daemon {node}"))?;
-        let daemon = DaemonGuard {
+        let mut daemon = DaemonGuard {
             node: node.to_string(),
             dist_port,
             endpoint_port,
             child: Some(child),
         };
-        if !tcp_connectable(dist_port, Duration::from_secs(60)) {
-            unavailable(format!(
-                "DREAM daemon {node} never bound its reserved distribution port {dist_port}"
-            ));
-            return None;
-        }
+        daemon.require_listening("distribution", dist_port);
         daemons.push(daemon);
     }
 
@@ -1362,4 +1366,85 @@ pub fn first_atom(reply: &str) -> Option<&str> {
     reply
         .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '.')))
         .find(|token| token.starts_with(|c: char| c.is_ascii_lowercase()))
+}
+
+// ---------------------------------------------------------------------------
+// OTP-oracle batteries
+// ---------------------------------------------------------------------------
+
+/// Exit code an oracle escript uses to report that its peer nodes could not
+/// start (a missing prerequisite, as opposed to a failed oracle).
+pub const ORACLE_PEER_START_FAILED: i32 = 2;
+
+/// Wall-clock bound on one oracle escript, which boots peer nodes.
+const ORACLE_BUDGET: Duration = Duration::from_secs(180);
+
+/// Decode a `key=value|key=value` battery line.
+///
+/// # Errors
+///
+/// Returns a message for a record without `=`, an empty key or a duplicate key.
+pub fn parse_battery(line: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for record in line.split('|') {
+        let (key, value) = record
+            .split_once('=')
+            .filter(|(k, _)| !k.is_empty())
+            .ok_or_else(|| format!("malformed battery record {record:?} in {line:?}"))?;
+        if map.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(format!("duplicate battery key {key:?} in {line:?}"));
+        }
+    }
+    Ok(map)
+}
+
+/// Run an OTP oracle escript and decode its last stdout line as a battery
+/// holding exactly `keys`.
+///
+/// Returns `None` (after the prerequisite policy's skip or strict failure) only
+/// when the script exits [`ORACLE_PEER_START_FAILED`].
+///
+/// # Panics
+///
+/// Panics when the escript cannot be launched, outlives its bound, fails any
+/// other way, or prints a battery that is malformed or lacks exactly `keys`.
+pub fn run_oracle_battery(
+    context: &str,
+    escript_bin: &Path,
+    escript: &Path,
+    keys: &[&str],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let out = dreamvm_test::toolchain::output_bounded(
+        Command::new(escript_bin).arg(escript),
+        ORACLE_BUDGET,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if out.status.code() == Some(ORACLE_PEER_START_FAILED) {
+        unavailable(format!(
+            "{context}: the OTP oracle could not start its peer nodes: {}",
+            stderr.trim()
+        ));
+        return None;
+    }
+    assert!(
+        out.status.success(),
+        "{context}: the OTP oracle failed with {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        out.status.code()
+    );
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or_else(|| panic!("{context}: the OTP oracle printed nothing\nstderr: {stderr}"));
+    let battery = parse_battery(line)
+        .unwrap_or_else(|e| panic!("{context}: OTP oracle output undecodable: {e}"));
+    let got: Vec<&str> = battery.keys().map(String::as_str).collect();
+    let mut want = keys.to_vec();
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "{context}: OTP oracle battery keys; output {line:?}"
+    );
+    Some(battery)
 }
