@@ -194,14 +194,29 @@ pub trait GrainStorageAdapter: Send + Sync + 'static {
 
     /// Atomically store a snapshot from the current fence, without moving its
     /// turn sequence backward, and prune through `prune_journal_through`.
-    /// Callers that prune beyond the snapshot sequence own replacement of the
-    /// pruned history, as in offline schema rewrite.
     fn put_snapshot(
         &self,
         key: &GrainKey,
         epoch: u64,
         snapshot: &SnapshotRecord,
         prune_journal_through: u64,
+    ) -> Result<(), StorageError>;
+
+    /// Atomically replace the whole retained journal with `journal` and, when given, the
+    /// snapshot, under the `epoch` fence. Schema rewrite uses this so a failure or crash
+    /// leaves either the old records or the rewritten ones, never pruned history.
+    ///
+    /// # Errors
+    ///
+    /// Returns `StaleEpoch` if `epoch` is fenced, and `CorruptData` or
+    /// `NonMonotonicJournal`, writing nothing, if the snapshot sequence regresses or
+    /// `journal` is not strictly ordered after the resulting snapshot.
+    fn replace_snapshot_and_journal(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
     ) -> Result<(), StorageError>;
 
     /// Compare-and-append journal records if and only if `epoch == fence.max_epoch` and
@@ -412,16 +427,47 @@ impl GrainRecordState {
         self.journal.drain(..pruned);
     }
 
+    /// Check a [`GrainStorageAdapter::replace_snapshot_and_journal`] write.
+    pub(super) fn check_journal_replace(
+        &self,
+        epoch: u64,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        if let Some(snap) = snapshot {
+            self.check_snapshot_write(epoch, snap)?;
+        }
+        let base = snapshot.or(self.snapshot.as_ref());
+        Self::check_journal_after(base.map(|s| (s.last_turn_seq, u32::MAX)), journal)
+    }
+
+    pub(super) fn apply_journal_replace(
+        &mut self,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+    ) {
+        if let Some(snap) = snapshot {
+            self.snapshot = Some(snap.clone());
+        }
+        self.journal = journal.to_vec();
+    }
+
     pub(super) fn check_journal_append(
         &self,
         records: &[JournalRecord],
     ) -> Result<(), StorageError> {
-        let mut cursor = self
+        let cursor = self
             .journal
             .last()
             .map(|rec| (rec.turn_seq(), rec.step_order()))
             .or_else(|| self.snapshot.as_ref().map(|s| (s.last_turn_seq, u32::MAX)));
+        Self::check_journal_after(cursor, records)
+    }
 
+    fn check_journal_after(
+        mut cursor: Option<(u64, u32)>,
+        records: &[JournalRecord],
+    ) -> Result<(), StorageError> {
         for rec in records {
             if matches!(rec, JournalRecord::EffectCompletion { effect_idx, .. } if *effect_idx >= u32::MAX - 1)
             {

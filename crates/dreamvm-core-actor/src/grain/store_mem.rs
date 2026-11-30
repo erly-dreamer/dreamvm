@@ -23,6 +23,7 @@ pub(crate) struct CachePadded<T>(pub T);
 pub enum FaultOp {
     FenceBumpAndLoad,
     PutSnapshot,
+    ReplaceSnapshotAndJournal,
     AppendJournal,
     PutReminder,
     AckReminder,
@@ -211,6 +212,27 @@ impl GrainStorageAdapter for InMemoryGrainStore {
         let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
         rec.check_snapshot_write(epoch, snapshot)?;
         rec.apply_put_snapshot(snapshot, prune_journal_through);
+        Ok(())
+    }
+
+    fn replace_snapshot_and_journal(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        if self.apply_fault(FaultOp::ReplaceSnapshotAndJournal, key)? {
+            return Ok(());
+        }
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx]
+            .0
+            .lock()
+            .expect("in-memory grain shard poisoned");
+        let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
+        rec.check_journal_replace(epoch, snapshot, journal)?;
+        rec.apply_journal_replace(snapshot, journal);
         Ok(())
     }
 

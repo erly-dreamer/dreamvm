@@ -335,6 +335,13 @@ Custom persistence backends implement `GrainStorageAdapter` (`Send + Sync + 'sta
   verifies `epoch == max_epoch` and strictly monotonic `(turn_seq, step_order)`
   before appending `records` (`Err(StorageError::NonMonotonicJournal { .. })` on
   out-of-order steps).
+- `replace_snapshot_and_journal(&self, key: &GrainKey, epoch: u64, snapshot: Option<&SnapshotRecord>, journal: &[JournalRecord]) -> Result<(), StorageError>`:
+  in one atomic step under the `epoch` fence, replaces the whole retained
+  journal with `journal` and, when given, the snapshot. Schema rewrite
+  (`rewrite_grain_type` and `rewrite/1`) uses it, so a failed or interrupted
+  rewrite leaves either the old records or the rewritten ones. It writes
+  nothing when the snapshot sequence regresses or `journal` is not strictly
+  ordered after the resulting snapshot.
 - `put_reminder`, `ack_or_advance_reminder`, and `list_shard_reminders`: persist,
   acknowledge/delete (`OneShot`) or advance (`Repeating`), and rehydrate
   `ReminderId`-keyed timers by shard.
@@ -357,7 +364,8 @@ Built-in `#![forbid(unsafe_code)]` implementations:
   hooks for unit tests and deterministic simulations.
 - `FsWalGrainStore`: 64 lock-striped shards backed by `CRC32`-framed append-only
   WAL segments (`GWAL`) with `fsync_on_write` enabled by default, torn-tail
-  startup truncation, and single-frame atomic snapshot-and-prune commits. After
+  startup truncation, and single-frame atomic snapshot-and-prune commits and
+  journal replacements. After
   a snapshot commits, the shard compacts when superseded data (pruned journal
   entries and replaced snapshots) exceeds half the shard's log.
 

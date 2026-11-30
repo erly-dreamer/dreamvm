@@ -3700,10 +3700,6 @@ fn impl_bif_rewrite_commit_item<'call>(
             .as_ref()
             .and_then(|l| l.snapshot.as_ref())
             .map_or_else(Vec::new, |s| s.dedup_entries.clone());
-        let max_j_seq = orig_loaded
-            .as_ref()
-            .and_then(|l| l.journal.iter().map(JournalRecord::turn_seq).max())
-            .unwrap_or(orig_seq);
 
         let rewritten_journal: Vec<JournalRecord> = orig_loaded
             .map(|l| {
@@ -3749,20 +3745,16 @@ fn impl_bif_rewrite_commit_item<'call>(
             bytes,
             dedup_entries: orig_dedup,
         };
-        if beam_type
-            .store
-            .put_snapshot(&key, epoch, &snap, max_j_seq)
-            .is_err()
-        {
-            return env.ret_atom_str("skipped");
-        }
-        if !rewritten_journal.is_empty()
-            && beam_type
-                .store
-                .append_journal(&key, epoch, &rewritten_journal)
-                .is_err()
-        {
-            return env.ret_atom_str("skipped");
+        if let Err(se) = beam_type.store.replace_snapshot_and_journal(
+            &key,
+            epoch,
+            Some(&snap),
+            &rewritten_journal,
+        ) {
+            return match alloc_grain_error_term(env, &GrainError::from(se)) {
+                Ok(w) => env.ret_raw(w),
+                Err(e) => BifRet::err(e),
+            };
         }
         return env.ret_atom_str("ok");
     }

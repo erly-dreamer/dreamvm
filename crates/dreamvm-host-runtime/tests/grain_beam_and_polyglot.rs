@@ -1890,6 +1890,98 @@ check(Dir, Alias) ->
     );
 }
 
+/// Schema 1 counts whole units; schema 2 counts hundredths.
+const RW_ACCT_ERL: &str = r#"
+-module(rw_acct).
+-behaviour(dreamvm_grain).
+-export([activate/2, handle_call/3, upcast/2, upcast_entry/2]).
+-export([seed/0, upgrade/0, rewrite_fails/0, rewrite_ok/0, check/0]).
+
+activate(_Id, fresh) -> {ok, 0};
+activate(_Id, {snapshot, S}) -> {ok, S}.
+
+upcast(1, Units) -> {ok, Units * 100}.
+upcast_entry(1, {add, N}) -> {ok, {add, N * 100}};
+upcast_entry(1, checkpoint) -> {ok, checkpoint}.
+
+handle_call({add, N}, _From, S) -> {reply, S + N, S + N};
+handle_call(checkpoint, _From, S) ->
+    ok = dreamvm_grain:persist(S),
+    {reply, persisted, S};
+handle_call(get, _From, S) -> {reply, S}.
+
+seed() ->
+    ok = dreamvm_grain:register_type(rw_acct, #{module => ?MODULE, durability => journal, schema => 1}),
+    5 = dreamvm_grain:call({rw_acct, <<"a">>}, {add, 5}),
+    persisted = dreamvm_grain:call({rw_acct, <<"a">>}, checkpoint),
+    12 = dreamvm_grain:call({rw_acct, <<"a">>}, {add, 7}),
+    ok.
+
+upgrade() ->
+    dreamvm_grain:register_type(rw_acct, #{module => ?MODULE, durability => journal, schema => 2}).
+
+rewrite_fails() ->
+    {error, _} = dreamvm_grain:rewrite(rw_acct),
+    ok.
+
+rewrite_ok() ->
+    {ok, 1} = dreamvm_grain:rewrite(rw_acct),
+    ok.
+
+check() ->
+    1200 = dreamvm_grain:call({rw_acct, <<"a">>}, get),
+    ok.
+"#;
+
+#[test]
+fn beam_rewrite_replaces_snapshot_and_journal_together() {
+    use dreamvm_core_actor::grain::{FaultAction, FaultOp, GrainStorageAdapter, JournalRecord};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ebin = compile_erl_batch(tmp.path(), &[("rw_acct", RW_ACCT_ERL)]);
+    let mut vm = new_core_vm_with_ebin(&ebin, None);
+    let host = GrainHost::get_or_init_for_atoms(vm.atoms());
+    let store = Arc::new(InMemoryGrainStore::new());
+    host.set_default_store(store.clone());
+    let key = GrainKey::from_static("rw_acct", "a");
+    let schemas = || {
+        let loaded = store.fence_bump_and_load(&key, 1).expect("load");
+        let journal: Vec<u32> = loaded
+            .journal
+            .iter()
+            .filter_map(|rec| match rec {
+                JournalRecord::TurnStart { schema, .. } => Some(*schema),
+                _ => None,
+            })
+            .collect();
+        (loaded.snapshot.expect("snapshot").schema, journal)
+    };
+
+    assert_eval_ok(&mut vm, "rw_acct", "seed");
+    host.evict_without_passivate_blocking(&key, Duration::from_secs(2));
+    assert_eval_ok(&mut vm, "rw_acct", "upgrade");
+
+    // A failed rewrite write reports the error and leaves the schema 1 records in place.
+    let fail = |op| {
+        store.faults().inject(
+            Some(op),
+            Some(key.clone()),
+            1,
+            FaultAction::FailIo("write failed".into()),
+        );
+    };
+    fail(FaultOp::ReplaceSnapshotAndJournal);
+    assert_eval_ok(&mut vm, "rw_acct", "rewrite_fails");
+    assert_eq!(schemas(), (1, vec![1]));
+
+    // The rewrite never appends, so a failing append cannot strand pruned history.
+    fail(FaultOp::AppendJournal);
+    assert_eval_ok(&mut vm, "rw_acct", "rewrite_ok");
+    store.faults().clear();
+    assert_eq!(schemas(), (2, vec![2]));
+    assert_eval_ok(&mut vm, "rw_acct", "check");
+}
+
 // ============================================================================
 // `Availability` branch activation on a node that is back in the majority
 // ============================================================================

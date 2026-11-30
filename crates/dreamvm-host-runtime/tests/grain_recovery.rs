@@ -1793,6 +1793,17 @@ mod reconcile_commit {
                 .put_snapshot(key, epoch, snapshot, prune_journal_through)
         }
 
+        fn replace_snapshot_and_journal(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: Option<&SnapshotRecord>,
+            journal: &[JournalRecord],
+        ) -> Result<(), StorageError> {
+            self.inner
+                .replace_snapshot_and_journal(key, epoch, snapshot, journal)
+        }
+
         fn append_journal(
             &self,
             key: &GrainKey,
@@ -1955,5 +1966,134 @@ mod reconcile_commit {
             Ok(145),
             "write after {listings_before_write} listings"
         );
+    }
+}
+
+mod schema_rewrite {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        DurabilityMode, FaultAction, FaultOp, GrainError, GrainKey, GrainOptions,
+        GrainStorageAdapter, InMemoryGrainStore, JournalRecord, JournalTurnKind,
+        SnapshotPayloadKind, SnapshotRecord,
+    };
+    use dreamvm_core_word::AtomTable;
+    use dreamvm_host_runtime::grain_host::{
+        GrainHost, SyncGrainCtx, SyncGrainSpec, decode_grain_bytes, encode_grain_bytes,
+    };
+
+    /// Schema 1 counted whole units; schema 2 counts hundredths.
+    struct CentsCounter;
+
+    impl SyncGrainSpec for CentsCounter {
+        const GRAIN_TYPE: &'static str = "rewrite_cents_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Journal)
+            .schema(2);
+
+        type Key = String;
+        type State = u64;
+        type Call = u64;
+        type Reply = u64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> u64 {
+            0
+        }
+
+        fn handle_call(add: u64, ctx: &SyncGrainCtx<Self>) -> Result<u64, GrainError> {
+            Ok(ctx.update(|total| {
+                *total += add;
+                *total
+            }))
+        }
+
+        fn upcast(_from_schema: u32, raw: &[u8]) -> Result<Vec<u8>, GrainError> {
+            encode_grain_bytes(&(decode_grain_bytes::<u64>(raw)? * 100))
+        }
+
+        fn upcast_entry(_from_schema: u32, raw: &[u8]) -> Result<Vec<u8>, GrainError> {
+            encode_grain_bytes(&(decode_grain_bytes::<u64>(raw)? * 100))
+        }
+    }
+
+    fn seed_schema_1(store: &InMemoryGrainStore, key: &GrainKey) {
+        let loaded = store.fence_bump_and_load(key, 1).expect("fence");
+        let snapshot = SnapshotRecord {
+            epoch: loaded.epoch,
+            last_turn_seq: 1,
+            schema: 1,
+            payload_kind: SnapshotPayloadKind::PortableEtf,
+            bytes: encode_grain_bytes(&5_u64).unwrap(),
+            dedup_entries: Vec::new(),
+        };
+        store
+            .put_snapshot(key, loaded.epoch, &snapshot, 1)
+            .expect("schema 1 snapshot");
+        let journal = [
+            JournalRecord::TurnStart {
+                turn_seq: 2,
+                schema: 1,
+                request_id: None,
+                kind: JournalTurnKind::Call,
+                payload: encode_grain_bytes(&7_u64).unwrap(),
+            },
+            JournalRecord::TurnCommit {
+                turn_seq: 2,
+                reply_bytes: encode_grain_bytes(&12_u64).unwrap(),
+            },
+        ];
+        store
+            .append_journal(key, loaded.epoch, &journal)
+            .expect("schema 1 journal");
+    }
+
+    fn stored_schemas(store: &InMemoryGrainStore, key: &GrainKey) -> (u32, Vec<u32>) {
+        let loaded = store.fence_bump_and_load(key, 1).expect("load");
+        let journal = loaded
+            .journal
+            .iter()
+            .filter_map(|rec| match rec {
+                JournalRecord::TurnStart { schema, .. } => Some(*schema),
+                _ => None,
+            })
+            .collect();
+        (loaded.snapshot.expect("snapshot").schema, journal)
+    }
+
+    #[test]
+    fn rewrite_replaces_snapshot_and_journal_together() {
+        let store = Arc::new(InMemoryGrainStore::new());
+        let key = GrainKey::from_static("rewrite_cents_counter", "acct");
+        seed_schema_1(&store, &key);
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.register_sync_grain::<CentsCounter>(store.clone())
+            .expect("register");
+
+        // A failed rewrite write leaves every schema 1 record in place.
+        store.faults().inject(
+            Some(FaultOp::ReplaceSnapshotAndJournal),
+            Some(key.clone()),
+            1,
+            FaultAction::FailIo("rewrite write failed".into()),
+        );
+        assert!(host.rewrite_grain_type("rewrite_cents_counter").is_err());
+        assert_eq!(stored_schemas(&store, &key), (1, vec![1]));
+
+        // The rewrite never appends, so a failing append cannot strand pruned history.
+        store.faults().inject(
+            Some(FaultOp::AppendJournal),
+            Some(key.clone()),
+            1,
+            FaultAction::FailIo("append failed".into()),
+        );
+        assert_eq!(host.rewrite_grain_type("rewrite_cents_counter"), Ok(1));
+        assert_eq!(stored_schemas(&store, &key), (2, vec![2]));
+        store.faults().clear();
+
+        let grain = host.sync_grain::<CentsCounter>("acct").expect("grain");
+        assert_eq!(grain.call_blocking(0, Duration::from_secs(1)), Ok(1_200));
     }
 }

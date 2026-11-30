@@ -2998,7 +2998,6 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
         rewrite_stored_records_with_fns(
             grain_type,
             G::options().schema,
-            G::options().dedup_capacity,
             self.store.as_ref(),
             |k| {
                 host.sync_residents
@@ -3152,11 +3151,9 @@ impl<G: SyncGrainSpec> SyncTypeFactory for SyncTypeEntry<G> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rewrite_stored_records_with_fns(
     grain_type: &Atom,
     target_schema: u32,
-    dedup_capacity: usize,
     store: &dyn GrainStorageAdapter,
     is_live_resident: impl Fn(&GrainKey) -> bool,
     mut upcast_snap: impl FnMut(u32, &[u8]) -> Result<Vec<u8>, GrainError>,
@@ -3181,61 +3178,50 @@ fn rewrite_stored_records_with_fns(
             if !snap_needs && !journal_needs {
                 continue;
             }
-            let rehydrated = wake_with_schema_upcast(
-                &loaded,
-                target_schema,
-                dedup_capacity,
-                &mut upcast_snap,
-                |snap_opt| Ok(snap_opt.map(|(b, _)| b)),
-                &mut upcast_entry,
-            )?;
-            if let Some(up_bytes) = rehydrated.state {
-                let orig_seq = loaded.snapshot.as_ref().map_or(0, |s| s.last_turn_seq);
-                let max_j_seq = loaded
-                    .journal
-                    .iter()
-                    .map(JournalRecord::turn_seq)
-                    .max()
-                    .unwrap_or(orig_seq);
-                let snap = build_snapshot_record(
-                    GrainEpoch(loaded.epoch),
-                    orig_seq,
-                    target_schema,
-                    SnapshotPayloadKind::PortableEtf,
-                    up_bytes,
-                    &rehydrated.dedup_ring,
-                );
-                store.put_snapshot(key, loaded.epoch, &snap, max_j_seq)?;
-                if !loaded.journal.is_empty() {
-                    let mut up_journal = Vec::with_capacity(loaded.journal.len());
-                    for rec in loaded.journal {
-                        match rec {
-                            JournalRecord::TurnStart {
-                                turn_seq,
-                                mut schema,
-                                request_id,
-                                kind,
-                                mut payload,
-                            } => {
-                                while schema < target_schema {
-                                    payload = upcast_entry(schema, &payload)?;
-                                    schema += 1;
-                                }
-                                up_journal.push(JournalRecord::TurnStart {
-                                    turn_seq,
-                                    schema,
-                                    request_id,
-                                    kind,
-                                    payload,
-                                });
-                            }
-                            other => up_journal.push(other),
-                        }
-                    }
-                    store.append_journal(key, loaded.epoch, &up_journal)?;
+            // Convert every stored record before writing anything, so a failed
+            // upcast leaves the record as it was.
+            let snapshot = match &loaded.snapshot {
+                Some(snap) if snap.schema > target_schema => {
+                    return Err(GrainError::NewerSchema {
+                        stored: snap.schema,
+                        code: target_schema,
+                    });
                 }
-                rewritten_count += 1;
+                Some(snap) if snap.schema < target_schema => {
+                    let mut bytes = snap.bytes.clone();
+                    for schema in snap.schema..target_schema {
+                        bytes = upcast_snap(schema, &bytes)?;
+                    }
+                    Some(SnapshotRecord {
+                        epoch: loaded.epoch,
+                        schema: target_schema,
+                        payload_kind: SnapshotPayloadKind::PortableEtf,
+                        bytes,
+                        ..snap.clone()
+                    })
+                }
+                _ => None,
+            };
+            let mut journal = loaded.journal;
+            for rec in &mut journal {
+                if let JournalRecord::TurnStart {
+                    schema, payload, ..
+                } = rec
+                {
+                    if *schema > target_schema {
+                        return Err(GrainError::NewerSchema {
+                            stored: *schema,
+                            code: target_schema,
+                        });
+                    }
+                    while *schema < target_schema {
+                        *payload = upcast_entry(*schema, payload)?;
+                        *schema += 1;
+                    }
+                }
             }
+            store.replace_snapshot_and_journal(key, loaded.epoch, snapshot.as_ref(), &journal)?;
+            rewritten_count += 1;
         }
         let Some(next) = page.next_cursor else {
             break;
@@ -3558,7 +3544,6 @@ impl<G: GrainSpec> AsyncTypeFactory for AsyncTypeEntry<G> {
         rewrite_stored_records_with_fns(
             grain_type,
             G::options().schema,
-            G::options().dedup_capacity,
             self.store.as_ref(),
             |k| {
                 host.async_residents
@@ -10624,6 +10609,17 @@ mod purge_tests {
         ) -> Result<(), StorageError> {
             self.inner
                 .put_snapshot(key, epoch, snapshot, prune_journal_through)
+        }
+
+        fn replace_snapshot_and_journal(
+            &self,
+            key: &GrainKey,
+            epoch: u64,
+            snapshot: Option<&SnapshotRecord>,
+            journal: &[JournalRecord],
+        ) -> Result<(), StorageError> {
+            self.inner
+                .replace_snapshot_and_journal(key, epoch, snapshot, journal)
         }
 
         fn append_journal(

@@ -34,6 +34,7 @@ enum WalTag {
     SnapshotPut = 8,
     GrainPurge = 9,
     BranchMerge = 10,
+    JournalReplace = 11,
 }
 
 impl WalTag {
@@ -47,6 +48,7 @@ impl WalTag {
             8 => Ok(Self::SnapshotPut),
             9 => Ok(Self::GrainPurge),
             10 => Ok(Self::BranchMerge),
+            11 => Ok(Self::JournalReplace),
             other => Err(StorageError::CorruptData(format!(
                 "unknown WAL record tag {other}"
             ))),
@@ -353,6 +355,38 @@ impl GrainStorageAdapter for FsWalGrainStore {
         shard.superseded_bytes += replace_snapshot(rec, key_len, snapshot, prune_journal_through);
         if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
             // The snapshot and prune already committed in the WAL.
+            match self.compact_shard_wal(&mut shard) {
+                Ok(()) => shard.superseded_bytes = 0,
+                Err(err) => tracing::warn!(
+                    shard = idx,
+                    error = %err,
+                    recovery_required = shard.recovery_required,
+                    "grain WAL compaction failed"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_snapshot_and_journal(
+        &self,
+        key: &GrainKey,
+        epoch: u64,
+        snapshot: Option<&SnapshotRecord>,
+        journal: &[JournalRecord],
+    ) -> Result<(), StorageError> {
+        let idx = key.shard_index(self.shards.len());
+        let mut shard = self.shards[idx].0.lock().expect("fs wal shard poisoned");
+        let rec = GrainRecordState::fenced_record(&mut shard.records, key, epoch)?;
+        rec.check_journal_replace(epoch, snapshot, journal)?;
+        let payload = encode_wal_journal_replace(key, epoch, snapshot, journal);
+        let wal_len = self.append_wal_frame(&mut shard, &payload)?;
+
+        let key_len = key.grain_type.as_str().len() + key.grain_id.len();
+        let rec = shard.records.get_mut(key).expect("fenced record");
+        shard.superseded_bytes += replace_journal(rec, key_len, snapshot, journal);
+        if shard.superseded_bytes > wal_len.saturating_sub(shard.superseded_bytes) {
+            // The replacement already committed in the WAL.
             match self.compact_shard_wal(&mut shard) {
                 Ok(()) => shard.superseded_bytes = 0,
                 Err(err) => tracing::warn!(
@@ -748,6 +782,18 @@ fn apply_wal_payload(
             }
             rec.check_snapshot(&snapshot)?;
             superseded_bytes = replace_snapshot(rec, key_len, &snapshot, prune_through);
+        }
+        WalTag::JournalReplace => {
+            let epoch = dec.read_u64()?;
+            let snapshot = if dec.read_u8()? == 1 {
+                Some(dec.read_snapshot()?)
+            } else {
+                None
+            };
+            let journal = dec.read_journal_records()?;
+            rec.check_epoch(epoch)?;
+            rec.check_journal_replace(epoch, snapshot.as_ref(), &journal)?;
+            superseded_bytes = replace_journal(rec, key_len, snapshot.as_ref(), &journal);
         }
         WalTag::ReminderPut => {
             let epoch = dec.read_u64()?;
@@ -1181,6 +1227,24 @@ fn replace_snapshot(
     superseded
 }
 
+/// Apply a journal replacement and return the bytes of the records it supersedes.
+fn replace_journal(
+    rec: &mut GrainRecordState,
+    key_len: usize,
+    snapshot: Option<&SnapshotRecord>,
+    journal: &[JournalRecord],
+) -> u64 {
+    let mut superseded = rec.journal.iter().map(journal_record_len).sum::<u64>();
+    if !rec.journal.is_empty() {
+        superseded += journal_frame_header_len(key_len);
+    }
+    if snapshot.is_some() {
+        superseded += snapshot_frame_len(key_len, rec.snapshot.as_ref());
+    }
+    rec.apply_journal_replace(snapshot, journal);
+    superseded
+}
+
 // Size of a journal frame before its records.
 fn journal_frame_header_len(key_len: usize) -> u64 {
     (WAL_HEADER_LEN + 1 + 2 * 4 + key_len + 8 + 4) as u64
@@ -1224,6 +1288,30 @@ fn encode_wal_snapshot(
     enc.push_u64(epoch);
     enc.push_u64(prune_through);
     enc.push_snapshot(snapshot);
+    enc.0
+}
+
+fn encode_wal_journal_replace(
+    key: &GrainKey,
+    epoch: u64,
+    snapshot: Option<&SnapshotRecord>,
+    journal: &[JournalRecord],
+) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.push_u8(WalTag::JournalReplace as u8);
+    enc.push_key(key);
+    enc.push_u64(epoch);
+    match snapshot {
+        Some(snap) => {
+            enc.push_u8(1);
+            enc.push_snapshot(snap);
+        }
+        None => enc.push_u8(0),
+    }
+    enc.push_u32(journal.len() as u32);
+    for rec in journal {
+        enc.push_journal_record(rec);
+    }
     enc.0
 }
 

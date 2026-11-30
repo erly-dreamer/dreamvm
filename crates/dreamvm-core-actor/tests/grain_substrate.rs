@@ -2172,3 +2172,63 @@ fn wal_torn_branch_merge_frame_replays_as_no_merge() {
         .put_branch(&key, &branch)
         .expect("the branch is not sealed");
 }
+
+#[test]
+fn journal_replace_is_one_fenced_write_on_both_stores() {
+    let dir = TempDirGuard::new("journal_replace");
+    let key = GrainKey::from_static("ledger", b"acct");
+    let turn = |seq: u64, schema: u32, payload: &[u8]| JournalRecord::TurnStart {
+        turn_seq: seq,
+        schema,
+        request_id: None,
+        kind: JournalTurnKind::Call,
+        payload: payload.to_vec(),
+    };
+    let check = |store: &dyn GrainStorageAdapter| {
+        let epoch = store.fence_bump_and_load(&key, 1).expect("fence").epoch;
+        let snapshot = |schema: u32, bytes: &[u8]| SnapshotRecord {
+            epoch,
+            last_turn_seq: 1,
+            schema,
+            payload_kind: SnapshotPayloadKind::OpaqueBytes,
+            bytes: bytes.to_vec(),
+            dedup_entries: Vec::new(),
+        };
+        store
+            .put_snapshot(&key, epoch, &snapshot(1, b"old"), 1)
+            .expect("snapshot");
+        store
+            .append_journal(&key, epoch, &[turn(2, 1, b"a"), turn(3, 1, b"b")])
+            .expect("journal");
+
+        // A replacement that does not follow the snapshot writes nothing.
+        assert!(matches!(
+            store.replace_snapshot_and_journal(&key, epoch, None, &[turn(1, 2, b"x")]),
+            Err(StorageError::NonMonotonicJournal { .. })
+        ));
+        assert!(matches!(
+            store.replace_snapshot_and_journal(&key, epoch + 1, None, &[]),
+            Err(StorageError::StaleEpoch(_))
+        ));
+        let replacement = [turn(2, 2, b"A"), turn(3, 2, b"B")];
+        store
+            .replace_snapshot_and_journal(&key, epoch, Some(&snapshot(2, b"new")), &replacement)
+            .expect("replace");
+        epoch
+    };
+
+    let mem = InMemoryGrainStore::new();
+    check(&mem);
+    let loaded = mem.fence_bump_and_load(&key, 1).expect("load");
+    assert_eq!(loaded.snapshot.expect("snapshot").bytes, b"new");
+    assert_eq!(loaded.journal, [turn(2, 2, b"A"), turn(3, 2, b"B")]);
+
+    let store = FsWalGrainStore::open(&dir.0).expect("open");
+    check(&store);
+    drop(store);
+    let store = FsWalGrainStore::open(&dir.0).expect("reopen");
+    let loaded = store.fence_bump_and_load(&key, 1).expect("load");
+    let snap = loaded.snapshot.expect("snapshot");
+    assert_eq!((snap.schema, snap.bytes), (2, b"new".to_vec()));
+    assert_eq!(loaded.journal, [turn(2, 2, b"A"), turn(3, 2, b"B")]);
+}

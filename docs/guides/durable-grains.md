@@ -519,11 +519,14 @@ async fn call_beam_from_grain<G: GrainSpec>(ctx: &GrainCtx<G>) -> Result<i64, Gr
   VM share an adapter automatically when their `storage_dir` resolves to the
   same directory).
 - Custom `GrainStorageAdapter`: implement `fence_bump_and_load`, `put_snapshot`,
-  `append_journal`, reminder persistence, and branch persistence against SQLite,
-  PostgreSQL, or FoundationDB while preserving DREAM's epoch-fencing contract.
-  `merge_branches` must be one transaction: check the branches are unchanged,
-  write the snapshot, delete the branches, and remember their IDs so a later
-  `put_branch` for one of them fails.
+  `append_journal`, `replace_snapshot_and_journal`, reminder persistence, and
+  branch persistence against SQLite, PostgreSQL, or FoundationDB while
+  preserving DREAM's epoch-fencing contract. `merge_branches` must be one
+  transaction: check the branches are unchanged, write the snapshot, delete the
+  branches, and remember their IDs so a later `put_branch` for one of them
+  fails. `replace_snapshot_and_journal` must also be one transaction: schema
+  rewrite replaces a key's snapshot and its whole retained journal with it, so
+  a failure must leave the old records in place.
 
 Run a storage-wide schema rewrite while other writers are stopped, because
 built-in store pagination uses numeric offsets.
