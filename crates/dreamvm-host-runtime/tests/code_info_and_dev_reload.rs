@@ -321,9 +321,13 @@ fn a_retired_dev_bif_hands_calls_back_to_the_erlang_definition() {
         "retire_probe",
         r#"
 -module(retire_probe).
--export([entry/0, gone/0]).
+-export([entry/0, local/0, gone/0, dangling/0]).
 entry() -> ?MODULE:gone().
+local() -> gone().
 gone() -> 10.
+dangling() ->
+    [{M, F, A} || #{module := M, function := F, arity := A}
+                      <- maps:get(dangling_imports, dreamvm:code_info())].
 "#,
     );
     let vm = Vm::start_blocking(
@@ -334,14 +338,24 @@ gone() -> 10.
     )
     .expect("start dev VM");
     let node = vm.node();
-    let call = || -> i64 {
+    let call_fn = |function: &str| -> i64 {
         node.eval_blocking(
             "retire_probe",
-            "entry",
+            function,
             &[] as &[i64],
             Duration::from_secs(5),
         )
-        .expect("call entry")
+        .unwrap_or_else(|e| panic!("call {function}: {e:?}"))
+    };
+    let call = || call_fn("entry");
+    let dangling = || -> Vec<(String, String, u32)> {
+        node.eval_blocking(
+            "retire_probe",
+            "dangling",
+            &[] as &[i64],
+            Duration::from_secs(5),
+        )
+        .expect("code_info dangling imports")
     };
 
     fn native_gone<'ctx, 'call, 'vm>(
@@ -367,12 +381,28 @@ gone() -> 10.
     assert_eq!(call(), 777);
     assert_eq!(call(), 777);
 
-    // Generation 2 of the crate registers nothing.
+    // Registered after the module loaded, so local calls run the Erlang code.
+    assert_eq!(call_fn("local"), 10);
+
+    // The crate's generation 1 imports a function the module does not export.
+    dreamvm_resources::record_dev_crate_beam_imports(
+        "retire_crate",
+        vec![("retire_probe".to_owned(), "absent".to_owned(), 1)],
+    );
+    assert!(dangling().contains(&("retire_probe".to_owned(), "absent".to_owned(), 1)));
+
+    // Generation 2 of the crate registers no function and imports nothing.
     let outcome = CoreBifRegistry::retire_dev_bifs("retire_crate", 2);
     assert_eq!(outcome.retired, [("retire_probe", "gone", 0)]);
     assert!(outcome.kept.is_empty());
+    dreamvm_resources::record_dev_crate_beam_imports("retire_crate", Vec::new());
     assert_eq!(call(), 10);
     assert_eq!(call(), 10);
+    assert!(dangling().is_empty());
+
+    // Generation 3 defines it again: the call site that cached its slot runs it.
+    CoreBifRegistry::upsert_dev_bif(&GONE, "retire_crate", 3).expect("dev row");
+    assert_eq!(call(), 777);
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }

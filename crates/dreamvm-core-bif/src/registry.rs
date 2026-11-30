@@ -1213,18 +1213,22 @@ impl CoreBifRegistry {
     /// A retired MFA no longer resolves, so a call reaches its module's
     /// Erlang definition, as when a reloaded NIF library omits a function.
     /// A call site that cached the row's slot declines to that definition.
+    /// The MFA keeps its slot: registering it again serves that slot's
+    /// callers the new function.
     ///
     /// A row a loaded module's function entry was replaced with has no
     /// Erlang definition to return to, so it stays in service and is listed
-    /// in [`DevBifRetirement::kept`].
+    /// in [`DevBifRetirement::kept`]. The displaced instruction cannot be put
+    /// back in place: a published module is shared, immutable code that
+    /// running processes execute, and a rewritten copy would be a new load of
+    /// the module, with old-code and purge effects BEAM code can observe.
     pub fn retire_dev_bifs(crate_name: &str, dylib_gen: u32) -> DevBifRetirement {
         let mut outcome = DevBifRetirement::default();
         if !HAS_DEV_BIF_OVERRIDES.load(core::sync::atomic::Ordering::Acquire) {
             return outcome;
         }
         let mut table = DEV_BIF_TABLE.write().unwrap_or_else(|e| e.into_inner());
-        let mut retired = Vec::new();
-        for (idx, entry) in table.dynamic_entries.iter_mut().enumerate() {
+        for entry in &mut table.dynamic_entries {
             if entry.crate_name != crate_name || entry.dylib_gen >= dylib_gen || entry.retired {
                 continue;
             }
@@ -1233,22 +1237,9 @@ impl CoreBifRegistry {
                 outcome.kept.push(mfa);
             } else {
                 entry.retired = true;
-                retired.push((DEV_DYNAMIC_BIF_BASE + idx, mfa));
+                outcome.retired.push(mfa);
             }
         }
-        let DevBifTable {
-            all_index,
-            public_index,
-            ..
-        } = &mut *table;
-        for &(slot, mfa) in &retired {
-            for index in [&mut *all_index, &mut *public_index] {
-                if index.get(&mfa) == Some(&slot) {
-                    index.remove(&mfa);
-                }
-            }
-        }
-        outcome.retired = retired.into_iter().map(|(_, mfa)| mfa).collect();
         outcome
     }
 
@@ -1302,7 +1293,12 @@ impl CoreBifRegistry {
             } else {
                 &table.public_index
             };
-            if let Some(&slot) = dev_map.get(&(module, name, arity)) {
+            if let Some(&slot) = dev_map.get(&(module, name, arity))
+                && table
+                    .dynamic_entries
+                    .get(slot - DEV_DYNAMIC_BIF_BASE)
+                    .is_some_and(|entry| !entry.retired)
+            {
                 return Some(slot);
             }
         }
@@ -3824,7 +3820,8 @@ mod adaptive_cost_tests {
         };
         let crate_name = "retire_test";
         CoreBifRegistry::upsert_dev_bif(&row("kept", true), crate_name, 1).unwrap();
-        CoreBifRegistry::upsert_dev_bif(&row("dropped", true), crate_name, 1).unwrap();
+        let dropped =
+            CoreBifRegistry::upsert_dev_bif(&row("dropped", true), crate_name, 1).unwrap();
         CoreBifRegistry::upsert_dev_bif(&row("dropped_nif", false), crate_name, 1).unwrap();
         CoreBifRegistry::upsert_dev_bif(&row("kept", true), crate_name, 2).unwrap();
 
@@ -3849,8 +3846,14 @@ mod adaptive_cost_tests {
             .unwrap();
         assert_eq!((summary.dylib_gen, summary.bif_count), (2, 1));
 
-        // A later generation that registers the row again revives it.
-        CoreBifRegistry::upsert_dev_bif(&row("dropped", true), crate_name, 3).unwrap();
-        assert!(CoreBifRegistry::resolve_by_names(m, "dropped", 1).is_some());
+        // A later generation that registers the row again revives its slot.
+        assert_eq!(
+            CoreBifRegistry::upsert_dev_bif(&row("dropped", true), crate_name, 3),
+            Some(dropped)
+        );
+        assert_eq!(
+            CoreBifRegistry::resolve_by_names(m, "dropped", 1),
+            Some(dropped)
+        );
     }
 }
