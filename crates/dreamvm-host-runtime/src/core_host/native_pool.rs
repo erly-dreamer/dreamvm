@@ -832,72 +832,92 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustService(svc) => {
-            let Some(msg) = actor
+            // A step the service returned when it resumed from an apply runs
+            // before its next mailbox message.
+            let pending = actor
                 .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-            else {
-                return TurnOutcome::WAITING_RECV;
-            };
+                .cold_suspended
+                .as_mut()
+                .and_then(|cold| cold.pending_service_step.take());
             let mut outbound = Vec::new();
             let mut alias_outbound = Vec::new();
-            let mut step = svc.step_message(
-                pid,
-                msg,
-                atom_gen_call,
-                atom_gen_cast,
-                &mut actor.exec.heap,
-                &mut outbound,
-                &mut alias_outbound,
-            );
-            // This pool runs no BEAM code: a caught apply resumes the service
-            // with `error:undef`, until the service asks for something else.
-            loop {
-                dreamvm_core_actor::flush_monitors(
-                    &mut actor.exec.cold_suspended,
-                    svc.take_flushed_monitors(),
-                );
-                // A native VM traces nothing, so the sends' names are dropped.
-                let _ = svc.take_send_names();
-                for (target, payload) in outbound.drain(..) {
-                    events.push(LocalTurnEvent::Send { target, payload });
-                }
-                for (alias_ref, payload) in alias_outbound.drain(..) {
-                    events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
-                }
-                let ServiceTurnStep::ApplyBeam {
-                    catch_exceptions, ..
-                } = step
+            let step = if let Some(step) = pending {
+                step
+            } else {
+                let Some(msg) = actor
+                    .exec
+                    .mailbox
+                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
                 else {
-                    break;
+                    return TurnOutcome::WAITING_RECV;
                 };
-                if !catch_exceptions {
-                    *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
-                    return TurnOutcome::fault(FAULT_EXIT);
-                }
-                step = svc.resume_after_apply(
+                svc.step_message(
                     pid,
-                    BoundaryOutcome::Caught {
-                        class: RawWord::atom(ATOM_ERROR),
-                        reason: RawWord::atom(ATOM_UNDEF),
-                    },
+                    msg,
+                    atom_gen_call,
+                    atom_gen_cast,
                     &mut actor.exec.heap,
                     &mut outbound,
                     &mut alias_outbound,
-                );
+                )
+            };
+            // This pool runs no BEAM code: a caught apply resumes the service
+            // with `error:undef`, and the step it returns runs next turn, so a
+            // chain of applies shares the scheduler with other processes.
+            let step = match step {
+                ServiceTurnStep::ApplyBeam {
+                    catch_exceptions: true,
+                    ..
+                } => {
+                    let next = svc.resume_after_apply(
+                        pid,
+                        BoundaryOutcome::Caught {
+                            class: RawWord::atom(ATOM_ERROR),
+                            reason: RawWord::atom(ATOM_UNDEF),
+                        },
+                        &mut actor.exec.heap,
+                        &mut outbound,
+                        &mut alias_outbound,
+                    );
+                    actor
+                        .exec
+                        .cold_suspended
+                        .get_or_insert_with(ColdSuspendedState::new_empty)
+                        .pending_service_step = Some(next);
+                    None
+                }
+                other => Some(other),
+            };
+            dreamvm_core_actor::flush_monitors(
+                &mut actor.exec.cold_suspended,
+                svc.take_flushed_monitors(),
+            );
+            // A native VM traces nothing, so the sends' names are dropped.
+            let _ = svc.take_send_names();
+            for (target, payload) in outbound {
+                events.push(LocalTurnEvent::Send { target, payload });
+            }
+            for (alias_ref, payload) in alias_outbound {
+                events.push(LocalTurnEvent::AliasSend { alias_ref, payload });
             }
             match step {
-                ServiceTurnStep::WaitForMessage => TurnOutcome::WAITING_RECV,
-                ServiceTurnStep::YieldMore => {
+                None => TurnOutcome::YIELD,
+                Some(ServiceTurnStep::WaitForMessage) => TurnOutcome::WAITING_RECV,
+                Some(ServiceTurnStep::YieldMore) => {
                     if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
                         TurnOutcome::YIELD
                     } else {
                         TurnOutcome::WAITING_RECV
                     }
                 }
-                ServiceTurnStep::ApplyBeam { .. } => unreachable!("the loop answers every apply"),
+                Some(ServiceTurnStep::ApplyBeam { .. }) => {
+                    *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+                    TurnOutcome::fault(FAULT_EXIT)
+                }
                 // A native VM has no logger to report to.
-                ServiceTurnStep::Stop { reason } | ServiceTurnStep::StopReported { reason, .. } => {
+                Some(
+                    ServiceTurnStep::Stop { reason } | ServiceTurnStep::StopReported { reason, .. },
+                ) => {
                     if matches!(reason, DetachedTerm::Immediate(w) if w == RawWord::atom(ATOM_NORMAL))
                     {
                         TurnOutcome::completed(RawWord::atom(ATOM_OK))
@@ -909,74 +929,36 @@ fn drive_home_turn(
             }
         }
         ExecutionHome::RustFiber(fib) => {
-            let mut next_message = actor
+            // A fiber resuming from an apply takes its outcome, not mail.
+            let apply_outcome = actor
                 .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor);
-            let mut apply_outcome = None;
-            let mut outbound = Vec::new();
-            // This pool runs no BEAM code: it answers each apply the fiber asks
-            // for itself and resumes the fiber until it asks for something else.
-            let step = loop {
-                let step = {
-                    let mut fctx = FiberCtx {
-                        self_pid: pid,
-                        heap: &mut actor.exec.heap,
-                        cold: &mut actor.exec.cold_suspended,
-                        next_message: next_message.take(),
-                        apply_outcome: apply_outcome.take(),
-                        outbound: &mut outbound,
-                        traced_sends: None,
-                    };
-                    fib.resume(&mut fctx)
-                };
-                for (target, payload) in outbound.drain(..) {
-                    events.push(LocalTurnEvent::Send { target, payload });
-                }
-                let FiberStep::ApplyBeam {
-                    mod_name,
-                    fun_name,
-                    args,
-                    catch_exceptions,
-                    unread,
-                } = step
-                else {
-                    break step;
-                };
-                // The fiber's set-aside mail goes back to the mailbox for its
-                // next receive.
-                actor.exec.mailbox.return_unread(
-                    actor.hot.msg_head,
-                    actor.hot.prio_save_cursor,
-                    &mut actor.hot.save_cursor,
-                    &unread,
-                );
-                let host_call = mod_name == "__dreamvm_host";
-                apply_outcome = Some(match (fun_name.as_str(), args.first()) {
-                    ("set_trap_exit", Some(&enabled)) if host_call => {
-                        let prev = actor.hot.trap_exit;
-                        actor.hot.trap_exit = enabled == RawWord::atom(ATOM_TRUE);
-                        BoundaryOutcome::Returned(RawWord::atom(if prev {
-                            ATOM_TRUE
-                        } else {
-                            ATOM_FALSE
-                        }))
-                    }
-                    ("raise_exit", Some(&reason_w)) if host_call => {
-                        *self_term_out =
-                            Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
-                        return TurnOutcome::fault(FAULT_EXIT);
-                    }
-                    _ if catch_exceptions => BoundaryOutcome::Caught {
-                        class: RawWord::atom(ATOM_ERROR),
-                        reason: RawWord::atom(ATOM_UNDEF),
-                    },
-                    _ => {
-                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
-                        return TurnOutcome::fault(FAULT_EXIT);
-                    }
-                });
+                .cold_suspended
+                .as_mut()
+                .and_then(|cold| cold.pending_fiber_outcome.take());
+            let next_message = if apply_outcome.is_some() {
+                None
+            } else {
+                actor
+                    .exec
+                    .mailbox
+                    .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
             };
+            let mut outbound = Vec::new();
+            let step = {
+                let mut fctx = FiberCtx {
+                    self_pid: pid,
+                    heap: &mut actor.exec.heap,
+                    cold: &mut actor.exec.cold_suspended,
+                    next_message,
+                    apply_outcome,
+                    outbound: &mut outbound,
+                    traced_sends: None,
+                };
+                fib.resume(&mut fctx)
+            };
+            for (target, payload) in outbound {
+                events.push(LocalTurnEvent::Send { target, payload });
+            }
             match step {
                 FiberStep::Yield => TurnOutcome::YIELD,
                 FiberStep::WaitRecv => {
@@ -986,7 +968,56 @@ fn drive_home_turn(
                         TurnOutcome::WAITING_RECV
                     }
                 }
-                FiberStep::ApplyBeam { .. } => unreachable!("the loop answers every apply"),
+                FiberStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                    unread,
+                } => {
+                    // The fiber's set-aside mail goes back to the mailbox for its
+                    // next receive.
+                    actor.exec.mailbox.return_unread(
+                        actor.hot.msg_head,
+                        actor.hot.prio_save_cursor,
+                        &mut actor.hot.save_cursor,
+                        &unread,
+                    );
+                    // This pool runs no BEAM code, so it answers the apply
+                    // itself; the fiber takes the answer on its next turn.
+                    let host_call = mod_name == "__dreamvm_host";
+                    let answer = match (fun_name.as_str(), args.first()) {
+                        ("set_trap_exit", Some(&enabled)) if host_call => {
+                            let prev = actor.hot.trap_exit;
+                            actor.hot.trap_exit = enabled == RawWord::atom(ATOM_TRUE);
+                            BoundaryOutcome::Returned(RawWord::atom(if prev {
+                                ATOM_TRUE
+                            } else {
+                                ATOM_FALSE
+                            }))
+                        }
+                        ("raise_exit", Some(&reason_w)) if host_call => {
+                            *self_term_out =
+                                Some(DetachedTerm::from_owner(&mut actor.exec.heap, reason_w));
+                            return TurnOutcome::fault(FAULT_EXIT);
+                        }
+                        _ if catch_exceptions => BoundaryOutcome::Caught {
+                            class: RawWord::atom(ATOM_ERROR),
+                            reason: RawWord::atom(ATOM_UNDEF),
+                        },
+                        _ => {
+                            *self_term_out =
+                                Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+                            return TurnOutcome::fault(FAULT_EXIT);
+                        }
+                    };
+                    actor
+                        .exec
+                        .cold_suspended
+                        .get_or_insert_with(ColdSuspendedState::new_empty)
+                        .pending_fiber_outcome = Some(answer);
+                    TurnOutcome::YIELD
+                }
                 FiberStep::Done(val) => TurnOutcome::completed(val),
             }
         }
@@ -1422,7 +1453,8 @@ impl Drop for NativeActorPool {
 
 #[cfg(all(test, feature = "fiber", feature = "tokio"))]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use dreamvm_core_actor::{BoundaryOutcome, GenCallFrom, SignalEnvelope, SuspendSignal};
@@ -1661,5 +1693,117 @@ mod tests {
             .expect("second process");
         rx.recv_timeout(TIMEOUT)
             .expect("the scheduler still runs processes");
+    }
+
+    /// Spawns an async process that waits until `started`, then sets `seen`.
+    fn spawn_flag_setter(vm: &Vm, started: &Arc<AtomicBool>, seen: &Arc<AtomicBool>) {
+        let (started, seen) = (Arc::clone(started), Arc::clone(seen));
+        let _ = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                ctx.ready();
+                while !started.load(Ordering::SeqCst) {
+                    ctx.sleep(Duration::from_millis(1)).await;
+                }
+                seen.store(true, Ordering::SeqCst);
+                Ok(())
+            }))
+            .expect("flag setter");
+    }
+
+    /// A fiber making host call after host call still lets another process
+    /// on its one scheduler run between them.
+    #[test]
+    fn a_chain_of_native_fiber_applies_shares_the_scheduler() {
+        let vm =
+            Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("Rust-only VM");
+        let (started, seen) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        spawn_flag_setter(&vm, &started, &seen);
+        let (tx, rx) = mpsc::channel();
+        let (fiber_started, fiber_seen) = (Arc::clone(&started), Arc::clone(&seen));
+        let _fiber = vm
+            .node()
+            .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+                fiber_started.store(true, Ordering::SeqCst);
+                let mut rounds = 0_u32;
+                while !fiber_seen.load(Ordering::SeqCst) && rounds < 100_000 {
+                    fiber.trap_exit(rounds % 2 == 0);
+                    rounds += 1;
+                }
+                let _ = tx.send(fiber_seen.load(Ordering::SeqCst));
+                Ok(())
+            }))
+            .expect("fiber home");
+        assert_eq!(rx.recv_timeout(TIMEOUT), Ok(true), "the other process ran");
+    }
+
+    struct ApplyChainService {
+        pending: Option<CoreDeferredReply>,
+        started: Arc<AtomicBool>,
+        seen: Arc<AtomicBool>,
+        rounds: u32,
+    }
+
+    impl CoreTypedService for ApplyChainService {
+        type CallReq = i64;
+        type CallReply = bool;
+        type CastMsg = ();
+
+        fn handle_call(
+            &mut self,
+            from: GenCallFrom,
+            _req: i64,
+            ctx: &mut CoreServiceCtx<'_>,
+        ) -> CoreCallReply<bool> {
+            self.pending = Some(ctx.defer(from));
+            self.started.store(true, Ordering::SeqCst);
+            ctx.request_apply_beam::<i64>("absent_module", "absent_function", &[], true)
+                .expect("schedule apply");
+            CoreCallReply::Defer
+        }
+
+        fn on_apply_complete(&mut self, _outcome: BoundaryOutcome, ctx: &mut CoreServiceCtx<'_>) {
+            self.rounds += 1;
+            if !self.seen.load(Ordering::SeqCst) && self.rounds < 100_000 {
+                ctx.request_apply_beam::<i64>("absent_module", "absent_function", &[], true)
+                    .expect("schedule apply");
+            } else if let Some(waiter) = self.pending.take() {
+                let _ = ctx.reply_deferred(waiter, &self.seen.load(Ordering::SeqCst));
+            }
+        }
+    }
+
+    /// A service that asks for another apply from each apply's continuation
+    /// still lets another process on its one scheduler run between them.
+    #[test]
+    fn a_chain_of_native_service_applies_shares_the_scheduler() {
+        let vm =
+            Vm::start_blocking(VmConfig::new().native_only().schedulers(1)).expect("Rust-only VM");
+        let (started, seen) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let service = vm
+            .node()
+            .core()
+            .spawn_service(
+                ApplyChainService {
+                    pending: None,
+                    started: Arc::clone(&started),
+                    seen: Arc::clone(&seen),
+                    rounds: 0,
+                },
+                None,
+            )
+            .expect("service");
+        spawn_flag_setter(&vm, &started, &seen);
+        let seen_reply: bool = service
+            .call_blocking(&1_i64, TIMEOUT)
+            .expect("deferred reply");
+        assert!(seen_reply, "the other process ran");
+        let _ = service.exit("kill");
     }
 }
