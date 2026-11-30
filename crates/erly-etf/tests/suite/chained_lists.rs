@@ -39,7 +39,7 @@ fn with_prefix(mut v: Vec<u8>) -> Vec<u8> {
 const ORACLE_TOML: &str = include_str!("../fixtures/etf_oracle.toml");
 
 /// OTP's flat bytes for the entry whose description matches, as produced
-/// by `cargo xtask gen-etf-oracle` against the pinned OTP.
+/// against the pinned OTP by the retired `gen-etf-oracle` xtask selector.
 fn oracle_bytes(description: &str) -> Vec<u8> {
     let mut current = String::new();
     for line in ORACLE_TOML.lines() {

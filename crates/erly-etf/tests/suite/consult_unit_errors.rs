@@ -7,8 +7,7 @@
 //! oracle's `[[reject]]` corpus deliberately excludes -- the ones where
 //! erly and OTP both refuse the source but disagree about which position
 //! to blame, so the oracle's position assertion cannot cover them. See
-//! "The oracle's excluded shapes" below and the corpus rule at the top of
-//! `crates/xtask/oracles/erl-term/inputs.toml`.
+//! "The oracle's excluded shapes" below.
 
 use erly_etf::consult::{ParseErrorKind, parse_term, parse_terms};
 
@@ -482,7 +481,7 @@ fn empty_and_single_element_forms_still_parse() {
 // ---------------------------------------------------------------------------
 // The oracle's excluded shapes
 //
-// `crates/xtask/oracles/erl-term/inputs.toml` keeps three classes out of the
+// The oracle's generator kept three classes out of the
 // `[[reject]]` corpus, because the oracle test asserts our error *position*
 // against OTP's and these are the shapes where the two conventions differ.
 // The exclusions are only honest if the shapes are pinned somewhere, so
