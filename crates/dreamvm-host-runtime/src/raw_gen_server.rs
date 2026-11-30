@@ -693,9 +693,8 @@ impl Context<'_> {
             return Err(EffectError::RemoteUnsupported);
         };
         let monitor_ref = alloc_kernel_ref_id();
-        let ids = [monitor_ref as u32, (monitor_ref >> 32) as u32, 0];
-        let erly_ref = Ref::new(inner.node_atom.clone(), inner.creation(), &ids)
-            .expect("three-word reference");
+        let erly_ref =
+            crate::core_host::homes::local_erl_ref(&inner.node_atom, inner.creation(), monitor_ref);
         self.monitors.insert(monitor_ref, target_raw);
         if !inner.dir.send_signal(
             target_raw,
@@ -726,9 +725,7 @@ impl Context<'_> {
     /// Returns [`EffectError::VmStopped`] if the VM stopped.
     pub fn demonitor(&mut self, monitor: &Ref) -> Result<(), EffectError> {
         let inner = self.inner()?;
-        let ids = monitor.ids();
-        let monitor_ref = u64::from(ids.first().copied().unwrap_or(0))
-            | (u64::from(ids.get(1).copied().unwrap_or(0)) << 32);
+        let monitor_ref = crate::core_host::homes::local_erl_ref_id(monitor).unwrap_or(0);
         if let Some(target) = self.monitors.remove(&monitor_ref) {
             // A `DOWN` still in flight never arrives, as in OTP.
             self.flushed_monitors.push(monitor_ref);

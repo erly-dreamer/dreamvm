@@ -233,9 +233,7 @@ pub(crate) fn monitor<H: EffectHost>(
     let inner = live_node(host)?;
     let target = effect_target(inner, pid)?;
     let id = dreamvm_core_actor::alloc_kernel_ref_id();
-    let words = [id as u32, (id >> 32) as u32, 0];
-    let reference = Ref::new(inner.node_atom.clone(), inner.creation(), &words)
-        .expect("a three-word local reference is valid");
+    let reference = crate::core_host::homes::local_erl_ref(&inner.node_atom, inner.creation(), id);
     // A remote monitor is recorded under `nil`, as a BEAM process records one,
     // so `demonitor` finds it; distribution sends the monitor itself.
     let target_raw = match target {

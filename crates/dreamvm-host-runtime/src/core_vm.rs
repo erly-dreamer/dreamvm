@@ -36,7 +36,7 @@ use dreamvm_core_word::{
     SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term as EtfTerm};
-use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
+use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort};
 
 use dreamvm_core_exec::DREAMVM_USER_IO_BEAM;
 use sha2::{Digest as _, Sha256};
@@ -3284,10 +3284,8 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &EtfTerm) 
         ),
         EtfTerm::Port(p) => RawWord::port(p.id() as u32, (p.creation() & 0x3FFF) as u16),
         EtfTerm::Reference(r) => {
-            // The VM-to-host direction writes the 64-bit id as its low and high words.
-            let ids = r.ids();
-            let id0 = u64::from(ids.first().copied().unwrap_or(1))
-                | (u64::from(ids.get(1).copied().unwrap_or(0)) << 32);
+            // The reference numbers the VM's own reference term carries.
+            let id0 = crate::core_host::homes::local_erl_ref_id(r).unwrap_or(1);
             let top = heap.young_top;
             if let Some(end) = top.checked_add(2)
                 && let Some(dst) = heap.young.get_mut(top..end)
@@ -3611,13 +3609,11 @@ pub(crate) fn raw_word_to_etf_with_code(
             }
             HDR_LOCAL_REF => {
                 let ref_id = s[idx + 1].0;
-                if let Ok(r) = EtfRef::new(
-                    Atom::known("nonode@nohost"),
+                return EtfTerm::Reference(crate::core_host::homes::local_erl_ref(
+                    &Atom::known("nonode@nohost"),
                     0,
-                    &[ref_id as u32, (ref_id >> 32) as u32],
-                ) {
-                    return EtfTerm::Reference(r);
-                }
+                    ref_id,
+                ));
             }
             HDR_CLOSURE => {
                 let flags = hdr.flags();

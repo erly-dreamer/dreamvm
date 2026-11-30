@@ -220,3 +220,41 @@ fn try_recv_reports_an_empty_mailbox_without_waiting() {
     assert_eq!(got, Ok(true));
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn references_past_the_first_reference_number_still_match_and_send() {
+    // Every reference minted from here on has a first reference number past
+    // OTP's 18-bit range and an id past 32 bits, as a long-running node does.
+    dreamvm_core_word::advance_ref_id_past((1 << 32) + (1 << 18) + 1);
+    let vm = Vm::start_blocking(VmConfig::new()).expect("VM boots");
+    let node = vm.node();
+
+    // A minted reference is a valid term to send.
+    let made = node.make_ref().expect("reference");
+    let sink = idle(node);
+    sink.send_blocking((atom("ref"), made))
+        .expect("a minted reference sends");
+
+    // The DOWN for a monitor carries the reference the monitor returned.
+    let gone = idle(node);
+    gone.send_blocking(atom("stop")).expect("stop sent");
+    while gone.is_alive() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let dead = gone.pid().clone();
+    let (tx, rx) = mpsc::channel();
+    node.spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+        ctx.ready();
+        let monitor = ctx.monitor(&dead).expect("monitor");
+        let (mref, _, reason) = next_down(&mut ctx);
+        let _ = tx.send((mref == *monitor.reference(), reason));
+        Ok(())
+    }))
+    .expect("monitoring process starts");
+    assert_eq!(
+        rx.recv_timeout(TIMEOUT).expect("DOWN arrives"),
+        (true, "noproc".to_owned())
+    );
+    sink.send_blocking(atom("stop")).expect("stop sent");
+    let _ = vm.stop_blocking();
+}

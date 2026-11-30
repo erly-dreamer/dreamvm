@@ -112,6 +112,30 @@ where
 }
 
 #[inline]
+/// The reference this node mints for kernel reference `id`. It carries the
+/// OTP reference numbers the VM's own reference term for `id` has, so the two
+/// compare equal and encode back to the same term.
+pub(crate) fn local_erl_ref(node: &Atom, creation: u32, id: u64) -> ErlRef {
+    ErlRef::new(
+        node.clone(),
+        creation,
+        &dreamvm_core_word::local_ref_numbers(0, id),
+    )
+    .expect("a three-number local reference is valid")
+}
+
+/// The kernel reference id of a reference [`local_erl_ref`] minted, or `None`
+/// for a reference with other numbers.
+pub(crate) fn local_erl_ref_id(reference: &ErlRef) -> Option<u64> {
+    let ids = reference.ids();
+    let numbers = [
+        ids.first().copied().unwrap_or(0),
+        ids.get(1).copied().unwrap_or(0),
+        ids.get(2).copied().unwrap_or(0),
+    ];
+    dreamvm_core_word::local_ref_from_numbers(numbers).map(|(_, id)| id)
+}
+
 pub(crate) fn lookup_atom_existing(atoms: &AtomTable, name: &str) -> Option<u32> {
     atoms.lookup(name)
 }
@@ -898,11 +922,10 @@ impl HostTimerService {
                 .is_none_or(|raw| !self.dir.is_alive(raw))
     }
 
+    /// A timer's key: its kernel reference id, or `0`, which no timer has,
+    /// for a reference this service did not mint.
     fn ref_key(timer_ref: &ErlRef) -> u64 {
-        let ids = timer_ref.ids();
-        let low = u64::from(ids.first().copied().unwrap_or(0));
-        let mid = u64::from(ids.get(1).copied().unwrap_or(0));
-        low | (mid << 32)
+        local_erl_ref_id(timer_ref).unwrap_or(0)
     }
 
     fn ensure_worker_locked_with<F>(
@@ -1026,14 +1049,11 @@ impl HostTimerService {
             return Err(HostTimerError::ForeignHandle(pid.clone()));
         }
         let ref_id = alloc_kernel_ref_id();
-        let low = ref_id as u32;
-        let mid = (ref_id >> 32) as u32;
-        let timer_ref = ErlRef::new(
-            self.local_node.clone(),
+        let timer_ref = local_erl_ref(
+            &self.local_node,
             self.creation.load(Ordering::Acquire),
-            &[low, mid, 0],
-        )
-        .expect("3-word ErlRef");
+            ref_id,
+        );
         let ms = duration_to_ms_ceil(delay);
         let deadline = dreamvm_core_actor::instant_after(Duration::from_millis(ms));
 
@@ -4149,9 +4169,7 @@ impl StackfulFiberDriver {
     ) -> Result<dreamvm_fiber::ProcessMonitor, ProcessEffectError> {
         let resolved = effect_target(&self.inner, &target)?;
         let mon_ref = alloc_kernel_ref_id();
-        let words = [mon_ref as u32, (mon_ref >> 32) as u32, 0];
-        let reference = ErlRef::new(self.inner.node_atom.clone(), self.inner.creation(), &words)
-            .expect("a three-word local reference is valid");
+        let reference = local_erl_ref(&self.inner.node_atom, self.inner.creation(), mon_ref);
         let target_raw = match resolved {
             EffectTarget::Local(raw) => raw,
             EffectTarget::Remote(hooks) => {
@@ -5783,10 +5801,7 @@ impl BirthMonitorWatcher {
     }
 
     pub(crate) fn into_receipt(self, child_raw_pid: RawWord) -> CoreBirthMonitorReceipt {
-        let words = [self.mon_ref as u32, (self.mon_ref >> 32) as u32, 0];
-        let reference =
-            erly_symbols::Ref::new(self.inner.node_atom.clone(), self.inner.creation(), &words)
-                .expect("a three-word local reference is valid");
+        let reference = local_erl_ref(&self.inner.node_atom, self.inner.creation(), self.mon_ref);
         let child_pid = self.inner.raw_to_erly_pid(child_raw_pid);
         CoreBirthMonitorReceipt {
             child_raw_pid,

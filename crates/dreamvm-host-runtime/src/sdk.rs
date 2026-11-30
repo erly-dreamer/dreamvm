@@ -8272,9 +8272,11 @@ impl Node {
             return Err(ReferenceMintError::VmStopped);
         }
         let id = dreamvm_core_actor::alloc_kernel_ref_id();
-        let words = [id as u32, (id >> 32) as u32, 0];
-        Ok(Ref::new(inner.node_atom.clone(), inner.creation(), &words)
-            .expect("a three-word local reference is valid"))
+        Ok(crate::core_host::homes::local_erl_ref(
+            &inner.node_atom,
+            inner.creation(),
+            id,
+        ))
     }
 
     /// Scopes `pid` to this node as a [`ProcessHandle`] for sends and calls.
