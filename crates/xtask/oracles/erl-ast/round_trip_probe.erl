@@ -27,8 +27,7 @@
 %%      - absform_etf_hex: hex of term_to_binary(Forms), the bare
 %%                         form list after -file normalisation.
 %%
-%% I/O protocol mirrors probe.erl in this directory (the structural
-%% oracle).  Direct-invoke: the Rust test shells out to `escript` rather
+%% I/O protocol mirrors ../erl-rewrite/probe.erl (the structural oracle).  Direct-invoke: the Rust test shells out to `escript` rather
 %% than going through a gen-* xtask command.
 %%
 %% The probe runs with -mode(compile) for performance.
@@ -37,7 +36,21 @@
 
 main([]) ->
     TmpDir = make_temp_dir(),
-    process_blocks(TmpDir).
+    Result =
+        try
+            process_blocks(TmpDir)
+        catch
+            throw:{framing_error, Reason} -> {error, Reason}
+        after
+            file:del_dir_r(TmpDir)
+        end,
+    case Result of
+        ok ->
+            ok;
+        {error, Msg} ->
+            io:format(standard_error, "probe framing error: ~s~n", [Msg]),
+            halt(1)
+    end.
 
 process_blocks(TmpDir) ->
     case read_block() of
@@ -48,7 +61,8 @@ process_blocks(TmpDir) ->
             process_blocks(TmpDir)
     end.
 
-%% Read one block: header line then source lines until ===END=== or eof.
+%% Read one block: header line then source lines until ===END===. End of
+%% input inside a block is a framing error (nonzero exit), never a block.
 read_block() ->
     case io:get_line('') of
         eof ->
@@ -61,7 +75,8 @@ read_block() ->
 read_source_lines(Desc, Acc) ->
     case io:get_line('') of
         eof ->
-            {Desc, lists:reverse(Acc)};
+            throw({framing_error,
+                   lists:flatten(io_lib:format("block `~s` has no ===END=== line", [Desc]))});
         Line0 ->
             Stripped = strip_eol(Line0),
             case Stripped of

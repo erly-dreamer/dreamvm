@@ -44,7 +44,13 @@ documented(Module) ->
     end.
 
 report(Module) ->
-    _ = code:ensure_loaded(Module),
+    case code:ensure_loaded(Module) of
+        {module, Module} -> report_loaded(Module);
+        {error, Reason} ->
+            [atom_to_list(Module), $\t, io_lib:format("error:load:~p", [Reason])]
+    end.
+
+report_loaded(Module) ->
     Exports = lists:usort(
         [{F, A} || {F, A} <- Module:module_info(exports), F =/= module_info]),
     Specd = specd(Module),

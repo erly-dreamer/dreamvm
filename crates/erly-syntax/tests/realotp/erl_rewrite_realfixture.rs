@@ -283,3 +283,34 @@ fn probe_call(source: &str, entry_fn: &str, arity: u32, args: &str, desc: &str) 
     }
     panic!("probe output did not contain expected description `{desc}`:\n{stdout}");
 }
+
+/// A stream that ends inside a block must fail loudly, never read as a pass.
+#[test]
+fn probe_rejects_truncated_blocks() {
+    if !escript_available() {
+        return;
+    }
+    for (label, input) in [
+        ("no end marker", "d\nf:0\n[]\n---SOURCE---\n-module(m).\n"),
+        ("bad separator", "d\nf:0\n[]\nnot-a-separator\n"),
+        ("cut header", "d\nf:0\n"),
+    ] {
+        let mut child = otp_command("escript")
+            .arg(probe_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn escript");
+        child
+            .stdin
+            .take()
+            .expect("probe stdin")
+            .write_all(input.as_bytes())
+            .expect("write probe stdin");
+        let output = child.wait_with_output().expect("probe did not finish");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{label}: probe accepted it");
+        assert!(stderr.contains("probe framing error"), "{label}: {stderr}");
+    }
+}

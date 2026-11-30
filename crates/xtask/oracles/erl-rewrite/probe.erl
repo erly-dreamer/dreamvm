@@ -30,7 +30,26 @@
 
 main([]) ->
     TmpDir = make_temp_dir(),
-    process_blocks(TmpDir).
+    Result =
+        try
+            process_blocks(TmpDir)
+        catch
+            throw:{framing_error, Reason} -> {error, Reason}
+        after
+            file:del_dir_r(TmpDir)
+        end,
+    case Result of
+        ok ->
+            ok;
+        {error, Msg} ->
+            io:format(standard_error, "probe framing error: ~s~n", [Msg]),
+            halt(1)
+    end.
+
+%% A malformed stream must never read as a clean run: main/1 reports it on
+%% stderr and exits nonzero after cleaning up.
+framing_error(Reason) ->
+    throw({framing_error, lists:flatten(Reason)}).
 
 process_blocks(TmpDir) ->
     case read_block() of
@@ -53,36 +72,32 @@ read_block() ->
             eof;
         Line0 ->
             Desc = strip_eol(Line0),
-            case io:get_line('') of
-                eof -> eof;
-                FunLine ->
-                    FunSpec = strip_eol(FunLine),
-                    case io:get_line('') of
-                        eof -> eof;
-                        ArgsLine ->
-                            ArgsStr = strip_eol(ArgsLine),
-                            case io:get_line('') of
-                                eof -> eof;
-                                _SepLine ->
-                                    %% _SepLine should be "---SOURCE---"
-                                    Lines = read_source_lines([]),
-                                    {Desc, FunSpec, ArgsStr, Lines}
-                            end
-                    end
-            end
+            FunSpec = strip_eol(header_line("function:arity", Desc)),
+            ArgsStr = strip_eol(header_line("args term", Desc)),
+            case strip_eol(header_line("source marker", Desc)) of
+                "---SOURCE---" -> ok;
+                Other -> framing_error(io_lib:format(
+                           "block `~s`: expected ---SOURCE---, got ~p", [Desc, Other]))
+            end,
+            {Desc, FunSpec, ArgsStr, read_source_lines(Desc, [])}
     end.
 
-read_source_lines(Acc) ->
+header_line(What, Desc) ->
+    case io:get_line('') of
+        eof -> framing_error(io_lib:format("block `~s` ends before its ~s line", [Desc, What]));
+        Line -> Line
+    end.
+
+read_source_lines(Desc, Acc) ->
     case io:get_line('') of
         eof ->
-            lists:reverse(Acc);
+            framing_error(io_lib:format("block `~s` has no ===END=== line", [Desc]));
         Line0 ->
-            Stripped = strip_eol(Line0),
-            case Stripped of
+            case strip_eol(Line0) of
                 "===END===" ->
                     lists:reverse(Acc);
-                _ ->
-                    read_source_lines([Stripped | Acc])
+                Stripped ->
+                    read_source_lines(Desc, [Stripped | Acc])
             end
     end.
 
@@ -101,8 +116,8 @@ handle_block(TmpDir, Desc, FunSpec, ArgsStr, Lines) ->
                         {ok, ModName, Beam} ->
                             %% Unload any previous version to avoid stale module issues.
                             code:purge(ModName),
-                            {module, ModName} = code:load_binary(ModName, "probe", Beam),
                             try
+                                {module, ModName} = code:load_binary(ModName, "probe", Beam),
                                 Result = apply(ModName, FunName, Args),
                                 io:format("~s\t~p~n", [Desc, Result])
                             catch
@@ -139,6 +154,12 @@ parse_args(ArgsStr, Arity) ->
     %% ArgsStr is an Erlang term that evaluates to a list of args.
     %% For arity-0 functions, ArgsStr should be "[]".
     %% Ensure it ends with '.'.
+    case ArgsStr of
+        "" -> {error, "empty args term"};
+        _ -> parse_args_term(ArgsStr, Arity)
+    end.
+
+parse_args_term(ArgsStr, Arity) ->
     Terminated = case lists:last(ArgsStr) of
         $. -> ArgsStr;
         _  -> ArgsStr ++ "."

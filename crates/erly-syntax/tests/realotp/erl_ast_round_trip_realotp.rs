@@ -420,3 +420,33 @@ fn hex_decode(s: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex digit in probe output"))
         .collect()
 }
+
+/// A stream that ends inside a block must fail loudly, never read as a pass.
+#[test]
+fn probe_rejects_truncated_blocks() {
+    if !escript_available() {
+        return;
+    }
+    for (label, input) in [
+        ("no end marker", "d\n-module(m).\n"),
+        ("header only", "d\n"),
+    ] {
+        let mut child = common::otp_command("escript")
+            .arg(probe_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn escript");
+        child
+            .stdin
+            .take()
+            .expect("probe stdin")
+            .write_all(input.as_bytes())
+            .expect("write probe stdin");
+        let output = child.wait_with_output().expect("probe did not finish");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{label}: probe accepted it");
+        assert!(stderr.contains("probe framing error"), "{label}: {stderr}");
+    }
+}
