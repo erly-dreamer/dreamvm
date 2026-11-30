@@ -72,6 +72,9 @@ assert_eq!(fact_5, 120);
   `ScriptSandboxError::JitUnavailable` unless the `jit` Cargo feature is active).
 - `with_audit_sink`: attach a downstream `AuditSink` (such as
   `CborVecAuditSink`) receiving structured capability and quota audit events.
+  Each `AuditRecord` holds the `isolate_id` and the `event`, with no sequence
+  number; `CborVecAuditSink` returns records in append order, which can differ
+  from the order events were raised when several isolates share one sink.
 
 ### `ScriptSandbox` methods
 

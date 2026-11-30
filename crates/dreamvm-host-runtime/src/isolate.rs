@@ -369,8 +369,9 @@ pub enum AuditEvent {
 
 /// Envelope stamping an [`AuditEvent`] with the [`IsolateId`] that raised it.
 ///
-/// A sink receives records in the order they are raised; [`CborVecAuditSink`]
-/// keeps that order in its stream.
+/// Records carry no sequence number. [`CborVecAuditSink`] keeps them in the
+/// order they are appended; when several isolates or bridges share a sink,
+/// that order can differ from the order the events were raised.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {
     /// Owning isolate ID.
@@ -423,7 +424,7 @@ impl CborVecAuditSink {
     }
 
     /// Decodes all appended [`AuditRecord`] frames from the CBOR byte stream, in
-    /// the order they were recorded.
+    /// append order.
     ///
     /// # Errors
     /// Returns a diagnostic string if any CBOR frame is malformed.
@@ -471,8 +472,9 @@ pub enum VfsProvider {
     },
     /// Confine host filesystem access strictly inside `root` (`..` and symlink escape rejected with `eacces`).
     PreopenDir {
-        /// Host root directory, canonicalized when the isolate is built; a root
-        /// that cannot be resolved fails the build.
+        /// Host root directory, canonicalized and opened when the isolate is
+        /// built; a root that cannot be resolved or is not a directory fails
+        /// the build.
         root: PathBuf,
         /// Disallow all mutations when `true`.
         read_only: bool,
@@ -1096,6 +1098,13 @@ impl core::fmt::Debug for IsolateConfig {
 // Internal Active Isolate State Bound onto `CoreVm`
 // ============================================================================
 
+/// The boot error for a [`VfsProvider::PreopenDir`] root that cannot be
+/// resolved or opened as a directory.
+#[cfg(feature = "fs")]
+fn preopen_error(root: &Path, error: &std::io::Error) -> IsolateBootError {
+    IsolateBootError::InvalidConfig(format!("preopened directory {}: {error}", root.display()))
+}
+
 pub(crate) struct ActiveIsolateState {
     pub(crate) config: IsolateConfig,
     pub(crate) quota_account: Arc<IsolateQuotaAccount>,
@@ -1163,12 +1172,8 @@ impl ActiveIsolateState {
                     audit: vfs_audit,
                 },
                 VfsProvider::PreopenDir { root, read_only } => {
-                    let canonical_root = std::fs::canonicalize(root).map_err(|error| {
-                        IsolateBootError::InvalidConfig(format!(
-                            "preopened directory {}: {error}",
-                            root.display()
-                        ))
-                    })?;
+                    let canonical_root =
+                        std::fs::canonicalize(root).map_err(|error| preopen_error(root, &error))?;
                     CoreVfsPolicy::PreopenDir {
                         canonical_root,
                         read_only: *read_only,
@@ -1176,7 +1181,13 @@ impl ActiveIsolateState {
                     }
                 }
             };
-            vm.file_registry().set_vfs_policy(vfs_policy);
+            // Only a preopened root can fail to install.
+            vm.file_registry()
+                .set_vfs_policy(vfs_policy)
+                .map_err(|error| match &self.config.io_realm.vfs {
+                    VfsProvider::PreopenDir { root, .. } => preopen_error(root, &error),
+                    _ => IsolateBootError::InvalidConfig(error.to_string()),
+                })?;
         }
 
         // 2. Socket / Net policy
@@ -1412,6 +1423,31 @@ mod tests {
         assert!(!quota.try_charge_atom_bytes(usize::MAX));
     }
 
+    #[test]
+    fn a_cbor_audit_frame_holds_only_the_isolate_and_the_event() {
+        let sink = CborVecAuditSink::new();
+        let record = AuditRecord {
+            isolate_id: 7,
+            event: AuditEvent::AtomDeltaExhausted {
+                delta_len: 3,
+                max_delta_atoms: 3,
+            },
+        };
+        sink.record(record.clone());
+        let bytes = sink.to_cbor_bytes();
+        let frame: ciborium::Value = ciborium::from_reader(bytes.as_slice()).unwrap();
+        let fields: Vec<(String, ciborium::Value)> = frame
+            .into_map()
+            .unwrap()
+            .into_iter()
+            .map(|(key, value)| (key.into_text().unwrap(), value))
+            .collect();
+        let keys: Vec<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["isolate_id", "event"]);
+        assert_eq!(fields[0].1, ciborium::Value::Integer(7.into()));
+        assert_eq!(sink.decode_records().unwrap(), vec![record]);
+    }
+
     /// A pool holding one isolate whose call `erlang:function(args)` is
     /// spawned but not yet run, granting `reds_per_slice` per slice.
     fn pool_with_pending_call(
@@ -1482,7 +1518,8 @@ impl VmIsolate {
     ///
     /// # Errors
     /// Returns [`crate::IsolateBootError`] if slice policy validation or boot support module
-    /// loading fails, or if a [`VfsProvider::PreopenDir`] root cannot be resolved.
+    /// loading fails, or if a [`VfsProvider::PreopenDir`] root cannot be resolved or opened as
+    /// a directory.
     pub fn new_sandboxed_isolate(config: IsolateConfig) -> Result<Self, IsolateBootError> {
         if config.slice_policy.is_cooperative() {
             return Err(IsolateBootError::SlicePolicy(

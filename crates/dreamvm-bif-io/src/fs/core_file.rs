@@ -1059,18 +1059,21 @@ impl CoreFileRegistry {
     /// an owned directory descriptor for `canonical_root` so every subsequent
     /// confined operation executes against that capability root via `*at`
     /// syscalls rather than host pathnames.
-    pub fn set_vfs_policy(&self, policy: CoreVfsPolicy) {
+    ///
+    /// # Errors
+    ///
+    /// Returns the open error when a [`CoreVfsPolicy::PreopenDir`] root cannot
+    /// be opened as a directory; the previous policy stays in force.
+    pub fn set_vfs_policy(&self, policy: CoreVfsPolicy) -> std::io::Result<()> {
         #[cfg(unix)]
         let preopen_root = match &policy {
-            CoreVfsPolicy::PreopenDir { canonical_root, .. } => rustix::fs::open(
+            CoreVfsPolicy::PreopenDir { canonical_root, .. } => Some(Arc::new(rustix::fs::open(
                 canonical_root,
                 rustix::fs::OFlags::RDONLY
                     | rustix::fs::OFlags::DIRECTORY
                     | rustix::fs::OFlags::CLOEXEC,
                 rustix::fs::Mode::empty(),
-            )
-            .ok()
-            .map(Arc::new),
+            )?)),
             _ => None,
         };
         *self
@@ -1081,6 +1084,7 @@ impl CoreFileRegistry {
             #[cfg(unix)]
             preopen_root,
         };
+        Ok(())
     }
 
     /// Returns a clone of this registry's [`CoreVfsPolicy`].
@@ -6159,20 +6163,24 @@ mod tests {
         let mem_a = BoundedMemFs::new(64 * 1024);
         mem_a.write_all(Path::new("/hello.txt"), b"vm-a").unwrap();
         let reg_a = Arc::new(CoreFileRegistry::new());
-        reg_a.set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
-            fs: mem_a,
-            allow_bundle_reads: false,
-            audit: None,
-        });
+        reg_a
+            .set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
+                fs: mem_a,
+                allow_bundle_reads: false,
+                audit: None,
+            })
+            .expect("install the policy");
 
         let mem_b = BoundedMemFs::new(64 * 1024);
         mem_b.write_all(Path::new("/hello.txt"), b"vm-b").unwrap();
         let reg_b = Arc::new(CoreFileRegistry::new());
-        reg_b.set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
-            fs: mem_b,
-            allow_bundle_reads: false,
-            audit: None,
-        });
+        reg_b
+            .set_vfs_policy(CoreVfsPolicy::BoundedMemFs {
+                fs: mem_b,
+                allow_bundle_reads: false,
+                audit: None,
+            })
+            .expect("install the policy");
 
         let slot_read =
             CoreFileBifRegistry::resolve_by_names("prim_file", "read_file_nif", 1).unwrap();
@@ -6327,7 +6335,8 @@ mod tests {
             canonical_root: std::fs::canonicalize(&root).unwrap(),
             read_only: false,
             audit: None,
-        });
+        })
+        .expect("install the policy");
 
         // Move the directory and install a decoy at the old pathname.
         std::fs::rename(&root, &moved).unwrap();
@@ -6374,7 +6383,8 @@ mod tests {
             canonical_root: std::fs::canonicalize(&root).unwrap(),
             read_only: true,
             audit: None,
-        });
+        })
+        .expect("install the policy");
 
         // Following the escaping symlink is denied.
         assert_eq!(
@@ -6459,7 +6469,8 @@ mod tests {
             fs: Arc::clone(&fs),
             allow_bundle_reads: false,
             audit: None,
-        });
+        })
+        .expect("install the policy");
 
         let threads = 8usize;
         let rounds = 200usize;
@@ -6502,7 +6513,8 @@ mod tests {
             fs: Arc::clone(&fs),
             allow_bundle_reads: false,
             audit: None,
-        });
+        })
+        .expect("install the policy");
 
         let rw_modes = CoreOpenModes {
             read: true,

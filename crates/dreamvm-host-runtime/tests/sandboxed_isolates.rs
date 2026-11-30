@@ -1511,25 +1511,32 @@ fn virtual_io_realm_default_deny_memfs_preopen_egress_ports_signed_code_clock_an
 }
 
 #[test]
-fn an_unresolvable_preopened_root_fails_the_isolate_build() {
+fn a_preopened_root_that_is_not_a_directory_fails_the_isolate_build() {
     std::thread::Builder::new()
         .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
             let tmp = tempfile::tempdir().unwrap();
-            let missing = tmp.path().join("missing_root");
-            let mut realm = VirtualIoRealm::strict_pure();
-            realm.vfs = VfsProvider::PreopenDir {
-                root: missing,
-                read_only: true,
-            };
-            let built = VmIsolate::new_sandboxed_isolate(
-                IsolateConfig::new(IsolateId(510)).with_io_realm(realm),
-            );
-            assert!(
-                matches!(&built, Err(IsolateBootError::InvalidConfig(detail)) if detail.contains("missing_root")),
-                "a missing preopened root must fail the build, got {:?}",
-                built.err()
-            );
+            let regular_file = tmp.path().join("plain_file");
+            std::fs::write(&regular_file, b"not a directory").unwrap();
+            for (id, root) in [
+                (510, tmp.path().join("missing_root")),
+                (511, regular_file),
+            ] {
+                let name = root.file_name().unwrap().to_string_lossy().into_owned();
+                let mut realm = VirtualIoRealm::strict_pure();
+                realm.vfs = VfsProvider::PreopenDir {
+                    root,
+                    read_only: true,
+                };
+                let built = VmIsolate::new_sandboxed_isolate(
+                    IsolateConfig::new(IsolateId(id)).with_io_realm(realm),
+                );
+                assert!(
+                    matches!(&built, Err(IsolateBootError::InvalidConfig(detail)) if detail.contains(&name)),
+                    "preopened root {name} must fail the build, got {:?}",
+                    built.err()
+                );
+            }
         })
         .unwrap()
         .join()

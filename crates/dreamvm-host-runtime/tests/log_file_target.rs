@@ -159,6 +159,22 @@ fn file_target_rotation_rolls_at_the_byte_cap() {
         !archive2.exists(),
         "max_no_files = 2 keeps only the active file + vm.log.1; vm.log.2 must not exist"
     );
+    let mut retained: Vec<String> = std::fs::read_dir(&dir)
+        .expect("list rotate dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    retained.sort();
+    assert_eq!(
+        retained,
+        ["vm.log", "vm.log.1"],
+        "exactly the kept files remain"
+    );
     // Every record is longer than the 64-byte cap, so each write into a
     // nonempty file rolls first and each kept file holds exactly one whole
     // record: the newest in the active file, the one before it in `vm.log.1`.
