@@ -29,7 +29,7 @@ corpus_repo = "https://github.com/erlang/otp"
 corpus_tag = "OTP-29.1.2"
 corpus_commit = "d199a49a01a2079afb6f2c5c9ae047cd4555e68d"
 otp_version = "29.1.2"
-budget_secs = 548
+budget_secs = 214
 
 [[suite]]
 name = "binary_module_SUITE.erl"
@@ -62,7 +62,7 @@ name = "binary_module_SUITE.erl"
 "bin_to_list" = "ok"
 "check_no_invalid_read_bug" = "ok"
 "copy" = "failed"
-"doctests" = "failed"
+"doctests" = "ok"
 "encode_decode" = "ok"
 "end_per_suite" = "ok"
 "error_info" = "ok"
@@ -105,11 +105,8 @@ name = "binary_module_SUITE.erl"
 "copy" = """
 failed:{badarg,[{binary_module_SUITE,copy,1,[{file,"binary_module_SUITE.erl"},{line,831}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,copy,831},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
-"doctests" = """
-failed:{{1,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
-"""
 "interesting" = """
-failed:{badarg,[{binary,replace,[<<1,2,3,4,5,6,7,8>>,[<<4,5>>,<<pid>>,<<"\\b">>],#Fun<>,[]],[{error_info,#{module => erl_stdlib_errors}}]},{binary_module_SUITE,do_interesting,1,[{file,"binary_module_SUITE.erl"},{line,535}]},{binary_module_SUITE,interesting,1,[{file,"binary_module_SUITE.erl"},{line,383}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary,replace},{binary_module_SUITE,do_interesting,535},{binary_module_SUITE,interesting,383},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
+failed:{badarg,[{binary_module_SUITE,do_interesting,1,[{file,"binary_module_SUITE.erl"},{line,614}]},{binary_module_SUITE,interesting,1,[{file,"binary_module_SUITE.erl"},{line,383}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,do_interesting,614},{binary_module_SUITE,interesting,383},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
 """
 "longest_common_trap" = """
 failed:{badarg,[{binary_module_SUITE,longest_common_trap,1,[{file,"binary_module_SUITE.erl"},{line,279}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{binary_module_SUITE,longest_common_trap,279},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{test_server,run_test_case_eval,1240}]
@@ -173,33 +170,6 @@ something real to set.
 """
 
 [[suite.divergence]]
-case = "doctests"
-otp = "ok"
-dream = "failed"
-otp_reason = """
-ok
-"""
-dream_reason = """
-failed:{{1,errors},[{ct_doctest,run_module_docs,3,[{file,"ct_doctest.erl"},{line,505}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{ct_doctest,run_module_docs,505},{test_server,ts_tc,1799},{test_server,run_test_case_eval1,1308},{t ...
-"""
-classification = "ADDRESS"
-note = """
-One remaining doctest, `binary:replace/4` with a FUN replacement:
-
-    binary:replace(<<"abcde">>, [<<"b">>, <<"d">>],
-                   fun(M) -> <<$[, M/binary, $]>> end, [])
-
-OTP answers `<<"a[b]cde">>`; DREAM raises `badarg`. Same root cause as
-`interesting`; see that entry for why closing it needs the higher-order BIF
-protocol rather than a change inside `binary:replace`.
-
-The other two doctest failures this case used to carry (`binary:decode_hex/1`
-on odd input and `binary:bin_to_list/3` out of range) are gone: they were the
-missing `erl_stdlib_errors` error_info marker on the nine `binary` functions OTP
-implements in Erlang, now supplied.
-"""
-
-[[suite.divergence]]
 case = "interesting"
 otp = "ok"
 dream = "failed"
@@ -207,23 +177,16 @@ otp_reason = """
 ok
 """
 dream_reason = """
-failed:{badarg,[{binary,replace,[<<1,2,3,4,5,6,7,8>>,[<<4,5>>,<<pid>>,<<"\\b">>],#Fun<>,[]],[{error_info,#{module => erl_stdlib_errors}}]},{binary_module_SUITE,do_interesting,1,[{file,"binary_module_SUITE.erl"},{line,535}]},{binary_module_SUITE,interesting,1,[{file,"binary_module_SUITE.erl"},{line,383}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6 ...
+failed:{badarg,[{binary_module_SUITE,do_interesting,1,[{file,"binary_module_SUITE.erl"},{line,614}]},{binary_module_SUITE,interesting,1,[{file,"binary_module_SUITE.erl"},{line,383}]},{test_server,ts_tc,3,[{file,"test_server.erl"},{line,1799}]},{test_server,run_test_case_eval1,6,[{file,"test_server.erl"},{line,1308}]},{test_server,run_test_case_eval,9,[{file,"test_server.erl"},{line,1240}]}]},[{bin ...
 """
 classification = "ADDRESS"
 note = """
-`binary:replace(Subject, Pattern, Fun, Options)` with a fun replacement raises
-`badarg` at binary_module_SUITE.erl:535 where OTP calls the fun once per match.
-The rest of the case (every `binary:*` result compared against the `binref`
-reference implementation) agrees.
-
-Not a deferral for want of a consumer, which the parity register forbids as a
-reason. It needs `binary:replace` to become a higher-order BIF: calling a fun
-requires a `BifProcess`, which the plain `#[bif]` macro form does not hand to
-the body. `BifProcess::apply_fun` would suffice (at most one call per match),
-but reaching it means either the `NativeOutcome::ApplyFunCall` protocol, whose
-resume arm lives in `dreamvm-interp`'s dispatch loop, or a new macro form. OTP
-has it easier: its `replace/4` is pure Erlang over the `binary:matches` NIF, so
-the fun call happens in BEAM code.
+`erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
+(binary_module_SUITE.erl:614), in the whitebox block the case reserves for the
+`binary` module. Every `binary:*` result compared against the `binref`
+reference implementation before that point agrees, including `binary:replace/4`
+with a fun replacement. Same root cause and same closing condition as `copy`
+and `longest_common_trap`.
 """
 
 [[suite.divergence]]

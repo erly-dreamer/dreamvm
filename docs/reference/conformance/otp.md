@@ -20,7 +20,7 @@ cases are all counted as Unknown for the same reason: with no completed referenc
 run there is nothing to compare against, so a truncated run cannot report
 agreement. Those suites are listed under **Suites that did not finish** below.
 
-268 suites, 6839 cases. **5876 actually compared**, of which 4390 agree with C BEAM. 77 suites are fully compared and fully agreeing.
+268 suites, 6839 cases. **5876 actually compared**, of which 4391 agree with C BEAM. 77 suites are fully compared and fully agreeing.
 
 **963 case(s) are Unknown: the upstream engine skipped them, or the run they belong to did not finish, so nothing was measured.** Not a divergence and not a defect on its own, but not coverage either. A skip is only free when it is genuinely environmental, and when it comes from setup this harness does not perform it turns real coverage into silence. The `Unknown` column says which suites carry it.
 
@@ -212,7 +212,7 @@ agreement. Those suites are listed under **Suites that did not finish** below.
 | `base64_SUITE.erl` | `lib/stdlib/test/base64_SUITE.erl` | 23 | 23 | 23 | 0 | 0 |
 | `base64_property_test_SUITE.erl` | `lib/stdlib/test/base64_property_test_SUITE.erl` | 26 | 26 | 26 | 0 | 0 |
 | `beam_lib_SUITE.erl` | `lib/stdlib/test/beam_lib_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
-| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 21 | 16 | 5 | 0 |
+| `binary_module_SUITE.erl` | `lib/stdlib/test/binary_module_SUITE.erl` | 21 | 21 | 17 | 4 | 0 |
 | `binary_property_test_SUITE.erl` | `lib/stdlib/test/binary_property_test_SUITE.erl` | 59 | 59 | 58 | 1 | 0 |
 | `c_SUITE.erl` | `lib/stdlib/test/c_SUITE.erl` | 16 | 16 | 16 | 0 | 0 |
 | `calendar_SUITE.erl` | `lib/stdlib/test/calendar_SUITE.erl` | 19 | 19 | 19 | 0 | 0 |
@@ -11882,32 +11882,12 @@ and a trap boundary, so a large call yields instead of holding its scheduler.
 That is the same defect class as `bs_construct_SUITE:reductions`, which this
 lane fixed for bit-syntax construction. Once those trap, `binary_loop_limit` has
 something real to set.
-- **`doctests`** - ADDRESS. One remaining doctest, `binary:replace/4` with a FUN replacement:
-
-    binary:replace(<<"abcde">>, [<<"b">>, <<"d">>],
-                   fun(M) -> <<$[, M/binary, $]>> end, [])
-
-OTP answers `<<"a[b]cde">>`; DREAM raises `badarg`. Same root cause as
-`interesting`; see that entry for why closing it needs the higher-order BIF
-protocol rather than a change inside `binary:replace`.
-
-The other two doctest failures this case used to carry (`binary:decode_hex/1`
-on odd input and `binary:bin_to_list/3` out of range) are gone: they were the
-missing `erl_stdlib_errors` error_info marker on the nine `binary` functions OTP
-implements in Erlang, now supplied.
-- **`interesting`** - ADDRESS. `binary:replace(Subject, Pattern, Fun, Options)` with a fun replacement raises
-`badarg` at binary_module_SUITE.erl:535 where OTP calls the fun once per match.
-The rest of the case (every `binary:*` result compared against the `binref`
-reference implementation) agrees.
-
-Not a deferral for want of a consumer, which the parity register forbids as a
-reason. It needs `binary:replace` to become a higher-order BIF: calling a fun
-requires a `BifProcess`, which the plain `#[bif]` macro form does not hand to
-the body. `BifProcess::apply_fun` would suffice (at most one call per match),
-but reaching it means either the `NativeOutcome::ApplyFunCall` protocol, whose
-resume arm lives in `dreamvm-interp`'s dispatch loop, or a new macro form. OTP
-has it easier: its `replace/4` is pure Erlang over the `binary:matches` NIF, so
-the fun call happens in BEAM code.
+- **`interesting`** - ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
+(binary_module_SUITE.erl:614), in the whitebox block the case reserves for the
+`binary` module. Every `binary:*` result compared against the `binref`
+reference implementation before that point agrees, including `binary:replace/4`
+with a fun replacement. Same root cause and same closing condition as `copy`
+and `longest_common_trap`.
 - **`longest_common_trap`** - ADDRESS. `erts_debug:set_internal_state(binary_loop_limit, N)` raises `badarg`
 (binary_module_SUITE.erl:279), on the case's second line. The case is a pure
 whitebox trap-forcing test (its own comment is "Whitebox test to force special
