@@ -1134,6 +1134,9 @@ pub trait SyncGrainSpec: Send + Sync + 'static {
     /// Optional branch-merge callback required when
     /// `Self::options().partition == PartitionPolicy::Availability`.
     ///
+    /// The main copy folds each stored branch into its state with it when it activates,
+    /// and when [`GrainHost::reconcile_sync_branches`] merges into a running main copy.
+    ///
     /// Leaving this as `None` when `PartitionPolicy::Availability` is configured causes
     /// `register_sync_grain` to reject registration with [`GrainError::MissingMergeHandler`].
     const MERGE: Option<MergeFn<Self::State>> = None;
@@ -1661,6 +1664,9 @@ pub trait GrainSpec: Send + Sync + 'static {
 
     /// Optional branch-merge callback required when
     /// `Self::options().partition == PartitionPolicy::Availability`.
+    ///
+    /// The main copy folds each stored branch into its state with it when it activates,
+    /// and when [`GrainHost::reconcile_branches`] merges into a running main copy.
     ///
     /// Leaving this as `None` when `PartitionPolicy::Availability` is configured causes
     /// `register_grain` to reject registration with [`GrainError::MissingMergeHandler`].
@@ -3362,7 +3368,9 @@ fn hydrate_and_replay_isolated_sync<G: SyncGrainSpec>(
 /// Folds every branch stored for the activation's key into its state with `MERGE` as the
 /// activation starts, before it takes any turn, and commits the result. Returns how many
 /// branches merged.
-fn merge_stored_branches_sync<G: SyncGrainSpec>(ctx: &SyncGrainCtx<G>) -> Result<usize, GrainError> {
+fn merge_stored_branches_sync<G: SyncGrainSpec>(
+    ctx: &SyncGrainCtx<G>,
+) -> Result<usize, GrainError> {
     let mut attempt = 1;
     loop {
         let mut branches = ctx.store.list_branches(&ctx.key)?;
@@ -3372,8 +3380,11 @@ fn merge_stored_branches_sync<G: SyncGrainSpec>(ctx: &SyncGrainCtx<G>) -> Result
         branches.sort_by_key(|b| b.branch_id);
         let mut states = Vec::with_capacity(branches.len());
         for branch in branches {
-            let state =
-                hydrate_and_replay_isolated_sync::<G>(&ctx.host, &ctx.key, &branch_loaded(&branch))?;
+            let state = hydrate_and_replay_isolated_sync::<G>(
+                &ctx.host,
+                &ctx.key,
+                &branch_loaded(&branch),
+            )?;
             states.push((state, branch));
         }
         let merged = merge_branches_into(
@@ -3386,7 +3397,9 @@ fn merge_stored_branches_sync<G: SyncGrainSpec>(ctx: &SyncGrainCtx<G>) -> Result
             |merged| merged_snapshot(ctx.options, ctx.epoch, &ctx.cursor, &ctx.dedup_ring, merged),
         );
         match merged {
-            Err(GrainError::Storage(StorageError::BranchChanged)) if attempt < RECONCILE_ATTEMPTS => {
+            Err(GrainError::Storage(StorageError::BranchChanged))
+                if attempt < RECONCILE_ATTEMPTS =>
+            {
                 attempt += 1;
             }
             reply => {
@@ -4404,7 +4417,9 @@ async fn merge_stored_branches_async<G: GrainSpec>(
             |merged| merged_snapshot(G::options(), epoch, cursor, dedup_ring, merged),
         );
         match merged {
-            Err(GrainError::Storage(StorageError::BranchChanged)) if attempt < RECONCILE_ATTEMPTS => {
+            Err(GrainError::Storage(StorageError::BranchChanged))
+                if attempt < RECONCILE_ATTEMPTS =>
+            {
                 attempt += 1;
             }
             reply => {
@@ -10120,8 +10135,7 @@ impl GrainHost {
                     };
                 }
 
-                match self.arbiter_execute_or_forward_call(cs, &key, op).await
-                {
+                match self.arbiter_execute_or_forward_call(cs, &key, op).await {
                     Ok((rep, res)) => ClusterGrainRpcResp::CallOk {
                         reply: Bytes::from(rep),
                         node: res.node.as_str().to_owned(),
@@ -10610,13 +10624,7 @@ impl GrainHost {
                 .iter()
                 .find(|m| m.node_slot == cached.node_slot && m.creation == cached.creation)
             && let Some(ok_out) = self
-                .forward_direct_call_to_peer(
-                    cs,
-                    &peer.node,
-                    key,
-                    cached.epoch,
-                    &op,
-                )
+                .forward_direct_call_to_peer(cs, &peer.node, key, cached.epoch, &op)
                 .await?
         {
             return Ok(ok_out);
@@ -10679,13 +10687,7 @@ impl GrainHost {
             if let Some(FailoverResolveOutcome::AdoptedExisting(adopted)) = outcome
                 && adopted.node != cs.coord.local_member().node
                 && let Some(ok_out) = self
-                    .forward_direct_call_to_peer(
-                        cs,
-                        &adopted.node,
-                        key,
-                        adopted.epoch,
-                        &op,
-                    )
+                    .forward_direct_call_to_peer(cs, &adopted.node, key, adopted.epoch, &op)
                     .await?
             {
                 return Ok(ok_out);
@@ -10997,13 +10999,7 @@ impl GrainHost {
                     && connected.contains(&m.node)
             })
             && let Some((rep, _)) = self
-                .forward_direct_call_to_peer(
-                    cs,
-                    &peer.node,
-                    key,
-                    cached.epoch,
-                    &op,
-                )
+                .forward_direct_call_to_peer(cs, &peer.node, key, cached.epoch, &op)
                 .await?
         {
             return Ok(rep);
@@ -11015,9 +11011,7 @@ impl GrainHost {
             .cloned()
             .ok_or(GrainError::GrainNotFound)?;
         if owner.node == cs.coord.local_member().node {
-            let (rep, _) = self
-                .arbiter_execute_or_forward_call(cs, key, op)
-                .await?;
+            let (rep, _) = self.arbiter_execute_or_forward_call(cs, key, op).await?;
             return Ok(rep);
         }
         if !connected.contains(&owner.node) {
@@ -12666,7 +12660,9 @@ mod healed_branch_tests {
             .expect("branch activation");
         assert!(call(&branch, 40).is_ok());
         host.quorum().set_voters(3, 2);
-        assert_eq!(host.reconcile_sync_branches(&key), Ok(1));
+        // The main copy merges the branch as it activates.
+        let main = host.resolve_or_activate_sync(&key).expect("main copy");
+        assert!(main.branch().is_none());
 
         // The branch activation still runs a turn it accepted before the heal.
         assert_eq!(
@@ -12681,11 +12677,17 @@ mod healed_branch_tests {
     /// split.
     #[test]
     fn a_retired_branch_never_writes_a_later_branch() {
+        // The main copy runs on another host sharing the store, so it never activates on
+        // this one and the first branch stays unmerged.
+        let main_atoms = Arc::new(AtomTable::with_bootstrap());
+        let main_host = GrainHost::get_or_init_for_atoms(&main_atoms);
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let host = GrainHost::get_or_init_for_atoms(&atoms);
         let store = Arc::new(InMemoryGrainStore::new());
-        host.register_sync_grain::<Counter>(store.clone())
-            .expect("register");
+        for host in [&main_host, &host] {
+            host.register_sync_grain::<Counter>(store.clone())
+                .expect("register");
+        }
         let key = host
             .sync_grain::<Counter>("api")
             .expect("ref")
@@ -12708,16 +12710,24 @@ mod healed_branch_tests {
             super::decode_grain_bytes::<i64>(&snap.bytes).expect("decode")
         };
 
+        main_host.quorum().set_voters(3, 2);
+        let main = main_host
+            .resolve_or_activate_sync(&key)
+            .expect("main copy");
+        assert!(call(&main, 100).is_ok());
+
         host.quorum().set_voters(3, 1);
         let first = host.resolve_or_activate_sync(&key).expect("first branch");
         assert!(call(&first, 40).is_ok());
         let first_id = store.list_branches(&key).expect("branches")[0].branch_id;
 
+        // The node heals, and routing retires its branch without activating a main copy
+        // here; then the node falls into the minority again and starts a new branch.
         host.quorum().set_voters(3, 2);
-        let main = host.resolve_or_activate_sync(&key).expect("main copy");
-        assert!(call(&main, 100).is_ok());
+        host.clear_local_branch(&key, first_id);
         host.quorum().set_voters(3, 1);
-        assert!(call(&main, 2).is_ok());
+        let second = host.resolve_or_activate_sync(&key).expect("second branch");
+        assert!(call(&second, 2).is_ok());
         let second_id = store
             .list_branches(&key)
             .expect("branches")
@@ -12743,6 +12753,12 @@ mod healed_branch_tests {
         let grain = host.sync_grain::<Counter>("api").expect("ref");
         let timeout = Duration::from_secs(1);
 
+        // The main copy is already running when its node falls into the minority, so it
+        // does not merge the branch as it activates.
+        host.quorum().set_voters(3, 2);
+        let main = host
+            .resolve_or_activate_sync(grain.key())
+            .expect("main copy");
         host.quorum().set_voters(3, 1);
         assert_eq!(grain.call_blocking(40, timeout), Ok(40));
         host.quorum().set_voters(3, 2);
@@ -12752,9 +12768,6 @@ mod healed_branch_tests {
             stored[0].clone(),
         )];
 
-        let main = host
-            .resolve_or_activate_sync(grain.key())
-            .expect("main copy");
         for expected in [1_u64, 0] {
             let (done, slot) = ReplyResponder::new_sync();
             main.handle_envelope(GrainEnvelope::MergeBranches {
@@ -12893,7 +12906,6 @@ mod merge_order_tests {
             journal_entries: Vec::new(),
             meta,
         };
-        store.put_branch(&key, &branch).expect("branch");
 
         let held = tokio::spawn({
             let grain = Arc::clone(&grain);
@@ -12904,6 +12916,8 @@ mod merge_order_tests {
             assert!(std::time::Instant::now() < deadline, "turn never started");
             tokio::task::yield_now().await;
         }
+        // Stored once the main copy runs, so its activation did not merge it.
+        store.put_branch(&key, &branch).expect("branch");
         let handle = host.resolve_or_activate_async(&key).expect("main copy");
         let (merge_done, merged) = ReplyResponder::new_async();
         let (read_reply, read) = ReplyResponder::new_async();
