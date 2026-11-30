@@ -250,7 +250,9 @@ pub fn run_as_erl_tool_with_bundle(
     daemon_cmd::run_as_erl_tool_with_bundle(tool, erl_flags, bundle, elixir_cli_startup)
 }
 
-/// Suppresses daemon banner notes on stdout during interactive tool launches.
+/// Marks this process as an interactive tool launch: daemon banner notes no
+/// longer print on stdout, stderr notes go through logging, and default
+/// tracing is quiet.
 #[cfg(feature = "beam-std")]
 #[doc(hidden)]
 pub fn mark_quiet_launcher() {
@@ -346,8 +348,14 @@ fn parse_shebang_args(script_path: &std::path::Path) -> Vec<String> {
         let Ok(line) = std::str::from_utf8(&buf) else {
             break;
         };
-        if let Some(args) = line.trim_end().strip_prefix("%%!") {
-            return args.split_whitespace().map(String::from).collect();
+        // The escript launcher splits on spaces only and stops at the newline.
+        if let Some(args) = line.strip_prefix("%%!") {
+            let args = args.strip_suffix('\n').unwrap_or(args);
+            return args
+                .split(' ')
+                .filter(|arg| !arg.is_empty())
+                .map(String::from)
+                .collect();
         }
     }
     Vec::new()
@@ -1052,7 +1060,7 @@ pub enum InspectWhat {
         #[arg(long)]
         json: bool,
     },
-    /// List the IFF chunks in a .beam file.
+    /// Summarize the chunks of a .beam file (counts, MD5).
     Chunks {
         /// Path to the .beam file.
         beam_file: PathBuf,
@@ -2073,72 +2081,105 @@ fn cmd_inspect(what: InspectWhat) -> ExitCode {
 }
 
 #[cfg(feature = "beam-std")]
-fn read_beam_container_bytes(beam_file: &Path) -> Result<Vec<u8>, String> {
-    let raw = std::fs::read(beam_file).map_err(|e| e.to_string())?;
-    if raw.starts_with(b"\x1f\x8b") {
-        use std::io::Read as _;
-        let mut decoder = flate2::read::MultiGzDecoder::new(raw.as_slice());
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-        Ok(out)
-    } else {
-        Ok(raw)
+fn read_beam_file(beam_file: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(beam_file).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format!("file not found: {}", beam_file.display())
+        } else {
+            format!("cannot read {}: {error}", beam_file.display())
+        }
+    })
+}
+
+/// Write an inspector's complete output to `out`, reporting a failed write
+/// (a closed pipe, a full disk) as an error instead of panicking.
+#[cfg(feature = "beam-std")]
+fn write_checked(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+#[cfg(feature = "beam-std")]
+fn print_report(text: &str) -> ExitCode {
+    match write_checked(&mut std::io::stdout().lock(), text) {
+        Ok(()) => ExitCode::from(EXIT_SUCCESS),
+        Err(error) => {
+            eprintln!("error: cannot write output: {error}");
+            ExitCode::from(EXIT_INTERNAL)
+        }
     }
+}
+
+/// Summarize a parsed container from its chunks alone, so a file that is
+/// structurally readable gets a summary even when it would not load.
+#[cfg(feature = "beam-std")]
+fn chunk_summary(parsed: &erly_beam::ParsedBeam<'_>) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let table_error = |error: erly_beam::BeamError| error.to_string();
+    let module = parsed.atoms().first().map_or("", |atom| atom.as_str());
+    let code = parsed
+        .chunk(b"Code")
+        .and_then(|chunk| chunk.data.get(16..20).map(<[u8]>::to_vec))
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map(u32::from_be_bytes)
+        .ok_or("Code chunk has no function count")?;
+    let mut out = String::new();
+    let _ = writeln!(out, "Module: {module}");
+    let _ = writeln!(
+        out,
+        "Atoms: {} atoms (AtU8/Atom chunk)",
+        parsed.atoms().len()
+    );
+    let _ = writeln!(out, "Code: {code} functions");
+    let _ = writeln!(
+        out,
+        "ExpT: {} exports",
+        parsed.exports().map_err(table_error)?.len()
+    );
+    let _ = writeln!(
+        out,
+        "ImpT: {} imports",
+        parsed.imports().map_err(table_error)?.len()
+    );
+    let locals = parsed.locals().map_err(table_error)?;
+    if !locals.is_empty() {
+        let _ = writeln!(out, "LocT: {} locals", locals.len());
+    }
+    if let Some(literals) = parsed.literals() {
+        let literals = literals.map_err(table_error)?;
+        if !literals.is_empty() {
+            let _ = writeln!(out, "LitT: {} literals", literals.len());
+        }
+    }
+    for (id, label) in [(b"Line", "Line"), (b"Attr", "Attr")] {
+        if parsed.chunk(id).is_some() {
+            let _ = writeln!(out, "{label}: present");
+        }
+    }
+    let _ = write!(out, "MD5: ");
+    for byte in parsed.module_md5() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out.push('\n');
+    Ok(out)
 }
 
 #[cfg(feature = "beam-std")]
 fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
-    if !beam_file.exists() {
-        eprintln!("error: file not found: {}", beam_file.display());
-        return ExitCode::from(EXIT_LOAD_ERROR);
-    }
-    let container = match read_beam_container_bytes(&beam_file) {
+    let raw = match read_beam_file(&beam_file) {
         Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("error: {e}");
+        Err(error) => {
+            eprintln!("error: {error}");
             return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
-    let parsed = match erly_beam::ParsedBeam::parse(&container) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(EXIT_LOAD_ERROR);
-        }
-    };
-    let atoms = dreamvm_core_word::AtomTable::with_bootstrap();
-    match dreamvm_core_code::beam_loader::load_beam_module(&container, &atoms) {
-        Ok(module) => {
-            let name = atoms.resolve(module.name_atom).unwrap_or_default();
-            println!("Module: {name}");
-            println!("Atoms: {} atoms (AtU8/Atom chunk)", parsed.atoms().len());
-            println!("Code: {} functions", module.functions.len());
-            println!("ExpT: {} exports", module.exports_table.len());
-            println!("ImpT: {} imports", module.imports_table.len());
-            if !module.locals_table.is_empty() {
-                println!("LocT: {} locals", module.locals_table.len());
-            }
-            if !module.lit_table_roots.is_empty() {
-                println!("LitT: {} literals", module.lit_table_roots.len());
-            }
-            if parsed.chunk(b"Line").is_some() {
-                println!("Line: present");
-            }
-            if parsed.chunk(b"Attr").is_some() {
-                println!("Attr: present");
-            }
-            println!(
-                "MD5: {}",
-                module
-                    .md5
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            );
-            ExitCode::from(EXIT_SUCCESS)
-        }
-        Err(e) => {
-            eprintln!("error: {e:?}");
+    let summary = erly_beam::ParsedBeam::parse(&raw)
+        .map_err(|error| error.to_string())
+        .and_then(|parsed| chunk_summary(&parsed));
+    match summary {
+        Ok(text) => print_report(&text),
+        Err(error) => {
+            eprintln!("error: {error}");
             ExitCode::from(EXIT_LOAD_ERROR)
         }
     }
@@ -2146,27 +2187,25 @@ fn cmd_inspect_chunks(beam_file: PathBuf) -> ExitCode {
 
 #[cfg(feature = "beam-std")]
 fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
-    if !beam_file.exists() {
-        eprintln!("error: file not found: {}", beam_file.display());
-        return ExitCode::from(EXIT_LOAD_ERROR);
-    }
-    let container = match read_beam_container_bytes(&beam_file) {
+    use std::fmt::Write as _;
+    let raw = match read_beam_file(&beam_file) {
         Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("error: {e}");
+        Err(error) => {
+            eprintln!("error: {error}");
             return ExitCode::from(EXIT_LOAD_ERROR);
         }
     };
-    match erly_beam::ParsedBeam::parse(&container) {
+    match erly_beam::ParsedBeam::parse(&raw) {
         Ok(parsed) => {
             if parsed.atom_encoding() == erly_beam::AtomEncoding::Latin1Obsolete {
                 eprintln!("error: obsolete Latin-1 Atom chunk");
                 return ExitCode::from(EXIT_LOAD_ERROR);
             }
+            let mut out = String::new();
             for (i, atom) in parsed.atoms().iter().enumerate() {
-                println!("{}: {}", i + 1, atom.as_str());
+                let _ = writeln!(out, "{}: {}", i + 1, atom.as_str());
             }
-            ExitCode::from(EXIT_SUCCESS)
+            print_report(&out)
         }
         Err(e) => {
             eprintln!("error: {e}");
@@ -2177,11 +2216,7 @@ fn cmd_inspect_atoms(beam_file: PathBuf) -> ExitCode {
 
 #[cfg(feature = "beam-std")]
 fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
-    if !beam_file.exists() {
-        eprintln!("error: file not found: {}", beam_file.display());
-        return ExitCode::from(EXIT_LOAD_ERROR);
-    }
-
+    use std::fmt::Write as _;
     let (module_name, function_name, arity) = match parse_mfa(mfa) {
         Ok(triple) => triple,
         Err(msg) => {
@@ -2190,7 +2225,7 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         }
     };
 
-    let raw = match std::fs::read(&beam_file) {
+    let raw = match read_beam_file(&beam_file) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
@@ -2207,6 +2242,15 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         }
     };
 
+    let loaded_name = atoms.resolve(module.name_atom).unwrap_or_default();
+    if loaded_name != module_name {
+        eprintln!(
+            "error: {} defines module `{loaded_name}`, not `{module_name}`",
+            beam_file.display()
+        );
+        return ExitCode::from(EXIT_LOAD_ERROR);
+    }
+
     let func = module.functions.iter().find(|f| {
         u32::from(f.arity) == arity
             && atoms
@@ -2222,7 +2266,7 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         return ExitCode::from(EXIT_LOAD_ERROR);
     };
 
-    println!("{module_name}:{function_name}/{arity}:");
+    let mut out = format!("{module_name}:{function_name}/{arity}:\n");
 
     let entry_offset = func.entry_pc as usize;
     let next_func_offset = module
@@ -2237,10 +2281,10 @@ fn cmd_inspect_ir(beam_file: PathBuf, mfa: &str) -> ExitCode {
         .iter()
         .enumerate()
     {
-        println!("  {:4}: {insn:?}", entry_offset + i);
+        let _ = writeln!(out, "  {:4}: {insn:?}", entry_offset + i);
     }
 
-    ExitCode::from(EXIT_SUCCESS)
+    print_report(&out)
 }
 
 #[cfg(all(test, feature = "beam-std"))]
@@ -2248,7 +2292,7 @@ mod unit_tests {
     use super::*;
 
     #[test]
-    fn compiled_runtime_uses_raw_archives_for_every_profile() {
+    fn compiled_runtime_uses_raw_archives_for_the_selected_profile() {
         let profile = if cfg!(feature = "embedded-elixir") {
             RuntimeProfile::Elixir
         } else if cfg!(feature = "embedded-otp") {
@@ -2609,6 +2653,14 @@ mod unit_tests {
             parse_shebang_args(&script),
             vec!["-escript", "main", "real_main", "+S3"]
         );
+    }
+
+    #[test]
+    fn parse_shebang_args_split_on_spaces_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("a.escript");
+        std::fs::write(&script, "#!/usr/bin/env escript\n%%!  -a\tb\u{a0}c   d \n").unwrap();
+        assert_eq!(parse_shebang_args(&script), vec!["-a\tb\u{a0}c", "d"]);
     }
 
     #[test]
@@ -3517,6 +3569,30 @@ mod unit_tests {
             help.lines().count() <= 40,
             "root help exceeds one screen:\n{help}"
         );
+    }
+
+    #[test]
+    fn inspect_write_failure_is_an_error_not_a_panic() {
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_checked(&mut Closed, "x").is_err());
+    }
+
+    #[test]
+    fn chunk_summary_reads_the_container_without_loading_code() {
+        let bytes = dreamvm_test_support::fixtures::fixture_bytes("factorial");
+        let parsed = erly_beam::ParsedBeam::parse(bytes).unwrap();
+        let summary = chunk_summary(&parsed).unwrap();
+        assert!(summary.starts_with("Module: factorial\n"), "{summary}");
+        assert!(summary.contains("\nExpT: "), "{summary}");
+        assert!(summary.lines().last().unwrap().starts_with("MD5: "));
     }
 
     #[test]

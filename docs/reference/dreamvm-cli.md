@@ -570,7 +570,8 @@ $ dreamvm inspect crashdump query --tier summary erl_crash.dump.cbor
 $ dreamvm inspect crashdump query --tier section --section incidents --max-items 20 erl_crash.dump.cbor
 ```
 
-- **`chunks` / `atoms` / `ir`:** Summarizes `.beam` IFF chunks, prints its atom
+- **`chunks` / `atoms` / `ir`:** Summarizes `.beam` chunks (counts and MD5, read
+  from the container without loading code), prints its atom
   table, or lowers one function into DREAM's instruction representation.
 - **`rustler-compatibility`:** Read-only inventory run against an assembled
   application executable (`./build/my_app inspect rustler-compatibility`, or
