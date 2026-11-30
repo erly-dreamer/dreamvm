@@ -190,11 +190,11 @@ fn collect_matching(
     suffix: &str,
     out: &mut Vec<String>,
 ) -> Result<(), String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(()),
-    };
-    for entry in entries.filter_map(Result::ok) {
+    // A directory that cannot be listed is an error, not an empty one: the
+    // inventory it feeds is published as coverage.
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let path = entry.path();
         if path.is_dir() {
             // `_data` directories hold a suite's fixtures, including

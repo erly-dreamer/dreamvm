@@ -77,13 +77,16 @@ pub(crate) struct SuiteStatus {
 ///
 /// `--check` regenerates into memory and fails on any difference, which is what
 /// the integrity tier runs: a stale page is then a gate failure rather than
-/// something a reader has to notice.
+/// something a reader has to notice. A generated page whose corpus no longer
+/// has any baseline counts as stale too; regenerating without a corpus
+/// argument deletes it. A page without its generated header is never
+/// rewritten or deleted.
 pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), String> {
     let root = workspace_root()?;
     // Coverage belongs on the page, not only behind a command. The count of
     // suites WITHOUT a baseline is the number most easily lost track of, and a
     // page that reports only what has been run overstates what is known.
-    let candidates = candidate_suites(&root).unwrap_or_default();
+    let candidates = candidate_suites(&root)?;
     let mut by_project: BTreeMap<String, Vec<SuiteStatus>> = BTreeMap::new();
     for suite in baselined_suites(&root)? {
         let status = read_suite_status(&root, &suite)?;
@@ -93,45 +96,33 @@ pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), S
             .push(status);
     }
 
-    let mut stale = Vec::new();
-    let mut matched = false;
+    // `--check` deliberately ignores the filter: the integrity tier asks
+    // whether ANY page has drifted, and a narrowed check that passes says
+    // nothing about the pages it skipped.
+    let mut pages: BTreeMap<String, String> = BTreeMap::new();
     for (project, mut suites) in by_project {
-        // `--check` deliberately ignores the filter: the integrity tier asks
-        // whether ANY page has drifted, and a narrowed check that passes says
-        // nothing about the pages it skipped.
         if !check && only.is_some_and(|wanted| wanted != project) {
             continue;
         }
-        matched = true;
         suites.sort_by(|a, b| a.path.cmp(&b.path));
-        let available = candidates.get(&project).map_or(0, Vec::len);
+        // A corpus with committed baselines but no inventory is one whose
+        // source could not be listed. Rendering it as zero candidates would
+        // publish a coverage number nobody measured.
+        let available = candidates.get(&project).map(Vec::len).ok_or_else(|| {
+            format!(
+                "corpus {project} has committed baselines but no suite inventory; its source \
+                 could not be materialized"
+            )
+        })?;
         let rendered = render_status(&project, &suites, available);
-        let path = root.join(STATUS_DIR).join(format!("{project}.md"));
-        let current = std::fs::read_to_string(&path).unwrap_or_default();
-        if current == rendered {
-            continue;
-        }
-        if check {
-            stale.push(path.display().to_string());
-        } else {
-            // A new corpus's first page lands in a directory that may not
-            // exist yet -- the tier admits projects by manifest entry, and
-            // nothing else creates this.
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("creating {}: {e}", parent.display()))?;
-            }
-            std::fs::write(&path, &rendered)
-                .map_err(|e| format!("writing {}: {e}", path.display()))?;
-            eprintln!("corpus status: wrote {}", path.display());
-        }
+        pages.insert(project, rendered);
     }
 
     // A filter that names no corpus is a typo, and silently doing nothing is
-    // the worst answer to one -- the caller believes a page was regenerated.
+    // the worst answer to one: the caller believes a page was regenerated.
     if let Some(wanted) = only
         && !check
-        && !matched
+        && pages.is_empty()
     {
         return Err(format!(
             "no corpus named {wanted:?} has a baseline; pass one of the corpora under \
@@ -139,6 +130,9 @@ pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), S
         ));
     }
 
+    // A narrowed regeneration leaves orphaned pages alone; the full one and
+    // the check own the whole directory.
+    let stale = publish_status_pages(&root.join(STATUS_DIR), &pages, check, only.is_none())?;
     if stale.is_empty() {
         if check {
             eprintln!("corpus status: generated pages are current -- ok");
@@ -149,18 +143,126 @@ pub(crate) fn cmd_corpus_status(check: bool, only: Option<&str>) -> Result<(), S
     // argument still regenerates all of them.
     let fixes: Vec<String> = stale
         .iter()
-        .map(|path| {
-            let project = std::path::Path::new(path).file_stem().map_or_else(
-                || "<corpus>".to_owned(),
-                |stem| stem.to_string_lossy().into(),
-            );
-            format!("{path}\n      cargo xtask corpus-status {project}")
-        })
+        .map(|(path, fix)| format!("{path}\n      {fix}"))
         .collect();
     Err(format!(
         "generated corpus status pages are stale:\n  {}",
         fixes.join("\n  ")
     ))
+}
+
+/// The header line every generated page for `project` opens with, after its
+/// title and a blank line.
+fn generated_header(project: &str) -> String {
+    format!("**Generated by `cargo xtask corpus-status {project}`: do not edit.**")
+}
+
+/// Whether `text` is this command's page for `project`: its third line, the
+/// one after the title and a blank line, starts with that project's generated
+/// header. A hand-written page in the same directory, even one that quotes
+/// the header somewhere, is never rewritten or deleted.
+fn is_generated_page(text: &str, project: &str) -> bool {
+    text.lines()
+        .nth(2)
+        .is_some_and(|line| line.starts_with(&generated_header(project)))
+}
+
+/// Bring the generated pages under `dir` in line with `pages` (project to
+/// rendered text), or with `check` only report what differs.
+///
+/// Returns each stale page with the narrowest command that fixes it. With
+/// `prune_orphans`, a generated page whose project is not in `pages` is stale
+/// (under `check`) or deleted. An existing page at a project's filename that
+/// is not this command's is an error in both modes.
+pub(super) fn publish_status_pages(
+    dir: &Path,
+    pages: &BTreeMap<String, String>,
+    check: bool,
+    prune_orphans: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let mut stale = Vec::new();
+    for (project, rendered) in pages {
+        let path = dir.join(format!("{project}.md"));
+        let current = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        if current.as_ref() == Some(rendered) {
+            continue;
+        }
+        if let Some(current) = &current
+            && !is_generated_page(current, project)
+        {
+            return Err(format!(
+                "{} is not a generated page (it lacks the `cargo xtask corpus-status \
+                 {project}` header); move it before regenerating",
+                path.display()
+            ));
+        }
+        if check {
+            stale.push((
+                path.display().to_string(),
+                format!("cargo xtask corpus-status {project}"),
+            ));
+        } else {
+            // A new corpus's first page lands in a directory that may not
+            // exist yet: the tier admits projects by manifest entry, and
+            // nothing else creates this.
+            std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+            std::fs::write(&path, rendered)
+                .map_err(|e| format!("writing {}: {e}", path.display()))?;
+            eprintln!("corpus status: wrote {}", path.display());
+        }
+    }
+    if !prune_orphans {
+        return Ok(stale);
+    }
+
+    // A generated page whose corpus has no baselines left is visited by
+    // nothing above, so it would otherwise stay published forever.
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stale),
+        Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+    };
+    let mut orphans = Vec::new();
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("reading {}: {e}", dir.display()))?
+            .path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if pages.contains_key(stem) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("reading {}: {e}", path.display()))?;
+        if is_generated_page(&text, stem) {
+            orphans.push(path);
+        }
+    }
+    orphans.sort();
+    for path in orphans {
+        if check {
+            stale.push((
+                path.display().to_string(),
+                "cargo xtask corpus-status   (its corpus has no baselines; this deletes it)"
+                    .to_owned(),
+            ));
+        } else {
+            std::fs::remove_file(&path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+            eprintln!(
+                "corpus status: removed {} (its corpus has no baselines)",
+                path.display()
+            );
+        }
+    }
+    Ok(stale)
 }
 
 fn read_suite_status(root: &Path, suite: &SuiteId) -> Result<SuiteStatus, String> {
@@ -289,10 +391,11 @@ pub(crate) fn render_status(project: &str, suites: &[SuiteStatus], available: us
     // baseline in the repo to rewrite one file. Note the hyphen: `corpus
     // status` with a space is a different (and unrecognised) subcommand.
     out.push_str(&format!(
-        "**Generated by `cargo xtask corpus-status {project}`: do not edit.** The source of \
+        "{} The source of \
          truth is the\nper-case baselines under \
          `crates/dreamvm-cli/tests/oracles/corpus/{project}/`, and the integrity\ntier fails \
-         when this page drifts from them.\n\n"
+         when this page drifts from them.\n\n",
+        generated_header(project)
     ));
     out.push_str(&format!(
         "Each suite below is {label}'s **own** test suite, run unmodified on both C BEAM and\n\

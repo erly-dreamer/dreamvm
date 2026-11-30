@@ -13,7 +13,7 @@ use super::harvest::{
 };
 use super::inventory::engine_case_asymmetry;
 use super::run::{DRIVER, Engine, driver_verdict, included_headers, qualified_modules};
-use super::status::{SuiteStatus, render_status, suite_status};
+use super::status::{SuiteStatus, publish_status_pages, render_status, suite_status};
 
 fn provenance() -> BaselineProvenance {
     BaselineProvenance {
@@ -1146,5 +1146,58 @@ fn run_corpus_slave_cookie_control(engine: Engine) {
     assert!(
         stdout.contains("ct_result|complete|{1,0,{0,0}}"),
         "{label}: {stdout}\n{stderr}"
+    );
+}
+
+/// A full regeneration rewrites a stale generated page and deletes one whose
+/// corpus has no baselines, but leaves a hand-written page alone even when it
+/// quotes a generated header, and refuses to overwrite a hand-written page
+/// that sits at a corpus's filename.
+#[test]
+fn status_publishing_touches_only_generated_pages() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let page = |name: &str| dir.path().join(format!("{name}.md"));
+    std::fs::write(page("kept"), render_status("kept", &[], 7)).expect("write");
+    std::fs::write(page("gone"), render_status("gone", &[], 0)).expect("write");
+    let quoting = format!(
+        "# Notes\n\nHand-written. The generated pages open with:\n\n{}\n",
+        render_status("notes", &[], 0)
+    );
+    std::fs::write(page("notes"), &quoting).expect("write");
+
+    let pages: BTreeMap<String, String> =
+        [("kept".to_owned(), render_status("kept", &[], 0))].into();
+
+    let stale = publish_status_pages(dir.path(), &pages, true, true).expect("check");
+    let mut named: Vec<String> = stale.into_iter().map(|(path, _)| path).collect();
+    named.sort();
+    assert_eq!(
+        named,
+        [page("gone"), page("kept")].map(|p| p.display().to_string())
+    );
+
+    publish_status_pages(dir.path(), &pages, false, true).expect("write");
+    assert_eq!(
+        std::fs::read_to_string(page("kept")).expect("read"),
+        pages["kept"]
+    );
+    assert!(
+        !page("gone").exists(),
+        "an orphaned generated page is removed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(page("notes")).expect("read"),
+        quoting,
+        "a hand-written page is never deleted"
+    );
+
+    let claimed: BTreeMap<String, String> =
+        [("notes".to_owned(), render_status("notes", &[], 0))].into();
+    let err = publish_status_pages(dir.path(), &claimed, false, false)
+        .expect_err("a hand-written page must not be overwritten");
+    assert!(err.contains("is not a generated page"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(page("notes")).expect("read"),
+        quoting
     );
 }

@@ -572,7 +572,8 @@ pub(crate) fn usage() {
     );
     eprintln!(
         "  corpus-status [CORPUS|--check]  regenerate the per-corpus status pages under \
-         docs/reference/conformance/; with a corpus name, only that one"
+         docs/reference/conformance/ and delete generated pages whose corpus has no \
+         baselines; with a corpus name, only that one page"
     );
     eprintln!("  corpus-coverage [--check]  every corpus suite has a committed baseline");
     eprintln!(
