@@ -1286,12 +1286,13 @@ fn run_elixir_suite(
 /// genuinely contain no tests, or the engine may have died before printing
 /// anything. Those want opposite treatment, so the distinction is taken from
 /// ExUnit's own summary rather than inferred from the absence of output.
-/// `changelog_test.exs` is the real case: its whole body doctests a markdown
-/// file outside the test tree, so against this corpus it defines nothing.
+/// `changelog_test.exs` is the real case: its whole body doctests the
+/// repository's `CHANGELOG.md`, which holds no doctest prompts, so it defines
+/// nothing.
 ///
 /// Recording it matters more than the one file. A suite that legitimately
 /// defines no cases is a MEASUREMENT, and keeping it turns a later change into
-/// a visible diff: if that markdown arrives and the oracle starts producing
+/// a visible diff: if doctest prompts are added and the oracle starts producing
 /// thirty tests, the re-record says so instead of the suite quietly appearing.
 fn exunit_reported_zero_tests(text: &str) -> bool {
     text.lines().any(|line| {
