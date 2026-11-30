@@ -134,6 +134,11 @@ fn seq_trace_events_carry_the_token_timestamp() {
 }
 
 #[test]
+fn receive_trace_keeps_a_large_match_spec_message() {
+    assert_holds("receive_trace_large_message");
+}
+
+#[test]
 fn system_architecture_names_the_build_target() {
     let otp = run_on_otp("system_architecture");
     let (sim, result) = run_on_dream("system_architecture");

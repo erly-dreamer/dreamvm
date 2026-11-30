@@ -97,11 +97,13 @@ pub struct EventPatterns {
     pub receive: EventPattern,
 }
 
-/// Backpressure-safe trace session queue budget (`#{budget => {max_queue, N}}`).
+/// Trace session queue budget (`#{budget => {max_queue, N}}`).
 ///
-/// `max_queue: None` preserves OTP's default unbounded tracer queue;
-/// `Some(n)` enforces a hard tracer mailbox depth cap (`n >= 1`) and tracks
-/// overflow drops atomically with zero lock contention on hot emit paths.
+/// `max_queue: None` keeps OTP's unbounded tracer queue. With `Some(n)`
+/// (`n >= 1`), a session's event for a local process tracer is dropped and
+/// counted when the tracer's queue, as sampled before the event is staged,
+/// already holds `n` messages. The bound is approximate: events that other
+/// schedulers stage at the same time are not reserved against it.
 #[derive(Clone, Debug)]
 pub struct TraceSessionBudget {
     pub max_queue: Option<u64>,
@@ -729,7 +731,10 @@ pub struct TraceDeliveredBarrier {
 }
 
 impl TraceDeliveredBarrier {
+    /// A barrier `schedulers` (at least one) acknowledge before `reply` goes
+    /// to `requester`.
     pub fn new(schedulers: u32, requester: RawWord, reply: DetachedTerm) -> Arc<Self> {
+        debug_assert!(schedulers > 0, "a barrier needs a participant");
         Arc::new(Self {
             remaining: AtomicU32::new(schedulers),
             requester,
@@ -738,8 +743,11 @@ impl TraceDeliveredBarrier {
     }
 
     /// Records one scheduler's acknowledgement; the last returns the reply.
+    /// Each of the `schedulers` the barrier was made for acknowledges once.
     pub fn acknowledge(&self) -> Option<DetachedTerm> {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let before = self.remaining.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(before > 0, "more acknowledgements than schedulers");
+        if before == 1 {
             self.reply.lock().unwrap_or_else(|e| e.into_inner()).take()
         } else {
             None

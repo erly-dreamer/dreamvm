@@ -149,6 +149,14 @@ fn emulator_reports_fall_back_from_an_exited_system_logger() {
 }
 
 #[test]
+fn receive_trace_budget_counts_staged_events() {
+    let mut sim = sim();
+    let pid = sim.spawn_beam_mfa(MODULE, "receive_trace_budget", &[]);
+    sim.run_until_quiescent(1_000, 100);
+    assert_true(&sim, pid);
+}
+
+#[test]
 fn debugger_text_limit_matches_for_binary_and_charlist() {
     let mut sim = sim();
     let pid = sim.spawn_beam_mfa(MODULE, "debug_labels", &[]);

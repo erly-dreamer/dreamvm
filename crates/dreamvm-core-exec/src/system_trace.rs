@@ -611,18 +611,17 @@ pub(crate) fn report_long_schedule(
 /// Points `mailbox`'s `long_message_queue` watch at the current limits, as a
 /// process scheduled in re-reads them (`erts_schedule`, erl_process.c).
 pub(crate) fn watch_message_queue(dir: &PidSlotDirectory, mailbox: &mut MailboxQueue) {
-    let generation = dir.monitor_flags.generation();
-    if mailbox.msgq_watch_generation() == Some(generation) {
+    if mailbox.msgq_watch_generation() == Some(dir.monitor_flags.generation()) {
         return;
     }
-    let limits = dir
-        .trace_registry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .long_message_queue_limits();
-    mailbox
-        .msgq_watch()
-        .reread(generation, dir.monitor_flags.msgq_epoch(), &limits);
+    // Settings are published under the registry lock, so the limits, the
+    // generation and the epoch read under it belong to one publication.
+    let registry = dir.trace_registry.lock().unwrap_or_else(|e| e.into_inner());
+    let limits = registry.long_message_queue_limits();
+    let generation = dir.monitor_flags.generation();
+    let epoch = dir.monitor_flags.msgq_epoch();
+    drop(registry);
+    mailbox.msgq_watch().reread(generation, epoch, &limits);
 }
 
 /// Reports `pid`'s `long_message_queue` crossings to the sessions they were for,

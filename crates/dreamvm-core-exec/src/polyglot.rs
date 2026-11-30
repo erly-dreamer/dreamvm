@@ -203,6 +203,7 @@ fn trace_home_sends(
             actor.exec.cold_suspended.as_deref(),
             atoms,
             dir,
+            events,
             actor.hot.pid,
             to,
             msg,

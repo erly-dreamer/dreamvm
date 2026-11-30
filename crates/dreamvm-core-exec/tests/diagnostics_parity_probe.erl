@@ -4,7 +4,8 @@
 %% on the pinned OTP.
 -export([error_args/0, backtrace_depth_cap/0, ets_count/0, system_version/0,
          system_architecture/0, system_logger_readback/0,
-         trace_modifiers_keep_tracer/0, seq_trace_timestamps/0]).
+         trace_modifiers_keep_tracer/0, seq_trace_timestamps/0,
+         receive_trace_large_message/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -162,3 +163,29 @@ insert(X, []) -> [X];
 insert(X, [X | _] = L) -> L;
 insert(X, [H | T]) when X > H -> [H | insert(X, T)];
 insert(X, L) -> [X | L].
+
+%% A receive match spec's `{message, X}` keeps a term too large for the
+%% space reserved for its evaluation.
+receive_trace_large_message() ->
+    Big = seq(3000),
+    Self = self(),
+    Tracer = spawn(fun() -> forward(Self) end),
+    P = spawn(fun() -> receive go -> self() ! hi, receive hi -> ok end end end),
+    _ = erlang:trace_pattern('receive', [{['_', '_', hi], [], [{message, Big}]}], []),
+    1 = erlang:trace(P, true, ['receive', {tracer, Tracer}]),
+    P ! go,
+    Big = receive_extra(P),
+    _ = erlang:trace_pattern('receive', true, []),
+    exit(Tracer, kill),
+    true.
+
+receive_extra(P) ->
+    receive
+        {event, {trace, P, 'receive', hi, Extra}} -> Extra;
+        {event, {trace, P, 'receive', hi}} -> no_extra;
+        {event, _} -> receive_extra(P)
+    after 2000 -> timeout
+    end.
+
+seq(0) -> [];
+seq(N) -> seq(N - 1) ++ [N].

@@ -7,7 +7,7 @@
          inspect_foreign_telemetry/1, wait/0, fault_with_pid/0,
          port_command_force_live_pid/0, exits/0,
          context_round_trip/0, arm_context_options/0, incident_lookup/0,
-         system_logger_fallback/0]).
+         system_logger_fallback/0, receive_trace_budget/0]).
 -compile({no_inline, [id/1]}).
 
 id(X) -> X.
@@ -178,4 +178,18 @@ system_logger_fallback() ->
     receive {'DOWN', Ref, process, Pid, _} -> ok end,
     receive {log, error, _, _, #{pid := Pid}} -> ok after 1000 -> error(no_report) end,
     logger = erlang:system_info(system_logger),
+    true.
+
+%% A session budget counts the receive events a turn has already staged for
+%% its tracer: with room for one, the second self-send's event is dropped.
+receive_trace_budget() ->
+    Tracer = spawn(fun Sink() -> receive _ -> Sink() end end),
+    Session = erts_internal:trace_session_create(budget_probe, Tracer,
+                                                 #{budget => {max_queue, 1}}),
+    1 = erts_internal:trace(Session, self(), true, ['receive']),
+    self() ! a,
+    self() ! b,
+    receive a -> ok end,
+    receive b -> ok end,
+    {dropped, 1} = erts_internal:trace_info(Session, trace, dropped),
     true.

@@ -178,8 +178,10 @@ pub fn build_exit_trace_detached(
 /// Process-scoped `running_ports` trace flag bit (unused in `actor_trace_flags`).
 const TF_RUNNING_PORTS: u32 = 1 << 19;
 
-/// Checks a dynamic session's `#{budget => {max_queue, N}}` backpressure cap
-/// before enqueueing a trace message to a local process tracer.
+/// Checks a dynamic session's `#{budget => {max_queue, N}}` cap before a trace
+/// message to a local process tracer is staged: the tracer's sampled queue plus
+/// the `events` this turn already staged for it. Legacy-session events and
+/// port or tracer-module destinations are not budgeted.
 pub(crate) fn admit_trace_deliver(
     dir: &dreamvm_core_actor::PidSlotDirectory,
     events: &[KernelTurnEvent],
@@ -2130,8 +2132,7 @@ impl Host for EventTraceHost<'_> {
 
 /// Runs a message-event match spec over `args` for a process between turns: `None`
 /// when it does not match, otherwise the `{message, X}` term to append, if any.
-/// Young space is reserved first so the evaluation does not spill; if it still does,
-/// the event keeps no `{message, X}` term.
+/// A term the evaluation spilled past young space is moved onto `heap`.
 pub fn eval_event_ms_on_heap(
     heap: &mut RegionOwner,
     atoms: &AtomTable,
@@ -2148,21 +2149,26 @@ pub fn eval_event_ms_on_heap(
         heap.young_top = idx + 2;
         list = RawWord::direct(dreamvm_core_word::TAG_CONS, SPACE_YOUNG, idx);
     }
+    let from = heap.young_top;
     let (outcome, ov) = heap.with_heap_mut(|h| spec.evaluate(list, h, Some(atoms), process))?;
-    let message = if ov.is_some() { None } else { outcome.message };
+    let mut message = outcome.message;
+    if let (Some(ov), Some(word)) = (ov, message.as_mut()) {
+        heap.absorb_overflow(ov, from, core::slice::from_mut(word));
+    }
     outcome.matched.then_some(message)
 }
 
 /// `trace_send` (`erl_trace.c`) for a message a Rust home sent between BEAM
 /// turns: `{trace, Pid, send, Msg, To}`, or `send_to_non_existing_process`
 /// when `To` is a local pid that does not exist. Returns each event with its
-/// tracer.
+/// tracer; a session's queue budget counts the `staged` events not yet sent.
 #[allow(clippy::too_many_arguments)]
 pub fn build_send_trace(
     heap: &mut RegionOwner,
     cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
     atoms: &AtomTable,
     dir: &dreamvm_core_actor::PidSlotDirectory,
+    staged: &[KernelTurnEvent],
     pid: RawWord,
     to: RawWord,
     msg_word: RawWord,
@@ -2198,6 +2204,9 @@ pub fn build_send_trace(
                 }
             }
         };
+        if !admit_trace_deliver(dir, staged, session, tracer) {
+            continue;
+        }
         let mut fields = vec![RawWord::atom(op), msg_word, to];
         fields.extend(extra);
         let det = build_trace_detached_on_owner(heap, atoms, pid, flags, &fields);
@@ -2207,14 +2216,16 @@ pub fn build_send_trace(
 }
 
 /// `trace_receive` (`erl_trace.c`): `{trace, Pid, 'receive', Msg}` as a message
-/// enters the queue of a process traced with `'receive'`. Returns the event and its
-/// tracer, or `None` when the process is not receive-traced.
+/// enters the queue of a process traced with `'receive'`. Returns each event with
+/// its tracer, none when no session receive-traces the process; a session's
+/// queue budget counts the `staged` events not yet sent.
 #[allow(clippy::too_many_arguments)]
 pub fn build_receive_trace(
     heap: &mut RegionOwner,
     cold: Option<&dreamvm_core_actor::ColdSuspendedState>,
     atoms: &AtomTable,
     dir: &dreamvm_core_actor::PidSlotDirectory,
+    staged: &[KernelTurnEvent],
     pid: RawWord,
     sender: RawWord,
     msg_word: RawWord,
@@ -2259,7 +2270,7 @@ pub fn build_receive_trace(
                 }
             }
         };
-        if !admit_trace_deliver(dir, &[], session, tracer) {
+        if !admit_trace_deliver(dir, staged, session, tracer) {
             continue;
         }
         let mut fields = vec![RawWord::atom(atoms.intern("receive")), msg_word];
