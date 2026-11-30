@@ -260,24 +260,27 @@ run_cached_elixir(RawFlags, PlainBins, EvalSpec) ->
     case EvalSpec of
         none ->
             'Elixir.Kernel.CLI':main(init:get_plain_arguments());
-        {cached_eval, ModAtom, BeamBin, PostArgvBins, FinalPathBin} ->
+        {cached_eval, ModAtom, BeamBin, PostArgvBins, ExprBin, TmpPathBin, FinalPathBin} ->
             case code:load_binary(ModAtom, "nofile", BeamBin) of
                 {module, ModAtom} ->
                     run_cached_eval_module(ModAtom, PostArgvBins);
                 {error, _} ->
-                    %% Drop the refused entry so the next run compiles a
-                    %% fresh one instead of refusing the same file again.
-                    _ = file:delete(b2s(FinalPathBin)),
-                    'Elixir.Kernel.CLI':main(init:get_plain_arguments())
+                    %% Replace the refused entry through the atomic publish
+                    %% path. Another run may already have replaced the name
+                    %% this run read, so it is never unlinked here.
+                    compile_and_cache_eval(ExprBin, ModAtom, PostArgvBins, TmpPathBin, FinalPathBin)
             end;
         {compile_and_cache_eval, ExprBin, ModAtom, PostArgvBins, TmpPathBin, FinalPathBin} ->
-            case try_compile_eval_module(ExprBin, ModAtom) of
-                {ok, BeamBin} ->
-                    _ = write_eval_cache_file(TmpPathBin, FinalPathBin, BeamBin),
-                    run_cached_eval_module(ModAtom, PostArgvBins);
-                fallback ->
-                    'Elixir.Kernel.CLI':main(init:get_plain_arguments())
-            end
+            compile_and_cache_eval(ExprBin, ModAtom, PostArgvBins, TmpPathBin, FinalPathBin)
+    end.
+
+compile_and_cache_eval(ExprBin, ModAtom, PostArgvBins, TmpPathBin, FinalPathBin) ->
+    case try_compile_eval_module(ExprBin, ModAtom) of
+        {ok, BeamBin} ->
+            _ = write_eval_cache_file(TmpPathBin, FinalPathBin, BeamBin),
+            run_cached_eval_module(ModAtom, PostArgvBins);
+        fallback ->
+            'Elixir.Kernel.CLI':main(init:get_plain_arguments())
     end.
 
 run_cached_eval_module(ModAtom, PostArgvBins) ->
@@ -333,9 +336,9 @@ wants_stdin_cooked([{noinput, _} | Rest], _Acc) ->
 wants_stdin_cooked([_ | Rest], Acc) ->
     wants_stdin_cooked(Rest, Acc).
 
-write_eval_cache_file(TmpPathBin, FinalPathBin, BeamBin) ->
-    TmpPath = b2s(TmpPathBin),
-    FinalPath = b2s(FinalPathBin),
+%% The paths arrive as the cache directory's native bytes; binary file names
+%% reach the file system unchanged, whatever their encoding.
+write_eval_cache_file(TmpPath, FinalPath, BeamBin) ->
     case file:write_file(TmpPath, BeamBin, [raw]) of
         ok ->
             case file:rename(TmpPath, FinalPath) of

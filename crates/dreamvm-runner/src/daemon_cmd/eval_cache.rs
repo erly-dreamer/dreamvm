@@ -20,11 +20,14 @@ const MAX_EVAL_CACHE_ENTRIES: usize = 128;
 
 pub(super) enum EvalCachePlan {
     None,
+    /// A cached module. If the VM refuses to load it, the boot module
+    /// compiles `expr` again and publishes it through `tmp_path`.
     Hit {
         mod_atom: String,
         beam_bytes: Vec<u8>,
         post_argv: Vec<String>,
-        /// Removed by the boot module when the VM refuses the cached module.
+        expr: String,
+        tmp_path: PathBuf,
         final_path: PathBuf,
     },
     CompileAndCache {
@@ -99,15 +102,11 @@ fn plan_in_cache_dir(cache_dir: &Path, key: &str, expr: &str, rest: &[String]) -
     if ensure_private_dir(cache_dir).is_err() {
         return EvalCachePlan::None;
     }
-    // The boot module spells file names as Unicode text, so a directory it
-    // cannot spell would make its writes and deletes miss the file read here.
-    if cache_dir.to_str().is_none() {
-        return EvalCachePlan::None;
-    }
 
     let mod_atom = format!("Elixir.DreamVM.EvalCache.{key}");
     let final_path = cache_dir.join(format!("{key}.beam"));
     let post_argv: Vec<String> = rest.to_vec();
+    let tmp_path = || next_unique_tmp_path(cache_dir, &format!("{key}.beam"));
 
     if let Ok(bytes) = fs::read(&final_path) {
         if bytes.starts_with(b"FOR1") && bytes.len() >= 16 {
@@ -115,6 +114,8 @@ fn plan_in_cache_dir(cache_dir: &Path, key: &str, expr: &str, rest: &[String]) -
                 mod_atom,
                 beam_bytes: bytes,
                 post_argv,
+                expr: expr.to_owned(),
+                tmp_path: tmp_path(),
                 final_path,
             };
         }
@@ -129,16 +130,17 @@ fn plan_in_cache_dir(cache_dir: &Path, key: &str, expr: &str, rest: &[String]) -
     }
     let _ = fs::remove_file(&seen_path);
     enforce_bounded_cache(cache_dir, "beam", MAX_EVAL_CACHE_ENTRIES, Some(&final_path));
-    let tmp_path = next_unique_tmp_path(cache_dir, &format!("{key}.beam"));
     EvalCachePlan::CompileAndCache {
         expr: expr.to_owned(),
         mod_atom,
         post_argv,
-        tmp_path,
+        tmp_path: tmp_path(),
         final_path,
     }
 }
 
+/// The boot module passes these bytes to the file calls unchanged, so any
+/// native path, Unicode or not, names the same file on both sides.
 fn path_to_etf(path: PathBuf) -> EtfTerm {
     EtfTerm::Binary(path.into_os_string().into_encoded_bytes())
 }
@@ -150,6 +152,8 @@ pub(super) fn eval_plan_to_etf(plan: EvalCachePlan) -> EtfTerm {
             mod_atom,
             beam_bytes,
             post_argv,
+            expr,
+            tmp_path,
             final_path,
         } => {
             let ma =
@@ -159,6 +163,8 @@ pub(super) fn eval_plan_to_etf(plan: EvalCachePlan) -> EtfTerm {
                 EtfTerm::Atom(ma),
                 EtfTerm::Binary(beam_bytes),
                 plain_args_to_etf(&post_argv),
+                EtfTerm::Binary(expr.into_bytes()),
+                path_to_etf(tmp_path),
                 path_to_etf(final_path),
             ])
         }
@@ -223,15 +229,23 @@ mod tests {
     }
 
     #[test]
-    fn a_private_cache_directory_hits_and_names_the_entry_to_retire() {
+    fn a_private_cache_directory_hits_and_names_the_entry_to_replace() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("u1");
         fs::create_dir(&dir).expect("cache dir");
         fs::write(dir.join("k.beam"), framed_module()).expect("cached module");
 
-        let EvalCachePlan::Hit { final_path, .. } = plan_in_cache_dir(&dir, "k", "1", &[]) else {
+        let EvalCachePlan::Hit {
+            expr,
+            tmp_path,
+            final_path,
+            ..
+        } = plan_in_cache_dir(&dir, "k", "1", &[])
+        else {
             panic!("a framed entry in a private directory is a hit");
         };
+        assert_eq!(expr, "1");
+        assert_eq!(tmp_path.parent(), Some(dir.as_path()));
         assert_eq!(final_path, dir.join("k.beam"));
     }
 
@@ -249,6 +263,30 @@ mod tests {
             plan_in_cache_dir(&link, "k", "1", &[]),
             EvalCachePlan::None
         ));
+    }
+
+    /// The boot module writes, renames and deletes with the exact bytes it
+    /// receives, so a directory that is not Unicode text stays cacheable.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_directory_that_is_not_unicode_keeps_its_native_bytes() {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join(std::ffi::OsStr::from_bytes(b"u-\xff"));
+        assert!(matches!(
+            plan_in_cache_dir(&dir, "k", "1", &[]),
+            EvalCachePlan::None
+        ));
+        let plan = plan_in_cache_dir(&dir, "k", "1", &[]);
+        let EvalCachePlan::CompileAndCache { final_path, .. } = &plan else {
+            panic!("the second sighting compiles and publishes");
+        };
+        let expected = final_path.clone().into_os_string().into_vec();
+        let EtfTerm::Tuple(fields) = &eval_plan_to_etf(plan) else {
+            panic!("a publication plan is a tuple");
+        };
+        assert_eq!(fields.last(), Some(&EtfTerm::Binary(expected)));
     }
 
     #[test]

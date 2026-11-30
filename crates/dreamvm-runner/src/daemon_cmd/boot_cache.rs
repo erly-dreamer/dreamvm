@@ -632,14 +632,19 @@ pub(super) fn try_load_cached_snapshot(
     }
 }
 
-pub(super) fn store_cached_snapshot(
-    cache_dir: &Path,
-    snap_path: &Path,
-    image: &PrevalidatedBootImage,
-) {
-    let bytes = image.to_bytes();
+/// Persist encoded snapshot `bytes`. Pruning deletes files, so the directory
+/// must pass the private-directory check before either step.
+pub(super) fn store_cached_snapshot(cache_dir: &Path, snap_path: &Path, bytes: &[u8]) {
+    if let Err(err) = ensure_private_dir(cache_dir) {
+        tracing::debug!(
+            path = %cache_dir.display(),
+            error = %err,
+            "not persisting a boot cache snapshot outside a private directory"
+        );
+        return;
+    }
     enforce_bounded_cache(cache_dir, "snap", MAX_BOOT_CACHE_ENTRIES, Some(snap_path));
-    if let Err(err) = write_bytes_atomic(cache_dir, snap_path, &bytes) {
+    if let Err(err) = write_bytes_atomic(cache_dir, snap_path, bytes) {
         tracing::debug!(
             path = %snap_path.display(),
             error = %err,
@@ -884,5 +889,15 @@ mod tests {
             real.join("planted.snap").exists(),
             "a directory that fails custody is not read or modified"
         );
+
+        // Storing a fresh snapshot there neither prunes nor publishes.
+        for index in 0..=MAX_BOOT_CACHE_ENTRIES {
+            fs::write(real.join(format!("other-{index}.snap")), b"x").expect("unrelated snap");
+        }
+        store_cached_snapshot(&link, &link.join("fresh.snap"), b"snapshot");
+        for index in 0..=MAX_BOOT_CACHE_ENTRIES {
+            assert!(real.join(format!("other-{index}.snap")).exists());
+        }
+        assert!(!real.join("fresh.snap").exists());
     }
 }
