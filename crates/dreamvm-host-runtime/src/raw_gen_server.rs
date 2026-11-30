@@ -335,6 +335,10 @@ type ImportResume<S, R> =
     Box<dyn FnOnce(S, Result<ImportReply, ImportError>, &mut Context<'_>) -> R + Send>;
 
 /// [`GenServer::handle_call`] result.
+///
+/// A reply the VM cannot build, such as a map with a repeated key, stops the
+/// server with `system_limit` instead of leaving the caller waiting, as an
+/// exit reason that cannot be built does.
 pub enum CallReply<S> {
     /// `{reply, Reply, State}`.
     Reply {
@@ -1297,10 +1301,18 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
                 reason,
                 state,
             } => {
-                // OTP's `try terminate(...) after reply(...)` ordering.
-                let step = self.stop(&reason, state);
-                self.reply(from, &reply);
-                step
+                // OTP's `try terminate(...) after reply(...)` ordering: terminate
+                // runs once; a terminate panic stays the exit reason, and a reply
+                // the VM cannot build otherwise makes it `system_limit`.
+                let terminated = self.callback(|ctx| G::terminate(&reason, state, ctx));
+                let replied = from.reply_in_turn(self.raw_pid, &reply, &mut self.sent);
+                match (terminated, replied) {
+                    (Err(panicked), _) => panicked,
+                    (Ok(()), Err(ReplyError::TermConversion(_))) => {
+                        self.exit_step(&EtfTerm::Atom(Atom::known("system_limit")))
+                    }
+                    (Ok(()), _) => self.exit_step(&reason),
+                }
             }
             CallReply::Stop { reason, state } => self.stop(&reason, state),
             CallReply::Import(apply) => {
@@ -1656,6 +1668,15 @@ impl<G: GenServer, H: HibernationMode<G::State>> RawGenServerHome<G, H> {
             self.cancel_timeout();
         }
         self.dispatch(message)
+    }
+}
+
+/// A server that ends releases the host timer of its receive timeout.
+impl<G: GenServer, H: HibernationMode<G::State>> Drop for RawGenServerHome<G, H> {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timeout_timer.take() {
+            let _ = self.node.core.inner.timers.cancel_timer(&timer);
+        }
     }
 }
 
@@ -2076,10 +2097,9 @@ mod timeout_timer_tests {
             match &call.request {
                 EtfTerm::Atom(a) if a.as_str() == "arm" => call.reply_timeout(reply, state, 60_000),
                 // A map with a repeated key is not a term the VM can build.
-                EtfTerm::Atom(a) if a.as_str() == "unbuildable" => {
-                    let key = EtfTerm::Atom(Atom::known("k"));
-                    let map = EtfTerm::Map(vec![(key.clone(), EtfTerm::Nil), (key, EtfTerm::Nil)]);
-                    call.reply(map, state)
+                EtfTerm::Atom(a) if a.as_str() == "unbuildable" => call.reply(unbuildable(), state),
+                EtfTerm::Atom(a) if a.as_str() == "stop_unbuildable" => {
+                    call.stop(unbuildable(), EtfTerm::Atom(Atom::known("normal")), state)
                 }
                 _ => call.reply(reply, state),
             }
@@ -2092,7 +2112,20 @@ mod timeout_timer_tests {
         fn handle_info(state: (), _message: EtfTerm, _context: &mut Context<'_>) -> Action<()> {
             Action::Continue { state }
         }
+
+        fn terminate(_reason: &EtfTerm, _state: (), _context: &mut Context<'_>) {
+            TERMINATES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
+
+    /// A map with a repeated key, which the VM cannot build.
+    fn unbuildable() -> EtfTerm {
+        let key = EtfTerm::Atom(Atom::known("k"));
+        EtfTerm::Map(vec![(key.clone(), EtfTerm::Nil), (key, EtfTerm::Nil)])
+    }
+
+    /// How many times [`Arming`]'s `terminate` ran.
+    static TERMINATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// A request that is just an atom.
     struct Ask(&'static str);
@@ -2130,6 +2163,47 @@ mod timeout_timer_tests {
         assert_eq!(timers.armed_count(), 1, "re-arming replaces the timer");
         ask("plain");
         assert_eq!(timers.armed_count(), 0, "a cleared timeout keeps no timer");
+        let _ = vm.stop_blocking();
+    }
+
+    /// A stop whose reply the VM cannot build runs `terminate` once and
+    /// exits with `system_limit`.
+    #[test]
+    fn an_unbuildable_stop_reply_terminates_once_with_system_limit() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<Arming>(EtfTerm::Nil))
+            .expect("raw service starts");
+        let answer = service.call_blocking(Ask("stop_unbuildable"), Duration::from_secs(5));
+        assert!(
+            matches!(&answer, Err(crate::sdk::CallError::ServerDown(reason))
+                if reason.as_atom() == Some(Atom::known("system_limit"))),
+            "{answer:?}"
+        );
+        assert_eq!(TERMINATES.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = vm.stop_blocking();
+    }
+
+    /// A server that ends with a receive timeout armed releases its timer.
+    #[test]
+    fn a_stopped_raw_server_releases_its_receive_timer() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::gen_server::<Arming>(EtfTerm::Nil))
+            .expect("raw service starts");
+        let timers = &vm.node().core.inner.timers;
+        let _ = service
+            .call_blocking(Ask("arm"), Duration::from_secs(5))
+            .expect("call");
+        assert_eq!(timers.armed_count(), 1);
+        assert!(service.exit("kill"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while timers.armed_count() != 0 {
+            assert!(Instant::now() < deadline, "the timer is released");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let _ = vm.stop_blocking();
     }
 

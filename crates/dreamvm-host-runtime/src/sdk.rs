@@ -3022,6 +3022,8 @@ struct TypedGenServerHome<S: TypedGenServer> {
     monitors: crate::process_effects::ServiceMonitors,
     /// The armed receive timeout's tick generation; `0` when none is armed.
     timeout_generation: i64,
+    /// How many receive timeouts this service has armed; the last generation.
+    timeout_arms: i64,
     /// The armed receive timeout, re-armed after a `sys` request.
     timeout_after: Option<Duration>,
     /// The host timer carrying the armed receive timeout, cancelled when the
@@ -3267,7 +3269,10 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
     fn arm_timeout(&mut self, after: Duration) -> Result<(), String> {
         self.cancel_timer();
         self.timeout_after = Some(after);
-        self.timeout_generation = self.timeout_generation.wrapping_add(1).max(1);
+        // Every arm gets a new generation, so a tick that left the timer before
+        // a cancel cannot match a later arm.
+        self.timeout_arms = self.timeout_arms.wrapping_add(1).max(1);
+        self.timeout_generation = self.timeout_arms;
         let inner = &self.node.core.inner;
         let tick_term = (Atom::known(TYPED_TIMEOUT_TICK), self.timeout_generation);
         let tick = dreamvm_nif::core_codec::encode_to_detached_slab(
@@ -3621,10 +3626,12 @@ impl<S: TypedGenServer> TypedGenServerHome<S> {
 }
 
 /// A service that ends on an exit signal runs no `terminate`, as a
-/// `gen_server` that does not trap exits; its state just drops.
+/// `gen_server` that does not trap exits; its state just drops. Its monitors
+/// and the host timer of its receive timeout are released.
 impl<S: TypedGenServer> Drop for TypedGenServerHome<S> {
     fn drop(&mut self) {
         self.monitors.release(&self.node.core.inner, self.raw_pid);
+        self.cancel_timer();
     }
 }
 
@@ -4650,6 +4657,7 @@ where
             node: node.clone(),
             monitors: crate::process_effects::ServiceMonitors::default(),
             timeout_generation: 0,
+            timeout_arms: 0,
             pending_import: None,
             import_handled: None,
             timeout_after: None,
@@ -12332,6 +12340,28 @@ mod typed_timeout_timer_tests {
                 TypedCallReply::Reply(ask.0)
             }
         }
+    }
+
+    /// A service that ends with a receive timeout armed releases its timer.
+    #[test]
+    fn a_stopped_typed_service_releases_its_receive_timer() {
+        let vm = Vm::start_blocking(VmConfig::new().native_only()).expect("VM boots");
+        let service = vm
+            .node()
+            .spawn_service_blocking(ServiceSpec::typed(|| Arming))
+            .expect("typed service starts");
+        let timers = &vm.node().core.inner.timers;
+        service
+            .call_blocking(Ask(Atom::known("arm")), Duration::from_secs(5))
+            .expect("call");
+        assert_eq!(timers.armed_count(), 1);
+        assert!(service.exit("kill"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while timers.armed_count() != 0 {
+            assert!(Instant::now() < deadline, "the timer is released");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = vm.stop_blocking();
     }
 
     /// A message that clears the receive timeout also cancels its host timer.
