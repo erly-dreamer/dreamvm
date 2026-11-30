@@ -713,15 +713,11 @@ impl Drop for KeepGuard {
                 let after = if drop_now {
                     AfterRetire::RunNow(fin)
                 } else if let Some(sink) = self.0.pending_sink.upgrade() {
-                    let after = sink.lock().unwrap_or_else(|e| e.into_inner()).queue(fin);
-                    finish_retirement(after, &sink);
-                    AfterRetire::Done
+                    sink.lock().unwrap_or_else(|e| e.into_inner()).queue(fin)
                 } else {
                     AfterRetire::RunNow(fin)
                 };
-                if let AfterRetire::RunNow(fin) = after {
-                    let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
-                }
+                finish_retirement(after);
             }
         }
     }
@@ -1240,60 +1236,80 @@ enum AfterRetire {
     Done,
     /// Run this immediate-drop entry's destructor now.
     RunNow(PendingFinalizer),
-    /// The entry went to a closed queue; drain it on this thread.
-    DrainClosed,
+    /// The table is closed, so no scheduler will run this entry: the retiring thread does.
+    Closed(PendingFinalizer),
 }
 
-fn finish_retirement(after: AfterRetire, sink: &Mutex<PendingFinalizerQueue>) {
+fn finish_retirement(after: AfterRetire) {
     match after {
         AfterRetire::Done => {}
-        AfterRetire::RunNow(fin) => {
-            let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
-        }
-        AfterRetire::DrainClosed => drain_closed_queue(sink),
+        AfterRetire::RunNow(fin) => run_finalizer(fin),
+        AfterRetire::Closed(fin) => finalize_on_this_thread(fin),
     }
+}
+
+fn run_finalizer(fin: PendingFinalizer) {
+    let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
 }
 
 thread_local! {
-    /// Closed queues this thread is draining.
-    static DRAINING_CLOSED: core::cell::RefCell<Vec<usize>> =
-        const { core::cell::RefCell::new(Vec::new()) };
+    /// Closed-table entries this thread retired and has not finalized yet, while a batch
+    /// runs on this thread.
+    static CLOSED_BATCH: core::cell::RefCell<Option<VecDeque<PendingFinalizer>>> =
+        const { core::cell::RefCell::new(None) };
 }
 
-/// Drains a closed queue on the retiring thread, one destructor at a time with no lock held.
-/// A destructor that retires further entries into the same queue leaves them to this loop,
-/// so a chain of linked resources finalizes iteratively instead of recursing.
-fn drain_closed_queue(sink: &Mutex<PendingFinalizerQueue>) {
-    let key = core::ptr::from_ref(sink) as usize;
-    if DRAINING_CLOSED.with(|draining| {
-        let mut draining = draining.borrow_mut();
-        let nested = draining.contains(&key);
-        if !nested {
-            draining.push(key);
+/// Finalizes a closed table's entry on the thread that retired it. The first retirement
+/// starts a batch and runs it until it is empty; a destructor that retires further entries
+/// appends them to that batch, so a chain of linked resources finalizes in one loop
+/// instead of recursing, and no thread runs another thread's entries. While this thread's
+/// locals are being torn down the batch is gone, so the entry runs at once.
+fn finalize_on_this_thread(fin: PendingFinalizer) {
+    let mut fin = Some(fin);
+    let starts_batch = CLOSED_BATCH.try_with(|batch| {
+        let mut batch = batch.borrow_mut();
+        match batch.as_mut() {
+            Some(running) => {
+                running.extend(fin.take());
+                false
+            }
+            None => {
+                *batch = Some(VecDeque::new());
+                true
+            }
         }
-        nested
-    }) {
-        return;
-    }
-    struct Done(usize);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            DRAINING_CLOSED.with(|draining| draining.borrow_mut().retain(|&k| k != self.0));
+    });
+    match starts_batch {
+        Ok(false) => {}
+        Ok(true) => {
+            struct EndBatch;
+            impl Drop for EndBatch {
+                fn drop(&mut self) {
+                    // The loop leaves the batch empty; anything left drops after it ended.
+                    let rest = CLOSED_BATCH.try_with(|batch| batch.borrow_mut().take());
+                    drop(rest);
+                }
+            }
+            let _end = EndBatch;
+            let mut next = fin;
+            while let Some(fin) = next {
+                run_finalizer(fin);
+                next = CLOSED_BATCH
+                    .try_with(|batch| batch.borrow_mut().as_mut().and_then(VecDeque::pop_front))
+                    .ok()
+                    .flatten();
+            }
         }
-    }
-    let _done = Done(key);
-    loop {
-        let next = sink.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        let Some(fin) = next else { break };
-        let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+        // The closure never ran, so the entry is still here.
+        Err(_) => fin.into_iter().for_each(run_finalizer),
     }
 }
 
 /// Deferred FIFO queue of retired cold handles drained iteratively (`while let Some(...)`)
 /// inside `std::panic::catch_unwind` without holding any table or heap borrow.
 ///
-/// No scheduler drains a [`SharedColdResourceTable::close`]d queue, so the thread that
-/// queues an entry there drains it.
+/// No scheduler drains a [`SharedColdResourceTable::close`]d queue, so it takes no more
+/// entries: the thread that retires one finalizes it.
 #[derive(Default)]
 pub struct PendingFinalizerQueue {
     queue: VecDeque<PendingFinalizer>,
@@ -1306,16 +1322,15 @@ impl PendingFinalizerQueue {
         Self::default()
     }
 
-    /// Queues `item` and says who drains it: a scheduler, or once the queue is closed, the
+    /// Queues `item` for a scheduler, or once the queue is closed hands it back for the
     /// retiring thread.
     #[inline]
     fn queue(&mut self, item: PendingFinalizer) -> AfterRetire {
-        self.queue.push_back(item);
         if self.closed {
-            AfterRetire::DrainClosed
-        } else {
-            AfterRetire::Done
+            return AfterRetire::Closed(item);
         }
+        self.queue.push_back(item);
+        AfterRetire::Done
     }
 
     #[inline(always)]
@@ -2018,14 +2033,14 @@ impl ColdResourceTable {
     /// resource with no monitors. A live keep defers either action until the last holder drops.
     pub fn retire(&mut self, slot_idx: u32, generation: u32) -> bool {
         let (retired, after) = self.retire_extracting_immediate(slot_idx, generation);
-        finish_retirement(after, &self.pending_sink);
+        finish_retirement(after);
         retired
     }
 
     /// Retires a handle by `ColdHandleId` (checks kind and generation).
     pub fn retire_handle(&mut self, id: ColdHandleId) -> bool {
         let (retired, after) = self.retire_handle_extracting_immediate(id);
-        finish_retirement(after, &self.pending_sink);
+        finish_retirement(after);
         retired
     }
 
@@ -2059,11 +2074,8 @@ impl ColdResourceTable {
 impl Drop for ColdResourceTable {
     fn drop(&mut self) {
         for slot in core::mem::take(&mut self.slots) {
-            // A closed queue drains with the rest of the pending entries below.
-            if let Some(entry) = slot.entry
-                && let AfterRetire::RunNow(fin) = self.enqueue_or_defer_retired_entry(entry)
-            {
-                let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+            if let Some(entry) = slot.entry {
+                finish_retirement(self.enqueue_or_defer_retired_entry(entry));
             }
         }
         let mut queue = self.take_pending();
@@ -2557,7 +2569,7 @@ impl SharedColdResourceTable {
         let (retired, after) = self.inner.shards[shard_idx]
             .write()
             .retire_extracting_immediate(local_slot, generation);
-        finish_retirement(after, &self.inner.pending_sink);
+        finish_retirement(after);
         retired
     }
 
@@ -2567,7 +2579,7 @@ impl SharedColdResourceTable {
         let (retired, after) = self.inner.shards[shard_idx]
             .write()
             .retire_handle_extracting_immediate(id);
-        finish_retirement(after, &self.inner.pending_sink);
+        finish_retirement(after);
         retired
     }
 
@@ -2581,8 +2593,8 @@ impl SharedColdResourceTable {
 
     /// Closes the table when the VM that owns it shuts down. Runs the pending finalizers
     /// now; from then on no scheduler drains the table, so the thread that retires an entry,
-    /// such as a Rust handle dropping its last custody after the VM stopped, drains it. A
-    /// destructor that retires further entries leaves them to that same loop.
+    /// such as a Rust handle dropping its last custody after the VM stopped, finalizes it.
+    /// A destructor that retires further entries adds them to that thread's running batch.
     pub fn close(&self) -> FinalizerDrainStats {
         self.inner
             .pending_sink
@@ -3327,6 +3339,83 @@ mod tests {
             })
             .expect("spawn the small-stack worker");
         assert_eq!(worker.join().expect("no stack overflow"), (LINKS, 0));
+    }
+
+    #[test]
+    fn a_closed_table_never_runs_another_threads_entry() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        const WAIT: Duration = Duration::from_secs(10);
+
+        let table = SharedColdResourceTable::new();
+        table.close();
+        let (a_in_x, b_may_start) = channel();
+        let (y_retired, x_may_return) = channel();
+        let (a_done, z_may_return) = channel();
+        let ran_y_on = Arc::new(Mutex::new(None));
+        let record = Arc::clone(&ran_y_on);
+        let y = table.alloc_resource_with_dtor((), move |_| {
+            *record.lock().unwrap() = Some(std::thread::current().id());
+        });
+        // A finalizes X and, once B has retired Y, goes back for more work.
+        let x = table.alloc_resource_with_dtor((), move |_| {
+            a_in_x.send(()).unwrap();
+            x_may_return.recv_timeout(WAIT).expect("B retires Y");
+        });
+        // B retires Y from inside its own finalizer Z, then waits until A is done.
+        let z = table.alloc_resource_with_dtor((), move |_| {
+            drop(y);
+            y_retired.send(()).unwrap();
+            z_may_return.recv_timeout(WAIT).expect("A finishes");
+        });
+        let b_id = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                drop(x);
+                a_done.send(()).unwrap();
+            });
+            scope
+                .spawn(move || {
+                    b_may_start.recv_timeout(WAIT).expect("A is in X");
+                    drop(z);
+                    std::thread::current().id()
+                })
+                .join()
+                .expect("thread B")
+        });
+        assert_eq!(
+            *ran_y_on.lock().unwrap(),
+            Some(b_id),
+            "only B runs B's entry"
+        );
+    }
+
+    #[test]
+    fn a_closed_table_entry_dropped_during_thread_exit_still_finalizes() {
+        thread_local! {
+            static KEPT: core::cell::RefCell<Option<ColdRef>> =
+                const { core::cell::RefCell::new(None) };
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let table = SharedColdResourceTable::new();
+        table.close();
+        let counted = |table: &SharedColdResourceTable| {
+            let drops = Arc::clone(&drops);
+            table.alloc_resource_with_dtor((), move |_| {
+                drops.fetch_add(1, AtomicOrd::SeqCst);
+            })
+        };
+        let kept = counted(&table);
+        let other = counted(&table);
+        std::thread::spawn(move || {
+            // `KEPT` is set up first, so it is torn down after the batch the next
+            // retirement sets up; dropping `kept` then finds no batch.
+            KEPT.with(|slot| *slot.borrow_mut() = Some(kept));
+            drop(other);
+        })
+        .join()
+        .expect("thread exit finalizes without aborting");
+        assert_eq!(drops.load(AtomicOrd::SeqCst), 2);
     }
 
     #[test]
