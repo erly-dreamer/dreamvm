@@ -233,6 +233,10 @@ impl DistListener {
 /// The EPMD registration is kept alive for the `DistListener`'s lifetime.
 /// `Drop` closes the registration socket, which causes EPMD to unregister
 /// the node.
+///
+/// Validates `options` and the cookie's Latin-1 representation before any
+/// I/O, so a listener that could never complete a handshake is neither bound
+/// nor registered with EPMD.
 pub async fn bind(
     local: &HandshakeIdentity,
     cookie: &str,
@@ -240,6 +244,7 @@ pub async fn bind(
     options: AcceptOptions,
 ) -> Result<DistListener, DistTokioError> {
     options.validate()?;
+    validate_listener_cookie(cookie)?;
 
     let listener = TcpListener::bind(listen_addr)
         .await
@@ -314,6 +319,7 @@ pub async fn bind_without_epmd(
     options: AcceptOptions,
 ) -> Result<DistListenerNoEpmd, DistTokioError> {
     options.validate()?;
+    validate_listener_cookie(cookie)?;
 
     let listener = TcpListener::bind(listen_addr)
         .await
@@ -341,6 +347,16 @@ pub async fn bind_without_epmd(
         accept_predicate: Arc::new(|_| AcceptDecision::Accept),
         handshake_permits,
     })
+}
+
+/// Reject a cookie that has no Latin-1 encoding, and so no OTP digest.
+fn validate_listener_cookie(cookie: &str) -> Result<(), DistTokioError> {
+    match cookie.chars().find(|ch| u32::from(*ch) > 0xFF) {
+        Some(ch) => Err(DistTokioError::CookieNotLatin1 {
+            codepoint: u32::from(ch),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// A distribution listener without an EPMD registration.

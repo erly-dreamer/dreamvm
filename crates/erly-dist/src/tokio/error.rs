@@ -150,6 +150,22 @@ pub enum DistTokioError {
         stage: AuthStage,
     },
 
+    /// The listener's cookie contains a codepoint above U+00FF and cannot be
+    /// encoded as Latin-1, so no OTP-compatible digest exists for it.
+    ///
+    /// OTP's `dist_util.erl:gen_digest/2` digests one byte per cookie
+    /// codepoint. [`bind`](crate::tokio::bind) and `bind_without_epmd` reject
+    /// such a cookie before binding or registering with EPMD. Distinct from
+    /// `AuthFailed`, a digest mismatch with the peer.
+    #[error(
+        "cookie contains codepoint U+{codepoint:04X} (> U+00FF); \
+         dist cookies must be representable as Latin-1"
+    )]
+    CookieNotLatin1 {
+        /// The first offending codepoint (above U+00FF).
+        codepoint: u32,
+    },
+
     /// The peer uses an older dist protocol version than v0.1 supports.
     ///
     /// This is the version-frame gate only. Peers that support version 6

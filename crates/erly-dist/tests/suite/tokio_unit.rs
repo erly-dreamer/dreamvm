@@ -1851,3 +1851,44 @@ async fn bad_frame_preserves_prior_events_without_double_counting() {
         .expect_err("third poll must return Closed");
     assert!(matches!(err, DistTokioError::Closed), "got {err:?}");
 }
+
+/// A cookie with a codepoint above U+00FF has no OTP digest, so the tokio
+/// listener rejects it at bind, before it publishes an EPMD registration
+/// that would attract peers it can only refuse. The EPMD address points at
+/// a closed loopback port, so registering first would surface
+/// `EpmdRegister` instead.
+#[tokio::test]
+async fn bind_rejects_non_latin1_cookie_before_epmd_registration() {
+    let closed = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let closed_addr = closed.local_addr().expect("local_addr");
+    drop(closed);
+
+    let local = HandshakeIdentity::new(
+        NodeName::parse("acceptor@127.0.0.1").expect("valid"),
+        HARNESS_CREATION,
+        HandshakeRole::Acceptor,
+        DFlags::default(),
+    );
+    let bind_addr: SocketAddr = "127.0.0.1:0".parse().expect("valid addr");
+    let opts = AcceptOptions {
+        epmd_address: closed_addr,
+        ..Default::default()
+    };
+
+    let err = erly_dist::tokio::bind(&local, "ba\u{0100}d", bind_addr, opts)
+        .await
+        .expect_err("non-Latin-1 cookie must be rejected at bind");
+    assert!(
+        matches!(err, DistTokioError::CookieNotLatin1 { codepoint: 0x0100 }),
+        "expected CookieNotLatin1 before EPMD registration, got {err:?}"
+    );
+
+    let err = bind_without_epmd(&local, "ba\u{0100}d", bind_addr, AcceptOptions::default())
+        .await
+        .err()
+        .expect("non-Latin-1 cookie must be rejected at bind_without_epmd");
+    assert!(
+        matches!(err, DistTokioError::CookieNotLatin1 { codepoint: 0x0100 }),
+        "expected CookieNotLatin1, got {err:?}"
+    );
+}
