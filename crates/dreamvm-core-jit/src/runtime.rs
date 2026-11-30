@@ -51,17 +51,17 @@ impl core::fmt::Display for SafeLoaderError {
             Self::UnexpectedRelocations(n) => {
                 write!(
                     f,
-                    "native artifact contains {n} forbidden external relocations"
+                    "native artifact producer reported {n} unresolved external relocations"
                 )
             }
             Self::UnexpectedTraps(n) => {
                 write!(
                     f,
-                    "native artifact contains {n} forbidden hardware trap sites"
+                    "native artifact producer reported {n} hardware trap sites"
                 )
             }
             Self::UnexpectedStackMaps(n) => {
-                write!(f, "native artifact contains {n} unexpected stackmaps")
+                write!(f, "native artifact producer reported {n} stackmaps")
             }
             Self::EntryOutOfBounds { offset, len } => {
                 write!(

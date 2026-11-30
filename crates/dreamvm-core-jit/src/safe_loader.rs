@@ -32,6 +32,11 @@ mod wx {
     }
 
     impl SealedNativeArtifact {
+        /// Copies `code` into a fresh mapping and seals it read+execute.
+        ///
+        /// `reloc_count`, `trap_count` and `stackmap_count` are the producer's inventory of
+        /// `code` (from Cranelift's compiled output); any nonzero count is rejected. The loader
+        /// does not inspect `code` for them itself.
         pub(crate) fn seal_wx(
             code: &[u8],
             reloc_count: usize,
