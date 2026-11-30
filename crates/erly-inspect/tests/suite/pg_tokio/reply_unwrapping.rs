@@ -202,20 +202,18 @@ async fn get_local_members_non_pid_element_is_decode_member() {
 
 /// Adapter send error surfaces as `NodeDown` in the async tier.
 ///
-/// When `send` fails, the driver calls `drain_wakers_closed` which fires
-/// `Status::Unknown` on all pending wakers before returning
-/// `StepResult::AdapterError`. The client receives `Status::Unknown` on the
-/// reply oneshot, which maps to `NodeDown`. Unlike the blocking path (where
-/// `run_rpc` calls `send` directly and gets the typed adapter error back),
-/// the async path funnels adapter send failures through the node-down waker
-/// drain.
+/// When `send` fails, the driver drains every unresolved call with the
+/// closed outcome, which the client maps to `NodeDown`. Unlike the blocking
+/// path (where `run_rpc` calls `send` directly and gets the typed adapter
+/// error back), the async path funnels adapter send failures through that
+/// closed-call drain.
 #[tokio::test]
 async fn adapter_send_error_surfaces_as_node_down() {
     let live = build_failing_live();
     let err = live.which_groups(atom("pg")).await.unwrap_err();
     assert!(
         matches!(err, PgClientError::NodeDown { .. }),
-        "expected NodeDown (async: adapter send error drains wakers with Unknown), got {err:?}"
+        "expected NodeDown (async: adapter send error closes the pending call), got {err:?}"
     );
 }
 
@@ -251,9 +249,20 @@ async fn rpc_timeout_surfaces_on_no_reply() {
     let mut live = build_live(vec![]);
     live.set_rpc_timeout(Duration::from_millis(50));
 
+    let started = std::time::Instant::now();
     let err = live.which_groups(atom("pg")).await.unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
-        matches!(err, PgClientError::RpcTimeout { .. }),
-        "expected RpcTimeout, got {err:?}"
+        matches!(
+            err,
+            PgClientError::RpcTimeout {
+                call: "pg:which_groups"
+            }
+        ),
+        "expected RpcTimeout for pg:which_groups, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "configured 50 ms timeout must apply, waited {elapsed:?}"
     );
 }

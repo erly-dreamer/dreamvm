@@ -190,10 +190,21 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 fn rpc_timeout_surfaces_on_no_reply() {
     let mut live = build_live(vec![]); // No replies queued.
     live.set_rpc_timeout(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
     let err = live.which_groups(atom("pg")).unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
-        matches!(err, PgClientError::RpcTimeout { .. }),
-        "expected RpcTimeout, got {err:?}"
+        matches!(
+            err,
+            PgClientError::RpcTimeout {
+                call: "pg:which_groups"
+            }
+        ),
+        "expected RpcTimeout for pg:which_groups, got {err:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "configured 50 ms timeout must apply, waited {elapsed:?}"
     );
 }
 

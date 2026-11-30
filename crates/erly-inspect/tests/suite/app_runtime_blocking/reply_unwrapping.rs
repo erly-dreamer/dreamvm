@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_test_support::otp_harness::mock::{
     MockAdapter, atom, atom_term, charlist, mock_peer_info, mock_rpc, ok_reply, proper_list,
@@ -87,20 +87,28 @@ fn adapter_send_error_surfaces_as_adapter_variant() {
 
 /// `RpcTimeout`: the adapter never returns events so the poll loop times out.
 ///
-/// The deadline is injected via `with_rpc_timeout(50ms)` so the test
-/// completes in wall-clock milliseconds rather than the production 5 seconds.
-/// Removing the `with_rpc_timeout` call (or raising it above the test budget)
-/// would cause the test to time out at the test-harness level, confirming the
-/// deadline is load-bearing.
+/// The configured 50 ms deadline, not the five second default, must end the
+/// wait: the elapsed time is bounded well below the default.
 #[test]
 fn rpc_timeout_surfaces_on_no_reply() {
     let (adapter, _sent) = MockAdapter::new(vec![]); // never replies
     let mut live = AppRuntimeClient::with_adapter(adapter, mock_rpc(), mock_peer_info())
         .with_rpc_timeout(Duration::from_millis(50));
+    let started = Instant::now();
     let err = live.which_applications().unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
-        matches!(err, AppRuntimeClientError::RpcTimeout { .. }),
-        "expected RpcTimeout, got {err:?}"
+        matches!(
+            err,
+            AppRuntimeClientError::RpcTimeout {
+                call: "application:which_applications"
+            }
+        ),
+        "expected RpcTimeout for which_applications, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "configured 50 ms timeout must apply, waited {elapsed:?}"
     );
 }
 

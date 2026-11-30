@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use dreamvm_test_support::otp_harness::mock::charlist;
 use dreamvm_test_support::otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
 use erly_dist::DistMessage;
 use erly_etf::Term;
@@ -9,18 +10,6 @@ use erly_inspect::app_runtime::tokio::{AppRuntimeClient, AppRuntimeClientError, 
 
 fn atom_term(s: &str) -> Term {
     Term::Atom(Atom::known(s))
-}
-
-fn charlist(s: &str) -> Term {
-    let elems: Vec<Term> = s.bytes().map(Term::SmallInteger).collect();
-    if elems.is_empty() {
-        Term::Nil
-    } else {
-        Term::List {
-            elements: elems,
-            tail: Box::new(Term::Nil),
-        }
-    }
 }
 
 fn ok_reply(val: Term) -> Term {
