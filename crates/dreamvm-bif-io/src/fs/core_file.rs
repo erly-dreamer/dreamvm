@@ -183,7 +183,7 @@ pub fn current_core_file_registry() -> Arc<CoreFileRegistry> {
 /// Explicit per-handle I/O counters (Guardrail #11: never use `OriginAlloc::live_bytes()`).
 #[derive(Debug, Default)]
 pub struct CoreFileCounters {
-    /// Completed read syscalls (`read`, `pread`, `read_line`, `ipread`).
+    /// Completed read syscalls (`read`, `pread`, `ipread`).
     pub read_ops: AtomicU64,
     /// Completed write syscalls (`write`, `pwrite`, `truncate`, `allocate`).
     pub write_ops: AtomicU64,
@@ -1384,33 +1384,6 @@ fn read_int_i64(heap: &HeapMut<'_>, w: RawWord) -> Option<i64> {
         return w.as_small();
     }
     to_i64_in_heap(heap, w)
-}
-
-fn read_int_usize_nonneg(heap: &HeapMut<'_>, w: RawWord, max: usize) -> Result<usize, BifErr> {
-    if let Some(v) = read_int_i64(heap, w) {
-        if v < 0 {
-            return Err(BifErr::BadArg);
-        }
-        let u = v as u64;
-        if u > max as u64 {
-            return Err(BifErr::SystemLimit);
-        }
-        return Ok(u as usize);
-    }
-    // Check if it is a positive HDR_BIG_INT larger than i64::MAX -> SystemLimit, negative -> BadArg
-    let w_unwrapped = unwrap_object_word(heap, w);
-    if (w_unwrapped.0 & TAG_MASK) == TAG_BOXED
-        && let Some(tail) = heap.object_tail(w_unwrapped, TAG_BOXED)
-        && let Some(hdr) = tail.first()
-        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_BIG_INT
-    {
-        return if RawWord::big_int_is_negative(hdr.0) {
-            Err(BifErr::BadArg)
-        } else {
-            Err(BifErr::SystemLimit)
-        };
-    }
-    Err(BifErr::BadArg)
 }
 
 fn read_tuple<'a>(heap: &'a HeapMut<'a>, w: RawWord) -> Option<&'a [RawWord]> {
@@ -3380,74 +3353,6 @@ pub fn cbif_prim_file_read_2<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_file:read_line/1`
-pub fn cbif_prim_file_read_line_1<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [fd_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let (_id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
-        Ok(pair) => pair,
-        Err(ret) => return ret,
-    };
-    let mut guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(backing) = guard.as_mut() else {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    };
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if line.len() >= MAX_FILE_IO_BYTES {
-            return BifRet::err(BifErr::SystemLimit);
-        }
-        let r = match backing {
-            CoreFileBacking::Host(file) => file.read(&mut byte),
-            CoreFileBacking::Immutable(cursor) => cursor.read(&mut byte),
-            CoreFileBacking::MemFs {
-                fs, inode, cursor, ..
-            } => match fs.read_inode(inode) {
-                Ok(bytes) => {
-                    let pos = usize::try_from(*cursor).unwrap_or(bytes.len());
-                    if let Some(&b) = bytes.get(pos) {
-                        byte[0] = b;
-                        *cursor = cursor.saturating_add(1);
-                        Ok(1)
-                    } else {
-                        Ok(0)
-                    }
-                }
-                Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
-            },
-        };
-        match r {
-            Ok(0) => break,
-            Ok(_) => {
-                line.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return alloc_posix_error(env.ctx, env.atoms, io_error_to_posix(&e)),
-        }
-    }
-    res.counters.read_ops.fetch_add(1, Ordering::Relaxed);
-    if line.is_empty() {
-        BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("eof"))))
-    } else {
-        res.counters
-            .bytes_read
-            .fetch_add(line.len() as u64, Ordering::Relaxed);
-        let bin = alloc_binary_raw(&mut env.ctx.heap, &line);
-        alloc_ok_tuple(env.ctx, bin)
-    }
-}
-
 /// `prim_file:write_nif/2` and `prim_file:write/2`
 pub fn cbif_prim_file_write_2<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -3487,8 +3392,7 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
         nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()),
         nif_nonneg_int64(env.ctx, env.atoms, size_v.raw()),
     ) {
-        (Ok(off), Ok(size)) if size > MAX_FILE_IO_BYTES as u64 => {
-            let _ = off;
+        (Ok(_), Ok(size)) if size > MAX_FILE_IO_BYTES as u64 => {
             return alloc_error_atom(env.ctx, env.atoms, "enomem");
         }
         (Ok(off), Ok(size)) => (off, size as usize),
@@ -3507,62 +3411,6 @@ pub fn cbif_prim_file_pread_3<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_file:pread/2` (batch `[{Offset, Size}]`)
-pub fn cbif_prim_file_pread_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [fd_v, list_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
-        Ok(pair) => pair,
-        Err(ret) => return ret,
-    };
-    let mut specs = Vec::new();
-    let mut cur = list_v.raw();
-    while cur.0 != NIL_RAW {
-        if specs.len() >= MAX_FILE_LIST_ELEMS {
-            return BifRet::err(BifErr::SystemLimit);
-        }
-        let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let Some(tup) = read_tuple(&env.ctx.heap, hd.raw()) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let [o_w, s_w] = tup else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let Some(off) = read_int_i64(&env.ctx.heap, *o_w) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        if off < 0 {
-            return alloc_error_atom(env.ctx, env.atoms, "einval");
-        }
-        let sz = match read_int_usize_nonneg(&env.ctx.heap, *s_w, MAX_FILE_IO_BYTES) {
-            Ok(s) => s,
-            Err(e) => return BifRet::err(e),
-        };
-        specs.push((off as u64, sz));
-        cur = tl.raw();
-    }
-    let eof_w = RawWord::atom(env.atoms.intern("eof"));
-    let mut results = Vec::with_capacity(specs.len());
-    for (off, sz) in specs {
-        match do_pread_handle(&res, id, off, sz) {
-            Ok(Some(bytes)) => {
-                let bin = alloc_binary_raw(&mut env.ctx.heap, &bytes);
-                results.push(bin);
-            }
-            Ok(None) => results.push(eof_w),
-            Err(posix) => return alloc_posix_error(env.ctx, env.atoms, posix),
-        }
-    }
-    let list_w = alloc_list_words(env.ctx, &results);
-    alloc_ok_tuple(env.ctx, list_w)
-}
-
 /// `prim_file:pwrite_nif/3` and `prim_file:pwrite/3`
 pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
@@ -3575,74 +3423,25 @@ pub fn cbif_prim_file_pwrite_3<'ctx, 'call, 'vm>(
         Ok(pair) => pair,
         Err(ret) => return ret,
     };
-    let Some(off) = read_int_i64(&env.ctx.heap, off_v.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    // `pwrite_nif_impl` rejects a non-number offset or bad iodata before it
+    // range-checks the offset.
+    let off = match nif_nonneg_int64(env.ctx, env.atoms, off_v.raw()) {
+        Err(ret) if ret.is_err() => return ret,
+        off => off,
     };
-    if off < 0 {
-        return alloc_error_atom(env.ctx, env.atoms, "einval");
-    }
     let data = match read_iodata(env.ctx, data_v.raw(), MAX_FILE_IO_BYTES) {
         Ok(d) => d,
         Err(e) => return BifRet::err(e),
     };
-    match do_pwrite_handle(&res, id, off as u64, &data) {
+    let off = match off {
+        Ok(off) => off,
+        Err(ret) => return ret,
+    };
+    match do_pwrite_handle(&res, id, off, &data) {
         Ok(()) => BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK))),
         Err(PosixError::Other(ref tag)) if tag == "cold_trap" => BifRet::cold_outcome(),
         Err(posix) => alloc_posix_error(env.ctx, env.atoms, posix),
     }
-}
-
-/// `prim_file:pwrite/2` (batch `[{Offset, IOData}]`)
-pub fn cbif_prim_file_pwrite_2<'ctx, 'call, 'vm>(
-    env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let [fd_v, list_v] = args else {
-        return BifRet::err(BifErr::BadArity);
-    };
-    let (id, res) = match resolve_file_resource(env.ctx, env.atoms, fd_v.raw()) {
-        Ok(pair) => pair,
-        Err(ret) => return ret,
-    };
-    let mut specs = Vec::new();
-    let mut cur = list_v.raw();
-    while cur.0 != NIL_RAW {
-        if specs.len() >= MAX_FILE_LIST_ELEMS {
-            return BifRet::err(BifErr::SystemLimit);
-        }
-        let Some((hd, tl)) = env.ctx.as_cons(env.ctx.brand_raw(cur)) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let Some(tup) = read_tuple(&env.ctx.heap, hd.raw()) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let [o_w, d_w] = tup else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let Some(off) = read_int_i64(&env.ctx.heap, *o_w) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        if off < 0 {
-            return alloc_error_atom(env.ctx, env.atoms, "einval");
-        }
-        let data = match read_iodata(env.ctx, *d_w, MAX_FILE_IO_BYTES) {
-            Ok(d) => d,
-            Err(e) => return BifRet::err(e),
-        };
-        specs.push((off as u64, data));
-        cur = tl.raw();
-    }
-    for (idx, (off, data)) in specs.iter().enumerate() {
-        if let Err(posix) = do_pwrite_handle(&res, id, *off, data) {
-            let err_atom = RawWord::atom(env.atoms.intern("error"));
-            let idx_w = RawWord::small(idx as i64);
-            let reason_w = RawWord::atom(env.atoms.intern(posix.to_atom_str()));
-            let inner = alloc_tuple2_raw(env.ctx, idx_w, reason_w);
-            let outer = alloc_tuple2_raw(env.ctx, err_atom, inner);
-            return BifRet::ok(env.ctx.brand_raw(outer));
-        }
-    }
-    BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
 }
 
 fn do_seek(res: &CoreFileResource, mark: SeekFrom) -> Result<u64, PosixError> {
@@ -5779,18 +5578,8 @@ declare_core_file_bifs!(
     ("prim_file", "open", 2, 5, false, cbif_prim_file_open_2),
     ("prim_file", "close", 1, 2, false, cbif_prim_file_close_1),
     ("prim_file", "read", 2, 5, false, cbif_prim_file_read_2),
-    (
-        "prim_file",
-        "read_line",
-        1,
-        3,
-        false,
-        cbif_prim_file_read_line_1
-    ),
     ("prim_file", "write", 2, 5, false, cbif_prim_file_write_2),
-    ("prim_file", "pread", 2, 5, false, cbif_prim_file_pread_2),
     ("prim_file", "pread", 3, 5, false, cbif_prim_file_pread_3),
-    ("prim_file", "pwrite", 2, 5, false, cbif_prim_file_pwrite_2),
     ("prim_file", "pwrite", 3, 5, false, cbif_prim_file_pwrite_3),
     (
         "prim_file",

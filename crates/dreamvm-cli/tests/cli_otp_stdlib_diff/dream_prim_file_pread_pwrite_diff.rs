@@ -27,6 +27,8 @@ main([Dir]) ->
     emit(pread_big, call(fun() -> prim_file:pread(Fd, 1 bsl 100, 1) end)),
     emit(pwrite_bad_iolist, call(fun() -> prim_file:pwrite(Fd, 0, [256]) end)),
     emit(pwrite_bad_offset, call(fun() -> prim_file:pwrite(Fd, nope, <<"x">>) end)),
+    emit(pwrite_float, call(fun() -> prim_file:pwrite(Fd, 1.0, <<"x">>) end)),
+    emit(pwrite_big, call(fun() -> prim_file:pwrite(Fd, 1 bsl 64, <<"x">>) end)),
 
     Tag = setelement(1, Fd, wrong_descriptor),
     Module = setelement(2, Fd, wrong_module),
@@ -64,6 +66,7 @@ main([Dir]) ->
          {cached_write(Path, scalar), cached_write(Path, bad_scalar),
           cached_write(Path, empty), cached_write(Path, bad_list)}),
     emit(indirect_read, indirect_read(Dir)),
+    emit(read_line, read_lines(Dir)),
     file:delete(Path),
     halt(0).
 
@@ -86,6 +89,15 @@ indirect_read(Dir) ->
     ok = prim_file:close(Fd),
     ok = file:delete(Path),
     Result.
+
+read_lines(Dir) ->
+    Path = filename:join(Dir, "lines.txt"),
+    ok = file:write_file(Path, <<"ab\r\ncd\nlast">>),
+    {ok, Fd} = file:open(Path, [raw, binary, read]),
+    Lines = [prim_file:read_line(Fd) || _ <- lists:seq(1, 4)],
+    ok = prim_file:close(Fd),
+    ok = file:delete(Path),
+    Lines.
 
 cached_write(Path, Mode) ->
     {ok, Fd} = file:open(Path, [raw, binary, read, write, {read_ahead, 2}]),
@@ -129,7 +141,7 @@ fn prim_file_pread_pwrite_matches_otp() {
 
     assert_eq!(
         expected.len(),
-        31,
+        34,
         "OTP positioned-I/O oracle incomplete:\n{otp}"
     );
     assert_result_lines_match(&actual, &expected, &dream, "prim_file positioned I/O");
