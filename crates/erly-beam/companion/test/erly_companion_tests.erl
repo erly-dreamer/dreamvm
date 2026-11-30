@@ -27,7 +27,7 @@ version_returns_compiled_protocol_version_test() ->
     %% the Rust side checks. Bumping it is a deliberate cross-side
     %% change; this test catches accidental drift between the source
     %% and the rebuilt .beam.
-    ?assertEqual(6, erly_companion:version()).
+    ?assertEqual(7, erly_companion:version()).
 
 %% ---------------------------------------------------------------------
 %% Cleanup actions: coverage teardown
@@ -54,43 +54,195 @@ old_uncover_action_shape_is_rejected_test() ->
 %% not strand it.
 cover_uncover_action_failure_is_reported_and_binding_survives_test() ->
     Mod = erly_companion_tests_fake_mod,
+    Owner = make_ref(),
     persistent_term:put({cover, Mod}, marker),
-    Action = {cover_uncover, Mod, <<"not-a-beam">>},
+    persistent_term:put({erly_cover_owner, Mod}, {Owner, <<"not-a-beam">>}),
+    Action = {cover_uncover, Mod, Owner},
     {ok, Anchor} = erly_companion:install_anchor(node(), [Action]),
     {error, {action_failures, [{Action, {reload, _}}]}} =
         erly_companion:cleanup_anchor(Anchor, 1),
-    ?assertEqual(marker, persistent_term:get({cover, Mod}, absent)).
+    ?assertEqual(marker, persistent_term:get({cover, Mod}, absent)),
+    _ = persistent_term:erase({cover, Mod}),
+    _ = persistent_term:erase({erly_cover_owner, Mod}).
 
-%% The success path: a teardown whose reload is accepted erases the
-%% counter binding and reports `ok` through the cleanup fold.
-cover_uncover_action_succeeds_and_erases_counter_ref_test() ->
-    Mod = erly_companion_test_uncover_ok,
-    {ok, Mod, Bin} =
-        compile:forms([{attribute, 1, module, Mod},
-                       {attribute, 2, export, [{x, 0}]},
-                       {function, 3, x, 0, [{clause, 3, [], [], [{integer, 3, 1}]}]}],
-                      [binary]),
-    {module, Mod} = code:load_binary(Mod, "erly_companion_test", Bin),
-    persistent_term:put({cover, Mod}, marker),
-    Actions = [{cover_uncover, Mod, Bin}],
-    {ok, Anchor} = erly_companion:install_anchor(node(), Actions),
-    ok = erly_companion:cleanup_anchor(Anchor, length(Actions)),
-    ?assertEqual(absent, persistent_term:get({cover, Mod}, absent)).
+%% ---------------------------------------------------------------------
+%% Form-patch ownership
+%% ---------------------------------------------------------------------
+%%
+%% Each test loads generation 1 of its own module (`x() -> 1`) as the
+%% running code and instruments source whose `x()` returns 2, so `Mod:x()`
+%% shows which generation is live.
 
-%% A failed re-instrument leaves the previous generation's counter
-%% binding and its live bumps untouched instead of overwriting or erasing it.
-failed_reinstrument_restores_previous_counter_binding_test() ->
+%% Without an anchor, the start publishes and the matching owner's uncover
+%% restores the original generation and erases both bindings.
+start_then_uncover_restores_original_test() ->
+    Mod = erly_companion_test_cover_plain,
+    Orig = load_generation(Mod, 1),
+    {ok, Owner} = erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, undefined),
+    ?assertEqual(2, Mod:x()),
+    ?assertEqual({ok, [1]}, erly_companion:cover_read(Mod, 1)),
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
+    forget_module(Mod).
+
+%% A start whose reply never reaches the session still tears down: the
+%% owner's action reached the anchor before publication.
+anchor_registered_at_publication_survives_a_lost_reply_test() ->
+    Mod = erly_companion_test_cover_anchored,
+    Orig = load_generation(Mod, 1),
+    {ok, Anchor} = erly_companion:install_anchor(node(), []),
+    {ok, _LostOwner} =
+        erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Anchor),
+    ?assertEqual(2, Mod:x()),
+    ?assertEqual(ok, erly_companion:cleanup_anchor(Anchor, 0)),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
+    forget_module(Mod).
+
+%% An anchor that already ran its teardown refuses a later start, so a
+%% delayed start cannot publish after its session's cleanup.
+start_after_anchor_teardown_publishes_nothing_test() ->
+    Mod = erly_companion_test_cover_late,
+    Orig = load_generation(Mod, 1),
+    {ok, Anchor} = erly_companion:install_anchor(node(), []),
+    ok = erly_companion:cleanup_anchor(Anchor, 0),
+    ?assertEqual({error, {anchor, noproc}},
+                 erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Anchor)),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
+    forget_module(Mod).
+
+%% A teardown that arrives while a start sits between its ownership check
+%% and its publication waits for the publication and then undoes it, rather
+%% than finding nothing and letting the late load stay live. The test
+%% process stands in for the anchor so it can hold the start there.
+teardown_racing_publication_undoes_it_test() ->
+    Mod = erly_companion_test_cover_race,
+    Orig = load_generation(Mod, 1),
+    Self = self(),
+    Starter = spawn(fun() ->
+        Self ! {started, erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Self)}
+    end),
+    {add, {cover_uncover, Mod, Owner}, From, Ref} = receive_add(),
+    spawn(fun() -> Self ! {uncovered, erly_companion:cover_uncover(Mod, Owner)} end),
+    receive {uncovered, Early} -> error({teardown_ran_before_publication, Early})
+    after 300 -> ok
+    end,
+    From ! {anchor_reply, Ref, ok},
+    ?assertEqual({ok, Owner}, receive {started, R} -> R after 10000 -> error({no_start, Starter}) end),
+    ?assertEqual(ok, receive {uncovered, U} -> U after 10000 -> error(no_uncover) end),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
+    forget_module(Mod).
+
+%% Two sessions starting the same module at once: the second waits for the
+%% first's check-and-publish and is refused, instead of both seeing the
+%% module unowned and the second replacing the first's counters.
+overlapping_starts_admit_one_owner_test() ->
+    Mod = erly_companion_test_cover_overlap,
+    Orig = load_generation(Mod, 1),
+    Self = self(),
+    Start = fun(Tag) ->
+        spawn(fun() ->
+            Self ! {Tag, erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, Self)}
+        end)
+    end,
+    _ = Start(first),
+    {add, _, From, Ref} = receive_add(),
+    _ = Start(second),
+    receive {add, _, _, _} -> error(second_start_reached_publication)
+    after 300 -> ok
+    end,
+    From ! {anchor_reply, Ref, ok},
+    {ok, Owner} = receive {first, R1} -> R1 after 10000 -> error(no_first_start) end,
+    ?assertEqual({error, already_covered},
+                 receive {second, R2} -> R2 after 10000 -> error(no_second_start) end),
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
+    forget_module(Mod).
+
+%% Reset and uncover act only for the owner that started the coverage.
+reset_and_uncover_require_the_owner_test() ->
+    Mod = erly_companion_test_cover_owner,
+    Orig = load_generation(Mod, 1),
+    {ok, Owner} = erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, undefined),
+    Cref = persistent_term:get({cover, Mod}),
+    Stranger = make_ref(),
+    ?assertEqual({error, not_owner}, erly_companion:cover_reset(Mod, cover_source(Mod, 2), 1, Stranger)),
+    ?assertEqual({error, not_owner}, erly_companion:cover_uncover(Mod, Stranger)),
+    ?assertEqual(Cref, persistent_term:get({cover, Mod})),
+    ?assertEqual(2, Mod:x()),
+    ?assertEqual(ok, erly_companion:cover_reset(Mod, cover_source(Mod, 2), 1, Owner)),
+    ?assertNotEqual(Cref, persistent_term:get({cover, Mod})),
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
+    forget_module(Mod).
+
+%% The running generation differs from the object code the session would
+%% restore, so uncover would end on different code: the start is refused
+%% and the running generation stays.
+loaded_code_differing_from_the_object_refuses_start_test() ->
+    Mod = erly_companion_test_cover_generations,
+    _Running = load_generation(Mod, 1),
+    OnPath = generation_beam(Mod, 3),
+    ?assertEqual({error, loaded_code_differs},
+                 erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, OnPath, undefined)),
+    ?assertEqual(1, Mod:x()),
+    assert_unpublished(Mod),
+    forget_module(Mod).
+
+%% A failed reset leaves the previous generation's counter binding and its
+%% live bumps untouched instead of overwriting or erasing it.
+failed_reset_restores_previous_counter_binding_test() ->
     Mod = erly_companion_test_reinstrument,
-    GoodSrc = <<"-module(erly_companion_test_reinstrument). "
-                "-export([x/0]). x() -> 1.">>,
-    {ok, Mod} = erly_companion:cover_instrument(Mod, GoodSrc, 1),
+    Orig = load_generation(Mod, 1),
+    {ok, Owner} = erly_companion:cover_instrument(Mod, cover_source(Mod, 2), 1, Orig, undefined),
     Cref = persistent_term:get({cover, Mod}),
     ok = counters:add(Cref, 1, 7),
     BadSrc = <<"-module(erly_companion_test_reinstrument). "
                "-export([x/0]). x() -> missing_function().">>,
-    {error, {compile, _}} = erly_companion:cover_instrument(Mod, BadSrc, 1),
+    {error, {compile, _}} = erly_companion:cover_reset(Mod, BadSrc, 1, Owner),
     ?assertEqual(Cref, persistent_term:get({cover, Mod}, absent)),
-    ?assertEqual({ok, [7]}, erly_companion:cover_read(Mod, 1)).
+    ?assertEqual({ok, [7]}, erly_companion:cover_read(Mod, 1)),
+    ?assertEqual(ok, erly_companion:cover_uncover(Mod, Owner)),
+    forget_module(Mod).
+
+generation_beam(Mod, Value) ->
+    {ok, Mod, Bin} =
+        compile:forms([{attribute, 1, module, Mod},
+                       {attribute, 2, export, [{x, 0}]},
+                       {function, 3, x, 0, [{clause, 3, [], [], [{integer, 3, Value}]}]}],
+                      [binary]),
+    Bin.
+
+load_generation(Mod, Value) ->
+    Bin = generation_beam(Mod, Value),
+    {module, Mod} = code:load_binary(Mod, "erly_companion_test", Bin),
+    Bin.
+
+%% Instrumented source: `x()` bumps the first counter and returns `Value`.
+cover_source(Mod, Value) ->
+    iolist_to_binary(io_lib:format(
+        "-module(~s). -export([x/0]). "
+        "x() -> counters:add(persistent_term:get({cover, ~s}), 1, 1), ~b.",
+        [Mod, Mod, Value])).
+
+assert_unpublished(Mod) ->
+    ?assertEqual(absent, persistent_term:get({cover, Mod}, absent)),
+    ?assertEqual(absent, persistent_term:get({erly_cover_owner, Mod}, absent)).
+
+forget_module(Mod) ->
+    _ = code:purge(Mod),
+    _ = code:delete(Mod),
+    _ = code:purge(Mod),
+    ok.
+
+receive_add() ->
+    receive
+        {add, _, _, _} = Add -> Add
+    after 10000 ->
+        error(no_teardown_registration)
+    end.
 
 %% Public update_anchor/2 replaces the cleanup action list synchronously
 %% and returns `ok`, so a subsequent cleanup runs the new actions rather

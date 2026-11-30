@@ -52,7 +52,7 @@ fn cache_file_path() -> Result<PathBuf, String> {
 /// `erly_companion_beams::COMPANION_PROTOCOL_VSN` and the
 /// `-vsn(N)` attribute inside `erly_companion.erl`. Bumping any of
 /// the three is a coordinated change.
-const EXPECTED_VSN: u32 = 6;
+const EXPECTED_VSN: u32 = 7;
 
 /// Compile `erly_companion.erl` against every OTP major in the matrix
 /// and write the resulting `.beam` files to the committed `beams/`

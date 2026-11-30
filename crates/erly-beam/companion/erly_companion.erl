@@ -16,7 +16,7 @@
 %% the bundled .beams agree.
 -module(erly_companion).
 
--vsn(6).
+-vsn(7).
 
 -export([version/0,
          install_anchor/2,
@@ -25,7 +25,8 @@
          cleanup_anchor/2,
          dismiss_anchor/1,
          ets_first_keys/2,
-         cover_instrument/3,
+         cover_instrument/5,
+         cover_reset/4,
          cover_read/2,
          cover_uncover/2]).
 
@@ -33,7 +34,7 @@
 %% `erly_beam::companion::COMPANION_PROTOCOL_VSN` on the Rust
 %% side; `check-companion-beams` asserts the bundled .beams all
 %% carry the same value.
--define(PROTOCOL_VSN, 6).
+-define(PROTOCOL_VSN, 7).
 
 %% Per-action cap, applied inside the anchor process when
 %% running the cleanup list. An action that hangs longer is
@@ -183,44 +184,133 @@ collect_keys(Tab, Key, N, Acc) ->
 %% (reload the original bytes, erase the counter ref), NOT anything in OTP's
 %% `cover` module: `cover` exports no per-module uncover at any arity, and
 %% `cover:stop/1` takes a node, so a module atom passed to it type-checks and
-%% reverts nothing. The anchor's `{cover_uncover, M, Bin}` cleanup action
+%% reverts nothing. The anchor's `{cover_uncover, M, Owner}` cleanup action
 %% routes here.
+%%
+%% Ownership. `cover_instrument/5` publishes `{erly_cover_owner, Module} =>
+%% {Owner, OriginalBin}` beside the counter ref, where `Owner` is a fresh
+%% reference returned to the session. Reset and uncover act only for the
+%% matching owner, so one session cannot replace or erase another's counters.
+%% Every ownership transition of a module runs under one node-local `global`
+%% lock: each rpc request runs in its own process, so the check and the
+%% publication would otherwise interleave across concurrent sessions.
 
-%% Compile instrumented Erlang source and hot-load it. `Source` is a binary
-%% carrying the instrumented module's source text, produced Rust-side by
-%% `erly_syntax::erl_ast::print_module` after the `erly-syntax` Instrument pass
-%% (the printer is round-trip-faithful: re-parsing through `erl_parse` yields an
-%% equivalent form list). `NumSites` sizes the counter array (number of bump
-%% sites the Instrument pass emitted). Scans + parses the source into forms,
-%% compiles them, and only after compilation succeeds allocates the counter
-%% array, stores it in `persistent_term`, and loads the new bytecode. On scan,
-%% parse, or compile failure no counter ref is created and any live binding
-%% stays untouched. On load failure or exception the previous `{cover, Module}`
-%% binding, if any, is restored (or erased if previously absent), so a failed
-%% replacement leaves the still-current previous generation with the counter
-%% ref its bumps read through. Returns `{ok, Module}` | `{error, Reason}`.
-cover_instrument(Module, Source, NumSites)
+-define(OWNER_KEY(Module), {erly_cover_owner, Module}).
+
+%% Start covering `Module`: compile instrumented Erlang source and hot-load
+%% it. `Source` is a binary carrying the instrumented module's source text,
+%% produced Rust-side by `erly_syntax::erl_ast::print_module` after the
+%% `erly-syntax` Instrument pass (the printer is round-trip-faithful:
+%% re-parsing through `erl_parse` yields an equivalent form list). `NumSites`
+%% sizes the counter array (number of bump sites the Instrument pass
+%% emitted). `OriginalBin` is the object code the session instrumented,
+%% which uncover reloads.
+%%
+%% Under the module's lock the start refuses a module another session owns
+%% (`already_covered`) and a loaded module whose code differs from
+%% `OriginalBin` (`loaded_code_differs`, the md5 comparison
+%% `code:module_status/1` makes), since uncover would replace the running
+%% code with different code. With an `Anchor`, the owner's
+%% `{cover_uncover, Module, Owner}` action is added to the anchor before
+%% anything is published, so the teardown survives a lost reply; an anchor
+%% that is already gone refuses the start. Only then are the owner record and
+%% counter array published and the new bytecode loaded. A refused or failed
+%% start publishes nothing and leaves any previous binding untouched.
+%% Returns `{ok, Owner}` | `{error, Reason}`.
+cover_instrument(Module, Source, NumSites, OriginalBin, Anchor)
         when is_atom(Module), is_binary(Source),
-             is_integer(NumSites), NumSites >= 0 ->
-    try
-        case cover_source_to_forms(Source) of
-            {ok, Forms} ->
-                case compile:forms(Forms, [binary, return_errors]) of
-                    {ok, Module, Bin} ->
-                        cover_load_instrumented(Module, Bin, NumSites);
-                    {ok, Module, Bin, _Warnings} ->
-                        cover_load_instrumented(Module, Bin, NumSites);
-                    Other ->
-                        {error, {compile, Other}}
-                end;
-            {error, _} = Err ->
-                Err
-        end
+             is_integer(NumSites), NumSites >= 0, is_binary(OriginalBin),
+             (Anchor =:= undefined orelse is_pid(Anchor)) ->
+    try cover_compile(Module, Source) of
+        {ok, Bin} ->
+            with_cover_lock(Module, fun() ->
+                cover_start(Module, Bin, NumSites, OriginalBin, Anchor)
+            end);
+        {error, _} = Err ->
+            Err
     catch
         error:Reason -> {error, Reason}
     end;
-cover_instrument(_, _, _) ->
+cover_instrument(_, _, _, _, _) ->
     {error, badarg}.
+
+cover_start(Module, Bin, NumSites, OriginalBin, Anchor) ->
+    case persistent_term:get(?OWNER_KEY(Module), undefined) of
+        undefined ->
+            case loaded_code_matches(Module, OriginalBin) of
+                true ->
+                    Owner = make_ref(),
+                    case register_cleanup(Anchor, {cover_uncover, Module, Owner}) of
+                        ok ->
+                            persistent_term:put(?OWNER_KEY(Module), {Owner, OriginalBin}),
+                            case cover_load_instrumented(Module, Bin, NumSites) of
+                                ok ->
+                                    {ok, Owner};
+                                {error, _} = Err ->
+                                    _ = persistent_term:erase(?OWNER_KEY(Module)),
+                                    Err
+                            end;
+                        {error, Reason} ->
+                            {error, {anchor, Reason}}
+                    end;
+                false ->
+                    {error, loaded_code_differs}
+            end;
+        _ ->
+            {error, already_covered}
+    end.
+
+%% Restart the counters of a module this `Owner` covers: recompile `Source`
+%% and reload it with a fresh counter array. Returns `ok` | `{error,
+%% not_owner}` | `{error, Reason}`; a failure leaves the previous generation
+%% and its counter binding in place.
+cover_reset(Module, Source, NumSites, Owner)
+        when is_atom(Module), is_binary(Source),
+             is_integer(NumSites), NumSites >= 0, is_reference(Owner) ->
+    try cover_compile(Module, Source) of
+        {ok, Bin} ->
+            with_cover_lock(Module, fun() ->
+                case persistent_term:get(?OWNER_KEY(Module), undefined) of
+                    {Owner, _} -> cover_load_instrumented(Module, Bin, NumSites);
+                    _ -> {error, not_owner}
+                end
+            end);
+        {error, _} = Err ->
+            Err
+    catch
+        error:Reason -> {error, Reason}
+    end;
+cover_reset(_, _, _, _) ->
+    {error, badarg}.
+
+with_cover_lock(Module, Fun) ->
+    global:trans({{erly_cover, Module}, self()}, Fun, [node()]).
+
+%% A module that is not loaded has no running code to differ from.
+loaded_code_matches(Module, OriginalBin) ->
+    try erlang:get_module_info(Module, md5) of
+        MD5 -> beam_lib:md5(OriginalBin) =:= {ok, {Module, MD5}}
+    catch
+        error:badarg -> true
+    end.
+
+register_cleanup(undefined, _Action) ->
+    ok;
+register_cleanup(Anchor, Action) ->
+    request_reply(Anchor, {add, Action}).
+
+%% Scan, parse, and compile instrumented source for `Module`.
+%% Returns `{ok, Bin}` | `{error, Reason}`.
+cover_compile(Module, Source) ->
+    case cover_source_to_forms(Source) of
+        {ok, Forms} ->
+            case compile:forms(Forms, [binary, return_errors]) of
+                {ok, Module, Bin} -> {ok, Bin};
+                Other -> {error, {compile, Other}}
+            end;
+        {error, _} = Err ->
+            Err
+    end.
 
 %% Scan + parse Erlang source (a binary) into an `erl_parse` form list,
 %% splitting the token stream on `dot` boundaries and parsing each form
@@ -243,20 +333,25 @@ cover_parse_forms([{dot, _} = Dot | Rest], Partial, Acc) ->
 cover_parse_forms([Tok | Rest], Partial, Acc) ->
     cover_parse_forms(Rest, [Tok | Partial], Acc).
 
+%% Publish a fresh counter array and load the instrumented bytecode. On load
+%% failure or exception the previous `{cover, Module}` binding, if any, is
+%% restored (or erased if previously absent), so a failed replacement leaves
+%% the still-current previous generation with the counter ref its bumps read
+%% through.
 cover_load_instrumented(Module, Bin, NumSites) ->
     Prev = persistent_term:get({cover, Module}, undefined),
     Cref = counters:new(max(NumSites, 1), [write_concurrency]),
     persistent_term:put({cover, Module}, Cref),
     try code:load_binary(Module, "erly_cover_instrumented", Bin) of
         {module, Module} ->
-            {ok, Module};
+            ok;
         {error, LoadErr} ->
             cover_restore_previous(Module, Prev),
             {error, {load, LoadErr}}
     catch
-        Class:Reason:Stack ->
+        Class:Reason ->
             cover_restore_previous(Module, Prev),
-            erlang:raise(Class, Reason, Stack)
+            {error, {load, {Class, Reason}}}
     end.
 
 %% Restore the `{cover, Module}` binding a still-current previous
@@ -283,34 +378,46 @@ cover_read(Module, NumSites)
 cover_read(_, _) ->
     {error, badarg}.
 
-%% Uncover an instrumented module: reload the original `.beam` bytes (shipped
-%% from the Rust side, which captured them via `code:get_object_code/1` before
-%% instrumenting), then erase the `persistent_term` counter ref so the array
-%% can be GC'd. A rejected reload returns the error and leaves the binding in
-%% place: the still-current instrumented code bumps through `{cover, Module}`,
-%% so disposing of the counter would crash every subsequent execution of it.
-%% The counter ref is erased only once the original bytes are current again.
-%% Returns `ok` | `{error, {reload, Reason}}`.
-cover_uncover(Module, OriginalBin)
-        when is_atom(Module), is_binary(OriginalBin) ->
-    case code:load_binary(Module, "erly_cover_original", OriginalBin) of
-        {module, Module} ->
-            _ = persistent_term:erase({cover, Module}),
-            ok;
-        {error, LoadErr} ->
-            {error, {reload, LoadErr}}
-    end;
+%% Uncover a module this `Owner` covers: reload the object code captured at
+%% start, then erase the owner record and the counter ref so the array can be
+%% GC'd. A module this owner does not cover (never published, or already
+%% uncovered) needs nothing and returns `ok`; one another session covers
+%% returns `{error, not_owner}` and is left alone. A rejected reload returns
+%% the error and leaves the bindings in place: the still-current instrumented
+%% code bumps through `{cover, Module}`, so disposing of the counter would
+%% crash every subsequent execution of it.
+%% Returns `ok` | `{error, not_owner}` | `{error, {reload, Reason}}`.
+cover_uncover(Module, Owner) when is_atom(Module), is_reference(Owner) ->
+    with_cover_lock(Module, fun() ->
+        case persistent_term:get(?OWNER_KEY(Module), undefined) of
+            {Owner, OriginalBin} ->
+                case code:load_binary(Module, "erly_cover_original", OriginalBin) of
+                    {module, Module} ->
+                        _ = persistent_term:erase({cover, Module}),
+                        _ = persistent_term:erase(?OWNER_KEY(Module)),
+                        ok;
+                    {error, LoadErr} ->
+                        {error, {reload, LoadErr}}
+                end;
+            undefined ->
+                ok;
+            _ ->
+                {error, not_owner}
+        end
+    end);
 cover_uncover(_, _) ->
     {error, badarg}.
 
 %% -- internals --
 
 %% Generic fixed-timeout request/reply for RPCs whose turnaround
-%% does not depend on action count (update_anchor, dismiss_anchor).
+%% does not depend on action count (update_anchor, dismiss_anchor, and a
+%% form-patch start registering its teardown).
 %%
-%% `Request` is `{update, NewActions}` or `dismiss`; this helper builds
-%% the matching anchor message (`{update, NewActions, self(), Ref}` or
-%% `{dismiss, self(), Ref}`) carrying a fresh `Ref`. The anchor echoes
+%% `Request` is `{update, NewActions}`, `{add, Action}`, or `dismiss`; this
+%% helper builds the matching anchor message (`{update, NewActions, self(),
+%% Ref}`, `{add, Action, self(), Ref}`, or `{dismiss, self(), Ref}`) carrying
+%% a fresh `Ref`. The anchor echoes
 %% the ref in `{anchor_reply, Ref, Reply}`, so a reply that lands after
 %% a timeout is correlated with its own invocation and can never satisfy
 %% a later call from this process. The monitor is scoped to this RPC;
@@ -324,6 +431,7 @@ request_reply(AnchorPid, Request) ->
     MRef = erlang:monitor(process, AnchorPid),
     Msg = case Request of
         {update, NewActions} -> {update, NewActions, self(), Ref};
+        {add, Action} -> {add, Action, self(), Ref};
         dismiss -> {dismiss, self(), Ref}
     end,
     AnchorPid ! Msg,
@@ -408,6 +516,11 @@ anchor_loop(LocalNodeName, Actions) ->
         {update, NewActions, From, Ref} ->
             From ! {anchor_reply, Ref, ok},
             anchor_loop(LocalNodeName, NewActions);
+        {add, Action, From, Ref} ->
+            %% A form-patch start registering its owner's teardown before it
+            %% publishes anything.
+            From ! {anchor_reply, Ref, ok},
+            anchor_loop(LocalNodeName, Actions ++ [Action]);
         {cleanup, From, Ref} ->
             %% Synchronous cleanup: collect failures and report them.
             %% Consumers receive `ok` when all actions succeed, or
@@ -507,14 +620,14 @@ run_one_result(Action) ->
         {error, timeout}
     end.
 
-%% Form-patch coverage teardown: reload the original `.beam` bytes the Rust
-%% side captured before instrumenting and erase the counter ref. See the
-%% `cover_uncover/2` commentary above for why this is not an OTP-`cover` call.
-%% A rejected reload raises: the teardown did not complete, and the
-%% collector must record the failure rather than report the action as done.
-do_action({cover_uncover, Module, OriginalBin})
-        when is_atom(Module), is_binary(OriginalBin) ->
-    case cover_uncover(Module, OriginalBin) of
+%% Form-patch coverage teardown for one owner: reload the original object
+%% code and erase the counter ref. See the `cover_uncover/2` commentary above
+%% for why this is not an OTP-`cover` call. A rejected reload or another
+%% owner's module raises: the teardown did not complete, and the collector
+%% must record the failure rather than report the action as done.
+do_action({cover_uncover, Module, Owner})
+        when is_atom(Module), is_reference(Owner) ->
+    case cover_uncover(Module, Owner) of
         ok -> ok;
         {error, Reason} -> erlang:error(Reason)
     end;
@@ -569,7 +682,7 @@ validate_actions([H | T]) ->
     end;
 validate_actions(_) -> {error, badarg}.
 
-is_valid_action({cover_uncover, M, Bin}) when is_atom(M), is_binary(Bin) -> true;
+is_valid_action({cover_uncover, M, Owner}) when is_atom(M), is_reference(Owner) -> true;
 is_valid_action(set_coverage_mode_none) -> true;
 is_valid_action(stop_tracer) -> true;
 is_valid_action({unregister_name, N}) when is_atom(N) -> true;
