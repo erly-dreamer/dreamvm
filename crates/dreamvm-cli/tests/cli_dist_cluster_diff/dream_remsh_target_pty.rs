@@ -39,14 +39,12 @@ fn have_ptmx() -> bool {
 }
 
 fn short_hostname() -> Option<String> {
-    let run = support::run_bounded(
-        {
-            let mut command = Command::new("uname");
-            command.arg("-n");
-            command
-        },
-        Duration::from_secs(10),
-    );
+    let mut command = Command::new("uname");
+    command.arg("-n");
+    // A missing `uname` is a skip, like any other unusable lookup.
+    let run = support::try_spawn_bounded(&mut command)
+        .ok()?
+        .wait(Duration::from_secs(10));
     if run.timed_out || !run.status.success() {
         return None;
     }

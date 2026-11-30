@@ -3,7 +3,9 @@
 //! tests.
 
 #[allow(unused_imports)] // each test binary uses a different subset
-pub use dreamvm_test::toolchain::{BoundedChild, Run, output_bounded, run_bounded, spawn_bounded};
+pub use dreamvm_test::toolchain::{
+    BoundedChild, Run, output_bounded, run_bounded, spawn_bounded, try_spawn_bounded,
+};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
