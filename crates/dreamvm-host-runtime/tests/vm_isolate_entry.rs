@@ -5,10 +5,12 @@
 #![cfg(feature = "beam")]
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use dreamvm_host_runtime::core_vm::{
-    CodePath, ExecOutcome, IsolateBootError, VmIsolate, VmIsolateConfig,
+    CodePath, CoreJitBackend, ExecOutcome, IsolateBootError, SlicePolicy, VmIsolate,
+    VmIsolateConfig,
 };
 use dreamvm_nif::BeamExportMismatch;
 use dreamvm_test::toolchain::OtpOraclePool;
@@ -147,4 +149,106 @@ fn export_verification_reads_code_path_modules_without_loading_them() {
     // Verification reads the module's exports; it does not install it.
     let module = vm.atoms().intern("export_probe");
     assert!(vm.code_server().active_id_of(module).is_none());
+}
+
+const QUICK_ERL: &str = r"
+-module(quick_probe).
+-export([ok/0, count/1, mark/0, marked/0]).
+
+ok() -> ok.
+
+count(0) -> done;
+count(N) -> count(N - 1).
+
+mark() -> persistent_term:put(quick_probe_marked, true).
+
+marked() -> persistent_term:get(quick_probe_marked, false).
+";
+
+#[test]
+fn a_call_with_no_turns_is_refused_on_every_scheduler_backend() {
+    for (schedulers, multi_threaded) in [(1, false), (2, true)] {
+        let mut vm = VmIsolate::with_config(VmIsolateConfig {
+            schedulers,
+            multi_threaded,
+            max_turns: 0,
+            ..VmIsolateConfig::default()
+        });
+        vm.load_bytes(&compile(QUICK_ERL), "quick_probe.beam")
+            .expect("load probe");
+        let result = vm.run_scheduled_etf("quick_probe", "ok", &[]);
+        assert!(
+            matches!(
+                &result,
+                Err(IsolateBootError::TurnLimitExceeded { max_turns: 0, .. })
+            ),
+            "schedulers={schedulers}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_threaded_call_that_finishes_past_its_turn_limit_is_refused() {
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 2,
+        multi_threaded: true,
+        max_turns: 2,
+        slice_policy: SlicePolicy::Preemptive(NonZeroU32::new(100).unwrap()),
+        ..VmIsolateConfig::default()
+    });
+    vm.load_bytes(&compile(QUICK_ERL), "quick_probe.beam")
+        .expect("load probe");
+    // Tens of thousands of reductions take far more than two 100-reduction
+    // turns, however quickly the schedulers finish them.
+    let result = vm.run_scheduled_etf("quick_probe", "count", &[Term::Integer(20_000)]);
+    assert!(
+        matches!(
+            &result,
+            Err(IsolateBootError::TurnLimitExceeded { max_turns: 2, .. })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Fails its first drive without running anything, then drives normally.
+struct FailOnceBackend {
+    failed: bool,
+}
+
+impl CoreJitBackend for FailOnceBackend {
+    fn run_cluster_until_quiescent(
+        &mut self,
+        cluster: &mut dreamvm_core_exec::SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, String> {
+        if !self.failed {
+            self.failed = true;
+            return Err("injected backend failure".to_owned());
+        }
+        Ok(cluster.run_until_quiescent(reduction_budget, max_turns))
+    }
+}
+
+#[test]
+fn a_call_whose_drive_fails_never_runs_later() {
+    let mut vm = VmIsolate::with_config(VmIsolateConfig {
+        schedulers: 1,
+        multi_threaded: false,
+        ..VmIsolateConfig::default()
+    });
+    vm.load_bytes(&compile(QUICK_ERL), "quick_probe.beam")
+        .expect("load probe");
+    vm.set_jit_backend(Some(Box::new(FailOnceBackend { failed: false })));
+
+    let err = vm
+        .run_scheduled_etf("quick_probe", "mark", &[])
+        .expect_err("the first drive fails");
+    assert!(matches!(&err, IsolateBootError::Jit(_)), "{err:?}");
+    // The next drive runs only its own call: the failed one was withdrawn.
+    assert_eq!(
+        vm.run_scheduled_etf("quick_probe", "marked", &[])
+            .expect("second call"),
+        ExecOutcome::Value(Term::Atom(erly_symbols::Atom::known("false")))
+    );
 }

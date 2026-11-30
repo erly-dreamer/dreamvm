@@ -2545,7 +2545,9 @@ impl VmIsolate {
     ///
     /// # Errors
     ///
-    /// Returns [`IsolateBootError`] if native compilation fails or `max_turns` is exceeded.
+    /// Returns [`IsolateBootError`] if native compilation fails or the call needs more
+    /// than `max_turns` turns. Either way the call's process is stopped, so it never
+    /// runs later.
     pub fn run_scheduled_etf(
         &mut self,
         module: &str,
@@ -2557,70 +2559,70 @@ impl VmIsolate {
             .iter()
             .map(|t| etf_to_detached(&self.atoms, &cs.global_literals(), t))
             .collect();
+        let max_turns = self.config.max_turns;
+        let limit_exceeded = || IsolateBootError::TurnLimitExceeded {
+            mfa: format!("{module}:{function}/{}", args.len()),
+            max_turns,
+        };
+        // A call with no turns to run is refused before it is dispatched.
+        if max_turns == 0 {
+            return Err(limit_exceeded());
+        }
         match &mut self.cluster {
             CoreClusterBackend::Single(sim) => {
                 sim.clear_halt_status();
                 let root_pid = sim.spawn_beam_mfa(module, function, &det_args);
-                if let CoreClusterBackend::Single(sim) = &mut self.cluster {
-                    sim.set_target_actor(Some(root_pid));
-                }
+                sim.set_target_actor(Some(root_pid));
                 let driven = self.drive_cluster();
-                if let CoreClusterBackend::Single(sim2) = &mut self.cluster {
-                    sim2.set_target_actor(None);
+                let CoreClusterBackend::Single(sim) = &mut self.cluster else {
+                    unreachable!("the scheduler backend does not change during a call");
+                };
+                sim.set_target_actor(None);
+                let turns = match driven {
+                    Ok(turns) => turns,
+                    Err(err) => {
+                        sim.abort_call_actor(root_pid);
+                        return Err(err);
+                    }
+                };
+                if let Some(status) = sim.halt_status() {
+                    return Ok(ExecOutcome::Halted(status));
                 }
-                let turns = driven?;
-                if let CoreClusterBackend::Single(sim2) = &self.cluster {
-                    if let Some(status) = sim2.halt_status() {
-                        return Ok(ExecOutcome::Halted(status));
-                    }
-                    if turns >= self.config.max_turns && !sim2.has_completed_record(root_pid) {
-                        return Err(IsolateBootError::TurnLimitExceeded {
-                            mfa: format!("{module}:{function}/{}", args.len()),
-                            max_turns: self.config.max_turns,
-                        });
-                    }
+                if turns >= max_turns && !sim.has_completed_record(root_pid) {
+                    sim.abort_call_actor(root_pid);
+                    return Err(limit_exceeded());
                 }
                 Ok(self.project_completed_actor(root_pid))
             }
             CoreClusterBackend::Multi(pool) => {
                 pool.clear_halt_status();
-                let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
-                // Scheduler threads run the call; wake on its completion or a halt,
-                // and between waits apply the turn limit to every scheduler's turns,
+                // Scheduler threads run the call. Wake on its completion or a halt,
+                // and apply the turn limit to every scheduler's turns since dispatch,
                 // as the single-threaded driver does.
                 let start_turns = total_dir_turns(&self.dir);
-                let finished = loop {
-                    let CoreClusterBackend::Multi(pool) = &self.cluster else {
-                        unreachable!("the scheduler backend does not change during a call");
-                    };
-                    if pool.wait_for_target_or_halt(root_pid, MULTI_TURN_LIMIT_POLL) {
-                        break true;
-                    }
-                    let turns = total_dir_turns(&self.dir).saturating_sub(start_turns);
-                    if turns >= self.config.max_turns as u64 {
-                        break false;
-                    }
+                let used_turns = |dir: &dreamvm_core_actor::PidSlotDirectory| {
+                    total_dir_turns(dir).saturating_sub(start_turns)
                 };
-                if !finished {
-                    self.kill_and_reap_multi_runner(root_pid);
-                }
-                let halt_opt = match &self.cluster {
-                    CoreClusterBackend::Multi(pool) => pool.halt_status(),
-                    CoreClusterBackend::Single(sim) => sim.halt_status(),
+                let root_pid = pool.spawn_beam_mfa(module, function, &det_args);
+                let CoreClusterBackend::Multi(pool) = &self.cluster else {
+                    unreachable!("the scheduler backend does not change during a call");
                 };
-                self.drain_resource_finalizers();
-                if let Some(status) = halt_opt {
-                    if let CoreClusterBackend::Multi(pool) = &self.cluster {
-                        pool.discard_completed_record(root_pid);
-                    }
+                while !pool.wait_for_target_or_halt(root_pid, MULTI_TURN_LIMIT_POLL)
+                    && used_turns(&self.dir) < max_turns as u64
+                {}
+                if let Some(status) = pool.halt_status() {
+                    pool.discard_completed_record(root_pid);
+                    self.drain_resource_finalizers();
                     return Ok(ExecOutcome::Halted(status));
                 }
-                if !finished {
-                    return Err(IsolateBootError::TurnLimitExceeded {
-                        mfa: format!("{module}:{function}/{}", args.len()),
-                        max_turns: self.config.max_turns,
-                    });
+                // A call that finished between checks still had to fit the limit.
+                if !pool.has_completed_record(root_pid) || used_turns(&self.dir) > max_turns as u64
+                {
+                    self.kill_and_reap_multi_runner(root_pid);
+                    self.drain_resource_finalizers();
+                    return Err(limit_exceeded());
                 }
+                self.drain_resource_finalizers();
                 Ok(self.project_completed_actor(root_pid))
             }
         }
