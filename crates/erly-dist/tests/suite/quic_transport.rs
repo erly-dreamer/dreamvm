@@ -1286,8 +1286,22 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
 async fn live_net_ticktime_change_restarts_the_dead_peer_window() {
     let pki = TempPki::generate();
     let (mut client_conn, _silent_server) = establish_mtls_pair(&pki).await;
+    // A change a new connection would refuse leaves the live timing alone.
+    assert!(matches!(
+        client_conn.set_net_ticktime(Duration::from_millis(1), 4),
+        Err(QuicDistError::InvalidConfig { .. })
+    ));
+    assert!(
+        client_conn
+            .set_net_ticktime(Duration::from_secs(1), 3)
+            .is_err()
+    );
+    assert_eq!(client_conn.net_ticktime(), Duration::from_secs(60));
+
     // Under the default 60 s window the silent peer would outlive this test.
-    client_conn.set_net_ticktime(Duration::from_millis(120), 4);
+    client_conn
+        .set_net_ticktime(Duration::from_millis(120), 4)
+        .unwrap();
     assert_eq!(client_conn.net_ticktime(), Duration::from_millis(120));
     assert_eq!(client_conn.tick_intensity(), 4);
 

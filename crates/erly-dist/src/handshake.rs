@@ -1699,25 +1699,16 @@ impl Handshake {
             });
         }
 
-        // body = Flags:8bytes + Creation:4bytes + NameLen:2bytes + Name
-        if body.len() < 14 {
-            let got = body.len();
-            return self.fail_closed(|| DistError::Truncated { needed: 14, got });
-        }
-
-        let flags = u64::from_be_bytes(body[0..8].try_into().expect("slice is 8 bytes"));
-        let creation = u32::from_be_bytes(body[8..12].try_into().expect("slice is 4 bytes"));
-        let name_len =
-            u16::from_be_bytes(body[12..14].try_into().expect("slice is 2 bytes")) as usize;
-
-        if body.len() < 14 + name_len {
-            let needed = 14 + name_len;
-            let got = body.len();
-            return self.fail_closed(|| DistError::Truncated { needed, got });
-        }
-
-        let name_bytes = &body[14..14 + name_len];
-        let peer_flags = DFlags::from_bits(flags);
+        let SendNameFields {
+            flags: peer_flags,
+            creation,
+            name: name_bytes,
+        } = match decode_send_name_fields(body) {
+            Ok(fields) => fields,
+            Err((needed, got)) => {
+                return self.fail_closed(|| DistError::Truncated { needed, got });
+            }
+        };
 
         // Validate mandatory flags (peer MUST set the full DFLAG_DIST_MANDATORY
         // set; missing is fatal). Checked after expansion of the OTP-25 digest.
@@ -2203,27 +2194,53 @@ pub fn expand_mandatory_25_flag(flags: u64) -> u64 {
     }
 }
 
+/// The fields of a `send_name` body after its tag (`dist_util:recv_name_new/2`).
+struct SendNameFields<'a> {
+    flags: DFlags,
+    creation: u32,
+    name: &'a [u8],
+}
+
+/// Decodes Flags:u64, Creation:u32, NameLen:u16, Name. A short body fails with
+/// the `(needed, got)` byte counts.
+fn decode_send_name_fields(fields: &[u8]) -> Result<SendNameFields<'_>, (usize, usize)> {
+    let got = fields.len();
+    let header: &[u8; 14] = fields
+        .get(..14)
+        .and_then(|h| h.try_into().ok())
+        .ok_or((14, got))?;
+    let [f0, f1, f2, f3, f4, f5, f6, f7, c0, c1, c2, c3, n0, n1] = *header;
+    let name_len = usize::from(u16::from_be_bytes([n0, n1]));
+    let name = fields.get(14..14 + name_len).ok_or((14 + name_len, got))?;
+    Ok(SendNameFields {
+        flags: DFlags::from_bits(u64::from_be_bytes([f0, f1, f2, f3, f4, f5, f6, f7])),
+        creation: u32::from_be_bytes([c0, c1, c2, c3]),
+        name,
+    })
+}
+
 /// The static node name a `send_name` frame body announces, read before the
 /// handshake consumes the frame, so an acceptor can arbitrate a simultaneous
 /// connect from that peer (`dist_util:mark_pending/1`) before feeding it.
 ///
 /// `body` is the frame without its length prefix: `'N'`, Flags:u64,
-/// Creation:u32, NameLen:u16, Name. Returns `None` for any other message, a
-/// truncated body, a name that does not parse, or a dynamic-name (`NameMe`)
-/// request, which announces only a host.
+/// Creation:u32, NameLen:u16, Name. It is decoded and flag-checked exactly as
+/// [`Handshake`] does, so `None` covers every frame the handshake rejects
+/// before arbitration (another message, a truncated body, missing mandatory
+/// flags, a name that does not parse) as well as a dynamic-name (`NameMe`)
+/// request, which announces only a host. OTP likewise checks the flags before
+/// it marks the connection pending (`dist_util.erl` `handshake_other_started/1`).
 #[must_use]
 pub fn send_name_peer(body: &[u8]) -> Option<NodeName> {
     let (&tag, fields) = body.split_first()?;
     if tag != TAG_SEND_NAME {
         return None;
     }
-    let flags = u64::from_be_bytes(fields.get(0..8)?.try_into().ok()?);
-    if DFlags::from_bits(flags).contains(DFlag::NameMe) {
+    let fields = decode_send_name_fields(fields).ok()?;
+    if missing_mandatory_flags(fields.flags).is_some() || fields.flags.contains(DFlag::NameMe) {
         return None;
     }
-    let name_len = usize::from(u16::from_be_bytes(fields.get(12..14)?.try_into().ok()?));
-    let name = fields.get(14..14 + name_len)?;
-    NodeName::parse(std::str::from_utf8(name).ok()?).ok()
+    NodeName::parse(std::str::from_utf8(fields.name).ok()?).ok()
 }
 
 /// Generate a random u32 challenge value.

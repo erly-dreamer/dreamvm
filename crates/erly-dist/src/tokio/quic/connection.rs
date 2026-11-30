@@ -775,13 +775,24 @@ impl QuicDistConnection {
     /// Changes the keepalive timing of this live connection, as
     /// `net_kernel:set_net_ticktime/1` does for established connections: ticks
     /// follow `net_ticktime / tick_intensity`, and the dead-peer window restarts
-    /// at the new `net_ticktime`. A `tick_intensity` of `0` counts as `1`.
-    pub fn set_net_ticktime(&mut self, net_ticktime: Duration, tick_intensity: u32) {
-        let tick_intensity = tick_intensity.max(1);
+    /// at the new `net_ticktime`.
+    ///
+    /// # Errors
+    ///
+    /// [`QuicDistError::InvalidConfig`], leaving the timing unchanged, for a
+    /// value a new connection would also refuse: `tick_intensity` outside
+    /// `4..=1000`, a tick interval below 1 ms, or an unrepresentable deadline.
+    pub fn set_net_ticktime(
+        &mut self,
+        net_ticktime: Duration,
+        tick_intensity: u32,
+    ) -> Result<(), QuicDistError> {
+        crate::tokio::quic::config::validate_tick_timing(net_ticktime, tick_intensity)?;
         self.net_ticktime = net_ticktime;
         self.tick_intensity = tick_intensity;
         self.tick_interval = net_ticktime / tick_intensity;
         self.not_responding_at = saturating_deadline(Instant::now(), net_ticktime);
+        Ok(())
     }
 
     /// Configured number of persistent unidirectional causal actor lanes (`L`).

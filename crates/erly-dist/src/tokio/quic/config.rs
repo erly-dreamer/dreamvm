@@ -406,6 +406,23 @@ fn validate_common_timings(
     warn: u8,
     recover: u8,
 ) -> Result<(), QuicDistError> {
+    validate_tick_timing(net_ticktime, tick_intensity)?;
+    if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
+        return Err(QuicDistError::InvalidConfig {
+            reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
+        });
+    }
+    Ok(())
+}
+
+/// The keepalive timing a QUIC connection accepts, at connect and when changed
+/// live: `tick_intensity` in `4..=1000` (OTP's `net_tickintensity` range), a
+/// tick interval (`net_ticktime / tick_intensity`) of at least 1 ms, and a
+/// `net_ticktime` that still yields a representable deadline.
+pub(crate) fn validate_tick_timing(
+    net_ticktime: Duration,
+    tick_intensity: u32,
+) -> Result<(), QuicDistError> {
     if !(4..=1000).contains(&tick_intensity) {
         return Err(QuicDistError::InvalidConfig {
             reason: "tick_intensity must be in 4..=1000 per dist_util.erl",
@@ -423,11 +440,6 @@ fn validate_common_timings(
     {
         return Err(QuicDistError::InvalidConfig {
             reason: "net_ticktime is too large to represent as a deadline instant",
-        });
-    }
-    if !(1..=99).contains(&warn) || !(1..=99).contains(&recover) || warn <= recover {
-        return Err(QuicDistError::InvalidConfig {
-            reason: "backpressure_warn_pct must be in 1..=99 and strictly greater than backpressure_recover_pct",
         });
     }
     Ok(())

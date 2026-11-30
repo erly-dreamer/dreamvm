@@ -300,6 +300,11 @@ fn send_name_peer_reads_static_names_only() {
     assert_eq!(send_name_peer(&status), None);
     assert_eq!(send_name_peer(&[]), None);
 
+    // A frame the handshake would refuse for missing mandatory flags is not
+    // arbitrated on.
+    let unflagged = build_send_name(0, 7, "peer@host");
+    assert_eq!(send_name_peer(&unflagged[2..]), None);
+
     // A dynamic-name request carries only a host.
     let name_me = DFlags::default().set(DFlag::NameMe).bits();
     let dynamic = build_send_name(name_me, 0, "host");
