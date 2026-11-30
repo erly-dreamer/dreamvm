@@ -628,11 +628,10 @@ fn cover_instrument_ok(module: &str) -> Term {
 
 /// Build `erly_companion:cover_read/2` reply: `{ok, [0; n]}`.
 ///
-/// Provides 16 zero counts; `parse_count_list` takes only `num_sites` from
-/// the front, so any module with <= 16 sites works without knowing the exact
-/// count at reply-build time.
+/// The companion answers exactly one counter per site, and `bool_ops` has
+/// three sites in Function mode.
 fn cover_read_zeros() -> Term {
-    let zeros: Vec<Term> = (0..16).map(|_| Term::SmallInteger(0)).collect();
+    let zeros: Vec<Term> = (0..3).map(|_| Term::SmallInteger(0)).collect();
     ok_reply(proper_list(zeros))
 }
 

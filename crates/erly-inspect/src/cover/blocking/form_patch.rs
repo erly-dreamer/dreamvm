@@ -4,7 +4,10 @@
 //!
 //! 1. RPC `code:get_object_code(Module)` -> `{Module, Binary, Filename}` or
 //!    `error`. Capture `Binary` (the original `.beam`) for use by `cover_uncover`
-//!    later.
+//!    later. This is the object file found on the peer's code path. OTP's
+//!    `cover` likewise instruments the file on disk and reloads it with
+//!    `code:load_file/1` on stop, so a module whose loaded code differs from
+//!    that file is restored to the file's code.
 //! 2. Parse `Binary` via `erly-beam-format` -> `DebugInfo::Erlang { abstract_code, .. }`.
 //!    Unwrap `{raw_abstract_v1, Forms}` wrapper when present (beam_lib compat shape).
 //! 3. `erly_syntax::erl_ast::parse_forms(forms_term)` -> `Module`.
@@ -83,15 +86,23 @@ pub(crate) struct SiteInfo {
 /// `fp_uncover_all` (called for normal end/reset paths) needs the full
 /// `FormPatchModuleState`. On a partial-instrumentation error path, only
 /// the module atom and the original `.beam` bytes are required to call
-/// `cover_uncover` -- the source, num_sites, and site_table are not needed.
-/// Carrying this slim type instead of cloning the full state avoids deep-
-/// copying every already-instrumented `Vec<u8>` beam binary on every failure.
+/// `cover_uncover`, so the failure path moves those out of each state and
+/// drops the source and site table.
 #[derive(Debug)]
 pub(crate) struct FormPatchCleanupItem {
     /// Module atom.
     pub module: Atom,
     /// Original `.beam` bytes needed by `cover_uncover`.
     pub original_beam: Vec<u8>,
+}
+
+impl From<FormPatchModuleState> for FormPatchCleanupItem {
+    fn from(state: FormPatchModuleState) -> Self {
+        Self {
+            module: state.module,
+            original_beam: state.original_beam,
+        }
+    }
 }
 
 /// Everything retained for one instrumented module on the form-patch path.
@@ -103,7 +114,8 @@ pub(crate) struct FormPatchModuleState {
     pub original_beam: Vec<u8>,
     /// Instrumented Erlang source (for re-instrumentation on `reset`).
     pub source: String,
-    /// Number of counter sites emitted.
+    /// Number of counter sites emitted; at most `i32::MAX`, so it travels
+    /// as a 32-bit ETF integer.
     pub num_sites: u32,
     /// Site->location table; index `i` maps counter slot `i` to its source
     /// location.
@@ -396,6 +408,15 @@ fn rewrite_forms_here(
         .into_inner()
         .expect("Mutex not poisoned");
 
+    if i32::try_from(site_table.len()).is_err() {
+        return Err(CoverClientError::InstrumentationFailed {
+            module: module_atom,
+            reason: format!(
+                "{} coverage sites exceed the counter limit",
+                site_table.len()
+            ),
+        });
+    }
     let num_sites = site_table.len() as u32;
     let source = crate::deps::erly_erl_ast::print_module(&instrumented);
 
@@ -609,7 +630,8 @@ fn map_line_snapshot(
             let mut line_totals: BTreeMap<u32, u64> = BTreeMap::new();
             for site in &sites {
                 let count = counts.get(site.index as usize).copied().unwrap_or(0);
-                *line_totals.entry(site.line).or_insert(0) += count;
+                let total = line_totals.entry(site.line).or_insert(0);
+                *total = total.saturating_add(count);
             }
 
             let line_coverage = line_totals
@@ -691,11 +713,23 @@ pub(crate) fn rpc_get_object_code<A: crate::deps::erly_erldist::Adapter>(
     // {Module, Binary, Filename}: the filename is unused here.
     elems.pop();
     let binary = elems.pop().expect("checked as arity 3");
+    let reply_module = elems.pop().expect("checked as arity 3");
+    if !matches!(&reply_module, Term::Atom(m) if m == module) {
+        return Err(CoverClientError::UnexpectedReply {
+            context: "code:get_object_code/1 module field",
+            term: erly_etf::describe_term(&reply_module),
+        });
+    }
     // A whole compiled BEAM module -- move the buffer, do not copy it.
     into_binary(binary).map_err(|term| CoverClientError::UnexpectedReply {
         context: "code:get_object_code/1 binary field",
         term,
     })
+}
+
+/// The site count as the companion's integer argument.
+fn site_count_term(num_sites: u32) -> Term {
+    Term::Integer(i32::try_from(num_sites).expect("instrumentation bounds the site count"))
 }
 
 /// `erly_companion:cover_instrument(Module, SourceBinary, NumSites)` ->
@@ -712,7 +746,7 @@ pub(crate) fn rpc_cover_instrument<A: crate::deps::erly_erldist::Adapter>(
         elements: vec![
             Term::Atom(module.clone()),
             Term::Binary(source.as_bytes().to_vec()),
-            Term::Integer(num_sites as i32),
+            site_count_term(num_sites),
         ],
         tail: Box::new(Term::Nil),
     };
@@ -771,7 +805,7 @@ pub(crate) fn rpc_cover_read<A: crate::deps::erly_erldist::Adapter>(
     timeout: Duration,
 ) -> Result<Vec<u64>, CoverClientError> {
     let args = Term::List {
-        elements: vec![Term::Atom(module.clone()), Term::Integer(num_sites as i32)],
+        elements: vec![Term::Atom(module.clone()), site_count_term(num_sites)],
         tail: Box::new(Term::Nil),
     };
     let (pending_id, msg) = rpc.call(a("erly_companion"), a("cover_read"), args);
@@ -843,10 +877,10 @@ fn parse_count_list(
         }
     };
 
-    // Expect exactly num_sites entries (companion sends max(num_sites,1);
-    // accept >= num_sites).
+    // The companion sends exactly max(num_sites, 1) counters: a module
+    // without sites still gets a one-slot array.
     let expected = num_sites.max(1) as usize;
-    if elems.len() < expected {
+    if elems.len() != expected {
         return Err(CoverClientError::InstrumentationFailed {
             module: module.clone(),
             reason: format!(
@@ -859,16 +893,14 @@ fn parse_count_list(
 
     let mut counts = Vec::with_capacity(num_sites as usize);
     for elem in elems.into_iter().take(num_sites as usize) {
-        let n = match &elem {
-            Term::SmallInteger(n) => *n as u64,
-            Term::Integer(n) if *n >= 0 => *n as u64,
-            _ => {
-                return Err(CoverClientError::UnexpectedReply {
-                    context: "erly_companion:cover_read/2 count element",
-                    term: erly_etf::describe_term(&elem),
-                });
+        // A busy counter outgrows the 32-bit ETF integer and arrives as a
+        // big integer.
+        let n = erly_etf::expect_nonneg_integer(&elem).map_err(|term| {
+            CoverClientError::UnexpectedReply {
+                context: "erly_companion:cover_read/2 count element",
+                term,
             }
-        };
+        })?;
         counts.push(n);
     }
     Ok(counts)
@@ -918,12 +950,17 @@ pub(crate) fn rpc_cover_uncover<A: crate::deps::erly_erldist::Adapter>(
 /// Check whether `{cover, Module}` is already present in the peer's
 /// `persistent_term` -- i.e. some cover session already instrumented this
 /// module. RPCs `persistent_term:get({cover, Module}, undefined)`: an
-/// `undefined` reply means not-instrumented (safe to proceed); anything else
-/// means another session (or stale leftover from a crashed session) owns the
-/// counter array, so we surface `AlreadyCovered` rather than overwriting its
-/// `persistent_term` key and corrupting both sessions' counts (behavioural
-/// guarantee 3). Called only on the begin path, NOT on reset (reset knowingly
-/// re-instruments its own module).
+/// `undefined` reply means not-instrumented; anything else means another
+/// session (or stale leftover from a crashed session) owns the counter
+/// array, so we surface `AlreadyCovered` rather than overwriting its
+/// `persistent_term` key and corrupting both sessions' counts. Called only
+/// on the begin path, NOT on reset (reset knowingly re-instruments its own
+/// module).
+///
+/// This refuses a session that is already visible; it claims nothing. Two
+/// sessions that begin covering the same module on the same peer at the
+/// same time can both pass the check, and the later `cover_instrument`
+/// replaces the earlier one's counters.
 pub(crate) fn rpc_check_not_instrumented<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -1124,12 +1161,13 @@ pub(crate) fn instrument_module_elixir<A: crate::deps::erly_erldist::Adapter>(
 ///
 /// Returns one `FormPatchModuleState` per successfully instrumented module.
 ///
-/// On error, returns `Err((cleanup_items, err))` where `cleanup_items`
-/// contains slim `FormPatchCleanupItem` values for modules that were fully
-/// instrumented on the peer before the failure. The caller is responsible for
-/// calling `fp_uncover_cleanup` on those items to avoid leaking instrumentation
-/// state on the remote node. The slim type avoids deep-cloning every
-/// already-instrumented `Vec<u8>` beam binary on each failure path.
+/// On error, returns `Err((cleanup_items, err))` where `cleanup_items` holds
+/// every module that may be instrumented on the peer: those acknowledged
+/// before the failure, plus the failing module when its `cover_instrument`
+/// outcome is unknown (the reply was lost or unreadable after the peer may
+/// have loaded it). The caller is responsible for calling
+/// `fp_uncover_cleanup` on those items to avoid leaking instrumentation
+/// state on the remote node.
 pub(crate) fn fp_instrument_modules<A: crate::deps::erly_erldist::Adapter>(
     rpc: &mut Rpc,
     adapter: &mut A,
@@ -1138,107 +1176,98 @@ pub(crate) fn fp_instrument_modules<A: crate::deps::erly_erldist::Adapter>(
     timeout: Duration,
 ) -> Result<Vec<FormPatchModuleState>, (Vec<FormPatchCleanupItem>, CoverClientError)> {
     let mut states: Vec<FormPatchModuleState> = Vec::with_capacity(modules.len());
-
-    // Project accumulated states to slim cleanup items for error paths.
-    // This avoids deep-cloning every source String + site_table Vec<SiteInfo>
-    // just to call cover_uncover on failure; only module + original_beam are needed.
-    let cleanup_so_far = |states: &[FormPatchModuleState]| -> Vec<FormPatchCleanupItem> {
-        states
-            .iter()
-            .map(|s| FormPatchCleanupItem {
-                module: s.module.clone(),
-                original_beam: s.original_beam.clone(),
-            })
-            .collect()
-    };
-
     for module in modules {
-        // Step 0: refuse to race another session's instrumentation of this
-        // module (behavioural guarantee 3). Begin-path only; reset re-instruments.
-        rpc_check_not_instrumented(rpc, adapter, module, timeout)
-            .map_err(|e| (cleanup_so_far(&states), e))?;
+        match fp_instrument_module(rpc, adapter, module, mode, timeout) {
+            Ok(state) => states.push(state),
+            Err((uncertain, err)) => {
+                let cleanup = states
+                    .into_iter()
+                    .map(FormPatchCleanupItem::from)
+                    .chain(uncertain)
+                    .collect();
+                return Err((cleanup, err));
+            }
+        }
+    }
+    Ok(states)
+}
 
-        // Step 1: get original .beam bytes.
-        let original_beam = rpc_get_object_code(rpc, adapter, module, timeout)
-            .map_err(|e| (cleanup_so_far(&states), e))?;
+/// Instrument one module for [`fp_instrument_modules`].
+///
+/// On error, also returns the module's cleanup item when the peer may have
+/// loaded the instrumented code.
+fn fp_instrument_module<A: crate::deps::erly_erldist::Adapter>(
+    rpc: &mut Rpc,
+    adapter: &mut A,
+    module: &Atom,
+    mode: CoverageMode,
+    timeout: Duration,
+) -> Result<FormPatchModuleState, (Option<FormPatchCleanupItem>, CoverClientError)> {
+    let untouched = |e| (None, e);
 
-        // Step 2: parse the container and decode the Dbgi chunk once; the
-        // decoded payload both routes language selection and feeds the
-        // selected branch, so neither is repeated per path.
-        let parsed = ParsedBeam::parse(&original_beam).map_err(|e| {
-            (
-                cleanup_so_far(&states),
-                CoverClientError::InstrumentationFailed {
-                    module: module.clone(),
-                    reason: format!("beam parse error: {e}"),
-                },
-            )
-        })?;
-        let dbgi = parsed
-            .dbgi()
-            .ok_or_else(|| {
-                (
-                    cleanup_so_far(&states),
-                    CoverClientError::InstrumentationFailed {
-                        module: module.clone(),
-                        reason: "Dbgi chunk absent (compiled with +strip or no_debug_info)"
-                            .to_owned(),
-                    },
-                )
-            })?
-            .map_err(|e| {
-                (
-                    cleanup_so_far(&states),
-                    CoverClientError::InstrumentationFailed {
-                        module: module.clone(),
-                        reason: format!("Dbgi decode error: {e}"),
-                    },
-                )
-            })?;
+    // Refuse to race another session's visible instrumentation of this
+    // module. Begin-path only; reset re-instruments.
+    rpc_check_not_instrumented(rpc, adapter, module, timeout).map_err(untouched)?;
 
-        // Steps 2-5: rewrite and print. Route to the Elixir path when the
-        // Dbgi chunk uses the elixir_erl backend.
-        let state = if matches!(
-            dbgi,
-            crate::deps::erly_beam_format::DebugInfo::Elixir { .. }
-        ) {
-            instrument_module_elixir(
-                rpc,
-                adapter,
-                module.clone(),
-                original_beam,
-                dbgi,
-                mode,
-                timeout,
-            )
-            .map_err(|e| (cleanup_so_far(&states), e))?
-        } else {
-            instrument_module(module.clone(), original_beam, dbgi, mode)
-                .map_err(|e| (cleanup_so_far(&states), e))?
-        };
+    // Original .beam bytes.
+    let original_beam = rpc_get_object_code(rpc, adapter, module, timeout).map_err(untouched)?;
 
-        // Step 6: companion compile + load. The module is now live on the peer;
-        // push state BEFORE this call so that a cover_instrument failure still
-        // records the module as needing cleanup (the peer may have begun loading).
-        // Actually: rpc_cover_instrument either succeeds (module is live) or
-        // fails (the RPC was sent but may or may not have taken effect on the
-        // peer). We record the state only on success to keep cleanup conservative:
-        // a partial or failed compile+load does not create a persistent_term key,
-        // so there is nothing to uncover on failure of this step.
-        rpc_cover_instrument(
+    // Parse the container and decode the Dbgi chunk once; the decoded
+    // payload both routes language selection and feeds the selected branch.
+    let failed = |reason: String| {
+        (
+            None,
+            CoverClientError::InstrumentationFailed {
+                module: module.clone(),
+                reason,
+            },
+        )
+    };
+    let parsed =
+        ParsedBeam::parse(&original_beam).map_err(|e| failed(format!("beam parse error: {e}")))?;
+    let dbgi = parsed
+        .dbgi()
+        .ok_or_else(|| {
+            failed("Dbgi chunk absent (compiled with +strip or no_debug_info)".to_owned())
+        })?
+        .map_err(|e| failed(format!("Dbgi decode error: {e}")))?;
+
+    // Rewrite and print. Route to the Elixir path when the Dbgi chunk uses
+    // the elixir_erl backend.
+    let state = if matches!(
+        dbgi,
+        crate::deps::erly_beam_format::DebugInfo::Elixir { .. }
+    ) {
+        instrument_module_elixir(
             rpc,
             adapter,
-            module,
-            &state.source,
-            state.num_sites,
+            module.clone(),
+            original_beam,
+            dbgi,
+            mode,
             timeout,
         )
-        .map_err(|e| (cleanup_so_far(&states), e))?;
-
-        states.push(state);
+    } else {
+        instrument_module(module.clone(), original_beam, dbgi, mode)
     }
+    .map_err(untouched)?;
 
-    Ok(states)
+    // Companion compile + load. A typed `{error, _}` reply means the
+    // companion left the module and its counter binding as they were. Any
+    // other failure may follow a completed load whose reply was lost, so the
+    // module is returned for cleanup.
+    match rpc_cover_instrument(
+        rpc,
+        adapter,
+        module,
+        &state.source,
+        state.num_sites,
+        timeout,
+    ) {
+        Ok(()) => Ok(state),
+        Err(err @ CoverClientError::InstrumentationFailed { .. }) => Err((None, err)),
+        Err(err) => Err((Some(state.into()), err)),
+    }
 }
 
 /// Snapshot all instrumented modules.
@@ -1516,6 +1545,152 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn proper_list(elements: Vec<Term>) -> Term {
+        Term::List {
+            elements,
+            tail: Box::new(Term::Nil),
+        }
+    }
+
+    #[test]
+    fn parse_count_list_rejects_surplus_counts() {
+        let error = parse_count_list(
+            proper_list(vec![Term::SmallInteger(1); 3]),
+            2,
+            &Atom::known("m"),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, CoverClientError::InstrumentationFailed { .. }),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn parse_count_list_reads_the_single_slot_of_a_module_without_sites() {
+        let counts = parse_count_list(
+            proper_list(vec![Term::SmallInteger(0)]),
+            0,
+            &Atom::known("m"),
+        )
+        .unwrap();
+
+        assert!(counts.is_empty());
+    }
+
+    /// A counter past `i32::MAX` arrives as a big integer.
+    #[test]
+    fn parse_count_list_accepts_counts_beyond_32_bits() {
+        let big = Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: (1u64 << 40).to_le_bytes().to_vec(),
+        });
+        let counts = parse_count_list(proper_list(vec![big]), 1, &Atom::known("m")).unwrap();
+
+        assert_eq!(counts, vec![1 << 40]);
+    }
+
+    #[test]
+    fn get_object_code_refuses_another_modules_object() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) = MockAdapter::new(vec![Term::Tuple(vec![
+            Term::Atom(Atom::known("other")),
+            Term::Binary(BOOL_OPS_BEAM.to_vec()),
+            Term::Binary(b"/other.beam".to_vec()),
+        ])]);
+
+        let error = rpc_get_object_code(
+            &mut rpc,
+            &mut adapter,
+            &Atom::known("bool_ops"),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                CoverClientError::UnexpectedReply {
+                    context: "code:get_object_code/1 module field",
+                    ..
+                }
+            ),
+            "got {error:?}"
+        );
+    }
+
+    // ---- fp_instrument_modules rollback custody ----
+
+    /// Compiled with `+debug_info`: three functions, three Function-mode sites.
+    static BOOL_OPS_BEAM: &[u8] =
+        include_bytes!("../../../../erly-syntax/tests/fixtures/bool_ops.beam");
+
+    /// Replies for the visible-binding check and the object-code fetch.
+    fn bool_ops_pre_instrument_replies() -> Vec<Term> {
+        vec![
+            Term::Atom(Atom::known("undefined")),
+            Term::Tuple(vec![
+                Term::Atom(Atom::known("bool_ops")),
+                Term::Binary(BOOL_OPS_BEAM.to_vec()),
+                Term::Binary(b"/bool_ops.beam".to_vec()),
+            ]),
+        ]
+    }
+
+    /// A lost `cover_instrument` reply may follow a completed load, so the
+    /// module is handed back for cleanup.
+    #[test]
+    fn lost_instrument_reply_returns_the_module_for_cleanup() {
+        let mut rpc = test_rpc();
+        let (mut adapter, _sent) =
+            MockAdapter::replies_then_drop(bool_ops_pre_instrument_replies());
+
+        let (cleanup, error) = fp_instrument_modules(
+            &mut rpc,
+            &mut adapter,
+            &[Atom::known("bool_ops")],
+            CoverageMode::Function,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, CoverClientError::NodeDown { .. }),
+            "got {error:?}"
+        );
+        let modules: Vec<&str> = cleanup.iter().map(|item| item.module.as_str()).collect();
+        assert_eq!(modules, ["bool_ops"]);
+        assert_eq!(cleanup[0].original_beam, BOOL_OPS_BEAM);
+    }
+
+    /// A typed refusal leaves the module as it was, so nothing needs cleanup.
+    #[test]
+    fn refused_instrumentation_needs_no_cleanup() {
+        let mut rpc = test_rpc();
+        let mut replies = bool_ops_pre_instrument_replies();
+        replies.push(Term::Tuple(vec![
+            Term::Atom(Atom::known("error")),
+            Term::Atom(Atom::known("compile")),
+        ]));
+        let (mut adapter, _sent) = MockAdapter::new(replies);
+
+        let (cleanup, error) = fp_instrument_modules(
+            &mut rpc,
+            &mut adapter,
+            &[Atom::known("bool_ops")],
+            CoverageMode::Function,
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, CoverClientError::InstrumentationFailed { .. }),
+            "got {error:?}"
+        );
+        assert!(cleanup.is_empty());
     }
 
     // ---- Module AST builders (no OTP dependency) ----
