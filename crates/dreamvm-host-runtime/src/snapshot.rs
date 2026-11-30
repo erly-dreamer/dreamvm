@@ -52,7 +52,7 @@ use crate::core_vm::{VmIsolate, VmIsolateConfig};
 /// Binary magic header (`12` bytes) for serialized [`PrevalidatedBootImage`] blobs.
 pub const SNAPSHOT_MAGIC: &[u8; 12] = b"DREAMSNAP01\0";
 /// Current binary format version for [`PrevalidatedBootImage`].
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 3;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
 
 /// `64`-byte cache-line-aligned static `.rodata` word array for `SPACE_LITERAL` and `SPACE_OLD`.
 #[repr(C, align(64))]
@@ -1322,7 +1322,7 @@ impl PrevalidatedBootImage {
         }
 
         let ets_next_id = cur.read_u64()?;
-        let et_len = cur.read_len(30)?;
+        let et_len = cur.read_len(48)?;
         let mut ets_tables = Vec::with_capacity(et_len);
         for _ in 0..et_len {
             ets_tables.push(decode_ets_table_rec(cur)?);
@@ -2346,7 +2346,7 @@ fn encode_ets_table_rec(out: &mut Vec<u8>, t: &EtsTableRecord) {
     write_u32(out, t.name_atom);
     write_u64(out, t.owner_pid.0);
     out.push(t.access_code);
-    write_u32(out, t.keypos_1based as u32);
+    write_u64(out, t.keypos_1based as u64);
     write_bool(out, t.read_concurrency);
     let (wc_tag, wc_locks) = t.write_concurrency_code;
     out.push(wc_tag);
@@ -2397,7 +2397,9 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
             )));
         }
     };
-    let keypos_1based = cur.read_u32()? as usize;
+    let keypos_1based = usize::try_from(cur.read_u64()?).map_err(|_| {
+        SnapshotDecodeError::CorruptPayload("ETS key position exceeds usize".to_owned())
+    })?;
     let read_concurrency = cur.read_bool()?;
     let write_concurrency_code = match cur.read_u8()? {
         v @ 0..=2 => (v, 0),
@@ -2421,7 +2423,7 @@ fn decode_ets_table_rec(cur: &mut SnapReader<'_>) -> Result<EtsTableRecord, Snap
     } else {
         None
     };
-    let r_len = cur.read_len(16)?;
+    let r_len = cur.read_len(20)?;
     let mut rows = Vec::with_capacity(r_len);
     for _ in 0..r_len {
         rows.push(read_detached_row_rec(cur)?);
@@ -2682,7 +2684,12 @@ fn decode_actor_meta(
             mod_id: cur.read_u32()?,
             kind: match cur.read_u8()? {
                 0 => dreamvm_core_code::CatchKind::LegacyCatch,
-                _ => dreamvm_core_code::CatchKind::StructuredTry,
+                1 => dreamvm_core_code::CatchKind::StructuredTry,
+                v => {
+                    return Err(SnapshotDecodeError::CorruptPayload(format!(
+                        "bad catch kind {v}"
+                    )));
+                }
             },
         });
     }
@@ -2694,7 +2701,12 @@ fn decode_actor_meta(
             0 => dreamvm_core_actor::ProcessPriority::Max,
             1 => dreamvm_core_actor::ProcessPriority::High,
             2 => dreamvm_core_actor::ProcessPriority::Normal,
-            _ => dreamvm_core_actor::ProcessPriority::Low,
+            3 => dreamvm_core_actor::ProcessPriority::Low,
+            v => {
+                return Err(SnapshotDecodeError::CorruptPayload(format!(
+                    "bad process priority {v}"
+                )));
+            }
         };
         let system_process = cur.read_bool()?;
         let om_len = cur.read_len(20)?;
@@ -2819,7 +2831,13 @@ impl<'a> SnapReader<'a> {
     }
 
     fn read_bool(&mut self) -> Result<bool, SnapshotDecodeError> {
-        Ok(self.read_u8()? != 0)
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            v => Err(SnapshotDecodeError::CorruptPayload(format!(
+                "bad boolean byte {v}"
+            ))),
+        }
     }
 
     fn read_u16(&mut self) -> Result<u16, SnapshotDecodeError> {
@@ -3116,46 +3134,53 @@ mod tests {
         );
     }
 
+    fn idle_actor() -> ActorBootRecord {
+        ActorBootRecord {
+            sched_id: 0,
+            slot_idx: 0,
+            generation: 0,
+            initial_call: None,
+            pid: RawWord::local_pid(0, 0, 1),
+            status: ActorStatus::WaitingRecv,
+            trap_exit: false,
+            gates: 0,
+            pc: 0,
+            reds: 0,
+            total_reds: 0,
+            timer_remaining_ms: None,
+            reply_alias_token: 0,
+            msg_head: 0,
+            save_cursor: 0,
+            x: [RawWord::NIL; 6],
+            y_top: 0,
+            x_live: 0,
+            x_ext: Vec::new(),
+            old_words: WordsBacking::Static(&[]),
+            bin_slots: Vec::new(),
+            cold_handles: Vec::new(),
+            group_leader: RawWord::NIL,
+            process_dict: Vec::new(),
+            mailbox_entries: Vec::new(),
+            mailbox_markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
+            mailbox_unread_count: 0,
+            mailbox_prio_count: 0,
+            monitors: Vec::new(),
+            links: Vec::new(),
+            active_mod_id: 0,
+            call_frames: Vec::new(),
+            catch_frames: Vec::new(),
+            saved_words: Vec::new(),
+            cold_meta: None,
+        }
+    }
+
     #[test]
     fn snapshot_rejects_an_extended_register_window_wider_than_a_process() {
         let max = MAX_X_REGS - INLINE_X_REGS;
         let decode_with = |words: usize| {
             let actor = ActorBootRecord {
-                sched_id: 0,
-                slot_idx: 0,
-                generation: 0,
-                initial_call: None,
-                pid: RawWord::local_pid(0, 0, 1),
-                status: ActorStatus::WaitingRecv,
-                trap_exit: false,
-                gates: 0,
-                pc: 0,
-                reds: 0,
-                total_reds: 0,
-                timer_remaining_ms: None,
-                reply_alias_token: 0,
-                msg_head: 0,
-                save_cursor: 0,
-                x: [RawWord::NIL; 6],
-                y_top: 0,
-                x_live: 0,
                 x_ext: vec![RawWord::NIL; words],
-                old_words: WordsBacking::Static(&[]),
-                bin_slots: Vec::new(),
-                cold_handles: Vec::new(),
-                group_leader: RawWord::NIL,
-                process_dict: Vec::new(),
-                mailbox_entries: Vec::new(),
-                mailbox_markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
-                mailbox_unread_count: 0,
-                mailbox_prio_count: 0,
-                monitors: Vec::new(),
-                links: Vec::new(),
-                active_mod_id: 0,
-                call_frames: Vec::new(),
-                catch_frames: Vec::new(),
-                saved_words: Vec::new(),
-                cold_meta: None,
+                ..idle_actor()
             };
             let mut bytes = Vec::new();
             encode_actor_meta(&mut bytes, &actor);
@@ -3224,5 +3249,116 @@ mod tests {
                 "{result:?}",
             );
         }
+    }
+
+    fn corrupt_reason(result: Result<(), SnapshotDecodeError>) -> String {
+        match result {
+            Err(SnapshotDecodeError::CorruptPayload(reason)) => reason,
+            other => panic!("expected a corrupt payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_actor_codes_outside_the_writer_domain() {
+        let decode = |bytes: &[u8]| decode_actor_meta(&mut SnapReader::new(bytes), 0).map(|_| ());
+        let catching = ActorBootRecord {
+            catch_frames: vec![CatchFrame {
+                handler_pc: 0,
+                y_stack_depth: 0,
+                call_depth: 0,
+                mod_id: 0,
+                kind: dreamvm_core_code::CatchKind::StructuredTry,
+            }],
+            ..idle_actor()
+        };
+        let mut plain = Vec::new();
+        encode_actor_meta(&mut plain, &catching);
+        assert_eq!(decode(&plain), Ok(()));
+        // The encoding ends with the catch kind, an empty saved-word count,
+        // and the cold-metadata presence flag.
+        let flag = plain.len() - 1;
+        let kind = flag - 5;
+        let mut bytes = plain.clone();
+        bytes[kind] = 2;
+        assert!(corrupt_reason(decode(&bytes)).contains("catch kind 2"));
+        let mut bytes = plain.clone();
+        bytes[flag] = 2;
+        assert!(corrupt_reason(decode(&bytes)).contains("boolean byte 2"));
+
+        let cold = ActorBootRecord {
+            cold_meta: Some(ActorColdSnapshotMeta {
+                bound_scheduler: 0,
+                priority: dreamvm_core_actor::ProcessPriority::Low,
+                system_process: false,
+                outbound_monitors: Vec::new(),
+                active_aliases: Vec::new(),
+                max_heap: MaxHeapSize {
+                    size: 0,
+                    kill: true,
+                    error_logger: true,
+                    include_shared_binaries: false,
+                },
+                off_heap_message_queue: false,
+                min_heap_size: 0,
+                fullsweep_after: None,
+                min_bin_vheap_size: 0,
+                hibernated: None,
+                error_handler: None,
+                sensitive: false,
+            }),
+            ..catching
+        };
+        let mut bytes = Vec::new();
+        encode_actor_meta(&mut bytes, &cold);
+        assert_eq!(decode(&bytes), Ok(()));
+        // The priority follows the presence flag and the bound scheduler.
+        let priority = flag + 3;
+        assert_eq!(bytes[priority], 3);
+        bytes[priority] = 4;
+        assert!(corrupt_reason(decode(&bytes)).contains("process priority 4"));
+    }
+
+    #[test]
+    fn snapshot_round_trips_every_admitted_ets_key_position() {
+        let row = DetachedRowRecord {
+            words: Vec::new(),
+            bin_indices: Vec::new(),
+            cold_ids: Vec::new(),
+            root: RawWord::NIL,
+        };
+        let table = |keypos_1based: usize, rows: usize| EtsTableRecord {
+            id_num: 1,
+            tid_ref_id: 1,
+            table_type_code: 0,
+            named_table: false,
+            name_atom: 0,
+            owner_pid: RawWord::local_pid(0, 0, 1),
+            access_code: 0,
+            keypos_1based,
+            read_concurrency: false,
+            write_concurrency_code: (0, 0),
+            compressed: false,
+            decentralized_counters: false,
+            heir: None,
+            rows: vec![row.clone(); rows],
+        };
+        for keypos in [1, 1 << 31, 1 << 32, (1 << 40) + 3] {
+            let mut bytes = Vec::new();
+            encode_ets_table_rec(&mut bytes, &table(keypos, 0));
+            let decoded = decode_ets_table_rec(&mut SnapReader::new(&bytes)).unwrap();
+            assert_eq!(decoded.keypos_1based, keypos);
+        }
+
+        // A row needs at least 20 bytes, so a declared count the remaining
+        // bytes cannot hold is refused before rows are reserved.
+        let mut bytes = Vec::new();
+        encode_ets_table_rec(&mut bytes, &table(1, 4));
+        let count = bytes.len() - 4 * 20 - 4;
+        bytes[count..count + 4].copy_from_slice(&5u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        assert!(
+            corrupt_reason(decode_ets_table_rec(&mut SnapReader::new(&bytes)).map(|_| ()))
+                .contains("collection length 5")
+        );
     }
 }
