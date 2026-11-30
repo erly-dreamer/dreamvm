@@ -205,21 +205,19 @@ fn net_adm_names_returns_epmd_registry_on_live_daemon() {
          Got: {names_reply:?}"
     );
 
-    // The registry must be non-empty: at minimum n1 itself is registered.
-    let has_ports = !names_reply.starts_with("{ok,[]}");
+    // n1 itself must be registered: its row is the short name `nan1` as character
+    // codes (n=110, a=97, n=110, 1=49) followed by a nonzero listener port.
+    let row = "{[110,97,110,49],";
+    let port: Option<u16> = names_reply.split_once(row).and_then(|(_, rest)| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        (rest[digits.len()..].starts_with('}'))
+            .then(|| digits.parse().ok())
+            .flatten()
+    });
     assert!(
-        has_ports,
-        "net_adm:names/0 must include at least one registered node (got an empty or \
-         malformed list). Got: {names_reply:?}"
-    );
-
-    // Verify the short name `nan1` is present by its character codes
-    // (n=110, a=97, n=110, 1=49).
-    let has_nan1_codes = names_reply.contains("{[110,97,110,49],");
-    assert!(
-        has_nan1_codes,
-        "net_adm:names/0 must include n1's own short name 'nan1' \
-         (charlist codes 110,97,110,49) in the registry. Got: {names_reply:?}"
+        port.is_some_and(|p| p != 0),
+        "net_adm:names/0 must include n1's own row {{\"nan1\", Port}} (charlist codes \
+         110,97,110,49) with its listener port in the registry. Got: {names_reply:?}"
     );
 
     println!("net_adm:names/0 on n1: {names_reply:?}");

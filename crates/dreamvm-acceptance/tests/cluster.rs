@@ -117,6 +117,15 @@ fn formation_three_tls_nodes_register_and_serve() {
             "node {node} (short {sn}) must be registered with EPMD; observed {observed:?}"
         );
     }
+    // Each registration must advertise the port its daemon actually listens on.
+    for daemon in &cluster.daemons {
+        assert_eq!(
+            observed.port(short_name(&daemon.node)),
+            Some(daemon.dist_port),
+            "{} must be registered under its dist listener port; observed {observed:?}",
+            daemon.node
+        );
+    }
     // The daemons are still alive (their EPMD registration would drop if they
     // had exited): a positive liveness signal for "the cluster formed and stays
     // up", complementing the crash test's negative signal.
@@ -180,6 +189,15 @@ fn crash_kill9_drops_dead_node_survivors_stay_up() {
             "precondition: {node} must be registered before the crash; observed {observed:?}"
         );
     }
+    for daemon in &cluster.daemons {
+        assert_eq!(
+            observed.port(short_name(&daemon.node)),
+            Some(daemon.dist_port),
+            "precondition: {} must be registered under its dist listener port; \
+             observed {observed:?}",
+            daemon.node
+        );
+    }
 
     // kill -9 the middle node (n2). Index 1.
     let victim_idx = 1;
@@ -231,7 +249,8 @@ fn crash_kill9_drops_dead_node_survivors_stay_up() {
 /// ping is expected to come back `pang`. This documents the prober/daemon
 /// transport mismatch explicitly: the plaintext `cluster ping` is NOT the
 /// TLS-formation oracle here (EPMD registration is). We assert the prober runs
-/// and returns a definite answer rather than hanging.
+/// and prints an explicit `pang`, so a prober that failed to run or printed nothing
+/// cannot pass as a negative answer.
 #[test]
 fn plaintext_prober_against_tls_daemon_is_pang() {
     let Some(cluster) = start_cluster() else {

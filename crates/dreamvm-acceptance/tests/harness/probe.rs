@@ -25,13 +25,15 @@ use std::process::{Command, Stdio};
 pub enum Pong {
     /// `pong` -- the prober reached the peer (handshake completed).
     Reachable,
-    /// `pang` -- the peer was unreachable.
+    /// `pang` -- the prober ran and reported the peer unreachable.
     Unreachable,
+    /// The prober could not be run, or printed neither `pong` nor `pang`.
+    Failed(String),
 }
 
 /// Run `dreamvm-cli cluster ping <peer> --cookie <c>` and classify the result
-/// by the printed `pong`/`pang` token. A missing/garbled output is treated as
-/// `Unreachable` (the conservative reading).
+/// by the printed `pong`/`pang` token. A prober that cannot run, or prints
+/// neither, is `Failed`: it says nothing about the peer.
 pub fn ping(bin: &Path, peer: &str, cookie: &str) -> Pong {
     let out = Command::new(bin)
         .arg("cluster")
@@ -47,10 +49,12 @@ pub fn ping(bin: &Path, peer: &str, cookie: &str) -> Pong {
             let stdout = String::from_utf8_lossy(&o.stdout);
             if stdout.lines().any(|l| l.trim() == "pong") {
                 Pong::Reachable
-            } else {
+            } else if stdout.lines().any(|l| l.trim() == "pang") {
                 Pong::Unreachable
+            } else {
+                Pong::Failed(format!("exit {:?}, stdout {stdout:?}", o.status.code()))
             }
         }
-        Err(_) => Pong::Unreachable,
+        Err(e) => Pong::Failed(format!("could not run the prober: {e}")),
     }
 }
