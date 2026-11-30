@@ -409,7 +409,7 @@ fn scan_registered_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
             syn::parse_file(&text).map_err(|e| format!("parsing {}: {e}", file.display()))?;
         let home = crate_name_of(&file, root)?;
         let mut all = BTreeMap::new();
-        all_fn_tiers(&parsed.items, &mut all);
+        all_fn_tiers(&parsed.items, &mut all).map_err(|e| format!("{}: {e}", file.display()))?;
         collect_registered(&parsed.items, &all, &home, &file, &mut verbs)?;
     }
     Ok(verbs)
@@ -418,34 +418,42 @@ fn scan_registered_verbs(root: &Path) -> Result<Vec<BeamVerb>, String> {
 /// `fn` name -> its documented tier, over the functions declared directly in
 /// `items`. A registration names an implementation in its own module, so two
 /// modules may reuse a name without sharing a tier.
-fn fn_tiers(items: &[syn::Item]) -> BTreeMap<String, String> {
-    items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Fn(f) => Some((f.sig.ident.to_string(), doc_tier(&f.attrs)?)),
-            _ => None,
-        })
-        .collect()
+fn fn_tiers(items: &[syn::Item]) -> Result<BTreeMap<String, String>, String> {
+    let mut tiers = BTreeMap::new();
+    for item in items {
+        if let syn::Item::Fn(f) = item
+            && let Some(tier) = doc_tier(&f.attrs).map_err(|e| format!("`{}`: {e}", f.sig.ident))?
+        {
+            tiers.insert(f.sig.ident.to_string(), tier);
+        }
+    }
+    Ok(tiers)
 }
 
 /// Every documented tier of a function named `name` anywhere in `items`,
 /// one entry per declaration.
-fn all_fn_tiers(items: &[syn::Item], out: &mut BTreeMap<String, Vec<String>>) {
+fn all_fn_tiers(
+    items: &[syn::Item],
+    out: &mut BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
     for item in items {
         match item {
             syn::Item::Fn(f) => {
-                if let Some(tier) = doc_tier(&f.attrs) {
+                if let Some(tier) =
+                    doc_tier(&f.attrs).map_err(|e| format!("`{}`: {e}", f.sig.ident))?
+                {
                     out.entry(f.sig.ident.to_string()).or_default().push(tier);
                 }
             }
             syn::Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    all_fn_tiers(inner, out);
+                    all_fn_tiers(inner, out)?;
                 }
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// The tier of the implementation a registration names.
@@ -496,7 +504,7 @@ fn collect_registered(
     file: &Path,
     out: &mut Vec<BeamVerb>,
 ) -> Result<(), String> {
-    let tiers = fn_tiers(items);
+    let tiers = fn_tiers(items).map_err(|e| format!("{}: {e}", file.display()))?;
     for item in items {
         match item {
             syn::Item::Mod(m) => {
@@ -740,15 +748,17 @@ fn beam_verb(f: &syn::ItemFn, home: &str, file: &Path) -> Result<Option<BeamVerb
     if !module.starts_with("dream") || visibility == SurfaceVisibility::PrivateNif {
         return Ok(None);
     }
-    let tier = doc_tier(&f.attrs).ok_or_else(|| {
-        format!(
-            "{}: `{module}:{function}/{arity}` has no `stability:` tag in its rustdoc.\n\
+    let tier = doc_tier(&f.attrs)
+        .map_err(|e| format!("{}: `{module}:{function}/{arity}`: {e}", file.display()))?
+        .ok_or_else(|| {
+            format!(
+                "{}: `{module}:{function}/{arity}` has no `stability:` tag in its rustdoc.\n\
              Every first-party BEAM verb carries a tier from day one (acceptance gate 4).\n\
              Add a doc line, e.g. `/// stability: experimental`. Tiers: {}.",
-            file.display(),
-            TIERS.join(" | ")
-        )
-    })?;
+                file.display(),
+                TIERS.join(" | ")
+            )
+        })?;
     Ok(Some(BeamVerb {
         module,
         function,
@@ -763,8 +773,9 @@ fn beam_verb(f: &syn::ItemFn, home: &str, file: &Path) -> Result<Option<BeamVerb
 /// Accepts both spellings in the tree: the SDK module headers' prose form
 /// (`**Stability: candidate.**`) and the BIF bodies' bare tag
 /// (`stability: experimental -- because ...`). Everything after the tier word is
-/// free-text rationale.
-fn doc_tier(attrs: &[syn::Attribute]) -> Option<String> {
+/// free-text rationale. Two different tiers on one declaration are an error.
+fn doc_tier(attrs: &[syn::Attribute]) -> Result<Option<String>, String> {
+    let mut found: Option<String> = None;
     for attr in attrs {
         if !attr.path().is_ident("doc") {
             continue;
@@ -792,12 +803,20 @@ fn doc_tier(attrs: &[syn::Attribute]) -> Option<String> {
                 .take_while(|c| c.is_ascii_alphabetic())
                 .collect::<String>()
                 .to_ascii_lowercase();
-            if TIERS.contains(&word.as_str()) {
-                return Some(word);
+            if !TIERS.contains(&word.as_str()) {
+                continue;
+            }
+            match &found {
+                Some(first) if *first != word => {
+                    return Err(format!(
+                        "conflicting `stability:` tiers `{first}` and `{word}` on one declaration"
+                    ));
+                }
+                _ => found = Some(word),
             }
         }
     }
-    None
+    Ok(found)
 }
 
 // ---------------------------------------------------------------------------
@@ -914,7 +933,11 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
     let mut prelude: BTreeSet<String> = BTreeSet::new();
     for item in &parsed.items {
         let syn::Item::Mod(m) = item else { continue };
-        if m.ident != "prelude" || !default_feature_enabled(&m.attrs, &default_features) {
+        if m.ident != "prelude"
+            || !matches!(m.vis, syn::Visibility::Public(_))
+            || is_doc_hidden(&m.attrs)
+            || !default_feature_enabled(&m.attrs, &default_features)
+        {
             continue;
         }
         for (_, name) in mod_reexports(m, &default_features) {
@@ -995,20 +1018,32 @@ fn collect_sdk_modules(
             (None, None) => (source, &[]),
         };
 
-    let tier = doc_tier(&module.attrs)
-        .or_else(|| {
-            loaded_external
-                .as_ref()
-                .and_then(|(_, parsed)| doc_tier(&parsed.attrs))
-        })
-        .ok_or_else(|| {
-            format!(
-                "{}: SDK module `{name}` has no `Stability:` tier in its header.\n\
+    let header_tier = |attrs: &[syn::Attribute]| {
+        doc_tier(attrs)
+            .map_err(|e| format!("{}: SDK module `{name}`: {e}", effective_source.display()))
+    };
+    let inner_tier = match &loaded_external {
+        Some((_, parsed)) => header_tier(&parsed.attrs)?,
+        None => None,
+    };
+    let outer_tier = header_tier(&module.attrs)?;
+    if let (Some(outer), Some(inner)) = (&outer_tier, &inner_tier)
+        && outer != inner
+    {
+        return Err(format!(
+            "{}: SDK module `{name}` is declared `{outer}` but its file header says \
+             `{inner}`; keep the two tiers identical",
+            effective_source.display()
+        ));
+    }
+    let tier = outer_tier.or(inner_tier).ok_or_else(|| {
+        format!(
+            "{}: SDK module `{name}` has no `Stability:` tier in its header.\n\
                  Every author-facing module carries a tier (acceptance gate 4). Tiers: {}.",
-                effective_source.display(),
-                TIERS.join(" | ")
-            )
-        })?;
+            effective_source.display(),
+            TIERS.join(" | ")
+        )
+    })?;
     let exported: Vec<RustItem> = mod_items_and_reexports(body_items, default_features)
         .into_iter()
         .map(|(origin, name)| RustItem {
@@ -1344,18 +1379,22 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
          macro plumbing is not part of this inventory."
     );
     let _ = writeln!(s);
-    let _ = writeln!(
-        s,
-        "`use dreamvm::prelude::*` names {prelude_items} common-path items.\n\
-         The named modules below remain the complete facade."
-    );
-    let _ = writeln!(s);
-    let _ = writeln!(s, "### Curated prelude ({prelude_items} items)");
-    let _ = writeln!(s);
-    for name in &surface.prelude {
-        let _ = writeln!(s, "- `{name}`");
+    // An excluded (private, hidden or feature-off) prelude is not importable,
+    // so the page must not advertise it.
+    if prelude_items > 0 {
+        let _ = writeln!(
+            s,
+            "`use dreamvm::prelude::*` names {prelude_items} common-path items.\n\
+             The named modules below remain the complete facade."
+        );
+        let _ = writeln!(s);
+        let _ = writeln!(s, "### Curated prelude ({prelude_items} items)");
+        let _ = writeln!(s);
+        for name in &surface.prelude {
+            let _ = writeln!(s, "- `{name}`");
+        }
+        let _ = writeln!(s);
     }
-    let _ = writeln!(s);
 
     for m in modules {
         let item_label = if m.items.len() == 1 { "item" } else { "items" };
@@ -1513,7 +1552,7 @@ mod tests {
             /// Pairs with the stability: experimental notes elsewhere.
             fn f() {}
         };
-        assert_eq!(doc_tier(&f.attrs), None);
+        assert_eq!(doc_tier(&f.attrs), Ok(None));
     }
 
     /// The tag parser reads both spellings the tree actually uses: the SDK
@@ -1524,13 +1563,13 @@ mod tests {
             /// **Stability: candidate.** The B1/B2 conversion substrate.
             pub mod codec {}
         };
-        assert_eq!(doc_tier(&sdk.attrs).as_deref(), Some("candidate"));
+        assert_eq!(doc_tier(&sdk.attrs), Ok(Some("candidate".to_owned())));
 
         let bif: syn::ItemFn = syn::parse_quote! {
             /// stability: experimental -- the shape is not settled.
             fn f() {}
         };
-        assert_eq!(doc_tier(&bif.attrs).as_deref(), Some("experimental"));
+        assert_eq!(doc_tier(&bif.attrs), Ok(Some("experimental".to_owned())));
     }
 
     #[test]
@@ -1602,14 +1641,14 @@ mod tests {
             /// A verb whose author forgot the tag.
             fn f() {}
         };
-        assert_eq!(doc_tier(&f.attrs), None);
+        assert_eq!(doc_tier(&f.attrs), Ok(None));
 
         // A word outside the vocabulary is not a tier either.
         let bogus: syn::ItemFn = syn::parse_quote! {
             /// stability: rock-solid
             fn f() {}
         };
-        assert_eq!(doc_tier(&bogus.attrs), None);
+        assert_eq!(doc_tier(&bogus.attrs), Ok(None));
     }
 
     /// The attribute parse survives the keys it does not care about --
@@ -1813,7 +1852,25 @@ mod tests {
             #[doc = "Callback docs.\n\nstability: candidate"]
             fn f() {}
         };
-        assert_eq!(doc_tier(&f.attrs).as_deref(), Some("candidate"));
+        assert_eq!(doc_tier(&f.attrs), Ok(Some("candidate".to_owned())));
+    }
+
+    #[test]
+    fn two_different_tiers_on_one_declaration_are_an_error() {
+        let f: syn::ItemFn = syn::parse_quote! {
+            /// stability: candidate
+            /// stability: experimental
+            fn f() {}
+        };
+        let err = doc_tier(&f.attrs).expect_err("conflict");
+        assert!(err.contains("`candidate` and `experimental`"), "{err}");
+
+        let repeated: syn::ItemFn = syn::parse_quote! {
+            /// stability: candidate
+            /// stability: candidate
+            fn f() {}
+        };
+        assert_eq!(doc_tier(&repeated.attrs), Ok(Some("candidate".to_owned())));
     }
 
     fn scan_source(source: &str) -> Result<Vec<BeamVerb>, String> {
@@ -1866,5 +1923,73 @@ mod tests {
         assert!(scan_source(update).is_err());
         let computed = "inventory::submit! { CoreBifRegistration { module: \"erlang\", function: \"x\", arity: 0, is_public: cfg!(unix), func: f } }\n";
         assert!(scan_source(computed).unwrap().is_empty());
+    }
+
+    /// A throwaway `dreamvm` crate: `lib` is `src/lib.rs`, `extra` is `(file, text)` modules.
+    fn fake_sdk(lib: &str, extra: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        let src = root.path().join("crates/dreamvm/src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            root.path().join("crates/dreamvm/Cargo.toml"),
+            "[features]\ndefault = []\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("lib.rs"), lib).unwrap();
+        for (file, text) in extra {
+            std::fs::write(src.join(file), text).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn an_out_of_line_module_whose_two_tier_headers_disagree_is_an_error() {
+        let lib = "/// **Stability: experimental.**\npub mod grain;\n";
+        let agree = fake_sdk(
+            lib,
+            &[(
+                "grain.rs",
+                "//! **Stability: experimental.**\npub struct G;\n",
+            )],
+        );
+        assert!(scan_sdk_surface(agree.path()).is_ok());
+        let differ = fake_sdk(
+            lib,
+            &[("grain.rs", "//! **Stability: candidate.**\npub struct G;\n")],
+        );
+        let err = scan_sdk_surface(differ.path())
+            .err()
+            .expect("tiers disagree");
+        assert!(
+            err.contains("declared `experimental`") && err.contains("`candidate`"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_excluded_prelude_is_not_advertised_but_a_public_one_is() {
+        let body = "/// **Stability: experimental.**\npub mod node { pub struct Node; }\n";
+        for (prelude, advertised) in [
+            ("pub mod prelude { pub use super::node::Node; }", true),
+            ("mod prelude { pub use super::node::Node; }", false),
+            (
+                "#[doc(hidden)]\npub mod prelude { pub use super::node::Node; }",
+                false,
+            ),
+        ] {
+            let root = fake_sdk(&format!("{body}{prelude}\n"), &[]);
+            let surface = scan_sdk_surface(root.path()).expect("scans");
+            let page = render(&[], &surface);
+            assert_eq!(
+                page.contains("use dreamvm::prelude::*"),
+                advertised,
+                "{prelude}"
+            );
+            assert_eq!(
+                page.contains("### Curated prelude"),
+                advertised,
+                "{prelude}"
+            );
+        }
     }
 }
