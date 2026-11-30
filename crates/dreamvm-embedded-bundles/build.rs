@@ -1043,11 +1043,6 @@ fn pinned_tool_version(key: &str) -> Option<String> {
     );
 }
 
-/// A stable hash of the build driver and shared packer source bytes, folded
-/// into the archive stamp so any change to the packing logic forces a repack.
-/// `DefaultHasher` is not portable across toolchains, but the stamp is
-/// per-`OUT_DIR` build state and never travels, so a same-host hash is the
-/// right granularity.
 fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, Vec<u8>)> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -1069,24 +1064,29 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
         grain_source.display()
     );
     let ebin_out = out_dir.join("dreamvm_elixir_ebin");
-    let _ = std::fs::remove_dir_all(&ebin_out);
+    match std::fs::remove_dir_all(&ebin_out) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!(
+            "dreamvm-embedded-bundles: cannot clear {}: {error}",
+            ebin_out.display()
+        ),
+    }
     std::fs::create_dir_all(&ebin_out).expect("create dreamvm_elixir_ebin dir");
 
-    let elixirc_bin = if cfg!(windows) {
-        let candidate = root.join("bin").join("elixirc.bat");
-        if candidate.is_file() {
-            candidate
-        } else {
-            PathBuf::from("elixirc")
-        }
+    // Only the verified root's own compiler may produce the wrappers; a bare
+    // `elixirc` from PATH could belong to a different installation.
+    let elixirc_bin = root.join("bin").join(if cfg!(windows) {
+        "elixirc.bat"
     } else {
-        let candidate = root.join("bin").join("elixirc");
-        if candidate.is_file() {
-            candidate
-        } else {
-            PathBuf::from("elixirc")
-        }
-    };
+        "elixirc"
+    });
+    assert!(
+        elixirc_bin.is_file(),
+        "dreamvm-embedded-bundles: the Elixir root {} has no {}; point DREAMVM_ELIXIR_ROOT at a full install",
+        root.display(),
+        elixirc_bin.display()
+    );
 
     let mut cmd = std::process::Command::new(&elixirc_bin);
     if let Some(otp_root) = discover_otp_root() {
@@ -1118,20 +1118,19 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
-        let out_handle = scope.spawn(|| {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            move || {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = pipe
+                    && let Err(error) = pipe.read_to_end(&mut buf)
+                {
+                    buf.extend_from_slice(format!("\n[read error: {error}]").as_bytes());
+                }
+                buf
             }
-            buf
-        });
-        let err_handle = scope.spawn(|| {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
-            }
-            buf
-        });
+        };
+        let out_handle = scope.spawn(drain(stdout_pipe.map(|p| Box::new(p) as _)));
+        let err_handle = scope.spawn(drain(stderr_pipe.map(|p| Box::new(p) as _)));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let status = loop {
@@ -1153,6 +1152,8 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     panic!(
                         "dreamvm-embedded-bundles: waiting on {} failed: {err}",
                         elixirc_bin.display()
@@ -1315,6 +1316,10 @@ fn normalize_elixir_beam_paths(original: &[u8], src_rel: &str, beam_name: &str) 
     reencoded
 }
 
+/// A stable hash of the named source files' bytes, folded into archive stamps
+/// so any change to the packing logic forces a repack. `DefaultHasher` is not
+/// portable across toolchains, but the stamp is per-`OUT_DIR` build state and
+/// never travels, so a same-host hash is the right granularity.
 fn source_hash(names: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
