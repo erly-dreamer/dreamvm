@@ -232,14 +232,16 @@ impl<'a, 'turn> TermSource<'a> for TurnReadHashSource<'a, 'turn> {
                     let flags = ((hdr >> 7) & 0xFF) as u8;
                     let packed = s.get(idx + 1).map_or(0, |w| w.0);
                     if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
-                        let m_id = (packed >> 32) as usize;
-                        let f_id = (packed as u32) as usize;
-                        let arity = s.get(idx + 2).and_then(|w| w.as_small()).unwrap_or(0) as u32;
-                        let m = self.atoms.get(m_id).map_or(&b""[..], String::as_bytes);
-                        let f = self.atoms.get(f_id).map_or(&b""[..], String::as_bytes);
+                        let arity = s
+                            .get(idx + 2)
+                            .and_then(|w| w.as_small())
+                            .and_then(|a| u32::try_from(a).ok())
+                            .ok_or(HashError::InvalidSource {
+                                detail: "bad external fun arity",
+                            })?;
                         return Ok(TermView::ExternalFun {
-                            module: m,
-                            function: f,
+                            module: self.atom_bytes((packed >> 32) as u32)?,
+                            function: self.atom_bytes(packed as u32)?,
                             arity,
                         });
                     }
@@ -604,7 +606,7 @@ mod tests {
         let world_atom = atoms.intern("world");
 
         let mut owner = RegionOwner::with_capacity(1 << 16, 1024);
-        let ((small_bin, refc_bin, sub_bin, flat_map, champ_map), _) = owner
+        let ((small_bin, refc_bin, sub_bin, flat_map, champ_pair, champ_map), _) = owner
             .with_heap_mut(|heap| {
                 let payload: Vec<u8> = (0..200u8).map(|i| i.wrapping_mul(13)).collect();
                 let refc = alloc_binary_raw(heap, &payload);
@@ -620,6 +622,11 @@ mod tests {
                 )
                 .unwrap();
 
+                let mut pair = alloc_empty_hamt_raw(heap);
+                for (k, v) in [(hello_atom, 1), (world_atom, 2)] {
+                    pair = hamt_insert_raw(heap, None, pair, RawWord::atom(k), RawWord::small(v))
+                        .unwrap();
+                }
                 let mut champ = alloc_empty_hamt_raw(heap);
                 for k in 1..=64i64 {
                     champ = hamt_insert_raw(
@@ -631,7 +638,7 @@ mod tests {
                     )
                     .unwrap();
                 }
-                (small, refc, sub, flat, champ)
+                (small, refc, sub, flat, pair, champ)
             })
             .unwrap();
 
@@ -646,11 +653,14 @@ mod tests {
                 let (_, refc_bytes) = make_hash2_turn_read(read, &atoms, refc_bin).unwrap();
                 assert_eq!(refc_bytes, 200);
 
-                // `FlatMap` and CHAMP `HDR_HAMT_NODE` hash deterministically without allocating `collect_map_pairs` Vecs.
+                // A map hashes by its contents, whichever layout holds them.
+                let pair_hdr = read.space_slice(champ_pair.0)[champ_pair.ptr_index()].0;
+                assert_eq!(pair_hdr & HDR_SUBTAG_MASK, HDR_HAMT_NODE);
                 let h_flat = phash2_turn_read(read, &atoms, flat_map).unwrap();
-                let h_champ = phash2_turn_read(read, &atoms, champ_map).unwrap();
-                assert_ne!(h_flat, h_champ);
-                assert_eq!(h_champ, phash2_turn_read(read, &atoms, champ_map).unwrap());
+                let h_champ = phash2_turn_read(read, &atoms, champ_pair).unwrap();
+                assert_eq!(h_flat, h_champ);
+                assert_eq!(h_champ, phash2_turn_read(read, &atoms, champ_pair).unwrap());
+                assert_ne!(h_champ, phash2_turn_read(read, &atoms, champ_map).unwrap());
             })
             .unwrap();
     }
