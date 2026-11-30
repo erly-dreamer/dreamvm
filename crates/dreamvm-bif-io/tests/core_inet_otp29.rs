@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_bif_io::core_inet::{
-    CoreInetBifRegistry, CoreIoInterest, CoreSocketNotification, CoreSocketRegistry,
+    CoreInetBifRegistry, CoreSocketNotification, CoreSocketRegistry,
     build_socket_notification_on_owner, with_core_socket_registry,
 };
 use dreamvm_core_actor::{
@@ -410,6 +410,9 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
             owner.young[r1.ptr_index()].0 & HDR_SUBTAG_MASK,
             HDR_HEAP_BIN
         );
+        let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
+        let short = read_binary(&read, read.brand(r1)).unwrap();
+        assert_eq!(short.as_slice(), b"hi");
 
         let big = vec![b'x'; 160];
         send(&mut owner, &big, 5);
@@ -598,10 +601,6 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             },
         );
         let l_sock = owner.young[l_open.ptr_index() + 2];
-        let l_id = owner
-            .with_bif_ctx(|ctx| read_cold_handle_in_heap(&ctx.heap, l_sock).unwrap())
-            .unwrap()
-            .0;
 
         // Numeric OTP 29 `nif_setopt` / `nif_getopt` (`IPPROTO_TCP`, `TCP_NODELAY`) and `(otp, 1008)` `fd`
         let (_, so_num) = call_with_pid(
@@ -753,12 +752,6 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         );
         assert_eq!(acc_sel, RawWord::atom(atoms.intern("select")));
 
-        // Stand in for the reactor: `notify_select_ready` emits
-        // `{'$socket', {'$socket', H}, select, AccRef}`. It runs before the client
-        // connects, while the listener is not readable, so the running reactor cannot
-        // fire this select first.
-        assert_eq!(reg.notify_select_ready(l_id, CoreIoInterest::Read), 1);
-
         // Canonical OTP 29 `nif_connect(SockRef, ConnectRef, SockAddr)` argument order!
         let (_, c_open) = call_with_pid(
             &mut owner,
@@ -832,31 +825,28 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
 
         // Complete accept, register `monitor_socket` + pending `nif_recv(A, 0, [], RecvRef)`,
         // then close `A` to emit BOTH `abort` and `'DOWN'`!
-        // An accept that finds no connection yet arms a select the reactor may fire
-        // before it is cancelled; each one that fired left one more select message.
-        let mut a_sock = RawWord::NIL;
-        let mut fired_retries = 0usize;
-        for _ in 0..50 {
-            let (_, r) = call_with_pid(
-                &mut owner,
-                pid_owner,
-                ("prim_socket", "nif_accept", 2),
-                &|ctx| {
-                    let r = alloc_test_local_ref(ctx, 0xA11C_9999);
-                    vec![l_sock, r]
-                },
-            );
-            if r == RawWord::atom(atoms.intern("select")) {
-                if !reg.cancel_select(l_id, 0xA11C_9999) {
-                    fired_retries += 1;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-                continue;
-            }
-            a_sock = ok_payload(&owner, r);
-            break;
+        // The reactor fires the select armed by the first accept once the listener
+        // becomes readable; wait for that message, then accept once.
+        let owner_slot = dir.slot_for_pid(pid_owner).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while owner_slot.pending_signal_len() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        assert_ne!(a_sock, RawWord::NIL);
+        assert_eq!(
+            owner_slot.pending_signal_len(),
+            1,
+            "expected the reactor to fire the listener select"
+        );
+        let (_, r) = call_with_pid(
+            &mut owner,
+            pid_owner,
+            ("prim_socket", "nif_accept", 2),
+            &|ctx| {
+                let r = alloc_test_local_ref(ctx, 0xA11C_9999);
+                vec![l_sock, r]
+            },
+        );
+        let a_sock = ok_payload(&owner, r);
         let a_id = owner
             .with_bif_ctx(|ctx| read_cold_handle_in_heap(&ctx.heap, a_sock).unwrap())
             .unwrap()
@@ -922,11 +912,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         let slot_arc = dir.slot_for_pid(pid_owner).unwrap();
         let mut drained = Vec::new_in(OriginAlloc::new());
         slot_arc.drain_into(&mut drained);
-        assert_eq!(
-            drained.len(),
-            3 + fired_retries,
-            "expected select + fired accept retries + abort + DOWN signals"
-        );
+        assert_eq!(drained.len(), 3, "expected select + abort + DOWN signals");
         for sig in drained {
             let _ = fold_signal_into_actor(&mut actor, sig, &dir, &mut wheel);
         }
@@ -970,19 +956,6 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             HDR_LOCAL_REF
         );
         assert_eq!(read_box_word(&actor.exec.heap, sel_ref_w, 1).0, acc_ref_id);
-        for _ in 0..fired_retries {
-            let retry = actor
-                .exec
-                .mailbox
-                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
-                .unwrap();
-            assert_eq!(
-                read_box_word(&actor.exec.heap, retry, 3),
-                RawWord::atom(atoms.intern("select"))
-            );
-            let retry_ref = read_box_word(&actor.exec.heap, retry, 4);
-            assert_eq!(read_box_word(&actor.exec.heap, retry_ref, 1).0, 0xA11C_9999);
-        }
 
         let msg_abort = actor
             .exec
