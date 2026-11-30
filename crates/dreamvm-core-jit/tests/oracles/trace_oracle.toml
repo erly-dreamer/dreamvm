@@ -1,18 +1,16 @@
-# Differential trace oracle (observability O7) -- the systematized ADR-0008
-# trace differential.
+# Differential trace oracle: the ADR 0008 trace differential.
 #
-# This file is the COMMITTED PROOF for DREAM's trace-message shapes. Each
-# scenario records the EXACT sequence of trace messages a tracer process
-# receives from real OTP 29.0.5 (the mise.toml pin), captured by
-# `cargo xtask gen-trace-oracle` and rendered in the canonical normalized form
-# both OTP and DREAM produce.
+# This file is the COMMITTED PROOF for DREAM's trace-message shapes, captured
+# from the pinned OTP (the mise.toml pin) by `cargo xtask gen-trace-oracle` and
+# rendered in the canonical normalized form both OTP and DREAM produce. Most
+# scenarios record the EXACT sequence of trace messages a tracer process
+# receives. Two record a fixture function's result instead, normalized the same
+# way: `self_gc_delivery` (`trace_self_gc:run/0`) and `seq_trace_serial_state`
+# (`seq_trace_events:run_serial_state/0`).
 #
 # The differential test `crates/dreamvm-core-jit/tests/trace_oracle_otp29.rs` replays
 # the same scenarios through DREAM, normalizes DREAM's tracer mailbox into the
-# identical canonical form, and asserts equality scenario-by-scenario. This
-# consolidates the per-chunk ad-hoc trace oracles (trace_matchspec_oracle.rs,
-# trace_o2_oracle.rs, dbg_trace_smoke_oracle.rs) into one generated,
-# regenerate-audited backbone.
+# identical canonical form, and asserts equality scenario-by-scenario.
 #
 # IMPORTANT: oracle values are the committed proof. If DREAM diverges from a
 # value here, fix DREAM, not the value. If OTP behaviour changes (version
@@ -20,7 +18,7 @@
 # the pinned OTP and rewrites this file) and review the diff. See ADR 0008.
 #
 # ---------------------------------------------------------------------------
-# CANONICAL NORMALIZED FORM (design section 7)
+# CANONICAL NORMALIZED FORM
 #
 # Trace messages carry runtime-volatile data (pids, refs, wall-clock
 # timestamps) that legitimately differ between OTP and DREAM and between runs.
@@ -28,6 +26,8 @@
 #
 #   - pids   -> the placeholder atom `$pid`  (assert "a pid in position N")
 #   - refs   -> the placeholder atom `$ref`
+#     Every pid renders as the same `$pid` (and every ref as `$ref`), so the
+#     form does not record which positions hold the SAME pid or ref.
 #   - the `{trace_ts, ...}` 5-tuple's timestamp element -> a SHAPE placeholder:
 #       `$ts_now`    for the `{MegaSec, Sec, MicroSec}` 3-tuple (timestamp flag)
 #       `$ts_mono`   for the bare-integer monotonic_timestamp
@@ -42,10 +42,9 @@
 # renderer) emit byte-identical strings under these rules.
 #
 # Scenarios use single-tracee, single-order deterministic workloads so the
-# message sequence is exactly reproducible (no scheduler races). Scheduler
-# `in`/`out` (`running`) events, which interleave non-deterministically with
-# the procs sequence, are filtered out of the procs scenarios and asserted as
-# a separate presence/shape check in trace_o2_oracle.rs (not an exact sequence).
+# message sequence is exactly reproducible (no scheduler races). The procs
+# scenarios keep only the `register`, `unregister`, `link`, `unlink` and `exit`
+# events, on both the OTP and the DREAM side.
 # ---------------------------------------------------------------------------
 
 [provenance]

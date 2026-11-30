@@ -24,6 +24,7 @@ use micro_oracle_harness::{DualExecOutcome, MicroCoreHarness, etf_to_raw_word, r
 #[derive(Debug)]
 struct TraceScenario {
     name: String,
+    fixture: String,
     events: Vec<String>,
 }
 
@@ -60,6 +61,11 @@ fn load_trace_oracle() -> Vec<TraceScenario> {
                 .get("name")
                 .and_then(|n| n.as_str())
                 .expect("scenario name")
+                .to_string(),
+            fixture: s
+                .get("fixture")
+                .and_then(|f| f.as_str())
+                .expect("scenario fixture")
                 .to_string(),
             events: s
                 .get("events")
@@ -487,23 +493,40 @@ fn replay_seq_trace_dual(entry_fn: &str) -> Vec<String> {
     interp_events
 }
 
-fn replay_scenario_dual(name: &str) -> Vec<String> {
+/// Replays scenario `name`, returning the fixture module it drives and the normalized result.
+fn replay_scenario_dual(name: &str) -> (&'static str, Vec<String>) {
     match name {
-        "call_guard_gate" => replay_matchspec_dual(ms_guard_gate()),
-        "call_return_trace" => replay_matchspec_dual(ms_return_trace()),
-        "call_message" => replay_matchspec_dual(ms_message()),
-        "procs" => replay_procs_dual(0),
-        "procs_timestamp" => replay_procs_dual(actor_trace_flags::TF_TS_NOW),
-        "procs_monotonic_ts" => replay_procs_dual(actor_trace_flags::TF_TS_MONO),
-        "procs_strict_monotonic_ts" => replay_procs_dual(actor_trace_flags::TF_TS_STRICT),
-        "dbg_smoke" => replay_dbg_smoke_dual(),
-        "self_gc_delivery" => replay_fixture_result_dual("trace_self_gc", "run"),
-        "seq_trace_send_recv" => replay_seq_trace_dual("run"),
-        "seq_trace_term_label" => replay_seq_trace_dual("run_term_label"),
-        "seq_trace_spawn" => replay_seq_trace_dual("run_spawn_events"),
-        "seq_trace_serial_state" => {
-            replay_fixture_result_dual("seq_trace_events", "run_serial_state")
-        }
+        "call_guard_gate" => ("trace_matchspec", replay_matchspec_dual(ms_guard_gate())),
+        "call_return_trace" => ("trace_matchspec", replay_matchspec_dual(ms_return_trace())),
+        "call_message" => ("trace_matchspec", replay_matchspec_dual(ms_message())),
+        "procs" => ("trace_o2_events", replay_procs_dual(0)),
+        "procs_timestamp" => (
+            "trace_o2_events",
+            replay_procs_dual(actor_trace_flags::TF_TS_NOW),
+        ),
+        "procs_monotonic_ts" => (
+            "trace_o2_events",
+            replay_procs_dual(actor_trace_flags::TF_TS_MONO),
+        ),
+        "procs_strict_monotonic_ts" => (
+            "trace_o2_events",
+            replay_procs_dual(actor_trace_flags::TF_TS_STRICT),
+        ),
+        "dbg_smoke" => ("dbg_trace_smoke", replay_dbg_smoke_dual()),
+        "self_gc_delivery" => (
+            "trace_self_gc",
+            replay_fixture_result_dual("trace_self_gc", "run"),
+        ),
+        "seq_trace_send_recv" => ("seq_trace_events", replay_seq_trace_dual("run")),
+        "seq_trace_term_label" => ("seq_trace_events", replay_seq_trace_dual("run_term_label")),
+        "seq_trace_spawn" => (
+            "seq_trace_events",
+            replay_seq_trace_dual("run_spawn_events"),
+        ),
+        "seq_trace_serial_state" => (
+            "seq_trace_events",
+            replay_fixture_result_dual("seq_trace_events", "run_serial_state"),
+        ),
         other => panic!("unknown scenario `{other}` in trace_oracle.toml"),
     }
 }
@@ -516,13 +539,24 @@ fn all_13_trace_oracle_scenarios_match_otp29_across_interp_and_cranelift_jit() {
         13,
         "expected all 13 committed trace_oracle scenarios"
     );
+    let names: std::collections::BTreeSet<&str> = oracle.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names.len(),
+        13,
+        "trace_oracle.toml scenario names must be unique"
+    );
 
     let mut mismatches = Vec::new();
     for scenario in &oracle {
-        let got = replay_scenario_dual(&scenario.name);
+        let (fixture, got) = replay_scenario_dual(&scenario.name);
+        assert_eq!(
+            fixture, scenario.fixture,
+            "scenario `{}` replays a different fixture than trace_oracle.toml names",
+            scenario.name
+        );
         if got != scenario.events {
             mismatches.push(format!(
-                "scenario `{}`:\n    expected (OTP 29.0.5): {:?}\n    got (Micro-Core):      {:?}",
+                "scenario `{}`:\n    expected (pinned OTP): {:?}\n    got (DREAM):           {:?}",
                 scenario.name, scenario.events, got
             ));
         }
@@ -530,7 +564,7 @@ fn all_13_trace_oracle_scenarios_match_otp29_across_interp_and_cranelift_jit() {
 
     assert!(
         mismatches.is_empty(),
-        "Micro-Core diverges from committed OTP 29.0.5 trace_oracle.toml:\n{}",
+        "DREAM diverges from the committed pinned-OTP trace_oracle.toml:\n{}",
         mismatches.join("\n")
     );
 }
