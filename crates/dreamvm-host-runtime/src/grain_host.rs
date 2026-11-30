@@ -5407,6 +5407,12 @@ async fn run_async_grain_actor<G: GrainSpec>(
             biased;
 
             Some(done_turn) = in_flight_turns.next(), if !in_flight_turns.is_empty() => {
+                // A turn that stopped this activation deregisters it before its
+                // caller hears: a retry after the failure then reaches a fresh
+                // activation, not this mailbox, which is about to fail with it.
+                if zombie_killed.load(Ordering::Acquire) {
+                    host.remove_async_resident(&key, epoch, activation);
+                }
                 if let Some(req_id) = done_turn.request_id {
                     let arc_outcome = done_turn
                         .outcome
@@ -11534,6 +11540,113 @@ mod purge_tests {
                 .contains_key(grain.key())
         );
         assert_eq!(grain.call(1).await.expect("call after purges"), 1);
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod branch_failure_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use dreamvm_core_actor::grain::{
+        BranchMeta, ChainId, DurabilityMode, FaultAction, FaultOp, GrainError, GrainOptions,
+        InMemoryGrainStore, PartitionPolicy,
+    };
+    use dreamvm_core_word::AtomTable;
+
+    use super::{
+        GrainCtx, GrainEnvelope, GrainHost, GrainSpec, MergeFn, ReplyResponder, encode_grain_bytes,
+    };
+
+    struct BranchCounter;
+
+    impl GrainSpec for BranchCounter {
+        const GRAIN_TYPE: &'static str = "branch_failure_counter";
+        const OPTIONS: GrainOptions = GrainOptions::single()
+            .durability(DurabilityMode::Snapshot)
+            .partition(PartitionPolicy::Availability);
+        const MERGE: Option<MergeFn<i64>> = Some(add_branch);
+
+        type Key = String;
+        type State = i64;
+        type Call = i64;
+        type Reply = i64;
+        type Cast = ();
+
+        fn initial_state(_key: &String) -> i64 {
+            0
+        }
+
+        async fn handle_call(delta: i64, ctx: &GrainCtx<Self>) -> Result<i64, GrainError> {
+            Ok(ctx.update(|n| {
+                *n += delta;
+                *n
+            }))
+        }
+    }
+
+    fn add_branch(main: &mut i64, branch: i64, _meta: &BranchMeta) -> Result<(), GrainError> {
+        *main += branch;
+        Ok(())
+    }
+
+    /// When a failed branch write stops a branch activation, the activation is
+    /// already deregistered as its caller is told, so the caller's retry starts a
+    /// fresh activation instead of landing in the stopping one's mailbox.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_branch_write_deregisters_the_activation_before_replying() {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let host = GrainHost::get_or_init_for_atoms(&atoms);
+        host.quorum().set_voters(3, 1);
+        let store = Arc::new(InMemoryGrainStore::new());
+        host.register_grain::<BranchCounter>(store.clone())
+            .expect("register");
+        let key = host
+            .grain::<BranchCounter>("api")
+            .expect("ref")
+            .key()
+            .clone();
+        store.faults().inject(
+            Some(FaultOp::PutBranch),
+            Some(key.clone()),
+            1,
+            FaultAction::FailIo("branch write failed".into()),
+        );
+
+        let handle = host.resolve_or_activate_async(&key).expect("activate");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (observer, observed_key, activation) =
+            (Arc::clone(&host), key.clone(), handle.activation);
+        let reply = ReplyResponder::from_callback(move |outcome| {
+            // Runs on the activation as it answers the caller.
+            let still_resident = observer
+                .async_residents
+                .lock()
+                .expect("residents")
+                .get(&observed_key)
+                .is_some_and(|h| h.activation == activation);
+            let _ = tx.send((outcome, still_resident));
+        });
+        handle
+            .tx
+            .send(GrainEnvelope::Call {
+                chain_id: ChainId(1),
+                request_id: None,
+                payload: encode_grain_bytes(&40_i64).expect("payload"),
+                reply,
+            })
+            .expect("send");
+        let (outcome, still_resident) = tokio::task::spawn_blocking(move || {
+            rx.recv_timeout(Duration::from_secs(5)).expect("reply")
+        })
+        .await
+        .expect("join");
+
+        assert!(outcome.is_err(), "the branch write fails the turn");
+        assert!(
+            !still_resident,
+            "the stopping activation was still registered when its caller heard"
+        );
     }
 }
 
