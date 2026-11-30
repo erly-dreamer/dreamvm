@@ -1,5 +1,5 @@
 //! Differential `ExUnit.CaptureIO` device capture, DREAM vs the pinned
-//! OTP 29.0.5 + Elixir 1.20.
+//! OTP 29.1.2 + Elixir 1.20.
 //!
 //! `capture_io(:stderr, fun)` works by *re-registering the name*: ExUnit's
 //! `CaptureServer` unregisters `:standard_error`, registers a `StringIO` under
@@ -87,6 +87,23 @@ Enum.each(1..400, fn _ ->
   end
 end)
 
+# The first two put_chars cases wait for each other inside their captures, so
+# the script only passes if two captures are active at the same time; with
+# serial test execution the first would time out waiting.
+coordinator =
+  spawn(fn ->
+    receive do
+      {:here, first} ->
+        receive do
+          {:here, second} ->
+            send(first, :go)
+            send(second, :go)
+        end
+    end
+  end)
+
+Process.register(coordinator, :capture_rendezvous)
+
 # One async module per index: ExUnit runs the tests of a module serially and
 # only overlaps different async modules, so this is what makes the captures
 # of the eight modules run concurrently.
@@ -99,7 +116,20 @@ for i <- 1..8 do
 
     test "put_chars #{i}" do
       n = @n
-      out = capture_io(:stderr, fn -> :io.put_chars(:standard_error, ~c"pc#{n}\n") end)
+      out =
+        capture_io(:stderr, fn ->
+          if n <= 2 do
+            send(:capture_rendezvous, {:here, self()})
+
+            receive do
+              :go -> :ok
+            after
+              5_000 -> raise "captures never overlapped"
+            end
+          end
+
+          :io.put_chars(:standard_error, ~c"pc#{n}\n")
+        end)
       assert out =~ "pc#{n}"
     end
 

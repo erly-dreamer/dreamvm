@@ -1,4 +1,4 @@
-//! Differential sweep of `digraph`, `digraph_utils`, and `sofs` vs OTP 29.0.5.
+//! Differential sweep of `digraph`, `digraph_utils`, and `sofs` vs OTP 29.1.2.
 //!
 //! These three stdlib modules back `xref`, `dialyzer`, the compiler, and
 //! `reltool` -- a deep, edge-heavy surface. None of them have Rust BIFs: they
@@ -8,7 +8,7 @@
 //! pure `ordsets` / `lists:sort` relational algebra over the term machinery.
 //! This test compiles the driver once with the pinned OTP `erlc` and runs the
 //! resulting `.beam` end-to-end on both VMs, asserting DREAM's printed result
-//! for each probe is byte-identical to OTP 29.0.5.
+//! for each probe is byte-identical to OTP 29.1.2.
 //!
 //! ## Surface covered
 //!
@@ -504,7 +504,7 @@ fn run_escript(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path)
 
 /// Every `digraph` / `digraph_utils` / `sofs` operation in the battery produces a
 /// byte-identical result on DREAM (running the real stdlib bytecode over DREAM's
-/// ETS + term + list machinery) and OTP 29.0.5. OTP runs live as a sanity gate;
+/// ETS + term + list machinery) and OTP 29.1.2. OTP runs live as a sanity gate;
 /// a baseline drift fails loudly rather than silently re-pinning.
 ///
 /// This is the regression lock for: the N5 ref-tid digraph tables, acyclic cycle
@@ -523,7 +523,7 @@ fn dream_digraph_sofs_matches_otp() {
     otp_compile_driver(&otp_root, &dir);
     let runner = write_runner(&dir);
 
-    // Sanity gate: OTP 29.0.5 must run the whole battery and emit a non-trivial
+    // Sanity gate: OTP 29.1.2 must run the whole battery and emit a non-trivial
     // set of result lines. An empty / short result means the driver broke.
     let otp_lines = run_escript(
         &support::tool_bin(&otp_root, "escript"),
@@ -533,9 +533,19 @@ fn dream_digraph_sofs_matches_otp() {
     );
     assert!(
         otp_lines.len() >= 80,
-        "sanity: OTP 29.0.5 digraph/sofs battery emitted too few lines ({}); the \
+        "sanity: OTP 29.1.2 digraph/sofs battery emitted too few lines ({}); the \
          driver likely failed before completing -- output:\n{}",
         otp_lines.len(),
+        otp_lines.join("\n")
+    );
+
+    // A fresh forward edge to a new vertex is accepted and the whole chain is
+    // then a path to it.
+    assert!(
+        otp_lines
+            .iter()
+            .any(|line| line == "acyclic_ok_edge|{true,4,5,[],[1,2,3,4,5]}"),
+        "sanity: OTP did not accept the fresh acyclic edge:\n{}",
         otp_lines.join("\n")
     );
 
@@ -543,7 +553,7 @@ fn dream_digraph_sofs_matches_otp() {
     let dream_lines = run_escript(&support::dream_bin(), &["escript"], &runner, &otp_root);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM digraph/sofs result diverged from OTP 29.0.5 (a divergence routes \
+        "DREAM digraph/sofs result diverged from OTP 29.1.2 (a divergence routes \
          into the DREAM loader / ETS / interp / term layer, never the stdlib .beam)"
     );
 }

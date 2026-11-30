@@ -41,7 +41,7 @@
 //! path makes the very first `handle_connect` raise `undef` and the connection
 //! is refused, which this test catches as a hard divergence.
 //!
-//! ## OTP source (pinned 29.0.5)
+//! ## OTP source (pinned 29.1.2)
 //!
 //! - `lib/megaco/src/app/megaco.erl` -- `start_user`/`connect`/`call`/
 //!   `disconnect`/`user_info`/`conn_info`.
@@ -314,7 +314,7 @@ fn normalize(stdout: &str) -> String {
 #[test]
 fn dream_megaco_mg_mgc_session_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_megaco_mg_mgc_session_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_megaco_mg_mgc_session_matches_otp requires mise OTP 29.1.2");
         return;
     };
     let Some(megaco_dir) = megaco_app_dir(&otp_root) else {

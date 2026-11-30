@@ -1,5 +1,5 @@
 //! Differential test (ADR 0008): DREAM boots OTP's native `default`
-//! `logger_std_h` handler, byte-faithfully to OTP 29.0.5.
+//! `logger_std_h` handler, byte-faithfully to OTP 29.1.2.
 //!
 //! ## Background -- the restored default handler
 //!
@@ -22,7 +22,7 @@
 //! ## What this proves
 //!
 //! Boot a fresh node on DREAM (`dreamvm daemon --start kernel`) and on the
-//! mise-pinned OTP 29.0.5 `erl`, with NO user `sys.config`, then capture and
+//! mise-pinned OTP 29.1.2 `erl`, with NO user `sys.config`, then capture and
 //! diff the load-bearing logger observables:
 //!
 //! 1. `logger:get_handler_ids/0` -- `default` is a member on BOTH. DREAM
@@ -49,7 +49,7 @@
 //!
 //! ## Skipped when the pinned toolchain is absent
 //!
-//! `mise install` provisions OTP 29.0.5; when it is absent the test prints a
+//! `mise install` provisions OTP 29.1.2; when it is absent the test prints a
 //! skip notice and returns cleanly so CI without `mise install` does not fail.
 
 use std::path::{Path, PathBuf};
@@ -118,7 +118,7 @@ fn dream_default_logger_handler_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
         eprintln!(
             "skip: dream_default_logger_handler_matches_otp requires mise-pinned \
-             OTP 29.0.5 (run `mise install` to provision it)"
+             OTP 29.1.2 (run `mise install` to provision it)"
         );
         return;
     };

@@ -13,7 +13,7 @@
 //! - `C` / `POSIX`: `ANSI_X3.4` codeset -> `latin1`
 //! - unset: C codeset -> `latin1`
 //!
-//! Verified on OTP 29.0.5 (this box, no `+fnu`/`+fnl`), via
+//! Observed on the pinned OTP ( no `+fnu`/`+fnl`), via
 //! `io:getopts(standard_io)`: `LC_ALL=C.UTF-8` -> `unicode`; `LC_ALL=C` ->
 //! `latin1`; `LC_ALL=en_US.UTF-8` (uninstalled) -> `latin1`.
 //!

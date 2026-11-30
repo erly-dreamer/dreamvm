@@ -93,112 +93,175 @@ fn dream_bif_error_info_maps_match_otp() {
     // Shape 1 is the Erlang-implemented wrappers' marker; shape 2 is the
     // `badopt` cause selecting the other formatter branch; the remainder are
     // validation the enumeration found missing and multi-argument blame.
-    for (call, cause) in [
+    for (heading, call, cause) in [
         (
+            "unicode:characters_to_binary/1",
             "unicode:characters_to_binary(abc)",
             "*** argument 1: not valid character data (an iodata term)",
         ),
         (
+            "os:cmd/1",
             "os:cmd({no,string})",
             "*** argument 1: not a list of characters",
         ),
         (
+            "re:replace/3",
             "re:replace({a,b},{x,y},{z,z})",
             "*** argument 3: not a valid replacement",
         ),
         (
+            "atomics:info/1",
             "atomics:info(abc)",
             "*** argument 1: invalid atomics reference",
         ),
         (
+            "atomics:new/2",
             "atomics:new(18446744073709551616,[])",
             "*** argument 1: atomics array size reached a system limit",
         ),
         (
+            "persistent_term:get/1",
             "persistent_term:get(",
             "*** argument 1: no persistent term stored with this key",
         ),
-        ("os:cmd({no,string},no_map)", "*** argument 2: not a map"),
         (
+            "os:cmd/2",
+            "os:cmd({no,string},no_map)",
+            "*** argument 2: not a map",
+        ),
+        (
+            "os:set_signal/2",
             "os:set_signal(bad_signal,bad_handling)",
             "*** argument 2: invalid signal handling option",
         ),
         (
+            "re:compile/2",
             "re:compile(not_iodata,not_list)",
             "*** argument 2: invalid options",
         ),
         (
+            "re:run/3",
             "re:run({a,b},\".*\",bad_options)",
             "*** argument 3: invalid options",
         ),
         (
+            "re:replace/4",
             "re:replace([],[],{z,z},not_a_list)",
             "*** argument 4: invalid options",
         ),
         (
+            "erlang:decode_packet/3",
             "erlang:decode_packet(xyz,not_binary,not_list)",
             "*** argument 1: invalid packet type",
         ),
         (
+            "erlang:system_flag/2",
             "erlang:system_flag(bad_flag,some_value)",
             "*** argument 1: invalid system flag",
         ),
         (
+            "erlang:monitor/2",
             "monitor(moon,whatever)",
             "*** argument 1: invalid monitor type",
         ),
         (
+            "erlang:check_process_code/2",
             "check_process_code(#Pid,{no,module})",
             "*** argument 2: not an atom",
         ),
-        ("spawn_opt(#Fun<", "*** argument 2: invalid spawn option"),
         (
+            "erlang:spawn_opt/2",
+            "spawn_opt(#Fun<",
+            "*** argument 2: invalid spawn option",
+        ),
+        (
+            "erlang:trace_pattern/2",
             "erlang:trace_pattern(a,b)",
             "*** argument 2: invalid match specification",
         ),
         (
+            "erlang:trace_info/2",
             "erlang:trace_info(bad_tracee_spec,flags)",
             "*** argument 1: not a valid tracee specification",
         ),
-        ("erlang:hibernate(1,2,a)", "in function  erlang:hibernate/3"),
         (
+            "erlang:hibernate/3",
+            "erlang:hibernate(1,2,a)",
+            "in function  erlang:hibernate/3",
+        ),
+        (
+            "erlang:resume_process/1",
             "erlang:resume_process(#Pid)",
             "*** argument 1: process is not suspended or is not alive",
         ),
         (
+            "erlang:system_flag/2",
             "erlang:system_flag(backtrace_depth,bad_depth)",
             "*** argument 2: invalid value for this system flag",
         ),
         (
+            "os:getenv/1",
             "os:getenv(\"abc=\")",
             r#"*** argument 1: "=" characters is not allowed in environment variable names"#,
         ),
-        ("erlang:append(a,b)", "*** argument 1: not a list"),
-        ("element(bad,bad)", "*** argument 1: not an integer"),
-        ("element(1,bad)", "*** argument 2: not a tuple"),
-        ("binary_part(bad,{0,1})", "*** argument 1: not a binary"),
         (
+            "erlang:append/2",
+            "erlang:append(a,b)",
+            "*** argument 1: not a list",
+        ),
+        (
+            "erlang:element/2",
+            "element(bad,bad)",
+            "*** argument 1: not an integer",
+        ),
+        (
+            "erlang:element/2",
+            "element(1,bad)",
+            "*** argument 2: not a tuple",
+        ),
+        (
+            "erlang:binary_part/2",
+            "binary_part(bad,{0,1})",
+            "*** argument 1: not a binary",
+        ),
+        (
+            "erlang:binary_part/2",
             "binary_part(<<\"abc\">>,bad)",
             "*** argument 2: not a valid {Pos,Length} tuple",
         ),
-        ("binary_part(bad,bad,bad)", "*** argument 3: not an integer"),
-        ("element(0,{a})", "*** argument 1: out of range"),
         (
+            "erlang:binary_part/3",
+            "binary_part(bad,bad,bad)",
+            "*** argument 3: not an integer",
+        ),
+        (
+            "erlang:element/2",
+            "element(0,{a})",
+            "*** argument 1: out of range",
+        ),
+        (
+            "erlang:iolist_to_binary/1",
             "iolist_to_binary(bad)",
             "*** argument 1: not an iodata term",
         ),
-        ("list_to_binary(bad)", "*** argument 1: not an iolist term"),
         (
+            "erlang:list_to_binary/1",
+            "list_to_binary(bad)",
+            "*** argument 1: not an iolist term",
+        ),
+        (
+            "erlang:list_to_bitstring/1",
             "list_to_bitstring(bad)",
             "*** argument 1: not a bitstring list",
         ),
     ] {
+        let head = format!("{heading} =>");
         let called = format!("called as {call}");
         assert!(
-            oracle_verdicts
-                .lines()
-                .any(|line| line.contains(&called) && line.contains(cause)),
-            "the pinned OTP oracle must report {cause:?} for {call}; it said:\n{oracle_verdicts}"
+            oracle_verdicts.lines().any(|line| line.starts_with(&head)
+                && line.contains(&called)
+                && line.contains(cause)),
+            "the pinned OTP oracle must report {cause:?} for {heading} {call}; it said:\n{oracle_verdicts}"
         );
     }
     // Summary rows and the direct-call headings carry their own identity.

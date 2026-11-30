@@ -1,4 +1,4 @@
-//! Live `eldap` bind/search/close differential against pinned OTP 29.0.5.
+//! Live `eldap` bind/search/close differential against pinned OTP 29.1.2.
 //!
 //! `eldap` is a common LDAP client (directory auth). It is pure Erlang: the
 //! LDAP PDUs are ASN.1 BER, and the transport is `gen_tcp` in `{packet, asn1}`
@@ -222,7 +222,7 @@ fn assert_completed(engine: &str, run: &Run) {
 #[ignore = "OTP-oracle subprocess; opens a local TCP listener; run via `cargo test -- --ignored` or `just acceptance`"]
 fn dream_eldap_session_matches_otp() {
     let Some(otp_root) = support::otp_root() else {
-        eprintln!("skip: dream_eldap_session_matches_otp requires mise OTP 29.0.5");
+        eprintln!("skip: dream_eldap_session_matches_otp requires mise OTP 29.1.2");
         return;
     };
     let script = write_driver();
@@ -233,41 +233,41 @@ fn dream_eldap_session_matches_otp() {
         &script,
         &otp_root,
     );
-    assert_completed("OTP 29.0.5", &otp_run);
+    assert_completed("OTP 29.1.2", &otp_run);
     let otp_lines = result_lines(&otp_run.output);
     // Sanity: pin the decoded entry and close lifecycle so a malformed server
     // cannot make both engines agree vacuously.
     assert_eq!(
         otp_lines.len(),
         5,
-        "sanity: OTP 29.0.5 eldap driver emitted {} lines, expected 5 -- output:\n{}",
+        "sanity: OTP 29.1.2 eldap driver emitted {} lines, expected 5 -- output:\n{}",
         otp_lines.len(),
         otp_run.output
     );
     assert_eq!(
         otp_lines[0], "bind|ok",
-        "sanity: OTP 29.0.5 eldap bind did not succeed:\n{}",
+        "sanity: OTP 29.1.2 eldap bind did not succeed:\n{}",
         otp_run.output
     );
     assert!(
         otp_lines[1].starts_with("bind_req_hex|30"),
-        "sanity: OTP 29.0.5 bindRequest was not a BER SEQUENCE:\n{}",
+        "sanity: OTP 29.1.2 bindRequest was not a BER SEQUENCE:\n{}",
         otp_run.output
     );
     assert_eq!(
         otp_lines[2],
         "search|{ok,{eldap_search_result,[{eldap_entry,\"cn=alice,dc=dream\",[{\"cn\",[\"Alice\"]}]}],[],asn1_NOVALUE}}",
-        "sanity: OTP 29.0.5 did not decode the expected LDAP entry:\n{}",
+        "sanity: OTP 29.1.2 did not decode the expected LDAP entry:\n{}",
         otp_run.output
     );
     assert!(
         otp_lines[3].starts_with("search_req_hex|30"),
-        "sanity: OTP 29.0.5 searchRequest was not a BER SEQUENCE:\n{}",
+        "sanity: OTP 29.1.2 searchRequest was not a BER SEQUENCE:\n{}",
         otp_run.output
     );
     assert_eq!(
         otp_lines[4], "close|{ok,closed,true}",
-        "sanity: OTP 29.0.5 close did not stop the client and emit unbind:\n{}",
+        "sanity: OTP 29.1.2 close did not stop the client and emit unbind:\n{}",
         otp_run.output
     );
 
@@ -276,7 +276,7 @@ fn dream_eldap_session_matches_otp() {
     let dream_lines = result_lines(&dream_run.output);
     assert_eq!(
         dream_lines, otp_lines,
-        "DREAM eldap bind/search/close session diverged from OTP 29.0.5; \
+        "DREAM eldap bind/search/close session diverged from OTP 29.1.2; \
          full DREAM transcript (including progress and scheduler diagnostics):\n{}",
         dream_run.output
     );

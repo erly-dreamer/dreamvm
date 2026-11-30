@@ -36,7 +36,7 @@ main([Name, File]) ->
         {'DOWN', Mon, process, Pid, Reason} -> error({setup_exit, Reason})
     end,
     Sibling = spawn_link(fun() -> watch(Phase, 0, Parent) end),
-    {Digest, Events} = collect(Pid, []),
+    {Digest, Events} = collect(Pid, mfa(Op), []),
     receive {'DOWN', Mon, process, Pid, normal} -> ok end,
     Sibling ! stop,
     Ticks = receive {ticks, T} -> T after 5000 -> -1 end,
@@ -71,25 +71,31 @@ watch(Phase, Ticks, Parent) ->
         watch(Phase, Next, Parent)
     end.
 
-collect(Pid, Acc) ->
+%% Only scheduling records of the public `maps` operation count.
+mfa(from_list) -> {maps, from_list, 1};
+mfa(from_keys) -> {maps, from_keys, 2};
+mfa(keys) -> {maps, keys, 1};
+mfa(values) -> {maps, values, 1}.
+
+collect(Pid, Want, Acc) ->
     receive
-        {trace, Pid, Event, MFA} when Event =:= out; Event =:= in ->
-            collect(Pid, [{Event, MFA} | Acc]);
+        {trace, Pid, Event, Want} when Event =:= out; Event =:= in ->
+            collect(Pid, Want, [{Event, Want} | Acc]);
         {done, Pid, Digest} ->
             Ref = erlang:trace_delivered(Pid),
-            {Digest, finish(Pid, Ref, Acc)};
+            {Digest, finish(Pid, Want, Ref, Acc)};
         {trace, Pid, _, _} ->
-            collect(Pid, Acc);
+            collect(Pid, Want, Acc);
         {'DOWN', _, process, Pid, Reason} ->
             error({operation_exit, Reason})
     end.
 
-finish(Pid, Ref, Acc) ->
+finish(Pid, Want, Ref, Acc) ->
     receive
-        {trace, Pid, Event, MFA} when Event =:= out; Event =:= in ->
-            finish(Pid, Ref, [{Event, MFA} | Acc]);
+        {trace, Pid, Event, Want} when Event =:= out; Event =:= in ->
+            finish(Pid, Want, Ref, [{Event, Want} | Acc]);
         {trace, Pid, _, _} ->
-            finish(Pid, Ref, Acc);
+            finish(Pid, Want, Ref, Acc);
         {trace_delivered, Pid, Ref} ->
             lists:reverse(Acc)
     end.
