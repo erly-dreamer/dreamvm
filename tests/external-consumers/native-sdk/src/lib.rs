@@ -897,7 +897,13 @@ pub struct ProcessIdentity {
 
 /// Convert a spawned process handle into a node destination.
 pub fn spawned_process_as_destination(process: ProcessHandle) -> NodeDest {
-    process.into_node_dest()
+    NodeDest::process(process)
+}
+
+/// Convert a registered name read at run time into a node destination; a name
+/// longer than an atom allows is refused rather than panicking.
+pub fn registered_name_as_destination(name: &str) -> Result<NodeDest, NodeDestError> {
+    name.into_node_dest()
 }
 
 /// A one-dependency consumer can inspect a multi-call outcome without naming
