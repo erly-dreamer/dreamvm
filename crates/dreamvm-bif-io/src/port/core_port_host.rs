@@ -43,6 +43,7 @@ use dreamvm_core_word::{
     RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use dreamvm_resources::env_store::EnvStore;
+use dreamvm_resources::vm_settings::NativeNameEncoding;
 
 // ============================================================================
 // Atom Bundle & Errors
@@ -326,16 +327,16 @@ pub enum CorePortOpenName {
     },
     /// Linked-in in-memory file driver (`ram_file_drv`), backing `file:open(Data, [ram, ...])`.
     /// Carries the full open command, which is also the port's `name`.
-    RamFile(String),
+    RamFile(Vec<u8>),
     /// Linked-in `runtime_tools` trace port (`trace_ip_drv`), backing `dbg:trace_port(ip, _)`.
     /// Carries the full open command (`"trace_ip_drv <Port> <QueueSize> <Flags>"`).
-    TraceIp(String),
+    TraceIp(Vec<u8>),
     /// Linked-in `runtime_tools` trace file (`trace_file_drv`), backing
     /// `dbg:trace_port(file, _)`, with the full open command.
-    TraceFile(String),
+    TraceFile(Vec<u8>),
     /// Linked-in classic socket driver (`tcp_inet` / `udp_inet`), backing `prim_inet`,
     /// with the full open command.
-    Inet(InetProto, String),
+    Inet(InetProto, Vec<u8>),
 }
 
 impl CorePortOpenName {
@@ -344,10 +345,12 @@ impl CorePortOpenName {
     #[must_use]
     pub fn command(&self) -> Vec<u8> {
         match self {
-            Self::Spawn(c) | Self::SpawnExecutable(c) => c.clone(),
-            Self::RamFile(c) | Self::TraceIp(c) | Self::TraceFile(c) | Self::Inet(_, c) => {
-                c.clone().into_bytes()
-            }
+            Self::Spawn(c)
+            | Self::SpawnExecutable(c)
+            | Self::RamFile(c)
+            | Self::TraceIp(c)
+            | Self::TraceFile(c)
+            | Self::Inet(_, c) => c.clone(),
             Self::Fd { input, output } => format!("{input}/{output}").into_bytes(),
         }
     }
@@ -1534,7 +1537,7 @@ impl CorePortHost {
             match &name {
                 CorePortOpenName::RamFile(cmd) if !*allow_ram_file => {
                     if let Some(cb) = audit {
-                        cb("ram_file", cmd);
+                        cb("ram_file", &String::from_utf8_lossy(cmd));
                     }
                     return Err(CorePortErr::Io(std::io::Error::from(
                         ErrorKind::PermissionDenied,
@@ -1581,7 +1584,7 @@ impl CorePortHost {
                 }
                 CorePortOpenName::TraceIp(cmd) => {
                     if let Some(cb) = audit {
-                        cb("trace_ip", cmd);
+                        cb("trace_ip", &String::from_utf8_lossy(cmd));
                     }
                     return Err(CorePortErr::Io(std::io::Error::from(
                         ErrorKind::PermissionDenied,
@@ -1589,7 +1592,7 @@ impl CorePortHost {
                 }
                 CorePortOpenName::TraceFile(cmd) => {
                     if let Some(cb) = audit {
-                        cb("trace_file", cmd);
+                        cb("trace_file", &String::from_utf8_lossy(cmd));
                     }
                     return Err(CorePortErr::Io(std::io::Error::from(
                         ErrorKind::PermissionDenied,
@@ -1610,7 +1613,7 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, command.into_bytes(), None, &opts);
+                self.record_meta(port, command, None, &opts);
                 lock_poisoned(&self.ram_files).insert(port.0, Arc::downgrade(&state));
                 Ok(port)
             }
@@ -1618,13 +1621,17 @@ impl CorePortHost {
                 let port =
                     self.inet
                         .open(proto, sched_home, owner_pid, opts.binary_mode, table_cfg)?;
-                self.record_meta(port, command.into_bytes(), None, &opts);
+                self.record_meta(port, command, None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TraceIp(command) => {
-                let driver = TraceIpDriver::start(&command).map_err(|_| {
-                    CorePortErr::Io(std::io::Error::from(std::io::ErrorKind::InvalidInput))
-                })?;
+                // The command's arguments are ASCII numbers, so other bytes cannot parse.
+                let driver = core::str::from_utf8(&command)
+                    .ok()
+                    .and_then(|text| TraceIpDriver::start(text).ok())
+                    .ok_or_else(|| {
+                        CorePortErr::Io(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                    })?;
                 let port = self.table.open_port(
                     sched_home,
                     owner_pid,
@@ -1632,7 +1639,7 @@ impl CorePortHost {
                     table_cfg,
                     self.trap_host.as_ref(),
                 )?;
-                self.record_meta(port, command.into_bytes(), None, &opts);
+                self.record_meta(port, command, None, &opts);
                 Ok(port)
             }
             CorePortOpenName::TraceFile(command) => {
@@ -1650,7 +1657,7 @@ impl CorePortHost {
                 )?;
                 let host: Weak<DirectoryIoTrapHost> = Arc::downgrade(&self.trap_host);
                 driver.attach(port, Arc::downgrade(&self.table), host);
-                self.record_meta(port, command.into_bytes(), None, &opts);
+                self.record_meta(port, command, None, &opts);
                 Ok(port)
             }
             CorePortOpenName::Spawn(cmd_bytes) => {
@@ -3405,6 +3412,7 @@ pub fn parse_core_open_port_args(
     port_atoms: &CorePortAtoms,
 ) -> Result<(CorePortOpenName, CorePortOpenOpts), CorePortErr> {
     let mut opts = CorePortOpenOpts::default();
+    let encoding = crate::native_name::resolve_native_name_encoding();
     // As in `open_port/2`, line buffering and packet width are separate
     // settings: `stream` clears the width only, and they conflict only if both
     // are still set once every option has been read.
@@ -3473,13 +3481,13 @@ pub fn parse_core_open_port_args(
                     .ok_or(CorePortErr::BadOpt)?;
                 line_bytes = Some(max);
             } else if key == port_atoms.cd {
-                opts.cd = Some(read_raw_bytes(src, val).ok_or(CorePortErr::BadOpt)?);
+                opts.cd = Some(read_os_bytes(src, val, encoding).ok_or(CorePortErr::BadOpt)?);
             } else if key == port_atoms.arg0 {
                 saw_argv = true;
-                opts.arg0 = Some(read_raw_bytes(src, val).ok_or(CorePortErr::BadOpt)?);
+                opts.arg0 = Some(read_os_bytes(src, val, encoding).ok_or(CorePortErr::BadOpt)?);
             } else if key == port_atoms.args {
                 saw_argv = true;
-                opts.args = read_raw_bytes_list(src, val).ok_or(CorePortErr::BadOpt)?;
+                opts.args = read_os_bytes_list(src, val, encoding).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.env {
                 opts.env = read_raw_env_list(src, val, port_atoms).ok_or(CorePortErr::BadOpt)?;
             } else if key == port_atoms.busy_limits_port {
@@ -3576,7 +3584,7 @@ pub fn parse_core_open_port_args(
         return Err(CorePortErr::BadArg);
     }
     let kind_atom = name_elems[0].as_atom().ok_or(CorePortErr::BadArg)?;
-    let cmd = read_raw_bytes(src, name_elems[1]).ok_or(CorePortErr::BadArg)?;
+    let cmd = read_os_bytes(src, name_elems[1], encoding).ok_or(CorePortErr::BadArg)?;
     let name = if kind_atom == port_atoms.spawn {
         if saw_argv {
             return Err(CorePortErr::BadArg);
@@ -3601,17 +3609,18 @@ pub fn parse_core_open_port_args(
 }
 
 /// The linked-in driver an `open_port` command names, as OTP's driver lookup does: the
-/// command's first space-delimited word is the driver name and the whole command is
-/// passed to the driver's start callback. `None` means no such driver is linked in.
-/// The linked-in drivers take text commands, so a command that is not UTF-8 names none.
+/// command's first space-delimited word is the driver name and the whole command, byte
+/// for byte, is passed to the driver's start callback. `None` means no such driver is
+/// linked in.
 fn resolve_linked_in_driver(command: &[u8]) -> Option<CorePortOpenName> {
-    let command = core::str::from_utf8(command).ok()?;
-    match command.split(' ').next()? {
-        "ram_file_drv" => Some(CorePortOpenName::RamFile(command.to_owned())),
-        "trace_ip_drv" => Some(CorePortOpenName::TraceIp(command.to_owned())),
-        "trace_file_drv" => Some(CorePortOpenName::TraceFile(command.to_owned())),
-        "tcp_inet" => Some(CorePortOpenName::Inet(InetProto::Tcp, command.to_owned())),
-        "udp_inet" => Some(CorePortOpenName::Inet(InetProto::Udp, command.to_owned())),
+    let word = command.split(|&b| b == b' ').next()?;
+    let command = command.to_vec();
+    match word {
+        b"ram_file_drv" => Some(CorePortOpenName::RamFile(command)),
+        b"trace_ip_drv" => Some(CorePortOpenName::TraceIp(command)),
+        b"trace_file_drv" => Some(CorePortOpenName::TraceFile(command)),
+        b"tcp_inet" => Some(CorePortOpenName::Inet(InetProto::Tcp, command)),
+        b"udp_inet" => Some(CorePortOpenName::Inet(InetProto::Udp, command)),
         _ => None,
     }
 }
@@ -3630,10 +3639,15 @@ fn read_tuple_elems(src: &impl RawWordSource, w: RawWord) -> Option<&[RawWord]> 
 }
 
 /// A program name, argument or directory as the bytes the OS receives, as
-/// `erts_convert_filename_to_encoding` makes them with the UTF-8 native filename
-/// encoding: a binary is passed as it is, and a character list is UTF-8 encoded.
-/// Anything else (an iolist, a bitstring) is `None`.
-fn read_raw_bytes(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<u8>> {
+/// `erts_convert_filename_to_encoding` makes them: a binary is a raw name, passed as
+/// it is up to its first NUL (where the C string ends); a character list is encoded
+/// in the native filename encoding and may not hold NUL, or under `latin1` a
+/// character above 255. Anything else (an iolist, a bitstring) is `None`.
+fn read_os_bytes(
+    src: &impl RawWordSource,
+    mut cur: RawWord,
+    encoding: NativeNameEncoding,
+) -> Option<Vec<u8>> {
     if is_boxed_word(cur) {
         // Any heap, reference-counted, or sub binary, including a window that
         // starts between bytes; it must hold a whole number of bytes.
@@ -3641,28 +3655,54 @@ fn read_raw_bytes(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<u8>>
         if bit_len % 8 != 0 {
             return None;
         }
-        return Some(bytes.into_owned());
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        return Some(bytes[..end].to_vec());
     }
     let mut out = Vec::new();
     while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
-        let ch = char::from_u32(u32::try_from(pair[0].as_small()?).ok()?)?;
-        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        let code = u32::try_from(pair[0].as_small()?)
+            .ok()
+            .filter(|&c| c != 0)?;
+        match encoding {
+            NativeNameEncoding::Latin1 => out.push(u8::try_from(code).ok()?),
+            NativeNameEncoding::Utf8 => {
+                let ch = char::from_u32(code)?;
+                out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
         cur = pair[1];
     }
     (cur == RawWord::NIL).then_some(out)
 }
 
-/// [`read_raw_bytes`] for a value that must also be text (an environment entry).
-fn read_raw_string(src: &impl RawWordSource, cur: RawWord) -> Option<String> {
-    String::from_utf8(read_raw_bytes(src, cur)?).ok()
+/// An environment entry: a UTF-8 binary or a character list.
+fn read_raw_string(src: &impl RawWordSource, mut cur: RawWord) -> Option<String> {
+    if is_boxed_word(cur) {
+        let (bytes, bit_len) = read_bitstring(src, cur)?;
+        if bit_len % 8 != 0 {
+            return None;
+        }
+        return String::from_utf8(bytes.into_owned()).ok();
+    }
+    let mut out = String::new();
+    while is_cons_word(cur) {
+        let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
+        out.push(char::from_u32(u32::try_from(pair[0].as_small()?).ok()?)?);
+        cur = pair[1];
+    }
+    (cur == RawWord::NIL).then_some(out)
 }
 
-fn read_raw_bytes_list(src: &impl RawWordSource, mut cur: RawWord) -> Option<Vec<Vec<u8>>> {
+fn read_os_bytes_list(
+    src: &impl RawWordSource,
+    mut cur: RawWord,
+    encoding: NativeNameEncoding,
+) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     while is_cons_word(cur) {
         let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
-        out.push(read_raw_bytes(src, pair[0])?);
+        out.push(read_os_bytes(src, pair[0], encoding)?);
         cur = pair[1];
     }
     (cur == RawWord::NIL).then_some(out)
@@ -3833,7 +3873,7 @@ mod tests {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
                 CorePortOpenOpts::default(),
             )
             .expect("filler port");
@@ -3884,7 +3924,7 @@ mod tests {
             .open_port(
                 0,
                 owner_pid,
-                CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
                 CorePortOpenOpts::default(),
             )
             .expect("slot reused after rollback");
@@ -4390,7 +4430,7 @@ mod tests {
                 .open_port(
                     0,
                     owner_pid,
-                    CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                    CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
                     opts,
                 )
                 .expect_err("invalid packet width must return BadOpt");
@@ -5063,7 +5103,7 @@ mod tests {
             .open_port(
                 0,
                 other_pid,
-                CorePortOpenName::RamFile("ram_file_drv".to_owned()),
+                CorePortOpenName::RamFile(b"ram_file_drv".to_vec()),
                 CorePortOpenOpts::default(),
             )
             .expect("open other port");

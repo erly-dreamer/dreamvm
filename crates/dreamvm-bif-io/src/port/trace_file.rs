@@ -260,8 +260,7 @@ pub struct TraceFileDriver {
 
 /// Scans `"trace_file_drv %n w %u %u %u %u %n"` as `sscanf` does, returning
 /// where it stopped and the four numbers when all were read.
-fn scan_start(command: &str) -> Option<(usize, Option<[u32; 4]>)> {
-    let bytes = command.as_bytes();
+fn scan_start(bytes: &[u8]) -> Option<(usize, Option<[u32; 4]>)> {
     let name = b"trace_file_drv";
     if !bytes.starts_with(name) {
         return None;
@@ -293,7 +292,7 @@ fn scan_start(command: &str) -> Option<(usize, Option<[u32; 4]>)> {
                 None
             };
         }
-        *slot = command[start..i].bytes().fold(0u32, |acc, d| {
+        *slot = bytes[start..i].iter().fold(0u32, |acc, &d| {
             acc.wrapping_mul(10).wrapping_add(u32::from(d - b'0'))
         });
     }
@@ -306,12 +305,12 @@ impl TraceFileDriver {
     /// # Errors
     /// [`TraceFileStartError::BadArg`] for a command the driver rejects, and
     /// [`TraceFileStartError::Io`] when the file cannot be opened.
-    pub fn start(command: &str, atoms: Arc<AtomTable>) -> Result<Self, TraceFileStartError> {
+    pub fn start(command: &[u8], atoms: Arc<AtomTable>) -> Result<Self, TraceFileStartError> {
         let (at, numbers) = scan_start(command).ok_or(TraceFileStartError::BadArg)?;
         if at <= b"trace_file_drv".len() {
             return Err(TraceFileStartError::BadArg);
         }
-        let rest = command.as_bytes()[at..].trim_ascii_start();
+        let rest = command[at..].trim_ascii_start();
         let name = rest
             .strip_prefix(b"n ")
             .ok_or(TraceFileStartError::BadArg)?;
@@ -480,14 +479,14 @@ mod tests {
 
     #[test]
     fn start_command_scans_like_sscanf() {
-        assert_eq!(scan_start("trace_file_drv n /t"), Some((15, None)));
+        assert_eq!(scan_start(b"trace_file_drv n /t"), Some((15, None)));
         assert_eq!(
-            scan_start("trace_file_drv w 100 3 0 5 n /t"),
+            scan_start(b"trace_file_drv w 100 3 0 5 n /t"),
             Some((27, Some([100, 3, 0, 5])))
         );
-        assert_eq!(scan_start("trace_file_drv w 100 3 n /t"), None);
-        assert_eq!(scan_start("trace_file_drvn /t"), Some((14, None)));
-        assert_eq!(scan_start("other n /t"), None);
+        assert_eq!(scan_start(b"trace_file_drv w 100 3 n /t"), None);
+        assert_eq!(scan_start(b"trace_file_drvn /t"), Some((14, None)));
+        assert_eq!(scan_start(b"other n /t"), None);
     }
 
     #[test]
@@ -498,7 +497,8 @@ mod tests {
         let tail = base.len() - ".log".len();
         let command = format!("trace_file_drv w 20 2 0 {tail} n {base}");
         let driver =
-            TraceFileDriver::start(&command, Arc::new(AtomTable::with_bootstrap())).unwrap();
+            TraceFileDriver::start(command.as_bytes(), Arc::new(AtomTable::with_bootstrap()))
+                .unwrap();
         let file = |n: u32| dir.join(format!("t{n}.log"));
         let len = |n: u32| std::fs::metadata(file(n)).map(|m| m.len()).ok();
         // Each 15-byte term is a 20-byte frame, which fills the file and moves on.

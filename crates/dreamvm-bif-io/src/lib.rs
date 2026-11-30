@@ -7,6 +7,8 @@
 mod errno;
 #[cfg(feature = "fs")]
 pub mod fs;
+#[cfg(any(feature = "fs", feature = "ports"))]
+mod native_name;
 #[cfg(feature = "net")]
 pub mod net;
 #[cfg(all(unix, feature = "ports"))]
