@@ -93,7 +93,7 @@ impl OtpMatrix {
         };
 
         let mut corpora = Vec::new();
-        if let Some(table) = canonical.get("corpus").and_then(toml::Value::as_table) {
+        if let Some(table) = optional_table(canonical, "corpus", &path, "[canonical.corpus]")? {
             for (name, entry) in table {
                 let text_field = |key: &str| -> Result<String, String> {
                     entry
@@ -104,15 +104,7 @@ impl OtpMatrix {
                             format!("{}: [canonical.corpus.{name}] has no {key}", path.display())
                         })
                 };
-                let paths = entry
-                    .get("paths")
-                    .and_then(toml::Value::as_array)
-                    .ok_or_else(|| {
-                        format!("{}: [canonical.corpus.{name}] has no paths", path.display())
-                    })?
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect();
+                let paths = string_paths(entry, &path, &format!("[canonical.corpus.{name}]"))?;
                 corpora.push(Corpus {
                     name: name.clone(),
                     repo: text_field("repo")?,
@@ -126,7 +118,7 @@ impl OtpMatrix {
         corpora.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut corpus_tools = Vec::new();
-        if let Some(table) = value.get("corpus_tool").and_then(toml::Value::as_table) {
+        if let Some(table) = optional_table(&value, "corpus_tool", &path, "[corpus_tool]")? {
             for (name, entry) in table {
                 let text_field = |key: &str| -> Result<String, String> {
                     entry
@@ -137,15 +129,7 @@ impl OtpMatrix {
                             format!("{}: [corpus_tool.{name}] has no {key}", path.display())
                         })
                 };
-                let paths = entry
-                    .get("paths")
-                    .and_then(toml::Value::as_array)
-                    .ok_or_else(|| {
-                        format!("{}: [corpus_tool.{name}] has no paths", path.display())
-                    })?
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect();
+                let paths = string_paths(entry, &path, &format!("[corpus_tool.{name}]"))?;
                 corpus_tools.push(CorpusTool {
                     name: name.clone(),
                     repo: text_field("repo")?,
@@ -158,7 +142,12 @@ impl OtpMatrix {
         corpus_tools.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut erlang_rows = Vec::new();
-        if let Some(arr) = value.get("erlang").and_then(toml::Value::as_array) {
+        if let Some(arr) = match value.get("erlang") {
+            None => None,
+            Some(v) => Some(v.as_array().ok_or_else(|| {
+                format!("{}: `erlang` is not an array of tables", path.display())
+            })?),
+        } {
             for entry in arr {
                 let major = entry
                     .get("major")
@@ -170,10 +159,28 @@ impl OtpMatrix {
                     .and_then(toml::Value::as_str)
                     .map(str::to_owned)
                     .ok_or_else(|| format!("{}: [[erlang]] row missing version", path.display()))?;
+                if version
+                    .split('.')
+                    .next()
+                    .and_then(|m| m.parse::<u32>().ok())
+                    != Some(major)
+                {
+                    return Err(format!(
+                        "{}: [[erlang]] row version {version:?} does not start with major {major}",
+                        path.display()
+                    ));
+                }
                 erlang_rows.push(ErlangRow { major, version });
             }
         }
         erlang_rows.sort_by_key(|r| r.major);
+        if let Some(pair) = erlang_rows.windows(2).find(|w| w[0].major == w[1].major) {
+            return Err(format!(
+                "{}: two [[erlang]] rows share major {}",
+                path.display(),
+                pair[0].major
+            ));
+        }
 
         Ok(Self {
             erlang: field("erlang")?,
@@ -201,14 +208,52 @@ impl OtpMatrix {
     }
 
     /// Resolve a corpus tag rule against the canonical versions.
-    pub(crate) fn resolve_tag(&self, corpus: &Corpus) -> String {
-        corpus
+    pub(crate) fn resolve_tag(&self, corpus: &Corpus) -> Result<String, String> {
+        let tag = corpus
             .tag_rule
             .replace("{erlang}", &self.erlang)
             .replace("{elixir_base}", self.elixir_base())
             .replace("{elixir}", &self.elixir)
-            .replace("{gleam}", &self.gleam)
+            .replace("{gleam}", &self.gleam);
+        if tag.contains('{') {
+            return Err(format!(
+                "corpus {}: tag rule {:?} has an unknown placeholder (resolved to {tag:?})",
+                corpus.name, corpus.tag_rule
+            ));
+        }
+        Ok(tag)
     }
+}
+
+/// A table that may be absent but must be a table when present.
+fn optional_table<'a>(
+    parent: &'a toml::Value,
+    key: &str,
+    path: &Path,
+    label: &str,
+) -> Result<Option<&'a toml::map::Map<String, toml::Value>>, String> {
+    match parent.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_table()
+            .map(Some)
+            .ok_or_else(|| format!("{}: {label} is not a table", path.display())),
+    }
+}
+
+/// The `paths` array of a corpus entry: required, every member a string.
+fn string_paths(entry: &toml::Value, path: &Path, label: &str) -> Result<Vec<String>, String> {
+    entry
+        .get("paths")
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| format!("{}: {label} has no paths array", path.display()))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{}: {label} paths has a non-string member", path.display()))
+        })
+        .collect()
 }
 
 pub(crate) fn manifest_path(workspace_root: &Path) -> PathBuf {
@@ -249,12 +294,67 @@ mod tests {
         let root = crate::workspace::workspace_root().expect("workspace root");
         let matrix = OtpMatrix::load(&root).expect("otp-matrix.toml parses");
         for corpus in &matrix.corpora {
-            let resolved = matrix.resolve_tag(corpus);
+            let resolved = matrix.resolve_tag(corpus).expect("tag rule resolves");
             assert_ne!(
                 resolved, corpus.tag_rule,
                 "corpus `{}` tag_rule `{}` interpolates nothing, so it cannot track the pin",
                 corpus.name, corpus.tag_rule
             );
         }
+    }
+
+    const HEAD: &str =
+        "[canonical]\nerlang = \"29.1.2\"\nelixir = \"1.19.0-otp-29\"\ngleam = \"1.0.0\"\n";
+
+    fn load_text(extra: &str) -> Result<OtpMatrix, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(manifest_path(dir.path()), format!("{extra}\n{HEAD}")).expect("write");
+        OtpMatrix::load(dir.path())
+    }
+
+    #[test]
+    fn a_present_but_wrongly_shaped_section_is_an_error_not_an_empty_roster() {
+        assert!(load_text("").is_ok());
+        let err = load_text("corpus_tool = 3\n").expect_err("scalar corpus_tool");
+        assert!(err.contains("[corpus_tool] is not a table"), "{err}");
+        let err = load_text("erlang = 3\n").expect_err("scalar erlang");
+        assert!(err.contains("`erlang` is not an array"), "{err}");
+    }
+
+    #[test]
+    fn a_non_string_corpus_path_is_an_error() {
+        let tool =
+            "[corpus_tool.t]\nrepo = \"r\"\ntag = \"t\"\ncommit = \"c\"\npaths = [\"a\", 3]\n";
+        let err = load_text(&format!("\n{tool}")).expect_err("mixed paths");
+        assert!(err.contains("non-string member"), "{err}");
+    }
+
+    #[test]
+    fn erlang_rows_need_unique_majors_that_match_their_version() {
+        let row = |m: u32, v: &str| format!("\n[[erlang]]\nmajor = {m}\nversion = \"{v}\"\n");
+        let err = load_text(&row(27, "28.0")).expect_err("major mismatch");
+        assert!(err.contains("does not start with major 27"), "{err}");
+        let both = format!("{}{}", row(27, "27.1"), row(27, "27.2"));
+        let err = load_text(&both).expect_err("duplicate major");
+        assert!(err.contains("share major 27"), "{err}");
+    }
+
+    #[test]
+    fn a_tag_rule_with_an_unknown_placeholder_does_not_resolve() {
+        let corpus = |rule: &str| Corpus {
+            name: "c".into(),
+            repo: String::new(),
+            tag_rule: rule.into(),
+            tag: String::new(),
+            commit: String::new(),
+            paths: Vec::new(),
+        };
+        let matrix = load_text("").expect("loads");
+        assert_eq!(
+            matrix.resolve_tag(&corpus("OTP-{erlang}")).as_deref(),
+            Ok("OTP-29.1.2")
+        );
+        let err = matrix.resolve_tag(&corpus("v{erlng}")).expect_err("typo");
+        assert!(err.contains("unknown placeholder"), "{err}");
     }
 }

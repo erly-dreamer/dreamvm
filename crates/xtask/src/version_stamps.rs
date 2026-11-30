@@ -94,7 +94,7 @@ fn check_matrix_agreement(root: &Path, mise_pinned: &str) -> Result<(), String> 
 
     let mut stale = Vec::new();
     for corpus in &matrix.corpora {
-        let resolved = matrix.resolve_tag(corpus);
+        let resolved = matrix.resolve_tag(corpus)?;
         if resolved == corpus.tag_rule {
             stale.push(format!(
                 "  {}: tag_rule \"{}\" interpolates no [canonical] version, so it cannot track \

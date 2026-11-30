@@ -22,8 +22,20 @@ fn xtask_dir() -> PathBuf {
 }
 
 fn load_matrix() -> Result<OtpMatrix, String> {
-    let root = workspace_root()?;
-    OtpMatrix::load(&root)
+    load_roster(&workspace_root()?)
+}
+
+/// Generation and verification both iterate the `[[erlang]]` rows, so an empty
+/// roster would let each "succeed" without compiling or comparing one artifact.
+fn load_roster(root: &Path) -> Result<OtpMatrix, String> {
+    let matrix = OtpMatrix::load(root)?;
+    if matrix.erlang_rows.is_empty() {
+        return Err(format!(
+            "{} has no [[erlang]] rows; the companion fixtures need at least one",
+            crate::otp_matrix::manifest_path(root).display()
+        ));
+    }
+    Ok(matrix)
 }
 
 const COMPANION_SRC_REL: &str = "../erly-beam/companion/erly_companion.erl";
@@ -484,4 +496,27 @@ pub fn test_companion_beams() -> Result<(), String> {
         test_modules.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_erlang_roster_is_refused_rather_than_trivially_satisfied() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            crate::otp_matrix::manifest_path(dir.path()),
+            "erlang = []\n[canonical]\nerlang = \"29.1.2\"\nelixir = \"1.19.0-otp-29\"\ngleam = \"1.0.0\"\n",
+        )
+        .expect("write");
+        let err = load_roster(dir.path()).expect_err("empty roster");
+        assert!(err.contains("no [[erlang]] rows"), "{err}");
+    }
+
+    #[test]
+    fn the_committed_roster_is_not_empty() {
+        let root = workspace_root().expect("workspace root");
+        assert!(!load_roster(&root).expect("loads").erlang_rows.is_empty());
+    }
 }

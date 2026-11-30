@@ -58,7 +58,7 @@ fn refresh(root: &Path, matrix: &OtpMatrix) -> Result<(), String> {
     let mut moved = Vec::new();
 
     for corpus in &matrix.corpora {
-        let tag = matrix.resolve_tag(corpus);
+        let tag = matrix.resolve_tag(corpus)?;
         let resolved = resolve_tag_commit(&corpus.repo, &tag)?;
         if resolved == corpus.commit && tag == corpus.tag {
             eprintln!(
