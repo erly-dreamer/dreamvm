@@ -424,7 +424,6 @@ fn finish_request<'call>(
         res.update_requests(|requests| requests.finish(kind, pid, select_ref, failure.is_some()));
     let reg = super::socket_registry_from_env(env);
     if activated {
-        reg.ensure_reactor();
         reg.wake_reactor();
     }
     if let Some(w) = invalid_waiter {

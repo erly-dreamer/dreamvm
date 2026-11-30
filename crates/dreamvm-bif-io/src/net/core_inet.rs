@@ -1011,23 +1011,26 @@ pub struct CoreSocketResource {
 }
 
 impl CoreSocketResource {
+    /// Wraps `backing` for publication. An owned socket must be switched to
+    /// nonblocking mode and, on Unix, duplicated for the readiness reactor;
+    /// either failure (such as `EMFILE`) is returned rather than publishing a
+    /// socket whose waits could never be served.
     fn new(
         backing: CoreSocketBacking,
         init: CoreSocketInit,
         open_count: Arc<AtomicU64>,
         live_ids: LiveSocketMap,
         armed: ArmedSockets,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let raw_fd = backing.as_raw_fd();
         if let CoreSocketBacking::Owned(ref sock) = backing {
-            let _ = sock.set_nonblocking(true);
+            sock.set_nonblocking(true)?;
         }
         #[cfg(unix)]
         let poll_fd = match backing {
-            CoreSocketBacking::Owned(ref sock) => sock
-                .try_clone()
-                .ok()
-                .map(|s| PollTargetFd::Owned(Arc::new(std::os::fd::OwnedFd::from(s)))),
+            CoreSocketBacking::Owned(ref sock) => Some(PollTargetFd::Owned(Arc::new(
+                std::os::fd::OwnedFd::from(sock.try_clone()?),
+            ))),
             CoreSocketBacking::Unowned(fd) => (fd >= 0).then(|| PollTargetFd::Unowned {
                 fd,
                 origin_inode: crate::net::raw_sockopt::fd_inode_identity(fd).ok(),
@@ -1038,7 +1041,7 @@ impl CoreSocketResource {
         } else {
             0
         };
-        Self {
+        Ok(Self {
             inner: Mutex::new(Some(backing)),
             #[cfg(unix)]
             poll_fd: Mutex::new(poll_fd),
@@ -1065,7 +1068,7 @@ impl CoreSocketResource {
             sendfile_source: Mutex::new(None),
             connector: Mutex::new(None),
             counters: CoreSocketCounters::default(),
-        }
+        })
     }
 
     /// Returns the OS file descriptor assigned when opened.
@@ -1867,63 +1870,56 @@ impl CoreSocketRegistry {
         }
     }
 
-    /// Ensures the event-driven nonblocking socket `SelectRef` readiness reactor thread is running.
+    /// Starts the readiness reactor thread unless it is already running.
     ///
-    /// The reactor blocks inside `poll(2)` at 0% CPU when idle and wakes only on socket fd
-    /// readiness or explicit select registration / cancellation / registry drop.
-    pub fn ensure_reactor(self: &Arc<Self>) {
+    /// The reactor blocks inside `poll(2)` (`epoll_wait` on Linux) at 0% CPU
+    /// when idle and wakes only on socket readiness or explicit select
+    /// registration, cancellation, or registry drop. Every socket is published
+    /// after this succeeds, so the reactor exists before any select is armed.
+    /// A failure to create the wake pipe, poller, or thread leaves the
+    /// reactor stopped, and the next publication tries again.
+    fn ensure_reactor(self: &Arc<Self>) -> io::Result<()> {
         #[cfg(unix)]
         {
             if self.reactor_started.load(Ordering::Acquire) {
-                return;
+                return Ok(());
             }
             let mut guard = self
                 .reactor_wake_tx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.reactor_started.load(Ordering::Acquire) {
-                return;
+                return Ok(());
             }
-            let Ok((rx_fd, tx_fd)) = rustix::pipe::pipe_with(
+            let (rx_fd, tx_fd) = rustix::pipe::pipe_with(
                 rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
-            ) else {
-                return;
-            };
+            )?;
             #[cfg(target_os = "linux")]
             let poller = {
-                let Ok(poller) = crate::net::raw_sockopt::EpollPoller::new() else {
-                    return;
-                };
-                if poller
-                    .add(
-                        rx_fd.as_raw_fd(),
-                        libc::EPOLLIN as u32,
-                        CORE_REACTOR_WAKE_TOKEN,
-                    )
-                    .is_err()
-                {
-                    return;
-                }
+                let poller = crate::net::raw_sockopt::EpollPoller::new()?;
+                poller.add(
+                    rx_fd.as_raw_fd(),
+                    libc::EPOLLIN as u32,
+                    CORE_REACTOR_WAKE_TOKEN,
+                )?;
                 poller
             };
-            *guard = Some(tx_fd);
-            self.reactor_started.store(true, Ordering::Release);
-            drop(guard);
 
             let weak_reg = Arc::downgrade(self);
             let stop = Arc::clone(&self.reactor_stop);
             let wake_pending = Arc::clone(&self.reactor_wake_pending);
-            #[cfg(target_os = "linux")]
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("dreamvm-core-sock-poll".to_owned())
                 .spawn(move || {
-                    run_core_socket_reactor(weak_reg, rx_fd, poller, stop, wake_pending)
-                });
-            #[cfg(all(unix, not(target_os = "linux")))]
-            let _ = std::thread::Builder::new()
-                .name("dreamvm-core-sock-poll".to_owned())
-                .spawn(move || run_core_socket_reactor(weak_reg, rx_fd, stop, wake_pending));
+                    #[cfg(target_os = "linux")]
+                    run_core_socket_reactor(weak_reg, rx_fd, poller, stop, wake_pending);
+                    #[cfg(not(target_os = "linux"))]
+                    run_core_socket_reactor(weak_reg, rx_fd, stop, wake_pending);
+                })?;
+            *guard = Some(tx_fd);
+            self.reactor_started.store(true, Ordering::Release);
         }
+        Ok(())
     }
 
     fn wake_reactor(&self) {
@@ -2052,7 +2048,7 @@ impl CoreSocketRegistry {
 
     #[cfg(test)]
     fn insert_socket(
-        &self,
+        self: &Arc<Self>,
         sock: Socket,
         domain: i32,
         socktype: i32,
@@ -2071,19 +2067,28 @@ impl CoreSocketRegistry {
                 connected: false,
             },
         )
+        .expect("publish a test socket")
     }
 
-    fn insert_socket_with_init(&self, backing: CoreSocketBacking, init: CoreSocketInit) -> ColdRef {
+    /// Publishes `backing` as an open socket, first starting the readiness
+    /// reactor its selects will need. Fails without publishing anything when
+    /// the reactor cannot start or the socket cannot be prepared.
+    fn insert_socket_with_init(
+        self: &Arc<Self>,
+        backing: CoreSocketBacking,
+        init: CoreSocketInit,
+    ) -> io::Result<ColdRef> {
+        self.ensure_reactor()?;
         let owner_pid = init.owner_pid;
-        self.open_count.fetch_add(1, Ordering::Relaxed);
-        self.total_opened.fetch_add(1, Ordering::Relaxed);
         let res = Arc::new(CoreSocketResource::new(
             backing,
             init,
             Arc::clone(&self.open_count),
             Arc::clone(&self.live_ids),
             self.armed.clone(),
-        ));
+        )?);
+        self.open_count.fetch_add(1, Ordering::Relaxed);
+        self.total_opened.fetch_add(1, Ordering::Relaxed);
         let slot = CoreSocketSlot {
             state: RwLock::new(CoreSocketSlotState::Open(Arc::clone(&res))),
             closed_count: Arc::clone(&self.closed_count),
@@ -2096,7 +2101,7 @@ impl CoreSocketRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert((id.slot_idx, id.generation), (id, owner_pid));
-        cold
+        Ok(cold)
     }
 
     fn get_socket(&self, id: ColdHandleId) -> Option<Arc<CoreSocketResource>> {
@@ -4078,6 +4083,10 @@ fn finish_open_4<'call>(
                     connected: false,
                 },
             );
+            let cold = match cold {
+                Ok(cold) => cold,
+                Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
+            };
             let id = cold.id();
             if use_reg {
                 reg.emit_notifications(&[CoreSocketNotification::Registry {
@@ -4199,13 +4208,7 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
         })
         .unwrap_or(0);
     let backing = match owned {
-        Some(Ok(owned)) => {
-            let sock = Socket::from(owned);
-            if let Err(e) = sock.set_nonblocking(true) {
-                return alloc_io_error(env.ctx, env.atoms, &e);
-            }
-            CoreSocketBacking::Owned(sock)
-        }
+        Some(Ok(owned)) => CoreSocketBacking::Owned(Socket::from(owned)),
         Some(Err(e)) => return alloc_io_error(env.ctx, env.atoms, &e),
         None => {
             // OTP `essio_open_with_fd` enables `O_NONBLOCK` best-effort when
@@ -4238,6 +4241,10 @@ fn nif_open_2_with_dup<'ctx, 'call, 'vm>(
             connected,
         },
     );
+    let cold = match cold {
+        Ok(cold) => cold,
+        Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
+    };
     let id = cold.id();
     if use_registry {
         reg.emit_notifications(&[CoreSocketNotification::Registry {
@@ -4403,7 +4410,6 @@ fn handle_socket_would_block<'call>(
     }
     res.counters.waited(op);
     let reg = socket_registry_from_env(env);
-    reg.ensure_reactor();
     reg.wake_reactor();
     BifRet::ok(env.ctx.brand_raw(RawWord::atom(env.atoms.intern("select"))))
 }
@@ -4433,7 +4439,6 @@ fn alloc_received<'call>(
         return alloc_ok_tuple(env.ctx, value);
     }
     let reg = socket_registry_from_env(env);
-    reg.ensure_reactor();
     reg.wake_reactor();
     let tag = RawWord::atom(env.atoms.intern("select_read"));
     let tup = alloc_tuple2_raw(env.ctx, tag, value);
@@ -4522,6 +4527,10 @@ fn cbif_prim_socket_nif_accept_2_now<'ctx, 'call, 'vm>(
                     connected: true,
                 },
             );
+            let child = match child {
+                Ok(child) => child,
+                Err(e) => return alloc_io_error(env.ctx, env.atoms, &e),
+            };
             let child_id = child.id();
             if use_reg {
                 reg.emit_notifications(&[CoreSocketNotification::Registry {
@@ -4752,7 +4761,6 @@ fn cbif_prim_socket_nif_send_4_now<'ctx, 'call, 'vm>(
             {
                 res.counters.waited(CoreIoOp::Send);
                 let reg = socket_registry_from_env(env);
-                reg.ensure_reactor();
                 reg.wake_reactor();
                 // OTP `send_check_retry`: a partial write arms the write
                 // select and answers `{select, Written}`.
@@ -4883,7 +4891,6 @@ fn cbif_prim_socket_nif_sendv_3_now<'ctx, 'call, 'vm>(
             {
                 res.counters.waited(CoreIoOp::Send);
                 let reg = socket_registry_from_env(env);
-                reg.ensure_reactor();
                 reg.wake_reactor();
                 let written_w = alloc_u64_word(&mut env.ctx.heap, n as u64);
                 let sel = RawWord::atom(env.atoms.intern("select"));
@@ -5137,7 +5144,6 @@ fn send_message_with_control_now<'call>(
             res.counters.write_partial(n);
             res.counters.waited(CoreIoOp::Send);
             let reg = socket_registry_from_env(env);
-            reg.ensure_reactor();
             reg.wake_reactor();
             let sel = RawWord::atom(env.atoms.intern("select"));
             let tup = alloc_tuple2_raw(env.ctx, sel, written);
@@ -8118,7 +8124,6 @@ impl Drop for SendfileHold {
             .socket
             .update_requests(|requests| requests.release_held(CoreRequestKind::Writer, self.pid));
         if activated {
-            self.registry.ensure_reactor();
             self.registry.wake_reactor();
         }
         if let Some(w) = invalid_waiter {
@@ -10116,7 +10121,7 @@ mod tests {
         reg.set_notification_sink(Some(Arc::new(move |note| {
             notes_sink.lock().unwrap().push(note);
         })));
-        reg.ensure_reactor();
+        reg.ensure_reactor().unwrap();
         let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
         let mut owner = RegionOwner::with_capacity(8192, 256);
 
@@ -10388,7 +10393,7 @@ mod tests {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
         let reg = Arc::new(CoreSocketRegistry::new());
-        reg.ensure_reactor();
+        reg.ensure_reactor().unwrap();
         let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
         let mut owner = RegionOwner::with_capacity(8192, 256);
 
@@ -10469,7 +10474,7 @@ mod tests {
         reg.set_notification_sink(Some(Arc::new(move |note| {
             notes_sink.lock().unwrap().push(note);
         })));
-        reg.ensure_reactor();
+        reg.ensure_reactor().unwrap();
         let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
         let mut owner = RegionOwner::with_capacity(8192, 256);
 
@@ -10624,7 +10629,7 @@ mod tests {
         reg.set_notification_sink(Some(Arc::new(move |note| {
             notes_sink.lock().unwrap().push(note);
         })));
-        reg.ensure_reactor();
+        reg.ensure_reactor().unwrap();
         let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
         let mut owner = RegionOwner::with_capacity(8192, 256);
 
@@ -10802,7 +10807,7 @@ mod tests {
         reg.set_notification_sink(Some(Arc::new(move |note| {
             notes_sink.lock().unwrap().push(note);
         })));
-        reg.ensure_reactor();
+        reg.ensure_reactor().unwrap();
         let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
         let mut owner = RegionOwner::with_capacity(8192, 256);
 
@@ -10996,7 +11001,7 @@ mod tests {
         reg.set_notification_sink(Some(Arc::new(move |note| {
             notes_sink.lock().unwrap().push(note);
         })));
-        reg.ensure_reactor();
+        reg.ensure_reactor().unwrap();
         let sub: Arc<dyn core::any::Any + Send + Sync> = reg.clone();
         let mut owner = RegionOwner::with_capacity(8192, 256);
 
@@ -11138,7 +11143,7 @@ mod tests {
 
     /// Runs `body` with one process's BIF environment over a private socket
     /// registry.
-    fn with_socket_env(body: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>, &CoreSocketRegistry)) {
+    fn with_socket_env(body: impl FnOnce(&mut CoreBifEnv<'_, '_, '_>, &Arc<CoreSocketRegistry>)) {
         let atoms = AtomTable::with_bootstrap();
         let ets = EtsRegistry::new();
         let reg = Arc::new(CoreSocketRegistry::new());
@@ -11173,7 +11178,7 @@ mod tests {
     /// returns its handle term.
     fn adopt(
         env: &mut CoreBifEnv<'_, '_, '_>,
-        reg: &CoreSocketRegistry,
+        reg: &Arc<CoreSocketRegistry>,
         sock: Socket,
         domain: i32,
         socktype: i32,
@@ -11189,6 +11194,85 @@ mod tests {
         map_field(env, counters, key)
             .and_then(RawWord::as_small)
             .unwrap_or_else(|| panic!("counter {key}"))
+    }
+
+    /// A socket the reactor could never wait on, because no descriptor is
+    /// left for its poll duplicate, is refused with the host error rather
+    /// than published.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_without_a_descriptor_for_the_reactor_reports_emfile() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let fd = RawWord::small(i64::from(sock.as_raw_fd()));
+            let opts = alloc_map_from_raw_pairs(env.ctx, &[]);
+            // Start the reactor while descriptors are still available.
+            reg.ensure_reactor().unwrap();
+
+            let limit = getrlimit(Resource::Nofile);
+            let mut lowered = limit;
+            lowered.current = Some(256);
+            setrlimit(Resource::Nofile, lowered).unwrap();
+            let mut spare = Vec::new();
+            while let Ok(f) = std::fs::File::open("/dev/null") {
+                spare.push(f);
+            }
+            // Room for the adopted duplicate, none for the reactor's.
+            spare.pop();
+            let opened = nif!(env, cbif_prim_socket_nif_open_2, [fd, opts]);
+            drop(spare);
+            setrlimit(Resource::Nofile, limit).unwrap();
+
+            let opened = opened.expect("open_2 answers");
+            assert_eq!(
+                elems(env, opened),
+                [atom(env, "error"), atom(env, "emfile")]
+            );
+            assert_eq!(reg.open_socket_count(), 0);
+            assert_eq!(reg.total_opened_count(), 0);
+        });
+    }
+
+    /// When the readiness reactor cannot start, opening a socket reports the
+    /// host error instead of publishing a socket nobody will wake, and the
+    /// next open starts the reactor.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_reports_a_reactor_that_cannot_start_and_retries_it() {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+
+        with_socket_env(|env, reg| {
+            let sock = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let fd = RawWord::small(i64::from(sock.as_raw_fd()));
+            let nodup =
+                alloc_map_from_raw_pairs(env.ctx, &[(atom(env, "dup"), RawWord::atom(ATOM_FALSE))]);
+
+            let limit = getrlimit(Resource::Nofile);
+            let mut lowered = limit;
+            lowered.current = Some(256);
+            setrlimit(Resource::Nofile, lowered).unwrap();
+            let mut spare = Vec::new();
+            while let Ok(f) = std::fs::File::open("/dev/null") {
+                spare.push(f);
+            }
+            let refused = nif!(env, cbif_prim_socket_nif_open_2, [fd, nodup]);
+            drop(spare);
+            setrlimit(Resource::Nofile, limit).unwrap();
+
+            let refused = refused.expect("open_2 answers");
+            assert_eq!(
+                elems(env, refused),
+                [atom(env, "error"), atom(env, "emfile")]
+            );
+            assert!(!reg.reactor_started.load(Ordering::Acquire));
+            assert_eq!(reg.total_opened_count(), 0);
+
+            let opened = nif!(env, cbif_prim_socket_nif_open_2, [fd, nodup]).unwrap();
+            assert_eq!(elems(env, opened)[0], RawWord::atom(ATOM_OK));
+            assert!(reg.reactor_started.load(Ordering::Acquire));
+        });
     }
 
     #[test]
