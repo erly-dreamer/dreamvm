@@ -66,6 +66,16 @@ application code needs a uniform error policy.
 The complete source-compatible table, including newtype and tuple variants,
 is documented in `dreamvm_rustler_shim::serde` rustdoc.
 
+Decoding keeps two Rustler naming rules that can surprise a new type. The
+atoms `ok` and `error` decode as the Rust names `Ok` and `Err` wherever a
+variant or struct field name is expected. That lets `Result` round-trip, but a
+variant or field that Serde names `ok` or `error`, for example through
+`#[serde(rename_all = "snake_case")]`, does not decode. An empty tuple variant
+such as `Empty()` encodes as the one-element tuple `{Empty}`, which the decoder
+does not accept as any enum shape. A map with duplicate keys, which a custom
+`Serialize` implementation can produce, returns `rustler::serde::Error::InvalidMap`
+rather than keeping either value.
+
 ## Name structs the way Elixir names them
 
 Serde knows a Rust type's Rust name, while an Elixir struct carries its full

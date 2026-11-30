@@ -1108,6 +1108,8 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        // As Rustler's, the list iterator panics at an improper tail, so the
+        // caller sees `nif_panicked` rather than a Serde error.
         let iter = ListIterator::new(self.term).ok_or(Error::ExpectedList)?;
         visitor.visit_seq(SequenceDeserializer::new(iter))
     }
@@ -1472,13 +1474,6 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for VariantNameDeserializer<'a> {
     }
 }
 
-/// Non-generic `--emit=asm` verification probe for `core_rustler::serde::from_term::<u64>`
-/// (`0` `panic_bounds_check`, `0` `sret` spills).
-#[inline(never)]
-pub fn core_rustler_serde_u64_probe(term: Term<'_>) -> Option<u64> {
-    from_term::<u64>(term).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,122 +1623,128 @@ mod tests {
         }
 
         let mut owner = RegionOwner::with_capacity(8192, 256);
-        let _ = owner.with_bif_ctx(|ctx| {
-            let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
-                let ts = InlineTupleStruct(-7, "inline".to_owned(), true);
-                let term = to_term(env, &ts).expect("inline tuple struct");
-                assert_eq!(from_term::<InlineTupleStruct>(term).unwrap(), ts);
+        owner
+            .with_bif_ctx(|ctx| {
+                let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                    let ts = InlineTupleStruct(-7, "inline".to_owned(), true);
+                    let term = to_term(env, &ts).expect("inline tuple struct");
+                    assert_eq!(from_term::<InlineTupleStruct>(term).unwrap(), ts);
 
-                let nt = NewtypeWrap(999_123);
-                let term = to_term(env, &nt).expect("newtype struct");
-                assert_eq!(from_term::<NewtypeWrap>(term).unwrap(), nt);
+                    let nt = NewtypeWrap(999_123);
+                    let term = to_term(env, &nt).expect("newtype struct");
+                    assert_eq!(from_term::<NewtypeWrap>(term).unwrap(), nt);
 
-                // > 16-element tuple struct (spills RawWordBuf<16> -> Heap).
-                let wide_ts = WideTupleStruct(
-                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-                );
-                let term = to_term(env, &wide_ts).expect("wide tuple struct");
-                assert_eq!(from_term::<WideTupleStruct>(term).unwrap(), wide_ts);
+                    // > 16-element tuple struct (spills RawWordBuf<16> -> Heap).
+                    let wide_ts = WideTupleStruct(
+                        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+                    );
+                    let term = to_term(env, &wide_ts).expect("wide tuple struct");
+                    assert_eq!(from_term::<WideTupleStruct>(term).unwrap(), wide_ts);
 
-                // > 16-field named struct (within inline 32 map buffer).
-                let wide_named = WideNamedStruct {
-                    f01: 1,
-                    f02: 2,
-                    f03: 3,
-                    f04: 4,
-                    f05: 5,
-                    f06: 6,
-                    f07: 7,
-                    f08: 8,
-                    f09: 9,
-                    f10: 10,
-                    f11: 11,
-                    f12: 12,
-                    f13: 13,
-                    f14: 14,
-                    f15: 15,
-                    f16: 16,
-                    f17: 17,
-                    f18: 18,
-                    f19: 19,
-                    f20: 20,
-                };
-                let term = to_term(env, &wide_named).expect("20-field struct");
-                assert_eq!(from_term::<WideNamedStruct>(term).unwrap(), wide_named);
+                    // > 16-field named struct (within inline 32 map buffer).
+                    let wide_named = WideNamedStruct {
+                        f01: 1,
+                        f02: 2,
+                        f03: 3,
+                        f04: 4,
+                        f05: 5,
+                        f06: 6,
+                        f07: 7,
+                        f08: 8,
+                        f09: 9,
+                        f10: 10,
+                        f11: 11,
+                        f12: 12,
+                        f13: 13,
+                        f14: 14,
+                        f15: 15,
+                        f16: 16,
+                        f17: 17,
+                        f18: 18,
+                        f19: 19,
+                        f20: 20,
+                    };
+                    let term = to_term(env, &wide_named).expect("20-field struct");
+                    assert_eq!(from_term::<WideNamedStruct>(term).unwrap(), wide_named);
 
-                // > 32-field struct (spills RawWordBuf<32> -> Heap and HAMT).
-                let very_wide = VeryWideStruct {
-                    a01: 1,
-                    a02: 2,
-                    a03: 3,
-                    a04: 4,
-                    a05: 5,
-                    a06: 6,
-                    a07: 7,
-                    a08: 8,
-                    a09: 9,
-                    a10: 10,
-                    a11: 11,
-                    a12: 12,
-                    a13: 13,
-                    a14: 14,
-                    a15: 15,
-                    a16: 16,
-                    a17: 17,
-                    a18: 18,
-                    a19: 19,
-                    a20: 20,
-                    a21: 21,
-                    a22: 22,
-                    a23: 23,
-                    a24: 24,
-                    a25: 25,
-                    a26: 26,
-                    a27: 27,
-                    a28: 28,
-                    a29: 29,
-                    a30: 30,
-                    a31: 31,
-                    a32: 32,
-                    a33: 33,
-                    a34: 34,
-                };
-                let term = to_term(env, &very_wide).expect("34-field struct");
-                assert_eq!(from_term::<VeryWideStruct>(term).unwrap(), very_wide);
+                    // > 32-field struct (spills RawWordBuf<32> -> Heap and HAMT).
+                    let very_wide = VeryWideStruct {
+                        a01: 1,
+                        a02: 2,
+                        a03: 3,
+                        a04: 4,
+                        a05: 5,
+                        a06: 6,
+                        a07: 7,
+                        a08: 8,
+                        a09: 9,
+                        a10: 10,
+                        a11: 11,
+                        a12: 12,
+                        a13: 13,
+                        a14: 14,
+                        a15: 15,
+                        a16: 16,
+                        a17: 17,
+                        a18: 18,
+                        a19: 19,
+                        a20: 20,
+                        a21: 21,
+                        a22: 22,
+                        a23: 23,
+                        a24: 24,
+                        a25: 25,
+                        a26: 26,
+                        a27: 27,
+                        a28: 28,
+                        a29: 29,
+                        a30: 30,
+                        a31: 31,
+                        a32: 32,
+                        a33: 33,
+                        a34: 34,
+                    };
+                    let term = to_term(env, &very_wide).expect("34-field struct");
+                    assert_eq!(from_term::<VeryWideStruct>(term).unwrap(), very_wide);
 
-                // All enum variant shapes including > 16-element tuple variant.
-                let variants = [
-                    MixedEnum::Unit,
-                    MixedEnum::Newtype(-42),
-                    MixedEnum::Tuple(5, "abc".to_owned(), false),
-                    MixedEnum::WideTuple(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17),
-                    MixedEnum::Struct {
-                        x: 77,
-                        label: "ok".to_owned(),
-                    },
-                ];
-                for variant in variants {
-                    let term = to_term(env, &variant).expect("enum variant");
-                    assert_eq!(from_term::<MixedEnum>(term).unwrap(), variant);
-                }
+                    // Every enum variant shape that round-trips, including a > 16-element
+                    // tuple variant. An empty tuple variant does not decode; see
+                    // `empty_tuple_variant_encodes_but_does_not_decode_like_rustler`.
+                    let variants = [
+                        MixedEnum::Unit,
+                        MixedEnum::Newtype(-42),
+                        MixedEnum::Tuple(5, "abc".to_owned(), false),
+                        MixedEnum::WideTuple(
+                            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+                        ),
+                        MixedEnum::Struct {
+                            x: 77,
+                            label: "ok".to_owned(),
+                        },
+                    ];
+                    for variant in variants {
+                        let term = to_term(env, &variant).expect("enum variant");
+                        assert_eq!(from_term::<MixedEnum>(term).unwrap(), variant);
+                    }
 
-                // Plain tuples and sequences both inline (<= 16) and spilled (> 16).
-                let tup = (1_i64, "two".to_owned(), true, 4_u32);
-                let term = to_term(env, &tup).expect("4-tuple");
-                assert_eq!(from_term::<(i64, String, bool, u32)>(term).unwrap(), tup);
+                    // Plain tuples and sequences both inline (<= 16) and spilled (> 16).
+                    let tup = (1_i64, "two".to_owned(), true, 4_u32);
+                    let term = to_term(env, &tup).expect("4-tuple");
+                    assert_eq!(from_term::<(i64, String, bool, u32)>(term).unwrap(), tup);
 
-                let short_seq: Vec<i64> = (0..8).collect();
-                let term = to_term(env, &short_seq).expect("short seq");
-                assert_eq!(from_term::<Vec<i64>>(term).unwrap(), short_seq);
+                    let short_seq: Vec<i64> = (0..8).collect();
+                    let term = to_term(env, &short_seq).expect("short seq");
+                    assert_eq!(from_term::<Vec<i64>>(term).unwrap(), short_seq);
 
-                let long_seq: Vec<i64> = (0..24).collect();
-                let term = to_term(env, &long_seq).expect("long seq");
-                assert_eq!(from_term::<Vec<i64>>(term).unwrap(), long_seq);
+                    let long_seq: Vec<i64> = (0..24).collect();
+                    let term = to_term(env, &long_seq).expect("long seq");
+                    assert_eq!(from_term::<Vec<i64>>(term).unwrap(), long_seq);
 
-                Ok(0_i64.encode(env))
-            });
-            assert!(!ret.is_err());
-        });
+                    Ok(0_i64.encode(env))
+                });
+                assert!(!ret.is_err());
+            })
+            .expect("bif context");
     }
 
     #[test]
@@ -1839,51 +1840,54 @@ mod tests {
             // Ensure the table has a dynamic suffix so `with_read_slice` would hold the rwlock.
             let _ = domain.atoms.intern("seed_dynamic_suffix_atom");
             let mut owner = RegionOwner::with_capacity(2048, 64);
-            let _ = owner.with_bif_ctx(|ctx| {
-                let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
-                    // 1. Ordinary atom text (`visit_atom_str`).
-                    let atom_term = crate::Atom::from_str(env, "dyn_plain_atom")?.encode(env);
-                    let got = de::DeserializeSeed::deserialize(
-                        InterningStrSeed {
-                            atoms: Arc::clone(&domain.atoms),
-                            tag: "plain",
-                        },
-                        Deserializer::from(atom_term),
-                    )?;
-                    assert_eq!(got, "dyn_plain_atom");
+            owner
+                .with_bif_ctx(|ctx| {
+                    let ret = run_core_nif(ctx, &domain, None, &[], |env, _| {
+                        // 1. Ordinary atom text (`visit_atom_str`).
+                        let atom_term = crate::Atom::from_str(env, "dyn_plain_atom")?.encode(env);
+                        let got = de::DeserializeSeed::deserialize(
+                            InterningStrSeed {
+                                atoms: Arc::clone(&domain.atoms),
+                                tag: "plain",
+                            },
+                            Deserializer::from(atom_term),
+                        )?;
+                        assert_eq!(got, "dyn_plain_atom");
 
-                    // 2. Enum variant name (`VariantNameDeserializer`).
-                    let variant_term = crate::Atom::from_str(env, "dyn_variant_atom")?.encode(env);
-                    let got_var = de::DeserializeSeed::deserialize(
-                        InterningStrSeed {
-                            atoms: Arc::clone(&domain.atoms),
-                            tag: "variant",
-                        },
-                        VariantNameDeserializer(variant_term),
-                    )?;
-                    assert_eq!(got_var, "dyn_variant_atom");
+                        // 2. Enum variant name (`VariantNameDeserializer`).
+                        let variant_term =
+                            crate::Atom::from_str(env, "dyn_variant_atom")?.encode(env);
+                        let got_var = de::DeserializeSeed::deserialize(
+                            InterningStrSeed {
+                                atoms: Arc::clone(&domain.atoms),
+                                tag: "variant",
+                            },
+                            VariantNameDeserializer(variant_term),
+                        )?;
+                        assert_eq!(got_var, "dyn_variant_atom");
 
-                    // 3. Struct map key (`deserialize_struct` -> `MapDeserializer` -> `VariantNameDeserializer`).
-                    let struct_key = crate::Atom::from_str(env, "__struct__")?.encode(env);
-                    let struct_name = crate::Atom::from_str(env, "ProbeStruct")?.encode(env);
-                    let key = crate::Atom::from_str(env, "alpha")?.encode(env);
-                    let map_term = Term::map_from_arrays(
-                        env,
-                        &[struct_key, key],
-                        &[struct_name, 99_i64.encode(env)],
-                    )?;
-                    let pairs = de::DeserializeSeed::deserialize(
-                        InterningMapSeed {
-                            atoms: Arc::clone(&domain.atoms),
-                        },
-                        Deserializer::from(map_term),
-                    )?;
-                    assert_eq!(pairs, vec![("alpha".to_owned(), 99)]);
+                        // 3. Struct map key (`deserialize_struct` -> `MapDeserializer` -> `VariantNameDeserializer`).
+                        let struct_key = crate::Atom::from_str(env, "__struct__")?.encode(env);
+                        let struct_name = crate::Atom::from_str(env, "ProbeStruct")?.encode(env);
+                        let key = crate::Atom::from_str(env, "alpha")?.encode(env);
+                        let map_term = Term::map_from_arrays(
+                            env,
+                            &[struct_key, key],
+                            &[struct_name, 99_i64.encode(env)],
+                        )?;
+                        let pairs = de::DeserializeSeed::deserialize(
+                            InterningMapSeed {
+                                atoms: Arc::clone(&domain.atoms),
+                            },
+                            Deserializer::from(map_term),
+                        )?;
+                        assert_eq!(pairs, vec![("alpha".to_owned(), 99)]);
 
-                    Ok(0_i64.encode(env))
-                });
-                assert!(!ret.is_err());
-            });
+                        Ok(0_i64.encode(env))
+                    });
+                    assert!(!ret.is_err());
+                })
+                .expect("bif context");
             let _ = tx.send(());
         });
         rx.recv_timeout(std::time::Duration::from_secs(2))
@@ -1975,6 +1979,55 @@ mod tests {
             let variant = EnumDeserializer::new(EnumKind::Tuple, tag, &["Tagged"], term).unwrap();
             let got = VariantAccess::tuple_variant(variant, usize::MAX, NoElements);
             assert_eq!(got, Err(Error::InvalidTuple));
+        });
+    }
+
+    #[test]
+    fn variants_without_existing_atoms_round_trip_as_binary_tags() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum BinaryTagged {
+            BinTagUnit,
+            BinTagTuple(i64, i64),
+            BinTagRecord { bin_tag_field: i64 },
+        }
+
+        with_serde_env(|env| {
+            let unit = to_term(env, BinaryTagged::BinTagUnit).unwrap();
+            assert!(unit.is_binary(), "absent atom falls back to a binary tag");
+            assert_eq!(
+                from_term::<BinaryTagged>(unit).unwrap(),
+                BinaryTagged::BinTagUnit
+            );
+
+            let tuple = to_term(env, BinaryTagged::BinTagTuple(1, 2)).unwrap();
+            assert!(tuple_elem(tuple, 0).unwrap().is_binary());
+            assert_eq!(
+                from_term::<BinaryTagged>(tuple).unwrap(),
+                BinaryTagged::BinTagTuple(1, 2)
+            );
+
+            let record = BinaryTagged::BinTagRecord { bin_tag_field: 3 };
+            let term = to_term(env, &record).unwrap();
+            assert!(term.map_get(atoms::__struct__()).unwrap().is_binary());
+            assert_eq!(from_term::<BinaryTagged>(term).unwrap(), record);
+        });
+    }
+
+    #[test]
+    fn empty_tuple_variant_encodes_but_does_not_decode_like_rustler() {
+        #[derive(Debug, Serialize, Deserialize)]
+        enum WithEmpty {
+            Empty(),
+        }
+
+        with_serde_env(|env| {
+            let term = to_term(env, WithEmpty::Empty()).unwrap();
+            assert_eq!(validate_tuple_len(term, None), Ok(1));
+            // Rustler classifies a one-element tuple as no enum shape at all.
+            assert_eq!(
+                from_term::<WithEmpty>(term).err(),
+                Some(Error::ExpectedEnum)
+            );
         });
     }
 
