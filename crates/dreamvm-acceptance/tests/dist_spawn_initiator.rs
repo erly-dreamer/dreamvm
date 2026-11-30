@@ -71,7 +71,7 @@
 //! boundary. That was the ownership-boundary escape class: the args must be
 //! detached off the process heap before the async flush.
 //!
-//! Fixed in `dreamvm-bif-erlang` (detach the dist_spawn_request args off-heap
+//! Fixed in the distributed spawn BIFs (detach the dist_spawn_request args off-heap
 //! before the async flush, then round-trip the spawn_reply). The test is now
 //! un-`#[ignore]`'d and runs green under the default
 //! `cargo test -p dreamvm-acceptance`, asserting the full OTP-faithful shape:

@@ -32,7 +32,7 @@
 //! *success* `spawn_reply` with the *default* `spawn_reply` tag, so the custom-
 //! tagged selective receive never matched and the call blocked forever.
 //!
-//! The fix parses the full option set in `dreamvm-bif-erlang`
+//! The fix parses the full option set in the spawn-request BIFs
 //! (`erts_internal:spawn_request/4` + `dist_spawn_request/4` -- `reply` /
 //! `reply_tag` / `{monitor, [{tag, _}]}`), records the initiator-side reply state
 //! (the requester's cold process state), and threads it through the inbound

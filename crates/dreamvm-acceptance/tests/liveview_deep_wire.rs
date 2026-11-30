@@ -223,7 +223,7 @@ fn liveview_phx_leave_acknowledged() {
             "phx_leave reply must be status ok (C BEAM oracle); got: {leave_reply}\n\
              This means DREAM did not acknowledge phx_leave on an LV topic. \
              Root cause surface: Phoenix.LiveView.Channel terminate/3 or \
-             Phoenix.Channel.Server reply path in dreamvm-bif-erlang / gen_server dispatch."
+             Phoenix.Channel.Server reply path in DREAM's BIFs or gen_server dispatch."
         );
 
         let _ = ws.close().await;
