@@ -15,11 +15,12 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use dreamvm_cli::dev_cmd::{
-    BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, DevOverlayServer, DevOverlayState,
-    DevTopology, TerminalShortcut, apply_three_rung_config_plan_on_node,
+    BeamBuildTool, ConfigEnvMetadata, ConfigReloadRung, ConfigValue, DevOverlayServer,
+    DevOverlayState, DevTopology, TerminalShortcut, apply_three_rung_config_plan_on_node,
     compute_three_rung_config_plan, detect_project_topology, discover_live_config_metadata,
     discover_new_dep_ebins, execute_terminal_shortcut, hot_mount_dep_ebin_on_node,
-    parse_elixir_config_snapshot, parse_terminal_shortcut, render_dev_error_overlay_html,
+    parse_elixir_config_snapshot, parse_erlang_config_snapshot, parse_terminal_shortcut,
+    render_dev_error_overlay_html,
 };
 use dreamvm_host_runtime::dev::OwnedTerm;
 use dreamvm_host_runtime::dev_reload::DevCompileDiagnostic;
@@ -33,6 +34,7 @@ fn elixir_lib_dir() -> std::path::PathBuf {
         .root()
         .join("lib")
 }
+use erly_etf::Term;
 use erly_symbols::Atom;
 
 #[test]
@@ -131,7 +133,7 @@ config :kernel, inet_dist_listen_min: 9200
     // 2. `:logger.level` -> Rung 1 live `config_change/3`
     assert!(rungs.contains(&ConfigReloadRung::Rung1LiveConfigChange {
         app: "logger".to_owned(),
-        changed: vec![("level".to_owned(), ":debug".to_owned())],
+        changed: vec![("level".to_owned(), ConfigValue::elixir(":debug"))],
         added: Vec::new(),
         removed: Vec::new(),
     }));
@@ -371,9 +373,9 @@ config :my_app, MyAppWeb.Endpoint,
     let ep = app
         .get("Elixir.MyAppWeb.Endpoint")
         .expect("module key normalized to Elixir.MyAppWeb.Endpoint");
-    assert!(ep.contains("http: [port: 4002]"), "got: {ep}");
-    assert!(ep.contains("server: true"), "got: {ep}");
-    assert!(ep.contains("path: \"/api#v1\""), "got: {ep}");
+    assert!(ep.to_string().contains("http: [port: 4002]"), "got: {ep}");
+    assert!(ep.to_string().contains("server: true"), "got: {ep}");
+    assert!(ep.to_string().contains("path: \"/api#v1\""), "got: {ep}");
 
     let status = execute_terminal_shortcut(TerminalShortcut::PrintCodeInfoStatus);
     assert!(status.contains("dev_epoch="));
@@ -602,6 +604,49 @@ stop(_State) ->
     assert_eq!(starts, 2);
     assert_eq!(seen_pool, 16);
 
+    // A value that raises must leave the environment and the running application untouched,
+    // even when another changed key in the same save is valid.
+    let get_rate = || -> i64 {
+        let (_ok, rate): (Atom, i64) = node
+            .eval_blocking(
+                "application",
+                "get_env",
+                &[
+                    OwnedTerm::from_atom(Atom::known("live_cfg_app")),
+                    OwnedTerm::from_atom(Atom::known("rate")),
+                ],
+                Duration::from_secs(2),
+            )
+            .expect("get_env rate");
+        rate
+    };
+    let raising_cfg = parse_elixir_config_snapshot(
+        "config :live_cfg_app, rate: 99, boom: raise(\"bad value\")\nconfig :bounced_app, pool_size: raise(\"bad value\")\n",
+    )
+    .unwrap();
+    let raising_plan = compute_three_rung_config_plan(&new_cfg, &raising_cfg, &meta);
+    let raising_actions = apply_three_rung_config_plan_on_node(node, &raising_cfg, &raising_plan);
+    assert_eq!(raising_actions.len(), 2, "got {raising_actions:?}");
+    assert!(
+        raising_actions
+            .iter()
+            .all(|msg| msg.contains("skipped") && msg.contains("nothing applied")),
+        "a failed evaluation must skip the whole application, got {raising_actions:?}"
+    );
+    assert_eq!(get_rate(), 25, "the valid key must not be written");
+    let starts_after: i64 = node
+        .eval_blocking(
+            "persistent_term",
+            "get",
+            &[OwnedTerm::from_atom(Atom::known("bounced_starts"))],
+            Duration::from_secs(2),
+        )
+        .expect("bounced_starts");
+    assert_eq!(
+        starts_after, 2,
+        "the application must not be stopped or restarted"
+    );
+
     // Verify live `deps` hot-mounting adds `hot_dep_probe/ebin` onto the live VM and calls `hot_dep_probe:greeting/0`!
     assert!(hot_mount_dep_ebin_on_node(
         node,
@@ -780,7 +825,7 @@ stop(_State) -> ok.
     let add_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
         app: "logger".to_owned(),
         changed: Vec::new(),
-        added: vec![("level".to_owned(), ":debug".to_owned())],
+        added: vec![("level".to_owned(), ConfigValue::elixir(":debug"))],
         removed: Vec::new(),
     }];
     let _ = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &add_logger_plan);
@@ -793,7 +838,7 @@ stop(_State) -> ok.
     // Changed `:logger.level = :warn` -> normalized to `warning`
     let warn_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
         app: "logger".to_owned(),
-        changed: vec![("level".to_owned(), ":warn".to_owned())],
+        changed: vec![("level".to_owned(), ConfigValue::elixir(":warn"))],
         added: Vec::new(),
         removed: Vec::new(),
     }];
@@ -843,7 +888,7 @@ stop(_State) -> ok.
     // Invalid `:logger.level` must report failure rather than applied.
     let bad_logger_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
         app: "logger".to_owned(),
-        changed: vec![("level".to_owned(), ":not_a_level".to_owned())],
+        changed: vec![("level".to_owned(), ConfigValue::elixir(":not_a_level"))],
         added: Vec::new(),
         removed: Vec::new(),
     }];
@@ -858,7 +903,7 @@ stop(_State) -> ok.
     // 3. Rung 1 callback returning `{error, rejected}` and missing callback must not report applied.
     let fail_cb_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
         app: "fail_cb_app".to_owned(),
-        changed: vec![("k".to_owned(), "2".to_owned())],
+        changed: vec![("k".to_owned(), ConfigValue::elixir("2"))],
         added: Vec::new(),
         removed: Vec::new(),
     }];
@@ -873,7 +918,7 @@ stop(_State) -> ok.
     let no_cb_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
         app: "lib_cfg_app".to_owned(),
         changed: Vec::new(),
-        added: vec![("flag".to_owned(), "true".to_owned())],
+        added: vec![("flag".to_owned(), ConfigValue::elixir("true"))],
         removed: Vec::new(),
     }];
     let no_cb_actions = apply_three_rung_config_plan_on_node(node, &BTreeMap::new(), &no_cb_plan);
@@ -886,7 +931,7 @@ stop(_State) -> ok.
     // 4. Rung 2 bounce where `ensure_all_started/1` fails must not report `restarted: true`.
     let mut bad_bounce_cfg = BTreeMap::new();
     let mut app_kv = BTreeMap::new();
-    app_kv.insert("pool_size".to_owned(), "999".to_owned());
+    app_kv.insert("pool_size".to_owned(), ConfigValue::elixir("999"));
     bad_bounce_cfg.insert("fail_bounce_app".to_owned(), app_kv);
     let bounce_plan = vec![ConfigReloadRung::Rung2TargetedAppBounce {
         app: "fail_bounce_app".to_owned(),
@@ -1044,10 +1089,10 @@ config_change(Changed, New, Removed) ->
     let partial_plan = vec![ConfigReloadRung::Rung1LiveConfigChange {
         app: "partial_app".to_owned(),
         changed: vec![
-            ("good_key".to_owned(), "10".to_owned()),
-            ("bad_key".to_owned(), "20".to_owned()),
+            ("good_key".to_owned(), ConfigValue::elixir("10")),
+            ("bad_key".to_owned(), ConfigValue::elixir("20")),
         ],
-        added: vec![("good_added".to_owned(), "30".to_owned())],
+        added: vec![("good_added".to_owned(), ConfigValue::elixir("30"))],
         removed: vec!["bad_removed".to_owned(), "good_removed".to_owned()],
     }];
     let partial_actions =
@@ -1101,7 +1146,7 @@ config_change(Changed, New, Removed) ->
         .expect("reset probe_env_ops");
     let mut cfg = BTreeMap::new();
     let mut app_kv = BTreeMap::new();
-    app_kv.insert("good_key".to_owned(), "99".to_owned());
+    app_kv.insert("good_key".to_owned(), ConfigValue::elixir("99"));
     cfg.insert("abort_app".to_owned(), app_kv);
     let abort_plan = vec![ConfigReloadRung::Rung2TargetedAppBounce {
         app: "abort_app".to_owned(),
@@ -1515,28 +1560,61 @@ fn dev_gives_a_beam_outer_vm_the_project_context() {
 
 #[test]
 fn config_snapshot_keeps_heredoc_and_quoted_text_with_commas_and_quotes_intact() {
-    let src = "config :my_app, banner: \"\"\"\nit's a, \"quoted\"   banner\n\"\"\", port: 4000\n";
+    // The heredoc body holds a quoted `"a,   b"` and an escaped closing delimiter.
+    let src =
+        "config :my_app, banner: \"\"\"\nit's \"a,   b\" \\\"\"\" still body\n\"\"\", port: 4000\n";
     let snap = parse_elixir_config_snapshot(src).expect("parse heredoc config");
     let app = &snap["my_app"];
-    assert_eq!(app["port"], "4000");
+    assert_eq!(app["port"], ConfigValue::elixir("4000"));
     assert!(
-        app["banner"].contains("it's a, \"quoted\"   banner"),
+        app["banner"]
+            .to_string()
+            .contains("\"a,   b\" \\\"\"\" still body"),
         "heredoc text must survive splitting and whitespace normalization: {app:?}"
     );
 }
 
 #[test]
-fn erlang_dot_config_reports_malformed_entries_instead_of_dropping_them() {
-    let ok = parse_elixir_config_snapshot("[{my_app, [{port, 4000}, {mode, dev}]}].\n")
-        .expect("parse well-formed .config");
-    assert_eq!(ok["my_app"]["port"], "4000");
+fn erlang_config_keeps_typed_terms_and_rejects_malformed_files() {
+    let snap = parse_erlang_config_snapshot(
+        b"[{my_app, [{mode, prod}, {name, \"web\"}, {raw, <<1,2>>}, {pair, {a, 1}}]}].\n",
+    )
+    .expect("parse sys.config");
+    let app = &snap["my_app"];
+    assert_eq!(
+        app["mode"],
+        ConfigValue::Erlang(Term::Atom(Atom::known("prod")))
+    );
+    assert_eq!(
+        node_free_term(&app["raw"]),
+        Term::Binary(vec![1, 2]),
+        "a binary stays one binary, not split fields"
+    );
+    assert!(
+        matches!(&app["name"], ConfigValue::Erlang(Term::List { .. })),
+        "an Erlang string stays an Erlang string: {:?}",
+        app["name"]
+    );
+    assert!(matches!(&app["pair"], ConfigValue::Erlang(Term::Tuple(_))));
 
-    let bad_entry = parse_elixir_config_snapshot("[{my_app, [{port, 4000}, oops]}].\n");
-    let err = bad_entry.expect_err("a non-tuple option must be rejected");
-    assert!(err.contains("oops"), "error names the entry: {err}");
+    for bad in [
+        "[{my_app, [oops]}].\n",
+        "{my_app, [{port, 1}]}.\n",
+        "[{my_app}].\n",
+        "[{my_app, [{port, 1}]}]\n",
+    ] {
+        assert!(
+            parse_erlang_config_snapshot(bad.as_bytes()).is_err(),
+            "malformed config must be rejected: {bad}"
+        );
+    }
+}
 
-    let bad_app = parse_elixir_config_snapshot("[{my_app}].\n");
-    assert!(bad_app.is_err());
+fn node_free_term(value: &ConfigValue) -> Term {
+    match value {
+        ConfigValue::Erlang(term) => term.clone(),
+        other => panic!("expected an Erlang term, got {other:?}"),
+    }
 }
 
 #[test]
@@ -1557,6 +1635,33 @@ fn topology_honors_cargo_default_run_and_phoenix_dependency_tuple() {
         other => panic!("expected Rust-outer, got {other:?}"),
     }
 
+    let bin_only = tmp.path().join("bin_only");
+    std::fs::create_dir_all(bin_only.join("src/bin")).expect("mkdir");
+    std::fs::write(
+        bin_only.join("Cargo.toml"),
+        "[package]\nname = \"bin_only\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(bin_only.join("src/bin/worker.rs"), "fn main() {}\n").expect("write worker");
+    match detect_project_topology(&bin_only).expect("detect") {
+        DevTopology::RustOuter { bin_name, .. } => assert_eq!(bin_name, "worker"),
+        other => panic!("a package with only src/bin/worker.rs is Rust-outer, got {other:?}"),
+    }
+
+    let leftover_main = tmp.path().join("leftover_main");
+    std::fs::create_dir_all(leftover_main.join("src")).expect("mkdir");
+    std::fs::write(
+        leftover_main.join("Cargo.toml"),
+        "[package]\nname = \"leftover_main\"\nversion = \"0.1.0\"\nautobins = false\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(leftover_main.join("src/lib.rs"), "").expect("write lib");
+    std::fs::write(leftover_main.join("src/main.rs"), "fn main() {}\n").expect("write main");
+    assert!(
+        detect_project_topology(&leftover_main).is_err(),
+        "a library with autobins = false is not runnable"
+    );
+
     let mix_dir = tmp.path().join("plain_mix");
     std::fs::create_dir_all(&mix_dir).expect("mkdir");
     std::fs::write(
@@ -1570,5 +1675,61 @@ fn topology_honors_cargo_default_run_and_phoenix_dependency_tuple() {
             root: mix_dir.canonicalize().unwrap(),
             tool: BeamBuildTool::Mix { is_phoenix: false },
         }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_starts_every_rebar3_umbrella_application_and_names_a_failed_start() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(tmp.path().join(".git")).expect("mark repository root");
+    std::fs::write(
+        tmp.path().join("rebar.config"),
+        "{project_app_dirs, [\"apps/*\"]}.\n{erl_opts, [debug_info]}.\n{deps, []}.\n",
+    )
+    .expect("write rebar.config");
+    for (app, start) in [
+        ("good", "io:format(\"GOOD_STARTED~n\"), {ok, self()}"),
+        ("bad", "{error, boom_on_purpose}"),
+    ] {
+        let src = tmp.path().join(format!("apps/{app}/src"));
+        std::fs::create_dir_all(&src).expect("mkdir");
+        std::fs::write(
+            src.join(format!("{app}.app.src")),
+            format!(
+                "{{application, {app}, [{{vsn, \"0.1.0\"}}, {{modules, []}}, {{registered, []}}, \
+                 {{applications, [kernel, stdlib]}}, {{mod, {{{app}_app, []}}}}]}}.\n"
+            ),
+        )
+        .expect("write app.src");
+        std::fs::write(
+            src.join(format!("{app}_app.erl")),
+            format!(
+                "-module({app}_app).\n-behaviour(application).\n-export([start/2, stop/1]).\n\
+                 start(_Type, _Args) -> {start}.\nstop(_State) -> ok.\n"
+            ),
+        )
+        .expect("write app module");
+    }
+
+    // The shell exits on end of input, which can win the race against the startup evals, so the
+    // VM's input stays open for a few seconds.
+    let mut dev = std::process::Command::new("sh");
+    dev.args([
+        "-c",
+        "sleep 5 | \"$0\" dev --no-overlay \"$1\"",
+        env!("CARGO_BIN_EXE_dreamvm"),
+    ])
+    .arg(tmp.path());
+    let output = output_bounded(&mut dev, Duration::from_secs(120));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("GOOD_STARTED"),
+        "an umbrella application without a root src must still start\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot start application bad") && stderr.contains("boom_on_purpose"),
+        "a failed application start must be named\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

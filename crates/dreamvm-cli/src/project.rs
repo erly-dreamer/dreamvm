@@ -350,6 +350,18 @@ impl Project {
         leaves: &[DiscoveredLeafCrate],
     ) -> Result<Option<PathBuf>, String> {
         let ebin = self.dir.join(".dreamvm/companions/ebin");
+        // The directory holds only generated stubs: rebuild it from the current module set so
+        // a removed companion cannot linger on the code path.
+        match std::fs::remove_dir_all(&ebin) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot reset the generated companion directory {}: {error}",
+                    ebin.display()
+                ));
+            }
+        }
         let mut wrote = false;
         let companions = &self.config().rust_companion_modules;
         if !companions.is_empty() {
@@ -501,40 +513,71 @@ pub(crate) fn companion_erl_flags(ebin: &Path) -> Vec<String> {
     ]
 }
 
-/// The binary target of the Cargo manifest at `manifest`: `bin` when given,
-/// else its first `[[bin]]` or its `src/main.rs`.
+/// The binary target of the Cargo manifest at `manifest`: `bin` when given, else the package's
+/// `default-run` binary, else its first binary target as Cargo discovers them (`[[bin]]`,
+/// `src/main.rs`, `src/bin/*`, honoring `autobins`). A virtual workspace root has none.
 pub(crate) fn cargo_binary_in(manifest: &Path, bin: Option<&str>) -> Option<CargoBinary> {
-    let doc: toml::Value = toml::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
-    let package = doc
-        .get("package")
-        .and_then(|p| p.get("name"))
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned);
-    let bin = match bin {
-        Some(bin) => bin.to_owned(),
-        None => {
-            let default_run = doc
-                .get("package")
-                .and_then(|p| p.get("default-run"))
-                .and_then(toml::Value::as_str)
-                .map(str::to_owned);
-            let first_bin = doc
-                .get("bin")
-                .and_then(toml::Value::as_array)
-                .and_then(|bins| bins.first())
-                .and_then(|bin| bin.get("name"))
-                .and_then(toml::Value::as_str)
-                .map(str::to_owned);
-            let main_rs = manifest.parent()?.join("src/main.rs").is_file();
-            default_run
-                .or(first_bin)
-                .or_else(|| package.clone().filter(|_| main_rs))?
-        }
-    };
+    if let Some(bin) = bin {
+        let doc: toml::Value = toml::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
+        let package = doc
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        return Some(CargoBinary {
+            manifest: manifest.to_path_buf(),
+            package,
+            bin: bin.to_owned(),
+        });
+    }
+    let manifest_dir = manifest.parent()?;
+    let output = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest.file_name()?)
+        .current_dir(manifest_dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let canonical = manifest.canonicalize().ok()?;
+    let package = metadata
+        .get("packages")?
+        .as_array()?
+        .iter()
+        .find(|package| {
+            package
+                .get("manifest_path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| Path::new(path) == canonical)
+        })?;
+    let bins: Vec<&str> = package
+        .get("targets")?
+        .as_array()?
+        .iter()
+        .filter(|target| {
+            target
+                .get("kind")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        })
+        .filter_map(|target| target.get("name")?.as_str())
+        .collect();
+    let default_run = package
+        .get("default_run")
+        .and_then(serde_json::Value::as_str);
+    let bin = default_run.or_else(|| bins.first().copied())?;
     Some(CargoBinary {
         manifest: manifest.to_path_buf(),
-        package,
-        bin,
+        package: package.get("name")?.as_str().map(str::to_owned),
+        bin: bin.to_owned(),
     })
 }
 

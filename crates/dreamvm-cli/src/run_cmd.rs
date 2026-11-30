@@ -327,7 +327,7 @@ fn run_gleam(
 /// `mod:` callback, and `run` otherwise.
 fn default_mix_task(dir: &Path) -> Vec<&'static str> {
     let mix_exs = std::fs::read_to_string(dir.join("mix.exs")).unwrap_or_default();
-    if mix_exs.contains(":phoenix") {
+    if crate::dev_cmd::mix_project_is_phoenix(dir) {
         vec!["phx.server"]
     } else if mix_exs.contains("mod:") {
         vec!["run", "--no-halt"]

@@ -257,6 +257,60 @@ fn dev_once_synthesizes_companion_modules_from_dream_toml_and_rust_bif_sources()
 }
 
 #[test]
+fn dev_once_drops_removed_companions_and_fails_when_the_stub_directory_is_unwritable() {
+    let tmp = support::tempdir("stage5-dev-companion-reconcile");
+    fs::create_dir_all(tmp.join("rust_bifs/src")).unwrap();
+    fs::write(
+        tmp.join("rust_bifs/Cargo.toml"),
+        "[package]\nname = \"math_bif\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("rust_bifs/src/lib.rs"),
+        "#[bif(module = \"native_calc\", arity = 2)]\nfn sum(_ctx: u8, _args: u8) {}\n",
+    )
+    .unwrap();
+    let with_companion = "[project]\nruntime = \"minimal\"\n[rust]\nmanifest = \"rust_bifs/Cargo.toml\"\ncompanion_modules = [\"native_calc\"]\n";
+    let run_dev_once = || {
+        let mut cmd = Command::new(support::dream_bin());
+        cmd.args(["dev", "--once", "--no-overlay"]).arg(&tmp);
+        output_bounded(&mut cmd, Duration::from_secs(30))
+    };
+    let stub = tmp.join(".dreamvm/companions/ebin/native_calc.beam");
+
+    fs::write(tmp.join("dreamvm.toml"), with_companion).unwrap();
+    assert!(run_dev_once().status.success());
+    assert!(stub.is_file());
+
+    fs::write(
+        tmp.join("dreamvm.toml"),
+        "[project]\nruntime = \"minimal\"\n[rust]\nmanifest = \"rust_bifs/Cargo.toml\"\n",
+    )
+    .unwrap();
+    assert!(run_dev_once().status.success());
+    assert!(
+        !stub.exists(),
+        "a removed companion must not leave its stub behind"
+    );
+
+    fs::write(tmp.join("dreamvm.toml"), with_companion).unwrap();
+    let ebin = tmp.join(".dreamvm/companions/ebin");
+    fs::create_dir_all(ebin.parent().unwrap()).unwrap();
+    fs::remove_dir_all(&ebin).ok();
+    fs::write(&ebin, "not a directory").unwrap();
+    let out = run_dev_once();
+    assert!(
+        !out.status.success(),
+        "an unwritable companion directory must fail dev --once"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("companion"),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn dev_once_builds_the_rust_binary_from_a_nested_cargo_manifest() {
     let tmp = support::tempdir("stage5-dev-nested-manifest");
     fs::create_dir_all(tmp.join(".git")).unwrap();

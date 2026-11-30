@@ -126,9 +126,15 @@ struct QuoteCache {
 
 ## Reload configuration and dependencies without restarting
 
-Saving `config/config.exs`, `config/dev.exs`, or `config/runtime.exs` parses
-the updated configuration as text, evaluates changed values on the running node, and applies the minimum
-required action:
+Saving a file in `config/` (`config.exs`, `dev.exs`, `runtime.exs`, or an
+Erlang `sys.config`-style `*.config`) reads the updated configuration and
+applies the minimum required action. Elixir files are parsed as text and each
+changed value is evaluated on the running node; Erlang `.config` files are
+read as Erlang terms, so an atom stays an atom and a string stays a string. If
+any changed value of an application cannot be evaluated, `dreamvm dev` reports
+the key and changes nothing for that application. A file that does not parse is
+reported on the terminal (and in the overlay when it is enabled), and the
+previous configuration stays in effect.
 
 1. **Live `config_change/3`:** applications that implement OTP's
    `config_change(Changed, New, Removed)` callback (such as `logger` and
@@ -143,7 +149,8 @@ required action:
    recompile affected modules (for example, `mix compile --force`) and restart
    `dreamvm dev` to pick up the new compile-time or boot configuration.
 
-Saving `mix.exs`, `gleam.toml`, or `rebar.config` fetches and compiles new
+Saving `mix.exs`, `mix.lock`, `gleam.toml`, `manifest.toml`, `rebar.config`, or
+`rebar.lock` fetches and compiles new
 dependencies in the background, appends newly built `ebin` directories to the
 live code path, and starts newly added OTP applications when the build
 succeeds.

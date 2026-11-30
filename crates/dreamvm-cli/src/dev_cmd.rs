@@ -99,7 +99,7 @@ pub struct DevArgs {
 pub enum BeamBuildTool {
     /// Elixir Mix (`mix.exs`), with `is_phoenix = true` when Phoenix is present.
     Mix {
-        /// Whether `mix.exs` declares `:phoenix` or `lib/*_web` exists.
+        /// Whether `mix.exs` declares a `{:phoenix, ...}` dependency.
         is_phoenix: bool,
     },
     /// Gleam (`gleam.toml`).
@@ -151,8 +151,7 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     let dream_manifest = root.join("dreamvm.toml");
 
     if mix_exs.is_file() {
-        let src = std::fs::read_to_string(&mix_exs).unwrap_or_default();
-        let is_phoenix = src.contains("{:phoenix,") || has_phoenix_web_dir(&root.join("lib"));
+        let is_phoenix = mix_project_is_phoenix(&root);
         return Ok(DevTopology::BeamOuter {
             root,
             tool: BeamBuildTool::Mix { is_phoenix },
@@ -190,13 +189,15 @@ pub fn detect_project_topology(project_dir: &Path) -> Result<DevTopology, String
     ))
 }
 
-fn has_phoenix_web_dir(lib_dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(lib_dir) else {
+/// Whether the Mix project in `dir` declares Phoenix as a dependency (`{:phoenix, ...}`),
+/// ignoring whitespace and comments.
+pub(crate) fn mix_project_is_phoenix(dir: &Path) -> bool {
+    let Ok(src) = std::fs::read_to_string(dir.join("mix.exs")) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|e| e.path().is_dir() && e.file_name().to_str().is_some_and(|n| n.ends_with("_web")))
+    let code = strip_elixir_comments_and_check_delims(&src).unwrap_or(src);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("{:phoenix,")
 }
 
 // ============================================================================
@@ -589,16 +590,16 @@ pub fn format_reload_report_banner(report: &DevCrateReloadReport) -> String {
 // ============================================================================
 
 /// Action selected by the 3-rung `config/*.exs` reload classifier.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConfigReloadRung {
     /// Rung 1 (`< 10 ms`, zero restarts): `application:set_env/3` + `Mod:config_change(Changed, New, Removed)`.
     Rung1LiveConfigChange {
         /// OTP application name.
         app: String,
         /// Updated `(key, new_value_repr)` pairs.
-        changed: Vec<(String, String)>,
+        changed: Vec<(String, ConfigValue)>,
         /// Newly added `(key, value_repr)` pairs.
-        added: Vec<(String, String)>,
+        added: Vec<(String, ConfigValue)>,
         /// Removed configuration keys.
         removed: Vec<String>,
     },
@@ -633,12 +634,42 @@ pub struct ConfigEnvMetadata {
     pub boot_only_keys: BTreeSet<(String, String)>,
 }
 
+/// One configuration value, kept in the language of the file it came from so a
+/// reload applies it with that language's meaning.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConfigValue {
+    /// Canonical Elixir expression text from `config/*.exs`, evaluated by `Code.eval_string/1`.
+    Elixir(String),
+    /// Typed term from an Erlang `.config` file.
+    Erlang(erly_etf::Term),
+}
+
+impl ConfigValue {
+    /// An Elixir expression value.
+    #[must_use]
+    pub fn elixir(src: &str) -> Self {
+        Self::Elixir(src.to_owned())
+    }
+}
+
+impl std::fmt::Display for ConfigValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Elixir(src) => f.write_str(src),
+            Self::Erlang(term) => f.write_str(erly_etf::consult::print_term(term).trim_end()),
+        }
+    }
+}
+
+/// Configuration snapshot: `app -> key -> value`.
+pub type ConfigSnapshot = BTreeMap<String, BTreeMap<String, ConfigValue>>;
+
 /// Computes the deterministic 3-rung reload plan between `old_cfg` and `new_cfg`
-/// (`app -> key -> canonical_term_string`).
+/// (`app -> key -> value`).
 #[must_use]
 pub fn compute_three_rung_config_plan(
-    old_cfg: &BTreeMap<String, BTreeMap<String, String>>,
-    new_cfg: &BTreeMap<String, BTreeMap<String, String>>,
+    old_cfg: &ConfigSnapshot,
+    new_cfg: &ConfigSnapshot,
     meta: &ConfigEnvMetadata,
 ) -> Vec<ConfigReloadRung> {
     let mut rungs = Vec::new();
@@ -722,8 +753,8 @@ pub fn compute_three_rung_config_plan(
 }
 
 /// Parses multi-line Elixir `config :app, key: val` and `config :app, ModOrRootKey, ...`
-/// expressions (as well as Erlang `.config` proplists) into a canonical nested snapshot
-/// (`app -> key -> canonical_term_string`).
+/// expressions into a canonical nested snapshot (`app -> key -> value`). Erlang `.config`
+/// files go through [`parse_erlang_config_snapshot`] instead.
 ///
 /// Handles comments outside string literals, multi-line `"""..."""` heredocs, nested lists,
 /// tuples, and `%{...}` maps across lines, and deep-merges repeated `config :app, Mod, ...`
@@ -732,20 +763,13 @@ pub fn compute_three_rung_config_plan(
 /// # Errors
 ///
 /// Returns an error string when config statements are malformed or delimiters/quotes are unbalanced.
-pub fn parse_elixir_config_snapshot(
-    source: &str,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
+pub fn parse_elixir_config_snapshot(source: &str) -> Result<ConfigSnapshot, String> {
     let stripped = strip_elixir_comments_and_check_delims(source)?;
     let trimmed_all = stripped.trim();
     if trimmed_all.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // Support Erlang `.config` files (`[{app, [{k, v}]}].`).
-    if trimmed_all.starts_with('[') && trimmed_all.ends_with('.') {
-        return parse_erlang_dot_config_snapshot(trimmed_all);
-    }
-
-    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut out: ConfigSnapshot = BTreeMap::new();
     for stmt in split_elixir_top_level_statements(&stripped) {
         let s = stmt.trim();
         if s.is_empty() || s.starts_with("import ") || s.starts_with("import_config ") {
@@ -790,7 +814,7 @@ pub fn parse_elixir_config_snapshot(
                         "config syntax error: expected `key: value` pair, found `{item_t}`"
                     ));
                 };
-                merge_config_entry(app_map, &k, &canonicalize_ws(&v));
+                merge_config_value(app_map, &k, ConfigValue::Elixir(canonicalize_ws(&v)));
             }
         } else {
             // 3-arg form: `config :app, MyApp.Endpoint, http: [port: 4000], server: true`
@@ -802,7 +826,11 @@ pub fn parse_elixir_config_snapshot(
                 ));
             }
             if args.len() == 3 && !is_top_level_kw_pair(args[2].trim()) {
-                merge_config_entry(app_map, &root_key, &canonicalize_ws(args[2].trim()));
+                merge_config_value(
+                    app_map,
+                    &root_key,
+                    ConfigValue::Elixir(canonicalize_ws(args[2].trim())),
+                );
             } else {
                 let kw_body = args[2..]
                     .iter()
@@ -811,20 +839,53 @@ pub fn parse_elixir_config_snapshot(
                     .collect::<Vec<_>>()
                     .join(", ");
                 let bracketed = format!("[{kw_body}]");
-                merge_config_entry(app_map, &root_key, &bracketed);
+                merge_config_value(app_map, &root_key, ConfigValue::Elixir(bracketed));
             }
         }
     }
     Ok(out)
 }
 
-fn merge_config_entry(app_map: &mut BTreeMap<String, String>, key: &str, new_val: &str) {
-    if let Some(prev) = app_map.get(key).cloned()
-        && is_bracketed_kw_list(&prev)
-        && is_bracketed_kw_list(new_val)
+/// Parses an Erlang `.config` / `sys.config` file into typed values.
+///
+/// # Errors
+///
+/// Returns a message when the file is not a valid `sys.config` list or names an
+/// `include` file, which dev reload does not follow.
+pub fn parse_erlang_config_snapshot(bytes: &[u8]) -> Result<ConfigSnapshot, String> {
+    let config = erly_release::config::parse_sys_config(bytes)
+        .map_err(|err| format!("invalid Erlang .config: {err}"))?;
+    if let Some(path) = config.includes().next() {
+        return Err(format!(
+            "Erlang .config include `{path}` is not followed by dev reload; list its entries in the file itself"
+        ));
+    }
+    Ok(config
+        .merged_env()
+        .into_iter()
+        .map(|(app, env)| {
+            let env = env
+                .into_iter()
+                .map(|(key, value)| (key.as_str().to_owned(), ConfigValue::Erlang(value)))
+                .collect();
+            (app.as_str().to_owned(), env)
+        })
+        .collect())
+}
+
+/// Stores `new_val` under `key`, deep-merging keyword lists as `Config.Reader` does.
+fn merge_config_value(
+    app_map: &mut BTreeMap<String, ConfigValue>,
+    key: &str,
+    new_val: ConfigValue,
+) {
+    if let Some(ConfigValue::Elixir(prev)) = app_map.get(key)
+        && let ConfigValue::Elixir(next) = &new_val
+        && is_bracketed_kw_list(prev)
+        && is_bracketed_kw_list(next)
     {
         let mut merged_pairs: Vec<(String, String)> = Vec::new();
-        for src in [&prev, new_val] {
+        for src in [prev, next] {
             let inner = &src[1..src.len() - 1];
             for item in split_top_level_commas(inner) {
                 if let Some((k, v)) = split_top_level_kw_pair(item.trim()) {
@@ -841,10 +902,13 @@ fn merge_config_entry(app_map: &mut BTreeMap<String, String>, key: &str, new_val
             .map(|(k, v)| format!("{k}: {v}"))
             .collect::<Vec<_>>()
             .join(", ");
-        app_map.insert(key.to_owned(), format!("[{formatted}]"));
+        app_map.insert(
+            key.to_owned(),
+            ConfigValue::Elixir(format!("[{formatted}]")),
+        );
         return;
     }
-    app_map.insert(key.to_owned(), new_val.to_owned());
+    app_map.insert(key.to_owned(), new_val);
 }
 
 fn is_bracketed_kw_list(s: &str) -> bool {
@@ -860,96 +924,44 @@ fn is_bracketed_kw_list(s: &str) -> bool {
 }
 
 fn strip_elixir_comments_and_check_delims(source: &str) -> Result<String, String> {
+    let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
     let mut stack: Vec<char> = Vec::new();
-    let mut in_heredoc = false;
-    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
 
-    while i < bytes.len() {
-        if in_heredoc {
-            if bytes[i..].starts_with(b"\"\"\"") {
-                out.push_str("\"\"\"");
-                i += 3;
-                in_heredoc = false;
-            } else {
-                let ch = source[i..].chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
+    while i < chars.len() {
+        if let Some((end, closed)) = literal_end(&chars, i) {
+            if !closed {
+                return Err("unterminated string literal in config file".to_owned());
             }
+            out.extend(&chars[i..end]);
+            i = end;
             continue;
         }
-        if let Some(q) = in_quote {
-            let b = bytes[i];
-            if b == b'\\' && i + 1 < bytes.len() {
-                let ch1 = source[i..].chars().next().unwrap_or('\\');
-                out.push(ch1);
-                i += ch1.len_utf8();
-                if i < bytes.len() {
-                    let ch2 = source[i..].chars().next().unwrap_or(' ');
-                    out.push(ch2);
-                    i += ch2.len_utf8();
+        match chars[i] {
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
                 }
                 continue;
             }
-            if b == q {
-                in_quote = None;
+            open @ ('(' | '[' | '{') => {
+                stack.push(match open {
+                    '(' => ')',
+                    '[' => ']',
+                    _ => '}',
+                });
+                out.push(open);
             }
-            let ch = source[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if bytes[i..].starts_with(b"\"\"\"") {
-            in_heredoc = true;
-            out.push_str("\"\"\"");
-            i += 3;
-            continue;
-        }
-        match bytes[i] {
-            b'"' | b'\'' => {
-                in_quote = Some(bytes[i]);
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
+            close @ (')' | ']' | '}') => {
+                if stack.pop() != Some(close) {
+                    return Err(format!("unbalanced `{close}` in config file"));
                 }
+                out.push(close);
             }
-            b'(' => {
-                stack.push(')');
-                out.push('(');
-                i += 1;
-            }
-            b'[' => {
-                stack.push(']');
-                out.push('[');
-                i += 1;
-            }
-            b'{' => {
-                stack.push('}');
-                out.push('{');
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                let ch = bytes[i] as char;
-                if stack.pop() != Some(ch) {
-                    return Err(format!("unbalanced `{ch}` in config file"));
-                }
-                out.push(ch);
-                i += 1;
-            }
-            _ => {
-                let ch = source[i..].chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+            other => out.push(other),
         }
-    }
-    if in_heredoc || in_quote.is_some() {
-        return Err("unterminated string literal in config file".to_owned());
+        i += 1;
     }
     if !stack.is_empty() {
         return Err("unbalanced brackets or parentheses in config file".to_owned());
@@ -965,7 +977,7 @@ fn split_elixir_top_level_statements(src: &str) -> Vec<String> {
     let mut i = 0usize;
 
     while i < chars.len() {
-        if let Some(end) = literal_end(&chars, i) {
+        if let Some((end, _)) = literal_end(&chars, i) {
             cur.extend(&chars[i..end]);
             i = end;
             continue;
@@ -1014,10 +1026,10 @@ fn split_elixir_top_level_statements(src: &str) -> Vec<String> {
     stmts
 }
 
-/// End index (exclusive) of the string, charlist, quoted atom or `"""` heredoc
-/// starting at `chars[i]`, or `None` when no literal starts there. An
-/// unterminated literal runs to the end of input.
-fn literal_end(chars: &[char], i: usize) -> Option<usize> {
+/// End index (exclusive) of the string, charlist, quoted atom or `"""` heredoc starting at
+/// `chars[i]`, and whether its closing delimiter was found; `None` when no literal starts
+/// there. An unterminated literal runs to the end of input.
+fn literal_end(chars: &[char], i: usize) -> Option<(usize, bool)> {
     let open = *chars.get(i)?;
     if open != '"' && open != '\'' {
         return None;
@@ -1028,14 +1040,14 @@ fn literal_end(chars: &[char], i: usize) -> Option<usize> {
         if chars[j] == '\\' {
             j += 2;
         } else if heredoc && chars[j..].starts_with(&['"', '"', '"']) {
-            return Some(j + 3);
+            return Some((j + 3, true));
         } else if !heredoc && chars[j] == open {
-            return Some(j + 1);
+            return Some((j + 1, true));
         } else {
             j += 1;
         }
     }
-    Some(chars.len())
+    Some((chars.len(), false))
 }
 
 fn split_top_level_commas(src: &str) -> Vec<String> {
@@ -1045,7 +1057,7 @@ fn split_top_level_commas(src: &str) -> Vec<String> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        if let Some(end) = literal_end(&chars, i) {
+        if let Some((end, _)) = literal_end(&chars, i) {
             cur.extend(&chars[i..end.min(chars.len())]);
             i = end;
             continue;
@@ -1079,7 +1091,7 @@ fn split_top_level_kw_pair(src: &str) -> Option<(String, String)> {
     let mut byte_pos = 0usize;
     let mut i = 0usize;
     while i < chars.len() {
-        if let Some(end) = literal_end(&chars, i) {
+        if let Some((end, _)) = literal_end(&chars, i) {
             byte_pos += chars[i..end].iter().map(|c| c.len_utf8()).sum::<usize>();
             i = end;
             continue;
@@ -1130,7 +1142,7 @@ fn canonicalize_ws(src: &str) -> String {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        if let Some(end) = literal_end(&chars, i) {
+        if let Some((end, _)) = literal_end(&chars, i) {
             out.extend(&chars[i..end]);
             prev_ws = false;
             i = end;
@@ -1151,73 +1163,53 @@ fn canonicalize_ws(src: &str) -> String {
     out.trim().to_owned()
 }
 
-fn parse_erlang_dot_config_snapshot(
-    source: &str,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
-    fn braced(term: &str) -> Option<&str> {
-        let t = term.trim();
-        t.strip_prefix('{')?.strip_suffix('}')
-    }
-    fn bracketed(term: &str) -> Option<&str> {
-        let t = term.trim();
-        t.strip_prefix('[')?.strip_suffix(']')
-    }
-    fn shape_error(entry: &str, expected: &str) -> String {
-        format!(
-            "invalid Erlang .config entry `{}`: expected {expected}",
-            entry.trim()
-        )
-    }
-
-    let body = source.trim().trim_end_matches('.').trim();
-    let Some(entries) = bracketed(body) else {
-        return Err(
-            "invalid Erlang .config root: expected a list like `[{app, [{key, value}]}].`"
-                .to_owned(),
-        );
-    };
-    let mut out: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for app_entry in split_top_level_commas(entries) {
-        let inner = braced(&app_entry)
-            .map(split_top_level_commas)
-            .filter(|inner| inner.len() == 2)
-            .ok_or_else(|| shape_error(&app_entry, "`{app, [{key, value}]}`"))?;
-        let kvs = bracketed(&inner[1])
-            .ok_or_else(|| shape_error(&app_entry, "`{app, [{key, value}]}`"))?;
-        let app_map = out
-            .entry(inner[0].trim().trim_matches('\'').to_owned())
-            .or_default();
-        for kv in split_top_level_commas(kvs) {
-            let pair = braced(&kv)
-                .map(split_top_level_commas)
-                .filter(|pair| pair.len() == 2)
-                .ok_or_else(|| shape_error(&kv, "`{key, value}`"))?;
-            app_map.insert(
-                pair[0].trim().trim_matches('\'').to_owned(),
-                canonicalize_ws(pair[1].trim()),
-            );
-        }
-    }
-    Ok(out)
-}
-
-/// Evaluates a config value expression on `node` for live
-/// `application:set_env/3` and `Mod:config_change/3` calls.
+/// Turns a configuration value into the term for live `application:set_env/3` and
+/// `Mod:config_change/3` calls. Elixir expressions are evaluated on `node`; Erlang terms are
+/// already typed.
 ///
 /// # Errors
 ///
-/// Returns a message naming the expression when `Code.eval_string/1` fails or
-/// times out; the caller keeps the previous configuration.
-pub fn config_expr_to_owned_term(expr: &str, node: &Node) -> Result<OwnedTerm, String> {
-    let t = expr.trim();
-    node.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
-        "Elixir.Code",
-        "eval_string",
-        &[t.to_owned()],
-        Duration::from_secs(2),
-    )
-    .map(|(value, _bindings)| value)
-    .map_err(|err| format!("cannot evaluate config value `{t}`: {err}"))
+/// Returns a message naming the value when evaluation fails or times out; the caller keeps the
+/// previous configuration.
+pub fn config_expr_to_owned_term(value: &ConfigValue, node: &Node) -> Result<OwnedTerm, String> {
+    match value {
+        ConfigValue::Elixir(expr) => {
+            let t = expr.trim();
+            node.eval_blocking::<String, (OwnedTerm, OwnedTerm)>(
+                "Elixir.Code",
+                "eval_string",
+                &[t.to_owned()],
+                Duration::from_secs(2),
+            )
+            .map(|(evaluated, _bindings)| evaluated)
+            .map_err(|err| format!("cannot evaluate config value `{t}`: {err}"))
+        }
+        ConfigValue::Erlang(term) => OwnedTerm::encode(term)
+            .map_err(|err| format!("cannot encode config value `{value}`: {err}")),
+    }
+}
+
+/// Evaluates every `(key, value)` before anything is written, so one bad value leaves the
+/// application's environment untouched.
+fn evaluate_config_values<'a>(
+    node: &Node,
+    pairs: impl IntoIterator<Item = (&'a String, &'a ConfigValue)>,
+) -> Result<BTreeMap<String, OwnedTerm>, String> {
+    let mut evaluated = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (key, value) in pairs {
+        match config_expr_to_owned_term(value, node) {
+            Ok(term) => {
+                evaluated.insert(key.clone(), term);
+            }
+            Err(err) => failures.push(format!("`{key}`: {err}")),
+        }
+    }
+    if failures.is_empty() {
+        Ok(evaluated)
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 fn extract_binary_bytes(
@@ -1558,14 +1550,14 @@ fn apply_env_mutation(
     app: &str,
     app_term: &OwnedTerm,
     key: &str,
-    value_expr: Option<&str>,
+    value: Option<&OwnedTerm>,
     timeout: Duration,
 ) -> Result<EnvApplyOutcome, String> {
     let ka = Atom::from_utf8(key.as_bytes()).map_err(|err| format!("invalid atom: {err}"))?;
     let kt = OwnedTerm::from_atom(ka);
-    match value_expr {
-        Some(v_expr) => {
-            let vt = config_expr_to_owned_term(v_expr, node)?;
+    match value {
+        Some(vt) => {
+            let vt = vt.clone();
             eval_expect_ok(
                 node,
                 "application",
@@ -1615,11 +1607,11 @@ struct ConfigPlanApplyResult {
 /// confirmed in `applied_apps`. Applications deferred to restart (Rung 3) or whose live apply
 /// failed retain their previous baseline so subsequent saves continue diffing unapplied keys.
 fn advance_config_baseline(
-    prev: &BTreeMap<String, BTreeMap<String, String>>,
-    next: &BTreeMap<String, BTreeMap<String, String>>,
+    prev: &ConfigSnapshot,
+    next: &ConfigSnapshot,
     plan: &[ConfigReloadRung],
     applied_apps: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeMap<String, String>> {
+) -> ConfigSnapshot {
     let mut planned_apps: BTreeSet<&str> = BTreeSet::new();
     for step in plan {
         match step {
@@ -1661,7 +1653,7 @@ fn advance_config_baseline(
 /// reporting restart diagnostics for compile-time or boot-only parameters.
 pub fn apply_three_rung_config_plan_on_node(
     node: &Node,
-    new_cfg: &BTreeMap<String, BTreeMap<String, String>>,
+    new_cfg: &ConfigSnapshot,
     plan: &[ConfigReloadRung],
 ) -> Vec<String> {
     apply_three_rung_config_plan_on_node_with_status(node, new_cfg, plan).actions
@@ -1669,7 +1661,7 @@ pub fn apply_three_rung_config_plan_on_node(
 
 fn apply_three_rung_config_plan_on_node_with_status(
     node: &Node,
-    new_cfg: &BTreeMap<String, BTreeMap<String, String>>,
+    new_cfg: &ConfigSnapshot,
     plan: &[ConfigReloadRung],
 ) -> ConfigPlanApplyResult {
     let mut actions = Vec::with_capacity(plan.len());
@@ -1699,15 +1691,21 @@ fn apply_three_rung_config_plan_on_node_with_status(
                 let mut removed_atoms: Vec<OwnedTerm> = Vec::new();
                 let mut failures: Vec<String> = Vec::new();
 
-                for (k, v_expr) in changed {
-                    match apply_env_mutation(
-                        node,
-                        app,
-                        &app_term,
-                        k,
-                        Some(v_expr.as_str()),
-                        timeout,
-                    ) {
+                let evaluated = match evaluate_config_values(
+                    node,
+                    changed.iter().chain(added).map(|(k, v)| (k, v)),
+                ) {
+                    Ok(values) => values,
+                    Err(err) => {
+                        actions.push(format!(
+                            "rung 1 live config_change skipped for `{app}`: {err}; nothing applied"
+                        ));
+                        continue;
+                    }
+                };
+
+                for (k, _) in changed {
+                    match apply_env_mutation(node, app, &app_term, k, evaluated.get(k), timeout) {
                         Ok(outcome) => {
                             if let Some(err) = outcome.logger_sync_err {
                                 failures.push(format!("logger primary level: {err}"));
@@ -1727,15 +1725,8 @@ fn apply_three_rung_config_plan_on_node_with_status(
                         Err(err) => failures.push(format!("changed `{k}`: {err}")),
                     }
                 }
-                for (k, v_expr) in added {
-                    match apply_env_mutation(
-                        node,
-                        app,
-                        &app_term,
-                        k,
-                        Some(v_expr.as_str()),
-                        timeout,
-                    ) {
+                for (k, _) in added {
+                    match apply_env_mutation(node, app, &app_term, k, evaluated.get(k), timeout) {
                         Ok(outcome) => {
                             if let Some(err) = outcome.logger_sync_err {
                                 failures.push(format!("logger primary level: {err}"));
@@ -1898,6 +1889,19 @@ fn apply_three_rung_config_plan_on_node_with_status(
                     }
                 };
                 let app_term = OwnedTerm::from_atom(app_atom);
+                let evaluated = match evaluate_config_values(
+                    node,
+                    keys.iter()
+                        .filter_map(|k| new_cfg.get(app)?.get_key_value(k)),
+                ) {
+                    Ok(values) => values,
+                    Err(err) => {
+                        actions.push(format!(
+                            "rung 2 targeted bounce skipped for `{app}`: {err}; nothing applied (restarted: false)"
+                        ));
+                        continue;
+                    }
+                };
                 let was_running = running_apps.iter().any(|(a, _, _)| a.as_str() == app);
                 let stopped = if !was_running {
                     false
@@ -1925,12 +1929,10 @@ fn apply_three_rung_config_plan_on_node_with_status(
                     }
                 };
 
-                let app_kv = new_cfg.get(app);
                 let mut updated_keys = Vec::new();
                 let mut env_failures = Vec::new();
                 for k in keys {
-                    let val_expr = app_kv.and_then(|m| m.get(k)).map(String::as_str);
-                    match apply_env_mutation(node, app, &app_term, k, val_expr, timeout) {
+                    match apply_env_mutation(node, app, &app_term, k, evaluated.get(k), timeout) {
                         Ok(_) => updated_keys.push(k.clone()),
                         Err(err) => env_failures.push(format!("`{k}`: {err}")),
                     }
@@ -2669,14 +2671,9 @@ fn project_topology(project_dir: &Path, args: &mut DevArgs) -> Result<DevTopolog
             let (root, tool) = match primary {
                 Some(beam) => {
                     let tool = match beam.kind {
-                        dreamvm_host_runtime::config::BeamProjectKind::Mix => {
-                            let src = std::fs::read_to_string(beam.dir.join("mix.exs"))
-                                .unwrap_or_default();
-                            BeamBuildTool::Mix {
-                                is_phoenix: src.contains(":phoenix")
-                                    || has_phoenix_web_dir(&beam.dir.join("lib")),
-                            }
-                        }
+                        dreamvm_host_runtime::config::BeamProjectKind::Mix => BeamBuildTool::Mix {
+                            is_phoenix: mix_project_is_phoenix(&beam.dir),
+                        },
                         dreamvm_host_runtime::config::BeamProjectKind::Gleam => {
                             BeamBuildTool::Gleam
                         }
@@ -2770,7 +2767,10 @@ fn run_beam_outer(
     }
 
     if args.once {
-        let _ = sync_companion_modules_to_dev_ebin(root, &leaves);
+        if let Err(err) = sync_companion_modules_to_dev_ebin(root, &leaves) {
+            eprintln!("dreamvm dev: {err}");
+            return ExitCode::FAILURE;
+        }
         eprintln!(
             "[dreamvm dev] verified {:?} topology at {} ({} leaf Rust crate(s))",
             tool,
@@ -2780,23 +2780,37 @@ fn run_beam_outer(
         return ExitCode::from(EXIT_SUCCESS);
     }
 
-    let companion_ebin = sync_companion_modules_to_dev_ebin(root, &leaves);
+    let companion_ebin = match sync_companion_modules_to_dev_ebin(root, &leaves) {
+        Ok(ebin) => ebin,
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Precompile Gleam / Rebar3 projects before booting the persistent in-process `VmIsolate`!
     match tool {
         BeamBuildTool::Gleam => {
-            if let Err(e) = run_external_producer_tool("gleam", root, "build", &[]) {
-                eprintln!("dreamvm dev: {e}");
+            if !precompile_succeeds("gleam", root, "build") {
                 return ExitCode::FAILURE;
             }
         }
         BeamBuildTool::Rebar3 => {
-            if let Err(e) = run_external_producer_tool("rebar3", root, "compile", &[]) {
-                eprintln!("dreamvm dev: {e}");
+            if !precompile_succeeds("rebar3", root, "compile") {
                 return ExitCode::FAILURE;
             }
         }
         BeamBuildTool::Mix { .. } | BeamBuildTool::DreamManifest => {}
+    }
+
+    // The watcher, its build subprocesses and the VM all resolve paths from the project directory.
+    let prev_cwd = std::env::current_dir().ok();
+    if let Err(err) = std::env::set_current_dir(root) {
+        eprintln!(
+            "dreamvm dev: cannot enter the project directory {}: {err}",
+            root.display()
+        );
+        return ExitCode::FAILURE;
     }
 
     // Start background file watcher for Rust leaf crates, BEAM sources, `config/*.exs`, and `deps` manifests.
@@ -2827,16 +2841,6 @@ fn run_beam_outer(
         .any(|a| a == "-noshell" || a == "-noinput");
     if non_shell {
         spawn_nonblocking_shortcut_reader(Arc::clone(&stop_watcher));
-    }
-
-    let prev_cwd = std::env::current_dir().ok();
-    if let Err(err) = std::env::set_current_dir(root) {
-        stop_watcher.store(true, Ordering::Release);
-        eprintln!(
-            "dreamvm dev: cannot enter the project directory {}: {err}",
-            root.display()
-        );
-        return ExitCode::FAILURE;
     }
 
     // The VM runs in this process, so the project context and `--port` reach
@@ -2900,13 +2904,32 @@ fn run_beam_outer(
     };
 
     stop_watcher.store(true, Ordering::Release);
+    if let Some(watcher) = watcher
+        && watcher.join().is_err()
+    {
+        eprintln!("dreamvm dev: the file watcher stopped unexpectedly");
+    }
     if let Some(prev) = prev_cwd
         && let Err(err) = std::env::set_current_dir(&prev)
     {
         eprintln!("dreamvm dev: cannot return to {}: {err}", prev.display());
     }
-    drop(watcher);
     exit
+}
+
+/// Runs the project's initial `tool subcmd`, reporting a failed build or an unavailable tool.
+fn precompile_succeeds(tool: &str, root: &Path, subcmd: &str) -> bool {
+    match run_external_producer_tool(tool, root, subcmd, &[]) {
+        Ok(true) => true,
+        Ok(false) => {
+            eprintln!("dreamvm dev: `{tool} {subcmd}` failed; fix the errors above and run again");
+            false
+        }
+        Err(err) => {
+            eprintln!("dreamvm dev: {err}");
+            false
+        }
+    }
 }
 
 /// An `erl -eval` expression that starts `app` and reports a failed start on
@@ -2919,30 +2942,22 @@ fn ensure_started_eval(app: &str) -> String {
     )
 }
 
+/// Regenerates the project's companion stubs and returns their directory, or `None` when the
+/// project has none.
 fn sync_companion_modules_to_dev_ebin(
     root: &Path,
     leaves: &[DiscoveredLeafCrate],
-) -> Option<PathBuf> {
-    let project = match crate::project::Project::discover_in(
+) -> Result<Option<PathBuf>, String> {
+    let project = crate::project::Project::discover_in(
         root,
         None,
         None,
         false,
         dreamvm_host_runtime::config::unified::SubcommandKind::Dev,
-    ) {
-        Ok(Some(project)) => project,
-        Ok(None) => return None,
-        Err(err) => {
-            eprintln!("dreamvm dev: {err}");
-            return None;
-        }
-    };
-    match project.write_companions(leaves) {
-        Ok(ebin) => ebin,
-        Err(err) => {
-            eprintln!("dreamvm dev: {err}");
-            None
-        }
+    )?;
+    match project {
+        Some(project) => project.write_companions(leaves),
+        None => Ok(None),
     }
 }
 
@@ -2970,22 +2985,28 @@ fn parse_gleam_package_name(root: &Path) -> Option<String> {
     doc.get("name")?.as_str().map(ToOwned::to_owned)
 }
 
+/// Applications of the rebar3 project itself, read from its compiled output.
+///
+/// rebar3 symlinks each project application's `src` into `_build/default/lib/<app>`, while
+/// dependencies are real copies, so the symlink separates members from dependencies for any
+/// `project_app_dirs` layout.
 fn discover_rebar3_app_names(root: &Path) -> Vec<String> {
-    let mut apps = Vec::new();
-    for dir in [root.join("src"), root.join("ebin")] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if let Some(stem) = name
-                    .strip_suffix(".app.src")
-                    .or_else(|| name.strip_suffix(".app"))
-                    && !apps.iter().any(|a| a == stem)
-                {
-                    apps.push(stem.to_owned());
-                }
-            }
-        }
-    }
+    let Ok(entries) = std::fs::read_dir(root.join("_build/default/lib")) else {
+        return Vec::new();
+    };
+    let mut apps: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let dir = entry.path();
+            let name = entry.file_name().into_string().ok()?;
+            let is_member = dir
+                .join("src")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink());
+            (is_member && dir.join("ebin").join(format!("{name}.app")).is_file()).then_some(name)
+        })
+        .collect();
+    apps.sort();
     apps
 }
 
@@ -2996,33 +3017,62 @@ fn snapshot_beam_outputs(root: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
         root.join("_build/default/lib"),
         root.join("ebin"),
     ] {
-        collect_beam_files(&base, 0, &mut out);
+        collect_beam_files(&base, &mut out);
     }
     out
 }
 
-/// Directory depth past which the watcher snapshots stop descending, so a
-/// symlink cycle in a build tree cannot recurse without end.
-const MAX_WATCH_DEPTH: usize = 16;
+/// Delay before the watcher retries a Rust crate generation that built but failed to load.
+const RUST_RELOAD_RETRY: Duration = Duration::from_secs(5);
 
-fn collect_beam_files(dir: &Path, depth: usize, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
-    if depth > MAX_WATCH_DEPTH {
+/// Visits every file below `dir`, following directory links but never entering a directory that
+/// is already an ancestor of the current one, so a link cycle ends where it closes.
+fn walk_files(
+    dir: &Path,
+    skip_dir: &dyn Fn(&std::ffi::OsStr) -> bool,
+    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry),
+) {
+    walk_files_in(dir, skip_dir, visit, &mut Vec::new());
+}
+
+fn walk_files_in(
+    dir: &Path,
+    skip_dir: &dyn Fn(&std::ffi::OsStr) -> bool,
+    visit: &mut dyn FnMut(&Path, &std::fs::DirEntry),
+    ancestors: &mut Vec<PathBuf>,
+) {
+    let Ok(canonical) = dir.canonicalize() else {
+        return;
+    };
+    if ancestors.contains(&canonical) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    ancestors.push(canonical);
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_beam_files(&p, depth + 1, out);
-        } else if p.extension().is_some_and(|e| e == "beam")
+        let path = entry.path();
+        if path.is_dir() {
+            if !skip_dir(&entry.file_name()) {
+                walk_files_in(&path, skip_dir, visit, ancestors);
+            }
+        } else {
+            visit(&path, &entry);
+        }
+    }
+    ancestors.pop();
+}
+
+fn collect_beam_files(dir: &Path, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+    walk_files(dir, &|_| false, &mut |path, entry| {
+        if path.extension().is_some_and(|e| e == "beam")
             && let Ok(meta) = entry.metadata()
             && let Ok(mtime) = meta.modified()
         {
-            out.insert(p, (meta.len(), mtime));
+            out.insert(path.to_path_buf(), (meta.len(), mtime));
         }
-    }
+    });
 }
 
 fn beam_outer_watch_loop(
@@ -3033,6 +3083,7 @@ fn beam_outer_watch_loop(
     stop: &AtomicBool,
 ) {
     let mut rust_stamps = snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
+    let mut rust_retry_at: Option<Instant> = None;
     let mut beam_src_stamps = snapshot_tree_mtimes(&root.join("src"), &["gleam", "erl", "hrl"]);
     let mut beam_out_stamps = snapshot_beam_outputs(root);
     let mut config_stamps = snapshot_tree_mtimes(&root.join("config"), &["exs", "config"]);
@@ -3045,11 +3096,15 @@ fn beam_outer_watch_loop(
 
     while !stop.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(200));
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
 
         // 1. Watch `native/` Rust leaf crates -> incremental `build_dev_leaf_cdylib` + `RTLD_NODELETE` swap!
         let next_rust = snapshot_tree_mtimes(&root.join("native"), &["rs", "toml"]);
-        if next_rust != rust_stamps {
-            rust_stamps = next_rust;
+        let retry_due = rust_retry_at.is_some_and(|at| Instant::now() >= at);
+        if next_rust != rust_stamps || retry_due {
+            let mut load_failed = false;
             let leaves = discover_leaf_rust_crates(root);
             for leaf in &leaves {
                 match build_dev_leaf_cdylib(
@@ -3063,14 +3118,19 @@ fn beam_outer_watch_loop(
                             .registry
                             .load_crate_generation(&leaf.package_name, &cdylib_path);
                         if let Err(err) = &loaded {
+                            load_failed = true;
                             eprintln!(
                                 "[dreamvm dev] failed to load `{}`: {err} - keeping previous generation active",
                                 leaf.package_name
                             );
                         }
                         if let Ok(report) = loaded {
-                            if let Some(companion_ebin) =
-                                sync_companion_modules_to_dev_ebin(root, &leaves)
+                            let companion_ebin = sync_companion_modules_to_dev_ebin(root, &leaves)
+                                .unwrap_or_else(|err| {
+                                    eprintln!("dreamvm dev: {err}");
+                                    None
+                                });
+                            if let Some(companion_ebin) = companion_ebin
                                 && let Some(live) = session.live_vm_handle()
                                 && let Ok(entries) = std::fs::read_dir(companion_ebin)
                             {
@@ -3116,6 +3176,14 @@ fn beam_outer_watch_loop(
                         }
                     }
                 }
+            }
+            // A compile error waits for the next edit; a failed load retries because nothing the
+            // user can edit will trigger it again.
+            if load_failed {
+                rust_retry_at = Some(Instant::now() + RUST_RELOAD_RETRY);
+            } else {
+                rust_retry_at = None;
+                rust_stamps = next_rust;
             }
         }
 
@@ -3206,6 +3274,7 @@ fn beam_outer_watch_loop(
                     }
                 }
                 Err(err) => {
+                    eprintln!("[dreamvm dev] config reload skipped: {err}");
                     let diag = DevCompileDiagnostic {
                         file: root.join("config").display().to_string(),
                         line: 1,
@@ -3263,10 +3332,8 @@ fn beam_outer_watch_loop(
     }
 }
 
-fn read_all_configs(
-    config_dir: &Path,
-) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
-    let mut merged: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+fn read_all_configs(config_dir: &Path) -> Result<ConfigSnapshot, String> {
+    let mut merged: ConfigSnapshot = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(config_dir) else {
         return Ok(merged);
     };
@@ -3283,11 +3350,16 @@ fn read_all_configs(
     for path in paths {
         let src = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let parsed = parse_elixir_config_snapshot(&src)?;
+        let parsed = if path.extension().is_some_and(|e| e == "config") {
+            parse_erlang_config_snapshot(src.as_bytes())
+        } else {
+            parse_elixir_config_snapshot(&src)
+        }
+        .map_err(|err| format!("{}: {err}", path.display()))?;
         for (app, kv) in parsed {
             let app_map = merged.entry(app).or_default();
             for (k, v) in kv {
-                merge_config_entry(app_map, &k, &v);
+                merge_config_value(app_map, &k, v);
             }
         }
     }
@@ -3656,7 +3728,7 @@ fn snapshot_rust_outer_inputs(root: &Path, bin_name: &str) -> BTreeMap<PathBuf, 
         collect_shallow_mtimes(root, &["rs"], &mut stamps);
     }
     for dir in extra_dirs {
-        collect_mtimes(&dir, 0, &["rs"], &mut stamps);
+        collect_mtimes(&dir, &["rs"], &mut stamps);
     }
     stamps.extend(snapshot_files_mtimes(&watched_files));
     stamps
@@ -4531,40 +4603,23 @@ fn cargo_build_outer_bin(
 
 fn snapshot_tree_mtimes(dir: &Path, extensions: &[&str]) -> BTreeMap<PathBuf, (u64, SystemTime)> {
     let mut map = BTreeMap::new();
-    collect_mtimes(dir, 0, extensions, &mut map);
+    collect_mtimes(dir, extensions, &mut map);
     map
 }
 
-fn collect_mtimes(
-    dir: &Path,
-    depth: usize,
-    extensions: &[&str],
-    out: &mut BTreeMap<PathBuf, (u64, SystemTime)>,
-) {
-    if depth > MAX_WATCH_DEPTH {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name();
-            if name == "target" || name == "_build" || name == ".git" {
-                continue;
-            }
-            collect_mtimes(&path, depth + 1, extensions, out);
-        } else if path
+fn collect_mtimes(dir: &Path, extensions: &[&str], out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
+    let skip = |name: &std::ffi::OsStr| name == "target" || name == "_build" || name == ".git";
+    walk_files(dir, &skip, &mut |path, entry| {
+        if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| extensions.contains(&ext))
             && let Ok(meta) = entry.metadata()
             && let Ok(mtime) = meta.modified()
         {
-            out.insert(path, (meta.len(), mtime));
+            out.insert(path.to_path_buf(), (meta.len(), mtime));
         }
-    }
+    });
 }
 
 /// Manifests and lockfiles whose change triggers a dependency rebuild.
@@ -5535,7 +5590,7 @@ mod config_reload_baseline_tests {
             plan2,
             vec![ConfigReloadRung::Rung1LiveConfigChange {
                 app: "my_app".to_owned(),
-                changed: vec![("rate".to_owned(), "25".to_owned())],
+                changed: vec![("rate".to_owned(), ConfigValue::elixir("25"))],
                 added: Vec::new(),
                 removed: Vec::new(),
             }],
@@ -5604,5 +5659,106 @@ mod config_reload_baseline_tests {
             parse_app_compile_env_keys("demo_app", broken_compile_env).is_err(),
             "malformed compile_env shape must return Err"
         );
+    }
+}
+
+#[cfg(test)]
+mod watcher_and_project_tests {
+    use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn snapshot_follows_deep_trees_and_stops_at_directory_cycles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut deep = tmp.path().to_path_buf();
+        for level in 0..20 {
+            deep.push(format!("d{level}"));
+        }
+        write(&deep.join("lib.rs"), "");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tmp.path(), tmp.path().join("d0/loop")).unwrap();
+
+        let stamps = snapshot_tree_mtimes(tmp.path(), &["rs"]);
+        assert!(
+            stamps.contains_key(&deep.join("lib.rs")),
+            "a source file twenty directories down must be watched"
+        );
+        assert_eq!(
+            stamps.len(),
+            1,
+            "a link back to an ancestor must not repeat files"
+        );
+    }
+
+    #[test]
+    fn dependency_stamps_change_on_lockfile_only_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        for lock in ["rebar.lock", "manifest.toml", "mix.lock"] {
+            write(&tmp.path().join(lock), "one");
+            let before = snapshot_files_mtimes(&dep_manifest_files(tmp.path()));
+            write(&tmp.path().join(lock), "a longer lockfile");
+            let after = snapshot_files_mtimes(&dep_manifest_files(tmp.path()));
+            assert_ne!(before, after, "editing only {lock} must be noticed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebar3_launch_starts_every_project_application_but_no_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("_build/default/lib");
+        for member in ["web", "worker"] {
+            write(
+                &lib.join(member).join("ebin").join(format!("{member}.app")),
+                "{}.",
+            );
+            std::fs::create_dir_all(tmp.path().join("apps").join(member).join("src")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("apps").join(member).join("src"),
+                lib.join(member).join("src"),
+            )
+            .unwrap();
+        }
+        write(&lib.join("cowboy/ebin/cowboy.app"), "{}.");
+        write(&lib.join("cowboy/src/cowboy.erl"), "");
+
+        assert_eq!(discover_rebar3_app_names(tmp.path()), ["web", "worker"]);
+    }
+
+    #[test]
+    fn phoenix_detection_reads_the_dependency_not_the_text() {
+        let detect = |mix_exs: &str| {
+            let tmp = tempfile::tempdir().unwrap();
+            write(&tmp.path().join("mix.exs"), mix_exs);
+            mix_project_is_phoenix(tmp.path())
+        };
+        assert!(detect("def deps, do: [{:phoenix , \"~> 1.8\"}]"));
+        assert!(detect(
+            "def deps, do: [\n  {\n    :phoenix,\n    \"~> 1.8\"}]"
+        ));
+        assert!(!detect("# uses :phoenix someday\ndef deps, do: []"));
+        assert!(!detect("def deps, do: [{:phoenix_live_view, \"~> 1.0\"}]"));
+    }
+
+    #[test]
+    fn erlang_config_files_reload_as_typed_terms() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("sys.config"),
+            "[{my_app, [{mode, prod}, {label, \"web\"}]}].\n",
+        );
+        write(&tmp.path().join("app.exs"), "config :my_app, port: 4000\n");
+        let snapshot = read_all_configs(tmp.path()).expect("both files parse");
+        let app = &snapshot["my_app"];
+        assert!(matches!(app["mode"], ConfigValue::Erlang(_)));
+        assert_eq!(app["port"], ConfigValue::elixir("4000"));
+
+        write(&tmp.path().join("bad.config"), "[{my_app, oops}].\n");
+        let err = read_all_configs(tmp.path()).expect_err("a malformed .config is an error");
+        assert!(err.contains("bad.config"), "error names the file: {err}");
     }
 }
