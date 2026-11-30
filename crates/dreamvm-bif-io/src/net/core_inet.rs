@@ -3406,9 +3406,10 @@ fn decode_sockaddr(ctx: &BifCtx<'_>, atoms: &AtomTable, w: RawWord) -> Result<So
             .and_then(|v| u32::try_from(v).ok())
             .ok_or(BifErr::BadArg)
     };
-    // `esock_decode_sockaddr_native`: `addr` is the binary after the family.
+    // `esock_decode_sockaddr_native`: `addr` is the bytes after the family,
+    // as iodata (OTP's `GET_BIN` reads any iolist).
     let native = |family: i32| -> Result<SockAddr, BifErr> {
-        let bytes = read_bin_bytes(heap, field("addr")?).ok_or(BifErr::BadArg)?;
+        let bytes = read_iodata(ctx, field("addr")?, 256)?;
         crate::net::raw_sockopt::native_sockaddr(family, &bytes).ok_or(BifErr::BadArg)
     };
     // OTP passes the port through `htons`, so it keeps the low 16 bits of
@@ -3447,9 +3448,9 @@ fn decode_sockaddr(ctx: &BifCtx<'_>, atoms: &AtomTable, w: RawWord) -> Result<So
                 ip, port, flowinfo, scope_id,
             )))
         }
-        // `esock_decode_sockaddr_un`: `path` is a binary that fits `sun_path`.
+        // `esock_decode_sockaddr_un`: `path` is iodata that fits `sun_path`.
         Some("local") => {
-            let path = read_bin_bytes(heap, field("path")?).ok_or(BifErr::BadArg)?;
+            let path = read_iodata(ctx, field("path")?, 256)?;
             crate::net::raw_sockopt::sendto_local_address(&path).ok_or(BifErr::BadArg)
         }
         _ => Err(BifErr::BadArg),
@@ -11245,7 +11246,7 @@ mod tests {
                 ],
             );
             assert!(decode(env, w).is_ok());
-            // A local address is a binary `path`.
+            // A local address is iodata under `path`.
             let path = alloc_binary_raw(&mut env.ctx.heap, b"/tmp/x");
             let w = map(env, &[("family", local), ("path", path)]);
             assert!(decode(env, w).is_ok());
@@ -11253,7 +11254,7 @@ mod tests {
             assert_eq!(decode(env, w).err(), Some(BifErr::BadArg));
             let chars = alloc_list_words(env.ctx, &[RawWord::small(47), RawWord::small(120)]);
             let w = map(env, &[("family", local), ("path", chars)]);
-            assert_eq!(decode(env, w).err(), Some(BifErr::BadArg));
+            assert!(decode(env, w).is_ok());
             let unix = atom(env, "unix");
             let w = map(env, &[("family", unix), ("path", path)]);
             assert_eq!(decode(env, w).err(), Some(BifErr::BadArg));
