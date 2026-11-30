@@ -43,6 +43,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// Write `body` to an executable `.escript` in a test-owned workspace.
 fn write_escript(work: &Path, label: &str, body: &str) -> PathBuf {
@@ -61,17 +62,27 @@ fn write_escript(work: &Path, label: &str, body: &str) -> PathBuf {
 /// Run an escript under `bin` (prefixing the dream subcommand args) with `args`,
 /// returning the `tag|term` result lines in driver order. Boot / compiler
 /// chatter is filtered: a result line is `<tag>|<term>` with a lowercase /
-/// digit / underscore tag.
+/// digit / underscore tag. The driver runs in its own process group under a
+/// wall-clock bound and must exit 0, as every driver here ends in `halt(0)`; a
+/// timeout or any other status fails the test with the child's streams.
 fn run(bin: &Path, prefix: &[&str], script: &Path, args: &[&str], otp_root: &Path) -> Vec<String> {
-    let out = Command::new(bin)
-        .args(prefix)
+    let mut cmd = Command::new(bin);
+    cmd.args(prefix)
         .arg(script)
         .args(args)
         .env("DREAMVM_OTP_ROOT", otp_root)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn dets integrity driver");
-    String::from_utf8_lossy(&out.stdout)
+        .env("RUST_LOG", "off");
+    let out = dreamvm_test::toolchain::run_bounded(cmd, support::scaled(Duration::from_secs(6)));
+    assert!(
+        !out.timed_out && out.status.success(),
+        "dets integrity driver {} did not exit 0 (timed_out={}, status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        script.display(),
+        out.timed_out,
+        out.status,
+        out.stdout,
+        out.stderr
+    );
+    out.stdout
         .lines()
         .filter(|l| {
             l.split_once('|').is_some_and(|(tag, _)| {
@@ -330,6 +341,18 @@ fn dream_dets_dirty_recovery_matches_otp() {
                 &otp_root,
             );
 
+            // The oracle must show the documented outcome: the default mode
+            // repairs the unsynced file (its lost inserts leave it empty) and
+            // `{repair, false}` rejects it. Equality alone would also accept
+            // two matching failures.
+            let expected = match mode {
+                "default" => vec!["open_result|{ok,0,[]}".to_owned()],
+                _ => vec!["open_result|needs_repair".to_owned()],
+            };
+            assert_eq!(
+                otp_out, expected,
+                "OTP oracle (producer={producer_tag} repair={mode})"
+            );
             assert_eq!(
                 dream_out, otp_out,
                 "dirty-file reopen diverged (producer={producer_tag} repair={mode}): \
@@ -397,6 +420,19 @@ fn dream_dets_truncation_repair_matches_otp() {
             &otp_root,
         );
 
+        // The oracle must reopen successfully and keep some, but not all, of
+        // the 300 objects, including the probed record. Equality alone would
+        // also accept two matching failures.
+        assert_eq!(otp_out.len(), 1, "OTP oracle (repair={mode}): {otp_out:?}");
+        let survivors = otp_out[0]
+            .strip_prefix("open_result|{ok,")
+            .and_then(|rest| rest.split_once(','))
+            .and_then(|(n, _)| n.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("OTP oracle did not reopen (repair={mode}): {otp_out:?}"));
+        assert!(
+            (1..300).contains(&survivors) && otp_out[0].contains("[{99,{data,99,"),
+            "OTP oracle (repair={mode}) must keep a strict subset including key 99: {otp_out:?}"
+        );
         assert_eq!(
             dream_out, otp_out,
             "truncation repair-scan diverged (repair={mode}): DREAM={dream_out:?} OTP={otp_out:?}"

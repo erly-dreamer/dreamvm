@@ -143,15 +143,22 @@ select_delete(Dir) ->
 continuations(Dir) ->
     T = openf(Dir, t_cont, [{type, set}]),
     dets:insert(T, [{N, N * 10} || N <- lists:seq(1, 10)]),
-    p("select_drain_total", fun() -> drain_select(dets:select(T, [{'_', [], ['$_']}], 3), 0) end),
-    p("match_drain_total", fun() -> drain_match(dets:match(T, {'$1', '$2'}, 3), 0) end),
-    p("match_object_3_len", fun() -> {L, _} = dets:match_object(T, '_', 4), length(L) end),
+    p("select_drain_all", fun() -> lists:sort(drain_select(dets:select(T, [{'_', [], ['$_']}], 3), [])) end),
+    p("match_drain_all", fun() ->
+        lists:sort([{K, V} || [K, V] <- drain_match(dets:match(T, {'$1', '$2'}, 3), [])])
+    end),
+    p("match_object_3_batch", fun() ->
+        {L, C} = dets:match_object(T, '_', 4),
+        {length(L), lists:sort(L ++ drain_match_object(dets:match_object(C), []))}
+    end),
     dets:close(T).
 
 drain_select('$end_of_table', Acc) -> Acc;
-drain_select({L, C}, Acc) -> drain_select(dets:select(C), Acc + length(L)).
+drain_select({L, C}, Acc) -> drain_select(dets:select(C), L ++ Acc).
 drain_match('$end_of_table', Acc) -> Acc;
-drain_match({L, C}, Acc) -> drain_match(dets:match(C), Acc + length(L)).
+drain_match({L, C}, Acc) -> drain_match(dets:match(C), L ++ Acc).
+drain_match_object('$end_of_table', Acc) -> Acc;
+drain_match_object({L, C}, Acc) -> drain_match_object(dets:match_object(C), L ++ Acc).
 
 info_keys(Dir) ->
     T = openf(Dir, t_inf, [{type, bag}, {keypos, 2}]),
@@ -331,6 +338,21 @@ fn dream_dets_advanced_matches_otp() {
         otp_lines.len(),
         otp_lines.join("\n")
     );
+
+    // The chunked continuations must return every object and binding once,
+    // not just the right total: the oracle's own rows pin the expected sets.
+    let objects: Vec<String> = (1..=10).map(|n| format!("{{{n},{}}}", n * 10)).collect();
+    for expected in [
+        format!("select_drain_all|[{}]", objects.join(",")),
+        format!("match_drain_all|[{}]", objects.join(",")),
+        format!("match_object_3_batch|{{4,[{}]}}", objects.join(",")),
+    ] {
+        assert!(
+            otp_lines.contains(&expected),
+            "OTP oracle row missing: {expected}\n{}",
+            otp_lines.join("\n")
+        );
+    }
 
     let dream_lines = run_driver(
         &support::dream_bin(),
