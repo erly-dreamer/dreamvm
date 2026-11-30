@@ -39,7 +39,8 @@ pub(crate) struct SimOptions {
     pub pa: Vec<PathBuf>,
     /// Entry module run on node 0 (`None` runs the built-in cluster-quiescence scenario).
     pub module: Option<String>,
-    /// Entry function (arity 0, returning `ok`).
+    /// Entry function (arity 0). A run fails when it raises or returns
+    /// `{error, _}`.
     pub function: String,
     /// Maximum turns per seed.
     pub max_turns: usize,
@@ -85,17 +86,24 @@ pub(crate) fn parse_seed_str(s: &str) -> Result<u64, String> {
 pub(crate) fn collect_beam_blobs(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, String> {
     let mut blobs = Vec::new();
     for p in paths {
-        if p.is_file() {
+        let meta = std::fs::metadata(p)
+            .map_err(|e| format!("cannot access input path {}: {e}", p.display()))?;
+        if meta.is_file() {
             blobs.push(
                 std::fs::read(p).map_err(|e| format!("failed reading {}: {e}", p.display()))?,
             );
-        } else if p.is_dir() {
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(p)
+        } else if meta.is_dir() {
+            let mut entries: Vec<PathBuf> = Vec::new();
+            for entry in std::fs::read_dir(p)
                 .map_err(|e| format!("failed reading dir {}: {e}", p.display()))?
-                .flatten()
-                .map(|e| e.path())
-                .filter(|ep| ep.extension().and_then(|s| s.to_str()) == Some("beam"))
-                .collect();
+            {
+                let entry =
+                    entry.map_err(|e| format!("failed reading dir {}: {e}", p.display()))?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("beam") {
+                    entries.push(path);
+                }
+            }
             entries.sort();
             for ep in entries {
                 blobs.push(
@@ -103,14 +111,50 @@ pub(crate) fn collect_beam_blobs(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, Stri
                         .map_err(|e| format!("failed reading {}: {e}", ep.display()))?,
                 );
             }
+        } else {
+            return Err(format!(
+                "input path {} is neither a file nor a directory",
+                p.display()
+            ));
         }
     }
     Ok(blobs)
 }
 
-fn generate_chaos_faults(seed: u64, node_names: &[String], chaos_spec: &str) -> Vec<SimFaultEntry> {
-    let net = chaos_spec.split(',').any(|t| t.trim() == "net");
-    let vfs = chaos_spec.split(',').any(|t| t.trim() == "vfs");
+/// The fault families a `--chaos` list enables.
+#[derive(Clone, Copy, Default)]
+struct ChaosFamilies {
+    net: bool,
+    vfs: bool,
+}
+
+/// Parse a comma-separated `--chaos` list; an empty list enables nothing and
+/// any unknown family is an error.
+fn parse_chaos(spec: &str) -> Result<ChaosFamilies, String> {
+    let mut families = ChaosFamilies::default();
+    if spec.trim().is_empty() {
+        return Ok(families);
+    }
+    for token in spec.split(',').map(str::trim) {
+        match token {
+            "net" => families.net = true,
+            "vfs" => families.vfs = true,
+            other => {
+                return Err(format!(
+                    "unknown chaos family {other:?} in {spec:?} (expected net, vfs, or net,vfs)"
+                ));
+            }
+        }
+    }
+    Ok(families)
+}
+
+fn generate_chaos_faults(
+    seed: u64,
+    node_names: &[String],
+    families: ChaosFamilies,
+) -> Vec<SimFaultEntry> {
+    let ChaosFamilies { net, vfs } = families;
     if (!net && !vfs) || node_names.len() < 2 {
         return Vec::new();
     }
@@ -173,6 +217,21 @@ fn generate_chaos_faults(seed: u64, node_names: &[String], chaos_spec: &str) -> 
     out
 }
 
+/// Why one simulated run did not pass: the scenario could not be set up, or it
+/// ran and failed.
+enum SimRunError {
+    /// Loading code or starting peers failed before the entrypoint ran.
+    Setup(String),
+    /// The scenario ran and violated its contract.
+    Failed(Box<SimProbeFailure>),
+}
+
+impl SimRunError {
+    fn failed(failure: SimProbeFailure) -> Self {
+        Self::Failed(Box::new(failure))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SimScenarioSpec<'a> {
     node_names: &'a [&'a str],
@@ -187,21 +246,20 @@ fn execute_single_sim_run(
     faults: &[SimFaultEntry],
     max_turns: usize,
     burst_turns: usize,
-) -> Result<(u64, u64, usize), Box<SimProbeFailure>> {
+) -> Result<(u64, u64, usize), SimRunError> {
     let mut cluster = MultiNodeSimCluster::new(spec.node_names, spec.schedulers, seed);
     cluster.set_burst_turns(burst_turns);
     cluster.set_scheduled_faults(faults.to_vec());
-    let _ = cluster.load_beam_on_all_nodes(dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM);
+    cluster
+        .load_beam_on_all_nodes(dreamvm_host_runtime::DREAMVM_SIM_MODULE_BEAM)
+        .map_err(|e| SimRunError::Setup(format!("failed loading the simulator module: {e}")))?;
     for blob in spec.beam_blobs {
-        if let Err(e) = cluster.load_beam_on_all_nodes(blob) {
-            return Err(Box::new(SimProbeFailure {
-                kind: SimFailureKind::LoadFailed,
-                failure_reason: e,
-                summary: cluster.run_until_quiescent(1_000, 0),
-            }));
-        }
+        cluster
+            .load_beam_on_all_nodes(blob)
+            .map_err(|e| SimRunError::Setup(format!("failed loading a .beam module: {e}")))?;
     }
 
+    let mut peer_setup_error = None;
     let root_pid = spec.target_mfa.map(|(m, f)| {
         for peer_sim in cluster.nodes.iter_mut().skip(1) {
             let peer_ma = peer_sim.atoms.intern(m);
@@ -213,18 +271,25 @@ fn execute_single_sim_run(
             {
                 let pp = peer_sim.spawn_beam_mfa(m, "sim_peer_entry", &[]);
                 let reg_atom = peer_sim.atoms.intern("sim_peer");
-                let _ = peer_sim.dir.register_name(reg_atom, pp);
+                if !peer_sim.dir.register_name(reg_atom, pp) {
+                    peer_setup_error.get_or_insert_with(|| {
+                        format!("could not register sim_peer on a peer node for {m}:sim_peer_entry")
+                    });
+                }
             }
         }
         cluster.nodes[0].spawn_beam_mfa(m, f, &[])
     });
+    if let Some(e) = peer_setup_error {
+        return Err(SimRunError::Setup(e));
+    }
     let summary = cluster.run_until_quiescent(1_000, max_turns);
 
     if let Some(pid) = root_pid {
         match cluster.nodes[0].completed_record(pid) {
             Some(rec) => {
                 if let Some((class, reason)) = &rec.uncaught_exception {
-                    return Err(Box::new(SimProbeFailure {
+                    return Err(SimRunError::failed(SimProbeFailure {
                         kind: SimFailureKind::uncaught(
                             *class,
                             reason,
@@ -252,7 +317,7 @@ fn execute_single_sim_run(
                         })
                         .unwrap_or(false);
                     if is_err_tuple {
-                        return Err(Box::new(SimProbeFailure {
+                        return Err(SimRunError::failed(SimProbeFailure {
                             kind: SimFailureKind::invariant(ret, &cluster.nodes[0].atoms),
                             failure_reason: format!(
                                 "invariant_failed:{}",
@@ -264,9 +329,16 @@ fn execute_single_sim_run(
                 }
             }
             None => {
-                return Err(Box::new(SimProbeFailure {
+                return Err(SimRunError::failed(SimProbeFailure {
                     kind: SimFailureKind::Incomplete,
-                    failure_reason: format!("entrypoint_did_not_complete_within_{max_turns}_turns"),
+                    failure_reason: if summary.turns >= max_turns {
+                        format!("entrypoint_did_not_complete:turn_limit_{max_turns}_reached")
+                    } else {
+                        format!(
+                            "entrypoint_did_not_complete:quiescent_after_{}_turns",
+                            summary.turns
+                        )
+                    },
                     summary,
                 }));
             }
@@ -333,43 +405,19 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
         art.burst_turns,
     );
 
-    match (r1, r2) {
-        (Err(f1), Err(f2)) => {
-            let deterministic = f1.summary.trace_digest == f2.summary.trace_digest
-                && f1.summary.trace_digest == art.trace_digest;
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "mode": "replay",
-                        "reproduced": true,
-                        "bit_identical_digest": deterministic,
-                        "master_seed": format!("0x{:016x}", art.master_seed),
-                        "trace_digest": format!("0x{:016x}", f1.summary.trace_digest),
-                        "failure_reason": f1.failure_reason,
-                        "fault_count": art.faults.len(),
-                        "schedule_switches": f1.summary.schedule_switches,
-                    }))
-                    .unwrap_or_default()
-                );
-            } else {
-                eprintln!(
-                    "reproduced counterexample (seed=0x{:016x}, faults={}, digest=0x{:016x}, deterministic={deterministic}): {}",
-                    art.master_seed,
-                    art.faults.len(),
-                    f1.summary.trace_digest,
-                    f1.failure_reason
-                );
-            }
-            ExitCode::FAILURE
+    let (f1, f2) = match (r1, r2) {
+        (Err(SimRunError::Setup(e)), _) | (_, Err(SimRunError::Setup(e))) => {
+            eprintln!("dreamvm test --sim --replay: scenario setup failed: {e}");
+            return ExitCode::FAILURE;
         }
-        _ => {
+        (Ok(_), Ok(_)) => {
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string(&json!({
                         "mode": "replay",
                         "reproduced": false,
+                        "outcome": "resolved",
                         "master_seed": format!("0x{:016x}", art.master_seed),
                     }))
                     .unwrap_or_default()
@@ -380,14 +428,73 @@ fn dispatch_replay(path: &Path, beam_blobs: &[Vec<u8>], as_json: bool) -> ExitCo
                     art.master_seed
                 );
             }
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
+        (Err(SimRunError::Failed(f1)), Err(SimRunError::Failed(f2))) => (Some(f1), Some(f2)),
+        (Err(SimRunError::Failed(f)), Ok(_)) | (Ok(_), Err(SimRunError::Failed(f))) => {
+            (Some(f), None)
+        }
+    };
+    let (Some(f1), f2) = (f1, f2) else {
+        unreachable!("replay outcomes with no failure return above")
+    };
+
+    // Identify the failure by its reason, then check bit-for-bit determinism
+    // of the trace separately.
+    let (outcome, reproduced, deterministic) = match &f2 {
+        None => ("nondeterministic", false, false),
+        Some(f2) if f1.failure_reason != f2.failure_reason => ("nondeterministic", false, false),
+        Some(f2) => {
+            let deterministic = f1.summary.trace_digest == f2.summary.trace_digest
+                && f1.summary.trace_digest == art.trace_digest;
+            if f1.failure_reason == art.failure_reason {
+                ("reproduced", true, deterministic)
+            } else {
+                ("different_failure", false, deterministic)
+            }
+        }
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string(&json!({
+                "mode": "replay",
+                "reproduced": reproduced,
+                "outcome": outcome,
+                "bit_identical_digest": deterministic,
+                "master_seed": format!("0x{:016x}", art.master_seed),
+                "trace_digest": format!("0x{:016x}", f1.summary.trace_digest),
+                "failure_reason": f1.failure_reason,
+                "recorded_failure_reason": art.failure_reason,
+                "fault_count": art.faults.len(),
+                "schedule_switches": f1.summary.schedule_switches,
+            }))
+            .unwrap_or_default()
+        );
+    } else {
+        eprintln!(
+            "replay {outcome} (seed=0x{:016x}, faults={}, digest=0x{:016x}, deterministic={deterministic}): {} (recorded: {})",
+            art.master_seed,
+            art.faults.len(),
+            f1.summary.trace_digest,
+            f1.failure_reason,
+            art.failure_reason
+        );
     }
+    ExitCode::FAILURE
 }
 
 pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
     let beam_blobs = match collect_beam_blobs(&args.pa) {
         Ok(b) => b,
+        Err(e) => {
+            eprintln!("dreamvm test --sim: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let chaos = match parse_chaos(&args.chaos) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("dreamvm test --sim: {e}");
             return ExitCode::FAILURE;
@@ -425,13 +532,17 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
 
     for idx in 0..total_seeds {
         let seed = base_seed.wrapping_add(idx as u64);
-        let faults = generate_chaos_faults(seed, &owned_names, &args.chaos);
+        let faults = generate_chaos_faults(seed, &owned_names, chaos);
         match execute_single_sim_run(spec, seed, &faults, args.max_turns, 1) {
             Ok((digest, _vms, turns)) => {
                 last_digest = digest;
                 total_turns += turns;
             }
-            Err(initial_fail) => {
+            Err(SimRunError::Setup(e)) => {
+                eprintln!("dreamvm test --sim: scenario setup failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            Err(SimRunError::Failed(initial_fail)) => {
                 let artifact = if args.shrink {
                     shrink_sim_counterexample(
                         &scenario_label,
@@ -450,7 +561,10 @@ pub(crate) fn run_sim(args: &SimOptions) -> ExitCode {
                                 cand_burst,
                             )
                             .err()
-                            .map(|failure| *failure)
+                            .and_then(|e| match e {
+                                SimRunError::Failed(failure) => Some(*failure),
+                                SimRunError::Setup(_) => None,
+                            })
                         },
                     )
                 } else {

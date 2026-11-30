@@ -112,14 +112,21 @@ during debugging or regression checks:
 $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --replay counterexample.sim.cbor --json
 ```
 
-When a replayed scenario reproduces the recorded failure, the command exits
-with status `1` and emits JSON containing `"reproduced": true`,
-`"bit_identical_digest": true`, and `"failure_reason"`. Here
-`bit_identical_digest` confirms that the replayed schedule and trace digest
-match the recorded bundle, while `failure_reason` reports the specific
-invariant or exception outcome. Check `failure_reason` alongside `reproduced`
-whenever you are verifying or bisecting a specific failure mode. Once fixed,
-the same replay command exits with status `0`.
+Replay runs the scenario twice and always reports an `"outcome"`:
+
+| `outcome` | Meaning | Exit |
+|---|---|---|
+| `reproduced` | Both runs fail with the recorded `failure_reason`. `"reproduced": true`; `"bit_identical_digest"` says whether both traces also match the recorded digest. | `1` |
+| `different_failure` | Both runs fail, but not with the recorded reason. `failure_reason` is the replayed reason and `recorded_failure_reason` the saved one. | `1` |
+| `nondeterministic` | The two runs disagree (one passes, or they fail differently). | `1` |
+| `resolved` | Both runs pass; the fix holds. | `0` |
+
+A scenario that cannot be set up (a missing `--pa` path, a module that does not
+load) is reported as a setup error with exit status `1`, never as a failing seed
+or a counterexample. `--chaos` accepts only `net`, `vfs`, or `net,vfs`. An
+entrypoint run fails when it raises or returns `{error, _}`; it also fails when
+it does not finish, and the message says whether the turn limit or quiescence
+stopped it.
 
 You can also bisect a saved `.sim.cbor` failure across git history with
 `dreamvm debug bisect` (see [Debugging across BEAM and Rust](debugging.md)).

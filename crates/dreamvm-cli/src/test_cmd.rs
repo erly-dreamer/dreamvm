@@ -71,7 +71,7 @@ pub(crate) struct TestArgs {
     /// BEAM module run on node 0 (overrides `[[test.sim]]`).
     #[arg(long, requires = "sim")]
     module: Option<String>,
-    /// Entry function of `--module`, arity 0, returning `ok` (default `sim_entry`).
+    /// Entry function of `--module`, arity 0; a run fails when it raises or returns `{error, _}` (default `sim_entry`).
     #[arg(long, requires = "sim")]
     function: Option<String>,
     /// Maximum turns per simulated seed (default 5000).

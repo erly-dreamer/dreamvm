@@ -244,10 +244,10 @@ $ dreamvm test --sim --pa _build/test/lib/my_app/ebin --scenario counterexample.
 | `--sim` | Run the single-OS-thread deterministic multi-node simulation engine (`SimDriver`). |
 | `--seeds N`, `--seed VALUE` | Number of deterministic seeds to explore and explicit starting 64-bit seed (decimal or `0x...` hex). |
 | `--nodes N`, `--schedulers N` | Isolated simulated nodes (`1..=16`) and virtual schedulers per node. |
-| `--max-turns N`, `--chaos LIST` | Turn budget per seed and comma-separated fault domains (`net`, `vfs`, or `net,vfs`). |
+| `--max-turns N`, `--chaos LIST` | Turn budget per seed and comma-separated fault domains (`net`, `vfs`, or `net,vfs`; anything else is rejected). |
 | `--out-reproducer FILE` | Write a failing seed's `.sim.cbor` counterexample to `FILE`. |
-| `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample and verify bit-identical reproduction. |
-| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`. |
+| `--replay FILE`, `--scenario FILE` | Replay a `.sim.cbor` counterexample; JSON `outcome` is `reproduced`, `different_failure`, `nondeterministic`, or `resolved` (see the simulation guide). |
+| `--pa PATH`, `--module MOD`, `--function FUN` | Load extra `.beam` paths (each must exist) and run one standalone `MOD:FUN/0` scenario instead of `[[test.sim]]`; a run fails when it raises or returns `{error, _}`. A path or module that cannot load is a setup error (exit 1), not a counterexample. |
 | `--json` | Emit structured JSON summary on stdout. |
 
 Without `--sim`, `dreamvm test` discovers `dreamvm.toml` (under the `test`
