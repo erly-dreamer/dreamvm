@@ -13,6 +13,12 @@
 //! [`embedded_otp`] and [`embedded_elixir`] cache the constructed
 //! [`EmbeddedArchive`] inside process-wide [`std::sync::OnceLock`]s so
 //! repeated VM boots share one parsed ZIP central directory in `O(1)`.
+//!
+//! Packing the Elixir archive from an installation also compiles the DREAM
+//! wrapper modules, so the selected Elixir root (`DREAMVM_ELIXIR_ROOT` or the
+//! pinned installation) must be a full install that contains its own
+//! `bin/elixirc`; the build fails otherwise rather than using another compiler
+//! from `PATH`. Prepacked archives need no compiler.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

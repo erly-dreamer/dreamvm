@@ -50,7 +50,9 @@ use std::path::{Path, PathBuf};
 mod build_support;
 
 use build_support::{
-    ElixirZipPolicy, OtpZipPolicy, choose_elixir_root, elixir_version_matches_pin,
+    ElixirZipPolicy, OtpZipPolicy, absolute, choose_elixir_root, elixir_version_matches_pin,
+    generation_stamp, licenses_key, read_licenses, remove_if_present, run_bounded, source_hash,
+    write_if_changed,
 };
 
 const FALLBACK_OTP_PIN: &str = "29.1.2";
@@ -121,7 +123,7 @@ const ELIXIR: EmbedConfig = EmbedConfig {
     kind: "embedded-elixir",
 };
 
-/// Pack the OTP tree when `embedded-otp` is on, else write a placeholder.
+/// Pack the OTP tree when `embedded-otp` is on, else retire earlier outputs.
 fn embed_otp() {
     println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_OTP_ARCHIVE");
     println!("cargo:rerun-if-env-changed=DREAMVM_EMBED_OTP_ZIP_POLICY");
@@ -180,8 +182,8 @@ fn embed_otp() {
     write_embed(&OTP, &root, &version, policy);
 }
 
-/// Pack the Elixir stdlib when `embedded-elixir` is on, else write a
-/// placeholder. Mirrors [`embed_otp`]; Elixir's `lib/<app>/ebin` layout matches
+/// Pack the Elixir stdlib when `embedded-elixir` is on, else retire earlier
+/// outputs. Mirrors [`embed_otp`]; Elixir's `lib/<app>/ebin` layout matches
 /// OTP's, so the only differences are discovery, the version source, and the
 /// pin (whose mise `-otp-<major>` suffix is stripped before comparing).
 fn embed_elixir() {
@@ -276,16 +278,16 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
     let stamp_out = out_dir.join(cfg.stamp_name);
     let meta_out = out_dir.join(cfg.meta_name);
 
-    let licenses_dir = resolve_licenses_dir(cfg.license_subdir);
-    let want_stamp = build_support::archive_stamp(
+    let licenses = captured_licenses(cfg);
+    let key = build_support::archive_stamp(
         packer_hash(),
         root,
         version,
-        licenses_key(&licenses_dir),
+        licenses_key(&licenses),
         policy,
     );
-    if std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
-        && cached_archive_digest(&zip_out, &sha_out).is_some()
+    let outputs = [zip_out.as_path(), sha_out.as_path(), meta_out.as_path()];
+    if generation_stamp(&key, &outputs).is_some_and(|want| stamp_matches(&stamp_out, &want))
         && let Some((cached_policy, stats)) = read_otp_meta(&meta_out)
         && cached_policy == policy
     {
@@ -293,7 +295,7 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
         return;
     }
 
-    let zip_bytes = build_support::pack_tree(root, &licenses_dir, cfg.license_subdir, policy)
+    let zip_bytes = build_support::pack_tree(root, &licenses, cfg.license_subdir, policy)
         .unwrap_or_else(|e| {
             panic!(
                 "dreamvm-embedded-bundles: failed to pack {} from {}: {e}",
@@ -320,7 +322,7 @@ fn write_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: OtpZipPoli
         emit_policy_note(cfg.kind, actual_policy, stats);
     }
     emit_otp_rustc_metadata("packed-root", actual_policy, stats);
-    write_if_changed(&stamp_out, want_stamp.as_bytes());
+    publish_stamp(&stamp_out, &key, &outputs);
 }
 
 fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: ElixirZipPolicy) {
@@ -331,17 +333,16 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
     let sha_out = out_dir.join(format!("{}.sha256", cfg.zip_name));
     let stamp_out = out_dir.join(cfg.stamp_name);
 
-    let licenses_dir = resolve_licenses_dir(cfg.license_subdir);
-    let want_stamp = build_support::archive_stamp_named(
+    let licenses = captured_licenses(cfg);
+    let key = build_support::archive_stamp_named(
         elixir_packer_hash(),
         root,
         version,
-        licenses_key(&licenses_dir),
+        licenses_key(&licenses),
         policy.as_str(),
     );
-    if std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
-        && cached_archive_digest(&zip_out, &sha_out).is_some()
-    {
+    let outputs = [zip_out.as_path(), sha_out.as_path()];
+    if generation_stamp(&key, &outputs).is_some_and(|want| stamp_matches(&stamp_out, &want)) {
         println!(
             "cargo:rustc-env=DREAMVM_EMBED_ELIXIR_ZIP_POLICY={}",
             policy.as_str()
@@ -356,7 +357,7 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
         .collect();
     let zip_bytes = build_support::pack_elixir_tree_with_extra(
         root,
-        &licenses_dir,
+        &licenses,
         cfg.license_subdir,
         policy,
         &extra_refs,
@@ -386,7 +387,7 @@ fn write_elixir_embed(cfg: &EmbedConfig, root: &Path, version: &str, policy: Eli
         "cargo:rustc-env=DREAMVM_EMBED_ELIXIR_ZIP_POLICY={}",
         actual_policy.as_str()
     );
-    write_if_changed(&stamp_out, want_stamp.as_bytes());
+    publish_stamp(&stamp_out, &key, &outputs);
 }
 
 fn install_elixir_archive(
@@ -466,9 +467,9 @@ fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<Ot
     let meta_out = out_dir.join(cfg.meta_name);
 
     let prepacked_stamp = prepacked_archive_stamp(packer_hash(), source, requested_policy);
-    if let Some((ref want_stamp, source_digest)) = prepacked_stamp
-        && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
-        && cached_archive_digest(&output, &sha_out) == Some(source_digest)
+    let outputs = [output.as_path(), sha_out.as_path(), meta_out.as_path()];
+    if let Some((ref key, _)) = prepacked_stamp
+        && generation_stamp(key, &outputs).is_some_and(|want| stamp_matches(&stamp_out, &want))
         && let Some((cached_actual, stats)) = read_otp_meta(&meta_out)
         && let Ok(policy) =
             build_support::resolve_configured_policy(requested_policy, cached_actual)
@@ -517,9 +518,31 @@ fn install_archive(cfg: &EmbedConfig, source: &Path, requested_policy: Option<Ot
         emit_policy_note(cfg.kind, policy, stats);
     }
     emit_otp_rustc_metadata("configured-prepacked", policy, stats);
-    if let Some((want_stamp, _)) = prepacked_stamp {
-        write_if_changed(&stamp_out, want_stamp.as_bytes());
+    if let Some((key, _)) = prepacked_stamp {
+        publish_stamp(&stamp_out, &key, &outputs);
     }
+}
+
+/// Capture the license files once; the capture keys the cache and is packed.
+fn captured_licenses(cfg: &EmbedConfig) -> Vec<(String, Vec<u8>)> {
+    let dir = resolve_licenses_dir(cfg.license_subdir);
+    read_licenses(&dir).unwrap_or_else(|error| {
+        panic!(
+            "dreamvm-embedded-bundles: cannot read license directory {}: {error}",
+            dir.display()
+        )
+    })
+}
+
+fn stamp_matches(stamp_out: &Path, want: &str) -> bool {
+    std::fs::read_to_string(stamp_out).is_ok_and(|have| have == want)
+}
+
+/// Record the generation just written: the stamp binds the key to the bytes of
+/// every output, so it can only match this exact set of files.
+fn publish_stamp(stamp_out: &Path, key: &str, outputs: &[&Path]) {
+    let stamp = generation_stamp(key, outputs).expect("published outputs are readable");
+    write_if_changed(stamp_out, stamp.as_bytes());
 }
 
 /// Feature OFF: no build-time dependency and no embed. The runtime module that
@@ -573,10 +596,9 @@ fn embed_frozen_atoms() {
         Vec::new()
     };
 
-    let want_stamp = build_support::frozen_atoms_stamp(packer_hash(), &otp_sha, &elixir_sha);
-    let bin_ready = std::fs::metadata(&frozen_out).is_ok_and(|m| m.is_file() && m.len() > 0);
-    if bin_ready && std::fs::read_to_string(&stamp_out).ok().as_deref() == Some(want_stamp.as_str())
-    {
+    let key = build_support::frozen_atoms_stamp(packer_hash(), &otp_sha, &elixir_sha);
+    let outputs = [frozen_out.as_path()];
+    if generation_stamp(&key, &outputs).is_some_and(|want| stamp_matches(&stamp_out, &want)) {
         return;
     }
 
@@ -599,7 +621,7 @@ fn embed_frozen_atoms() {
         .unwrap_or_else(|err| panic!("dreamvm-embedded-bundles: {err}"));
     remove_if_present(&stamp_out);
     write_if_changed(&frozen_out, &frozen_bytes);
-    write_if_changed(&stamp_out, want_stamp.as_bytes());
+    publish_stamp(&stamp_out, &key, &outputs);
 }
 
 fn emit_size_note(kind: &str, zip: &Path) {
@@ -648,24 +670,7 @@ fn write_otp_meta(path: &Path, policy: OtpZipPolicy, stats: build_support::Archi
 }
 
 fn read_otp_meta(path: &Path) -> Option<(OtpZipPolicy, build_support::ArchiveStats)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let policy = OtpZipPolicy::parse(Some(std::ffi::OsStr::new(lines.next()?))).ok()?;
-    let parse_method = |line: &str| -> Option<build_support::MethodStats> {
-        let mut parts = line.split('\t');
-        let stats = build_support::MethodStats {
-            entries: parts.next()?.parse().ok()?,
-            compressed_bytes: parts.next()?.parse().ok()?,
-            uncompressed_bytes: parts.next()?.parse().ok()?,
-        };
-        parts.next().is_none().then_some(stats)
-    };
-    let stored = parse_method(lines.next()?)?;
-    let deflated = parse_method(lines.next()?)?;
-    if lines.next().is_some() {
-        return None;
-    }
-    Some((policy, build_support::ArchiveStats { stored, deflated }))
+    build_support::parse_otp_meta(&std::fs::read_to_string(path).ok()?)
 }
 
 fn prepacked_archive_stamp(
@@ -849,7 +854,7 @@ fn discover_otp_root() -> Option<PathBuf> {
         if let Some(v) = std::env::var_os(key)
             && !v.is_empty()
         {
-            let p = PathBuf::from(v);
+            let p = absolute(Path::new(&v));
             if is_usable_otp_root(&p) {
                 return Some(p);
             }
@@ -904,7 +909,7 @@ fn discover_elixir_root() -> Option<PathBuf> {
         if let Some(v) = std::env::var_os(key)
             && !v.is_empty()
         {
-            let p = PathBuf::from(v);
+            let p = absolute(Path::new(&v));
             if is_usable_elixir_root(&p) {
                 return Some(p);
             }
@@ -1105,72 +1110,28 @@ fn compile_dreamvm_elixir_wrappers(root: &Path, out_dir: &Path) -> Vec<(String, 
         .arg("-o")
         .arg(&ebin_out)
         .arg(wrapper_rel)
-        .arg(grain_rel)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().unwrap_or_else(|err| {
+        .arg(grain_rel);
+    let run = run_bounded(&mut cmd, std::time::Duration::from_secs(20)).unwrap_or_else(|err| {
         panic!(
             "dreamvm-embedded-bundles: failed to run {} on {}: {err}",
             elixirc_bin.display(),
             source.display()
         )
     });
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
-        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-            move || {
-                let mut buf = Vec::new();
-                if let Some(mut pipe) = pipe
-                    && let Err(error) = pipe.read_to_end(&mut buf)
-                {
-                    buf.extend_from_slice(format!("\n[read error: {error}]").as_bytes());
-                }
-                buf
-            }
-        };
-        let out_handle = scope.spawn(drain(stdout_pipe.map(|p| Box::new(p) as _)));
-        let err_handle = scope.spawn(drain(stderr_pipe.map(|p| Box::new(p) as _)));
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let out = out_handle.join().unwrap_or_default();
-                        let err = err_handle.join().unwrap_or_default();
-                        panic!(
-                            "dreamvm-embedded-bundles: elixirc timed out after 20s on {}:\nstdout: {}\nstderr: {}",
-                            source.display(),
-                            String::from_utf8_lossy(&out),
-                            String::from_utf8_lossy(&err)
-                        );
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!(
-                        "dreamvm-embedded-bundles: waiting on {} failed: {err}",
-                        elixirc_bin.display()
-                    );
-                }
-            }
-        };
-        let out = out_handle.join().unwrap_or_default();
-        let err = err_handle.join().unwrap_or_default();
-        (status, out, err)
-    });
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    let Some(status) = run.status else {
+        panic!(
+            "dreamvm-embedded-bundles: elixirc timed out after 20s on {}:\nstdout: {stdout}\nstderr: {stderr}",
+            source.display()
+        );
+    };
     assert!(
         status.success(),
-        "dreamvm-embedded-bundles: elixirc failed on {} ({status}):\nstdout: {}\nstderr: {}",
-        source.display(),
-        String::from_utf8_lossy(&stdout_bytes),
-        String::from_utf8_lossy(&stderr_bytes)
+        "dreamvm-embedded-bundles: elixirc failed on {} ({status}):\nstdout: {stdout}\nstderr: {stderr}",
+        source.display()
     );
 
     let mut entries = Vec::new();
@@ -1316,36 +1277,16 @@ fn normalize_elixir_beam_paths(original: &[u8], src_rel: &str, beam_name: &str) 
     reencoded
 }
 
-/// A stable hash of the named source files' bytes, folded into archive stamps
-/// so any change to the packing logic forces a repack. `DefaultHasher` is not
-/// portable across toolchains, but the stamp is per-`OUT_DIR` build state and
-/// never travels, so a same-host hash is the right granularity.
-fn source_hash(names: &[&str]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for name in names {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
-        let bytes = std::fs::read(&path).unwrap_or_else(|error| {
-            panic!(
-                "dreamvm-embedded-bundles: cannot read build input {}: {error}",
-                path.display()
-            )
-        });
-        bytes.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// Hash of the build driver and shared packer; keys every archive and the
 /// frozen atom table.
 fn packer_hash() -> u64 {
-    source_hash(&["build.rs", "build_support.rs"])
+    hash_inputs(&["build.rs", "build_support.rs"])
 }
 
 /// [`packer_hash`] plus the Elixir wrapper sources compiled into the Elixir
 /// archive, so editing them repacks only that archive.
 fn elixir_packer_hash() -> u64 {
-    source_hash(&[
+    hash_inputs(&[
         "build.rs",
         "build_support.rs",
         "../dreamvm-host-runtime/sources/dreamvm_elixir.ex",
@@ -1353,72 +1294,7 @@ fn elixir_packer_hash() -> u64 {
     ])
 }
 
-/// Hash of the names and bytes of the top-level files the packer embeds from
-/// the in-repo license directory.
-fn licenses_key(dir: &Path) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let read_dir = std::fs::read_dir(dir).unwrap_or_else(|error| {
-        panic!(
-            "dreamvm-embedded-bundles: cannot read license directory {}: {error}",
-            dir.display()
-        )
-    });
-    let mut files: Vec<PathBuf> = read_dir
-        .map(|entry| entry.expect("read license directory entry").path())
-        .filter(|path| path.is_file())
-        .collect();
-    files.sort();
-    for path in files {
-        path.file_name().hash(&mut hasher);
-        std::fs::read(&path)
-            .unwrap_or_else(|error| {
-                panic!(
-                    "dreamvm-embedded-bundles: cannot read license file {}: {error}",
-                    path.display()
-                )
-            })
-            .hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// The SHA-256 of a cached archive when the archive is nonempty and its sidecar
-/// holds exactly that digest; `None` when either is missing or they disagree.
-fn cached_archive_digest(zip: &Path, sha: &Path) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(zip).ok().filter(|bytes| !bytes.is_empty())?;
-    let digest: [u8; 32] = Sha256::digest(&bytes).into();
-    (std::fs::read(sha).ok()?.as_slice() == digest).then_some(digest)
-}
-
-/// Remove `path`, tolerating only its absence.
-fn remove_if_present(path: &Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => panic!(
-            "dreamvm-embedded-bundles: cannot remove stale build output {}: {error}",
-            path.display()
-        ),
-    }
-}
-
-/// Write `bytes` to `path` only if the content differs, to avoid touching the
-/// file's mtime (and thus a needless `include_bytes!` recompile) when nothing
-/// changed. Returns `true` when the file was written.
-fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
-    if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-        && std::fs::read(path).ok().as_deref() == Some(bytes)
-    {
-        return false;
-    }
-    // Stage beside the destination and rename so a failed write never leaves a
-    // truncated file at `path`.
-    let mut staged = path.as_os_str().to_owned();
-    staged.push(".tmp");
-    let staged = PathBuf::from(staged);
-    std::fs::write(&staged, bytes).expect("write build output");
-    std::fs::rename(&staged, path).expect("publish build output");
-    true
+fn hash_inputs(names: &[&str]) -> u64 {
+    source_hash(Path::new(env!("CARGO_MANIFEST_DIR")), names)
+        .unwrap_or_else(|error| panic!("dreamvm-embedded-bundles: {error}"))
 }

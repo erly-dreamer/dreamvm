@@ -207,7 +207,7 @@ pub(crate) const BINDIR_PROGRAM: &str = "inet_gethost";
 /// its selected BEAM entries.
 pub(crate) fn pack_tree(
     root: &Path,
-    repo_licenses: &Path,
+    repo_licenses: &[(String, Vec<u8>)],
     archive_license_subdir: &str,
     policy: OtpZipPolicy,
 ) -> std::io::Result<Vec<u8>> {
@@ -223,7 +223,7 @@ pub(crate) fn pack_tree(
 
 pub(crate) fn pack_elixir_tree(
     root: &Path,
-    repo_licenses: &Path,
+    repo_licenses: &[(String, Vec<u8>)],
     archive_license_subdir: &str,
     policy: ElixirZipPolicy,
 ) -> std::io::Result<Vec<u8>> {
@@ -232,7 +232,7 @@ pub(crate) fn pack_elixir_tree(
 
 pub(crate) fn pack_elixir_tree_with_extra(
     root: &Path,
-    repo_licenses: &Path,
+    repo_licenses: &[(String, Vec<u8>)],
     archive_license_subdir: &str,
     policy: ElixirZipPolicy,
     extra_ebin_files: &[(&str, &[u8])],
@@ -248,7 +248,7 @@ pub(crate) fn pack_elixir_tree_with_extra(
 
 fn pack_tree_with_selector(
     root: &Path,
-    repo_licenses: &Path,
+    repo_licenses: &[(String, Vec<u8>)],
     archive_license_subdir: &str,
     should_store: impl FnMut(&Path, &str) -> bool,
 ) -> std::io::Result<Vec<u8>> {
@@ -263,7 +263,7 @@ fn pack_tree_with_selector(
 
 fn pack_tree_with_selector_and_extra(
     root: &Path,
-    repo_licenses: &Path,
+    repo_licenses: &[(String, Vec<u8>)],
     archive_license_subdir: &str,
     extra_ebin_files: &[(&str, &[u8])],
     mut should_store: impl FnMut(&Path, &str) -> bool,
@@ -377,16 +377,11 @@ fn pack_tree_with_selector_and_extra(
             }
         }
 
-        if repo_licenses.is_dir() {
-            for file in sorted_dir(repo_licenses)? {
-                if file.is_file() {
-                    let name = file.file_name().unwrap_or_default().to_string_lossy();
-                    let options = zip::write::FileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated);
-                    zip.start_file(format!("licenses/{archive_license_subdir}/{name}"), options)?;
-                    zip.write_all(&std::fs::read(&file)?)?;
-                }
-            }
+        for (name, bytes) in repo_licenses {
+            let options = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file(format!("licenses/{archive_license_subdir}/{name}"), options)?;
+            zip.write_all(bytes)?;
         }
 
         zip.finish()?;
@@ -938,4 +933,221 @@ fn normalize_elixir_pin(pin: &str) -> String {
         }
     }
     pin.to_string()
+}
+
+/// Read the top-level files of a license directory once, sorted by name. The
+/// same capture keys the cache and feeds the packer, so the key always names
+/// the bytes that were packed.
+pub(crate) fn read_licenses(dir: &Path) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    let mut licenses = Vec::new();
+    for file in sorted_dir(dir)? {
+        if file.is_file() {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            licenses.push((name.into_owned(), std::fs::read(&file)?));
+        }
+    }
+    Ok(licenses)
+}
+
+/// A cache-key hash of captured license names and bytes.
+pub(crate) fn licenses_key(licenses: &[(String, Vec<u8>)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    licenses.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A stable hash of the named files' bytes (relative to `base`), folded into
+/// archive stamps so any change to the packing logic forces a repack.
+/// `DefaultHasher` is not portable across toolchains, but the stamp is
+/// per-`OUT_DIR` build state and never travels. An unreadable input is an
+/// error rather than an empty file.
+pub(crate) fn source_hash(base: &Path, names: &[&str]) -> Result<u64, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for name in names {
+        let path = base.join(name);
+        std::fs::read(&path)
+            .map_err(|error| format!("cannot read build input {}: {error}", path.display()))?
+            .hash(&mut hasher);
+    }
+    Ok(hasher.finish())
+}
+
+/// The completion stamp for a published generation: the cache `key` followed by
+/// the SHA-256 of every output file. A later stamp comparison therefore fails
+/// when any output was replaced, edited, or copied from another build.
+/// `None` when an output cannot be read.
+pub(crate) fn generation_stamp(key: &str, outputs: &[&Path]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut stamp = format!("{key}generation\n");
+    for path in outputs {
+        let digest = Sha256::digest(std::fs::read(path).ok()?);
+        let name = path.file_name()?.to_string_lossy();
+        let _ = write!(stamp, "{name} ");
+        for byte in digest {
+            let _ = write!(stamp, "{byte:02x}");
+        }
+        stamp.push('\n');
+    }
+    Some(stamp)
+}
+
+/// Parse the cached OTP policy and statistics sidecar. Each method row must
+/// hold exactly three numbers and no further rows may follow.
+pub(crate) fn parse_otp_meta(text: &str) -> Option<(OtpZipPolicy, ArchiveStats)> {
+    let mut lines = text.lines();
+    let policy = OtpZipPolicy::parse(Some(OsStr::new(lines.next()?))).ok()?;
+    let parse_method = |line: &str| -> Option<MethodStats> {
+        let mut parts = line.split('\t');
+        let stats = MethodStats {
+            entries: parts.next()?.parse().ok()?,
+            compressed_bytes: parts.next()?.parse().ok()?,
+            uncompressed_bytes: parts.next()?.parse().ok()?,
+        };
+        parts.next().is_none().then_some(stats)
+    };
+    let stored = parse_method(lines.next()?)?;
+    let deflated = parse_method(lines.next()?)?;
+    if lines.next().is_some() {
+        return None;
+    }
+    Some((policy, ArchiveStats { stored, deflated }))
+}
+
+/// Write `bytes` to `path` only if the content differs, to avoid touching the
+/// file's mtime (and thus a needless `include_bytes!` recompile) when nothing
+/// changed. Changed content is staged beside the destination and renamed, so a
+/// failed write never leaves a truncated file at `path`. Returns `true` when
+/// the file was written.
+pub(crate) fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+        && std::fs::read(path).ok().as_deref() == Some(bytes)
+    {
+        return false;
+    }
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".tmp");
+    let staged = PathBuf::from(staged);
+    std::fs::write(&staged, bytes).expect("write build output");
+    std::fs::rename(&staged, path).expect("publish build output");
+    true
+}
+
+/// Remove `path`, tolerating only its absence.
+pub(crate) fn remove_if_present(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!(
+            "dreamvm-embedded-bundles: cannot remove stale build output {}: {error}",
+            path.display()
+        ),
+    }
+}
+
+/// Resolve a path against the current directory (the crate directory in a
+/// build script) so it stays valid after a child changes directory.
+pub(crate) fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Captured result of [`run_bounded`].
+pub(crate) struct BoundedRun {
+    /// The exit status, or `None` when the child outlived the limit and was killed.
+    pub(crate) status: Option<std::process::ExitStatus>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+/// Run `cmd` to completion within `limit` in total, child exit and output
+/// draining included. A descendant that keeps the pipes open after the child
+/// exits cannot extend the run: whatever was captured by the limit is returned.
+/// A pipe read error is appended to its stream as text. When waiting on the
+/// child fails the child is killed and reaped before the error is returned.
+pub(crate) fn run_bounded(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<BoundedRun> {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn drain<R: Read + Send + 'static>(
+        mut pipe: R,
+        is_stderr: bool,
+        tx: mpsc::Sender<(bool, Vec<u8>)>,
+    ) {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send((is_stderr, buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send((is_stderr, format!("\n[read error: {error}]").into()));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (tx, rx) = mpsc::channel();
+    drain(
+        child.stdout.take().expect("piped stdout"),
+        false,
+        tx.clone(),
+    );
+    drain(child.stderr.take().expect("piped stderr"), true, tx);
+
+    let deadline = Instant::now() + limit;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut status = None;
+    let mut pipes_open = true;
+    let mut take = |(is_stderr, chunk): (bool, Vec<u8>)| {
+        if is_stderr { &mut stderr } else { &mut stdout }.extend_from_slice(&chunk);
+    };
+    while Instant::now() < deadline && (status.is_none() || pipes_open) {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(done) => status = done,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(chunk) => take(chunk),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => pipes_open = false,
+        }
+    }
+    if status.is_none() {
+        status = child.try_wait().unwrap_or(None);
+    }
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    while let Ok(chunk) = rx.try_recv() {
+        take(chunk);
+    }
+    Ok(BoundedRun {
+        status,
+        stdout,
+        stderr,
+    })
 }

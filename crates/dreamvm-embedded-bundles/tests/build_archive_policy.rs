@@ -12,6 +12,7 @@ use build_support::{
     ElixirZipPolicy, OtpZipPolicy, archive_stamp, choose_elixir_root, elixir_version_matches_pin,
     inspect_archive, pack_tree,
 };
+use std::time::{Duration, Instant};
 
 fn write(path: &Path, bytes: &[u8]) {
     std::fs::create_dir_all(path.parent().expect("fixture file has a parent")).unwrap();
@@ -162,17 +163,12 @@ fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() 
     let licenses = tempfile::tempdir().unwrap();
     write(&licenses.path().join("LICENSE"), b"repo license");
     write(&licenses.path().join("NOTICE"), b"repo notice");
+    let licenses = build_support::read_licenses(licenses.path()).unwrap();
 
-    let deflated = pack_tree(
-        fixture.path(),
-        licenses.path(),
-        "otp",
-        OtpZipPolicy::Deflated,
-    )
-    .unwrap();
+    let deflated = pack_tree(fixture.path(), &licenses, "otp", OtpZipPolicy::Deflated).unwrap();
     let hybrid = pack_tree(
         fixture.path(),
-        licenses.path(),
+        &licenses,
         "otp",
         OtpZipPolicy::BootBeamsStored,
     )
@@ -181,7 +177,7 @@ fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() 
         hybrid,
         pack_tree(
             fixture.path(),
-            licenses.path(),
+            &licenses,
             "otp",
             OtpZipPolicy::BootBeamsStored
         )
@@ -286,13 +282,7 @@ fn hybrid_stores_exact_script_primload_set_and_preserves_every_byte_and_order() 
 fn hybrid_refuses_a_script_and_installation_mismatch() {
     let fixture = fixture();
     std::fs::remove_file(fixture.path().join("lib/stdlib-dynamic/ebin/gamma.beam")).unwrap();
-    let error = pack_tree(
-        fixture.path(),
-        Path::new("/missing-licenses"),
-        "otp",
-        OtpZipPolicy::BootBeamsStored,
-    )
-    .unwrap_err();
+    let error = pack_tree(fixture.path(), &[], "otp", OtpZipPolicy::BootBeamsStored).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("missing files"));
 }
@@ -300,13 +290,7 @@ fn hybrid_refuses_a_script_and_installation_mismatch() {
 #[test]
 fn configured_prepacked_archive_is_validated_without_repacking() {
     let fixture = fixture();
-    let bytes = pack_tree(
-        fixture.path(),
-        Path::new("/missing-licenses"),
-        "otp",
-        OtpZipPolicy::BootBeamsStored,
-    )
-    .unwrap();
+    let bytes = pack_tree(fixture.path(), &[], "otp", OtpZipPolicy::BootBeamsStored).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("prepacked.zip");
     write(&path, &bytes);
@@ -330,24 +314,14 @@ fn elixir_ebin_stored_policy_stores_ebin_beams_and_apps_only() {
     );
     write(&root.join("lib/elixir/ebin/elixir.app"), b"elixir app");
     write(&root.join("lib/elixir/priv/unicode.txt"), b"priv data");
-    let deflated = build_support::pack_elixir_tree(
-        root,
-        Path::new("/missing-licenses"),
-        "elixir",
-        ElixirZipPolicy::Deflated,
-    )
-    .unwrap();
+    let deflated =
+        build_support::pack_elixir_tree(root, &[], "elixir", ElixirZipPolicy::Deflated).unwrap();
     assert_eq!(
         build_support::classify_elixir_archive_policy(&deflated).unwrap(),
         ElixirZipPolicy::Deflated
     );
-    let stored_zip = build_support::pack_elixir_tree(
-        root,
-        Path::new("/missing-licenses"),
-        "elixir",
-        ElixirZipPolicy::EbinStored,
-    )
-    .unwrap();
+    let stored_zip =
+        build_support::pack_elixir_tree(root, &[], "elixir", ElixirZipPolicy::EbinStored).unwrap();
     assert_eq!(
         build_support::classify_elixir_archive_policy(&stored_zip).unwrap(),
         ElixirZipPolicy::EbinStored
@@ -358,13 +332,7 @@ fn elixir_ebin_stored_policy_stores_ebin_beams_and_apps_only() {
 #[test]
 fn configured_archive_rejects_a_wrong_stored_set() {
     let fixture = fixture();
-    let deflated = pack_tree(
-        fixture.path(),
-        Path::new("/missing-licenses"),
-        "otp",
-        OtpZipPolicy::Deflated,
-    )
-    .unwrap();
+    let deflated = pack_tree(fixture.path(), &[], "otp", OtpZipPolicy::Deflated).unwrap();
     let wrong = repack_with_stored(&deflated, &["lib/other-1/ebin/other.beam"]);
     let error = build_support::classify_otp_archive_policy(&wrong).unwrap_err();
     assert!(error.contains("Stored entries do not match"));
@@ -596,4 +564,177 @@ fn exact_mise_elixir_pin_outranks_a_same_version_path_install() {
         choose_elixir_root(pin, None, vec![path_old.clone()], version_of),
         Some(path_old)
     );
+}
+
+fn scratch() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+#[test]
+fn license_key_follows_names_and_bytes_not_mtimes() {
+    let dir = scratch();
+    write(&dir.path().join("LICENSE"), b"one");
+    let key = |dir: &Path| build_support::licenses_key(&build_support::read_licenses(dir).unwrap());
+    let before = key(dir.path());
+    write(&dir.path().join("LICENSE"), b"two");
+    assert_ne!(before, key(dir.path()), "edited bytes change the key");
+    write(&dir.path().join("LICENSE"), b"one");
+    assert_eq!(before, key(dir.path()));
+    write(&dir.path().join("NOTICE"), b"one");
+    assert_ne!(before, key(dir.path()), "an added file changes the key");
+    assert!(build_support::read_licenses(&dir.path().join("absent")).is_err());
+}
+
+#[test]
+fn source_hash_reports_unreadable_inputs_and_tracks_the_file_set() {
+    let dir = scratch();
+    write(&dir.path().join("a"), b"a");
+    write(&dir.path().join("b"), b"b");
+    let only_a = build_support::source_hash(dir.path(), &["a"]).unwrap();
+    let both = build_support::source_hash(dir.path(), &["a", "b"]).unwrap();
+    assert_ne!(only_a, both);
+    let error = build_support::source_hash(dir.path(), &["a", "missing"]).unwrap_err();
+    assert!(error.contains("missing"), "{error}");
+}
+
+#[test]
+fn generation_stamp_binds_every_output_and_the_key() {
+    let dir = scratch();
+    let zip = dir.path().join("a.zip");
+    let sha = dir.path().join("a.zip.sha256");
+    let meta = dir.path().join("a.meta");
+    write(&zip, b"zip-one");
+    write(&sha, b"digest-one");
+    write(&meta, b"meta-one");
+    let outputs = [zip.as_path(), sha.as_path(), meta.as_path()];
+    let stamp = build_support::generation_stamp("key\n", &outputs).unwrap();
+    assert_eq!(
+        stamp,
+        build_support::generation_stamp("key\n", &outputs).unwrap()
+    );
+    assert_ne!(
+        stamp,
+        build_support::generation_stamp("other\n", &outputs).unwrap()
+    );
+    // A zip and digest pair copied from another build.
+    write(&zip, b"zip-two");
+    write(&sha, b"digest-two");
+    assert_ne!(
+        stamp,
+        build_support::generation_stamp("key\n", &outputs).unwrap()
+    );
+    write(&zip, b"zip-one");
+    write(&sha, b"digest-one");
+    assert_eq!(
+        stamp,
+        build_support::generation_stamp("key\n", &outputs).unwrap()
+    );
+    // An edited metadata sidecar.
+    write(&meta, b"meta-edited");
+    assert_ne!(
+        stamp,
+        build_support::generation_stamp("key\n", &outputs).unwrap()
+    );
+    std::fs::remove_file(&meta).unwrap();
+    assert!(build_support::generation_stamp("key\n", &outputs).is_none());
+}
+
+#[test]
+fn otp_meta_rejects_extra_columns_and_rows() {
+    let good = "deflated\n1\t2\t3\n4\t5\t6\n";
+    let (policy, stats) = build_support::parse_otp_meta(good).unwrap();
+    assert_eq!(policy, OtpZipPolicy::Deflated);
+    assert_eq!(
+        (stats.stored.entries, stats.deflated.uncompressed_bytes),
+        (1, 6)
+    );
+    assert!(build_support::parse_otp_meta("deflated\n1\t2\t3\t9\n4\t5\t6\n").is_none());
+    assert!(build_support::parse_otp_meta(&format!("{good}7\t8\t9\n")).is_none());
+    assert!(build_support::parse_otp_meta("deflated\n1\t2\n4\t5\t6\n").is_none());
+}
+
+#[test]
+fn write_if_changed_replaces_whole_files_and_leaves_no_staging_file() {
+    let dir = scratch();
+    let path = dir.path().join("out.bin");
+    assert!(build_support::write_if_changed(&path, b"first"));
+    assert!(!build_support::write_if_changed(&path, b"first"));
+    assert!(build_support::write_if_changed(&path, b"second!"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"second!");
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["out.bin"]);
+}
+
+#[test]
+fn remove_if_present_tolerates_absence_only() {
+    let dir = scratch();
+    let file = dir.path().join("stamp");
+    build_support::remove_if_present(&file);
+    write(&file, b"x");
+    build_support::remove_if_present(&file);
+    assert!(!file.exists());
+    let result = std::panic::catch_unwind(|| {
+        // A directory cannot be removed as a file, so this is not absence.
+        let blocked = tempfile::tempdir().unwrap();
+        build_support::remove_if_present(blocked.path());
+    });
+    assert!(result.is_err());
+}
+
+#[test]
+fn absolute_keeps_a_crate_relative_root_valid() {
+    let resolved = build_support::absolute(Path::new("some/root"));
+    assert!(resolved.is_absolute());
+    assert!(resolved.ends_with("some/root"));
+}
+
+#[cfg(unix)]
+fn shell(script: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", script]);
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounded_captures_output_and_status() {
+    let run = build_support::run_bounded(
+        &mut shell("echo out; echo err >&2; exit 7"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(run.status.unwrap().code(), Some(7));
+    assert_eq!(run.stdout, b"out\n");
+    assert_eq!(run.stderr, b"err\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounded_kills_a_child_that_outlives_the_limit() {
+    let started = Instant::now();
+    let run = build_support::run_bounded(
+        &mut shell("echo partial; exec sleep 30"),
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    assert!(run.status.is_none());
+    assert_eq!(run.stdout, b"partial\n");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounded_does_not_wait_for_a_descendant_holding_the_pipes() {
+    let started = Instant::now();
+    let run = build_support::run_bounded(
+        &mut shell("echo done; sleep 3 & exit 7"),
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    assert_eq!(run.status.unwrap().code(), Some(7));
+    assert_eq!(run.stdout, b"done\n");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }
