@@ -60,6 +60,7 @@ mod dream_socket_recv_reason_diff;
 mod dream_socket_sctp_caps_diff;
 mod dream_socket_sendfile_diff;
 mod dream_socket_sockaddr_ctype_diff;
+mod dream_socket_state_diff;
 mod dream_ssh_client_otp_daemon;
 mod dream_ssh_pubkey_auth_diff;
 mod dream_ssh_tunnel_hostkey_diff;
