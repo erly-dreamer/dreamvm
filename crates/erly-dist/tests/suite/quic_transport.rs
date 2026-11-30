@@ -1283,6 +1283,37 @@ async fn stream0_ticks_net_tick_timeout_and_backpressure_watermark() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_net_ticktime_change_restarts_the_dead_peer_window() {
+    let pki = TempPki::generate();
+    let (mut client_conn, _silent_server) = establish_mtls_pair(&pki).await;
+    // Under the default 60 s window the silent peer would outlive this test.
+    client_conn.set_net_ticktime(Duration::from_millis(120), 4);
+    assert_eq!(client_conn.net_ticktime(), Duration::from_millis(120));
+    assert_eq!(client_conn.tick_intensity(), 4);
+
+    let mut saw_timeout = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !saw_timeout && Instant::now() < deadline {
+        let events = client_conn
+            .poll_with_timeout(Duration::from_millis(50))
+            .await
+            .unwrap();
+        saw_timeout = events.iter().any(|evt| {
+            matches!(
+                evt,
+                DistEvent::Closed {
+                    reason: NodeDownReason::NetTickTimeout
+                }
+            )
+        });
+    }
+    assert!(
+        saw_timeout,
+        "the shortened net_ticktime must apply to the live connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_receiver_300k_reply_precedes_regname_monitor_down_and_exit2() {
     let pki = TempPki::generate();
     let (mut sender_conn, mut receiver_conn) = establish_mtls_pair(&pki).await;

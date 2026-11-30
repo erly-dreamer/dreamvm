@@ -467,20 +467,7 @@ where
         })?
         .map_err(DistTokioError::Read)?;
 
-    // Parse peer NodeName for the accept predicate.
-    let peer_name_parsed = if frame_body.len() >= 15 && frame_body[0] == b'N' {
-        let name_len = u16::from_be_bytes([frame_body[13], frame_body[14]]) as usize;
-        if frame_body.len() >= 15 + name_len {
-            let name_bytes = &frame_body[15..15 + name_len];
-            std::str::from_utf8(name_bytes)
-                .ok()
-                .and_then(|s| NodeName::parse(s).ok())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let peer_name_parsed = crate::send_name_peer(&frame_body);
 
     let decision = match &peer_name_parsed {
         Some(name) => accept_predicate(name),

@@ -202,7 +202,7 @@ pub use error::{AuthStage, CloseReason, CookieResolverError, DistError, Identity
 pub use handshake::{
     AcceptCookieFuture, AcceptCookieResolver, DFLAG_DIST_MANDATORY, Framing, Handshake,
     HandshakeEvent, HandshakeState, MAX_HANDSHAKE_FRAME_LEN, NAMED_MANDATORY_FLAGS,
-    expand_mandatory_25_flag, gen_challenge,
+    expand_mandatory_25_flag, gen_challenge, send_name_peer,
 };
 pub use identity::{HandshakeIdentity, HandshakeRole, PeerInfo};
 pub use message::{

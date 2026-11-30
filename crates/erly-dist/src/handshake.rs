@@ -2203,6 +2203,29 @@ pub fn expand_mandatory_25_flag(flags: u64) -> u64 {
     }
 }
 
+/// The static node name a `send_name` frame body announces, read before the
+/// handshake consumes the frame, so an acceptor can arbitrate a simultaneous
+/// connect from that peer (`dist_util:mark_pending/1`) before feeding it.
+///
+/// `body` is the frame without its length prefix: `'N'`, Flags:u64,
+/// Creation:u32, NameLen:u16, Name. Returns `None` for any other message, a
+/// truncated body, a name that does not parse, or a dynamic-name (`NameMe`)
+/// request, which announces only a host.
+#[must_use]
+pub fn send_name_peer(body: &[u8]) -> Option<NodeName> {
+    let (&tag, fields) = body.split_first()?;
+    if tag != TAG_SEND_NAME {
+        return None;
+    }
+    let flags = u64::from_be_bytes(fields.get(0..8)?.try_into().ok()?);
+    if DFlags::from_bits(flags).contains(DFlag::NameMe) {
+        return None;
+    }
+    let name_len = usize::from(u16::from_be_bytes(fields.get(12..14)?.try_into().ok()?));
+    let name = fields.get(14..14 + name_len)?;
+    NodeName::parse(std::str::from_utf8(name).ok()?).ok()
+}
+
 /// Generate a random u32 challenge value.
 ///
 /// For production use only. Tests use the deterministic constructors below.

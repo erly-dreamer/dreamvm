@@ -11,7 +11,7 @@
 
 use erly_dist::{
     AuthStage, CloseReason, DFlag, DFlags, DistError, Framing, Handshake, HandshakeEvent,
-    HandshakeIdentity, HandshakeRole, HandshakeState,
+    HandshakeIdentity, HandshakeRole, HandshakeState, send_name_peer,
 };
 use erly_symbols::NodeName;
 
@@ -285,6 +285,25 @@ fn encode_send_name_default_flags() {
     assert_eq!(&send_bytes[15..17], &name_len.to_be_bytes(), "name_len");
     // Name
     assert_eq!(&send_bytes[17..], name_bytes, "name bytes");
+}
+
+#[test]
+fn send_name_peer_reads_static_names_only() {
+    let flags = DFlags::default().bits();
+    let send_name = build_send_name(flags, 7, "peer@host");
+    assert_eq!(send_name_peer(&send_name[2..]), Some(node("peer@host")));
+
+    // Truncated name, a non-`send_name` tag, and an empty body announce nothing.
+    assert_eq!(send_name_peer(&send_name[2..send_name.len() - 1]), None);
+    let mut status = send_name[2..].to_vec();
+    status[0] = b's';
+    assert_eq!(send_name_peer(&status), None);
+    assert_eq!(send_name_peer(&[]), None);
+
+    // A dynamic-name request carries only a host.
+    let name_me = DFlags::default().set(DFlag::NameMe).bits();
+    let dynamic = build_send_name(name_me, 0, "host");
+    assert_eq!(send_name_peer(&dynamic[2..]), None);
 }
 
 #[test]
