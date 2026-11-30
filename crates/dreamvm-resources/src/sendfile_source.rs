@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Purpose-specific sendfile input source shared across `dreamvm-bif-file`,
-//! `dreamvm-bif-inet`, and `dreamvm-port`.
+//! Purpose-specific sendfile input source shared across the file and socket BIFs in
+//! `dreamvm-bif-io`.
 
 use std::sync::Arc;
 

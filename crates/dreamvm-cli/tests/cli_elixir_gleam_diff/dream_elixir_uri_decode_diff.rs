@@ -21,10 +21,8 @@
 //! returned `"a%20b"` instead of `"a b"`.
 //!
 //! The standalone `bs_get_tail` opcode already had this fix (the "P0 HTTP/2
-//! fix" in `dreamvm-interp::dispatch::binary::get_tail`); the `bs_match`
-//! command-list form of `get_tail` did not. The `dreamvm-interp` unit test
-//! `bs_match_get_tail_then_read_preserves_position` pins the interp invariant;
-//! this differential pins the end-to-end Elixir-level contract.
+//! fix" in `dreamvm-core-exec`'s `get_tail`); the `bs_match`
+//! command-list form of `get_tail` did not. This differential pins the end-to-end Elixir-level contract.
 //!
 //! ## Why `#[ignore]`
 //!

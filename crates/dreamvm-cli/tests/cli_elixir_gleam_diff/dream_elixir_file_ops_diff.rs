@@ -16,8 +16,7 @@
 //! tuple. DREAM's intercept falls through to `file.beam` for any
 //! non-bare-filename argument, so the real `copy_int` machinery (file-server
 //! open + `prim_file:copy/3`) drives the `{Name, Opts}` form. The
-//! `dispatch_file_bif_copy*_tuple_*` unit tests in `dreamvm-interp` pin that
-//! decision; this differential pins the end-to-end Elixir-level contract.
+//! this differential pins the end-to-end Elixir-level contract.
 //!
 //! ## Encoding discipline
 //!

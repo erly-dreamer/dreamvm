@@ -16,7 +16,7 @@
 //! (process-model/signals parity regression).
 //!
 //! Pre-fix, DREAM's cross-module dispatch (`op_call_ext` in
-//! `dreamvm-interp`) only consulted `process_flag(error_handler, M)` for the
+//! `dreamvm-core-exec`) only consulted `process_flag(error_handler, M)` for the
 //! "module IS loaded but function/arity missing" case. When the target
 //! MODULE itself could not be found on the code path, the D1b autoload hook
 //! (`signal_autoload`) raised `undef` directly, never giving a custom

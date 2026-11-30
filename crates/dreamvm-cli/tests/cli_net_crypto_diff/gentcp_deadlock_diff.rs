@@ -1,7 +1,7 @@
 //! Differential regression for the gen_tcp sustained-load stall (task #32).
 //!
 //! DREAM's `gen_tcp` traps (`send`/`recv`/`accept`/`connect`) run through the
-//! boot-eval driver (`dreamvm-sched` `controllers::boot_executor::drive_until_exit`)
+//! boot-eval driver
 //! when they are issued from an `escript` `main/1` (or `dreamvm erl -noshell
 //! -eval/-run/-s`). On a multi-core host the node boots `+S N` (N>1), and on
 //! `Drained` that driver used to take a blind `std::thread::sleep(10 ms)` poll

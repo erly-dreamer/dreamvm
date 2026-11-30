@@ -4,8 +4,8 @@
 %% and little-endian.
 %%
 %% DREAM's <=64-bit integer field extract/construct takes a u64-register fast
-%% path (dreamvm-term match_context.rs get_integer_u64 / binary_builder.rs
-%% push_u64_*) instead of the arbitrary-precision BigInt accumulator. This
+%% path (`dreamvm-core-heap` bit-syntax matching and construction) instead of
+%% the arbitrary-precision BigInt accumulator. This
 %% fixture drives that path through the interpreter and returns integer-valued
 %% results the differential oracle pins against live OTP 29.0.1 -- the existing
 %% bin_match / bin_construct fixtures only reach 16-bit widths, so this covers

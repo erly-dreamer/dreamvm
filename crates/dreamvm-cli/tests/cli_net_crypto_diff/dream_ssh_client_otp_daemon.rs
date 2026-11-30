@@ -52,7 +52,7 @@
 //!
 //! Three causes were named over this test's life; all three are now closed:
 //!
-//! 1. **The TIMER-park socket-delivery gap** (CLOSED, `dreamvm-sched`):
+//! 1. **The TIMER-park socket-delivery gap** (CLOSED):
 //!    `do_park_until_next_timer` used to select only on `port_table.data_notify()`
 //!    under a `!port_table.is_empty()` gate -- deaf to `socket_delivery_notify`,
 //!    and gen_tcp sockets are resource-based, not ports, so a pure-socket client
@@ -70,7 +70,7 @@
 //!    `{error,{load,not_supported}}`, so `on_load` returned non-`ok` and the
 //!    loader rolled the `crypto` module back (`OnLoadOutcome::Fail`, OTP
 //!    `Keep=false`). A kex that briefly saw the unloaded module produced wrong
-//!    MAC/cipher bytes. Fix: `dreamvm-interp`'s `load_nif/2` intercept reports
+//!    MAC/cipher bytes. Fix: `dreamvm-core-exec`'s `load_nif/2` intercept reports
 //!    `ok` ("already loaded") for `crypto`, like the `bcrypt_nif`/`argon2_nif`
 //!    precedent (DREAM ships native crypto BIFs).
 //!

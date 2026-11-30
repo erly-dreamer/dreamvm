@@ -16,8 +16,8 @@
 //! previously raised a bare `badarg` with no `error_info`, so the same failure
 //! rendered the generic "argument error".
 //!
-//! The fix (dreamvm-interp `bs_create_bin` dispatch + dreamvm-term
-//! `BinaryBuilder`) attaches the `cause` tuple; since DREAM runs OTP's own
+//! The fix (`dreamvm-core-exec`'s `bs_create_bin` dispatch +
+//! `dreamvm-core-heap`'s binary builder) attaches the `cause` tuple; since DREAM runs OTP's own
 //! `erl_erts_errors.beam`, the formatter then produces the message byte-for-
 //! byte with C BEAM. This battery pins that contract across every cause shape:
 //! the segment `Type` atom (integer / binary / float / utf8 / utf16 / utf32),

@@ -43,8 +43,8 @@ use erly_release::config::SysConfig;
 /// tuple, placed after the `kernelProcess(application_controller, ...)`
 /// instruction so the AC's `ets:new(ac_tab, ...)` in `init/2` runs first.
 ///
-/// The value is kept as an [`erly_etf::Term`] so `dreamvm-config` remains free
-/// of `dreamvm-term` in the collection path (conversion to DREAM terms happens
+/// The value is kept as an [`erly_etf::Term`] so config stays free of
+/// `dreamvm-core-heap` terms in the collection path (conversion to DREAM terms happens
 /// inside the boot-wiring layer when constructing the Apply arg list).
 ///
 /// OTP's `application_controller` writes `{{env, App, Key}, Val}` into

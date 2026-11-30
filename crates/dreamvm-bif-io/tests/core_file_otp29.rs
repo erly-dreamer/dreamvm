@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Differential & integration tests for `dreamvm-bif-file::core_file` against pinned OTP.
+//! Differential & integration tests for `dreamvm-bif-io`'s `core_file` against pinned OTP.
 
 use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};

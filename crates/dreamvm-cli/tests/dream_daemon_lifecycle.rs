@@ -101,7 +101,7 @@ fn write_phase60_toml(ebins: &[std::path::PathBuf]) -> support::TempFile {
 /// OTP `application_controller.beam` gen_server via the synthesized
 /// `kernelProcess(application_controller, start, [PackedKernel])` directive
 /// (per `kernel/src/application_controller.erl:198`). The Rust-AC intercept
-/// in `dreamvm-interp` is retired; `application_controller:*` calls fall
+/// is retired; `application_controller:*` calls fall
 /// through to the real OTP gen_server.
 ///
 /// Skipped with a `SKIP:` notice, which `just acceptance` rejects, when the

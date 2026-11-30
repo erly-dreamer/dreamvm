@@ -27,13 +27,12 @@
 //!   * ORDERING (foldl vs foldr accumulation order, sort/usort stability,
 //!     mapfoldl vs mapfoldr, takewhile/dropwhile/splitwith boundaries).
 //!
-//! # Why this lives in `dreamvm`, not `dreamvm-bif-lists`
+//! # Why this lives in `dreamvm`
 //!
 //! HO BIFs dispatch through `HoBifTable::dispatch::<P>`, not `BifTable`.
 //! Calling them requires a `P: BifProcess` that implements `apply_fun`,
 //! which resolves a `FunClosure` backed by loaded bytecode from the
-//! interpreter. Adding that dependency to `dreamvm-bif-lists` would create a
-//! layer-7 -> layer-6 cycle (dreamvm-interp depends on dreamvm-bif-lists).
+//! interpreter.
 //!
 //! The top-level `dreamvm` crate owns the full stack, making it the correct
 //! home for any test that needs both a BIF table and a live interpreter.

@@ -932,9 +932,9 @@ Reduced to a probe that runs on both engines, under
       DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
 
 The hit COUNT column is exact in both cases; only WORDS is short. The cause
-is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
-`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
-which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
+is structural: allocation words are charged by the interpreter's
+construction opcodes (`put_list`, `put_tuple` and their siblings), which are
+DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
 DREAM has no single BEAM heap pointer to read, so a native BIF that builds
 terms in Rust advances nothing.
 
@@ -971,9 +971,9 @@ Reduced to a probe that runs on both engines, under
       DREAM  {call_memory, [{Pid, 1, 0}]}       <- words lost
 
 The hit COUNT column is exact in both cases; only WORDS is short. The cause
-is structural: `ProcessImpl::alloc_words` is bumped by `put_list`,
-`put_tuple` and their siblings in `dreamvm-interp/src/dispatch/data.rs`,
-which is DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
+is structural: allocation words are charged by the interpreter's
+construction opcodes (`put_list`, `put_tuple` and their siblings), which are
+DREAM's stand-in for OTP's `get_allocated_words` reading `htop`.
 DREAM has no single BEAM heap pointer to read, so a native BIF that builds
 terms in Rust advances nothing.
 

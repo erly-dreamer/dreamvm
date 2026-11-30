@@ -42,7 +42,7 @@
 //!
 //! std-only (an `Arc<AtomicBool>` and a `Drop` impl). No Tokio, no async: this
 //! crate stays sans-I/O. The glue that spawns the blocking closure and builds
-//! the guarded trap future lives at the BIF tier (`dreamvm-bif-file`'s
+//! the guarded trap future lives at the BIF tier (`dreamvm-bif-io`'s
 //! `trap_io_cancellable`), where runtime-specific work is permitted.
 
 use std::sync::Arc;

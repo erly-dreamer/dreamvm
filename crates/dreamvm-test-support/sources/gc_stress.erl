@@ -13,7 +13,7 @@
 %% collected at slot end, making a meaningful root set for the GC to
 %% evaluate.
 %%
-%% Only uses instructions supported by dreamvm-interp at v0.2:
+%% Only uses instructions supported by the first interpreter:
 %%   is_eq_exact, is_lt, gc_bif(-), gc_bif(*), gc_bif(+), move,
 %%   call_only (tail call), return.
 %%

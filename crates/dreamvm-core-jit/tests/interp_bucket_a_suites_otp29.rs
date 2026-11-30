@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-//! Bucket-A pure-BEAM (formerly `dreamvm-interp/tests/*.rs`) `.beam` differential suites replayed
+//! Bucket-A pure-BEAM `.beam` differential suites replayed
 //! across BOTH `dreamvm-core-exec` (Interpreter) and `dreamvm-core-jit` (Cranelift JIT)
 //! against the pinned OTP (`ADR 0008`).
 //!
-//! ## Classification of all 42 retired `dreamvm-interp/tests/*.rs` files
+//! ## Classification of the 42 interpreter test files this suite replaced
 //!
 //! - `1` oracle manifest suite already covered in `interp_oracle_dual_engine_otp29.rs`
 //!   (`oracle.rs` -> `429 / 429`).
 //! - `8` internal v1 IR / Wave 4 peripheral-ring BIF suites deferred to Wave 4 re-hosting:
 //!   - `selected_resident_catch_handler.rs`, `native_boundary_observability.rs`: internal
-//!     `dreamvm-interp` / `dreamvm-ir` Rust unit tests (not `.beam` differential suites).
+//!     interpreter and IR Rust unit tests (not `.beam` differential suites).
 //!   - `trace_port_lifecycle.rs`: port-tracer (`open_port`) peripheral ring.
 //!   - `code_coverage.rs`, `code_get_debug_info.rs`, `erl_debugger_breakpoints.rs`,
 //!     `erl_debugger_attach.rs`, `erl_debugger_autohit.rs`: `code:get_coverage`,

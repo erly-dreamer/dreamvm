@@ -5,7 +5,7 @@
 //!
 //! This module implements the resource lifecycle contract over
 //! [`ColdResourceTable`], [`SharedColdResourceTable`], [`HeapMut`], and
-//! [`TurnRead`] without referencing `dreamvm-term`:
+//! [`TurnRead`] without referencing the term layer:
 //!
 //! - [`CoreResource<T>`] wraps a `Send + Sync + 'static` value in a shared,
 //!   closeable allocation that tracks live counts via [`NifResource`] and
@@ -1142,7 +1142,7 @@ enum Voucher {
 }
 
 /// Typed, reference-counted resource handle backed by `dreamvm-core-heap`'s
-/// [`ColdResourceTable`] (`HDR_COLD_HANDLE`) with zero `dreamvm-term` dependency.
+/// [`ColdResourceTable`] (`HDR_COLD_HANDLE`) with no term-layer dependency.
 ///
 /// Encoding one resource into a [`SharedColdResourceTable`] yields the same BEAM
 /// term every time while the resource lives there: while a handle exists, or

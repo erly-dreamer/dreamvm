@@ -1,6 +1,6 @@
 %% Trace-events fixture.
 %%
-%% Used by dreamvm-sched trace-hook integration tests to exercise the
+%% Used by trace-hook integration tests to exercise the
 %% return_to, send, recv, spawn, exit, and gc event emission paths.
 %%
 %% OTP source citations:

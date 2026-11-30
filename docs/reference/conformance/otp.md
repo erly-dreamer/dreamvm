@@ -663,8 +663,7 @@ wedged.
 
 Same signature as `efile_SUITE`: the recorded detail is
 `render_process_snapshot` output, reachable only from `DriveOutcome::Wedged` in
-`crates/dreamvm-sched/src/controllers/boot_executor.rs`, so the escript driver
-gave up on a drained run queue and exited non-zero. Every process is
+the escript boot driver, so the driver gave up on a drained run queue and exited non-zero. Every process is
 `status=Waiting`, `test_server_sup:timetrap/4` among them - a bare
 `receive after` in OTP-29.0.5, so a pending timer was the only thing left that
 could move the node. The runner was stalled in `shell_SUITE:t0/2` under
@@ -10810,7 +10809,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_send_and_recv_sctp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10826,7 +10825,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_send_and_recv_tcp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10842,7 +10841,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_send_and_recv_tcp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10858,7 +10857,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_send_and_recv_tcpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10874,7 +10873,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10890,7 +10889,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_sendmsg_and_recvmsg_sctp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10906,7 +10905,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10922,7 +10921,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10938,7 +10937,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_large_sendmsg_and_recvmsg_tcpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10954,7 +10953,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_send_and_recv_sctp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10970,7 +10969,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_send_and_recv_sctp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -10986,7 +10985,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_send_and_recv_tcp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11002,7 +11001,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_send_and_recv_tcp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11018,7 +11017,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_send_and_recv_tcpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11034,7 +11033,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11050,7 +11049,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_sctp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11066,7 +11065,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11082,7 +11081,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11098,7 +11097,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_tcpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11114,7 +11113,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11130,7 +11129,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11146,7 +11145,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendmsg_and_recvmsg_udpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11162,7 +11161,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendto_and_recvfrom_udp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11178,7 +11177,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendto_and_recvfrom_udp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11194,7 +11193,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_medium_sendto_and_recvfrom_udpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11210,7 +11209,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_send_and_recv_sctp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11226,7 +11225,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_send_and_recv_sctp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11242,7 +11241,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_send_and_recv_tcp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11258,7 +11257,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_send_and_recv_tcp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11274,7 +11273,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_send_and_recv_tcpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11290,7 +11289,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11306,7 +11305,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_sctp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11322,7 +11321,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11338,7 +11337,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11354,7 +11353,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_tcpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11370,7 +11369,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11386,7 +11385,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_udp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11402,7 +11401,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendmsg_and_recvmsg_udpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11418,7 +11417,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendto_and_recvfrom_udp4`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11434,7 +11433,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendto_and_recvfrom_udp6`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11450,7 +11449,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_ping_pong_small_sendto_and_recvfrom_udpL`** - ADDRESS. The ping-pong families do not complete a round trip within their timetrap.
 DREAM reports `{timeout, [{socket_test_evaluator, await_finish, _}]}` for 41
@@ -11466,7 +11465,7 @@ ADDRESS, not yet isolated. Both engines ran all 73 cases, so unlike the
 previous recording this is a comparison rather than an unfinished run. What
 made the suite runnable was the boot driver no longer waiting out a poll
 interval for cross-scheduler signals, which is what truncated it after six
-lines of `suite.log`; `dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` pins that. These
+lines of `suite.log`. These
 verdicts are what the completed run reports, not a carried-over guess.
 - **`traffic_send_and_recv_chunks_sctp4`** - ADDRESS. The peer node never starts: DREAM skips these with `{node_start, exit,
 timeout}` where OTP runs them. The chunk families are the only cases in this

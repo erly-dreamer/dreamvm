@@ -6,7 +6,7 @@
 %% OTP 28 rarely emits standalone trim (it prefers move_trim and call_last
 %% for tail-call paths). This fixture exercises allocate/deallocate in a
 %% non-trivial call graph; the trim opcode itself is covered by a
-%% constructed-IR unit test in dreamvm-interp.
+%% constructed-IR unit test.
 -module(trim_test).
 -export([f/2]).
 

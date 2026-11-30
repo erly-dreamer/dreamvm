@@ -5,7 +5,7 @@
 %% directives in order, with `trap_exit = true` so a linked-process exit
 %% during boot becomes an EXIT message rather than killing the driver.
 %%
-%% The DREAM `BootExecutor` (in `dreamvm-sched`) used to walk the script
+%% DREAM's former Rust `BootExecutor` used to walk the script
 %% in Rust and spawn a fresh process per `apply` directive. That
 %% diverged from OTP's "apply inline on do_boot" semantics in two
 %% observable ways: `self()` was different per apply, and `trap_exit`

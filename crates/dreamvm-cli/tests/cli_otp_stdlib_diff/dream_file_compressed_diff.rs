@@ -15,7 +15,7 @@
 //! DREAM has no efile driver: the transparent gzip is NOT a DREAM-native
 //! intercept. It works because DREAM auto-loads OTP's own `raw_file_io_*`
 //! bytecode and serves it with two native surfaces -- the `prim_file:*` handle
-//! BIFs (the raw, uncompressed device in `dreamvm-bif-file`) and the streaming
+//! BIFs (the raw, uncompressed device in `dreamvm-bif-io`) and the streaming
 //! `zlib:*` port API (`open/0`, `inflateInit/1,2,3`, `inflate/2,3`,
 //! `inflateReset/1`, `safeInflate/2`, `deflateInit/1,2,6`, `deflate/2,3`,
 //! `deflateEnd/1` in `dreamvm-bif-stdlib::zlib_mod`). Before the streaming

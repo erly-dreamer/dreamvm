@@ -59,7 +59,7 @@ debugger_loop(Parent) ->
 
 %% breakpoint/3 error taxonomy: a line breakpoint on a NOT-LOADED module fails
 %% with {error, {badkey, Module}} (OTP erl_debugger.c:359-368). Exercised by the
-%% dreamvm-interp erl_debugger_autohit test; no debugger registration required
+%% erl_debugger_autohit test; no debugger registration required
 %% (the module-code check precedes it).
 badkey() ->
     erl_debugger:breakpoint(no_such_module_xyzzy, 5, true).

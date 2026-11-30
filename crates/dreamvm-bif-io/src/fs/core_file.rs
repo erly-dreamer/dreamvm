@@ -5947,7 +5947,7 @@ declare_core_file_bifs!(
     ),
 );
 
-/// Retains `dreamvm-bif-file`'s `CoreBifRegistration` inventory slice across static linking.
+/// Retains this crate's `CoreBifRegistration` inventory slice across static linking.
 #[doc(hidden)]
 #[must_use]
 pub const fn core_bif_link_anchor() -> usize {

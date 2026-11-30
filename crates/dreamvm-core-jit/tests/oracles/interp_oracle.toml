@@ -1379,7 +1379,7 @@ expected_value = "integer"
 # it. The fixture is committed (verified against OTP 28.3 -> timed_out) but has
 # no oracle entry yet: DREAM's scheduler hits scheduler_drain_without_entry_exit
 # on an otherwise-idle single process whose only wakeup is a timer (the known
-# limitation documented in dreamvm-sched -- a timer aimed at an idle system
+# limitation of the scheduler in `dreamvm-core-exec` -- a timer aimed at an idle system
 # does not fire because nothing keeps the scheduler spinning). poll/0 (message
 # already present) is exercised above; this blocking path is the gap F-0005
 # names. See the surfaced-gap note in the implementation report.
@@ -2466,7 +2466,7 @@ expected_value = "<<129,5>>"
 # erts_bs_put_utf16 / erts_bs_put_utf32 (utf segments).
 #
 # H1 FIXED: DREAM's f64->f16 conversion
-# (dreamvm-term::binary_builder::f64_to_f16_bits) now rounds-to-nearest, ties-
+# (`dreamvm-core-heap`'s `f64_to_f16_bits`) now rounds-to-nearest, ties-
 # to-even (it ports OTP's `f32_to_f16`, erl_bits.c lines 426-492, via the
 # f64->f32->f16 hop OTP uses). float16(3) now yields <<60,2>> like OTP, so the
 # `known_divergence` marker is gone and this is a normal passing match. All five
@@ -2773,7 +2773,7 @@ expected_value = "<<13,14>>"
 # ---------------------------------------------------------------------------
 
 # `scheduled = true`: the maps HO BIF table is wired into the process context
-# only on the scheduler path (dreamvm-sched), so the fun-Order routing needs the
+# only on the scheduler path (`dreamvm-core-exec`), so the fun-Order routing needs the
 # multi-process driver. A plain call_function has no HO tables in scope.
 
 [[entries]]

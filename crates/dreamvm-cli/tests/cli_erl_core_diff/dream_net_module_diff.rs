@@ -31,7 +31,7 @@
 //! DREAM's `~p` prints small-map keys in term-sorted order; OTP prints them in
 //! its internal flatmap order (e.g. a `sockaddr` map is `#{port,addr,family}` in
 //! OTP but `#{addr,family,port}` in DREAM). That is a pre-existing, systemic
-//! term-printer divergence in the shared `dreamvm-term`/`io` layer -- NOT in the
+//! term-printer divergence in the shared `dreamvm-core-heap`/`io` layer -- NOT in the
 //! `prim_net` host under test, and out of this crate's scope. The two maps are
 //! semantically equal. To validate the `net` surface (keys, values, and list
 //! order/content) without tripping over that orthogonal printer difference, the

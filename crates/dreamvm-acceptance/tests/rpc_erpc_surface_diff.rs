@@ -55,7 +55,7 @@
 //! `error:badarg` where C BEAM runs the fun: the wire-decoded closure carries a
 //! placeholder function atom and the `u32::MAX` "resolve at call time" label
 //! sentinel, and DREAM never resolved it back to its loaded-module lambda.
-//! `dreamvm-interp` now resolves a wire-decoded local fun against the loaded
+//! `dreamvm-core-exec` now resolves a wire-decoded local fun against the loaded
 //! module's `FunT` lambda table before apply (OTP's
 //! `erts_fun_entry_get_or_make_stub`), so the `erpc_call_fun` and the
 //! `erpc_mc_{ok,error,exit,throw}` probes match C BEAM and are part of the
@@ -100,7 +100,7 @@ const DRIVER_MODULE: &str = "rpc_sweep_drv";
 /// Probe keys exercising the remote apply of a WIRE-DECODED fun
 /// (`erpc:call(Peer, Fun)` and the single-node `erpc:multicall([Peer], Fun)`
 /// variants). These USED to diverge -- applying a wire-decoded `NewFun` on the
-/// remote raised `badarg` -- but `dreamvm-interp` now resolves the decoded fun
+/// remote raised `badarg` -- but `dreamvm-core-exec` now resolves the decoded fun
 /// against its loaded-module lambda, so they MATCH C BEAM and are part of the
 /// STRICT diff. Kept as a named group so the test can assert they are present
 /// in both outputs (the fix-landed presence guard).
