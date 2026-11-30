@@ -349,9 +349,26 @@ struct BeamActorCell {
     pre_ready_env_ids: Vec<(ChainId, u64)>,
     forwarding: ForwardingBuffer<GrainEnvelope>,
     freeze_done_tokens: HashMap<u64, ReplyResponder>,
+    /// Where a live handoff of this activation's grain stands.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    handoff: HandoffStage,
     #[cfg(all(feature = "cluster", feature = "tokio"))]
     handoff_tokens:
         HashMap<u64, tokio::sync::oneshot::Sender<Result<BeamFrozenHandoff, GrainError>>>,
+}
+
+/// Where a live handoff of an activation's grain to another node stands.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandoffStage {
+    None,
+    /// Frozen until the target installs the grain or the handoff fails: the activation
+    /// still owns its grain, though its process may have exited, and the mail that reaches
+    /// it waits in its buffer for the outcome.
+    InFlight,
+    /// The handoff ended and the activation stopped. Calls that reach it are refused as
+    /// never accepted, and casts are dispatched again.
+    Ended,
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -400,6 +417,22 @@ impl BeamGrainActor {
         }
         let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
         cell.stopped_with.is_none() && cell.forwarding.stub_reply().is_none()
+    }
+
+    /// Whether a live handoff of this activation's grain is in flight: the activation keeps
+    /// the grain, and its mail, until the handoff's outcome, even after its process exits.
+    pub(crate) fn hands_off_now(&self) -> bool {
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        {
+            let cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            !self.zombie_killed.load(Ordering::Acquire)
+                && cell.stopped_with.is_none()
+                && cell.handoff == HandoffStage::InFlight
+        }
+        #[cfg(not(all(feature = "cluster", feature = "tokio")))]
+        {
+            false
+        }
     }
 
     /// Whether this activation runs turns itself right now: it owns its grain and is not
@@ -1462,6 +1495,8 @@ fn spawn_beam_grain_actor_process(
             forwarding: ForwardingBuffer::new(),
             freeze_done_tokens: HashMap::new(),
             #[cfg(all(feature = "cluster", feature = "tokio"))]
+            handoff: HandoffStage::None,
+            #[cfg(all(feature = "cluster", feature = "tokio"))]
             handoff_tokens: HashMap::new(),
         }),
         cursor: Mutex::new(cursor),
@@ -1623,7 +1658,7 @@ impl GrainHost {
         // The live resident, after retiring one that can no longer take turns.
         let live_resident = |residents: &mut HashMap<GrainKey, Arc<BeamGrainActor>>| {
             let existing = residents.get(key)?;
-            if dir.is_alive(existing.pid) && existing.owns_grain() {
+            if (dir.is_alive(existing.pid) && existing.owns_grain()) || existing.hands_off_now() {
                 return Some(Arc::clone(existing));
             }
             residents.remove(key);
@@ -1839,6 +1874,13 @@ impl GrainHost {
                 });
                 let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
                 if cell.stopped_with.is_some() {
+                    // A cast that resolved this activation before its grain moved goes on to
+                    // wherever the grain runs now.
+                    #[cfg(all(feature = "cluster", feature = "tokio"))]
+                    if cell.handoff == HandoffStage::Ended {
+                        drop(cell);
+                        let _ = self.dispatch_polyglot_cast(&actor.key, Some(cid), payload);
+                    }
                     return;
                 }
                 if cell.forwarding.stub_reply().is_some() {
@@ -2040,6 +2082,7 @@ impl GrainHost {
         {
             let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
             cell.forwarding.begin_freeze();
+            cell.handoff = HandoffStage::InFlight;
             cell.handoff_tokens.insert(h_tok, tx);
         }
         let mut owner = RegionOwner::with_capacity(8, 0);
@@ -2060,6 +2103,72 @@ impl GrainHost {
         if let Some((atoms, dir, _, nodes)) = self.beam.vm_handles() {
             abort_beam_actor_as_zombie(self, actor, &atoms, &dir, &nodes, err);
         }
+    }
+
+    /// End the live handoff of `actor`'s grain, whatever its outcome: the activation stops
+    /// and leaves the resident map, and the mail that reached it during the handoff is
+    /// dispatched again, in arrival order, to the grain's new owner or, after a failed
+    /// handoff, to a new activation here.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    pub(crate) fn end_beam_handoff(self: &Arc<Self>, actor: &BeamGrainActor) {
+        let (held, waiting_passivations) = {
+            let mut cell = actor.cell.lock().unwrap_or_else(PoisonError::into_inner);
+            cell.handoff = HandoffStage::Ended;
+            cell.stopped_with.get_or_insert(GrainError::GrainNotFound);
+            (
+                cell.forwarding.drain_stub_queue(),
+                core::mem::take(&mut cell.freeze_done_tokens),
+            )
+        };
+        self.beam.unregister_actor(actor);
+        // The grain no longer runs here.
+        for done in waiting_passivations.into_values() {
+            done.resolve(Ok(Vec::new()));
+        }
+        self.dispatch_beam_mail_again(&actor.key, held);
+    }
+
+    /// Dispatch `mail`, which reached an activation of `key` that no longer serves it, as
+    /// new calls, casts, and reminder deliveries of `key`. One task dispatches it in order,
+    /// each call answered before the next envelope goes.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn dispatch_beam_mail_again(self: &Arc<Self>, key: &GrainKey, mail: Vec<GrainEnvelope>) {
+        if mail.is_empty() {
+            return;
+        }
+        let Some(rt) = self.tokio_handle_opt() else {
+            for env in mail {
+                fail_grain_envelope(env, &GrainError::GrainNotFound);
+            }
+            return;
+        };
+        let host = Arc::clone(self);
+        let key = key.clone();
+        rt.spawn(async move {
+            for env in mail {
+                match env {
+                    GrainEnvelope::Call {
+                        chain_id,
+                        request_id,
+                        payload,
+                        reply,
+                    } => reply.resolve(
+                        host.dispatch_polyglot_async_call(
+                            &key,
+                            Some(chain_id),
+                            request_id,
+                            payload,
+                        )
+                        .await,
+                    ),
+                    GrainEnvelope::Cast { chain_id, payload } => {
+                        // A cast has no caller left to tell about a failed dispatch.
+                        let _ = host.dispatch_polyglot_cast(&key, chain_id, payload);
+                    }
+                    other => fail_grain_envelope(other, &GrainError::GrainNotFound),
+                }
+            }
+        });
     }
 
     /// Start the BEAM actor for a grain teleported here. The caller publishes it as the
@@ -7093,14 +7202,13 @@ fn impl_actor_complete_handoff_freeze<'call>(
         }
         envs.extend(cell.forwarding.drain_stub_queue());
         cell.restore_main_state();
-        // Mail that reaches this activation from here on was not taken with its state:
-        // it is refused as never accepted, and the caller resolves the grain again.
-        cell.stopped_with = Some(GrainError::GrainNotFound);
+        // Mail that reaches this activation from here on waits in its buffer until the
+        // handoff ends, and then goes wherever the grain runs.
         (tx, cell.state.clone(), envs)
     };
 
-    host.beam.unregister_actor(&actor);
-
+    // The activation keeps its grain until the migration ends the handoff, which it
+    // does here when the frozen state cannot reach the migration.
     if let Some(tx) = tx_opt {
         let res = (|| -> Result<BeamFrozenHandoff, GrainError> {
             let slab = state_slab
@@ -7166,12 +7274,14 @@ fn impl_actor_complete_handoff_freeze<'call>(
             for env in drained {
                 fail_grain_envelope(env, &err);
             }
+            host.end_beam_handoff(&actor);
         }
     } else {
         let err = GrainError::HandoffFailed("BEAM grain handoff abandoned".into());
         for env in all_drained {
             fail_grain_envelope(env, &err);
         }
+        host.end_beam_handoff(&actor);
     }
     env.ret_atom_str("ok")
 }

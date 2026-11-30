@@ -11533,6 +11533,8 @@ impl GrainHost {
                         w.resolve(Err(handoff_err.clone()));
                     }
                 }
+                // Mail held during the handoff goes to the activation that replaces it here.
+                self.end_beam_handoff(beam_actor);
                 return Err(handoff_err);
             }
         };
@@ -11551,6 +11553,8 @@ impl GrainHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key.clone(), move_hint);
+        // With the move published, mail held during the handoff goes to the new owner.
+        self.end_beam_handoff(beam_actor);
 
         Ok(final_res)
     }
@@ -12959,10 +12963,11 @@ mod beam_handoff_tests {
 
     const PROBE: &str = r#"
 -module(handoff_probe).
--export([activate/2, handle_call/3, run/0]).
+-export([activate/2, handle_call/3, handle_cast/2, run/0]).
 
 activate(_Id, _Restored) -> {ok, 0}.
 handle_call(get, _From, S) -> {reply, S}.
+handle_cast(inc, S) -> {noreply, S + 1}.
 
 run() ->
     ok = dreamvm_grain:register_type(handoff_probe, #{durability => none}),
@@ -12970,10 +12975,37 @@ run() ->
     ok.
 "#;
 
-    /// Mail that reaches a BEAM activation after it froze for a handoff is refused as never
-    /// accepted, so its caller resolves the grain again instead of waiting forever.
+    /// ETF for the atoms `get` and `inc`.
+    const GET: [u8; 6] = [131, 119, 3, b'g', b'e', b't'];
+    const INC: [u8; 6] = [131, 119, 3, b'i', b'n', b'c'];
+
+    /// ETF for a small non-negative integer.
+    fn etf_int(n: u8) -> Vec<u8> {
+        vec![131, 97, n]
+    }
+
+    fn call(reply_to: ReplyResponder) -> GrainEnvelope {
+        GrainEnvelope::Call {
+            chain_id: ChainId(1),
+            request_id: None,
+            payload: GET.to_vec(),
+            reply: reply_to,
+        }
+    }
+
+    fn cast() -> GrainEnvelope {
+        GrainEnvelope::Cast {
+            chain_id: None,
+            payload: INC.to_vec(),
+        }
+    }
+
+    /// A BEAM activation frozen for a handoff keeps its grain until the handoff ends: no
+    /// second activation starts meanwhile, the mail that reaches it waits and then goes to
+    /// the grain's next activation, and afterwards calls are refused as never accepted while
+    /// casts are dispatched again.
     #[test]
-    fn mail_after_a_handoff_freeze_is_refused() {
+    fn a_handoff_keeps_its_grain_and_mail_until_it_ends() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let src = tmp.path().join("handoff_probe.erl");
         std::fs::write(&src, PROBE).expect("write source");
@@ -13004,43 +13036,64 @@ run() ->
             other => panic!("handoff_probe:run/0 returned {other:?}"),
         }
 
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _in_rt = rt.enter();
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
         let key = GrainKey::from_static("handoff_probe", "k");
         let actor = host
-            .beam
-            .residents
-            .lock()
-            .expect("residents")
-            .get(&key)
-            .cloned()
+            .resolve_or_activate_beam(&key)
             .expect("the grain is resident");
         let frozen = host
             .start_beam_handoff_freeze(&actor)
             .expect("freeze starts");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .expect("runtime");
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), frozen).await })
             .expect("the grain froze in time")
             .expect("the freeze answered")
             .expect("the grain froze");
 
-        // A caller that resolved the activation before it froze delivers its call now.
-        let (reply, slot) = ReplyResponder::new_sync();
-        host.enqueue_envelope_to_beam_actor(
-            &actor,
-            GrainEnvelope::Call {
-                chain_id: ChainId(1),
-                request_id: None,
-                payload: vec![131, 119, 3, b'g', b'e', b't'],
-                reply,
-            },
+        // Its process exits once frozen, yet until the handoff ends the activation still
+        // holds the grain and its mail.
+        host.beam
+            .wait_for_actor_exit(&actor, std::time::Instant::now() + Duration::from_secs(10))
+            .expect("the frozen process exits");
+        let resolved = host.resolve_or_activate_beam(&key).expect("resolve");
+        assert_eq!(
+            resolved.init_token, actor.init_token,
+            "a second activation started during the handoff"
+        );
+        let (first_reply, first) = ReplyResponder::new_sync();
+        let (second_reply, second) = ReplyResponder::new_sync();
+        host.enqueue_envelope_to_beam_actor(&actor, cast());
+        host.enqueue_envelope_to_beam_actor(&actor, call(first_reply));
+        host.enqueue_envelope_to_beam_actor(&actor, cast());
+        host.enqueue_envelope_to_beam_actor(&actor, call(second_reply));
+
+        // A failed handoff: the held mail goes, in order, to the grain's next activation here.
+        host.end_beam_handoff(&actor);
+        assert_eq!(
+            wait_sync_reply(&first, Duration::from_secs(10)),
+            Ok(etf_int(1))
         );
         assert_eq!(
-            wait_sync_reply(&slot, Duration::from_secs(5)),
+            wait_sync_reply(&second, Duration::from_secs(10)),
+            Ok(etf_int(2))
+        );
+
+        // Afterwards a call to the stopped activation is refused as never accepted, and a
+        // cast goes on to the grain's current activation.
+        let (late_reply, late) = ReplyResponder::new_sync();
+        host.enqueue_envelope_to_beam_actor(&actor, call(late_reply));
+        assert_eq!(
+            wait_sync_reply(&late, Duration::from_secs(5)),
             Err(GrainError::GrainNotFound)
         );
+        host.enqueue_envelope_to_beam_actor(&actor, cast());
+        let count = rt.block_on(host.dispatch_polyglot_async_call(&key, None, None, GET.to_vec()));
+        assert_eq!(count, Ok(etf_int(3)));
     }
 }
 

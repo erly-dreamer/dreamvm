@@ -212,6 +212,9 @@ per-message replies.
   fast-lane binary snapshots for eligible pure-data BEAM heaps and portable ETF
   otherwise), forwards concurrent arrivals in strict FIFO order behind
   `HandoffFlushed`, and installs a `GrainMoved` redirect hint on the source node.
+  Until the target installs the grain or the handoff fails, the source keeps
+  ownership of the key: no second activation starts there, and calls and casts
+  that reach it wait and then go, in arrival order, to wherever the grain runs.
 
 ## Synchronous SDK (`SyncGrainSpec`, `SyncGrainCtx`, `SyncGrainRef`)
 
