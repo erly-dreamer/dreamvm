@@ -1503,7 +1503,9 @@ pub struct NativeRecord {
     pub name: Atom,
     /// Whether the native record definition is exported.
     pub is_exported: bool,
-    /// Field names and values in record-definition order.
+    /// Field names and values, in the order the producer wrote them. OTP
+    /// writes definition order; this carrier does not check the fields
+    /// against any record definition.
     pub fields: Vec<(Atom, Term)>,
 }
 

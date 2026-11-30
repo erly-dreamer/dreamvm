@@ -480,7 +480,7 @@ impl<'a> Parser<'a> {
             TokenKind::CharLit(cp) => cp,
             _ => unreachable!(),
         };
-        Ok(integer_from_u32(cp))
+        Ok(integer_from_codepoint(cp))
     }
 
     // -----------------------------------------------------------------------
@@ -2144,14 +2144,14 @@ fn term_from_num_bigint(value: &NumBigInt) -> Term {
     Term::BigInt(BigInt { sign, digits })
 }
 
-/// Convert an unsigned `u32` codepoint into the appropriate integer `Term`.
-fn integer_from_u32(cp: u32) -> Term {
-    if cp <= 255 {
-        Term::SmallInteger(cp as u8)
-    } else if cp <= i32::MAX as u32 {
-        Term::Integer(cp as i32)
-    } else {
-        term_from_i128(cp as i128)
+/// Convert a character or string-literal codepoint into an integer `Term`.
+///
+/// The tokenizer only produces Unicode scalar values (at most `0x10FFFF`),
+/// so every codepoint fits `Term::Integer`.
+fn integer_from_codepoint(cp: u32) -> Term {
+    match u8::try_from(cp) {
+        Ok(byte) => Term::SmallInteger(byte),
+        Err(_) => Term::Integer(i32::try_from(cp).expect("a Unicode scalar value fits i32")),
     }
 }
 
@@ -2188,8 +2188,7 @@ fn parse_float_value(raw: &str, line: u32, col: u32) -> Result<EtfFloat, ParseEr
 ///
 /// Each codepoint maps to the appropriate `Term` variant:
 /// - 0..=255  -> `SmallInteger`
-/// - 256..=i32::MAX -> `Integer`
-/// - above i32 -> `BigInt`
+/// - 256..=0x10FFFF -> `Integer`
 ///
 /// For empty strings, returns `Term::Nil`.
 /// For non-empty strings, returns `Term::List` with a `Nil` tail.
@@ -2199,7 +2198,10 @@ pub(crate) fn codepoints_to_term(codepoints: &[u32]) -> Term {
     if codepoints.is_empty() {
         return Term::Nil;
     }
-    let elements: Vec<Term> = codepoints.iter().map(|&cp| integer_from_u32(cp)).collect();
+    let elements: Vec<Term> = codepoints
+        .iter()
+        .map(|&cp| integer_from_codepoint(cp))
+        .collect();
     Term::List {
         elements,
         tail: Box::new(Term::Nil),
