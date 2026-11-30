@@ -208,11 +208,14 @@ pub fn current_core_socket_registry() -> Arc<CoreSocketRegistry> {
     Arc::clone(&GLOBAL_SOCKET_REGISTRY)
 }
 
-/// Per-socket traffic counters behind the `counters` map of `socket:info/1`.
+/// Per-socket traffic counters behind the `counters` map of `socket:info/1`,
+/// counted where OTP's Unix backend counts them.
 ///
-/// A packet is one logical receive or send: the bytes of a call that had to
-/// wait for readiness part way through count toward the packet the next call
-/// completes, as OTP's `readPkgMaxCnt` and `writePkgMaxCnt` do.
+/// A send packet is one logical send: the bytes of a call that had to wait
+/// for readiness part way through count toward the packet the next call
+/// completes (OTP's `writePkgMaxCnt`). A receive call's bytes are measured
+/// against `read_pkg_max` on their own, and only a call that completes the
+/// receive counts a packet.
 #[derive(Debug, Default)]
 pub struct CoreSocketCounters {
     read_byte: AtomicU64,
@@ -232,8 +235,7 @@ pub struct CoreSocketCounters {
     acc_tries: AtomicU64,
     /// Accepts woken for a connection that was gone again.
     acc_waits: AtomicU64,
-    /// Bytes already moved for the receive or send packet still in progress.
-    read_pkg_partial: AtomicU64,
+    /// Bytes already sent for the send packet still in progress.
     write_pkg_partial: AtomicU64,
 }
 
@@ -241,14 +243,8 @@ fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Adds the in-progress `partial` bytes to a finished packet of `last`
-/// bytes and raises `max` to it. Only a packet that waited has partial bytes,
-/// and only a new maximum stores, so a steady stream adds no atomic writes.
-fn finish_packet(partial: &AtomicU64, max: &AtomicU64, last: u64) {
-    let mut size = last;
-    if partial.load(Ordering::Relaxed) != 0 {
-        size += partial.swap(0, Ordering::Relaxed);
-    }
+/// Raises `max` to `size`; only a new maximum stores.
+fn raise_max(max: &AtomicU64, size: u64) {
     if size > max.load(Ordering::Relaxed) {
         max.fetch_max(size, Ordering::Relaxed);
     }
@@ -263,18 +259,17 @@ impl CoreSocketCounters {
         bump(&self.read_fails);
     }
 
-    /// `bytes` of a receive that continues after waiting for readiness.
+    /// `bytes` of a receive that continues after waiting for readiness
+    /// (OTP `recv_check_partial`).
     fn read_partial(&self, bytes: usize) {
         self.read_byte.fetch_add(bytes as u64, Ordering::Relaxed);
-        self.read_pkg_partial
-            .fetch_add(bytes as u64, Ordering::Relaxed);
+        raise_max(&self.read_pkg_max, bytes as u64);
     }
 
-    /// The final `bytes` of a completed receive.
+    /// The `bytes` of a call that completes a receive.
     fn read_done(&self, bytes: usize) {
-        self.read_byte.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.read_partial(bytes);
         bump(&self.read_pkg);
-        finish_packet(&self.read_pkg_partial, &self.read_pkg_max, bytes as u64);
     }
 
     fn write_tried(&self) {
@@ -292,11 +287,16 @@ impl CoreSocketCounters {
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    /// The final `bytes` of a completed send.
+    /// The final `bytes` of a completed send. Only a packet that waited has
+    /// partial bytes, so a steady stream adds no atomic writes here.
     fn write_done(&self, bytes: usize) {
         self.write_byte.fetch_add(bytes as u64, Ordering::Relaxed);
         bump(&self.write_pkg);
-        finish_packet(&self.write_pkg_partial, &self.write_pkg_max, bytes as u64);
+        let mut size = bytes as u64;
+        if self.write_pkg_partial.load(Ordering::Relaxed) != 0 {
+            size += self.write_pkg_partial.swap(0, Ordering::Relaxed);
+        }
+        raise_max(&self.write_pkg_max, size);
     }
 
     /// One `accept` call and whether it produced a connection, failed, or
@@ -889,7 +889,7 @@ pub struct CoreSocketResource {
     sendfile_source: Mutex<Option<dreamvm_resources::SendfileSource>>,
     /// The process and select handle of a `connect` waiting to complete,
     /// which only that process can cancel (OTP's `connector`).
-    connector: Mutex<Option<(RawWord, u64)>>,
+    connector: Mutex<Option<(RawWord, Option<u64>)>>,
     counters: CoreSocketCounters,
 }
 
@@ -2193,10 +2193,11 @@ impl CoreSocketRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let before = s_guard.len();
-            // A scoped cancel stops only the caller's own armed select.
-            s_guard.retain(|w| {
-                w.select_ref != select_ref || scope.is_some_and(|(_, pid)| w.caller_pid != pid)
-            });
+            // A scoped cancel stops an armed select only when it is the
+            // caller's current request of the stated class.
+            if scope.is_none() || matches!(outcome, CoreRequestCancel::Current) {
+                s_guard.retain(|w| w.select_ref != select_ref);
+            }
             let changed = s_guard.len() != before;
             let mut invalid_waiter = None;
             if let Some(next) = activated
@@ -4308,6 +4309,11 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
         return alloc_error_atom(env.ctx, env.atoms, "eacces");
     }
     let select_ref = parse_select_ref_id(&env.ctx.heap, ref_raw);
+    match pending_connector(&res, env.self_pid) {
+        Some(true) => return finish_connect(env, &res),
+        Some(false) => return alloc_error_atom(env.ctx, env.atoms, "already"),
+        None => {}
+    }
     let conn_res = {
         let guard = res
             .inner
@@ -4328,12 +4334,10 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
                 || e.raw_os_error() == Some(libc::EINPROGRESS) =>
         {
             res.set_write_state(ESOCK_STATE_CONNECTING);
-            if let Some(ref_id) = select_ref {
-                *res.connector
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((env.self_pid, ref_id));
-            }
+            *res.connector
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((env.self_pid, select_ref));
             handle_socket_would_block(
                 env,
                 &res,
@@ -4348,7 +4352,48 @@ pub fn cbif_prim_socket_nif_connect_3<'ctx, 'call, 'vm>(
     }
 }
 
-/// `prim_socket:nif_connect/1` (`(SRef) -> ok | {error, Reason}` finalize nonblocking connect)
+/// Whether a connect is pending on `res`, and if so whether `pid` started
+/// it (OTP's `connectorP`).
+fn pending_connector(res: &CoreSocketResource, pid: RawWord) -> Option<bool> {
+    res.connector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .map(|(connector, _)| connector == pid)
+}
+
+/// Completes the caller's pending connect once its select has fired, as
+/// OTP's `essio_connect` finalize step does.
+fn finish_connect<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    res: &CoreSocketResource,
+) -> BifRet<'call> {
+    res.connector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    res.clear_write_state(ESOCK_STATE_CONNECTING);
+    let checked = {
+        let guard = res
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(sock) = guard.as_ref() else {
+            return alloc_error_atom(env.ctx, env.atoms, "closed");
+        };
+        sock.take_error()
+    };
+    match checked {
+        Ok(None) => {
+            res.set_write_state(ESOCK_STATE_CONNECTED);
+            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
+        }
+        Ok(Some(e)) | Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
+    }
+}
+
+/// `prim_socket:nif_connect/1` (`(SRef) -> ok | {error, Reason}`): finalizes
+/// the caller's pending connect. Without one, as when another process
+/// started it, OTP raises `{invalid, state}`.
 pub fn cbif_prim_socket_nif_connect_1<'ctx, 'call, 'vm>(
     env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
     args: &[BifVal<'call>],
@@ -4360,35 +4405,10 @@ pub fn cbif_prim_socket_nif_connect_1<'ctx, 'call, 'vm>(
         Ok(p) => p,
         Err(ret) => return ret,
     };
-    let guard = res
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(sock) = guard.as_ref() else {
-        return alloc_error_atom(env.ctx, env.atoms, "closed");
-    };
-    // OTP `essio_connect`: only the connecting process may finalize.
-    {
-        let mut connector = res
-            .connector
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if connector.is_some_and(|(pid, _)| pid != env.self_pid) {
-            drop(connector);
-            drop(guard);
-            return raise_invalid_state(env);
-        }
-        *connector = None;
+    if pending_connector(&res, env.self_pid) != Some(true) {
+        return raise_invalid_state(env);
     }
-    res.clear_write_state(ESOCK_STATE_CONNECTING);
-    match sock.take_error() {
-        Ok(None) => {
-            res.set_write_state(ESOCK_STATE_CONNECTED);
-            BifRet::ok(env.ctx.brand_raw(RawWord::atom(ATOM_OK)))
-        }
-        Ok(Some(e)) => alloc_io_error(env.ctx, env.atoms, &e),
-        Err(e) => alloc_io_error(env.ctx, env.atoms, &e),
-    }
+    finish_connect(env, &res)
 }
 
 fn cbif_socket_send_common<'ctx, 'call, 'vm>(
@@ -7502,7 +7522,7 @@ pub fn cbif_prim_socket_nif_cancel_3<'ctx, 'call, 'vm>(
                 .connector
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_if(|connector| *connector == (env.self_pid, ref_id));
+                .take_if(|connector| *connector == (env.self_pid, Some(ref_id)));
             if pending.is_none() {
                 return alloc_error_atom(env.ctx, env.atoms, "not_found");
             }
@@ -11122,13 +11142,16 @@ mod tests {
             assert_eq!(info_counter(env, b, "read_pkg"), 3);
             assert_eq!(info_counter(env, b, "read_pkg_max"), 11);
 
-            // OTP's Unix backend never counts read waits.
+            // OTP's Unix backend never counts read waits, even while a
+            // receive waits.
             let r = env.ctx.heap.alloc_local_ref(7);
             let waiting = nif!(env, cbif_prim_socket_nif_recv_4, [b, zero, zero, r]).unwrap();
             assert_eq!(waiting, atom(env, "select"));
+            let info = nif!(env, cbif_prim_socket_nif_info_1, [b]).unwrap();
+            assert_eq!(map_field(env, info, "num_readers"), Some(RawWord::small(1)));
+            assert_eq!(info_counter(env, b, "read_waits"), 0);
             let recv = atom(env, "recv");
             let _ = nif!(env, cbif_prim_socket_nif_cancel_3, [b, recv, r]);
-            assert_eq!(info_counter(env, b, "read_waits"), 0);
             assert_eq!(info_counter(env, b, "read_tries"), 4);
 
             // The peer's end of stream fails the next receive, and a send
@@ -11311,6 +11334,12 @@ mod tests {
                 nif!(env, cbif_prim_socket_nif_cancel_3, [s, recv, other]),
                 Ok(atom(env, "not_found"))
             );
+            // The receive's own handle cancelled as a send leaves it armed.
+            let send = atom(env, "send");
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_cancel_3, [s, send, r]),
+                Ok(atom(env, "not_found"))
+            );
             assert_eq!(
                 nif!(env, cbif_prim_socket_nif_cancel_3, [s, recv, r]),
                 Ok(RawWord::atom(ATOM_OK))
@@ -11332,7 +11361,7 @@ mod tests {
             let res = reg.get_socket(cold.id()).unwrap();
             let s = alloc_socket_handle_word(env.ctx, &cold);
             res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((env.self_pid, 31));
+            *res.connector.lock().unwrap() = Some((env.self_pid, Some(31)));
             let connecting =
                 || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
 
@@ -11508,7 +11537,7 @@ mod tests {
             let c = alloc_socket_handle_word(env.ctx, &cold);
             let connector = RawWord::small(3);
             res.set_write_state(ESOCK_STATE_CONNECTING);
-            *res.connector.lock().unwrap() = Some((connector, 42));
+            *res.connector.lock().unwrap() = Some((connector, Some(42)));
             let connecting =
                 || res.write_state.load(Ordering::Acquire) & ESOCK_STATE_CONNECTING != 0;
             // Only the connector finalizes its connect.
@@ -11516,8 +11545,33 @@ mod tests {
             assert!(cbif_prim_socket_nif_connect_1(env, &[env.ctx.brand_raw(c)]).is_cold_outcome());
             assert!(dreamvm_core_bif::yielding::take_pending_cold_outcome().is_some());
             assert!(connecting());
-            // The connector's exit forgets its connect.
+            // Connecting again answers another process `already`.
+            let addr = {
+                let pairs = [
+                    (atom(env, "addr"), atom(env, "loopback")),
+                    (atom(env, "family"), atom(env, "inet")),
+                    (atom(env, "port"), RawWord::small(9)),
+                ];
+                alloc_map_from_raw_pairs(env.ctx, &pairs)
+            };
+            let r = env.ctx.heap.alloc_local_ref(43);
+            let got = nif!(env, cbif_prim_socket_nif_connect_3, [c, r, addr]).unwrap();
+            assert_eq!(elems(env, got), [atom(env, "error"), atom(env, "already")]);
+            // The connector's exit forgets its connect, after which there is
+            // nothing to finalize.
             reg.on_process_exit(connector);
+            assert!(!connecting());
+            assert!(res.connector.lock().unwrap().is_none());
+            assert!(cbif_prim_socket_nif_connect_1(env, &[env.ctx.brand_raw(c)]).is_cold_outcome());
+            assert!(dreamvm_core_bif::yielding::take_pending_cold_outcome().is_some());
+            // The connector's own connect call finalizes its pending connect.
+            res.set_write_state(ESOCK_STATE_CONNECTING);
+            *res.connector.lock().unwrap() = Some((env.self_pid, Some(44)));
+            let r = env.ctx.heap.alloc_local_ref(44);
+            assert_eq!(
+                nif!(env, cbif_prim_socket_nif_connect_3, [c, r, addr]),
+                Ok(RawWord::atom(ATOM_OK))
+            );
             assert!(!connecting());
             assert!(res.connector.lock().unwrap().is_none());
         });
@@ -11613,6 +11667,52 @@ mod tests {
             )
             .unwrap();
             assert!(range(env, got));
+        });
+    }
+
+    #[test]
+    fn a_split_receive_measures_each_call_against_the_maximum() {
+        with_socket_env(|env, reg| {
+            let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+            let a = adopt(
+                env,
+                reg,
+                Socket::from(a),
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+            );
+            let b = adopt(
+                env,
+                reg,
+                Socket::from(b),
+                libc::AF_UNIX,
+                libc::SOCK_STREAM,
+                0,
+            );
+            let zero = RawWord::small(0);
+            let send = |env: &mut CoreBifEnv<'_, '_, '_>, bytes: &[u8], ref_id| {
+                let data = alloc_binary_raw(&mut env.ctx.heap, bytes);
+                let r = env.ctx.heap.alloc_local_ref(ref_id);
+                assert_eq!(
+                    nif!(env, cbif_prim_socket_nif_send_4, [a, data, zero, r]),
+                    Ok(RawWord::atom(ATOM_OK))
+                );
+            };
+            send(env, b"abc", 61);
+            let r = env.ctx.heap.alloc_local_ref(62);
+            let five = RawWord::small(5);
+            let got = nif!(env, cbif_prim_socket_nif_recv_4, [b, five, zero, r]).unwrap();
+            assert_eq!(elems(env, got)[0], atom(env, "select"));
+            assert_eq!(info_counter(env, b, "read_pkg_max"), 3);
+            assert_eq!(info_counter(env, b, "read_pkg"), 0);
+            send(env, b"de", 63);
+            let two = RawWord::small(2);
+            let got = nif!(env, cbif_prim_socket_nif_recv_4, [b, two, zero, r]).unwrap();
+            assert_eq!(elems(env, got)[0], RawWord::atom(ATOM_OK));
+            assert_eq!(info_counter(env, b, "read_byte"), 5);
+            assert_eq!(info_counter(env, b, "read_pkg"), 1);
+            assert_eq!(info_counter(env, b, "read_pkg_max"), 3);
         });
     }
 }
