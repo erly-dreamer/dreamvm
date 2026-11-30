@@ -28,7 +28,10 @@ use dreamvm_core_word::{
     ATOM_DOWN, ATOM_OK, ATOM_TRUE, AtomTable, HDR_COLD_HANDLE, HDR_HEAP_BIN, HDR_LOCAL_REF,
     HDR_REFC_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use dreamvm_test::toolchain::OtpInstallation;
+use dreamvm_test::toolchain::{OtpInstallation, output_bounded};
+
+/// Wall bound for one reference `erl -eval` child.
+const ERL_EVAL_WALL: Duration = Duration::from_secs(60);
 
 struct DummyAsyncBody;
 impl AsyncActorBody for DummyAsyncBody {
@@ -39,12 +42,13 @@ impl AsyncActorBody for DummyAsyncBody {
 
 fn run_erl_eval(otp: &OtpInstallation, expr: &str) -> String {
     let erl = otp.executable("erl").expect("erl executable");
-    let out = Command::new(erl)
-        .stdin(Stdio::null())
-        .env("ERL_CRASH_DUMP", "/dev/null")
-        .args(["-noshell", "-eval", expr])
-        .output()
-        .expect("run erl");
+    let out = output_bounded(
+        Command::new(erl)
+            .stdin(Stdio::null())
+            .env("ERL_CRASH_DUMP", "/dev/null")
+            .args(["-noshell", "-eval", expr]),
+        ERL_EVAL_WALL,
+    );
     assert!(
         out.status.success(),
         "erl failed: stdout={} stderr={}",
@@ -92,6 +96,22 @@ fn sockname_port(owner: &RegionOwner, map: RawWord) -> i64 {
         .expect("sockname map has an integer port")
 }
 
+/// The payload of an `{ok, Payload}` result, failing on any other shape such as
+/// `{error, Reason}`.
+fn ok_payload(owner: &RegionOwner, res: RawWord) -> RawWord {
+    owner
+        .with_turn_read(res, |read, root| {
+            assert_eq!(read.tuple_arity(root), Some(2), "expected {{ok, _}}");
+            assert_eq!(
+                read.tuple_element_1based(root, 1).unwrap().as_atom(),
+                Some(ATOM_OK),
+                "expected {{ok, _}}"
+            );
+            read.tuple_element_1based(root, 2).unwrap().raw()
+        })
+        .expect("result is a readable term")
+}
+
 fn read_charlist(heap: &RegionOwner, w: RawWord) -> String {
     let mut cur = w;
     let mut bytes = Vec::new();
@@ -99,7 +119,8 @@ fn read_charlist(heap: &RegionOwner, w: RawWord) -> String {
         let idx = cur.ptr_index();
         let hd = heap.young[idx];
         let tl = heap.young[idx + 1];
-        bytes.push(hd.as_small().unwrap() as u8);
+        let small = hd.as_small().expect("charlist element is a small integer");
+        bytes.push(u8::try_from(small).expect("charlist element is a byte"));
         cur = tl;
     }
     String::from_utf8(bytes).unwrap()
@@ -328,7 +349,7 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            acc_sock = owner.young[r.ptr_index() + 2];
+            acc_sock = ok_payload(&owner, r);
             break;
         }
         assert_ne!(acc_sock, RawWord::NIL);
@@ -379,7 +400,7 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
                 }
-                return owner.young[rr.ptr_index() + 2];
+                return ok_payload(owner, rr);
             }
             panic!("no data arrived");
         };
@@ -832,7 +853,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
-            a_sock = owner.young[r.ptr_index() + 2];
+            a_sock = ok_payload(&owner, r);
             break;
         }
         assert_ne!(a_sock, RawWord::NIL);
@@ -1132,8 +1153,8 @@ fn closed_socket_snapshots_retire_on_gc_across_1000_sockets() {
 
         #[cfg(target_os = "linux")]
         let fds_before = std::fs::read_dir("/proc/self/fd")
-            .map(|it| it.count())
-            .unwrap_or(0);
+            .expect("read /proc/self/fd")
+            .count();
 
         for _ in 0..1_000 {
             let (fault, opened) = call_pid(&mut owner, ("prim_socket", "nif_open", 4), &|ctx| {
@@ -1158,10 +1179,10 @@ fn closed_socket_snapshots_retire_on_gc_across_1000_sockets() {
         }
 
         #[cfg(target_os = "linux")]
-        if fds_before > 0 {
+        {
             let fds_after_close = std::fs::read_dir("/proc/self/fd")
-                .map(|it| it.count())
-                .unwrap_or(0);
+                .expect("read /proc/self/fd")
+                .count();
             assert!(
                 fds_after_close <= fds_before + 4,
                 "OS FDs must close immediately on nif_close (before={fds_before}, after={fds_after_close})"
