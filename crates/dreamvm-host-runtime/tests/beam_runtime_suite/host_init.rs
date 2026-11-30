@@ -238,3 +238,115 @@ stop(_State) ->
         "shutdown should bound at drain_timeout rather than waiting for prep_stop"
     );
 }
+
+const HOST_INIT_PROBE: &str = r#"-module(host_init_probe).
+-export([second_start/0, malformed_boot/0, overlapping_boot/0, stubborn_shutdown/1,
+         stub/2]).
+
+second_start() ->
+    Init = whereis(init),
+    Result = try dreamvm_host_init:start([], []) catch Class:Reason -> {Class, Reason} end,
+    {Result, whereis(init) =:= Init}.
+
+malformed_boot() ->
+    case dreamvm_host_init:boot([not_a_directive]) of
+        {error, {error, function_clause, _Stack}} -> function_clause;
+        Other -> Other
+    end.
+
+overlapping_boot() ->
+    Self = self(),
+    spawn(fun() -> Self ! {first, dreamvm_host_init:boot([{apply, {timer, sleep, [300]}}])} end),
+    timer:sleep(50),
+    Second = dreamvm_host_init:boot([]),
+    First = receive {first, R} -> R after 5000 -> no_reply end,
+    {First, Second}.
+
+stubborn_shutdown(Timeout) ->
+    ok = dreamvm_host_init:boot([{kernel_process, stubborn, {host_init_probe, stub, [stubborn, never]}},
+                                 {kernel_process, slow, {host_init_probe, stub, [slow, 600]}}]),
+    Start = erlang:monotonic_time(millisecond),
+    Result = dreamvm_host_init:shutdown(Timeout),
+    {Result, erlang:monotonic_time(millisecond) - Start}.
+
+%% A kernel process that stops `Delay` ms after init's shutdown request, or never.
+stub(Name, Delay) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+                        register(Name, self()),
+                        Parent ! {Name, up},
+                        receive {'EXIT', _, shutdown} when Delay =/= never -> timer:sleep(Delay) end
+                end),
+    receive {Name, up} -> Pid end.
+"#;
+
+/// A VM whose kernel is already booted, so the probes' boots start nothing new.
+fn probe_vm() -> Vm {
+    let vm = boot(VmConfig::new().start_application("kernel"));
+    vm.node()
+        .compile_and_load_blocking(HOST_INIT_PROBE, TIMEOUT)
+        .expect("compile host_init_probe");
+    vm
+}
+
+#[test]
+fn init_start_and_boot_report_failures_and_refuse_overlap() {
+    let vm = probe_vm();
+
+    // A second init cannot register: the start fails at once and the first init stays.
+    let (result, same_init): ((Atom, Atom), bool) = vm
+        .node()
+        .eval_blocking::<i64, _>(
+            "host_init_probe",
+            "second_start",
+            &[],
+            Duration::from_secs(3),
+        )
+        .expect("a second start returns");
+    assert_eq!(result, (atom("error"), atom("badarg")));
+    assert!(same_init);
+
+    // A boot process that fails outside the boot driver's own reports still answers.
+    let malformed: Atom = vm
+        .node()
+        .eval_blocking::<i64, _>(
+            "host_init_probe",
+            "malformed_boot",
+            &[],
+            Duration::from_secs(3),
+        )
+        .expect("a malformed boot returns");
+    assert_eq!(malformed, atom("function_clause"));
+
+    // A boot request while another boot runs is refused; the running boot still answers.
+    let (first, second): (Atom, (Atom, Atom)) = vm
+        .node()
+        .eval_blocking::<i64, _>("host_init_probe", "overlapping_boot", &[], TIMEOUT)
+        .expect("overlapping boots return");
+    assert_eq!(first, atom("ok"));
+    assert_eq!(second, (atom("error"), atom("already_booting")));
+    assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+}
+
+#[test]
+fn init_shutdown_timeout_bounds_the_whole_kernel_walk() {
+    let vm = probe_vm();
+    // The slow process is asked first and stops after 600 ms; the stubborn one never
+    // does. One 1000 ms budget covers both, as init's single shutdown timer does.
+    let (result, elapsed_ms): (Atom, i64) = vm
+        .node()
+        .eval_blocking(
+            "host_init_probe",
+            "stubborn_shutdown",
+            &[OwnedTerm::from_i64(1000)],
+            TIMEOUT,
+        )
+        .expect("shutdown returns");
+    assert_eq!(result, atom("timeout"));
+    assert!(
+        (1000..1400).contains(&elapsed_ms),
+        "the kernel walk took {elapsed_ms} ms"
+    );
+    // The shutdown killed every other process, so the VM's own stop has nothing to drain.
+    let _ = vm.stop_blocking();
+}

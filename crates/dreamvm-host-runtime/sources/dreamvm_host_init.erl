@@ -19,16 +19,20 @@
 %% Flags: [{Flag :: atom(), [Value :: string()]}] in command-line order.
 %% Plain: [string()] after -extra.
 %% Returns once `init` is registered, so the host starts user code after it.
+%% Raises badarg, leaving no process behind, when `init` is already registered.
 start(Flags, Plain) ->
-    Starter = self(),
-    Init = spawn(fun() -> init(Starter, Flags, Plain) end),
-    receive
-        {Init, registered} -> {ok, Init}
+    Init = spawn(fun() -> init(Flags, Plain) end),
+    try register(init, Init) of
+        true -> {ok, Init}
+    catch
+        error:badarg:Stack ->
+            exit(Init, kill),
+            erlang:raise(error, badarg, Stack)
     end.
 
 %% Runs a dreamvm_boot_driver script in a boot process that init spawns, as
 %% OTP's do_boot does, while init keeps answering requests. Returns
-%% ok | {error, Reason}.
+%% ok | {error, Reason}, and {error, already_booting} while another boot runs.
 boot(Script) ->
     request({boot, Script}).
 
@@ -42,10 +46,8 @@ request(Request) ->
         {init, Reply} -> Reply
     end.
 
-init(Starter, Flags, Plain) ->
-    true = register(init, self()),
+init(Flags, Plain) ->
     process_flag(trap_exit, true),
-    Starter ! {self(), registered},
     loop(#{flags => Flags, plain => Plain, kernel => [], configfd => #{},
            script_name => {[], []}}).
 
@@ -118,13 +120,17 @@ handle(From, {make_permanent, Boot, Config}, #{flags := Flags} = State) ->
             From ! {init, Error},
             State
     end;
+handle(From, {boot, _Script}, #{boot := _} = State) ->
+    From ! {init, {error, already_booting}},
+    State;
 handle(From, {boot, Script}, State) ->
     Init = self(),
     BootPid = spawn(fun() ->
                             Result = try dreamvm_boot_driver:run(Script) of
                                          _ -> ok
                                      catch
-                                         exit:{boot_failed, Reason} -> {error, Reason}
+                                         exit:{boot_failed, Reason} -> {error, Reason};
+                                         Class:Reason:Stack -> {error, {Class, Reason, Stack}}
                                      end,
                             Init ! {boot_done, self(), Result}
                     end),
@@ -151,11 +157,16 @@ boot_done(_BootPid, _Result, State) ->
 
 %% init.erl's shutdown/4 and shutdown_kernel_pid/4: each kernel process but
 %% the logger gets {'EXIT', init, shutdown} and is awaited; the logger is
-%% then killed.
+%% then killed. As init's single shutdown timer, Timeout bounds the whole
+%% walk, and the processes not yet reached when it expires get no request.
 shutdown_kernel(#{kernel := Kernel}, Timeout) ->
+    Deadline = case Timeout of
+                   infinity -> infinity;
+                   _ -> erlang:monotonic_time(millisecond) + Timeout
+               end,
     Result = lists:foldl(
                fun({logger, _, _}, Acc) -> Acc;
-                  ({_Name, Pid, BootPid}, ok) -> shutdown_kernel_pid(Pid, BootPid, Timeout);
+                  ({_Name, Pid, BootPid}, ok) -> shutdown_kernel_pid(Pid, BootPid, Deadline);
                   (_, Acc) -> Acc
                end, ok, Kernel),
     [exit(Pid, kill) || {logger, Pid, _} <- Kernel],
@@ -163,12 +174,16 @@ shutdown_kernel(#{kernel := Kernel}, Timeout) ->
 
 %% A kernel process treats {'EXIT', Parent, shutdown} from its boot process
 %% as the order to terminate.
-shutdown_kernel_pid(Pid, BootPid, Timeout) ->
+shutdown_kernel_pid(Pid, BootPid, Deadline) ->
     Ref = erlang:monitor(process, Pid),
     Pid ! {'EXIT', BootPid, shutdown},
+    Remaining = case Deadline of
+                    infinity -> infinity;
+                    _ -> max(0, Deadline - erlang:monotonic_time(millisecond))
+                end,
     receive
         {'DOWN', Ref, process, Pid, _} -> ok
-    after Timeout ->
+    after Remaining ->
         erlang:demonitor(Ref, [flush]),
         exit(Pid, kill),
         timeout
