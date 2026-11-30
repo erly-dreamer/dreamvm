@@ -118,7 +118,10 @@ pub enum CounterfactualMutation {
 pub struct CounterfactualOutcome {
     pub branched_at_turn: usize,
     pub mutation_description: String,
-    pub invariant_still_fails: bool,
+    /// A failure was observed after the mutation and continuation: an uncaught root
+    /// exception, an error-headed root result, or a recorded incident. It is not
+    /// compared with the failure seen before the branch.
+    pub failure_observed: bool,
     pub failure_reason: Option<String>,
     pub turns_executed: usize,
     pub final_virtual_ms: u64,
@@ -329,8 +332,22 @@ impl SimReplayEngine {
         self.checkpoints.len()
     }
 
-    pub fn set_focus(&mut self, node_idx: usize, pid: RawWord) {
+    /// Focuses inspection on `pid` of node `node_idx`.
+    pub fn set_focus(&mut self, node_idx: usize, pid: RawWord) -> Result<(), String> {
+        self.check_node(node_idx)?;
         self.focus = Some((node_idx, pid));
+        Ok(())
+    }
+
+    fn check_node(&self, node_idx: usize) -> Result<(), String> {
+        if node_idx < self.cluster.nodes.len() {
+            Ok(())
+        } else {
+            Err(format!(
+                "node index {node_idx} is out of range (cluster has {} nodes)",
+                self.cluster.nodes.len()
+            ))
+        }
     }
 
     fn compute_topology_changed(&mut self) -> bool {
@@ -543,9 +560,16 @@ impl SimReplayEngine {
                 }
             }
 
-            // Check newly enqueued cross-node wire frames:
-            for (f_seq, from_n, to_n, desc) in
-                self.cluster.fabric.inspect_frames_since(before_net_seq)
+            // Newly enqueued cross-node wire frames. The fabric does not record which
+            // process sent a frame, so only frames leaving the selected actor's node
+            // are attributed to it; frames other nodes emitted while the turn's
+            // service work ran have no known sender and record no edge.
+            for (f_seq, from_n, to_n, desc) in self
+                .cluster
+                .fabric
+                .inspect_frames_since(before_net_seq)
+                .into_iter()
+                .filter(|(_, from_n, _, _)| *from_n == node_idx)
             {
                 let serial = self.read_actor_causal_serial(from_n, actor_pid);
                 let edge = ReplayCausalSend {
@@ -606,6 +630,9 @@ impl SimReplayEngine {
                                     .push_back(edge.clone());
                                 sends.push(edge);
                             }
+                            // Correlation is best-effort: a receive is matched to the oldest
+                            // pending send with an equal 32-bit message fingerprint, and each
+                            // ring contributes at most 128 events per turn.
                             FlightKind::Recv => {
                                 let recv_fp32 = ev.peer_or_aux as u32;
                                 let matched_edge = self
@@ -739,30 +766,29 @@ impl SimReplayEngine {
         Ok(self.cursor_turn)
     }
 
-    /// Fast-forwards or rewinds to the scheduler turn that emitted `FlightEvent` `seq`.
+    /// Seeks to the first turn during which some scheduler ring wrote an event with a
+    /// sequence at or beyond `seq`. Ring sequences are per scheduler, so with several
+    /// rings this is the first turn whose newest sampled sequence reaches `seq`, not a
+    /// proof that the event itself was written then. Errors when no recorded turn within
+    /// `max_turns` reaches it.
     pub fn goto_flight_seq(&mut self, target_seq: u64, max_turns: usize) -> Result<usize, String> {
-        while self.records.len() < max_turns {
-            if let Some(found) = self
-                .records
+        let find = |records: &[ReplayTurnRecord]| {
+            records
                 .iter()
                 .find(|r| r.flight_seq_max >= target_seq && r.flight_seq_min > 0)
-            {
-                let t = found.turn;
-                return self.goto_turn(t);
-            }
+                .map(|r| r.turn)
+        };
+        while find(&self.records).is_none() && self.records.len() < max_turns {
             if !self.step_one_internal(false) {
                 break;
             }
         }
-        if let Some(found) = self
-            .records
-            .iter()
-            .find(|r| r.flight_seq_max >= target_seq && r.flight_seq_min > 0)
-        {
-            let t = found.turn;
-            return self.goto_turn(t);
-        }
-        Ok(self.cursor_turn)
+        let Some(turn) = find(&self.records) else {
+            return Err(format!(
+                "no replayed turn reaches flight sequence {target_seq} within {max_turns} turns"
+            ));
+        };
+        self.goto_turn(turn)
     }
 
     /// Reverses `k` turns (`step-back` / DAP `stepBack`), bounded by `O(checkpoint_interval)`.
@@ -779,24 +805,31 @@ impl SimReplayEngine {
         target_pid: Option<RawWord>,
     ) -> Result<Option<StepCauseJump>, String> {
         let cur = self.cursor_turn;
-        let focus_pid = target_pid.or_else(|| self.focus.map(|(_, p)| p));
+        // An explicit pid matches on any node; the stored focus matches its node too.
+        let focus = match target_pid {
+            Some(pid) => Some((None, pid)),
+            None => self.focus.map(|(n, p)| (Some(n), p)),
+        };
         let found = self
             .recv_links
             .iter()
             .rev()
-            .find(|(r_turn, _, r_pid, _)| *r_turn <= cur && focus_pid.is_none_or(|fp| *r_pid == fp))
-            .or_else(|| {
-                self.recv_links
-                    .iter()
-                    .rev()
-                    .find(|(r_turn, _, _, _)| *r_turn <= cur)
+            .find(|(r_turn, r_node, r_pid, _)| {
+                *r_turn <= cur
+                    && focus.is_none_or(|(n, p)| *r_pid == p && n.is_none_or(|n| n == *r_node))
             })
             .cloned();
 
         let Some((recv_turn, recv_node, recv_pid, edge)) = found else {
             return Ok(None);
         };
-        let _ = self.goto_turn(edge.send_turn)?;
+        let reached = self.goto_turn(edge.send_turn)?;
+        if reached != edge.send_turn {
+            return Err(format!(
+                "replay reached turn {reached} but the sending turn is {}",
+                edge.send_turn
+            ));
+        }
         self.focus = Some((edge.send_node, edge.sender_pid));
         Ok(Some(StepCauseJump {
             recv_turn,
@@ -814,7 +847,7 @@ impl SimReplayEngine {
     }
 
     /// Forks an isolated counterfactual replay at the current `cursor_turn`, injects `mutation`,
-    /// runs up to `remaining_max_turns`, and reports whether the scenario invariant still fails
+    /// runs up to `remaining_max_turns` (at least one), and reports whether any failure is observed afterwards
     /// (leaving `self`'s paused state untouched!).
     pub fn fork_counterfactual(
         &self,
@@ -823,7 +856,12 @@ impl SimReplayEngine {
     ) -> Result<CounterfactualOutcome, String> {
         let mut forked = Self::new(self.cfg.clone())?;
         let branch_turn = self.cursor_turn;
-        let _ = forked.goto_turn(branch_turn)?;
+        let reached = forked.goto_turn(branch_turn)?;
+        if reached != branch_turn {
+            return Err(format!(
+                "counterfactual replay reached turn {reached}, not branch turn {branch_turn}"
+            ));
+        }
 
         let mut permute_first = false;
         let mutation_description = match &mutation {
@@ -888,7 +926,7 @@ impl SimReplayEngine {
         Ok(CounterfactualOutcome {
             branched_at_turn: branch_turn,
             mutation_description,
-            invariant_still_fails: failure_reason.is_some(),
+            failure_observed: failure_reason.is_some(),
             failure_reason,
             turns_executed: executed,
             final_virtual_ms: forked.cluster.virtual_ms,
@@ -977,10 +1015,15 @@ impl SimReplayEngine {
 
     /// Inspects stacks, `ShadowRing`, `RegionOwner` live heap registers/mailbox, `CausalToken`,
     /// and `StateLineage` at `cursor_turn`.
-    #[must_use]
-    pub fn inspect_turn(&self, focus_override: Option<(usize, RawWord)>) -> ReplayTurnInspection {
+    pub fn inspect_turn(
+        &self,
+        focus_override: Option<(usize, RawWord)>,
+    ) -> Result<ReplayTurnInspection, String> {
         let (n_idx, pid_opt) = match focus_override.or(self.focus) {
-            Some((n, p)) => (n.min(self.cluster.nodes.len() - 1), Some(p)),
+            Some((n, p)) => {
+                self.check_node(n)?;
+                (n, Some(p))
+            }
             None => (
                 0,
                 self.cluster.nodes[0].dir.all_live_pids().first().copied(),
@@ -1060,8 +1103,20 @@ impl SimReplayEngine {
                         .as_deref()
                         .and_then(|c| c.shadow_ring.as_deref())
                     {
-                        let (head, _dropped, tail) = ring.ordered_frames();
-                        for sf in tail.into_iter().rev().chain(head.into_iter().rev()) {
+                        let (head, dropped, tail) = ring.ordered_frames();
+                        for sf in tail.into_iter().rev() {
+                            stitched_stack.push(format!(
+                                "[elided] {}:{}/{} x{}",
+                                sim.atoms.resolve(sf.module_atom).unwrap_or_default(),
+                                sim.atoms.resolve(sf.fun_atom).unwrap_or_default(),
+                                sf.arity,
+                                sf.repeat
+                            ));
+                        }
+                        if dropped > 0 {
+                            stitched_stack.push(format!("[{dropped} elided frames dropped]"));
+                        }
+                        for sf in head.into_iter().rev() {
                             stitched_stack.push(format!(
                                 "[elided] {}:{}/{} x{}",
                                 sim.atoms.resolve(sf.module_atom).unwrap_or_default(),
@@ -1128,7 +1183,7 @@ impl SimReplayEngine {
             .map(ClusterSliceCheckpoint::total_raw_words)
             .sum();
 
-        ReplayTurnInspection {
+        Ok(ReplayTurnInspection {
             turn: self.cursor_turn,
             total_recorded_turns: self.records.len(),
             virtual_ms: self.cluster.virtual_ms,
@@ -1146,6 +1201,6 @@ impl SimReplayEngine {
             checkpoints_retained: self.checkpoints.len(),
             checkpoint_raw_words: cp_words,
             last_replay_steps: self.last_replay_steps,
-        }
+        })
     }
 }

@@ -1297,6 +1297,7 @@ fn sim_replay_excludes_remote_exit_from_message_matching_and_counts_admitted_exi
         let mut engine = SimReplayEngine::new(cfg).expect("init replay engine");
         let root_pid = engine
             .inspect_turn(None)
+            .expect("inspect")
             .focus_pid
             .expect("root pid on node_x");
         let peer_atom = engine.cluster.nodes[1].atoms.intern("sim_peer");
@@ -1345,4 +1346,50 @@ fn sim_replay_excludes_remote_exit_from_message_matching_and_counts_admitted_exi
         !recv_edge.description.starts_with("remote_exit("),
         "peer receive of `normal` must resolve to `Pid ! normal`, not remote_exit: {recv_edge:?}"
     );
+}
+
+fn exit_msg_replay_engine() -> dreamvm_core_exec::sim_replay::SimReplayEngine {
+    use dreamvm_core_exec::sim_replay::{ReplayScenarioConfig, SimReplayEngine};
+    use erly_crashdump::sim_reproducer::{
+        SIM_REPRODUCER_SCHEMA_VERSION, SimCounterexampleArtifact,
+    };
+
+    let artifact = SimCounterexampleArtifact {
+        schema_version: SIM_REPRODUCER_SCHEMA_VERSION,
+        scenario: "sim_replay_exit_msg_probe:run_without_exit".to_owned(),
+        master_seed: 0xE719,
+        nodes: vec!["node_x@sim".into(), "node_y@sim".into()],
+        schedulers_per_node: 1,
+        reduction_budget: 1_000,
+        max_turns: 2_000,
+        burst_turns: 1,
+        faults: Vec::new(),
+        original_fault_count: 0,
+        trace_digest: 0,
+        virtual_ms: 0,
+        schedule_switches: 0,
+        causal_steps: Vec::new(),
+        failure_reason: String::new(),
+    };
+    let cfg = ReplayScenarioConfig::new(artifact, vec![compile_replay_exit_msg_beam()]);
+    SimReplayEngine::new(cfg).expect("init replay engine")
+}
+
+/// Seeks and focus requests that cannot be honoured are errors, not a nearby substitute.
+#[test]
+fn sim_replay_rejects_unreachable_seek_and_unknown_focus() {
+    let mut engine = exit_msg_replay_engine();
+    let root = engine
+        .inspect_turn(None)
+        .expect("inspect")
+        .focus_pid
+        .expect("root pid");
+    assert!(engine.step_forward(2_000) > 0);
+
+    assert!(engine.goto_flight_seq(u64::MAX, 50).is_err());
+    assert!(engine.set_focus(99, root).is_err());
+    assert!(engine.inspect_turn(Some((99, root))).is_err());
+    // A receiver that never received anything has no cause; another actor's is not used.
+    let stranger = RawWord::pid(0x7FFF_FFFF, 0);
+    assert!(engine.step_cause(Some(stranger)).expect("seek").is_none());
 }

@@ -1667,7 +1667,10 @@ fn run_dap_server(
 }
 
 fn format_inspection_json(engine: &SimReplayEngine) -> Value {
-    let ins = engine.inspect_turn(None);
+    // The engine only stores focus on nodes of its own cluster.
+    let ins = engine
+        .inspect_turn(None)
+        .expect("stored replay focus names a node of the cluster");
     json!({
         "turn": ins.turn,
         "total_recorded_turns": ins.total_recorded_turns,
@@ -1803,7 +1806,7 @@ fn execute_replay_script_cmd(
                 "action": "branch",
                 "branched_at_turn": out.branched_at_turn,
                 "mutation": out.mutation_description,
-                "invariant_still_fails": out.invariant_still_fails,
+                "failure_observed": out.failure_observed,
                 "failure_reason": out.failure_reason,
                 "turns_executed": out.turns_executed,
                 "trace_digest": format!("0x{:016x}", out.trace_digest),
@@ -1934,7 +1937,7 @@ fn run_debug_replay(
             Ok(out) => branch_outcomes.push(json!({
                 "branched_at_turn": out.branched_at_turn,
                 "mutation": out.mutation_description,
-                "invariant_still_fails": out.invariant_still_fails,
+                "failure_observed": out.failure_observed,
                 "failure_reason": out.failure_reason,
                 "turns_executed": out.turns_executed,
                 "trace_digest": format!("0x{:016x}", out.trace_digest),
@@ -1956,7 +1959,7 @@ fn run_debug_replay(
             Ok(out) => branch_outcomes.push(json!({
                 "branched_at_turn": out.branched_at_turn,
                 "mutation": out.mutation_description,
-                "invariant_still_fails": out.invariant_still_fails,
+                "failure_observed": out.failure_observed,
                 "failure_reason": out.failure_reason,
                 "turns_executed": out.turns_executed,
                 "trace_digest": format!("0x{:016x}", out.trace_digest),
@@ -1972,7 +1975,7 @@ fn run_debug_replay(
             Ok(out) => branch_outcomes.push(json!({
                 "branched_at_turn": out.branched_at_turn,
                 "mutation": out.mutation_description,
-                "invariant_still_fails": out.invariant_still_fails,
+                "failure_observed": out.failure_observed,
                 "failure_reason": out.failure_reason,
                 "turns_executed": out.turns_executed,
                 "trace_digest": format!("0x{:016x}", out.trace_digest),

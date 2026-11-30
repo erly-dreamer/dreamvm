@@ -1046,13 +1046,13 @@ fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
     );
 
     // 2. Counterfactual `branch heal` at turn 3 heals the partition so the retry succeeds
-    //    (`invariant_still_fails == false`), whereas `branch permute` under the active partition
-    //    still fails (`invariant_still_fails == true`)!
+    //    (`failure_observed == false`), whereas `branch permute` under the active partition
+    //    still fails (`failure_observed == true`)!
     assert!(
         events.iter().any(|e| {
             e["action"] == "branch"
                 && e["mutation"] == "heal_network()"
-                && e["invariant_still_fails"] == false
+                && e["failure_observed"] == false
         }),
         "expected counterfactual heal_network() to resolve the partition timeout: {rj}"
     );
@@ -1060,7 +1060,7 @@ fn multinode_step_cause_across_simulated_nodes_and_counterfactual_heal() {
         events.iter().any(|e| {
             e["action"] == "branch"
                 && e["mutation"] == "permute_runnable_turns"
-                && e["invariant_still_fails"] == true
+                && e["failure_observed"] == true
         }),
         "expected counterfactual permute under unhealed partition to still fail: {rj}"
     );
