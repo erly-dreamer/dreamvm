@@ -371,3 +371,193 @@ fn deep_shake_keeps_unchanged_modules_byte_for_byte() {
         "an unchanged module must ship its original bytes"
     );
 }
+
+/// Packs one application `name` whose `ebin` holds `modules` (name, source)
+/// and the descriptor `app_props` (the property list text).
+fn app_with(
+    erlc: &Path,
+    root: &Path,
+    name: &str,
+    modules: &[(&str, &str)],
+    app_props: &str,
+) -> AppArchiveInput {
+    let app_root = root.join(name);
+    let ebin = app_root.join("ebin");
+    for (module, src) in modules {
+        compile_erl(erlc, &ebin, module, src);
+    }
+    std::fs::write(
+        ebin.join(format!("{name}.app")),
+        format!("{{application, {name}, [{{vsn, \"0.1.0\"}}, {app_props}]}}.\n"),
+    )
+    .unwrap();
+    AppArchiveInput {
+        name: name.to_owned(),
+        version: "0.1.0".to_owned(),
+        zip_bytes: pack_application(name, "0.1.0", &app_root).unwrap(),
+    }
+}
+
+/// Writes a runtime archive from `(member, compression, bytes)` entries.
+fn runtime_zip(members: &[(&str, zip::CompressionMethod, &[u8])]) -> Vec<u8> {
+    let mut out = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut out);
+        for (name, method, bytes) in members {
+            let options = zip::write::FileOptions::default().compression_method(*method);
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    out.into_inner()
+}
+
+/// Two applications carry a module of the same name. The first one listed is
+/// the image the code path serves, so its references decide what survives.
+#[test]
+fn shake_follows_the_first_image_of_a_shared_module_name() {
+    let erlc = erlc();
+    let tmp = tempfile::tempdir().unwrap();
+    let first = app_with(
+        &erlc,
+        tmp.path(),
+        "dup_first",
+        &[
+            (
+                "dup_entry",
+                "-module(dup_entry).\n-export([start/2]).\n\
+                 start(_, _) -> dup_shared:f(), {ok, self()}.\n",
+            ),
+            (
+                "dup_shared",
+                "-module(dup_shared).\n-export([f/0]).\nf() -> dup_first_dep:g().\n",
+            ),
+            (
+                "dup_first_dep",
+                "-module(dup_first_dep).\n-export([g/0]).\ng() -> first.\n",
+            ),
+        ],
+        "{modules, [dup_entry, dup_shared, dup_first_dep]}, {mod, {dup_entry, []}}",
+    );
+    let second = app_with(
+        &erlc,
+        &tmp.path().join("second"),
+        "dup_second",
+        &[
+            (
+                "dup_shared",
+                "-module(dup_shared).\n-export([f/0]).\nf() -> dup_second_dep:g().\n",
+            ),
+            (
+                "dup_second_dep",
+                "-module(dup_second_dep).\n-export([g/0]).\ng() -> second.\n",
+            ),
+        ],
+        "{modules, [dup_shared, dup_second_dep]}",
+    );
+    let report = shake_bundle_archives(
+        ShakeMode::Modules,
+        RuntimeProfile::Minimal,
+        &[first, second],
+        None,
+        None,
+        &ShakeRoots::default(),
+    )
+    .expect("shake");
+    let names = zip_names(&report.apps[0].zip_bytes);
+    assert!(
+        names.contains(&"ebin/dup_first_dep.beam".to_owned()),
+        "the served dup_shared reaches dup_first_dep: {names:?}"
+    );
+}
+
+/// A library-only bundle keeps every module its archive carries, including
+/// one its descriptor does not list.
+#[test]
+fn library_only_shake_keeps_modules_the_descriptor_omits() {
+    let erlc = erlc();
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_with(
+        &erlc,
+        tmp.path(),
+        "lib_only",
+        &[
+            (
+                "lib_listed",
+                "-module(lib_listed).\n-export([f/0]).\nf() -> listed.\n",
+            ),
+            (
+                "lib_unlisted",
+                "-module(lib_unlisted).\n-export([f/0]).\nf() -> unlisted.\n",
+            ),
+        ],
+        "{modules, [lib_listed]}",
+    );
+    let names = shake(&[app], None).expect("shake");
+    for kept in ["lib_listed", "lib_unlisted"] {
+        assert!(
+            names.contains(&format!("ebin/{kept}.beam")),
+            "library-only bundles keep {kept}: {names:?}"
+        );
+    }
+}
+
+/// A `Stored` runtime module always ships, so the modules it references ship
+/// with it even when nothing else reaches them.
+#[test]
+fn shake_keeps_what_a_stored_runtime_module_references() {
+    let erlc = erlc();
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_ebin = tmp.path().join("rt/ebin");
+    compile_erl(
+        &erlc,
+        &rt_ebin,
+        "rtz_stored",
+        "-module(rtz_stored).\n-export([f/0]).\nf() -> rtz_stored_dep:g().\n",
+    );
+    compile_erl(
+        &erlc,
+        &rt_ebin,
+        "rtz_stored_dep",
+        "-module(rtz_stored_dep).\n-export([g/0]).\ng() -> dep.\n",
+    );
+    let stored = std::fs::read(rt_ebin.join("rtz_stored.beam")).unwrap();
+    let dep = std::fs::read(rt_ebin.join("rtz_stored_dep.beam")).unwrap();
+    let otp = runtime_zip(&[
+        (
+            "lib/rtz-1/ebin/rtz_stored.beam",
+            zip::CompressionMethod::Stored,
+            &stored,
+        ),
+        (
+            "lib/rtz-1/ebin/rtz_stored_dep.beam",
+            zip::CompressionMethod::Deflated,
+            &dep,
+        ),
+    ]);
+    let app = reach_probe(&erlc, &tmp.path().join("reach_probe"));
+    let names = shake(&[app], Some(&otp)).expect("shake");
+    assert!(
+        names.contains(&"lib/rtz-1/ebin/rtz_stored_dep.beam".to_owned()),
+        "the kept rtz_stored references rtz_stored_dep: {names:?}"
+    );
+}
+
+#[test]
+fn shake_refuses_a_runtime_boot_script_it_cannot_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = reach_probe(&erlc(), &tmp.path().join("reach_probe"));
+    let otp = runtime_zip(&[(
+        "bin/start.boot",
+        zip::CompressionMethod::Deflated,
+        b"not a boot script",
+    )]);
+    match shake(&[app], Some(&otp)) {
+        Err(ShakeError::UnreadableBoot { archive, entry, .. }) => {
+            assert_eq!(archive, "otp.zip");
+            assert_eq!(entry, "bin/start.boot");
+        }
+        other => panic!("an unreadable boot script must stop the shake, got {other:?}"),
+    }
+}

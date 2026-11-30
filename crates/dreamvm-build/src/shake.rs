@@ -8,8 +8,14 @@
 //!   consolidated protocol implementations, and full `ImpT` + `AtU8` + `LitT` atom-reference
 //!   closure: any module named by an atom in the atom table or in a literal, including the
 //!   module of a `fun M:F/A` literal, is kept, so `apply(Mod, Fun, Args)` with a compile-time
-//!   module atom keeps `Mod`. A module whose atoms, imports, literals, or code cannot be
-//!   decoded stops the shake with [`ShakeError::UnreadableBeam`] instead of being pruned.
+//!   module atom keeps `Mod`. Every `Stored` runtime module is kept along with what it
+//!   references, and a bundle of library applications only (no start callback, no
+//!   `keep_modules`) keeps every module its archives carry. Where two images share a module
+//!   name, the one the code path serves (the first bundled application, then the runtime
+//!   archives) supplies the references. A module whose atoms, imports, literals, or code
+//!   cannot be decoded stops the shake with [`ShakeError::UnreadableBeam`], and an
+//!   undecodable runtime `.boot` script with [`ShakeError::UnreadableBoot`], instead of
+//!   pruning on missing evidence.
 //! - [`ShakeMode::Deep`]: everything in [`ShakeMode::Modules`] plus stripping non-runtime debug
 //!   and documentation chunks (`Abst`, `Docs`, `ExDc`, and Erlang / non-macro `Dbgi`) while
 //!   verifying every rewritten `FOR1...BEAM` IFF container through both
@@ -132,6 +138,18 @@ pub enum ShakeError {
         /// Archive label.
         archive: String,
         /// Archive member path of the `.beam` file.
+        entry: String,
+        /// Underlying decode error.
+        detail: String,
+    },
+    /// A runtime `.boot` script could not be decoded, so the modules its
+    /// boot sequence loads and calls are unknown. Shaking stops rather than
+    /// prune them.
+    #[error("cannot read the boot script {entry} in {archive}: {detail}")]
+    UnreadableBoot {
+        /// Archive label.
+        archive: String,
+        /// Archive member path of the `.boot` file.
         entry: String,
         /// Underlying decode error.
         detail: String,
@@ -734,7 +752,14 @@ pub fn shake_bundle_archives(
     let mut bundled_apps_parsed: Vec<Option<erly_release::app_resource::App>> =
         Vec::with_capacity(apps.len());
     let mut boot_primload_roots: BTreeSet<String> = BTreeSet::new();
+    // Every module a bundled archive carries, whatever its descriptor lists.
+    let mut bundled_modules: Vec<String> = Vec::new();
+    // Runtime modules emission keeps whatever closure finds (see step 6).
+    let mut stored_runtime_modules: Vec<String> = Vec::new();
 
+    // Where several images share a module name, the first one scanned supplies
+    // its references: bundled applications in order, then the runtime
+    // archives, which is the order the code path serves a bare module.
     for (app_idx, app) in apps.iter().enumerate() {
         let app_res_path = format!("ebin/{}.app", app.name);
         let mut parsed_app = None;
@@ -750,7 +775,8 @@ pub fn shake_bundle_archives(
                             detail,
                         }
                     })?;
-                scanned_by_mod.insert(sc.module_name.clone(), sc);
+                bundled_modules.push(sc.module_name.clone());
+                scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
             }
         }
         bundled_apps_parsed.push(parsed_app);
@@ -770,22 +796,26 @@ pub fn shake_bundle_archives(
                 .unwrap_or("");
             let ebin_member = runtime_ebin_member(&entry.name);
             if ext.eq_ignore_ascii_case("boot") {
-                if let Ok(boot) = parse_boot_bytes(&entry.bytes) {
-                    for insn in &boot.instructions {
-                        match insn {
-                            BootInsn::PreLoaded(mods) | BootInsn::PrimLoad(mods) => {
-                                for m in mods {
-                                    boot_primload_roots.insert(m.as_str().to_owned());
-                                }
+                let boot =
+                    parse_boot_bytes(&entry.bytes).map_err(|error| ShakeError::UnreadableBoot {
+                        archive: rt_label.to_owned(),
+                        entry: entry.name.clone(),
+                        detail: error.to_string(),
+                    })?;
+                for insn in &boot.instructions {
+                    match insn {
+                        BootInsn::PreLoaded(mods) | BootInsn::PrimLoad(mods) => {
+                            for m in mods {
+                                boot_primload_roots.insert(m.as_str().to_owned());
                             }
-                            BootInsn::Apply(mfa) => {
-                                boot_primload_roots.insert(mfa.module.as_str().to_owned());
-                            }
-                            BootInsn::KernelProcess { mfa, .. } => {
-                                boot_primload_roots.insert(mfa.module.as_str().to_owned());
-                            }
-                            _ => {}
                         }
+                        BootInsn::Apply(mfa) => {
+                            boot_primload_roots.insert(mfa.module.as_str().to_owned());
+                        }
+                        BootInsn::KernelProcess { mfa, .. } => {
+                            boot_primload_roots.insert(mfa.module.as_str().to_owned());
+                        }
+                        _ => {}
                     }
                 }
             } else if let Some((ebin, file)) = ebin_member
@@ -813,6 +843,9 @@ pub fn shake_bundle_archives(
                     detail,
                 }
             })?;
+            if entry.compression == zip::CompressionMethod::Stored {
+                stored_runtime_modules.push(sc.module_name.clone());
+            }
             scanned_by_mod.entry(sc.module_name.clone()).or_insert(sc);
         }
     }
@@ -917,6 +950,11 @@ pub fn shake_bundle_archives(
     for m in &boot_primload_roots {
         seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
     }
+    // Emission keeps every `Stored` runtime module, so what those modules
+    // reference must be kept too.
+    for m in &stored_runtime_modules {
+        seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
+    }
     for &m in ALWAYS_KEEP_OTP_MODULES {
         seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
     }
@@ -937,13 +975,12 @@ pub fn shake_bundle_archives(
         }
     }
     // If the bundle consists purely of library applications (no `{mod, ...}` callback anywhere)
-    // and the user supplied no `keep_modules`, preserve all bundled application modules as roots
-    // so library-only `erl -eval` / `elixir -e` bundles never lose their entrypoints.
+    // and the user supplied no `keep_modules`, preserve every module the bundled archives carry
+    // as a root, whether or not its descriptor lists it, so library-only `erl -eval` /
+    // `elixir -e` bundles never lose their entrypoints.
     if !any_explicit_app_root {
-        for parsed_opt in bundled_apps_parsed.iter().flatten() {
-            for m in &parsed_opt.modules {
-                seed_module(m.as_str(), &scanned_by_mod, &mut reachable, &mut queue);
-            }
+        for m in &bundled_modules {
+            seed_module(m, &scanned_by_mod, &mut reachable, &mut queue);
         }
     }
 
@@ -1148,7 +1185,8 @@ pub fn shake_bundle_archives(
             if let Some(stem) = module_stem(&file) {
                 total_modules_before += 1;
                 // Retain every `Stored` BEAM member (e.g. `no_dot_erlang.boot` `primLoad`
-                // modules): the boot-set contract needs them. This retention is necessary but
+                // modules): the boot-set contract needs them, and step 3 rooted them so their
+                // references survive too. This retention is necessary but
                 // not sufficient on its own; the embedding build path re-classifies the
                 // configured archive separately (`classify_otp_archive_policy`).
                 let is_stored_boot = entry.compression == zip::CompressionMethod::Stored;
