@@ -44,8 +44,7 @@
     '__bif_request_passivate__'/0,
     '__bif_drain__'/2,
     '__bif_rewrite_page__'/2,
-    '__bif_rewrite_commit_item__'/5,
-    '__bif_rewrite_release__'/2,
+    '__bif_rewrite_commit_item__'/3,
     '__bif_info_0__'/0,
     '__bif_info_1__'/1,
     '__actor_claim_boot__'/1,
@@ -417,7 +416,7 @@ rewrite_loop(GrainType, Cursor, AccCount) ->
             {ok, AccCount + AddedRustCount};
         {batch, Module, TargetSchema, Items, NextCursor} ->
             ensure_module_available(Module),
-            case rewrite_beam_batch(GrainType, Module, TargetSchema, Items, AccCount) of
+            case rewrite_beam_batch(Module, TargetSchema, Items, AccCount) of
                 {ok, NextAcc} ->
                     case NextCursor of
                         none -> {ok, NextAcc};
@@ -430,33 +429,22 @@ rewrite_loop(GrainType, Cursor, AccCount) ->
             Err
     end.
 
-rewrite_beam_batch(_GrainType, _Module, _TargetSchema, [], Acc) ->
+%% Each item's loaded records are a resource of this process: a batch that stops, or a
+%% process that exits mid-batch, leaves the uncommitted ones to be freed with it.
+rewrite_beam_batch(_Module, _TargetSchema, [], Acc) ->
     {ok, Acc};
-rewrite_beam_batch(
-    GrainType,
-    Module,
-    TargetSchema,
-    [{RawIdBin, Epoch, SnapOpt, JournalItems} = Item | Rest],
-    Acc
-) ->
+rewrite_beam_batch(Module, TargetSchema, [{Capture, SnapOpt, JournalItems} | Rest], Acc) ->
     Committed =
         case upcast_rewrite_item(Module, TargetSchema, SnapOpt, JournalItems) of
             {ok, UpSnapOpt, UpJournal} ->
-                '__bif_rewrite_commit_item__'(GrainType, RawIdBin, Epoch, UpSnapOpt, UpJournal);
+                '__bif_rewrite_commit_item__'(Capture, UpSnapOpt, UpJournal);
             {error, _} = UpErr ->
                 UpErr
         end,
     case Committed of
-        ok ->
-            rewrite_beam_batch(GrainType, Module, TargetSchema, Rest, Acc + 1);
-        skipped ->
-            rewrite_beam_batch(GrainType, Module, TargetSchema, Rest, Acc);
-        {error, _} = Err ->
-            %% The batch stops here: release the records loaded for the items it never committed.
-            ok = '__bif_rewrite_release__'(
-                GrainType, [{Id, Ep} || {Id, Ep, _, _} <- [Item | Rest]]
-            ),
-            Err
+        ok -> rewrite_beam_batch(Module, TargetSchema, Rest, Acc + 1);
+        skipped -> rewrite_beam_batch(Module, TargetSchema, Rest, Acc);
+        {error, _} = Err -> Err
     end.
 
 %% A grain with only a journal keeps having no snapshot: its entries are upcast alone.
@@ -961,8 +949,7 @@ drain_mailbox_envs(Acc) ->
 '__bif_request_passivate__'() -> erlang:nif_error(undef).
 '__bif_drain__'(_TargetNode, _ReplyRef) -> erlang:nif_error(undef).
 '__bif_rewrite_page__'(_GrainType, _Cursor) -> erlang:nif_error(undef).
-'__bif_rewrite_release__'(_GrainType, _Items) -> erlang:nif_error(undef).
-'__bif_rewrite_commit_item__'(_GrainType, _RawId, _Epoch, _Snap, _Journal) ->
+'__bif_rewrite_commit_item__'(_Capture, _Snap, _Journal) ->
     erlang:nif_error(undef).
 '__bif_info_0__'() -> erlang:nif_error(undef).
 '__bif_info_1__'(_Target) -> erlang:nif_error(undef).

@@ -504,7 +504,6 @@ pub(crate) struct BeamGrainState {
     actors_by_pid: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     actors_by_token: Mutex<HashMap<u64, Arc<BeamGrainActor>>>,
     stubs: Mutex<HashMap<GrainKey, u64>>,
-    pending_rewrites: Mutex<HashMap<(GrainKey, u64), LoadedGrainRecord>>,
     /// Every activation started while the host's ticker runs, visited a few at a time so
     /// that one whose process exited is retired without waiting for its next call.
     #[cfg(feature = "tokio")]
@@ -522,7 +521,6 @@ impl BeamGrainState {
             actors_by_pid: Mutex::new(HashMap::new()),
             actors_by_token: Mutex::new(HashMap::new()),
             stubs: Mutex::new(HashMap::new()),
-            pending_rewrites: Mutex::new(HashMap::new()),
             #[cfg(feature = "tokio")]
             exit_sweep: Mutex::new(VecDeque::new()),
         }
@@ -664,10 +662,6 @@ impl BeamGrainState {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.stubs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.pending_rewrites
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -4294,6 +4288,14 @@ fn impl_bif_drain<'call>(
     }
 }
 
+/// The records one `dreamvm_grain:rewrite/1` page item loaded, held as a resource by the
+/// rewriting process: the item's commit takes them once, and they are freed with the last
+/// term that names them, as when the process exits mid-page.
+struct RewriteCapture {
+    key: GrainKey,
+    loaded: Mutex<Option<LoadedGrainRecord>>,
+}
+
 /// Fetch a paginated batch of passivated grains requiring schema rewrite.
 ///
 /// stability: internal
@@ -4376,9 +4378,6 @@ fn impl_bif_rewrite_page<'call>(
     let node_name = host.node_name_str();
     let creation = host.local_creation();
 
-    // The loaded records are published for commit only once the whole page is built, so a
-    // page that fails leaves none behind.
-    let mut staged = Vec::new();
     let res = (|| -> Result<RawWord, BifErr> {
         let mut batch_items = Vec::new();
         for key in &page.keys {
@@ -4449,10 +4448,11 @@ fn impl_bif_rewrite_page<'call>(
                 }
             }
             let j_list = env.alloc_proper_list(&j_items)?;
-            let id_bin = env.alloc_bytes(&key.grain_id)?;
-            let ep_w = env.alloc_u64(loaded.epoch);
-            batch_items.push(env.alloc_tuple(&[id_bin, ep_w, snap_opt_w, j_list])?);
-            staged.push(((key.clone(), loaded.epoch), loaded));
+            let capture_w = env.alloc_resource(RewriteCapture {
+                key: key.clone(),
+                loaded: Mutex::new(Some(loaded)),
+            });
+            batch_items.push(env.alloc_tuple(&[capture_w, snap_opt_w, j_list])?);
         }
 
         let batch_a = env.intern_atom("batch")?;
@@ -4466,14 +4466,7 @@ fn impl_bif_rewrite_page<'call>(
         env.alloc_tuple(&[batch_a, mod_a, ts_w, items_list, next_w])
     })();
     match res {
-        Ok(w) => {
-            host.beam
-                .pending_rewrites
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(staged);
-            env.ret_raw(w)
-        }
+        Ok(w) => env.ret_raw(w),
         Err(e) => BifRet::err(e),
     }
 }
@@ -4484,50 +4477,41 @@ fn impl_bif_rewrite_page<'call>(
 #[bif(
     module = "dreamvm_grain",
     name = "__bif_rewrite_commit_item__",
-    arity = 5
+    arity = 3
 )]
 fn impl_bif_rewrite_commit_item<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let (Some(gt_raw), Some(id_raw), Some(ep_raw), Some(snap_raw), Some(journal_raw)) = (
+    let (Some(capture_raw), Some(snap_raw), Some(journal_raw)) = (
         args.first().map(|v| v.raw()),
         args.get(1).map(|v| v.raw()),
         args.get(2).map(|v| v.raw()),
-        args.get(3).map(|v| v.raw()),
-        args.get(4).map(|v| v.raw()),
     ) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let (Some(gt_str), Some(id_bytes), Some(epoch)) = (
-        env.atom_str(gt_raw),
-        read_bin_vec(env, id_raw),
-        env.as_u64(ep_raw),
-    ) else {
+    // The records this item's page loaded, taken once: a second commit finds none.
+    let Some(taken) = env.with_resource::<RewriteCapture, _>(capture_raw, |capture| {
+        let loaded = capture
+            .loaded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        loaded.map(|loaded| (capture.key.clone(), loaded))
+    }) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Ok(gt_atom) = Atom::from_utf8(gt_str.as_bytes()) else {
-        return BifRet::err(BifErr::BadArg);
+    let Some((key, loaded)) = taken else {
+        return env.ret_atom_str("skipped");
     };
+    let epoch = loaded.epoch;
     let Some((host, atoms, _, cs_view, nodes)) = host_and_vm_for_bif(env) else {
         return env.ret_error_atom("notsup");
     };
-    let Some(beam_type) = host.beam.get_type(&gt_atom) else {
+    let Some(beam_type) = host.beam.get_type(&key.grain_type) else {
         return env.ret_atom_str("skipped");
     };
-    let key = GrainKey::new(gt_atom, id_bytes);
     let target_schema = beam_type.options.schema;
-    // The records this item's page loaded. Without them there is nothing to rewrite: the
-    // item was committed or released already.
-    let Some(loaded) = host
-        .beam
-        .pending_rewrites
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&(key.clone(), epoch))
-    else {
-        return env.ret_atom_str("skipped");
-    };
 
     let node_name = host.node_name_str();
     let creation = host.local_creation();
@@ -4631,51 +4615,6 @@ fn impl_bif_rewrite_commit_item<'call>(
             Err(e) => BifRet::err(e),
         },
     }
-}
-
-/// Release the loaded records of batch items a failed `dreamvm_grain:rewrite/1` batch never
-/// committed. `Items` is a list of `{GrainIdBin, Epoch}`.
-///
-/// stability: internal
-#[bif(module = "dreamvm_grain", name = "__bif_rewrite_release__", arity = 2)]
-fn impl_bif_rewrite_release<'call>(
-    env: &mut CoreBifEnv<'_, 'call, '_>,
-    args: &[BifVal<'call>],
-) -> BifRet<'call> {
-    let (Some(gt_raw), Some(items_raw)) =
-        (args.first().map(|v| v.raw()), args.get(1).map(|v| v.raw()))
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let (Some(gt_str), Some(items)) = (env.atom_str(gt_raw), collect_raw_list(env, items_raw))
-    else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Ok(gt_atom) = Atom::from_utf8(gt_str.as_bytes()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let Some((host, _, _, _, _)) = host_and_vm_for_bif(env) else {
-        return env.ret_atom_str("ok");
-    };
-    let mut released = Vec::with_capacity(items.len());
-    for item in items {
-        let Some([id_raw, ep_raw]) = tuple2(env, item) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        let (Some(id_bytes), Some(epoch)) = (read_bin_vec(env, id_raw), env.as_i64(ep_raw)) else {
-            return BifRet::err(BifErr::BadArg);
-        };
-        released.push((GrainKey::new(gt_atom.clone(), id_bytes), epoch as u64));
-    }
-    let mut pending = host
-        .beam
-        .pending_rewrites
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    for entry in &released {
-        pending.remove(entry);
-    }
-    env.ret_atom_str("ok")
 }
 
 pub(crate) fn alloc_grain_info_map_on_bif<'call>(
@@ -8009,7 +7948,6 @@ pub(crate) fn link_anchor() -> usize {
         impl_bif_drain_shim as *const (),
         impl_bif_rewrite_page_shim as *const (),
         impl_bif_rewrite_commit_item_shim as *const (),
-        impl_bif_rewrite_release_shim as *const (),
         impl_bif_info_0_shim as *const (),
         impl_bif_info_1_shim as *const (),
         impl_actor_claim_boot_shim as *const (),
@@ -8248,20 +8186,46 @@ mod rewrite_page_tests {
 
     const PROBE: &str = r#"
 -module(rewrite_page_probe).
--export([activate/2, handle_call/3, upcast/2, run/0, commit_twice/0]).
+-export([activate/2, handle_call/3, upcast/2, run/0, commit_twice/0, start_rewrite/0,
+         kill_rewriter/0]).
 
 activate(_Id, _Restored) -> {ok, 0}.
 handle_call(get, _From, S) -> {reply, S}.
-upcast(1, S) -> {ok, S}.
+
+%% Holds while a driver waits for it, so the rewrite can be stopped mid-page.
+upcast(1, S) ->
+    case persistent_term:get({?MODULE, hold}, undefined) of
+        undefined ->
+            {ok, S};
+        Driver ->
+            Driver ! {upcasting, self()},
+            receive go -> {ok, S} end
+    end.
 
 run() ->
     dreamvm_grain:register_type(rewrite_page_probe, #{durability => snapshot, schema => 2}).
 
 commit_twice() ->
-    {batch, _, 2, [{Id, Ep, {some, 1, S}, []}], none} =
+    {batch, _, 2, [{Capture, {some, 1, S}, []}], none} =
         dreamvm_grain:'__bif_rewrite_page__'(rewrite_page_probe, 0),
-    ok = dreamvm_grain:'__bif_rewrite_commit_item__'(rewrite_page_probe, Id, Ep, {some, S}, []),
-    dreamvm_grain:'__bif_rewrite_commit_item__'(rewrite_page_probe, Id, Ep, {some, S + 1}, []).
+    ok = dreamvm_grain:'__bif_rewrite_commit_item__'(Capture, {some, S}, []),
+    dreamvm_grain:'__bif_rewrite_commit_item__'(Capture, {some, S + 1}, []).
+
+start_rewrite() ->
+    persistent_term:put({?MODULE, hold}, self()),
+    Rewriter = spawn(fun() -> dreamvm_grain:rewrite(rewrite_page_probe) end),
+    receive
+        {upcasting, Rewriter} ->
+            persistent_term:put({?MODULE, rewriter}, Rewriter),
+            ok
+    after 2000 -> no_upcast
+    end.
+
+kill_rewriter() ->
+    Rewriter = persistent_term:get({?MODULE, rewriter}),
+    Ref = erlang:monitor(process, Rewriter),
+    exit(Rewriter, kill),
+    receive {'DOWN', Ref, process, Rewriter, _} -> ok after 2000 -> still_running end.
 "#;
 
     fn seed_schema_1_snapshot(host: &GrainHost, id: &'static str, bytes: Vec<u8>) {
@@ -8280,25 +8244,34 @@ commit_twice() ->
         store.put_snapshot(&key, epoch, &snap, 3).expect("seed");
     }
 
-    /// A rewrite page that fails part way leaves none of its loaded records waiting for a
-    /// commit that never comes.
+    fn run_ok(vm: &mut crate::core_vm::VmIsolate, function: &str) {
+        match vm.run_scheduled_etf("rewrite_page_probe", function, &[]) {
+            Ok(ExecOutcome::Value(Term::Atom(ref a))) if a.as_str() == "ok" => {}
+            other => panic!("{function} returned {other:?}"),
+        }
+    }
+
+    /// The records a rewrite page loaded belong to the rewriting process: when it dies
+    /// mid-page, they are freed with it.
     #[test]
-    fn a_failed_rewrite_page_keeps_no_loaded_records() {
+    fn a_rewrite_page_is_freed_with_its_caller() {
         let mut vm = super::test_vm::boot_probe("rewrite_page_probe", PROBE);
         let host = GrainHost::get_or_init_for_atoms(vm.atoms());
-        // Keys page in order: `a` loads and is captured, then `b`'s snapshot fails to decode.
         seed_schema_1_snapshot(&host, "a", encode_grain_bytes(&5_i64).expect("etf"));
-        seed_schema_1_snapshot(&host, "b", vec![131]);
+        let live = |vm: &crate::core_vm::VmIsolate| {
+            vm.drain_resource_finalizers();
+            vm.code_server().resources.live_count()
+        };
 
-        let grain_type = Term::Atom(Atom::from_static("rewrite_page_probe"));
-        let _ = vm.run_scheduled_etf("dreamvm_grain", "rewrite", &[grain_type]);
-        assert!(
-            host.beam
-                .pending_rewrites
-                .lock()
-                .expect("pending rewrites")
-                .is_empty()
+        let before = live(&vm);
+        run_ok(&mut vm, "start_rewrite");
+        assert_eq!(
+            live(&vm),
+            before + 1,
+            "the rewriter holds the page's capture"
         );
+        run_ok(&mut vm, "kill_rewriter");
+        assert_eq!(live(&vm), before, "the capture outlived its caller");
     }
 
     /// An item commits once: committing it again, with no loaded records left to rewrite,
