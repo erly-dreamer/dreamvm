@@ -54,7 +54,7 @@ fn roundtrip_etf_term(
 
 #[test]
 fn cached_atom_key_caches_by_atom_table_id_without_manual_domain() {
-    static KEY: CachedAtomKey = CachedAtomKey::new("wave_e_cached_atom_probe");
+    static KEY: CachedAtomKey = CachedAtomKey::new("cached_atom_key_probe");
     let atoms_a = AtomTable::with_bootstrap();
     let atoms_b = AtomTable::with_bootstrap();
     // Seed an extra atom in `atoms_b` so the interned IDs differ between tables.
