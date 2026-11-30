@@ -1,21 +1,23 @@
 %% Distributed spawn sequence tracing uses two sender events and a synthetic
 %% receiver-side reply before argument reception. Keep the complete event list.
 -module(dist_spawn_seq_probe).
--export([main/1, run/3, run_graph/1, child/1, child_graph/1, tracer/1,
+-export([main/1, run/4, run_graph/1, child/1, child_graph/1, tracer/1,
          remote_tracer/0]).
 
 main([Peer, Direction]) ->
     pong = net_adm:ping(Peer),
+    Cases = [{Seed, Opts, none} || Seed <- [{0, 0}, {7, 41}], Opts <- [[], [unknown]]]
+        ++ [{{0, 0}, [], monotonic_timestamp}],
     [begin
          Result = try
              case Direction of
-                 outgoing -> run(Peer, Opts, Seed);
-                 incoming -> erpc:call(Peer, ?MODULE, run, [node(), Opts, Seed])
+                 outgoing -> run(Peer, Opts, Seed, Stamp);
+                 incoming -> erpc:call(Peer, ?MODULE, run, [node(), Opts, Seed, Stamp])
              end
          catch Class:Reason:Stack -> {caught, Class, Reason, Stack}
          end,
-         io:format("SPAWN_SEQ=~0p~n", [{Direction, Seed, Opts, Result}])
-     end || Seed <- [{0, 0}, {7, 41}], Opts <- [[], [unknown]]],
+         io:format("SPAWN_SEQ=~0p~n", [{Direction, Seed, Opts, Stamp, Result}])
+     end || {Seed, Opts, Stamp} <- Cases],
     Graph = try
         case Direction of
             outgoing -> run_graph(Peer);
@@ -27,20 +29,23 @@ main([Peer, Direction]) ->
     io:format("SPAWN_SEQ=~0p~n", [{Direction, graph_delayed, Graph}]),
     halt(0).
 
-run(Peer, Opts, {Previous, Serial}) ->
+%% `Stamp` is `none` or the timestamp flag the token also carries; each event
+%% of a stamped token then arrives with a timestamp of that kind.
+run(Peer, Opts, {Previous, Serial}, Stamp) ->
     with_tracers(Peer,
                  fun(LocalTracer, RemoteTracer) ->
-                         run_traced(Peer, Opts, {Previous, Serial},
+                         run_traced(Peer, Opts, {Previous, Serial}, Stamp,
                                     LocalTracer, RemoteTracer)
                  end).
 
-run_traced(Peer, Opts, {Previous, Serial}, LocalTracer, RemoteTracer) ->
+run_traced(Peer, Opts, {Previous, Serial}, Stamp, LocalTracer, RemoteTracer) ->
     Parent = self(),
     Leader = group_leader(),
     seq_trace:set_token(label, 37),
     seq_trace:set_token(send, true),
     seq_trace:set_token('receive', true),
     seq_trace:set_token(serial, {Previous, Serial}),
+    [seq_trace:set_token(Stamp, true) || Stamp =/= none],
     Ref = spawn_request(Peer, ?MODULE, child, [Parent], Opts),
     {Child, Outcome} = receive
         {spawn_reply, Ref, ok, Pid} ->
@@ -49,7 +54,7 @@ run_traced(Peer, Opts, {Previous, Serial}, LocalTracer, RemoteTracer) ->
         {spawn_reply, Ref, error, Reason} -> {none, {refused, Reason}}
     after 5000 -> error(spawn_reply_timeout) end,
     seq_trace:set_token([]),
-    Expected = expected(Opts, Previous, Serial),
+    Expected = expected(Opts, Previous, Serial, Stamp),
     {_, ExpectedLocal, ExpectedRemote} = Expected,
     Local = dump(LocalTracer, Parent, length(ExpectedLocal), local_trace_timeout),
     Remote = dump(RemoteTracer, Parent, length(ExpectedRemote), remote_trace_timeout),
@@ -83,7 +88,8 @@ remote_tracer() ->
 
 tracer(Events) ->
     receive
-        {seq_trace, Label, Event} -> tracer([{Label, Event} | Events]);
+        {seq_trace, _, _} = Event -> tracer([entry(Event) | Events]);
+        {seq_trace, _, _, _} = Event -> tracer([entry(Event) | Events]);
         {dump, From, Count} -> await_events(Count, Events, From)
     end.
 
@@ -91,14 +97,22 @@ await_events(Count, Events, From) when length(Events) >= Count ->
     reply_events(drain(Events), From);
 await_events(Count, Events, From) ->
     receive
-        {seq_trace, Label, Event} -> await_events(Count, [{Label, Event} | Events], From)
+        {seq_trace, _, _} = Event -> await_events(Count, [entry(Event) | Events], From);
+        {seq_trace, _, _, _} = Event -> await_events(Count, [entry(Event) | Events], From)
     after 5000 -> reply_events(Events, From)
     end.
 
 drain(Events) ->
-    receive {seq_trace, Label, Event} -> drain([{Label, Event} | Events])
+    receive
+        {seq_trace, _, _} = Event -> drain([entry(Event) | Events]);
+        {seq_trace, _, _, _} = Event -> drain([entry(Event) | Events])
     after 0 -> Events
     end.
+
+%% An event as `{Label, Event}`, or `{Label, Event, Kind}` with the kind of
+%% the timestamp it carries.
+entry({seq_trace, Label, Event}) -> {Label, Event};
+entry({seq_trace, Label, Event, Ts}) when is_integer(Ts) -> {Label, Event, monotonic}.
 
 reply_events(Events, From) ->
     From ! {events, lists:reverse(Events)},
@@ -121,14 +135,25 @@ normalize(Term, Roles) ->
         false -> Term
     end.
 
-expected(Opts, Previous, Serial) ->
+%% `send` and `receive` are token flags 3; `monotonic_timestamp` adds 32.
+expected(Opts, Previous, Serial, none) ->
+    expected(Opts, Previous, Serial, 3, fun(Events) -> Events end);
+expected(Opts, Previous, Serial, monotonic_timestamp) ->
+    expected(Opts, Previous, Serial, 3 bor 32,
+             fun(Events) -> [{L, E, monotonic} || {L, E} <- Events] end).
+
+expected(Opts, Previous, Serial, Flags, Stamped) ->
+    {Outcome, Local, Remote} = expected_events(Opts, Previous, Serial, Flags),
+    {Outcome, Stamped(Local), Stamped(Remote)}.
+
+expected_events(Opts, Previous, Serial, Flags) ->
     Request = {spawn_request, request_ref, parent, group_leader,
                {?MODULE, child, 1}, Opts},
     RequestSend = {37, {send, {Previous, Serial + 1}, parent, target_node, Request}},
     ArgumentsSend = {37, {send, {Previous, Serial + 2}, parent, target_node, [parent]}},
     case Opts of
         [] ->
-            Token = {3, 37, Serial + 2, parent, Previous},
+            Token = {Flags, 37, Serial + 2, parent, Previous},
             Reply = {spawn_reply, request_ref, ok, child},
             Report = {child_token, child, Token},
             {{child_token, Token},

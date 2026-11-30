@@ -1740,22 +1740,6 @@ pub(crate) fn own_seq_token_word(
     }
 }
 
-/// The timestamp a sequential trace token's flags ask for, read now, chosen
-/// in the order OTP's tracer options pick one (`erl_trace.c`).
-fn seq_trace_stamp(token_flags: u8) -> Option<dreamvm_core_actor::TraceStamp> {
-    use dreamvm_core_actor::TraceTs;
-    let kind = if token_flags & SEQ_TIMESTAMP != 0 {
-        TraceTs::Now
-    } else if token_flags & SEQ_STRICT_MON_TS != 0 {
-        TraceTs::StrictMonotonic
-    } else if token_flags & SEQ_MON_TS != 0 {
-        TraceTs::Monotonic
-    } else {
-        return None;
-    };
-    Some(dreamvm_core_actor::TraceStamp::take(kind))
-}
-
 /// `{seq_trace, Label, {Kind, {LastCnt, Serial}, From, To, Msg}}`, with a
 /// fourth timestamp element when `token_flags` ask for one (`erl_tracer`).
 #[allow(clippy::too_many_arguments)]
@@ -1773,7 +1757,7 @@ fn build_seq_trace_event_detached(
 ) -> DetachedTerm {
     let seq_trace_atom = RawWord::atom(atoms.intern("seq_trace"));
     let kind_atom = RawWord::atom(atoms.intern(kind_name));
-    let stamp = seq_trace_stamp(token_flags).map(|s| s.alloc(owner));
+    let stamp = dreamvm_core_actor::TraceStamp::for_seq_token(token_flags).map(|s| s.alloc(owner));
     owner.reserve_young(14);
     let ser_idx = owner.young_top;
     owner.young[ser_idx] = RawWord::tuple_header(2);

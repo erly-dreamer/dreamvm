@@ -2128,6 +2128,25 @@ impl TraceStamp {
         }
     }
 
+    /// The timestamp a sequential trace token's flags ask for, read now: the
+    /// first of `timestamp`, `strict_monotonic_timestamp` and
+    /// `monotonic_timestamp` that is set, the order OTP's tracer options pick
+    /// one in (`erl_trace.c`).
+    #[must_use]
+    pub fn for_seq_token(token_flags: u8) -> Option<Self> {
+        use seq_trace_flags::{SEQ_MON_TS, SEQ_STRICT_MON_TS, SEQ_TIMESTAMP};
+        let kind = if token_flags & SEQ_TIMESTAMP != 0 {
+            TraceTs::Now
+        } else if token_flags & SEQ_STRICT_MON_TS != 0 {
+            TraceTs::StrictMonotonic
+        } else if token_flags & SEQ_MON_TS != 0 {
+            TraceTs::Monotonic
+        } else {
+            return None;
+        };
+        Some(Self::take(kind))
+    }
+
     /// The timestamp term on `owner`'s young heap.
     pub fn alloc(self, owner: &mut RegionOwner) -> RawWord {
         use dreamvm_core_word::{SPACE_YOUNG, TAG_BOXED, TAG_TUPLE};

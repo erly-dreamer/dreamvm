@@ -9,8 +9,8 @@
 
 otp_version      = "29.1.2"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-30T08:36:33Z"
-git_commit       = "859edb390e5d7bbc872b05fdb632a5d22a595299"
+generated_at     = "2026-11-30T09:10:08Z"
+git_commit       = "63fda5677c9848f31f7f8523b9557e244eb2f6c3"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -82,7 +82,7 @@ discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b763
 dist_closure_spawn_probe = "0c78345411131f40cb9cb4c13e9256d33e5c6c2ddda46b38e8055877e95b63c0"
 dist_exit_link_drv = "4d37ccbe6987092325fe0085f79a2d030d771e86d6cd307c851117735af1a620"
 dist_spawn_placement_probe = "56705ffdaeeff15fa5594628eca85a2f295d50b7222b95d27835e1053141ac90"
-dist_spawn_seq_probe = "d68b5c1a640e288b92893c349be9826db0b656c715f14fdfb7b5cb720d55688f"
+dist_spawn_seq_probe = "7fff995b2c824e650c3e5157c6f37c99d2defcf8f475e1826c84619f4b140158"
 dream_error_info_probe = "6661c4fc98473a60121c57b92bd8c39c837be7708d1f929520e739570cdeb4d0"
 dream_inet_socket_opts_probe = "49c85c77213a259a72f8c72d03f1240a97279ccbfaa9095cd7f21b91037fbc45"
 dream_map_scaling_probe = "418e7baa87f502c089de5106231164d80eae48a1f342f3609bf431a88ce81f96"

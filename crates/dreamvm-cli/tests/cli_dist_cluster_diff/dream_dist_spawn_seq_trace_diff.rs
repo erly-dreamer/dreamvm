@@ -1,4 +1,5 @@
-//! Full sequence-trace streams for distributed spawn acceptance and refusal.
+//! Full sequence-trace streams for distributed spawn acceptance and refusal,
+//! with and without a token timestamp.
 //! Each engine talks to the same OTP peer. The committed helper compares each
 //! tracer's ordered stream separately and retains exact known identity roles.
 
@@ -83,8 +84,9 @@ fn rows(output: &Output, who: &str) -> Vec<String> {
         .collect::<Vec<_>>();
     assert_eq!(
         rows.len(),
-        5,
-        "{who} must retain every original case and the graph-label control: {text}"
+        6,
+        "{who} must retain every original case, the stamped case and the \
+         graph-label control: {text}"
     );
     rows
 }
