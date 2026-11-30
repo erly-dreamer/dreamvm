@@ -35,11 +35,11 @@
 //! and typed values back into bytes. The filesystem edge (open / atomic
 //! rename / backup) lives in [`crate::registry_io`].
 
-use erly_etf::Term;
+use erly_etf::{Term, decode_string};
 use erly_symbols::Atom;
 
 use crate::error::ReleaseError;
-use crate::rel::{as_proper_list, as_tuple, parse_string_term};
+use crate::rel::{as_proper_list, as_tuple};
 
 /// The status of a release in the `RELEASES` registry.
 ///
@@ -192,9 +192,9 @@ fn parse_release_tuple(term: &Term) -> Result<ReleaseEntry, String> {
         }
         _ => return Err("tag (element 1) must be the atom 'release'".into()),
     }
-    let name = parse_string_term(&elems[1]).ok_or("name (element 2) must be a string")?;
-    let vsn = parse_string_term(&elems[2]).ok_or("vsn (element 3) must be a string")?;
-    let erts_vsn = parse_string_term(&elems[3]).ok_or("erts_vsn (element 4) must be a string")?;
+    let name = decode_string(&elems[1]).map_err(|_| "name (element 2) must be a string")?;
+    let vsn = decode_string(&elems[2]).map_err(|_| "vsn (element 3) must be a string")?;
+    let erts_vsn = decode_string(&elems[3]).map_err(|_| "erts_vsn (element 4) must be a string")?;
     let libs = parse_libs(&elems[4])?;
     let status = match &elems[5] {
         Term::Atom(a) => ReleaseStatus::from_atom_str(a.as_str()).ok_or_else(|| {
@@ -233,8 +233,8 @@ fn parse_lib_tuple(term: &Term) -> Result<LibEntry, String> {
         Term::Atom(a) => a.clone(),
         _ => return Err("Lib (field 1) must be an atom".into()),
     };
-    let vsn = parse_string_term(&elems[1]).ok_or("Vsn (field 2) must be a string")?;
-    let dir = parse_string_term(&elems[2]).ok_or("Dir (field 3) must be a string")?;
+    let vsn = decode_string(&elems[1]).map_err(|_| "Vsn (field 2) must be a string")?;
+    let dir = decode_string(&elems[2]).map_err(|_| "Dir (field 3) must be a string")?;
     Ok(LibEntry { lib, vsn, dir })
 }
 
@@ -313,7 +313,7 @@ fn atom_term(s: &str) -> Term {
 /// Encode a Rust string as an Erlang charlist `Term` (`Term::List` of
 /// `Term::Integer` codepoints, `Term::Nil` for the empty string).
 ///
-/// `Integer(i32)` covers every Unicode scalar; `parse_string_term` accepts
+/// `Integer(i32)` covers every Unicode scalar; `erly_etf::decode_string` accepts
 /// both `SmallInteger` and `Integer` charlist elements, so this round-trips.
 fn string_to_charlist(s: &str) -> Term {
     if s.is_empty() {

@@ -343,7 +343,7 @@ fn test_application_source_order_preserved() {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: Binary-encoded strings accepted by parse_string_term
+// Tests: Binary-encoded strings accepted as release strings
 // ---------------------------------------------------------------------------
 
 /// OTP ETF encodes short ASCII strings as charlists (STRING_EXT -> Term::List),
