@@ -6036,17 +6036,8 @@ impl SubtreeTracker {
     fn brutal_kill_all(&self, node: &Node) {
         let mut pids = Vec::new();
         self.take_subtree_pids(&mut pids);
-        for pid in &pids {
-            if node.core.is_alive_raw(*pid) {
-                let _ = node.core.exit_raw(*pid, "kill");
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        for pid in pids {
-            while node.core.is_alive_raw(pid) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_micros(100));
-            }
-        }
+        kill_all(node, &pids);
+        wait_for_exits(node, &pids);
     }
 
     /// Moves the subtree's pids into `out`, nested subtrees before this one.
@@ -6066,6 +6057,25 @@ impl SubtreeTracker {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+    }
+}
+
+/// Kills each process of `pids` that is still alive.
+fn kill_all(node: &Node, pids: &[RawWord]) {
+    for pid in pids {
+        if node.core.is_alive_raw(*pid) {
+            let _ = node.core.exit_raw(*pid, "kill");
+        }
+    }
+}
+
+/// Waits up to one 500 ms deadline for every process of `pids` to exit.
+fn wait_for_exits(node: &Node, pids: &[RawWord]) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    for pid in pids {
+        while node.core.is_alive_raw(*pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(100));
+        }
     }
 }
 
@@ -12006,6 +12016,15 @@ impl Vm {
         );
 
         let mut sup_timed_out = false;
+        // Supervisor trees that did not shut down in time: each is killed at
+        // once, and all of them are awaited within one deadline at the end.
+        let mut killed: Vec<RawWord> = Vec::new();
+        let kill_tree = |sup: &SupervisorHandle, killed: &mut Vec<RawWord>| {
+            let first = killed.len();
+            sup.tracker.take_subtree_pids(killed);
+            killed.push(sup.process.raw_pid());
+            kill_all(&self.node, &killed[first..]);
+        };
         if graceful {
             let deadline =
                 dreamvm_core_actor::instant_after(self.node.shutdown_track.drain_timeout);
@@ -12016,8 +12035,7 @@ impl Vm {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     sup_timed_out = true;
-                    sup.tracker.brutal_kill_all(&self.node);
-                    let _ = self.node.core.exit_raw(sup.process.raw_pid(), "kill");
+                    kill_tree(&sup, &mut killed);
                     continue;
                 }
                 let (tx, rx) = mpsc::sync_channel(1);
@@ -12029,8 +12047,7 @@ impl Vm {
                     let _ = sup.process.send_blocking(());
                     if rx.recv_timeout(rem).is_err() {
                         sup_timed_out = true;
-                        sup.tracker.brutal_kill_all(&self.node);
-                        let _ = self.node.core.exit_raw(sup.process.raw_pid(), "kill");
+                        kill_tree(&sup, &mut killed);
                     } else {
                         let settle = Instant::now() + Duration::from_millis(100);
                         while sup.process.is_alive() && Instant::now() < settle {
@@ -12055,8 +12072,7 @@ impl Vm {
             }
         } else {
             for sup in sups.into_iter().rev() {
-                sup.tracker.brutal_kill_all(&self.node);
-                let _ = self.node.core.exit_raw(sup.process.raw_pid(), "kill");
+                kill_tree(&sup, &mut killed);
             }
             for pid in &standalone {
                 if self.node.core.is_alive_raw(*pid) {
@@ -12064,6 +12080,7 @@ impl Vm {
                 }
             }
         }
+        wait_for_exits(&self.node, &killed);
 
         #[cfg(feature = "grains")]
         crate::grain_host::GrainHost::shutdown_grains_if_present(
