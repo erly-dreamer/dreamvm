@@ -1321,7 +1321,9 @@ fn tail_lines(text: &str, count: usize) -> String {
 /// The lines go to a file named by `DREAM_CORPUS_EVENTS`, not to the console:
 /// suites capture and redirect the console themselves, and a formatter that
 /// wrote there hung several suites under DREAM. A killed run leaves the prefix
-/// on disk. `trace: true` stays: it is what serialises the suite's modules.
+/// on disk. `max_cases: 1` runs the suite serially and `seed: 0` keeps definition
+/// order, the same on both engines; `trace: true` would do the first but also
+/// makes every test timeout infinite, which hangs suites that test timeouts.
 const EXUNIT_RECORDER: &str = r#"
 defmodule DreamCorpusRecorder do
   use GenServer
@@ -1355,7 +1357,7 @@ defmodule DreamCorpusRecorder do
   end
   def handle_cast(_event, file), do: {:noreply, file}
 end
-ExUnit.configure(trace: true, formatters: [ExUnit.CLIFormatter, DreamCorpusRecorder])
+ExUnit.configure(max_cases: 1, seed: 0, formatters: [ExUnit.CLIFormatter, DreamCorpusRecorder])
 "#;
 
 /// What the recorder reported for one run.
