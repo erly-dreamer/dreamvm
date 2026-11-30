@@ -85,39 +85,12 @@ COUNTER_PER="${COUNTER_PER:-3000000}"
 CPU_SET_S1="${CPU_SET_S1:-}"
 CPU_SET_S4="${CPU_SET_S4:-}"
 
-[[ -x "$DREAMVM_BIN" ]] || { echo "error: DREAM binary not found at $DREAMVM_BIN" >&2; exit 1; }
-[[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
-command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
-command -v openssl >/dev/null || { echo "error: openssl not available (needed for the TLS row cert)" >&2; exit 1; }
-if [[ -n "$CPU_SET_S1$CPU_SET_S4" ]]; then
-    command -v taskset >/dev/null || { echo "error: taskset not available" >&2; exit 1; }
-fi
-
-fail=0
-SUBSYSTEM_RAW_DIR="${SUBSYSTEM_RAW_DIR:-}"
-if [[ -n "$SUBSYSTEM_RAW_DIR" ]]; then
-    mkdir -p "$SUBSYSTEM_RAW_DIR"
-    raw_parent="$(cd "$SUBSYSTEM_RAW_DIR" && pwd -P)"
-    case "$raw_parent/" in
-        "$ROOT_PHYSICAL/"*)
-            echo "error: SUBSYSTEM_RAW_DIR must be outside the repository" >&2
-            exit 1
-            ;;
-    esac
-    tmp="$(mktemp -d "$raw_parent/run.XXXXXXXX")"
-    trap 'echo "subsystem raw outputs retained at: $tmp" >&2' EXIT
-else
-    tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
-fi
-
 ALL_ROWS="$DEFAULT_SUBSYSTEM_ROWS etf_encode etf_decode"
 
 row_enabled() { # <name>
     local name="$1" selected
-    [[ "$SUBSYSTEM_ROWS" == "all" ]] && return 0
     for selected in ${SUBSYSTEM_ROWS//,/ }; do
-        [[ "$selected" == "$name" ]] && return 0
+        [[ "$selected" == "all" || "$selected" == "$name" ]] && return 0
     done
     return 1
 }
@@ -130,11 +103,39 @@ for selected in ${SUBSYSTEM_ROWS//,/ }; do
     fi
 done
 
-if row_enabled etf_encode || row_enabled etf_decode; then
+if row_enabled etf_roundtrip || row_enabled etf_encode || row_enabled etf_decode; then
     if [[ ! "$ETF_ITERS" =~ ^[1-9][0-9]*$ ]]; then
-        echo "error: ETF_ITERS must be a positive integer for ETF phase rows" >&2
+        echo "error: ETF_ITERS must be a positive integer for ETF rows" >&2
         exit 1
     fi
+fi
+
+[[ -x "$DREAMVM_BIN" ]] || { echo "error: DREAM binary not found at $DREAMVM_BIN" >&2; exit 1; }
+[[ -n "$MISE_OTP" && -x "$ERL" ]] || { echo "error: pinned mise erlang not found (mise where erlang -> '$MISE_OTP'); run 'mise install'" >&2; exit 1; }
+command -v perf >/dev/null || { echo "error: perf not available" >&2; exit 1; }
+if row_enabled tls_record; then
+    command -v openssl >/dev/null || { echo "error: openssl not available (needed for the TLS row cert)" >&2; exit 1; }
+fi
+if [[ -n "$CPU_SET_S1$CPU_SET_S4" ]]; then
+    command -v taskset >/dev/null || { echo "error: taskset not available" >&2; exit 1; }
+fi
+
+fail=0
+SUBSYSTEM_RAW_DIR="${SUBSYSTEM_RAW_DIR:-}"
+if [[ -n "$SUBSYSTEM_RAW_DIR" ]]; then
+    case "$(realpath -m -- "$SUBSYSTEM_RAW_DIR")/" in
+        "$ROOT_PHYSICAL/"*)
+            echo "error: SUBSYSTEM_RAW_DIR must be outside the repository" >&2
+            exit 1
+            ;;
+    esac
+    mkdir -p "$SUBSYSTEM_RAW_DIR"
+    raw_parent="$(cd "$SUBSYSTEM_RAW_DIR" && pwd -P)"
+    tmp="$(mktemp -d "$raw_parent/run.XXXXXXXX")"
+    trap 'echo "subsystem raw outputs retained at: $tmp" >&2' EXIT
+else
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
 fi
 
 # Stage ONLY the subsystem fixtures into an isolated ebin. The flat fixtures
@@ -149,13 +150,16 @@ mkdir -p "$SUBSYS_EBIN"
 cp "$FIXTURES"/subsys_*.beam "$SUBSYS_EBIN"/
 
 # A throwaway self-signed cert for the TLS row, minted once per rig run. Not
-# committed, removed with $tmp on exit. RSA-2048 loads on both OTP's ssl and
-# DREAM's rustls-backed listener.
+# committed. It lives in $tmp, so it is removed on exit unless SUBSYSTEM_RAW_DIR
+# retains that directory. RSA-2048 loads on both OTP's ssl and DREAM's
+# rustls-backed listener.
 CERT="$tmp/cert.pem"
 KEY="$tmp/key.pem"
-openssl req -x509 -newkey rsa:2048 -keyout "$KEY" -out "$CERT" -days 2 -nodes \
-    -subj "/CN=localhost" >/dev/null 2>&1 \
-    || { echo "error: openssl could not mint the TLS cert" >&2; exit 1; }
+if row_enabled tls_record; then
+    openssl req -x509 -newkey rsa:2048 -keyout "$KEY" -out "$CERT" -days 2 -nodes \
+        -subj "/CN=localhost" >/dev/null 2>&1 \
+        || { echo "error: openssl could not mint the TLS cert" >&2; exit 1; }
+fi
 
 cpu_set() { # <schedulers>
     local variable="CPU_SET_S$1"
@@ -172,25 +176,36 @@ run_vm() { # <schedulers> <cmd...>
     fi
 }
 
+# Every measured run is bounded like the correctness runs; a hung VM fails its
+# row (or the boot baseline) instead of stalling the sweep.
 run_counters() { # <outfile> <schedulers> <cmd...>
     local out="$1" s="$2" cpus; shift 2
     cpus="$(cpu_set "$s")"
     if [[ -n "$cpus" ]]; then
         perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- \
-            taskset -c "$cpus" "$@" >/dev/null 2>&1
+            timeout 120 taskset -c "$cpus" "$@" >/dev/null 2>&1
     else
         perf stat -x, -r "$REPEAT" -e "$EVENTS" -o "$out" -- \
-            "$@" >/dev/null 2>&1
+            timeout 120 "$@" >/dev/null 2>&1
     fi
 }
 
 counter() { # <file> <event-prefix>
     # Hybrid CPUs (separate cpu_core/cpu_atom PMUs) emit one row per PMU
     # for the same logical event; sum the numeric rows and skip
-    # "<not counted>" so the total is scheduling-independent.
+    # "<not counted>" so the total is scheduling-independent. A row that ran
+    # under 99% of the time was multiplexed and is rejected. The running
+    # percentage is field 5, or field 6 when perf puts the repeat variance
+    # (a trailing-% field) before the runtime.
     awk -F, -v ev="$2" '
-        $3 ~ ev && $1 ~ /^[0-9]/ { s += $1; found = 1 }
+        $3 ~ ev && $1 ~ /^[0-9]/ {
+            p = ($6 ~ /%$/ || $4 !~ /%$/) ? $5 : $6
+            sub(/%$/, "", p)
+            if (p !~ /^[0-9.]+$/ || p + 0 < 99) bad = 1
+            s += $1; found = 1
+        }
         END {
+            if (bad) { print "error: multiplexed or unparsable perf row for " ev > "/dev/stderr"; exit 1 }
             if (!found) exit 1
             if (s == int(s)) printf "%.0f\n", s
             else printf "%.2f\n", s
@@ -250,8 +265,10 @@ row() {
         || { echo "$name @ +S$s: otp perf run failed"; fail=1; return; }
 
     local d_i c_i d_c c_c
-    d_i="$(counter "$d_out" instructions)"; c_i="$(counter "$c_out" instructions)"
-    d_c="$(counter "$d_out" cycles)";       c_c="$(counter "$c_out" cycles)"
+    {
+        d_i="$(counter "$d_out" instructions)" && c_i="$(counter "$c_out" instructions)" \
+            && d_c="$(counter "$d_out" cycles)" && c_c="$(counter "$c_out" cycles)"
+    } || { echo "$name @ +S$s: perf counters missing or multiplexed -- row skipped"; fail=1; return; }
 
     awk -v n="$name @ +S$s" \
         -v di="$d_i" -v ci="$c_i" -v dc="$d_c" -v cc="$c_c" \
@@ -260,7 +277,7 @@ row() {
     function pct(b, t) { return sprintf("%.0f%%", 100 * b / t) }
     BEGIN {
         ndi = di - dbi; nci = ci - cbi; ndc = dc - dbc; ncc = cc - cbc
-        if (nci <= 0 || ncc <= 0) {
+        if (ndi <= 0 || ndc <= 0 || nci <= 0 || ncc <= 0) {
             printf "%-22s | workload too small vs boot -- row not comparable\n", n
             exit
         }
