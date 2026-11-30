@@ -462,6 +462,26 @@ mod tests {
     }
 
     #[test]
+    fn app_src_name_reads_past_an_external_fun() {
+        // OTP's file:consult/1 accepts `fun M:F/A` literals in env values.
+        let src = "{application, x, [{env, [{k, fun erlang:length/1}]}]}.\n";
+        assert_eq!(app_name(src), Some("x".to_string()));
+    }
+
+    #[test]
+    fn detect_rebar3_reads_a_config_holding_an_external_fun() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("rebar.config"),
+            "{custom, fun erlang:length/1}.\n{deps, [ranch]}.\n",
+        )
+        .unwrap();
+        let project = detect_rebar3(dir.path()).unwrap().unwrap();
+        let names: Vec<&str> = project.deps.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["ranch"]);
+    }
+
+    #[test]
     fn app_src_name_is_an_atom_not_a_variable() {
         // `My_app` is an Erlang variable, not an atom: not a term file.
         assert_eq!(app_name("{application, My_app, []}.\n"), None);
