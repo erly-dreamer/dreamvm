@@ -45,9 +45,6 @@ pub enum StubError {
         /// The existing name the pid is registered under.
         existing: Atom,
     },
-    /// A test told the stub to refuse this operation
-    /// ([`StubSubstrate::refuse`]).
-    Refused(&'static str),
 }
 
 impl fmt::Display for StubError {
@@ -67,7 +64,6 @@ impl fmt::Display for StubError {
                     pid
                 )
             }
-            StubError::Refused(operation) => write!(f, "{operation} refused"),
         }
     }
 }
@@ -195,8 +191,6 @@ pub struct StubSubstrate {
     /// default.
     clock_ms: u64,
     timers: Vec<ArmedTimer>,
-    /// Operations a test told the stub to refuse, by trait method name.
-    refused: HashSet<&'static str>,
 }
 
 /// One monitor the stub currently holds, as taken by `monitor` and released
@@ -242,27 +236,7 @@ impl StubSubstrate {
             log: StubOpLog::default(),
             clock_ms: 0,
             timers: Vec::new(),
-            refused: HashSet::new(),
         }
-    }
-
-    /// Make `operation` (`"monitor"` or `"exit"`) fail with
-    /// [`StubError::Refused`] until [`allow`](Self::allow) is called, so a
-    /// test can drive a host's substrate-error path.
-    pub fn refuse(&mut self, operation: &'static str) {
-        self.refused.insert(operation);
-    }
-
-    /// Stop refusing `operation`.
-    pub fn allow(&mut self, operation: &'static str) {
-        self.refused.remove(operation);
-    }
-
-    fn check(&self, operation: &'static str) -> Result<(), StubError> {
-        if self.refused.contains(operation) {
-            return Err(StubError::Refused(operation));
-        }
-        Ok(())
     }
 
     /// Advance the stub's monotonic clock by `ms` and fire every timer
@@ -523,7 +497,6 @@ impl NodeSubstrate for StubSubstrate {
         // delivers no signals, so it models the "records nothing" half; the
         // "fires noproc" half is pinned for the real substrates by the
         // battery's signal tier.
-        self.check("monitor")?;
         let ref_ = self.alloc_ref();
         let row = StubMonitor {
             ref_: ref_.clone(),
@@ -557,7 +530,7 @@ impl NodeSubstrate for StubSubstrate {
     }
 
     fn exit(&mut self, _to: Pid, _reason: Term) -> Result<(), Self::Error> {
-        self.check("exit")
+        Ok(())
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {

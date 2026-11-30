@@ -4,7 +4,8 @@
 //! # `dreamvm-core-actor` (Layer 13)
 //!
 //! The `native-processes` feature enables Rust service and grain protocols,
-//! including the GenServer, supervisor, and substrate APIs. The default `beam`
+//! including the GenServer and substrate APIs and the supervisor child-spec
+//! vocabulary. The default `beam`
 //! feature also enables BEAM execution homes and code loading support.
 //!
 //! Cache-line-split unified `Actor`:

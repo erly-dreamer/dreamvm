@@ -65,8 +65,8 @@
 //!
 //! ## Related modules and crates
 //!
-//! - [`crate::genserver`] and [`crate::supervisor`] - OTP `gen_server`
-//!   and `supervisor` state machines generic over [`NodeSubstrate`].
+//! - [`crate::genserver`] - the OTP `gen_server` state machine generic over
+//!   [`NodeSubstrate`].
 //! - `dreamvm-host-runtime` and `dreamvm-cluster` - DREAM process homes,
 //!   typed/raw service drivers, supervision bridges, and cluster hosts
 //!   (`pg`, `global`, `erpc`, `net_kernel`) built on these primitives.
