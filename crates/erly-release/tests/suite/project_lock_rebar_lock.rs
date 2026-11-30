@@ -257,6 +257,13 @@ fn repeated_hash_metadata_keeps_the_first_entry() {
     let pkg = &lf.packages[0];
     assert_eq!(pkg.checksum_inner.as_deref(), Some("INNER1"));
     assert_eq!(pkg.checksum_outer.as_deref(), Some("OUTER1"));
+
+    // The first entry wins even when its checksum is not a string.
+    let input = br#"{"1.2.0",
+[{<<"p">>,{pkg,<<"p">>,<<"1.0.0">>},0}]}.
+[{pkg_hash,[{<<"p">>,undefined},{<<"p">>,<<"ABCD">>}]}]."#;
+    let lf = parse_rebar_lock(input).expect("should parse");
+    assert_eq!(lf.packages[0].checksum_inner, None);
 }
 
 #[test]

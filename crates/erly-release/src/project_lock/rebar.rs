@@ -35,6 +35,12 @@ use crate::rel::{as_proper_list, as_tuple};
 /// An absent or malformed second term leaves checksums as `None` (best-effort
 /// enrichment, never fails the parse).
 ///
+/// As in rebar3 (`rebar_config:expand_locks/3`), checksums attach only to
+/// Hex (`pkg`) entries; a git entry named in the hash lists keeps `None`. A
+/// repeated `pkg_hash` / `pkg_hash_ext` tag or a repeated package name
+/// within one list keeps its first entry, as `proplists:get_value/2` does,
+/// even when that first checksum is not a string.
+///
 /// Returns `Ok(Lockfile { packages: vec![], .. })` for the degenerate `[].`
 /// empty-list variant that rebar3 writes when there are no dependencies.
 pub fn parse_rebar_lock(bytes: &[u8]) -> Result<Lockfile, LockfileError> {
@@ -135,8 +141,10 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
     let entries = as_proper_list(term)?;
 
     // Collect pkg_hash and pkg_hash_ext proplists from the top-level list.
-    let mut outer: Option<&[Term]> = None;
-    let mut inner: Option<&[Term]> = None;
+    // The outer `Option` records that the tag was seen; the inner one whether
+    // its value is a list.
+    let mut outer: Option<Option<&[Term]>> = None;
+    let mut inner: Option<Option<&[Term]>> = None;
 
     for entry in entries {
         let tuple = match as_tuple(entry) {
@@ -156,11 +164,11 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
             // (`rebar_app_utils.erl`). So `pkg_hash` is the INNER hash.
             // `proplists:get_value/3` reads the first entry for a key, so a
             // repeated tag never replaces the first one.
-            "pkg_hash" if inner.is_none() => {
-                inner = as_proper_list(&tuple[1]);
+            "pkg_hash" => {
+                inner.get_or_insert(as_proper_list(&tuple[1]));
             }
-            "pkg_hash_ext" if outer.is_none() => {
-                outer = as_proper_list(&tuple[1]);
+            "pkg_hash_ext" => {
+                outer.get_or_insert(as_proper_list(&tuple[1]));
             }
             _ => {}
         }
@@ -169,8 +177,8 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
     // Fold both proplists straight into the result map: each name is hashed
     // once, into the map that is actually returned.
     let mut result: HashMap<String, HashPair> = HashMap::new();
-    absorb_hashes(outer, &mut result, |pair| &mut pair.0);
-    absorb_hashes(inner, &mut result, |pair| &mut pair.1);
+    absorb_hashes(outer.flatten(), &mut result, |pair| &mut pair.0);
+    absorb_hashes(inner.flatten(), &mut result, |pair| &mut pair.1);
 
     Some(result)
 }
@@ -178,25 +186,26 @@ fn parse_hash_term(term: &Term) -> Option<HashMap<String, HashPair>> {
 /// Fold one `{Name, Hash}` proplist into `result`, writing each hash through
 /// `slot`.
 ///
-/// Elements that are not `{Name, Hash}` 2-tuples of decodable strings are
+/// Elements that are not `{Name, Hash}` 2-tuples with a decodable name are
 /// skipped -- the second top-level term is best-effort enrichment and never
-/// fails the parse. A repeated name keeps its first hash.
+/// fails the parse. A hash that is not a string reads as `None`. A repeated
+/// name keeps its first entry, even when that entry's hash is `None`.
 fn absorb_hashes(
     pairs: Option<&[Term]>,
     result: &mut HashMap<String, HashPair>,
     slot: impl Fn(&mut HashPair) -> &mut Option<String>,
 ) {
-    for pair in pairs.unwrap_or_default() {
+    // Walk the list backwards so the first entry for a name is written
+    // last and wins, as with rebar3's `proplists:get_value(Name, Hashes)`.
+    for pair in pairs.unwrap_or_default().iter().rev() {
         let t = match as_tuple(pair) {
             Some(t) if t.len() == 2 => t,
             _ => continue,
         };
-        let (Some(name), Some(hash)) = (parse_string(&t[0]), parse_string(&t[1])) else {
+        let Some(name) = parse_string(&t[0]) else {
             continue;
         };
-        // First entry for a name wins, as with rebar3's
-        // `proplists:get_value(Name, Hashes)`.
-        slot(result.entry(name).or_default()).get_or_insert(hash);
+        *slot(result.entry(name).or_default()) = parse_string(&t[1]);
     }
 }
 
