@@ -146,7 +146,7 @@
 //!
 //! | OTP option            | Mapping                                              |
 //! |-----------------------|------------------------------------------------------|
-//! | `caseless`            | `RegexBuilder::case_insensitive(true)`               |
+//! | `caseless`            | inline `(?i)` flag prefix                            |
 //! | `multiline`           | `RegexBuilder::multi_line(true)`                     |
 //! | `dotall`              | `RegexBuilder::dot_matches_new_line(true)`           |
 //! | `extended`            | `RegexBuilder::ignore_whitespace(true)`              |
@@ -352,6 +352,13 @@ impl CompiledRegex {
         })
     }
 
+    /// Whether the pattern uses `\K`, which can report a match start past
+    /// the candidate start a `firstline` bound applies to.
+    pub(crate) fn keeps_out(&self) -> bool {
+        let extended = self.flags.ignore_whitespace.then_some(self.flags.newline);
+        lexemes(&self.source, extended).any(|(_, lexeme)| lexeme == r"\K")
+    }
+
     /// Run `f` against the program for these match flags and limits, building
     /// and caching it on first use. `None` means a nonempty match is
     /// impossible. Capacity rejection is a resource failure; an unsupported
@@ -368,12 +375,13 @@ impl CompiledRegex {
         f: impl FnOnce(Option<&Engine>) -> R,
     ) -> Result<R, selected::WorkerFailure> {
         let anchored = anchored || self.flags.anchored;
-        // Zero limits are short-circuited at match time without recompiling.
-        let eff_ml = match_limit.filter(|&n| n > 0);
-        // Without `c-pcre2`, `match_limit_recursion > 0` does not affect the
+        // PCRE2 counts every limit itself, zero included; fancy-regex
+        // short-circuits a zero limit at match time.
+        let eff_ml = match_limit;
+        // Without `c-pcre2`, `match_limit_recursion` does not affect the
         // `fancy-regex` engine, so normalize it out of the cache key.
         #[cfg(feature = "c-pcre2")]
-        let eff_mlr = match_limit_recursion.filter(|&n| n > 0);
+        let eff_mlr = match_limit_recursion;
         #[cfg(not(feature = "c-pcre2"))]
         let eff_mlr = {
             let _ = match_limit_recursion;
@@ -528,6 +536,17 @@ impl NewlineConvention {
     }
 }
 
+/// The byte width of the UTF-8 character that starts `bytes`, read from its
+/// lead byte, or `None` when `bytes` is empty.
+pub(crate) fn utf8_lead_width(bytes: &[u8]) -> Option<usize> {
+    Some(match *bytes.first()? {
+        0xf0.. => 4,
+        0xe0.. => 3,
+        0xc0.. => 2,
+        _ => 1,
+    })
+}
+
 /// The last byte offset a `firstline` match may start at: the start of the
 /// first newline at or after the search `offset`, or the subject's end. PCRE2
 /// bounds its candidate starts there (`pcre2_match.c`); the match itself may
@@ -619,10 +638,10 @@ pub(crate) struct CompileFlags {
     /// at AST-escape time on OTP 28.1+, then re-materialises the pattern via
     /// `:re.import/1` at run time. See [`selected::start`] for the export path.
     pub(crate) export: bool,
-    /// Optional `{match_limit, N}` cap (`N > 0`), wired to `fancy-regex`'s
+    /// Optional `{match_limit, N}` cap, wired to `fancy-regex`'s
     /// `backtrack_limit` and `c-pcre2`'s `(*NO_JIT)(*LIMIT_MATCH=N)`.
     pub(crate) match_limit: Option<u32>,
-    /// Optional `{match_limit_recursion, N}` cap (`N > 0`), wired to
+    /// Optional `{match_limit_recursion, N}` cap, wired to
     /// `c-pcre2`'s `(*NO_JIT)(*LIMIT_DEPTH=N)` (not fed to `fancy-regex`'s
     /// horizontal `backtrack_limit`).
     pub(crate) match_limit_recursion: Option<u32>,
@@ -701,21 +720,26 @@ fn translate_quote_blocks<'a>(pat: &'a str) -> Cow<'a, str> {
     if !pat.contains(r"\Q") {
         return Cow::Borrowed(pat);
     }
-    let expand = |quote: &str, out: &mut String| {
-        let body = &quote[2..];
-        let body = body.strip_suffix(r"\E").unwrap_or(body);
-        body.chars().for_each(|c| escape_regex_meta(c, out));
+    // A quoted `-` inside a class is a member, never a range operator.
+    let expand = |quote: &str, in_class: bool, out: &mut String| {
+        for c in quote_body(quote).chars() {
+            if in_class && c == '-' {
+                out.push_str(r"\-");
+            } else {
+                escape_regex_meta(c, out);
+            }
+        }
     };
     rewrite_lexemes(pat, None, |at, lexeme| {
         if lexeme.starts_with(r"\Q") {
             let mut out = String::with_capacity(lexeme.len() * 2);
-            expand(lexeme, &mut out);
+            expand(lexeme, false, &mut out);
             Some(out)
         } else if lexeme.starts_with('[') && lexeme.contains(r"\Q") {
             let mut out = String::with_capacity(lexeme.len() * 2);
             for (_, item, kind) in class_items(pat, at) {
                 match kind {
-                    ClassItem::Quote => expand(item, &mut out),
+                    ClassItem::Quote => expand(item, true, &mut out),
                     _ => out.push_str(item),
                 }
             }
@@ -919,6 +943,12 @@ fn escape_end(pattern: &str, at: usize) -> usize {
     }
 }
 
+/// The quoted text of a `\Q...\E` lexeme or class item.
+fn quote_body(quote: &str) -> &str {
+    let body = &quote[2..];
+    body.strip_suffix(r"\E").unwrap_or(body)
+}
+
 /// The byte offset just past the `\Q...\E` quotation block whose `\Q` is at
 /// `at`; an unterminated block runs to the end of the pattern.
 fn quote_end(pattern: &str, at: usize) -> usize {
@@ -1110,24 +1140,62 @@ fn translate_ascii_classes<'a>(pat: &'a str) -> Cow<'a, str> {
         if !lexeme.starts_with('[') {
             return ascii_class_for(lexeme, false).map(Cow::Borrowed);
         }
-        let mut out = String::with_capacity(lexeme.len() + 16);
-        for (_, item, _) in class_items(pat, at) {
-            out.push_str(ascii_class_for(item, true).unwrap_or(item));
+        let items: Vec<_> = class_items(pat, at).collect();
+        // An unterminated class stays as it is, for the engine to refuse.
+        if items
+            .last()
+            .is_none_or(|&(_, _, kind)| kind != ClassItem::Close)
+        {
+            return None;
         }
-        Some(Cow::Owned(out))
+        let negated = items.first().is_some_and(|&(_, open, _)| open == "[^");
+        // Members other than `\w` / `\W`, which stay in one class.
+        let mut members = String::new();
+        // `\w` / `\W` keep PCRE2's case-sensitive ASCII membership under
+        // `caseless`: a caseless class of ASCII word characters would also
+        // take in their Unicode case partners (the Kelvin sign for `k`, the
+        // long s for `s`), so each becomes its own case-sensitive class.
+        let mut word = Vec::new();
+        for &(_, item, kind) in &items {
+            match (kind, item) {
+                (ClassItem::Open | ClassItem::Close, _) => {}
+                (ClassItem::Escape, r"\w" | r"\W") => word.push(item),
+                // A leading `^` member must not read as negation once the
+                // class is rebuilt.
+                (ClassItem::Char, "^") if members.is_empty() => members.push_str(r"\^"),
+                _ => members.push_str(ascii_class_for(item, true).unwrap_or(item)),
+            }
+        }
+        if word.is_empty() {
+            let open = if negated { "[^" } else { "[" };
+            return Some(Cow::Owned(format!("{open}{members}]")));
+        }
+        let mut alternatives: Vec<String> = word
+            .iter()
+            .filter_map(|escape| ascii_class_for(escape, false).map(str::to_owned))
+            .collect();
+        if !members.is_empty() {
+            alternatives.push(format!("[{members}]"));
+        }
+        let union = alternatives.join("|");
+        Some(Cow::Owned(if negated {
+            format!(r"(?:(?!{union})[\s\S])")
+        } else {
+            format!("(?:{union})")
+        }))
     })
 }
 
 /// The static ASCII expansion of a `\w`/`\d`/`\s` (or negated) escape, or
 /// `None` for any other lexeme. `in_class` selects the bare set body for use
-/// inside `[...]` over the standalone bracketed form.
+/// inside `[...]` over the standalone bracketed form; [`translate_ascii_classes`]
+/// keeps `\w` / `\W` out of a class. The standalone `\w` / `\W` forms are
+/// case-sensitive groups, so `caseless` never adds a Unicode case partner.
 fn ascii_class_for(escape: &str, in_class: bool) -> Option<&'static str> {
     // OTP/PCRE `\s` = HT, LF, VT, FF, CR, space.
     Some(match (escape, in_class) {
-        (r"\w", false) => "[0-9A-Za-z_]",
-        (r"\w", true) => "0-9A-Za-z_",
-        (r"\W", false) => "[^0-9A-Za-z_]",
-        (r"\W", true) => r"\x00-\x2F\x3A-\x40\x5B-\x5E\x60\x7B-\x{10FFFF}",
+        (r"\w", _) => "(?-i:[0-9A-Za-z_])",
+        (r"\W", _) => "(?-i:[^0-9A-Za-z_])",
         (r"\d", false) => "[0-9]",
         (r"\d", true) => "0-9",
         (r"\D", false) => "[^0-9]",
@@ -1211,7 +1279,10 @@ fn check_pattern(pat: &str, extended: Option<NewlineConvention>) -> Result<(), R
         if !lexeme.starts_with('[') {
             continue;
         }
-        let items: Vec<_> = class_items(pat, at).collect();
+        // An empty `\Q\E` is no class member, so a range skips over it.
+        let items: Vec<_> = class_items(pat, at)
+            .filter(|&(_, item, kind)| !(kind == ClassItem::Quote && quote_body(item).is_empty()))
+            .collect();
         // `start` is the item a pending `-` would make a range from.
         let mut start: Option<usize> = None;
         let mut index = 1;
@@ -1380,7 +1451,13 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // caller's: refuse whole-pattern recursion `(?R)`, which fancy-regex would
     // silently mismatch, and set escapes used as class range endpoints. A
     // quoted `\Q(?R)\E` or a commented one is not a group ([`lexemes`]).
-    check_pattern(pattern_str, extended)?;
+    check_pattern(pattern_str, extended).map_err(|error| match error {
+        // A byte pattern reaches here Latin-1 decoded; report input bytes.
+        RegexError::Unsupported(message, at) if !flags.unicode => {
+            RegexError::Unsupported(message, pattern_str[..at].chars().count())
+        }
+        error => error,
+    })?;
     // `extended` (PCRE2 `PCRE2_EXTENDED`): strip unescaped whitespace and
     // `#` comments outside character classes and quotation blocks. DREAM does
     // this itself rather than via the engine's `ignore_whitespace` flag: the
@@ -1488,8 +1565,13 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
             0,
         ));
     }
+    // `caseless` is an inline `(?i)` rather than the builder setter, which
+    // would override the case-sensitive `(?-i:...)` groups that keep `\w` /
+    // `\W` ASCII-only ([`translate_ascii_classes`]).
+    if flags.case_insensitive {
+        pat = Cow::Owned(format!("(?i){pat}"));
+    }
     let mut builder = fancy_regex::RegexBuilder::new(&pat);
-    builder.case_insensitive(flags.case_insensitive);
     builder.multi_line(flags.multi_line);
     builder.dot_matches_new_line(flags.dot_matches_new_line);
     builder.find_not_empty(flags.notempty);
@@ -1782,6 +1864,17 @@ fn pattern_group_names(pattern: &str) -> Vec<Option<String>> {
             names.push(None);
             continue;
         }
+        // The `(1)`, `(<name>)` or `(R)` reference of a conditional group
+        // `(?(...)` is not a group; an assertion condition `(?(?=...)` is
+        // scanned as usual.
+        if let Some(condition) = rest.strip_prefix("?(")
+            && !condition.starts_with(['?', '*'])
+        {
+            skip_to = condition
+                .find(')')
+                .map_or(pattern.len(), |close| at + 3 + close + 1);
+            continue;
+        }
         let named = ["?P<", "?<", "?'"].iter().find_map(|opener| {
             let body = rest.strip_prefix(opener)?;
             if opener.ends_with('<') && body.starts_with(['=', '!']) {
@@ -1991,12 +2084,22 @@ mod tests {
 
     #[test]
     fn translate_ascii_classes_unit() {
-        assert_eq!(translate_ascii_classes(r"\w"), r"[0-9A-Za-z_]");
+        assert_eq!(translate_ascii_classes(r"\w"), r"(?-i:[0-9A-Za-z_])");
         assert_eq!(translate_ascii_classes(r"\d"), r"[0-9]");
-        assert_eq!(translate_ascii_classes(r"\W"), r"[^0-9A-Za-z_]");
+        assert_eq!(translate_ascii_classes(r"\W"), r"(?-i:[^0-9A-Za-z_])");
         // Inside a class: bare body, no nested brackets.
-        assert_eq!(translate_ascii_classes(r"[\w]"), r"[0-9A-Za-z_]");
         assert_eq!(translate_ascii_classes(r"[\dx]"), r"[0-9x]");
+        // `\w` / `\W` leave the class as case-sensitive alternatives.
+        assert_eq!(
+            translate_ascii_classes(r"[\wé]"),
+            r"(?:(?-i:[0-9A-Za-z_])|[é])"
+        );
+        assert_eq!(
+            translate_ascii_classes(r"[^\W]"),
+            r"(?:(?!(?-i:[^0-9A-Za-z_]))[\s\S])"
+        );
+        // An unterminated class is left for the engine to refuse.
+        assert_eq!(translate_ascii_classes(r"[\d"), r"[\d");
         // Escaped \\w (literal backslash + w) is untouched.
         assert_eq!(translate_ascii_classes(r"\\w"), r"\\w");
         // A negated escape inside a class becomes its ASCII complement ranges.
@@ -2054,6 +2157,11 @@ mod tests {
         assert_eq!(
             pattern_group_names(r"(?#(x)(?<f>y)"),
             vec![None, Some("f".to_owned())]
+        );
+        // A conditional group's reference is not a group.
+        assert_eq!(
+            pattern_group_names(r"(a)?(?(1)y|z)(?<n>)"),
+            vec![None, None, Some("n".to_owned())]
         );
     }
 
@@ -2119,6 +2227,8 @@ mod tests {
         // 29.0.5: `[\Q]` quotes the `]` and leaves the class unterminated), so
         // the `]` is emitted escaped rather than closing the class.
         assert_eq!(translate_quote_blocks(r"[\Q]"), r"[\]");
+        // A quoted `-` inside a class is a member, not a range.
+        assert_eq!(translate_quote_blocks(r"[a\Q-\Ez]"), r"[a\-z]");
         // No `\Q` -- pattern is unchanged.
         assert_eq!(translate_quote_blocks(r"a(b)c"), r"a(b)c");
     }
@@ -2158,8 +2268,20 @@ mod tests {
         for invalid in [r"[\D-9]", r"[a-\d]", r"[[:alpha:]-z]", r"[\p{L}-z]"] {
             assert!(check_pattern(invalid, None).is_err(), "{invalid}");
         }
-        for valid in [r"[\d-]", r"[-\w]", r"[a-z-\d]", r"[\Q\d\E-9]"] {
+        for valid in [r"[\d-]", r"[-\w]", r"[a-z-\d]", r"[\Q\d\E-9]", r"[a\Q-\Ez]"] {
             assert!(check_pattern(valid, None).is_ok(), "{valid}");
         }
+        // An empty quotation block is no range endpoint.
+        assert!(check_pattern(r"[0-\Q\E\d]", None).is_err());
+        // A byte pattern's offsets are its input bytes, not the Latin-1
+        // decoded string's.
+        let byte_pattern: String = [255, b'(', b'?', b'R', b')']
+            .into_iter()
+            .map(char::from)
+            .collect();
+        assert!(matches!(
+            build_regex_with_flags(&byte_pattern, &CompileFlags::default()),
+            Err(RegexError::Unsupported(_, 1))
+        ));
     }
 }

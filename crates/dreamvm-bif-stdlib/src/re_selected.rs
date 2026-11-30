@@ -108,7 +108,6 @@ pub(crate) fn run_engine(
     engine: &Engine,
     nonempty: Option<&Engine>,
     subject: &[u8],
-    subject_str: Option<&str>,
     unicode: bool,
     options: &RunOptions,
     count: Option<i64>,
@@ -122,7 +121,6 @@ pub(crate) fn run_engine(
                 Engine::Pcre2(_) => unreachable!("nonempty flags preserve the regex backend"),
             }),
             subject,
-            subject_str,
             unicode,
             options,
             count,
@@ -142,22 +140,16 @@ fn run_fancy(
     regex: &fancy_regex::Regex,
     nonempty: Option<&fancy_regex::Regex>,
     bytes: &[u8],
-    subject_str: Option<&str>,
     unicode: bool,
     options: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
     let raw = bytes;
     let (text, remap) = if unicode {
-        let text = if let Some(s) = subject_str {
-            s.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
-            Cow::Borrowed(s)
-        } else {
-            let text = std::str::from_utf8(raw).map_err(|_| WorkerFailure::Badarg)?;
-            text.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
-            Cow::Borrowed(text)
-        };
-        (text, None)
+        // fancy-regex matches a `str`, so the whole subject must be UTF-8.
+        let text = std::str::from_utf8(raw).map_err(|_| WorkerFailure::Badarg)?;
+        text.get(options.offset..).ok_or(WorkerFailure::Badarg)?;
+        (Cow::Borrowed(text), None)
     } else if raw.is_ascii() {
         let text = Cow::Borrowed(std::str::from_utf8(raw).expect("ascii is valid utf-8"));
         (text, None)
@@ -448,7 +440,7 @@ mod oracle_tests {
             let engine = super::super::compile_engine(&pattern, &flags)
                 .unwrap_or_else(|_| panic!("{} failed to compile", entry.name));
             let subject: Arc<[u8]> = entry.subject.into_bytes().into();
-            let result = run_engine(&engine, None, &subject, None, false, &options, None)
+            let result = run_engine(&engine, None, &subject, false, &options, None)
                 .expect("oracle matching completes");
             match (entry.expected, result) {
                 (Expected::Nomatch, RunResult::Nomatch) => {}

@@ -78,7 +78,10 @@ The default `re` implementation uses the pure-Rust `fancy-regex` backend and
 supports common lookaround, backreference, named-group, and conditional forms.
 A small PCRE2-specific tail (`\X` graphemes, `(?R)` recursion and subroutine
 calls, `(?(DEFINE))`, and the CR and any-Unicode newline modes) is rejected
-with an explicit error rather than answered wrongly.
+with an explicit error rather than answered wrongly. Under `unicode`, the
+default backend needs the whole subject to be valid UTF-8, so an invalid byte
+before the `{offset, N}` start raises `badarg` where OTP still searches from
+the offset.
 
 Build with `--features c-pcre2` to enable the PCRE2 backend and close that
 tail; `--features c-openssl` does the same for the exotic crypto tail, and

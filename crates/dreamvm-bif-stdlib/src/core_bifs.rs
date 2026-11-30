@@ -41,7 +41,7 @@ use crate::re::selected::{
 #[cfg(feature = "regex")]
 use crate::re::{
     BsrMode, CaptureKey, CaptureSpec, CaptureType, CompileFlags, CompiledRegex, NewlineConvention,
-    RegexError, RunOptions, compile_engine, firstline_limit,
+    RegexError, RunOptions, compile_engine, firstline_limit, utf8_lead_width,
 };
 use crate::time_calendar::{calendar_to_posix, os_system_time_us, us_to_triple};
 use crate::zlib_deflate::{DeflateFlush, DeflateInitError, DeflateStepStatus, RawDeflate};
@@ -3148,59 +3148,64 @@ mod re_support {
                 compiled_program.engine.unicode(flags.unicode),
             ));
         }
-        let subject_str = if match_unicode {
-            let Ok(s) = std::str::from_utf8(&subject) else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            Some(s)
-        } else {
-            None
-        };
 
-        let single_res = compiled_program.with_variant(
-            ropts.notbol,
-            ropts.noteol,
-            false,
-            ropts.anchored,
-            ropts.match_limit,
-            ropts.match_limit_recursion,
-            |eng| {
-                let Some(engine) = eng else {
-                    return Ok(RunResult::Nomatch);
-                };
-                if ropts.notempty || ropts.notempty_atstart {
-                    compiled_program.with_variant(
-                        ropts.notbol,
-                        ropts.noteol,
-                        true,
-                        ropts.anchored || (ropts.notempty_atstart && !ropts.notempty),
-                        ropts.match_limit,
-                        ropts.match_limit_recursion,
-                        |ne| {
-                            run_engine(
-                                engine,
-                                ne,
-                                &subject,
-                                subject_str,
-                                match_unicode,
-                                &ropts,
-                                count_cap,
-                            )
-                        },
-                    )?
-                } else {
-                    run_engine(
-                        engine,
-                        None,
-                        &subject,
-                        subject_str,
-                        match_unicode,
-                        &ropts,
-                        count_cap,
-                    )
+        let run = |opts: &RunOptions| {
+            compiled_program.with_variant(
+                opts.notbol,
+                opts.noteol,
+                false,
+                opts.anchored,
+                opts.match_limit,
+                opts.match_limit_recursion,
+                |eng| {
+                    let Some(engine) = eng else {
+                        return Ok(RunResult::Nomatch);
+                    };
+                    if opts.notempty || opts.notempty_atstart {
+                        compiled_program.with_variant(
+                            opts.notbol,
+                            opts.noteol,
+                            true,
+                            opts.anchored || (opts.notempty_atstart && !opts.notempty),
+                            opts.match_limit,
+                            opts.match_limit_recursion,
+                            |ne| run_engine(engine, ne, &subject, match_unicode, opts, count_cap),
+                        )?
+                    } else {
+                        run_engine(engine, None, &subject, match_unicode, opts, count_cap)
+                    }
+                },
+            )
+        };
+        let single_res = match ropts.firstline_limit {
+            // `\K` can report a start past the `firstline` bound although the
+            // candidate began before it, so try each candidate start up to the
+            // bound as an anchored match, as PCRE2 does.
+            Some(limit) if compiled_program.keeps_out() => {
+                let mut attempt = ropts.clone();
+                attempt.anchored = true;
+                attempt.firstline_limit = None;
+                loop {
+                    let result = run(&attempt);
+                    let next = if compiled_program.engine.unicode(flags.unicode) {
+                        subject.get(attempt.offset..).and_then(utf8_lead_width)
+                    } else {
+                        Some(1)
+                    };
+                    match (&result, next) {
+                        (Ok(Ok(RunResult::Nomatch)), Some(width))
+                            if attempt.offset + width <= limit =>
+                        {
+                            attempt.offset += width;
+                            // NOTEMPTY_ATSTART applies at the search offset only.
+                            attempt.notempty_atstart = false;
+                        }
+                        _ => break result,
+                    }
                 }
-            },
-        );
+            }
+            _ => run(&ropts),
+        };
 
         if let Ok(Ok(run)) = &single_res {
             let scanned = re_scan_reductions(run, &subject, ropts.offset);
