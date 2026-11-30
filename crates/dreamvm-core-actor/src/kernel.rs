@@ -3924,6 +3924,10 @@ pub struct PidSlotDirectory {
     multi_scheduling: Mutex<MultiSchedulingBlockers>,
     /// Entries in `multi_scheduling`, so a process exit skips the lock.
     multi_scheduling_blocks: AtomicUsize,
+    /// Native jobs running off the scheduler for this VM's processes. While
+    /// one runs, an idle scheduler polls a little longer before it sleeps, so
+    /// the waiting process resumes without a thread wakeup.
+    pub native_jobs_running: Arc<AtomicUsize>,
     rr_cursor: AtomicUsize,
     /// Reserved local process ids, including native Rust processes.
     pub live_actors: AtomicUsize,
@@ -4016,6 +4020,7 @@ impl PidSlotDirectory {
             ets_limit: AtomicUsize::new(65_536),
             multi_scheduling: Mutex::new(MultiSchedulingBlockers::default()),
             multi_scheduling_blocks: AtomicUsize::new(0),
+            native_jobs_running: Arc::new(AtomicUsize::new(0)),
             rr_cursor: AtomicUsize::new(0),
             live_actors: AtomicUsize::new(0),
             process_limit: AtomicU32::new(ProcessLimit::DEFAULT.table_size()),

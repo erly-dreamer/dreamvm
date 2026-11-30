@@ -15398,6 +15398,22 @@ impl PoolWorkerSpawner {
                         }
                     }
 
+                    // A process waiting on a native job usually resumes within
+                    // microseconds, so poll for it longer before sleeping.
+                    if dir_c.native_jobs_running.load(Ordering::Relaxed) > 0 {
+                        let mut woke_on_spin = false;
+                        for _ in 0..NATIVE_JOB_IDLE_POLLS {
+                            core::hint::spin_loop();
+                            if shard.has_work() || shutdown_c.load(Ordering::Relaxed) {
+                                woke_on_spin = true;
+                                break;
+                            }
+                        }
+                        if woke_on_spin {
+                            continue;
+                        }
+                    }
+
                     if shard.code_server.resources.pending_count() > 0 {
                         drain_resource_finalizers(&dir_c, &shard.code_server.resources);
                     }
@@ -15433,6 +15449,10 @@ impl PoolWorkerSpawner {
         guard.handles.push(handle);
     }
 }
+
+/// How many times an idle scheduler polls for work while a native job runs
+/// before it sleeps (tens of microseconds).
+const NATIVE_JOB_IDLE_POLLS: u32 = 4_096;
 
 /// Production multi-scheduler runtime spawning `dream-sched-0` eagerly and secondary
 /// `dream-sched-1..N` OS worker threads lazily on first work routed to each shard.

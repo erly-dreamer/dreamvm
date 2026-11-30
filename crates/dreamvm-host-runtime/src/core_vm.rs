@@ -4110,6 +4110,7 @@ fn register_core_vm_dirty_waker(
     atoms: &Arc<AtomTable>,
     shared_resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
 ) -> dreamvm_nif::typed_bif::DirtyBifWakerGuard {
+    let running = Arc::clone(&dir.native_jobs_running);
     // The directory owns these subsystems, so the waker holds it weakly.
     let dir = Arc::downgrade(dir);
     dreamvm_nif::typed_bif::register_dirty_bif_waker(
@@ -4121,6 +4122,7 @@ fn register_core_vm_dirty_waker(
                 dir.send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
             })
         }),
+        running,
     )
 }
 

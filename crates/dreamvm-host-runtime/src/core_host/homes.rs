@@ -8898,6 +8898,7 @@ impl CoreVm {
                     dir_typed_dirty
                         .send_signal(pid, dreamvm_core_actor::SignalEnvelope::DirtyNifDone)
                 }),
+                Arc::clone(&dir.native_jobs_running),
             );
             let subsystems = Arc::new(HostBeamSubsystems {
                 #[cfg(feature = "ets")]

@@ -8,7 +8,7 @@
 use core::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
 use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
@@ -429,6 +429,8 @@ struct RegisteredDirtyVm {
     atoms: Arc<AtomTable>,
     resources: Arc<SharedColdResourceTable>,
     wake: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
+    /// Jobs submitted and not yet retired, which the VM's idle schedulers read.
+    running: Arc<AtomicUsize>,
     in_flight: Mutex<HashMap<RawWord, HashMap<u64, DirtyCallSlot>>>,
 }
 
@@ -490,6 +492,8 @@ impl Drop for DirtyBifWakerGuard {
 }
 
 /// Register a per-VM `dirty_done` signal waker keyed by `resources.table_id()`.
+/// `running` counts this VM's jobs from submission until their worker is done
+/// with them, for its idle schedulers to read.
 ///
 /// # Panics
 ///
@@ -502,11 +506,13 @@ pub fn register_dirty_bif_waker(
     atoms: Arc<AtomTable>,
     resources: Arc<SharedColdResourceTable>,
     wake: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
+    running: Arc<AtomicUsize>,
 ) -> DirtyBifWakerGuard {
     let entry = Arc::new(RegisteredDirtyVm {
         atoms,
         resources,
         wake,
+        running,
         in_flight: Mutex::new(HashMap::new()),
     });
     let already_live = {
@@ -589,12 +595,58 @@ type DirtyJob = Box<dyn FnOnce() + Send + 'static>;
 struct DirtyPoolQueue {
     jobs: VecDeque<DirtyJob>,
     shutdown: bool,
+    /// Workers blocked on `ready`; a submit wakes one only when one sleeps.
+    sleeping: usize,
 }
 
 struct DirtyPoolState {
     queue: Mutex<DirtyPoolQueue>,
     ready: Condvar,
+    /// Jobs queued, readable without the lock by a worker that spins.
+    queued: AtomicUsize,
+    /// Workers polling `queued`; a submit then wakes no sleeping worker,
+    /// since a spinner checks the queue under the lock before it sleeps.
+    spinning: AtomicUsize,
     max_pending: usize,
+}
+
+/// How long a worker that just finished a job polls for the next one before
+/// it sleeps. A caller that parks on a job and then submits another, as a
+/// read loop does, finds the worker awake instead of paying a thread wakeup.
+const DIRTY_WORKER_SPIN: core::time::Duration = core::time::Duration::from_micros(50);
+
+impl DirtyPoolState {
+    /// Takes the next job, polling for up to [`DIRTY_WORKER_SPIN`] after a
+    /// job and sleeping after that; `None` once the pool shuts down.
+    fn next_job(&self, spin: bool) -> Option<DirtyJob> {
+        if spin {
+            self.spinning.fetch_add(1, Ordering::AcqRel);
+            let until = std::time::Instant::now() + DIRTY_WORKER_SPIN;
+            while self.queued.load(Ordering::Acquire) == 0 && std::time::Instant::now() < until {
+                core::hint::spin_loop();
+            }
+            self.spinning.fetch_sub(1, Ordering::AcqRel);
+        }
+        let mut q = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if q.shutdown {
+                return None;
+            }
+            if let Some(job) = q.jobs.pop_front() {
+                self.queued.fetch_sub(1, Ordering::Release);
+                return Some(job);
+            }
+            q.sleeping += 1;
+            q = self
+                .ready
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.sleeping -= 1;
+        }
+    }
 }
 
 struct DirtyPool {
@@ -614,6 +666,7 @@ impl Drop for DirtyPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             q.shutdown = true;
             q.jobs.clear();
+            self.state.queued.store(0, Ordering::Release);
         }
         self.state.ready.notify_all();
         for handle in self.handles.drain(..) {
@@ -627,6 +680,8 @@ impl DirtyPool {
         let state = Arc::new(DirtyPoolState {
             queue: Mutex::new(DirtyPoolQueue::default()),
             ready: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            spinning: AtomicUsize::new(0),
             max_pending,
         });
         // Startup owns its workers until the whole pool is established, so a
@@ -638,28 +693,10 @@ impl DirtyPool {
             let spawned = std::thread::Builder::new()
                 .name(format!("{prefix}-{idx}"))
                 .spawn(move || {
-                    loop {
-                        let job = {
-                            let mut q = st
-                                .queue
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            loop {
-                                if q.shutdown {
-                                    return;
-                                }
-                                match q.jobs.pop_front() {
-                                    Some(job) => break job,
-                                    None => {
-                                        q = st
-                                            .ready
-                                            .wait(q)
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    }
-                                }
-                            }
-                        };
+                    let mut spin = false;
+                    while let Some(job) = st.next_job(spin) {
                         catch_and_discard(job);
+                        spin = true;
                     }
                 });
             match spawned {
@@ -698,8 +735,12 @@ impl DirtyPool {
             return Err(job);
         }
         q.jobs.push_back(job);
+        self.state.queued.fetch_add(1, Ordering::Release);
+        let wake = q.sleeping > 0 && self.state.spinning.load(Ordering::Acquire) == 0;
         drop(q);
-        self.state.ready.notify_one();
+        if wake {
+            self.state.ready.notify_one();
+        }
         Ok(())
     }
 }
@@ -951,7 +992,10 @@ fn submit_slot_work(
     work: DirtySlotWork,
 ) -> Result<(), DirtyJob> {
     let vm_bg = Arc::clone(vm);
+    let running = RunningJob::start(&vm.running);
     pool.try_submit(Box::new(move || {
+        // Retired last, once the caller has been woken or the result dropped.
+        let _running = running;
         let _caught = CaughtDispatch::new();
         let still_running = {
             let map = vm_bg
@@ -1006,6 +1050,22 @@ fn submit_slot_work(
             }
         }
     }))
+}
+
+/// One job counted in [`RegisteredDirtyVm::running`] until it drops.
+struct RunningJob(Arc<AtomicUsize>);
+
+impl RunningJob {
+    fn start(running: &Arc<AtomicUsize>) -> Self {
+        running.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(running))
+    }
+}
+
+impl Drop for RunningJob {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Runs `job`, a blocking host call that holds no VM state, on the `schedule`
@@ -1289,6 +1349,7 @@ mod tests {
             Arc::clone(&atoms),
             Arc::clone(&resources),
             test_waker(),
+            Arc::default(),
         );
         let entry_a = DIRTY_VM_WAKERS
             .lock()
@@ -1320,6 +1381,7 @@ mod tests {
                 Arc::clone(&atoms),
                 Arc::clone(&resources),
                 test_waker(),
+                Arc::default(),
             )
         }));
         assert!(
@@ -1376,7 +1438,7 @@ mod tests {
         );
 
         // Once the first guard has dropped, registering again for the key succeeds.
-        let guard_b = register_dirty_bif_waker(key, atoms, resources, test_waker());
+        let guard_b = register_dirty_bif_waker(key, atoms, resources, test_waker(), Arc::default());
         drop(guard_b);
     }
 
@@ -1385,7 +1447,13 @@ mod tests {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let resources = Arc::new(SharedColdResourceTable::new());
         let key = resources.table_id();
-        let _guard = register_dirty_bif_waker(key, Arc::clone(&atoms), resources, test_waker());
+        let _guard = register_dirty_bif_waker(
+            key,
+            Arc::clone(&atoms),
+            resources,
+            test_waker(),
+            Arc::default(),
+        );
         let entry = DIRTY_VM_WAKERS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1495,6 +1563,7 @@ mod tests {
             Arc::clone(&atoms),
             Arc::clone(&resources),
             test_waker(),
+            Arc::default(),
         );
         let vm = DIRTY_VM_WAKERS
             .lock()
@@ -1611,6 +1680,7 @@ mod tests {
                     .send(pid);
                 true
             }),
+            Arc::default(),
         );
         let vm = DIRTY_VM_WAKERS
             .lock()
@@ -1820,6 +1890,7 @@ mod tests {
                     .send(pid);
                 true
             }),
+            Arc::default(),
         );
         let vm = DIRTY_VM_WAKERS
             .lock()
@@ -1881,7 +1952,7 @@ mod tests {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let resources = Arc::new(SharedColdResourceTable::new());
         let key = resources.table_id();
-        let _guard = register_dirty_bif_waker(key, atoms, resources, test_waker());
+        let _guard = register_dirty_bif_waker(key, atoms, resources, test_waker(), Arc::default());
         let vm = DIRTY_VM_WAKERS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
