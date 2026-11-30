@@ -6335,6 +6335,89 @@ struct ClusterHostState {
     incoming_handoffs: Mutex<HashMap<u64, IncomingHandoff>>,
     handoff_hints: Mutex<HashMap<GrainKey, GrainCacheHint>>,
     lease_ticker_started: AtomicBool,
+    /// Keys whose branches this node wrote, to merge into their running main copies once
+    /// the node is back in the majority.
+    heal_merges: Mutex<HealMerges>,
+}
+
+/// How many heal merges one node runs at a time.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+const HEAL_MERGES_IN_FLIGHT: usize = 16;
+
+/// How many times a heal merge of one key runs before it is left to the main copy's next
+/// activation or an explicit reconciliation.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+const HEAL_MERGE_ATTEMPTS: u32 = 3;
+
+/// The keys a node wrote branches for while it was in the minority, which it merges into
+/// their running main copies once it is back in the majority. Each lease tick in the
+/// majority starts merges for pending keys, at most [`HEAL_MERGES_IN_FLIGHT`] at a time and
+/// never two for one key. A branch written while a key's merge runs makes the key pending
+/// again, so that write is merged too.
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+#[derive(Debug, Default)]
+struct HealMerges {
+    /// Pending keys, with the merges each has already run.
+    pending: HashMap<GrainKey, u32>,
+    /// Keys merging now, with the merges each has run, this one included.
+    in_flight: HashMap<GrainKey, u32>,
+}
+
+#[cfg(all(feature = "cluster", feature = "tokio"))]
+impl HealMerges {
+    /// A branch of `key` was written on this node.
+    fn note_branch(&mut self, key: &GrainKey) {
+        self.pending.entry(key.clone()).or_insert(0);
+    }
+
+    /// `key` was purged: it has no branch left to merge.
+    fn forget(&mut self, key: &GrainKey) {
+        self.pending.remove(key);
+    }
+
+    /// Start merges for pending keys that are not merging already, up to the in-flight
+    /// bound, and return their keys.
+    fn start_batch(&mut self) -> Vec<GrainKey> {
+        let room = HEAL_MERGES_IN_FLIGHT.saturating_sub(self.in_flight.len());
+        let batch: Vec<GrainKey> = self
+            .pending
+            .keys()
+            .filter(|key| !self.in_flight.contains_key(*key))
+            .take(room)
+            .cloned()
+            .collect();
+        for key in &batch {
+            let runs = self.pending.remove(key).unwrap_or(0);
+            self.in_flight.insert(key.clone(), runs + 1);
+        }
+        batch
+    }
+
+    /// `key`'s merge finished with `outcome`. Done when it merged or found no running main
+    /// copy, which merges the branches when it next activates. A merge that could not reach
+    /// the main copy or failed there runs again at a later tick, up to
+    /// [`HEAL_MERGE_ATTEMPTS`] runs in all.
+    fn finish(&mut self, key: &GrainKey, outcome: &Result<Vec<u8>, GrainError>) {
+        let runs = self.in_flight.remove(key).unwrap_or(HEAL_MERGE_ATTEMPTS);
+        let retry = match outcome {
+            Ok(_) => false,
+            Err(err) => {
+                runs < HEAL_MERGE_ATTEMPTS
+                    && matches!(
+                        err,
+                        GrainError::MinorityPartition
+                            | GrainError::LeaseExpired
+                            | GrainError::StaleEpoch(_)
+                            | GrainError::ActivationQueueFull
+                            | GrainError::HandoffFailed(_)
+                    )
+            }
+        };
+        if retry {
+            let pending = self.pending.entry(key.clone()).or_insert(0);
+            *pending = (*pending).max(runs);
+        }
+    }
 }
 
 #[cfg(all(feature = "cluster", feature = "tokio"))]
@@ -7651,8 +7734,12 @@ impl GrainHost {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
         #[cfg(all(feature = "cluster", feature = "tokio"))]
-        if let Some(coord) = self.cluster_coordinator() {
-            coord.forget_active_branch(key);
+        if let Some(cs) = self.cluster_host_state() {
+            cs.coord.forget_active_branch(key);
+            cs.heal_merges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .forget(key);
         }
         drop(current);
     }
@@ -7715,6 +7802,15 @@ impl GrainHost {
         };
         update(&mut record);
         let stored = store.put_branch(key, &record);
+        #[cfg(all(feature = "cluster", feature = "tokio"))]
+        if stored.is_ok()
+            && let Some(cs) = self.cluster_host_state()
+        {
+            cs.heal_merges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note_branch(key);
+        }
         if stored.is_ok()
             && let Some(cached) = self
                 .local_branches
@@ -9629,6 +9725,7 @@ impl GrainHost {
             incoming_handoffs: Mutex::new(HashMap::new()),
             handoff_hints: Mutex::new(HashMap::new()),
             lease_ticker_started: AtomicBool::new(false),
+            heal_merges: Mutex::new(HealMerges::default()),
         });
         *self
             .cluster_state
@@ -9727,7 +9824,7 @@ impl GrainHost {
     }
 
     #[cfg(all(feature = "cluster", feature = "tokio"))]
-    async fn renew_cluster_lease_once(&self, cs: &Arc<ClusterHostState>) {
+    async fn renew_cluster_lease_once(self: &Arc<Self>, cs: &Arc<ClusterHostState>) {
         let now_ms = current_epoch_ms();
         let hb_req = cs.coord.build_lease_heartbeat(now_ms);
         let Ok(wire_bytes) = GrainWireMessage::LeaseReq(hb_req).encode_etf() else {
@@ -9775,6 +9872,49 @@ impl GrainHost {
             }
         }
         let _ = cs.coord.record_lease_acks(&acks, current_epoch_ms());
+        self.start_heal_merges(cs);
+    }
+
+    /// Back in the majority, merge the branches this node wrote into their running main
+    /// copies. Each merge routes like a call but never activates a main copy: one that is
+    /// not running merges the branches when it next activates.
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn start_heal_merges(self: &Arc<Self>, cs: &Arc<ClusterHostState>) {
+        if !self
+            .quorum
+            .is_lease_valid(cs.coord.lease_ttl(), current_epoch_ms())
+        {
+            return;
+        }
+        let Some(th) = self.tokio_handle_opt() else {
+            return;
+        };
+        let batch = cs
+            .heal_merges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .start_batch();
+        for key in batch {
+            let host = Arc::clone(self);
+            let cs = Arc::clone(cs);
+            th.spawn(async move {
+                let outcome = host
+                    .dispatch_clustered_async_call(&cs, &key, RoutedOp::Merge { activate: false })
+                    .await;
+                cs.heal_merges
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .finish(&key, &outcome);
+            });
+        }
+    }
+
+    #[cfg(all(feature = "cluster", feature = "tokio"))]
+    fn cluster_host_state(&self) -> Option<Arc<ClusterHostState>> {
+        self.cluster_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Borrow the attached [`ClusterGrainCoordinator`] if cluster routing is enabled.
@@ -13588,5 +13728,79 @@ mod eviction_overlap_tests {
             !OVERLAPPED.load(Ordering::Acquire),
             "a second activation started while the evicted one still ran a turn"
         );
+    }
+}
+
+#[cfg(all(test, feature = "cluster", feature = "tokio"))]
+mod heal_merge_tests {
+    use super::{GrainError, GrainKey, HEAL_MERGE_ATTEMPTS, HEAL_MERGES_IN_FLIGHT, HealMerges};
+
+    fn key(i: usize) -> GrainKey {
+        GrainKey::from_type_str("counter", format!("k{i}").as_bytes()).expect("key")
+    }
+
+    #[test]
+    fn a_key_merges_once_at_a_time_and_again_after_a_new_branch_write() {
+        let mut heal = HealMerges::default();
+        heal.note_branch(&key(1));
+        heal.note_branch(&key(1));
+        assert_eq!(heal.start_batch(), vec![key(1)]);
+        assert!(heal.start_batch().is_empty(), "already merging");
+
+        // A branch written while the merge runs is merged by a later one.
+        heal.note_branch(&key(1));
+        assert!(heal.start_batch().is_empty(), "still merging");
+        heal.finish(&key(1), &Ok(Vec::new()));
+        assert_eq!(heal.start_batch(), vec![key(1)]);
+        heal.finish(&key(1), &Ok(Vec::new()));
+        assert!(heal.start_batch().is_empty(), "merged");
+    }
+
+    #[test]
+    fn merges_in_flight_are_bounded() {
+        let mut heal = HealMerges::default();
+        for i in 0..HEAL_MERGES_IN_FLIGHT + 5 {
+            heal.note_branch(&key(i));
+        }
+        let first = heal.start_batch();
+        assert_eq!(first.len(), HEAL_MERGES_IN_FLIGHT);
+        assert!(
+            heal.start_batch().is_empty(),
+            "no room until a merge finishes"
+        );
+        heal.finish(&first[0], &Ok(Vec::new()));
+        assert_eq!(heal.start_batch().len(), 1);
+    }
+
+    #[test]
+    fn unreachable_main_copies_retry_and_other_outcomes_end_the_merge() {
+        let mut heal = HealMerges::default();
+        // No main copy runs: its next activation merges the branches.
+        heal.note_branch(&key(1));
+        assert_eq!(heal.start_batch(), vec![key(1)]);
+        heal.finish(&key(1), &Err(GrainError::GrainNotFound));
+        assert!(heal.start_batch().is_empty());
+
+        // The merge itself refused: it stays stored for the next activation.
+        heal.note_branch(&key(2));
+        assert_eq!(heal.start_batch(), vec![key(2)]);
+        heal.finish(&key(2), &Err(GrainError::MissingMergeHandler));
+        assert!(heal.start_batch().is_empty());
+
+        // A merge that could not reach the main copy runs again, a bounded number of times.
+        heal.note_branch(&key(3));
+        for _ in 0..HEAL_MERGE_ATTEMPTS {
+            assert_eq!(heal.start_batch(), vec![key(3)]);
+            heal.finish(
+                &key(3),
+                &Err(GrainError::HandoffFailed("rpc timed out".into())),
+            );
+        }
+        assert!(heal.start_batch().is_empty(), "gave up");
+
+        // Forgetting a purged key drops its pending merge.
+        heal.note_branch(&key(4));
+        heal.forget(&key(4));
+        assert!(heal.start_batch().is_empty());
     }
 }

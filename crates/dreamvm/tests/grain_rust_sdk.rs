@@ -1931,9 +1931,10 @@ mod cluster_sdk_tests {
     use dreamvm::distribution::{VmCluster, VmClusterConfig};
     use dreamvm::embed::{ShutdownOutcome, VmConfig};
     use dreamvm::grain::{
-        BranchId, BranchMeta, BranchRecord, DurabilityMode, GrainCtx, GrainError, GrainOptions,
-        GrainSpec, GrainStorageAdapter, InMemoryGrainStore, JournalRecord, JournalTurnKind,
-        PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains, encode_grain_bytes,
+        BranchId, BranchMeta, BranchRecord, DurabilityMode, GrainCtx, GrainError, GrainKey,
+        GrainOptions, GrainSpec, GrainStorageAdapter, InMemoryGrainStore, JournalRecord,
+        JournalTurnKind, PartitionPolicy, ReentrancyPolicy, RequestId, enable_cluster_grains,
+        encode_grain_bytes,
     };
     use dreamvm::prelude::NodeName;
 
@@ -2820,8 +2821,20 @@ mod cluster_sdk_tests {
         }
     }
 
+    /// Waits until no branch of `key` is stored.
+    async fn wait_until_merged(store: &Arc<dyn GrainStorageAdapter>, key: &GrainKey) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !store.list_branches(key).expect("branches").is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the branches of {key:?} were never merged"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn heal_and_reconcile_keep_unsaved_owner_hits_and_retire_the_minority_branch() {
+    async fn a_heal_merges_branches_into_running_main_copies_and_retires_the_minority_branch() {
         let cut = NodeName::parse("heal_n1@127.0.0.1").unwrap();
         let owner = NodeName::parse("heal_n2@127.0.0.1").unwrap();
         let third = NodeName::parse("heal_n3@127.0.0.1").unwrap();
@@ -2898,30 +2911,41 @@ mod cluster_sdk_tests {
         let cold_from_cut = on_cut.node().grain::<SnapshotHitCounter>(&cold_id);
         assert_eq!(cold_from_cut.call(40).await, Ok(40), "third branch");
 
+        let activations = || {
+            cluster
+                .members()
+                .iter()
+                .map(|member| member.node().grain_info().total_activations)
+                .collect::<Vec<_>>()
+        };
+        let before = activations();
         cluster.heal();
         wait_for_lease(on_cut, true).await;
         let key = from_owner.key().clone();
+        let quiet_key = quiet_from_owner.key().clone();
+        // Back in the majority, the formerly cut-off node merges its branches into the main
+        // copies running on the owner, which keep their unsaved hits. No node activates a
+        // copy to do it.
+        wait_until_merged(&store, &key).await;
+        wait_until_merged(&store, &quiet_key).await;
+        assert_eq!(from_owner.call(0).await, Ok(141));
+        assert_eq!(quiet_from_owner.call(0).await, Ok(140));
+        assert_eq!(activations(), before);
         // A branch is not a main copy, so it cannot move to another node.
         let moved = from_cut.migrate_to(&third).await;
         assert!(
             matches!(moved, Err(GrainError::HandoffFailed(_))),
             "{moved:?}"
         );
-        // Reconcile from nodes that do not host the main copy: the merge goes to the main copy
-        // on the owner, which keeps its unsaved hits, and no other node activates a copy that
-        // would fence it.
+        // Nothing is left to reconcile, from any node.
         let on_third = cluster.member(&third).unwrap();
-        let activations =
-            || [on_third, on_cut].map(|member| member.node().grain_info().total_activations);
-        let before = activations();
         assert_eq!(
             on_third.node().grain_host().reconcile_branches(&key).await,
-            Ok(1)
+            Ok(0)
         );
         assert_eq!(
             on_cut.node().grain_host().reconcile_branches(&key).await,
-            Ok(0),
-            "nothing left to merge"
+            Ok(0)
         );
         assert_eq!(activations(), before);
         // The formerly cut-off node's first message reaches the merged main copy.
@@ -2936,7 +2960,15 @@ mod cluster_sdk_tests {
         }
         assert_eq!(from_cut.call(0).await, Ok(146));
 
-        // A main copy that activates after the heal merges the stored branch by itself.
+        // No main copy of the cold key runs, so the heal leaves its branch for the main
+        // copy's activation, which merges it by itself.
+        assert_eq!(
+            store
+                .list_branches(cold_from_cut.key())
+                .expect("branches")
+                .len(),
+            1
+        );
         assert_eq!(cold_from_cut.call(2).await, Ok(42));
         assert!(
             store
@@ -2945,17 +2977,8 @@ mod cluster_sdk_tests {
                 .is_empty()
         );
 
-        // The cut-off node sees no turn for the quiet key while it reconciles it, then the
-        // network splits again: the cut-off node starts a fresh branch.
-        let quiet_key = quiet_from_owner.key().clone();
-        assert_eq!(
-            on_cut
-                .node()
-                .grain_host()
-                .reconcile_branches(&quiet_key)
-                .await,
-            Ok(1)
-        );
+        // The network splits again: the cut-off node starts a fresh branch of the quiet key,
+        // which the next heal merges as well.
         cluster
             .partition(std::slice::from_ref(&cut), &[owner.clone(), third.clone()])
             .expect("second partition");
@@ -2963,14 +2986,7 @@ mod cluster_sdk_tests {
         assert_eq!(quiet_from_cut.call(7).await, Ok(7), "fresh second branch");
         cluster.heal();
         wait_for_lease(on_cut, true).await;
-        assert_eq!(
-            on_owner
-                .node()
-                .grain_host()
-                .reconcile_branches(&quiet_key)
-                .await,
-            Ok(1)
-        );
+        wait_until_merged(&store, &quiet_key).await;
         assert_eq!(quiet_from_owner.call(0).await, Ok(147));
 
         for (_member, outcome) in cluster.stop().await {

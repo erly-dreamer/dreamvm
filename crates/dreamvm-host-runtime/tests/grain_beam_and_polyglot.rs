@@ -1859,17 +1859,22 @@ end
         assert_eq!(avail_branch_v, 45);
         assert_eq!(shared_store.list_branches(&avail_key).unwrap().len(), 1);
 
-        // Heal partition -> quorum lease renews, evict minority copy & wake on `vm1` -> `merge/3` runs!
+        // Heal the partition: once `vm1`'s quorum lease renews, it merges the branch it wrote
+        // into the main copy still running on it, with `merge/3`, without activating it again.
+        let activations = vm1.node().grain_info().total_activations;
         vm1.core_node().clear_link_fault(&n2);
         vm1.core_node().clear_link_fault(&n3);
         vm2.core_node().clear_link_fault(&n1);
         vm3.core_node().clear_link_fault(&n1);
-        tokio::time::sleep(Duration::from_millis(120)).await;
-
-        vm1.node()
-            .grain_host()
-            .evict_without_passivate_blocking(&avail_key, Duration::from_secs(2))
-            .expect("evict");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !shared_store.list_branches(&avail_key).unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the healed node never merged its branch"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(vm1.node().grain_info().total_activations, activations);
         let merged_map: std::collections::BTreeMap<Atom, OwnedTerm> = vm1
             .node()
             .grain_host()
@@ -1879,7 +1884,7 @@ end
                 &Atom::known("read"),
             )
             .await
-            .expect("wake Availability BEAM grain and run merge/3");
+            .expect("read the merged Availability BEAM grain");
         let merged_sum: i64 = merged_map
             .get(&Atom::known("sum"))
             .unwrap()
