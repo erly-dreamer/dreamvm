@@ -1181,9 +1181,10 @@ impl<'de, 'a: 'de> de::Deserializer<'de> for Deserializer<'a> {
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        // As Rustler's, an atom reaches the binary-only string decoder and is
+        // refused with `ExpectedBinary`.
         match self.term.get_type() {
-            TermType::Atom => visit_atom_str(self.term, visitor),
-            TermType::Binary => self.deserialize_str(visitor),
+            TermType::Atom | TermType::Binary => self.deserialize_str(visitor),
             TermType::Integer => self.deserialize_i64(visitor),
             _ => Err(Error::ExpectedAtom),
         }
@@ -1783,7 +1784,7 @@ mod tests {
                         Ok(v.to_owned())
                     }
                 }
-                deserializer.deserialize_identifier(InterningVisitor {
+                deserializer.deserialize_any(InterningVisitor {
                     atoms: self.atoms,
                     tag: self.tag,
                 })
@@ -1953,6 +1954,27 @@ mod tests {
             let bin = "BinaryVariant".encode(env);
             let got = VariantNameDeserializer(bin).deserialize_any(OwnedStringOnly);
             assert_eq!(got.unwrap(), "BinaryVariant");
+        });
+    }
+
+    #[test]
+    fn identifier_requests_accept_binaries_but_not_atoms_like_rustler() {
+        with_serde_env(|env| {
+            let names = VariantMatchVisitor(&["plain_name"]);
+            let bin = "plain_name".encode(env);
+            assert_eq!(
+                Deserializer::from(bin).deserialize_identifier(names),
+                Ok("plain_name")
+            );
+
+            // Rustler reads an identifier through its string decoder, which
+            // accepts binaries only.
+            let atom = crate::Atom::from_str(env, "plain_name")
+                .unwrap()
+                .encode(env);
+            let got = Deserializer::from(atom)
+                .deserialize_identifier(VariantMatchVisitor(&["plain_name"]));
+            assert_eq!(got, Err(Error::ExpectedBinary));
         });
     }
 
