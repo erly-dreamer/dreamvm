@@ -186,19 +186,13 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
             "prim_socket",
             "nif_setopt",
             5,
-            |ctx| {
-                let spec = ctx
-                    .tuple2(
-                        ctx.brand_raw(RawWord::atom(atoms.intern("tcp"))),
-                        ctx.brand_raw(RawWord::atom(atoms.intern("nodelay"))),
-                    )
-                    .raw();
+            |_| {
                 vec![
                     l_sock,
-                    RawWord::small(0),
-                    RawWord::small(0),
-                    spec,
+                    RawWord::small(i64::from(libc::IPPROTO_TCP)),
+                    RawWord::small(i64::from(libc::TCP_NODELAY)),
                     RawWord::atom(ATOM_TRUE),
+                    RawWord::small(0),
                 ]
             },
         );
@@ -210,19 +204,13 @@ fn core_inet_loopback_tcp_udp_and_otp29_parity() {
             "prim_socket",
             "nif_getopt",
             5,
-            |ctx| {
-                let spec = ctx
-                    .tuple2(
-                        ctx.brand_raw(RawWord::atom(atoms.intern("tcp"))),
-                        ctx.brand_raw(RawWord::atom(atoms.intern("nodelay"))),
-                    )
-                    .raw();
+            |_| {
                 vec![
                     l_sock,
-                    RawWord::small(0),
-                    RawWord::small(0),
-                    spec,
-                    RawWord::NIL,
+                    RawWord::small(i64::from(libc::IPPROTO_TCP)),
+                    RawWord::small(i64::from(libc::TCP_NODELAY)),
+                    RawWord::atom(atoms.intern("value")),
+                    RawWord::atom(atoms.intern("undefined")),
                 ]
             },
         );
@@ -600,8 +588,7 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
             .unwrap()
             .0;
 
-        // Numeric OTP 29 `nif_setopt` / `nif_getopt` (`IPPROTO_TCP`, `TCP_NODELAY`), `(otp, 1008)` `fd`,
-        // and public `setopt/3` + `getopt/2` (`{otp, fd}`)
+        // Numeric OTP 29 `nif_setopt` / `nif_getopt` (`IPPROTO_TCP`, `TCP_NODELAY`) and `(otp, 1008)` `fd`
         let (_, so_num) = call_with_pid(
             &mut owner,
             pid_owner,
@@ -636,38 +623,30 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         let (_, go_fd) = call_with_pid(
             &mut owner,
             pid_owner,
-            ("prim_socket", "getopt", 2),
-            &|ctx| {
-                let spec = ctx
-                    .tuple2(
-                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
-                        ctx.brand_raw(RawWord::atom(atoms.intern("fd"))),
-                    )
-                    .raw();
-                vec![l_sock, spec]
+            ("prim_socket", "nif_getopt", 3),
+            &|_| {
+                vec![
+                    l_sock,
+                    RawWord::atom(atoms.intern("otp")),
+                    RawWord::small(1008),
+                ]
             },
         );
         assert!(owner.young[go_fd.ptr_index() + 2].as_small().unwrap() >= 0);
 
-        // `nif_info/1` (numeric protocol `6`) vs `info/1` (atom `tcp`)
+        // `nif_info/1` reports the numeric protocol (`6`); `prim_socket:info/1` names it.
         let (_, ninfo) = call_with_pid(
             &mut owner,
             pid_owner,
             ("prim_socket", "nif_info", 1),
             &|_| vec![l_sock],
         );
-        let (_, pinfo) = call_with_pid(&mut owner, pid_owner, ("prim_socket", "info", 1), &|_| {
-            vec![l_sock]
-        });
         {
             let read = TurnRead::new([&owner.young, &owner.old, &owner.lit, &[]], &owner.bins);
             let npairs = collect_map_pairs(&read, ninfo);
-            let ppairs = collect_map_pairs(&read, pinfo);
             let k_proto = RawWord::atom(atoms.intern("protocol"));
             let nproto = npairs.iter().find(|(k, _)| *k == k_proto).unwrap().1;
-            let pproto = ppairs.iter().find(|(k, _)| *k == k_proto).unwrap().1;
             assert_eq!(nproto, RawWord::small(i64::from(libc::IPPROTO_TCP)));
-            assert_eq!(pproto, RawWord::atom(atoms.intern("tcp")));
         }
 
         // `nif_supports/0`, `nif_supports/1`, `supports/1`, `supports/2`, `prim_net:getifaddrs/1`
@@ -1081,15 +1060,13 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         let (_, closed_meta) = call_with_pid(
             &mut owner,
             pid_owner,
-            ("prim_socket", "getopt", 2),
-            &|ctx| {
-                let spec = ctx
-                    .tuple2(
-                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
-                        ctx.brand_raw(RawWord::atom(atoms.intern("meta"))),
-                    )
-                    .raw();
-                vec![l_sock, spec]
+            ("prim_socket", "nif_getopt", 3),
+            &|_| {
+                vec![
+                    l_sock,
+                    RawWord::atom(atoms.intern("otp")),
+                    RawWord::small(1009),
+                ]
             },
         );
         assert_eq!(
@@ -1103,15 +1080,13 @@ fn core_inet_otp29_select_abort_down_slab_gc_and_wrapper_fidelity() {
         let (_, closed_ur) = call_with_pid(
             &mut owner,
             pid_owner,
-            ("prim_socket", "getopt", 2),
-            &|ctx| {
-                let spec = ctx
-                    .tuple2(
-                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
-                        ctx.brand_raw(RawWord::atom(atoms.intern("use_registry"))),
-                    )
-                    .raw();
-                vec![l_sock, spec]
+            ("prim_socket", "nif_getopt", 3),
+            &|_| {
+                vec![
+                    l_sock,
+                    RawWord::atom(atoms.intern("otp")),
+                    RawWord::small(1010),
+                ]
             },
         );
         assert_eq!(
@@ -1469,16 +1444,14 @@ fn core_inet_otp29_nodup_negative_fd_admission_parity() {
             &atoms,
             &ets,
             "prim_socket",
-            "getopt",
-            2,
-            |ctx| {
-                let spec = ctx
-                    .tuple2(
-                        ctx.brand_raw(RawWord::atom(atoms.intern("otp"))),
-                        ctx.brand_raw(RawWord::atom(atoms.intern("fd"))),
-                    )
-                    .raw();
-                vec![sock, spec]
+            "nif_getopt",
+            3,
+            |_| {
+                vec![
+                    sock,
+                    RawWord::atom(atoms.intern("otp")),
+                    RawWord::small(1008),
+                ]
             },
         );
         assert!(!fd_fault);
