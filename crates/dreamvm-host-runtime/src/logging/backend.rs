@@ -30,10 +30,14 @@ pub struct Backend {
     /// The bounded ring buffer of recent rendered events.
     ring: Mutex<RingBuffer>,
     /// Rust-side additional handlers attached to this VM.
-    /// Each handler's id is read once at registration, so no embedder code
-    /// runs while the lock is held.
-    handlers: RwLock<Vec<(String, Box<dyn crate::logging::handler::LogHandler>)>>,
+    /// Each handler's id is read once at registration, and [`Self::emit`]
+    /// calls a snapshot of the list, so no embedder code runs while the lock
+    /// is held.
+    handlers: RwLock<Vec<HandlerEntry>>,
 }
+
+/// A registered handler and the id it reported at registration.
+type HandlerEntry = (String, Arc<dyn crate::logging::handler::LogHandler>);
 
 impl Backend {
     /// Construct a backend with OTP's default threshold and ring capacity.
@@ -106,6 +110,7 @@ impl Backend {
     /// the registry lock is released, so it does not disable logging.
     pub fn add_handler(&self, handler: Box<dyn crate::logging::handler::LogHandler>) {
         let id = handler.id().to_string();
+        let handler = Arc::from(handler);
         let replaced = {
             let mut handlers = self.handlers_write();
             match handlers.iter_mut().find(|(candidate, _)| *candidate == id) {
@@ -145,25 +150,23 @@ impl Backend {
 
     // The guarded value is a plain `Vec` that every section edits only with
     // container operations, so a poisoned lock still holds a whole registry.
-    fn handlers_read(
-        &self,
-    ) -> std::sync::RwLockReadGuard<'_, Vec<(String, Box<dyn crate::logging::handler::LogHandler>)>>
-    {
+    fn handlers_read(&self) -> std::sync::RwLockReadGuard<'_, Vec<HandlerEntry>> {
         self.handlers
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn handlers_write(
-        &self,
-    ) -> std::sync::RwLockWriteGuard<'_, Vec<(String, Box<dyn crate::logging::handler::LogHandler>)>>
-    {
+    fn handlers_write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<HandlerEntry>> {
         self.handlers
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Emit an event through this VM's handlers, ring, and host broker.
+    ///
+    /// Handlers run on a snapshot of the registry, so a handler may add or
+    /// remove handlers, itself included; the change applies from the next
+    /// event.
     ///
     /// # Panics
     ///
@@ -172,11 +175,13 @@ impl Backend {
     /// the lock itself.
     pub fn emit(&self, event: LogEvent) {
         bridge_to_tracing(&event);
-        {
-            let handlers = self.handlers_read();
-            for (_, handler) in handlers.iter() {
-                handler.handle(&event);
-            }
+        let handlers: Vec<_> = self
+            .handlers_read()
+            .iter()
+            .map(|(_, handler)| Arc::clone(handler))
+            .collect();
+        for handler in handlers {
+            handler.handle(&event);
         }
         self.ring
             .lock()
@@ -226,13 +231,20 @@ pub(crate) fn install_vm_backend(context: &dreamvm_resources::vm_settings::VmCon
         .install_logging(Arc::new(Backend::default()));
 }
 
+/// The backend of the VM this thread is running, if any.
+///
+/// It is resolved before any logging work runs, so a `tracing` subscriber or
+/// handler that enters another VM's context does not meet this thread's
+/// context still borrowed.
+fn current_backend() -> Option<Arc<Backend>> {
+    dreamvm_resources::vm_settings::with_current_services(|services| {
+        services.and_then(dreamvm_resources::vm_services::VmServices::logging_arc::<Backend>)
+    })
+}
+
 /// Runs `f` against the backend of the VM this thread is running, if any.
 pub(crate) fn with_backend<R>(f: impl FnOnce(&Backend) -> R) -> Option<R> {
-    dreamvm_resources::vm_settings::with_current_services(|services| {
-        services
-            .and_then(|services| services.logging::<Backend>())
-            .map(f)
-    })
+    current_backend().map(|backend| f(&backend))
 }
 
 /// (Re)configure the current VM backend's ring-buffer capacity and level.
@@ -287,12 +299,10 @@ pub fn allow(level: Level, module: Option<&str>) -> bool {
 /// it (the gate runs before rendering, `emit` runs after), so the expensive
 /// render only happens for events that passed.
 pub fn emit(event: LogEvent) {
-    dreamvm_resources::vm_settings::with_current_services(|services| {
-        match services.and_then(|services| services.logging::<Backend>()) {
-            Some(backend) => backend.emit(event),
-            None => bridge_to_tracing(&event),
-        }
-    });
+    match current_backend() {
+        Some(backend) => backend.emit(event),
+        None => bridge_to_tracing(&event),
+    }
 }
 
 /// A snapshot of the current VM's recent log events (oldest-first), empty on a

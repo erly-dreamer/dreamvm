@@ -137,4 +137,62 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 1);
         remove_handler("test-handler-after-panic");
     }
+
+    /// Removes itself on its first event.
+    struct RemovesItself(Arc<AtomicUsize>);
+
+    impl LogHandler for RemovesItself {
+        fn id(&self) -> &str {
+            "test-handler-removes-itself"
+        }
+        fn handle(&self, _event: &LogEvent) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            remove_handler(self.id());
+        }
+    }
+
+    #[test]
+    fn a_handler_can_remove_itself_while_handling() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _vm = crate::logging::backend::enter_test_vm();
+            let count = Arc::new(AtomicUsize::new(0));
+            add_handler(Box::new(RemovesItself(Arc::clone(&count))));
+            crate::logging::backend::emit(LogEvent::new(Level::Info, "first", Vec::new()));
+            crate::logging::backend::emit(LogEvent::new(Level::Info, "second", Vec::new()));
+            let _ = done.send((count.load(Ordering::SeqCst), handler_count()));
+        });
+        let (handled, left) = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("emitting does not deadlock on the handler registry");
+        assert_eq!((handled, left), (1, 0));
+    }
+
+    /// Enters another VM's context while it handles an event.
+    struct EntersAnotherVm;
+
+    impl LogHandler for EntersAnotherVm {
+        fn id(&self) -> &str {
+            "test-handler-enters-another-vm"
+        }
+        fn handle(&self, _event: &LogEvent) {
+            let other = dreamvm_resources::vm_settings::VmContext::new(Arc::new(
+                dreamvm_resources::env_store::EnvStore::from_pairs::<_, &str, &str>([]),
+            ));
+            let _entered = dreamvm_resources::vm_settings::enter(other);
+        }
+    }
+
+    #[test]
+    fn a_handler_can_enter_another_vm_context() {
+        let _vm = crate::logging::backend::enter_test_vm();
+        add_handler(Box::new(EntersAnotherVm));
+        crate::logging::backend::emit(LogEvent::new(Level::Info, "nested", Vec::new()));
+        assert!(
+            crate::logging::backend::recent_events()
+                .iter()
+                .any(|event| event.message == "nested"),
+            "the event reaches the emitting VM's ring"
+        );
+    }
 }

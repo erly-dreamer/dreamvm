@@ -13,8 +13,10 @@
 
 #![cfg(all(feature = "logging", feature = "beam-core"))]
 
-use dreamvm_host_runtime::core_vm::VmIsolate;
+use dreamvm_host_runtime::core_vm::{ExecOutcome, VmIsolate};
 use dreamvm_host_runtime::logging::level::Level;
+use erly_etf::Term as EtfTerm;
+use erly_symbols::Atom;
 
 const MARKER: &str = "ring buffer test via emit_log_event";
 
@@ -22,14 +24,24 @@ const MARKER: &str = "ring buffer test via emit_log_event";
 fn emit_log_event_bif_reaches_the_vm_ring() {
     let _ = dreamvm_host_runtime::logging::core_bif_link_anchor();
 
-    let mut vm = VmIsolate::new();
+    // A run past this many turns fails with `MaxTurnsExceeded`.
+    let mut vm = VmIsolate::builder()
+        .max_turns(1_000)
+        .build()
+        .expect("VM boots");
     vm.load_bytes(
         dreamvm_test_support::fixtures::fixture_bytes("logger_calls"),
         "logger_calls.beam",
     )
     .expect("logger_calls loads");
-    vm.run_scheduled_etf("logger_calls", "call_emit_log_event", &[])
-        .expect("logger_calls runs");
+    let outcome = vm
+        .run_scheduled_etf("logger_calls", "call_emit_log_event", &[])
+        .expect("logger_calls terminates promptly");
+    assert_eq!(
+        outcome,
+        ExecOutcome::Value(EtfTerm::Atom(Atom::known("ok"))),
+        "dreamvm_internal:emit_log_event/1 must return ok"
+    );
 
     let marked = |events: Vec<dreamvm_host_runtime::logging::LogEvent>| {
         events
